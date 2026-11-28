@@ -150,6 +150,32 @@ singularity_projection_map_touch(void *projection, const char *device_name)
 	wl_display_flush(bound_display);
 }
 
+void
+singularity_projection_touch(void *projection, guint action, int id, int x, int y)
+{
+	if (!projection || !bound_display)
+		return;
+	zsingularity_projection_output_v1_touch(projection, action, id, x, y);
+}
+
+void
+singularity_projection_touch_frame(void *projection)
+{
+	if (!projection || !bound_display)
+		return;
+	zsingularity_projection_output_v1_touch_frame(projection);
+	wl_display_flush(bound_display);
+}
+
+void
+singularity_projection_key(void *projection, guint key, gboolean pressed)
+{
+	if (!projection || !bound_display)
+		return;
+	zsingularity_projection_output_v1_key(projection, key, pressed);
+	wl_display_flush(bound_display);
+}
+
 gboolean
 singularity_projection_set_mode(void *projection, int width, int height, int refresh)
 {

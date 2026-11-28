@@ -59,6 +59,20 @@ namespace Singularity {
             ProjectionBridge.map_touch(owned_lease(name, sender).handle, device_name);
         }
 
+        public void touch(string name, uint action, int[] ids, int[] xs, int[] ys, BusName sender) throws DBusError, IOError {
+            if (action > 3) throw new DBusError.INVALID_ARGS("unknown touch action %u", action);
+            if (ids.length != xs.length || ids.length != ys.length || ids.length == 0) {
+                throw new DBusError.INVALID_ARGS("contacts need matching ids and coordinates");
+            }
+            var handle = owned_lease(name, sender).handle;
+            for (int i = 0; i < ids.length; i++) ProjectionBridge.touch(handle, action, ids[i], xs[i], ys[i]);
+            ProjectionBridge.touch_frame(handle);
+        }
+
+        public void key(string name, uint key, bool pressed, BusName sender) throws DBusError, IOError {
+            ProjectionBridge.key(owned_lease(name, sender).handle, key, pressed);
+        }
+
         public void set_mode(string name, int width, int height, int refresh, BusName sender) throws DBusError, IOError {
             if (!ProjectionBridge.set_mode(owned_lease(name, sender).handle, width, height, refresh)) {
                 throw new DBusError.FAILED("mode %dx%d refused", width, height);
