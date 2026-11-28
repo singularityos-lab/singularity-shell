@@ -241,12 +241,13 @@ namespace Singularity {
             return button;
         }
 
-        public void ring(Home.Device camera, string snapshot) {
-            _title.label = _("Someone is at %s").printf(camera.name);
-            string path = snapshot != "" ? snapshot : camera.snapshot;
+        public void ring(Home.Device? camera, string snapshot) {
+            _title.label = camera != null ? _("Someone is at %s").printf(camera.name) : _("Someone is at the door");
+            string path = snapshot != "" || camera == null ? snapshot : camera.snapshot;
             _picture.file = path != "" ? File.new_for_path(path) : null;
-            _lock = Home.Hub.get_default().first_of(Home.DeviceKind.LOCK);
-            _unlock.visible = _lock != null && _lock.reachable;
+            _picture.visible = path != "";
+            _lock = Home.Hub.get_default().door_for(camera);
+            _unlock.visible = _lock != null;
             visible = true;
             if (_timeout != 0) Source.remove(_timeout);
             _timeout = Timeout.add_seconds(60, () => {

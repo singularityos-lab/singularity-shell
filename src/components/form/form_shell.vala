@@ -41,8 +41,41 @@ namespace Singularity {
         private CompanionPad? _pad = null;
         private ScreenChooser? _chooser = null;
         private bool _keymap_ready = false;
+        private uint _doorbell_note = 0;
+        private string _doorbell_camera = "";
 
         public signal void home_requested(Gdk.Monitor? monitor);
+
+        private void on_doorbell(Singularity.Home.Device? camera, string snapshot) {
+            foreach (var screen in _screens) {
+                if (screen.smart != null) return;
+            }
+            var mgr = SystemMonitor.get_default().notifications;
+            var hints = new HashTable<string, Variant>(str_hash, str_equal);
+            string path = snapshot != "" || camera == null ? snapshot : camera.snapshot;
+            if (path != "") hints["image-path"] = new Variant.string(path);
+            hints["urgency"] = new Variant.byte(2);
+            hints["category"] = new Variant.string("call.incoming");
+            string[] actions = {};
+            var door = Singularity.Home.Hub.get_default().door_for(camera);
+            _doorbell_camera = camera != null ? camera.id : "";
+            if (door != null) {
+                actions += "unlock";
+                actions += _("Unlock %s").printf(door.name);
+            }
+            _doorbell_note = mgr.notify(_("Home"), _doorbell_note, "go-home-symbolic",
+                _("Someone is at the door"), camera != null ? camera.name : "", actions, hints, 60000);
+        }
+
+        private void on_doorbell_action(uint id, string action) {
+            if (id != _doorbell_note || action != "unlock") return;
+            var hub = Singularity.Home.Hub.get_default();
+            var door = hub.door_for(_doorbell_camera != "" ? hub.device(_doorbell_camera) : null);
+            if (door == null) return;
+            var attrs = new HashTable<string, Variant>(str_hash, str_equal);
+            attrs["on"] = new Variant.boolean(false);
+            hub.set_device.begin(door, attrs);
+        }
         public signal bool launcher_pull_begin(Gdk.Monitor? monitor);
         public signal void wallpaper_requested();
         public signal void launcher_pull_update(Gdk.Monitor? monitor, double dy);
@@ -55,6 +88,8 @@ namespace Singularity {
 
         public FormShell(Gtk.Application app) {
             _app = app;
+            Singularity.Home.Hub.get_default().doorbell.connect(on_doorbell);
+            SystemMonitor.get_default().notifications.action_invoked.connect(on_doorbell_action);
             var app_system = AppSystem.get_default();
             app_system.app_opened.connect((handle, app_id) => {
                 on_app_opened(handle);
