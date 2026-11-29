@@ -132,6 +132,7 @@ namespace Singularity {
                 "media-playback-start-symbolic", _test_triggers_page, "dev-test-triggers"));
             add_group (shell_group);
             add_modem_group ();
+            add_car_group ();
             add_group (build_form_factor_group ());
 
             dsh_group = new PreferencesGroup (_("Developer Shell"));
@@ -687,6 +688,34 @@ namespace Singularity {
             row.activated.connect (() => _view.navigate_to (Singularity.SidebarPages.ModemPage.PAGE));
             group.add_row (row);
             add_group (group);
+        }
+
+        private void add_car_group () {
+            var link = Singularity.Car.Link.get_default ();
+            var group = new PreferencesGroup (_("Car Link"));
+            var open = new ActionRow (_("Car Settings"), _("Paired radios, trust and certificate"), "sinty-car-symbolic");
+            open.activatable = true;
+            open.add_suffix (Singularity.SidebarPages.PermissionRows.chevron ());
+            open.activated.connect (() => _view.navigate_to (Singularity.SidebarPages.CarPage.PAGE));
+            group.add_row (open);
+            var reset = new ActionRow (_("Reset Car Trust"), _("Forget every radio, remove an imported certificate and accept pairing again"), "edit-clear-all-symbolic");
+            reset.activatable = true;
+            reset.activated.connect (() => reset_car.begin (link, reset));
+            group.add_row (reset);
+            add_group (group);
+        }
+
+        private async void reset_car (Singularity.Car.Link link, ActionRow row) {
+            try {
+                var radios = yield link.radios ();
+                foreach (var r in radios) yield link.forget_radio (r.fingerprint);
+                yield link.remove_certificate ();
+                yield link.use_trust_mode ("open");
+                row.subtitle = _("Done, the next radio asks to pair again");
+            } catch (Error e) {
+                if (e is DBusError) DBusError.strip_remote_error (e);
+                row.subtitle = e.message;
+            }
         }
 
         private SettingsPage make_subpage (string title) {

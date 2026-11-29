@@ -240,7 +240,7 @@ namespace Singularity {
                 case "sound": case "bluetooth": case "printers": case "keyboard": case "tablet": case "developer": case "connected-devices":
                 case "accessibility": case "plugins": case "performance": case "agent": case "system": case "power":
                 case "autostart": case "notifications": case "hub": case "updates": case "privacy": case "sharing":
-                case "wellbeing": case "sinty-key": case "profiles": case "storage": case "safety": case "smart-home":
+                case "wellbeing": case "sinty-key": case "profiles": case "storage": case "safety": case "smart-home": case "car":
                 case "network-mobile": case "network-esim": case "dev-modem":
                     return true;
             }
@@ -283,6 +283,7 @@ namespace Singularity {
                 case "connected-devices": return "phone-symbolic";
                 case "printers": return "printer-symbolic";
                 case "smart-home": return "go-home-symbolic";
+                case "car": return "sinty-car-symbolic";
                 case "keyboard": return "input-keyboard-symbolic";
                 case "tablet": return "input-tablet-symbolic";
                 case "developer": return "applications-engineering-symbolic";
@@ -305,7 +306,7 @@ namespace Singularity {
         private string[] get_searchable_pages() {
             string[] pages = { "network", NetworkPage.WIFI, NetworkPage.WIRED, NetworkPage.VPN, NetworkPage.DYNAMIC,
                      NetworkPage.HOTSPOT, "sharing", "apps", "autostart", "privacy", "users", "accounts", "displays", "region", "datetime",
-                     "desktop", "sound", "notifications", "hub", "profiles", "wellbeing", "safety", "bluetooth", "connected-devices", "printers", "smart-home", "keyboard", "tablet", "developer", "accessibility",
+                     "desktop", "sound", "notifications", "hub", "profiles", "wellbeing", "safety", "bluetooth", "connected-devices", "printers", "smart-home", "car", "keyboard", "tablet", "developer", "accessibility",
                      "plugins", "power", "performance", "agent", "updates", "system", "sinty-key", "sinty-core", "storage" };
             if (MobileNetwork.get_default().supported) pages += Singularity.SidebarPages.MobilePage.PAGE;
             return pages;
@@ -665,6 +666,7 @@ namespace Singularity {
                 case "connected-devices": page = new Singularity.SidebarPages.ConnectedDevicesPage(this); break;
                 case "printers": page = new Singularity.SidebarPages.PrintersPage(this); break;
                 case "smart-home": page = new Singularity.SidebarPages.HomePage(this); break;
+                case "car": page = new Singularity.SidebarPages.CarPage(this); break;
                 case "keyboard": page = new KeyboardPage(this); break;
                 case "tablet": page = new Singularity.SidebarPages.TabletPage(this); break;
                 case "developer": page = new DeveloperPage(this); break;
@@ -822,7 +824,7 @@ namespace Singularity {
         private string[] nav_pages() {
             string[] pages = { "network", "sharing", "apps", "autostart", "privacy", "users", "accounts", "displays",
                                "region", "datetime", "desktop", "sound", "notifications", "profiles", "wellbeing", "safety", "bluetooth",
-                               "connected-devices", "printers", "smart-home", "keyboard", "tablet", "accessibility", "plugins",
+                               "connected-devices", "printers", "smart-home", "car", "keyboard", "tablet", "accessibility", "plugins",
                                "power", "performance", "updates", "storage", "system" };
             if (_desktop_settings.get_boolean("developer-mode")) pages += "developer";
             if (AgentConfig.available()) pages += "agent";
@@ -853,6 +855,7 @@ namespace Singularity {
                 case "connected-devices": return _("Connected Devices");
                 case "printers": return _("Printers");
                 case "smart-home": return _("Home");
+                case "car": return _("Car");
                 case "keyboard": return _("Keyboard");
                 case "tablet": return _("Graphics Tablet");
                 case "developer": return _("Developer");

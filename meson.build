@@ -697,6 +697,7 @@ singularity_core_sources = files(
     'src/components/sidebar/pages/account_detail_page.vala',
     'src/components/sidebar/pages/printers_page.vala',
     'src/components/sidebar/pages/home_page.vala',
+    'src/components/sidebar/pages/car_page.vala',
     'src/components/sidebar/pages/connected_devices_page.vala',
     'src/components/sidebar/pages/nearby_device_page.vala',
     'src/components/sidebar/pages/nearby_bluetooth_group.vala',

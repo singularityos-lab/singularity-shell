@@ -42,6 +42,11 @@ namespace Singularity {
         private ScreenChooser? _chooser = null;
         private bool _keymap_ready = false;
         private uint _doorbell_note = 0;
+        private uint _car_pairing_note = 0;
+        private uint _car_access_note = 0;
+        private string _car_code = "";
+        private string _car_address = "";
+        private string _car_kind = "";
         private string _doorbell_camera = "";
 
         public signal void home_requested(Gdk.Monitor? monitor);
@@ -76,6 +81,38 @@ namespace Singularity {
             attrs["on"] = new Variant.boolean(false);
             hub.set_device.begin(door, attrs);
         }
+
+        private void on_car_pairing(string code, string name) {
+            var mgr = SystemMonitor.get_default().notifications;
+            var hints = new HashTable<string, Variant>(str_hash, str_equal);
+            hints["urgency"] = new Variant.byte(2);
+            string shown = code.length == 6 ? code.substring(0, 3) + " " + code.substring(3) : code;
+            _car_code = code;
+            _car_pairing_note = mgr.notify(_("Car"), _car_pairing_note, "sinty-car-symbolic",
+                _("Pair with %s?").printf(name), _("Code %s. Confirm only if the radio shows the same code.").printf(shown),
+                { "car-pair", _("Pair"), "car-refuse", _("Refuse") }, hints, 120000);
+        }
+
+        private void on_car_access(string address, string name, string kind) {
+            var mgr = SystemMonitor.get_default().notifications;
+            var hints = new HashTable<string, Variant>(str_hash, str_equal);
+            hints["urgency"] = new Variant.byte(1);
+            string who = name != "" ? name : address;
+            _car_address = address;
+            _car_kind = kind;
+            _car_access_note = mgr.notify(_("Car"), _car_access_note, "sinty-car-symbolic",
+                kind == "messages" ? _("%s asks for your messages").printf(who) : _("%s asks for your contacts and calls").printf(who),
+                _("The car asks again after you allow it."),
+                { "car-allow", _("Allow"), "car-deny", _("Don't Allow") }, hints, 60000);
+        }
+
+        private void on_car_action(uint id, string action) {
+            var link = Singularity.Car.Link.get_default();
+            if (id == _car_pairing_note && action == "car-pair") link.confirm_pairing.begin(_car_code);
+            else if (id == _car_pairing_note && action == "car-refuse") link.reject_pairing.begin();
+            else if (id == _car_access_note && action == "car-allow") link.set_access.begin(_car_address, _car_kind, "allow");
+            else if (id == _car_access_note && action == "car-deny") link.set_access.begin(_car_address, _car_kind, "deny");
+        }
         public signal bool launcher_pull_begin(Gdk.Monitor? monitor);
         public signal void wallpaper_requested();
         public signal void launcher_pull_update(Gdk.Monitor? monitor, double dy);
@@ -90,6 +127,10 @@ namespace Singularity {
             _app = app;
             Singularity.Home.Hub.get_default().doorbell.connect(on_doorbell);
             SystemMonitor.get_default().notifications.action_invoked.connect(on_doorbell_action);
+            var car = Singularity.Car.Link.get_default();
+            car.pairing_requested.connect(on_car_pairing);
+            car.access_requested.connect(on_car_access);
+            SystemMonitor.get_default().notifications.action_invoked.connect(on_car_action);
             var app_system = AppSystem.get_default();
             app_system.app_opened.connect((handle, app_id) => {
                 on_app_opened(handle);
