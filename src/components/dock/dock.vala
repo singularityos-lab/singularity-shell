@@ -39,6 +39,10 @@ namespace Singularity {
         private bool _refreshed_once = false;
         private bool _intro_pending = false;
         private bool _hidden_for_fullscreen = false;
+        // Set by teardown(), which destroy() runs. A destroyed dock stays alive
+        // while any closure still references it, and a GTK4 window can be shown
+        // again after destroy(), so every path that maps the dock checks this.
+        private bool _disposed = false;
         private ulong _sig_clock = 0;
         private bool is_primary = true;
         private Gdk.Monitor? gdk_monitor = null;
@@ -901,7 +905,22 @@ namespace Singularity {
             return int.max(0, body) + _rest_margin;
         }
 
+        // Every present() in this class goes through here, so a late signal or
+        // timer cannot bring a destroyed dock back on screen.
+        public new void present() {
+            if (_disposed) return;
+            base.present();
+        }
+
+        // Whoever asks (present(), set_visible(), a property binding), a
+        // destroyed dock never maps again.
+        public override void show() {
+            if (_disposed || window_was_destroyed(this)) return;
+            base.show();
+        }
+
         private void update_autohide_state() {
+            if (_disposed) return;
             if (hidden_by_scrolling_tiling()) {
                 _set_reveal_barrier_active(false);
                 return;
@@ -1140,6 +1159,7 @@ namespace Singularity {
         // slid-off dock receives no pointer events on this compositor, so this
         // always-on-screen strip is what catches the cursor to reveal the dock.
         private void _set_reveal_barrier_active(bool active) {
+            if (_disposed) return;
             if (!active) {
                 if (_reveal_barrier != null) _reveal_barrier.set_visible(false);
                 return;
@@ -1190,6 +1210,7 @@ namespace Singularity {
         }
 
         private void update_visibility_mode() {
+            if (_disposed) return;
             if (hidden_by_scrolling_tiling()) {
                 close_layer_window(this);
                 set_exclusive_zone(this, 0);
@@ -1255,7 +1276,7 @@ namespace Singularity {
         }
 
         private void update_fullscreen_mode() {
-            if (hidden_by_scrolling_tiling()) return;
+            if (_disposed || hidden_by_scrolling_tiling()) return;
             bool fs = is_any_window_fullscreen_on_my_monitor();
             if (_settings.get_boolean("bar-layout-edit-mode")) {
                 _hidden_for_fullscreen = fs;
@@ -3131,7 +3152,17 @@ namespace Singularity {
             main_container.add_controller(rt);
         }
 
-        protected override void dispose() {
+        // destroy() does not run dispose() in GTK4 (see window_was_destroyed),
+        // so the teardown has to happen here, not only when the last reference
+        // goes: otherwise a replaced dock keeps answering signals.
+        public new void destroy() {
+            teardown();
+            base.destroy();
+        }
+
+        private void teardown() {
+            if (_disposed) return;
+            _disposed = true;
             var as = app_system;
             if (_sig_config_changed != 0)       { GLib.SignalHandler.disconnect(as, _sig_config_changed); _sig_config_changed = 0; }
             if (_sig_apps_changed != 0)          { GLib.SignalHandler.disconnect(as, _sig_apps_changed); _sig_apps_changed = 0; }
@@ -3177,6 +3208,10 @@ namespace Singularity {
                 _reveal_barrier.destroy();
                 _reveal_barrier = null;
             }
+        }
+
+        protected override void dispose() {
+            teardown();
             base.dispose();
         }
 

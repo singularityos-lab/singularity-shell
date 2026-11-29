@@ -30,6 +30,23 @@ namespace Singularity {
      * gtk_widget_unrealize. Verified by inspecting the C that valac emits for
      * each spelling.
      */
+    /**
+     * Whether destroy() has already been called on a window.
+     *
+     * GTK4's gtk_window_destroy() only hides the window and drops it from the
+     * toplevel list. dispose() does not run until the last reference goes, and
+     * shell surfaces are kept alive by the signal closures that capture them,
+     * so a destroyed surface keeps receiving signals and can be shown again.
+     * Membership of the toplevel list is the one reliable marker.
+     */
+    public bool window_was_destroyed (Gtk.Window window) {
+        var toplevels = Gtk.Window.get_toplevels ();
+        for (uint i = 0; i < toplevels.get_n_items (); i++) {
+            if (toplevels.get_item (i) == window) return false;
+        }
+        return true;
+    }
+
     public void close_layer_window (Gtk.Window window) {
         ((Gtk.Widget) window).hide ();
         ((Gtk.Widget) window).unrealize ();

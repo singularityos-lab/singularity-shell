@@ -466,6 +466,13 @@ namespace Singularity {
         private Gdk.Monitor? gdk_monitor = null;
         private string? last_monitor_app_id = null;
         private ulong _sig_clock = 0;
+        // Set by teardown(), which destroy() runs. A destroyed panel stays alive
+        // while any closure still references it, and a GTK4 window can be shown
+        // again after destroy(), so every path that maps the panel checks this.
+        private bool _disposed = false;
+        private ulong[] _sig_app_sys = {};
+        private ulong[] _sig_home_cover = {};
+        private ulong _sig_wallpaper = 0;
         private bool _hidden_for_fullscreen = false;
         private ulong _sig_app_focused = 0;
         private ulong _sig_menu_model_changed = 0;
@@ -939,29 +946,29 @@ namespace Singularity {
                 _last_strip_lum = -1.0;
                 update_topbar_fg_class();
             });
-            WallpaperManager.get_default().wallpaper_changed.connect(() => {
+            _sig_wallpaper = WallpaperManager.get_default().wallpaper_changed.connect(() => {
                 _last_strip_lum = -1.0;
                 update_topbar_fg_class();
             });
             // Auto-flatten when any window is maximized
             var app_sys = AppSystem.get_default();
-            HomeCover.get_default().changed.connect((m) => {
+            _sig_home_cover += HomeCover.get_default().changed.connect((m) => {
                 if (m == gdk_monitor) update_flat_mode();
             });
-            HomeCover.get_default().amount_changed.connect((m, amount) => {
+            _sig_home_cover += HomeCover.get_default().amount_changed.connect((m, amount) => {
                 if (m == gdk_monitor) _hub_shade.shade = amount;
             });
-            app_sys.any_maximized_changed.connect(() => {
+            _sig_app_sys += app_sys.any_maximized_changed.connect(() => {
                 update_flat_mode();
             });
-            app_sys.app_closed.connect((handle) => {
+            _sig_app_sys += app_sys.app_closed.connect((handle) => {
                 update_flat_mode();
                 update_fullscreen_mode();
             });
-            app_sys.any_fullscreen_changed.connect(() => {
+            _sig_app_sys += app_sys.any_fullscreen_changed.connect(() => {
                 update_fullscreen_mode();
             });
-            app_sys.window_focused.connect(() => {
+            _sig_app_sys += app_sys.window_focused.connect(() => {
                 update_fullscreen_mode();
             });
             update_visibility();
@@ -999,7 +1006,7 @@ namespace Singularity {
         }
 
         private void update_fullscreen_mode() {
-            if (is_greeter_mode) return;
+            if (_disposed || is_greeter_mode) return;
             bool fs = is_any_window_fullscreen_on_my_monitor();
             if (_settings.get_boolean("bar-layout-edit-mode")) {
                 _hidden_for_fullscreen = fs;
@@ -1104,7 +1111,15 @@ namespace Singularity {
             update_topbar_fg_class();
         }
 
+        // Whoever asks (present(), set_visible(), a property binding), a
+        // destroyed panel never maps again.
+        public override void show() {
+            if (_disposed || window_was_destroyed(this)) return;
+            base.show();
+        }
+
         private void update_visibility() {
+            if (_disposed) return;
             bool fusion = _settings.get_boolean("panel-fusion");
             bool editing = !is_greeter_mode && _settings.get_boolean("bar-layout-edit-mode");
             if (_hidden_for_fullscreen && !editing) {
@@ -1399,7 +1414,25 @@ namespace Singularity {
             update_overview_surface_mode();
         }
 
-        protected override void dispose() {
+        // destroy() does not run dispose() in GTK4 (see window_was_destroyed),
+        // so the teardown has to happen here, not only when the last reference
+        // goes: otherwise a replaced panel keeps answering signals.
+        public new void destroy() {
+            teardown();
+            base.destroy();
+        }
+
+        private void teardown() {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (ulong id in _sig_app_sys) GLib.SignalHandler.disconnect(AppSystem.get_default(), id);
+            _sig_app_sys = {};
+            foreach (ulong id in _sig_home_cover) GLib.SignalHandler.disconnect(HomeCover.get_default(), id);
+            _sig_home_cover = {};
+            if (_sig_wallpaper != 0) {
+                GLib.SignalHandler.disconnect(WallpaperManager.get_default(), _sig_wallpaper);
+                _sig_wallpaper = 0;
+            }
             var tiling = TilingManager.get_default();
             if (tiling != null) cancel_tiling_hover(tiling);
             if (_tiling_organizer != null) {
@@ -1421,6 +1454,10 @@ namespace Singularity {
                 GLib.SignalHandler.disconnect(SharedClock.get_default(), _sig_clock);
                 _sig_clock = 0;
             }
+        }
+
+        protected override void dispose() {
+            teardown();
             base.dispose();
         }
 
