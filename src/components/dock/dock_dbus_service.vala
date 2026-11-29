@@ -29,7 +29,22 @@ namespace Singularity {
         private uint _own_id = 0;
         private uint _reg_id = 0;
 
-        public DockDBusService() {}
+        private static DockDBusService? _instance = null;
+
+        // One service for the session, shared by every dock that is built:
+        // the bus name and object path can only be claimed once, and the
+        // suffixes, icons and menus apps registered have to survive the dock
+        // being rebuilt for another display.
+        [DBus (visible = false)]
+        public static DockDBusService get_default() {
+            if (_instance == null) {
+                _instance = new DockDBusService();
+                _instance.own_bus();
+            }
+            return _instance;
+        }
+
+        private DockDBusService() {}
 
         private void track_owner(string nid, string sender) {
             // Drop any old watcher for this app_id.
@@ -81,7 +96,7 @@ namespace Singularity {
             }
         }
 
-        public void own_bus() {
+        private void own_bus() {
             _own_id = Bus.own_name(
                 BusType.SESSION,
                 "dev.sinty.Dock",

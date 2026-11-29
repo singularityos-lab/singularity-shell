@@ -47,6 +47,88 @@ namespace Singularity {
         return true;
     }
 
+    /**
+     * Signal handlers a shell surface connected on objects that outlive it.
+     *
+     * A lambda that uses `this` holds a strong reference to its surface, so
+     * every one of them has to be disconnected before the surface can be
+     * released. Collect them here as they are connected and drop them all in
+     * the surface's teardown.
+     */
+    public class SignalBag {
+        private struct Entry {
+            public Object emitter;
+            public ulong id;
+        }
+
+        private Entry[] entries = {};
+
+        public void add (Object emitter, ulong id) {
+            if (id == 0) return;
+            entries += Entry () { emitter = emitter, id = id };
+        }
+
+        public void clear () {
+            foreach (var entry in entries) {
+                if (SignalHandler.is_connected (entry.emitter, entry.id))
+                    SignalHandler.disconnect (entry.emitter, entry.id);
+            }
+            entries = {};
+        }
+    }
+
+    private void _collect_tree (Gtk.Widget widget, GenericArray<Gtk.Widget> widgets,
+                                GenericArray<Object> controllers) {
+        var list = widget.observe_controllers ();
+        for (uint i = 0; i < list.get_n_items (); i++) controllers.add (list.get_item (i));
+        // A scrolled window keeps pointers to its own scrollbars and reads
+        // them when it is disposed, so only its content is ours to take apart.
+        var scrolled = widget as Gtk.ScrolledWindow;
+        if (scrolled != null) {
+            if (scrolled.child != null) {
+                widgets.add (scrolled.child);
+                _collect_tree (scrolled.child, widgets, controllers);
+            }
+            return;
+        }
+        for (var child = widget.get_first_child (); child != null; child = child.get_next_sibling ()) {
+            widgets.add (child);
+            _collect_tree (child, widgets, controllers);
+        }
+    }
+
+    /**
+     * Dispose a destroyed shell surface and everything inside it.
+     *
+     * destroy() leaves the window alive (see window_was_destroyed). Its own
+     * widgets and event controllers carry lambdas that reference the window,
+     * and the window references them through its fields, so the loop never
+     * breaks on its own. Disposing each object drops its handlers, which
+     * releases the window once nothing outside still holds it.
+     *
+     * Parents go before their children, and a child a custom parent left
+     * attached is detached first: GTK requires a widget to have no parent by
+     * the time it is disposed.
+     */
+    public void release_window_tree (Gtk.Window window) {
+        var widgets = new GenericArray<Gtk.Widget> ();
+        var controllers = new GenericArray<Object> ();
+        _collect_tree (window, widgets, controllers);
+        window.dispose ();
+        for (int i = 0; i < widgets.length; i++) {
+            // A scrolled window cannot be disposed twice, and it is disposed
+            // again when the last reference goes. Emptying it is enough here.
+            var scrolled = widgets[i] as Gtk.ScrolledWindow;
+            if (scrolled != null) {
+                scrolled.child = null;
+                continue;
+            }
+            if (widgets[i].get_parent () != null) widgets[i].unparent ();
+            widgets[i].dispose ();
+        }
+        for (int i = 0; i < controllers.length; i++) controllers[i].dispose ();
+    }
+
     public void close_layer_window (Gtk.Window window) {
         ((Gtk.Widget) window).hide ();
         ((Gtk.Widget) window).unrealize ();
