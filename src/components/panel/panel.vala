@@ -431,7 +431,7 @@ namespace Singularity {
                 var gs = a11y_schema(t.schema);
                 if (gs == null) continue;
                 a11y_settings.insert(t.schema, gs);
-                gs.changed.connect(() => a11y_sync());
+                _signals.add(gs, gs.changed.connect(() => a11y_sync()));
             }
             a11y_button = new Button.from_icon_name("preferences-desktop-accessibility-symbolic");
             a11y_button.has_frame = false;
@@ -440,7 +440,7 @@ namespace Singularity {
             a11y_button.add_css_class("accessibility-button");
             a11y_button.tooltip_text = _("Accessibility");
             a11y_button.clicked.connect(() => a11y_menu());
-            _settings.changed["accessibility-menu"].connect(() => a11y_sync());
+            _signals.add(_settings, _settings.changed["accessibility-menu"].connect(() => a11y_sync()));
             a11y_sync();
             return a11y_button;
         }
@@ -470,6 +470,7 @@ namespace Singularity {
         // while any closure still references it, and a GTK4 window can be shown
         // again after destroy(), so every path that maps the panel checks this.
         private bool _disposed = false;
+        private Singularity.SignalBag _signals = new Singularity.SignalBag();
         private ulong[] _sig_app_sys = {};
         private ulong[] _sig_home_cover = {};
         private ulong _sig_wallpaper = 0;
@@ -597,10 +598,10 @@ namespace Singularity {
                 // Set tooltip with real-time shortcut
                 var shortcuts = SystemMonitor.get_default().shortcuts;
                 activities_btn.tooltip_text = shortcuts.tooltip_for(_("Overview"), "toggle_launcher");
-                shortcuts.shortcut_changed.connect((action, accel) => {
+                _signals.add(shortcuts, shortcuts.shortcut_changed.connect((action, accel) => {
                     if (action == "toggle_launcher")
                         activities_btn.tooltip_text = shortcuts.tooltip_for(_("Overview"), "toggle_launcher");
-                });
+                }));
 
                 var logo = new Image.from_icon_name("emblem-singularity");
                 var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
@@ -658,7 +659,7 @@ namespace Singularity {
                     tiling_scroll_delta = 0;
                 });
                 tiling_position.add_controller(tiling_scroll);
-                tiling.scrolling_position_changed.connect((monitor, position,
+                _signals.add(tiling, tiling.scrolling_position_changed.connect((monitor, position,
                         visible_fraction, active) => {
                     if (!active && (monitor == null
                             || panel_monitor_matches(monitor))) {
@@ -670,12 +671,12 @@ namespace Singularity {
                         return;
                     }
                     update_tiling_position_visibility();
-                });
-                tiling.scrolling_drag_changed.connect((win, monitor, phase,
+                }));
+                _signals.add(tiling, tiling.scrolling_drag_changed.connect((win, monitor, phase,
                         cursor_x, cursor_y) => {
                     handle_tiling_drag(tiling, win, monitor, phase,
                         cursor_x, cursor_y);
-                });
+                }));
                 tiling.refresh_scrolling_position();
             }
 
@@ -716,28 +717,28 @@ namespace Singularity {
             var network_icon = new Image.from_icon_name("network-wireless-symbolic");
             network_icon.pixel_size = 16;
             network_icon.tooltip_text = network.wifi_ssid;
-            network.state_changed.connect(() => {
+            _signals.add(network, network.state_changed.connect(() => {
                 network_icon.icon_name = network.wifi_icon;
                 network_icon.tooltip_text = network.wifi_ssid;
-            });
+            }));
 
             var audio = SystemMonitor.get_default().audio;
             var audio_icon = new Image.from_icon_name(audio.icon_name);
             audio_icon.pixel_size = 16;
             audio_icon.tooltip_text = "%d%%".printf((int)audio.volume);
-            audio.state_changed.connect(() => {
+            _signals.add(audio, audio.state_changed.connect(() => {
                 audio_icon.icon_name = audio.icon_name;
                 audio_icon.tooltip_text = "%d%%".printf((int)audio.volume);
-            });
+            }));
 
             var hearing_icon = new Image.from_icon_name(VolumeOsd.HEARING_RISK_ICON);
             hearing_icon.pixel_size = 16;
             hearing_icon.add_css_class("warning");
             hearing_icon.tooltip_text = _("High volume on headphones can damage your hearing");
             hearing_icon.visible = audio.hearing_risk;
-            audio.state_changed.connect(() => {
+            _signals.add(audio, audio.state_changed.connect(() => {
                 hearing_icon.visible = audio.hearing_risk;
-            });
+            }));
 
             var battery_icon = new Image.from_icon_name("battery-full-symbolic");
             battery_icon.pixel_size = 16;
@@ -773,21 +774,21 @@ namespace Singularity {
                 else bt_indicator.remove_css_class("calling");
             }
             update_bt_indicator();
-            bt.device_added.connect(() => update_bt_indicator());
-            bt.device_removed.connect(() => update_bt_indicator());
-            bt.device_changed.connect(() => update_bt_indicator());
-            bt.state_changed.connect(() => update_bt_indicator());
-            call_mon.changed.connect(() => update_bt_indicator());
+            _signals.add(bt, bt.device_added.connect(() => update_bt_indicator()));
+            _signals.add(bt, bt.device_removed.connect(() => update_bt_indicator()));
+            _signals.add(bt, bt.device_changed.connect(() => update_bt_indicator()));
+            _signals.add(bt, bt.state_changed.connect(() => update_bt_indicator()));
+            _signals.add(call_mon, call_mon.changed.connect(() => update_bt_indicator()));
             sys_pill.append(bt_indicator);
 
             var vpn_indicator = new Image.from_icon_name("network-vpn-symbolic");
             vpn_indicator.pixel_size = 16;
             vpn_indicator.visible = false;
             vpn_indicator.tooltip_text = "";
-            network.vpn_state_changed.connect(() => {
+            _signals.add(network, network.vpn_state_changed.connect(() => {
                 vpn_indicator.visible = network.vpn_active;
                 vpn_indicator.tooltip_text = network.vpn_active ? _("VPN: %s").printf(network.vpn_name) : "";
-            });
+            }));
             sys_pill.prepend(vpn_indicator);
             sys_btn.set_child(sys_pill);
             sys_btn.clicked.connect(() => {
@@ -804,13 +805,13 @@ namespace Singularity {
                 battery_label.visible = show && power.is_present;
             }
             update_battery_label();
-            power.state_changed.connect(() => {
+            _signals.add(power, power.state_changed.connect(() => {
                 battery_icon.icon_name = power.icon_name;
                 battery_icon.tooltip_text = "%d%%".printf((int)power.percentage);
                 battery_icon.visible = power.is_present;
                 update_battery_label();
-            });
-            _settings.changed["show-battery-percentage"].connect(() => update_battery_label());
+            }));
+            _signals.add(_settings, _settings.changed["show-battery-percentage"].connect(() => update_battery_label()));
             var system_area = new Box(Orientation.HORIZONTAL, 4);
             system_area.valign = Align.CENTER;
             system_area.append(new SidebarWaitIndicator());
@@ -854,11 +855,11 @@ namespace Singularity {
 
             var nm = SystemMonitor.get_default().notifications;
 
-            nm.history_changed.connect(() => {
+            _signals.add(nm, nm.history_changed.connect(() => {
                 notif_badge.visible = (nm.get_history().length() > 0);
-            });
+            }));
             var focus = FocusManager.get_default();
-            focus.changed.connect(() => FocusQuickTile.sync_indicator(notif_btn, notif_icon));
+            _signals.add(focus, focus.changed.connect(() => FocusQuickTile.sync_indicator(notif_btn, notif_icon)));
 
             // Initial state
             notif_badge.visible = (nm.get_history().length() > 0);
@@ -890,17 +891,17 @@ namespace Singularity {
             if (is_primary && !is_greeter_mode)
                 layout_items["wallpaper"] = new WallpaperIndicator(_settings);
             reload_bar_layout();
-            _settings.changed["panel-layout-left"].connect(() => {
+            _signals.add(_settings, _settings.changed["panel-layout-left"].connect(() => {
                 if (!saving_bar_layout) reload_bar_layout();
-            });
-            _settings.changed["panel-layout-center"].connect(() => {
+            }));
+            _signals.add(_settings, _settings.changed["panel-layout-center"].connect(() => {
                 if (!saving_bar_layout) reload_bar_layout();
-            });
-            _settings.changed["panel-layout-right"].connect(() => {
+            }));
+            _signals.add(_settings, _settings.changed["panel-layout-right"].connect(() => {
                 if (!saving_bar_layout) reload_bar_layout();
-            });
+            }));
             if (_settings.settings_schema.has_key("show-wallpaper-controls")) {
-                _settings.changed["show-wallpaper-controls"].connect(() => reload_bar_layout());
+                _signals.add(_settings, _settings.changed["show-wallpaper-controls"].connect(() => reload_bar_layout()));
             }
             if (!is_greeter_mode) {
                 layout_editor = new BarLayoutEditController(
@@ -913,39 +914,39 @@ namespace Singularity {
                     { "overview", "workspaces", "tiling-position", "app-title", "global-menu", "system", "notifications", "clock", "wallpaper" },
                     { _("Overview"), _("Workspaces"), _("Scrolling Position"), _("App Title"), _("Global Menu"), _("System Status"), _("Notifications"), _("Clock"), _("Wallpaper") }
                 );
-                layout_editor.move_requested.connect((item_id, section, index) => {
+                _signals.add(layout_editor, layout_editor.move_requested.connect((item_id, section, index) => {
                     if (bar_layout != null && bar_layout.move(item_id, section, index)) save_bar_layout();
-                });
-                layout_editor.edit_mode_changed.connect(() => {
+                }));
+                _signals.add(layout_editor, layout_editor.edit_mode_changed.connect(() => {
                     update_visibility();
                     update_tiling_position_visibility();
-                });
+                }));
             }
 
             // Clock format from our own settings
             _clock_format_str = _settings.get_boolean("clock-use-12h")
                 ? "%a, %b %e  %I:%M %p" : "%a, %b %e  %H:%M";
-            _settings.changed["clock-use-12h"].connect(() => {
+            _signals.add(_settings, _settings.changed["clock-use-12h"].connect(() => {
                 _clock_format_str = _settings.get_boolean("clock-use-12h")
                     ? "%a, %b %e  %I:%M %p" : "%a, %b %e  %H:%M";
                 update_clock();
-            });
+            }));
             update_clock();
             _sig_clock = SharedClock.get_default().minute_changed.connect(() => update_clock());
-            _settings.changed["panel-fusion"].connect(() => {
+            _signals.add(_settings, _settings.changed["panel-fusion"].connect(() => {
                 update_visibility();
-            });
-            _settings.changed["panel-flat"].connect(() => {
+            }));
+            _signals.add(_settings, _settings.changed["panel-flat"].connect(() => {
                 update_flat_mode();
-            });
-            _settings.changed["panel-flat-opacity"].connect(() => {
+            }));
+            _signals.add(_settings, _settings.changed["panel-flat-opacity"].connect(() => {
                 apply_flat_opacity(_settings);
-            });
+            }));
             apply_flat_opacity(_settings);
-            _settings.changed["background-picture-uri"].connect(() => {
+            _signals.add(_settings, _settings.changed["background-picture-uri"].connect(() => {
                 _last_strip_lum = -1.0;
                 update_topbar_fg_class();
-            });
+            }));
             _sig_wallpaper = WallpaperManager.get_default().wallpaper_changed.connect(() => {
                 _last_strip_lum = -1.0;
                 update_topbar_fg_class();
@@ -1420,11 +1421,21 @@ namespace Singularity {
         public new void destroy() {
             teardown();
             base.destroy();
+            // Not inline: the caller may still be inside one of our handlers.
+            GLib.Idle.add(() => {
+                release_window_tree(this);
+                return GLib.Source.REMOVE;
+            });
+        }
+
+        ~Panel() {
+            debug("Panel released");
         }
 
         private void teardown() {
             if (_disposed) return;
             _disposed = true;
+            _signals.clear();
             foreach (ulong id in _sig_app_sys) GLib.SignalHandler.disconnect(AppSystem.get_default(), id);
             _sig_app_sys = {};
             foreach (ulong id in _sig_home_cover) GLib.SignalHandler.disconnect(HomeCover.get_default(), id);
