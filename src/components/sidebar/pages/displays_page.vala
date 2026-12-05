@@ -752,6 +752,7 @@ namespace Singularity.SidebarPages {
             var paper_settings = nl_settings;
             var paper_row = new SwitchRow(_("D-Ink"),
                 _("Shades of grey, no motion and no transparency, like electronic paper"));
+            paper_row.icon_name = "display-ink-symbolic";
             if (paper_settings.settings_schema.has_key("dink")) {
                 paper_row.active = paper_settings.get_boolean("dink");
                 paper_row.switch_btn.notify["active"].connect(() => {
