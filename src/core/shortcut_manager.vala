@@ -198,6 +198,11 @@ namespace Singularity {
             settings.changed["natural-scrolling"].connect(() => {
                 write_labwc_rc_xml();
             });
+            if (settings.settings_schema.has_key("window-drag-modifier")) {
+                settings.changed["window-drag-modifier"].connect(() => {
+                    write_labwc_rc_xml();
+                });
+            }
             foreach (string key in new string[] {"touchpad-scroll-speed", "mouse-scroll-speed", "allow-tearing",
                     "xwayland-native-scaling"}) {
                 settings.changed[key].connect(() => {
@@ -538,6 +543,27 @@ namespace Singularity {
             else client.activate.begin(id, "shortcut");
         }
 
+        private void append_window_drag(StringBuilder xml) {
+            string chosen = settings.settings_schema.has_key("window-drag-modifier")
+                ? settings.get_string("window-drag-modifier") : "super";
+            xml.append("    <context name=\"Frame\">\n");
+            foreach (string modifier in new string[] { "W", "A" }) {
+                bool on = (modifier == "W" && chosen == "super") || (modifier == "A" && chosen == "alt");
+                foreach (string button in new string[] { "Left", "Right" }) {
+                    if (!on) {
+                        xml.append_printf("      <mousebind button=\"%s-%s\" action=\"Press\" />\n", modifier, button);
+                        xml.append_printf("      <mousebind button=\"%s-%s\" action=\"Drag\" />\n", modifier, button);
+                        continue;
+                    }
+                    xml.append_printf("      <mousebind button=\"%s-%s\" action=\"Press\"><action name=\"Focus\" /><action name=\"Raise\" /></mousebind>\n",
+                        modifier, button);
+                    xml.append_printf("      <mousebind button=\"%s-%s\" action=\"Drag\"><action name=\"%s\" /></mousebind>\n",
+                        modifier, button, button == "Left" ? "Move" : "Resize");
+                }
+            }
+            xml.append("    </context>\n");
+        }
+
         public void write_labwc_rc_xml() {
             // Pin the session bus we actually own the name on: the session runs
             // under dbus-run-session (ephemeral address), not a fixed /run/user path.
@@ -694,6 +720,7 @@ namespace Singularity {
             xml.append("    <default />\n");
             xml.append_printf("    <doubleClickTime>%d</doubleClickTime>\n",
                 external_int("org.gnome.desktop.peripherals.mouse", "double-click", 400).clamp(100, 2000));
+            append_window_drag(xml);
             xml.append("    <context name=\"Titlebar\">\n");
             xml.append("      <mousebind direction=\"Up\" action=\"Scroll\" />\n");
             xml.append("      <mousebind direction=\"Down\" action=\"Scroll\" />\n");

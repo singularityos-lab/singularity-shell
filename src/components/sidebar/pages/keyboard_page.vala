@@ -120,6 +120,10 @@ namespace Singularity {
                 settings.get_boolean("mouse-acceleration"));
             settings.bind("mouse-acceleration", accel_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             pointer_group.add_row(accel_row);
+            if (settings.settings_schema.has_key("window-drag-modifier")) {
+                pointer_group.add_row(choice_row(settings, "window-drag-modifier", _("Move Windows From Anywhere"),
+                    { "super", "alt", "none" }, { _("Hold Super and Drag"), _("Hold Alt and Drag"), _("Off") }));
+            }
             if (settings.settings_schema.has_key("touchpad-tap-to-click")) {
                 var tap_row = new SwitchRow(_("Tap to Click"),
                     _("Tap the touchpad lightly instead of pressing to click"),
