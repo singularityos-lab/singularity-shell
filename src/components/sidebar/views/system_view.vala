@@ -270,6 +270,21 @@ namespace Singularity {
                             night_mgr.toggle();
                         });
 
+                        bool paper_known = settings.settings_schema.has_key("dink");
+                        bool paper_on = paper_known && settings.get_boolean("dink");
+                        var paper_tile = new QuickSettingTile(_("D-Ink"), "display-ink-symbolic", paper_on);
+                        paper_tile.subtitle = paper_on ? _("On") : _("Off");
+                        paper_tile.auto_toggle = false;
+                        paper_tile.clicked.connect(() => {
+                            if (paper_known) settings.set_boolean("dink", !settings.get_boolean("dink"));
+                        });
+                        if (paper_known) {
+                            settings.changed["dink"].connect(() => {
+                                paper_tile.active = settings.get_boolean("dink");
+                                paper_tile.subtitle = paper_tile.active ? _("On") : _("Off");
+                            });
+                        }
+
                         // Keyboard backlight (hidden if not available)
                         var kbd_mgr = SystemMonitor.get_default().kbd_brightness;
                         var kbd_tile = new QuickSettingTile("Keyboard Light", "keyboard-brightness-symbolic", kbd_mgr.brightness > 0);
@@ -419,6 +434,7 @@ namespace Singularity {
                         add_quick_tile("bluetooth", bt_nav, bt_tile, () => bluetooth.is_available);
                         add_quick_tile("theme", make_tile_with_nav(theme_tile, "desktop"), theme_tile);
                         add_quick_tile("night-light", make_tile_with_nav(night_tile, "displays"), night_tile);
+                        add_quick_tile("dink", make_tile_with_nav(paper_tile, "displays"), paper_tile, () => paper_known);
                         add_quick_tile("airplane-mode", make_tile_with_nav(airplane_tile, "network"), airplane_tile);
                         add_quick_tile("keyboard-light", kbd_nav, kbd_tile, () => kbd_mgr.available);
                         add_quick_tile("audio", audio_mute_wrapper, audio_tile);

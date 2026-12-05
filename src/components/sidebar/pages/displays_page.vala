@@ -748,6 +748,21 @@ namespace Singularity.SidebarPages {
             night_light_nav_row.activated.connect(() =>
                 view.open_subpage(new NightLightPage(view), "displays-night-light"));
             all_group.add_row(night_light_nav_row);
+            nl_settings = new GLib.Settings("dev.sinty.desktop");
+            var paper_settings = nl_settings;
+            var paper_row = new SwitchRow(_("D-Ink"),
+                _("Shades of grey, no motion and no transparency, like electronic paper"));
+            if (paper_settings.settings_schema.has_key("dink")) {
+                paper_row.active = paper_settings.get_boolean("dink");
+                paper_row.switch_btn.notify["active"].connect(() => {
+                    if (paper_settings.get_boolean("dink") != paper_row.active)
+                        paper_settings.set_boolean("dink", paper_row.active);
+                });
+                paper_settings.changed["dink"].connect(() => paper_row.active = paper_settings.get_boolean("dink"));
+            } else {
+                paper_row.sensitive = false;
+            }
+            all_group.add_row(paper_row);
             var corners_row = make_nav_row(_("Hot Corners"), _("Actions for the corners of the screen"), "view-grid-symbolic");
             corners_row.activated.connect(() => view.open_subpage(hot_corners_page, "displays-hot-corners"));
             all_group.add_row(corners_row);
@@ -762,7 +777,6 @@ namespace Singularity.SidebarPages {
 
             var night_light = SystemMonitor.get_default().night_light;
             night_light.changed.connect(update_night_light_subtitle);
-            nl_settings = new GLib.Settings("dev.sinty.desktop");
             nl_settings.changed.connect((key) => {
                 if (key.has_prefix("night-light")) update_night_light_subtitle();
             });

@@ -426,8 +426,9 @@ namespace Singularity {
                     });
                 }
             }
-            if (settings.settings_schema.has_key("color-filter")) {
-                settings.changed["color-filter"].connect(() => {
+            foreach (string key in new string[] {"color-filter", "dink"}) {
+                if (!settings.settings_schema.has_key(key)) continue;
+                settings.changed[key].connect(() => {
                     write_labwc_rc_xml();
                 });
             }
@@ -476,6 +477,7 @@ namespace Singularity {
                     ? "frameFlash" : "fullscreenFlash");
             string color_filter = settings.settings_schema.has_key("color-filter")
                 ? settings.get_string("color-filter") : "none";
+            if (settings.settings_schema.has_key("dink") && settings.get_boolean("dink")) color_filter = "grayscale";
             xml.append_printf("    <colorFilter>%s</colorFilter>\n", Markup.escape_text(color_filter));
             xml.append_printf("    <feedbackCommand>%s</feedbackCommand>\n", dbus_shorts);
             xml.append("  </accessibility>\n");
