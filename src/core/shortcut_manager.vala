@@ -241,8 +241,10 @@ namespace Singularity {
                     write_labwc_rc_xml();
                 });
             }
-            if (settings.settings_schema.has_key("touchpad-tap-to-click")) {
-                settings.changed["touchpad-tap-to-click"].connect(() => {
+            foreach (string key in new string[] {"touchpad-tap-to-click", "touchpad-disable-while-typing",
+                    "touchpad-off-with-mouse"}) {
+                if (!settings.settings_schema.has_key(key)) continue;
+                settings.changed[key].connect(() => {
                     write_labwc_rc_xml();
                 });
             }
@@ -713,6 +715,14 @@ namespace Singularity {
             xml.append_printf("      <circularScroll>%s</circularScroll>\n",
                 edge_scroll && settings.get_boolean("touchpad-circular-scroll") ? "yes" : "no");
             xml.append_printf("      <scrollFactor>%s</scrollFactor>\n", scroll_speed);
+            if (settings.settings_schema.has_key("touchpad-disable-while-typing")) {
+                xml.append_printf("      <disableWhileTyping>%s</disableWhileTyping>\n",
+                    settings.get_boolean("touchpad-disable-while-typing") ? "yes" : "no");
+            }
+            if (settings.settings_schema.has_key("touchpad-off-with-mouse")) {
+                xml.append_printf("      <sendEventsMode>%s</sendEventsMode>\n",
+                    settings.get_boolean("touchpad-off-with-mouse") ? "disabledOnExternalMouse" : "yes");
+            }
             xml.append("    </device>\n");
             xml.append("  </libinput>\n");
 

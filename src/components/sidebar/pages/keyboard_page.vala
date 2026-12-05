@@ -131,6 +131,20 @@ namespace Singularity {
                 settings.bind("touchpad-tap-to-click", tap_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 pointer_group.add_row(tap_row);
             }
+            if (settings.settings_schema.has_key("touchpad-disable-while-typing")) {
+                var typing_row = new SwitchRow(_("Ignore Touchpad While Typing"),
+                    _("A palm resting on the touchpad does not move the pointer while you type"),
+                    settings.get_boolean("touchpad-disable-while-typing"));
+                settings.bind("touchpad-disable-while-typing", typing_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
+                pointer_group.add_row(typing_row);
+            }
+            if (settings.settings_schema.has_key("touchpad-off-with-mouse")) {
+                var mouse_row = new SwitchRow(_("Turn Off Touchpad With a Mouse"),
+                    _("Use only the mouse while one is connected"),
+                    settings.get_boolean("touchpad-off-with-mouse"));
+                settings.bind("touchpad-off-with-mouse", mouse_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
+                pointer_group.add_row(mouse_row);
+            }
 
             var two_finger_row = new SwitchRow(_("Two-Finger Scrolling"),
                 _("Scroll with two fingers anywhere on the touchpad"),
