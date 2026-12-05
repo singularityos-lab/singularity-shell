@@ -11,6 +11,7 @@ namespace Singularity.SidebarPages {
         private uint _refresh_id = 0;
         private uint _devices_id = 0;
         private bool _devices_dirty = true;
+        private string _query = "";
 
         public BluetoothPage(SettingsView view) {
             base(_("Bluetooth"));
@@ -54,6 +55,17 @@ namespace Singularity.SidebarPages {
             group.add_row(power_row);
             add_group(group);
             devices_group = new PreferencesGroup(_("Devices"));
+            var search = new Singularity.Widgets.SearchEntry();
+            search.placeholder_text = _("Search devices...");
+            search.margin_top = 4;
+            search.margin_bottom = 4;
+            search.margin_start = 8;
+            search.margin_end = 8;
+            search.search_changed.connect((entry) => {
+                _query = entry.text.strip().down();
+                queue_devices();
+            });
+            devices_group.add_header_suffix(search);
             add_group(devices_group);
             add_group(new NearbyBluetoothGroup());
         }
@@ -99,7 +111,10 @@ namespace Singularity.SidebarPages {
                 devices_group.add_row(empty);
                 return;
             }
+            bool shown = false;
             foreach (var device in manager.devices) {
+                if (!matches(device)) continue;
+                shown = true;
                 string dev_path = device.path;
                 string? status = device.connected ? _("Connected") :
                     (device.paired ? _("Paired") : null);
@@ -148,6 +163,16 @@ namespace Singularity.SidebarPages {
                 }
                 devices_group.add_row(row);
             }
+            if (!shown) {
+                var none = new ActionRow(_("No Matching Devices"), _("Search by name or address"));
+                none.sensitive = false;
+                devices_group.add_row(none);
+            }
+        }
+
+        private bool matches(BluetoothManager.DeviceInfo device) {
+            if (_query == "") return true;
+            return (device.name ?? "").down().contains(_query) || (device.address ?? "").down().contains(_query);
         }
 
         public override void dispose() {
