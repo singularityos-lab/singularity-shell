@@ -50,8 +50,11 @@ namespace Singularity {
             { 56, "Alt", null, 1.4, ALT }, { 57, "", null, 6.4, 0 },
             { 105, null, "pan-start-symbolic", 1, 0 }, { 108, null, "pan-down-symbolic", 1, 0 },
             { 103, null, "pan-up-symbolic", 1, 0 }, { 106, null, "pan-end-symbolic", 1, 0 },
+            { SPLIT_KEY, null, "view-dual-symbolic", 1.2, 0 },
             { 0, null, "input-keyboard-symbolic", 1.2, 0 }
         };
+        private const uint SPLIT_KEY = 0x10000;
+        private const double SPACE_WIDTH = 6.4;
 
         private uint latched = 0;
         private uint locked = 0;
@@ -70,6 +73,12 @@ namespace Singularity {
         private Label preview_before;
         private Label preview_after;
         private Gee.ArrayList<Gee.ArrayList<Button>> key_rows = new Gee.ArrayList<Gee.ArrayList<Button>>();
+        private Gee.ArrayList<Box> row_boxes = new Gee.ArrayList<Box>();
+        private Gee.ArrayList<Widget> split_gaps = new Gee.ArrayList<Widget>();
+        private Button? space_key = null;
+        private Button? split_space_key = null;
+        private Button? split_toggle = null;
+        private bool split_mode = false;
         private Button? highlighted = null;
         private Widget? swipe_area = null;
         private DrawingArea? swipe_trail = null;
@@ -176,11 +185,17 @@ namespace Singularity {
                 attach_swipe_dismiss(rows);
             } else {
                 rows.append(suggestion_bar);
-                rows.append(build_row(ROW_NUMBERS));
-                rows.append(build_row(ROW_TOP));
-                rows.append(build_row(ROW_HOME));
-                rows.append(build_row(ROW_BOTTOM));
-                rows.append(build_row(ROW_SPACE));
+                rows.append(build_row(ROW_NUMBERS, 8));
+                rows.append(build_row(ROW_TOP, 6));
+                rows.append(build_row(ROW_HOME, 6));
+                rows.append(build_row(ROW_BOTTOM, 6));
+                rows.append(build_row(ROW_SPACE, 4));
+                if (settings.settings_schema.has_key("osk-split")) {
+                    set_split(settings.get_boolean("osk-split"));
+                    settings.changed["osk-split"].connect(() => set_split(settings.get_boolean("osk-split")));
+                } else {
+                    set_split(false);
+                }
             }
             set_child(compact_screen() ? rows : attach_swipe_typing(rows));
 
@@ -733,12 +748,29 @@ namespace Singularity {
             refresh();
         }
 
-        private Box build_row(Key[] keys) {
+        private Box build_row(Key[] keys, int split_at) {
             var row = new Box(Orientation.HORIZONTAL, 6);
             row.halign = Align.CENTER;
+            row_boxes.add(row);
             var buttons = new Gee.ArrayList<Button>();
             key_rows.add(buttons);
-            foreach (var key in keys) {
+            for (int i = 0; i < keys.length; i++) {
+                var key = keys[i];
+                if (i == split_at) {
+                    var gap = new Box(Orientation.HORIZONTAL, 6);
+                    gap.hexpand = true;
+                    split_gaps.add(gap);
+                    row.append(gap);
+                    if (keys[i - 1].code == 57) {
+                        split_space_key = space_button(buttons);
+                        row.append(split_space_key);
+                    }
+                }
+                if (key.code == 57) {
+                    space_key = space_button(buttons);
+                    row.append(space_key);
+                    continue;
+                }
                 var button = new Button();
                 button.add_css_class("osk-key");
                 button.focus_on_click = false;
@@ -765,6 +797,16 @@ namespace Singularity {
                     button.clicked.connect(() => toggle_modifier(modifier));
                 } else if (code == 0) {
                     button.clicked.connect(dismiss);
+                } else if (code == SPLIT_KEY) {
+                    split_toggle = button;
+                    button.tooltip_text = _("Split Keyboard");
+                    button.clicked.connect(() => {
+                        if (settings.settings_schema.has_key("osk-split")) {
+                            settings.set_boolean("osk-split", !split_mode);
+                        } else {
+                            set_split(!split_mode);
+                        }
+                    });
                 } else if (code == 28) {
                     button.clicked.connect(() => {
                         if (remote) remote_done(true);
@@ -783,6 +825,33 @@ namespace Singularity {
                 row.append(button);
             }
             return row;
+        }
+
+        private Button space_button(Gee.ArrayList<Button> buttons) {
+            var button = new Button();
+            button.add_css_class("osk-key");
+            button.add_css_class("osk-key-special");
+            button.focus_on_click = false;
+            button.can_focus = false;
+            button.set_size_request((int) (54 * SPACE_WIDTH), 48);
+            button.set_data<uint>("code", 57);
+            button.set_data<uint>("width", (uint) Math.round(SPACE_WIDTH * 10));
+            button.label = "";
+            button.clicked.connect(() => press(57));
+            buttons.add(button);
+            return button;
+        }
+
+        private void set_split(bool value) {
+            split_mode = value;
+            uint space = (uint) Math.round((split_mode ? SPACE_WIDTH / 2 : SPACE_WIDTH) * 10);
+            if (space_key != null) space_key.set_data<uint>("width", space);
+            if (split_space_key != null) split_space_key.set_data<uint>("width", space);
+            if (split_toggle != null) {
+                if (split_mode) split_toggle.add_css_class("locked");
+                else split_toggle.remove_css_class("locked");
+            }
+            resize_keys();
         }
 
         private void toggle_modifier(uint modifier) {
@@ -861,10 +930,18 @@ namespace Singularity {
 
         private void resize_keys() {
             double scale = remote ? REMOTE_SCALE : 1.0;
+            bool divided = split_mode && !remote;
+            if (!row_boxes.is_empty) rows_box.halign = divided ? Align.FILL : Align.CENTER;
+            foreach (var row in row_boxes) row.halign = divided ? Align.FILL : Align.CENTER;
+            foreach (var gap in split_gaps) gap.visible = divided;
             foreach (var buttons in key_rows) {
                 foreach (var button in buttons) {
-                    button.visible = !(remote && remote_hidden(button.get_data<uint>("code")));
-                    button.set_size_request((int) (5.4 * button.get_data<uint>("width") * scale), (int) (48 * scale));
+                    uint code = button.get_data<uint>("code");
+                    bool hidden = remote && (remote_hidden(code) || code == SPLIT_KEY);
+                    button.visible = !hidden && (button != split_space_key || divided);
+                    uint width = button.get_data<uint>("width");
+                    if (code == 57 && !divided) width = (uint) Math.round(SPACE_WIDTH * 10);
+                    button.set_size_request((int) (5.4 * width * scale), (int) (48 * scale));
                 }
             }
         }
