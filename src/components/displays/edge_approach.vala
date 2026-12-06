@@ -10,6 +10,7 @@ namespace Singularity.Shell {
         public double progress { get; set; default = 0.0; }
         public double burst { get; set; default = 0.0; }
         public string label { get; set; default = ""; }
+        public bool leaving { get; set; default = false; }
 
         construct {
             add_css_class("edge-approach");
@@ -42,7 +43,9 @@ namespace Singularity.Shell {
             cr.translate(ex, ey);
             cr.rotate(Math.atan2(ny, nx));
             double radius, center;
-            bubble_size(burst > 0 ? 1.0 : progress, out radius, out center);
+            double size = burst > 0 ? 1.0 : progress;
+            if (leaving) leaving_size(size, out radius, out center);
+            else bubble_size(size, out radius, out center);
             if (burst > 0) {
                 draw_burst(cr, accent, radius, center, length);
             } else {
@@ -72,6 +75,15 @@ namespace Singularity.Shell {
             double eased = 1 - Math.pow(1 - level.clamp(0, 1), 3);
             radius = 12 + 44 * eased;
             center = -radius * 0.45 + radius * 1.5 * eased;
+        }
+
+        private const double NEAR_SHARE = 0.4;
+
+        private static void leaving_size(double level, out double radius, out double center) {
+            double near = (level / NEAR_SHARE).clamp(0, 1);
+            double push = ((level - NEAR_SHARE) / (1 - NEAR_SHARE)).clamp(0, 1);
+            radius = 10 + 40 * near + 6 * push;
+            center = -radius * 0.3 - radius * 0.55 * push;
         }
 
         private static void bubble_path(Cairo.Context cr, double radius, double center) {
@@ -219,15 +231,15 @@ namespace Singularity.Shell {
                 }
             });
             Singularity.NearbyClient.get_default().edge_pressing.connect((id, name, output, side, position, progress) => {
-                show(monitor_named(output), side, name, position, progress);
+                show(monitor_named(output), side, name, position, progress, true);
             });
         }
 
         public void approach(string screen, string side, double position, double progress) {
-            show(InputSides.monitor_at(side), side, screen, position, progress);
+            show(InputSides.monitor_at(side), side, screen, position, progress, false);
         }
 
-        private void show(Gdk.Monitor? monitor, string side, string screen, double position, double progress) {
+        private void show(Gdk.Monitor? monitor, string side, string screen, double position, double progress, bool leaving) {
             if (!(side in InputSides.ALL)) return;
             if (progress <= 0) {
                 fade_out(false);
@@ -238,6 +250,7 @@ namespace Singularity.Shell {
             animation?.reset();
             animation = null;
             win.glow.label = screen;
+            win.glow.leaving = leaving;
             win.glow.position = position;
             win.glow.burst = 0;
             if (progress >= 1) {
@@ -246,12 +259,12 @@ namespace Singularity.Shell {
                 return;
             }
             win.glow.progress = progress;
-            watch_idle();
+            watch_idle(leaving ? 5000 : 700);
         }
 
-        private void watch_idle() {
+        private void watch_idle(uint ms) {
             if (idle_id != 0) Source.remove(idle_id);
-            idle_id = Timeout.add(700, () => {
+            idle_id = Timeout.add(ms, () => {
                 idle_id = 0;
                 fade_out(false);
                 return Source.REMOVE;
