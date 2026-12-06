@@ -14,6 +14,11 @@ namespace Singularity.SidebarPages {
         private EntryRow code_row;
         private Label status;
         private PreferencesGroup screens_group;
+        private PreferencesGroup browser_group;
+        private Button browser_button;
+        private ActionRow address_row;
+        private ActionRow browser_code_row;
+        private Label browser_status;
         private PreferencesGroup device_group;
         private Button add_button;
         private SelectionRow form_row;
@@ -65,6 +70,26 @@ namespace Singularity.SidebarPages {
             add_button.clicked.connect(() => start_pairing.begin());
             screens_group.add_header_suffix(add_button);
             add_group(screens_group);
+
+            browser_group = new PreferencesGroup(_("Show in a Browser"),
+                _("A browser on this network shows this computer's screen. Open the address there and type the code."));
+            browser_button = new Button.with_label(_("Show…"));
+            browser_button.valign = Align.CENTER;
+            browser_button.clicked.connect(() => toggle_browser.begin());
+            browser_group.add_header_suffix(browser_button);
+            address_row = new ActionRow("", _("Address"), "web-browser-symbolic");
+            var copy_address = new Button.from_icon_name("edit-copy-symbolic");
+            copy_address.add_css_class("flat");
+            copy_address.valign = Align.CENTER;
+            copy_address.tooltip_text = _("Copy");
+            copy_address.clicked.connect(() => get_clipboard().set_text(address_row.title));
+            address_row.add_suffix(copy_address);
+            browser_group.add_row(address_row);
+            browser_code_row = new ActionRow("", _("Code"), "dialog-password-symbolic");
+            browser_group.add_row(browser_code_row);
+            browser_status = status_label();
+            browser_group.add_row(browser_status);
+            add_group(browser_group);
 
             device_group = new PreferencesGroup(_("This Computer"));
             string[] form_labels = { _("Laptop"), _("Desktop"), _("TV"), _("Core without a screen") };
@@ -137,6 +162,7 @@ namespace Singularity.SidebarPages {
             add_group(restore_group);
 
             add_search_action(_("Pair a Screen"), _("Sinty Core, screen, TV, monitor, thin client, stream, desktop"), () => start_pairing.begin());
+            add_search_action(_("Show in a Browser"), _("Sinty Core, screen, browser, web, share, show, cast, mirror"), () => toggle_browser.begin());
             add_search_action(_("Back Up Screens"), _("Sinty Core, screen, backup, restore, recovery code"), () => back_up.begin(save));
 
             changed_id = client.changed.connect(() => sync());
@@ -202,6 +228,13 @@ namespace Singularity.SidebarPages {
             }
             if (client.screens.size == 0) screens_group.add_row(new ActionRow(_("No screens yet"), "", "video-display-symbolic"));
 
+            bool shown = client.browser_code != "";
+            browser_button.label = shown ? _("Stop") : _("Show…");
+            address_row.visible = shown;
+            browser_code_row.visible = shown;
+            address_row.title = client.browser_address;
+            browser_code_row.title = spaced_code(client.browser_code);
+
             int f = index_of(FORMS, client.form);
             form_row.visible = f >= 0;
             if (f >= 0) form_row.selected_index = f;
@@ -223,6 +256,27 @@ namespace Singularity.SidebarPages {
             }
             lost_row.visible = client.identity == "replaced";
             syncing = false;
+        }
+
+        private static string spaced_code(string code) {
+            return code.length == 6 ? "%s %s".printf(code.substring(0, 3), code.substring(3)) : code;
+        }
+
+        private async void toggle_browser() {
+            browser_status.visible = false;
+            browser_button.sensitive = false;
+            try {
+                if (client.browser_code != "") {
+                    yield client.stop_browser();
+                } else {
+                    string address, code;
+                    yield client.show_in_browser(out address, out code);
+                }
+            } catch (CoreError e) {
+                browser_status.label = e.message;
+                browser_status.visible = true;
+            }
+            browser_button.sensitive = true;
         }
 
         private void show_error(string message) {

@@ -34,6 +34,8 @@ namespace Singularity.SintyCore {
         public string form { get; private set; default = ""; }
         public string core_name { get; private set; default = ""; }
         public string identity { get; private set; default = ""; }
+        public string browser_address { get; private set; default = ""; }
+        public string browser_code { get; private set; default = ""; }
 
         public signal void changed();
         public signal void pairing_request(string screen);
@@ -70,6 +72,9 @@ namespace Singularity.SintyCore {
                 case "dev.sinty.Core1.Error.NotSupported": return new CoreError.NOT_SUPPORTED(_("This computer cannot do this."));
                 case "dev.sinty.Core1.Error.WrongCode": return new CoreError.WRONG_CODE(_("The recovery code is not correct."));
                 case "dev.sinty.Core1.Error.NotABackup": return new CoreError.NOT_A_BACKUP(_("This file is not a backup of a computer's screens."));
+                case "dev.sinty.Core1.Error.NoEncoder": return new CoreError.NOT_SUPPORTED(_("This computer has no video encoder a browser can play."));
+                case "dev.sinty.Core1.Error.NoDesktop": return new CoreError.NOT_SUPPORTED(_("No one is signed in on this computer's desktop."));
+                case "dev.sinty.Core1.Error.NoNetwork": return new CoreError.NO_LINK(_("This computer is not on a network a browser can reach."));
             }
             return new CoreError.FAILED(e.message);
         }
@@ -118,6 +123,8 @@ namespace Singularity.SintyCore {
             form = lookup_string(props, "Form");
             core_name = lookup_string(props, "Name");
             identity = lookup_string(props, "Identity");
+            browser_address = lookup_string(props, "BrowserAddress");
+            browser_code = lookup_string(props, "BrowserCode");
             screens.clear();
             var list = props.lookup_value("Screens", new VariantType("a(ssb)"));
             if (list != null) {
@@ -204,6 +211,16 @@ namespace Singularity.SintyCore {
 
         public async void change_form(string form) throws CoreError {
             yield call("SetForm", new Variant("(s)", form), "()");
+        }
+
+        public async void show_in_browser(out string address, out string code) throws CoreError {
+            var v = yield call("ShowInBrowser", null, "(ss)");
+            address = v.get_child_value(0).get_string();
+            code = v.get_child_value(1).get_string();
+        }
+
+        public async void stop_browser() throws CoreError {
+            yield call("StopBrowser", null, "()");
         }
 
         public async void direct_network(out string ssid, out string passphrase) throws CoreError {
