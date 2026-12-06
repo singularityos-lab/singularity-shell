@@ -153,10 +153,12 @@ namespace Singularity.Shell {
         private const int THICKNESS = 220;
         public EdgeGlow glow;
         public string side { get; private set; }
+        public Gdk.Monitor monitor { get; private set; }
 
         public EdgeApproachWindow(Gtk.Application app, Gdk.Monitor monitor, string side) {
             Object(application: app);
             this.side = side;
+            this.monitor = monitor;
             GtkLayerShell.init_for_window(this);
             GtkLayerShell.set_namespace(this, "singularity-edge-approach");
             GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
@@ -216,16 +218,23 @@ namespace Singularity.Shell {
                     debug("edge approach: %s", e.message);
                 }
             });
+            Singularity.NearbyClient.get_default().edge_pressing.connect((id, name, output, side, position, progress) => {
+                show(monitor_named(output), side, name, position, progress);
+            });
         }
 
         public void approach(string screen, string side, double position, double progress) {
+            show(InputSides.monitor_at(side), side, screen, position, progress);
+        }
+
+        private void show(Gdk.Monitor? monitor, string side, string screen, double position, double progress) {
             if (!(side in InputSides.ALL)) return;
             if (progress <= 0) {
                 fade_out(false);
                 return;
             }
-            var win = ensure(side);
-            if (win == null) return;
+            if (monitor == null) return;
+            var win = ensure(monitor, side);
             animation?.reset();
             animation = null;
             win.glow.label = screen;
@@ -249,11 +258,20 @@ namespace Singularity.Shell {
             });
         }
 
-        private EdgeApproachWindow? ensure(string side) {
-            if (window != null && window.side == side) return window;
+        private static Gdk.Monitor? monitor_named(string connector) {
+            var display = Gdk.Display.get_default();
+            if (display == null) return null;
+            var list = display.get_monitors();
+            for (uint i = 0; i < list.get_n_items(); i++) {
+                var m = (Gdk.Monitor) list.get_item(i);
+                if (m.get_connector() == connector) return m;
+            }
+            return null;
+        }
+
+        private EdgeApproachWindow ensure(Gdk.Monitor monitor, string side) {
+            if (window != null && window.side == side && window.monitor == monitor) return window;
             close_window();
-            var monitor = InputSides.monitor_at(side);
-            if (monitor == null) return null;
             window = new EdgeApproachWindow(app, monitor, side);
             window.present();
             return window;
