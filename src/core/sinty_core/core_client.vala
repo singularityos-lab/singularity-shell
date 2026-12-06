@@ -6,6 +6,11 @@ namespace Singularity.SintyCore {
         public bool connected;
     }
 
+    public class Renderer : Object {
+        public string location;
+        public string name;
+    }
+
     public errordomain CoreError {
         NOT_ALLOWED,
         NOT_PAIRING,
@@ -36,10 +41,14 @@ namespace Singularity.SintyCore {
         public string identity { get; private set; default = ""; }
         public string browser_address { get; private set; default = ""; }
         public string browser_code { get; private set; default = ""; }
+        public Gee.ArrayList<Renderer> renderers = new Gee.ArrayList<Renderer>();
+        public bool searching { get; private set; }
+        public string renderer_showing { get; private set; default = ""; }
 
         public signal void changed();
         public signal void pairing_request(string screen);
         public signal void pairing_finished(string screen, string result);
+        public signal void renderer_failed(string reason);
 
         public static Client get_default() {
             if (instance == null) instance = new Client();
@@ -72,9 +81,10 @@ namespace Singularity.SintyCore {
                 case "dev.sinty.Core1.Error.NotSupported": return new CoreError.NOT_SUPPORTED(_("This computer cannot do this."));
                 case "dev.sinty.Core1.Error.WrongCode": return new CoreError.WRONG_CODE(_("The recovery code is not correct."));
                 case "dev.sinty.Core1.Error.NotABackup": return new CoreError.NOT_A_BACKUP(_("This file is not a backup of a computer's screens."));
-                case "dev.sinty.Core1.Error.NoEncoder": return new CoreError.NOT_SUPPORTED(_("This computer has no video encoder a browser can play."));
+                case "dev.sinty.Core1.Error.NoEncoder": return new CoreError.NOT_SUPPORTED(_("This computer has no video encoder other devices can play."));
                 case "dev.sinty.Core1.Error.NoDesktop": return new CoreError.NOT_SUPPORTED(_("No one is signed in on this computer's desktop."));
                 case "dev.sinty.Core1.Error.NoNetwork": return new CoreError.NO_LINK(_("This computer is not on a network a browser can reach."));
+                case "dev.sinty.Core1.Error.NotFound": return new CoreError.NO_LINK(_("This device is no longer on the network."));
             }
             return new CoreError.FAILED(e.message);
         }
@@ -101,6 +111,9 @@ namespace Singularity.SintyCore {
                 case "PairingFinished":
                     pairing_finished(args.get_child_value(0).get_string(), args.get_child_value(1).get_string());
                     break;
+                case "RendererFailed":
+                    renderer_failed(args.get_child_value(0).get_string());
+                    break;
             }
         }
 
@@ -125,6 +138,20 @@ namespace Singularity.SintyCore {
             identity = lookup_string(props, "Identity");
             browser_address = lookup_string(props, "BrowserAddress");
             browser_code = lookup_string(props, "BrowserCode");
+            searching = lookup_bool(props, "Searching");
+            renderer_showing = lookup_string(props, "RendererShowing");
+            renderers.clear();
+            var found = props.lookup_value("Renderers", new VariantType("a(ss)"));
+            if (found != null) {
+                var each = found.iterator();
+                string location, label;
+                while (each.next("(ss)", out location, out label)) {
+                    var r = new Renderer();
+                    r.location = location;
+                    r.name = label;
+                    renderers.add(r);
+                }
+            }
             screens.clear();
             var list = props.lookup_value("Screens", new VariantType("a(ssb)"));
             if (list != null) {
@@ -221,6 +248,18 @@ namespace Singularity.SintyCore {
 
         public async void stop_browser() throws CoreError {
             yield call("StopBrowser", null, "()");
+        }
+
+        public async void find_renderers() throws CoreError {
+            yield call("FindRenderers", null, "()");
+        }
+
+        public async void show_on_renderer(string location) throws CoreError {
+            yield call("ShowOnRenderer", new Variant("(s)", location), "()");
+        }
+
+        public async void stop_renderer() throws CoreError {
+            yield call("StopRenderer", null, "()");
         }
 
         public async void direct_network(out string ssid, out string passphrase) throws CoreError {

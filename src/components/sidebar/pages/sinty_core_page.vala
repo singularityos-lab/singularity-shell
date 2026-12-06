@@ -19,6 +19,12 @@ namespace Singularity.SidebarPages {
         private ActionRow address_row;
         private ActionRow browser_code_row;
         private Label browser_status;
+        private PreferencesGroup tv_group;
+        private Button search_button;
+        private Label tv_status;
+        private string asked_location = "";
+        private bool searched = false;
+        private ulong failed_id = 0;
         private PreferencesGroup device_group;
         private Button add_button;
         private SelectionRow form_row;
@@ -90,6 +96,15 @@ namespace Singularity.SidebarPages {
             browser_status = status_label();
             browser_group.add_row(browser_status);
             add_group(browser_group);
+
+            tv_group = new PreferencesGroup(_("Show on a TV"),
+                _("TVs and media players on this network that can show this computer's screen."));
+            search_button = new Button.with_label(_("Search"));
+            search_button.valign = Align.CENTER;
+            search_button.clicked.connect(() => find_renderers.begin());
+            tv_group.add_header_suffix(search_button);
+            tv_status = status_label();
+            add_group(tv_group);
 
             device_group = new PreferencesGroup(_("This Computer"));
             string[] form_labels = { _("Laptop"), _("Desktop"), _("TV"), _("Core without a screen") };
@@ -163,6 +178,7 @@ namespace Singularity.SidebarPages {
 
             add_search_action(_("Pair a Screen"), _("Sinty Core, screen, TV, monitor, thin client, stream, desktop"), () => start_pairing.begin());
             add_search_action(_("Show in a Browser"), _("Sinty Core, screen, browser, web, share, show, cast, mirror"), () => toggle_browser.begin());
+            add_search_action(_("Show on a TV"), _("Sinty Core, screen, TV, DLNA, UPnP, media player, cast, mirror, show"), () => find_renderers.begin());
             add_search_action(_("Back Up Screens"), _("Sinty Core, screen, backup, restore, recovery code"), () => back_up.begin(save));
 
             changed_id = client.changed.connect(() => sync());
@@ -173,12 +189,19 @@ namespace Singularity.SidebarPages {
                 code_row.grab_focus();
             });
             finished_id = client.pairing_finished.connect((screen, result) => finished(screen, result));
+            failed_id = client.renderer_failed.connect((reason) => {
+                asked_location = "";
+                tv_status.label = _("The TV did not start showing the screen: %s").printf(reason);
+                tv_status.visible = true;
+                sync();
+            });
             destroy.connect(() => {
                 client.disconnect(changed_id);
                 client.disconnect(request_id);
                 client.disconnect(finished_id);
+                client.disconnect(failed_id);
             });
-            map.connect(() => client.start.begin());
+            map.connect(() => started.begin());
             sync();
         }
 
@@ -228,6 +251,8 @@ namespace Singularity.SidebarPages {
             }
             if (client.screens.size == 0) screens_group.add_row(new ActionRow(_("No screens yet"), "", "video-display-symbolic"));
 
+            sync_renderers();
+
             bool shown = client.browser_code != "";
             browser_button.label = shown ? _("Stop") : _("Show…");
             address_row.visible = shown;
@@ -256,6 +281,65 @@ namespace Singularity.SidebarPages {
             }
             lost_row.visible = client.identity == "replaced";
             syncing = false;
+        }
+
+        private void sync_renderers() {
+            search_button.sensitive = !client.searching;
+            search_button.label = client.searching ? _("Searching…") : _("Search");
+            if (client.renderer_showing != "") asked_location = "";
+            tv_group.clear();
+            foreach (var r in client.renderers) {
+                bool showing = r.location == client.renderer_showing;
+                bool starting = r.location == asked_location;
+                string state = showing ? _("Showing the screen") : (starting ? _("Starting…") : "");
+                var row = new ActionRow(r.name, state, "video-display-symbolic");
+                var button = row_button(showing || starting ? _("Stop") : _("Show"), false);
+                string location = r.location;
+                button.clicked.connect(() => toggle_renderer.begin(location));
+                row.add_suffix(button);
+                tv_group.add_row(row);
+            }
+            if (client.renderers.size == 0) {
+                string empty = client.searching ? _("Looking for TVs…") : _("No TVs found");
+                tv_group.add_row(new ActionRow(empty, "", "video-display-symbolic"));
+            }
+            tv_group.add_row(tv_status);
+        }
+
+        private async void started() {
+            yield client.start();
+            if (searched) return;
+            searched = true;
+            yield find_renderers();
+        }
+
+        private async void find_renderers() {
+            tv_status.visible = false;
+            try {
+                yield client.find_renderers();
+            } catch (CoreError e) {
+                tv_status.label = e.message;
+                tv_status.visible = true;
+            }
+        }
+
+        private async void toggle_renderer(string location) {
+            tv_status.visible = false;
+            try {
+                if (location == client.renderer_showing || location == asked_location) {
+                    asked_location = "";
+                    yield client.stop_renderer();
+                } else {
+                    asked_location = location;
+                    sync();
+                    yield client.show_on_renderer(location);
+                }
+            } catch (CoreError e) {
+                asked_location = "";
+                tv_status.label = e.message;
+                tv_status.visible = true;
+            }
+            sync();
         }
 
         private static string spaced_code(string code) {
