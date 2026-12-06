@@ -82,6 +82,12 @@ namespace Singularity.SidebarPages {
             sw_group.add_row(create_info_row("Singularity Desktop", SingularityApp.VERSION));
             sw_group.add_row(create_info_row("Windowing System", "Wayland"));
             sw_group.add_row(create_info_row("Kernel Version", get_kernel_version()));
+            var kernel_base = HardwareInfo.kernel_base();
+            if (kernel_base != null)
+                sw_group.add_row(create_info_row("Kernel Base", kernel_base));
+            var linux_compatibility = HardwareInfo.linux_compatibility();
+            if (linux_compatibility != null)
+                sw_group.add_row(create_info_row("Linux Compatibility", linux_compatibility));
             software_page.add_group(sw_group);
             if (BootChainGroup.available()) software_page.add_group(new BootChainGroup());
 
@@ -253,6 +259,12 @@ namespace Singularity.SidebarPages {
                     sb.append_printf("- OS build: %s\n", runtime_identity.build_id);
             }
             sb.append_printf("- Kernel: %s\n", get_kernel_version());
+            var base_release = HardwareInfo.kernel_base();
+            if (base_release != null)
+                sb.append_printf("- Kernel base: %s\n", base_release);
+            var compatibility = HardwareInfo.linux_compatibility();
+            if (compatibility != null)
+                sb.append_printf("- Linux compatibility: %s\n", compatibility);
             sb.append_printf("- Graphics: %s\n", get_graphics_info());
             sb.append_printf("- Processor: %s\n", get_processor_info());
             sb.append_printf("- Memory: %s\n\n", get_memory_info());
