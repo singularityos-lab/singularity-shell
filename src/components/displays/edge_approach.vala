@@ -4,8 +4,6 @@ namespace Singularity.Shell {
 
     private class EdgeGlow : Gtk.Widget {
         private const double REACH = 150.0;
-        private const double SPAN_MIN = 70.0;
-        private const double SPAN_MAX = 240.0;
 
         public string side { get; set; default = "left"; }
         public double position { get; set; default = 0.5; }
@@ -31,44 +29,26 @@ namespace Singularity.Shell {
 
             var accent = get_color();
             double along = position.clamp(0, 1) * length;
-            double span = SPAN_MIN + (SPAN_MAX - SPAN_MIN) * level + burst * length * 0.35;
-            double depth = 10 + (REACH - 10) * level;
-            double fade = burst > 0 ? 1.0 - burst * 0.85 : 1.0;
-
             var cr = snapshot.append_cairo(Graphene.Rect().init(0, 0, (float) w, (float) h));
-            double ex = 0, ey = 0, nx = 0, ny = 0, ax = 0, ay = 0;
+            double ex = 0, ey = 0, nx = 0, ny = 0;
             switch (side) {
-                case "right": ex = w; ey = along; nx = -1; ny = 0; ax = 0; ay = 1; break;
-                case "top": ex = along; ey = 0; nx = 0; ny = 1; ax = 1; ay = 0; break;
-                case "bottom": ex = along; ey = h; nx = 0; ny = -1; ax = 1; ay = 0; break;
-                default: ex = 0; ey = along; nx = 1; ny = 0; ax = 0; ay = 1; break;
+                case "right": ex = w; ey = along; nx = -1; ny = 0; break;
+                case "top": ex = along; ey = 0; nx = 0; ny = 1; break;
+                case "bottom": ex = along; ey = h; nx = 0; ny = -1; break;
+                default: ex = 0; ey = along; nx = 1; ny = 0; break;
             }
 
             cr.save();
             cr.translate(ex, ey);
-            double angle = Math.atan2(ny, nx);
-            cr.rotate(angle);
-            cr.scale(depth, span / 2);
-            var glow = new Cairo.Pattern.radial(0, 0, 0, 0, 0, 1);
-            glow.add_color_stop_rgba(0, accent.red, accent.green, accent.blue, 0.85 * fade);
-            glow.add_color_stop_rgba(0.45, accent.red, accent.green, accent.blue, 0.38 * fade);
-            glow.add_color_stop_rgba(1, accent.red, accent.green, accent.blue, 0);
-            cr.set_source(glow);
-            cr.arc(0, 0, 1, -Math.PI / 2, Math.PI / 2);
-            cr.close_path();
-            cr.fill();
+            cr.rotate(Math.atan2(ny, nx));
+            double radius, center;
+            bubble_size(burst > 0 ? 1.0 : progress, out radius, out center);
+            if (burst > 0) {
+                draw_burst(cr, accent, radius, center, length);
+            } else {
+                draw_bubble(cr, accent, radius, center);
+            }
             cr.restore();
-
-            double line = span * 0.5;
-            var rim = new Cairo.Pattern.linear(ex - ax * line, ey - ay * line, ex + ax * line, ey + ay * line);
-            rim.add_color_stop_rgba(0, 1, 1, 1, 0);
-            rim.add_color_stop_rgba(0.5, 1, 1, 1, 0.9 * fade);
-            rim.add_color_stop_rgba(1, 1, 1, 1, 0);
-            cr.set_source(rim);
-            cr.set_line_width(3);
-            cr.move_to(ex - ax * line, ey - ay * line);
-            cr.line_to(ex + ax * line, ey + ay * line);
-            cr.stroke();
 
             if (label == "" || progress < 0.25 || burst > 0) return;
             var layout = create_pango_layout(label);
@@ -76,7 +56,7 @@ namespace Singularity.Shell {
             layout.get_pixel_size(out tw, out th);
             double pad_x = 12, pad_y = 6;
             double pw = tw + pad_x * 2, ph = th + pad_y * 2;
-            double offset = depth * 0.55 + 18 + (vertical_edge() ? pw / 2 : ph / 2);
+            double offset = center + radius + 24 + (vertical_edge() ? pw / 2 : ph / 2);
             double cx = (ex + nx * offset).clamp(pw / 2 + 8, w - pw / 2 - 8);
             double cy = (ey + ny * offset).clamp(ph / 2 + 8, h - ph / 2 - 8);
             double alpha = ((progress - 0.25) / 0.25).clamp(0, 1);
@@ -86,6 +66,77 @@ namespace Singularity.Shell {
             cr.set_source_rgba(1, 1, 1, alpha);
             cr.move_to(cx - tw / 2.0, cy - th / 2.0);
             Pango.cairo_show_layout(cr, layout);
+        }
+
+        private static void bubble_size(double level, out double radius, out double center) {
+            double eased = 1 - Math.pow(1 - level.clamp(0, 1), 3);
+            radius = 12 + 44 * eased;
+            center = -radius * 0.45 + radius * 1.5 * eased;
+        }
+
+        private static void bubble_path(Cairo.Context cr, double radius, double center) {
+            cr.new_path();
+            if (center < radius * 0.35) {
+                cr.arc(center, 0, radius, 0, 2 * Math.PI);
+                cr.close_path();
+                return;
+            }
+            double turn = 40 * Math.PI / 180;
+            double lip = radius * 0.8;
+            double px = center - radius * Math.cos(turn);
+            double py = radius * Math.sin(turn);
+            double pull = px * 0.35;
+            cr.move_to(-2, -lip);
+            cr.line_to(0, -lip);
+            cr.curve_to(px * 0.45, -lip, px - 0.82 * pull, -py + 0.57 * pull, px, -py);
+            cr.arc(center, 0, radius, Math.PI + turn, 3 * Math.PI - turn);
+            cr.curve_to(px - 0.82 * pull, py - 0.57 * pull, px * 0.45, lip, 0, lip);
+            cr.line_to(-2, lip);
+            cr.close_path();
+        }
+
+        private void draw_bubble(Cairo.Context cr, Gdk.RGBA accent, double radius, double center) {
+            var halo = new Cairo.Pattern.radial(center, 0, radius * 0.6, center, 0, radius * 1.7);
+            halo.add_color_stop_rgba(0, accent.red, accent.green, accent.blue, 0.28);
+            halo.add_color_stop_rgba(1, accent.red, accent.green, accent.blue, 0);
+            cr.set_source(halo);
+            cr.arc(center, 0, radius * 1.7, 0, 2 * Math.PI);
+            cr.fill();
+
+            bubble_path(cr, radius, center);
+            cr.set_source_rgba(0.81, 0.89, 1, 0.07);
+            cr.fill_preserve();
+            var sheen = new Cairo.Pattern.radial(center, 0, radius * 0.62, center, 0, radius);
+            sheen.add_color_stop_rgba(0, 0.74, 0.85, 1, 0);
+            sheen.add_color_stop_rgba(1, 0.74, 0.85, 1, 0.35);
+            cr.set_source(sheen);
+            cr.fill_preserve();
+            cr.set_source_rgba(1, 1, 1, 0.75);
+            cr.set_line_width(1.5);
+            cr.stroke();
+        }
+
+        private void draw_burst(Cairo.Context cr, Gdk.RGBA accent, double radius, double center, double length) {
+            double fade = 1.0 - burst;
+            double ring = radius * (1 + burst * 1.4);
+            cr.set_source_rgba(0.61, 0.78, 1, 0.9 * fade);
+            cr.set_line_width(5 * fade + 0.5);
+            cr.arc(center, 0, ring, 0, 2 * Math.PI);
+            cr.stroke();
+
+            double span = REACH * 0.8 + burst * length * 0.35;
+            double depth = REACH * (0.6 + burst * 0.4);
+            cr.save();
+            cr.scale(depth, span / 2);
+            var glow = new Cairo.Pattern.radial(0, 0, 0, 0, 0, 1);
+            glow.add_color_stop_rgba(0, 0.81, 0.89, 1, 0.8 * fade);
+            glow.add_color_stop_rgba(0.35, accent.red, accent.green, accent.blue, 0.45 * fade);
+            glow.add_color_stop_rgba(1, accent.red, accent.green, accent.blue, 0);
+            cr.set_source(glow);
+            cr.arc(0, 0, 1, -Math.PI / 2, Math.PI / 2);
+            cr.close_path();
+            cr.fill();
+            cr.restore();
         }
 
         private static void rounded(Cairo.Context cr, double x, double y, double w, double h, double r) {
