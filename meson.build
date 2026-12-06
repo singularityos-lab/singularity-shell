@@ -679,6 +679,7 @@ singularity_core_sources = files(
     'src/core/tiling_manager.vala',
     'src/components/displays/monitor_preview.vala',
     'src/components/displays/edge_approach.vala',
+    'src/components/displays/remote_pointer.vala',
     'src/components/displays/edge_chooser.vala',
     'src/components/displays/move_card.vala',
     'src/components/displays/scale_chooser.vala',

@@ -492,6 +492,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         Singularity.StageManager.get_default().start(this);
         Singularity.NearbyBridge.get_default().start();
         Singularity.Shell.EdgeApproach.get_default(this);
+        Singularity.Shell.RemotePointer.get_default(this);
         Singularity.Shell.EdgeChooser.start(this);
         Singularity.Shell.MoveCard.start(this);
         Singularity.SnapController.get_default().start(this);
