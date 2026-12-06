@@ -2375,6 +2375,8 @@ namespace Singularity {
                 }
             }
 
+            if (is_running) Singularity.ContinueMenu.append(menu, { app_id });
+
             menu.add_separator();
 
             if (is_pinned_app) {

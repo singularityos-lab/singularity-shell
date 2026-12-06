@@ -92,6 +92,7 @@ namespace Singularity {
         private Gdk.Monitor? pinned_monitor = null;
 
         public bool closing { get; private set; default = false; }
+        private Gee.HashSet<WindowPreview> selected_previews = new Gee.HashSet<WindowPreview>();
 
         public signal void shown();
         public signal void hidden();
@@ -494,6 +495,26 @@ namespace Singularity {
             }
         }
 
+        internal void toggle_selected(WindowPreview preview) {
+            if (selected_previews.remove(preview)) {
+                preview.remove_css_class("selected");
+                return;
+            }
+            selected_previews.add(preview);
+            preview.add_css_class("selected");
+        }
+
+        internal WindowPreview[] previews_for(WindowPreview preview) {
+            if (!selected_previews.contains(preview)) return { preview };
+            WindowPreview[] result = {};
+            foreach (var p in selected_previews) result += p;
+            return result;
+        }
+
+        internal void forget_preview(WindowPreview preview) {
+            selected_previews.remove(preview);
+        }
+
         private Gdk.Monitor? target_monitor = null;
 
         private void screen_size(out int screen_w, out int screen_h) {
@@ -612,6 +633,7 @@ namespace Singularity {
                 child = next;
             }
             PreviewCache.get_default().clear();
+            selected_previews.clear();
             viewed_workspace = null;
             viewed_index = -1;
         }
@@ -753,7 +775,7 @@ namespace Singularity {
     }
 
     internal class WindowPreview : Box {
-        private AppSystem.Window win;
+        internal AppSystem.Window win;
         private Picture preview_img;
         private Label title_label;
         private DragSource drag_source;
@@ -771,6 +793,8 @@ namespace Singularity {
 
         private void on_destroy() {
             is_destroyed = true;
+            var root = get_root() as WorkspaceOverview;
+            if (root != null) root.forget_preview(this);
             if (_title_signal_id != 0) {
                 win.disconnect(_title_signal_id);
                 _title_signal_id = 0;
@@ -839,7 +863,17 @@ namespace Singularity {
                     close_preview();
                     return;
                 }
+                if (click.get_current_button() == Gdk.BUTTON_SECONDARY) {
+                    show_menu(x, y);
+                    return;
+                }
                 if (click.get_current_button() != Gdk.BUTTON_PRIMARY) return;
+                var mods = click.get_current_event_state();
+                if ((mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)) != 0) {
+                    var root = get_root() as WorkspaceOverview;
+                    if (root != null) root.toggle_selected(this);
+                    return;
+                }
                 on_preview_clicked(n, x, y);
             });
             add_controller(click);
@@ -849,6 +883,24 @@ namespace Singularity {
             drag_source.prepare.connect(on_drag_prepare);
             drag_source.drag_begin.connect(on_drag_begin);
             add_controller(drag_source);
+        }
+
+        private void show_menu(double x, double y) {
+            var root = get_root() as WorkspaceOverview;
+            WindowPreview[] targets = root != null ? root.previews_for(this) : new WindowPreview[] { this };
+            string[] app_ids = {};
+            foreach (var t in targets) {
+                if (t.win.app_id != null) app_ids += t.win.app_id;
+            }
+            var menu = new Singularity.Widgets.ContextMenu(this);
+            menu.set_pointing_to({ (int) x, (int) y, 1, 1 });
+            bool sent = Singularity.ContinueMenu.append(menu, app_ids);
+            if (sent) menu.add_separator();
+            string close_label = targets.length > 1 ? _("Close %d Windows").printf(targets.length) : _("Close Window");
+            menu.add_item(close_label, "window-close-symbolic", () => {
+                foreach (var t in targets) t.close_preview();
+            });
+            menu.popup();
         }
 
         private void settle_hover(bool hovered) {
