@@ -46,7 +46,7 @@ namespace Singularity.Shell {
             rounded(cr, x, y, pw, ph, ph / 2);
             cr.set_source_rgba(tint.red, tint.green, tint.blue, 0.92 * fade);
             cr.fill();
-            cr.set_source_rgba(0, 0, 0, fade);
+            cr.set_source_rgba(1, 1, 1, fade);
             cr.move_to(x + pad_x, y + pad_y);
             Pango.cairo_show_layout(cr, layout);
         }
@@ -141,19 +141,12 @@ namespace Singularity.Shell {
             animation = null;
             screen = id;
             var g = monitor.get_geometry();
-            win.mark.tint = tint_for(id);
+            win.mark.tint = Singularity.PresenceColors.rgba_for_id(id);
             win.mark.label = label;
             win.mark.fade = 1;
             win.mark.px = gx - g.x;
             win.mark.py = gy - g.y;
             watch_idle();
-        }
-
-        public static Gdk.RGBA tint_for(string id) {
-            double hue = (id.hash() % 360) / 360.0;
-            double r, g, b;
-            Gtk.hsv_to_rgb((float) hue, 0.62f, 0.98f, out r, out g, out b);
-            return { (float) r, (float) g, (float) b, 1 };
         }
 
         private static bool layout_area(out Gdk.Rectangle area) {
