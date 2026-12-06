@@ -791,6 +791,12 @@ namespace Singularity {
             });
             group.add_action(minimize_action);
 
+            var show_on_action = new SimpleAction("show-on-screen", null);
+            show_on_action.activate.connect(() => {
+                new Singularity.Shell.ShowOnDialog(GLib.Application.get_default() as Gtk.Application).present();
+            });
+            group.add_action(show_on_action);
+
             var maximize_action = new SimpleAction("maximize", null);
             maximize_action.activate.connect(() => {
                 if (menu_win != null)
@@ -1232,6 +1238,7 @@ namespace Singularity {
             win_menu.append("Maximize", "dbusmenu.maximize");
             win_menu.append("Snap Left", "dbusmenu.snap-left");
             win_menu.append("Snap Right", "dbusmenu.snap-right");
+            win_menu.append(_("Show on Another Screen…"), "dbusmenu.show-on-screen");
             return win_menu;
         }
 

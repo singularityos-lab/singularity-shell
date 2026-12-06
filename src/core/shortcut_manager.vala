@@ -862,6 +862,8 @@ namespace Singularity {
             menu.append_printf("      <item label=\"%s\"><action name=\"ToggleOmnipresent\" /></item>\n",
                 Markup.escape_text(_("Always on Visible Workspace")));
             menu.append("    </menu>\n");
+            menu.append_printf("    <item label=\"%s\"><action name=\"Execute\"><command>%s show_on_screen</command></action></item>\n",
+                Markup.escape_text(_("Show on Another Screen…")), Markup.escape_text(dbus_shorts));
             menu.append_printf("    <item label=\"%s\"><action name=\"Close\" /></item>\n",
                 Markup.escape_text(_("Close")));
             menu.append("  </menu>\n</openbox_menu>\n");
@@ -1149,6 +1151,7 @@ namespace Singularity {
                     case "switch_windows_next": switch_windows_next(); break;
                     case "switch_windows_prev": switch_windows_prev(); break;
                     case "retile_windows": retile_windows(); break;
+                    case "show_on_screen": show_on_screen(); break;
                     case "lock_screen":    lock_screen(); break;
                     case "power_button": PowerKeyManager.get_default().power_pressed(); break;
                     case "sleep_button": PowerKeyManager.get_default().sleep_pressed(); break;
@@ -1468,6 +1471,11 @@ namespace Singularity {
 
         public void run_command() throws Error {
             run_command_triggered();
+        }
+
+        public void show_on_screen() {
+            var app = GLib.Application.get_default() as Gtk.Application;
+            new Singularity.Shell.ShowOnDialog(app).present();
         }
 
         public void retile_windows() throws Error {
