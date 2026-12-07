@@ -256,6 +256,11 @@ namespace Singularity {
             content_box.append(group);
         }
 
+        public void remove_group(Widget group) {
+            _groups.remove(group);
+            if (group.get_parent() == content_box) content_box.remove(group);
+        }
+
         public Gee.List<Widget> get_groups() {
             return _groups.read_only_view;
         }

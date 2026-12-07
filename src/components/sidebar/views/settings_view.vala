@@ -684,6 +684,10 @@ namespace Singularity {
                         page = new NetworkPage(this, page_name);
                         break;
                     }
+                    if (page_name == Singularity.SidebarPages.PrivacyLogPage.PAGE) {
+                        page = new Singularity.SidebarPages.PrivacyLogPage(this);
+                        break;
+                    }
                     if (page_name.has_prefix("privacy-")) {
                         var category = Singularity.SidebarPages.PrivacyCategory.find(page_name.substring(8));
                         if (category != null) page = new Singularity.SidebarPages.PrivacyCategoryPage(this, category);

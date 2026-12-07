@@ -228,6 +228,18 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         Singularity.PowerKeyManager.get_default();
         Singularity.AccessibilityFeedback.get_default();
         var osd_audio = Singularity.SystemMonitor.get_default().audio;
+        Singularity.AppAudio.get_default().follow_calls(Singularity.SystemMonitor.get_default().call_monitor);
+        Singularity.Privacy.Guard.get_default().revoked.connect((app_id, category, reason) => {
+            if (reason != "unused") return;
+            var guard = Singularity.Privacy.Guard.get_default();
+            var hints = new HashTable<string, Variant>(str_hash, str_equal);
+            Singularity.SystemMonitor.get_default().notifications.notify(_("Privacy"), 0, "preferences-system-privacy-symbolic",
+                _("Permission Removed from %s").printf(guard.label(app_id)),
+                _("%s was not used for 30 days. The app will ask again next time.").printf(
+                    Singularity.SidebarPages.PermissionRows.category_title(category)),
+                {}, hints, -1);
+        });
+        Singularity.Privacy.Guard.get_default().start();
         osd_audio.external_volume_changed.connect(() => {
             Singularity.VolumeOsd.show(osd_audio);
         });

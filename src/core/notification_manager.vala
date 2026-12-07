@@ -55,6 +55,10 @@ namespace Singularity {
                 }
             });
             OneTimeCodeService.get_default().close_requested.connect((nid) => close_notification(nid));
+            schedule_digest();
+            if (ns.available && ns.settings.settings_schema.has_key("digest-times")) {
+                ns.settings.changed["digest-times"].connect(() => schedule_digest());
+            }
         }
 
         private int retention_days() {
@@ -234,6 +238,7 @@ namespace Singularity {
             facts.suppress_sound = hint_bool(hints, "suppress-sound");
             facts.transient = hint_bool(hints, "transient");
             facts.muted = FocusManager.get_default().mute_sounds;
+            facts.thread = NotificationRules.thread_of(summary, hint_string(hints, "x-sinty-thread"));
             if (NotificationRules.is_call(hint_string(hints, "category"))) {
                 facts.repeated_call = note_call(key + "\n" + summary);
             }
@@ -253,6 +258,9 @@ namespace Singularity {
             notif.app_key = key;
             notif.desktop_entry = desktop_entry ?? "";
             notif.silenced = decision.silenced;
+            notif.held = decision.held;
+            notif.quiet_reason = decision.quiet_reason;
+            notif.thread = facts.thread;
             notif.time_sensitive = decision.time_sensitive;
             notif.lock_screen = decision.lock_screen;
             notif.grouping = policy.grouping;
@@ -276,9 +284,75 @@ namespace Singularity {
                 schedule_save();
             }
 
-            if (decision.sound) _sound.play(hints);
+            if (decision.sound && !away_elsewhere(app_settings)) _sound.play(hints);
             new_notification(id, app_name, summary, body, effective_icon, actions);
             return id;
+        }
+
+        private bool away_elsewhere(AppNotificationSettings app_settings) {
+            if (!app_settings.sound_on_active_device()) return false;
+            if (IdleManager.get_default().present) return false;
+            return NearbyClient.get_default().in_use_elsewhere() != null;
+        }
+
+        private uint _digest_id = 0;
+
+        private void schedule_digest() {
+            if (_digest_id != 0) Source.remove(_digest_id);
+            _digest_id = 0;
+            var now = new DateTime.now_local();
+            int64 wait = -1;
+            foreach (string t in AppNotificationSettings.get_default().digest_times()) {
+                int64 s = NotificationDigest.seconds_until(now, t);
+                if (s >= 0 && (wait < 0 || s < wait)) wait = s;
+            }
+            if (wait < 0) return;
+            _digest_id = Timeout.add_seconds((uint) int64.max(wait, 1), () => {
+                _digest_id = 0;
+                announce_digest();
+                schedule_digest();
+                return Source.REMOVE;
+            });
+        }
+
+        [DBus (visible = false)]
+        public Gee.List<Notification> held_notifications() {
+            var list = new Gee.ArrayList<Notification>();
+            foreach (var n in history) {
+                if (n.held) list.add(n);
+            }
+            return list;
+        }
+
+        [DBus (visible = false)]
+        public void announce_digest() {
+            var held = held_notifications();
+            if (held.size == 0) return;
+            var apps = new Gee.ArrayList<string>();
+            foreach (var n in held) {
+                n.held = false;
+                if (!(n.app_name in apps)) apps.add(n.app_name);
+            }
+            history_changed();
+            schedule_save();
+            uint id = next_id++;
+            var digest = new Notification(id, _("Notification Summary"), NotificationDigest.title(held.size),
+                NotificationDigest.body(apps), "preferences-system-notifications-symbolic", {});
+            digest.app_key = "notification-summary";
+            history.prepend(digest);
+            history_changed();
+            if (!FocusManager.get_default().state.active) {
+                var d = new NotificationDecision();
+                _decisions[id] = d;
+                if (!FocusManager.get_default().mute_sounds) _sound.play(new HashTable<string, Variant>(str_hash, str_equal));
+                new_notification(id, digest.app_name, digest.summary, digest.body, digest.icon, {});
+            }
+        }
+
+        [DBus (visible = false)]
+        public void mute_thread(Notification n, bool muted) {
+            if (n.app_key == "" || n.thread == "") return;
+            AppNotificationSettings.get_default().mute_thread(n.app_key, n.thread, muted);
         }
 
         [DBus (visible = false)]

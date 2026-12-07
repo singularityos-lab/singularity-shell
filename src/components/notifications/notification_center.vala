@@ -325,6 +325,36 @@ namespace Singularity {
         private Revealer reply_revealer;
         private Entry reply_entry;
 
+        private static string quiet_label(Notification notif) {
+            switch (notif.quiet_reason) {
+                case "summary": return notif.held ? _("Waiting for the summary") : _("From the summary");
+                case "thread": return _("Conversation muted");
+                case "rules": return _("No matching words");
+                default: return _("Delivered quietly");
+            }
+        }
+
+        private static void thread_menu(Notification notif, Widget anchor, double x, double y) {
+            var store = AppNotificationSettings.get_default();
+            bool muted = store.thread_muted(notif.app_key, notif.thread);
+            var pop = new Popover();
+            pop.has_arrow = false;
+            pop.set_parent(anchor);
+            pop.pointing_to = Gdk.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 };
+            var button = new Button.with_label(muted ? _("Unmute This Conversation") : _("Mute This Conversation"));
+            button.add_css_class("flat");
+            button.clicked.connect(() => {
+                SystemMonitor.get_default().notifications.mute_thread(notif, !muted);
+                pop.popdown();
+            });
+            pop.child = button;
+            pop.closed.connect(() => Idle.add(() => {
+                pop.unparent();
+                return Source.REMOVE;
+            }));
+            pop.popup();
+        }
+
         public NotificationItem(Notification notif, bool card = true) {
             Object(orientation: Orientation.VERTICAL, spacing: 0);
             if (card) add_css_class("notification-item-card");
@@ -396,7 +426,7 @@ namespace Singularity {
             }
 
             if (notif.silenced || notif.time_sensitive) {
-                var tag = new Label(notif.silenced ? _("Delivered quietly") : _("Time-sensitive"));
+                var tag = new Label(notif.silenced ? quiet_label(notif) : _("Time-sensitive"));
                 tag.add_css_class("caption");
                 tag.add_css_class(notif.silenced ? "notification-quiet-tag" : "notification-urgent-tag");
                 tag.halign = Align.START;
@@ -408,6 +438,16 @@ namespace Singularity {
             var open = new GestureClick();
             open.released.connect(() => open_notification(notif));
             content_box.add_controller(open);
+
+            if (notif.thread != "" && notif.app_key != "") {
+                var secondary = new GestureClick();
+                secondary.button = Gdk.BUTTON_SECONDARY;
+                secondary.pressed.connect((n, x, y) => thread_menu(notif, content_box, x, y));
+                content_box.add_controller(secondary);
+                var hold = new GestureLongPress();
+                hold.pressed.connect((x, y) => thread_menu(notif, content_box, x, y));
+                content_box.add_controller(hold);
+            }
 
             if (!notif.restored && notif.actions.length > 0) {
                 var actions_box = new Box(Orientation.HORIZONTAL, 4);

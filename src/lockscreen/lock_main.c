@@ -829,15 +829,22 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int f
     render_all();
 }
 static void kb_enter(void *d, struct wl_keyboard *kb, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {}
-static void kb_leave(void *d, struct wl_keyboard *kb, uint32_t s, struct wl_surface *sf) {}
+static bool super_drawing = false;
+static bool super_held = false;
+static void super_draw_end(bool confirm);
+static void kb_leave(void *d, struct wl_keyboard *kb, uint32_t s, struct wl_surface *sf) {
+    super_draw_end(false);
+}
 static void kb_modifiers(void *d, struct wl_keyboard *kb, uint32_t s,
                          uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp) {
     if (xkb_state) xkb_state_update_mask(xkb_state, dep, lat, lck, 0, 0, grp);
 }
 static void kb_repeat(void *d, struct wl_keyboard *kb, int32_t rate, int32_t delay) {}
 
+static bool super_draw_key(uint32_t key, uint32_t state);
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
                    uint32_t time, uint32_t key, uint32_t state) {
+    if (super_draw_key(key, state)) return;
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
     if (anim_phase == PHASE_LEAVE) return;
     if (!xkb_state) {
@@ -997,6 +1004,41 @@ static void input_release(double x, double y) {
     }
 }
 
+static void super_draw_end(bool confirm) {
+    super_held = false;
+    if (!super_drawing) return;
+    super_drawing = false;
+    if (confirm) {
+        input_release(ptr_x, ptr_y);
+        return;
+    }
+    loginui_pattern_reset(&pattern);
+    render_all();
+}
+
+static void super_draw_begin(void) {
+    if (super_drawing || anim_phase == PHASE_LEAVE || !ptr_output || !pattern_reachable() || pattern.tracking) return;
+    super_drawing = true;
+    status_text[0] = '\0';
+    gesture.last_input = now_s();
+    loginui_pattern_arm(&pattern, ptr_x, ptr_y);
+    if (pattern.n > 0 && haptic_keys()) sinty_haptic_key();
+    render_all();
+}
+
+static bool super_draw_key(uint32_t key, uint32_t state) {
+    if (!xkb_state) return false;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_state, key + 8);
+    if (sym != XKB_KEY_Super_L && sym != XKB_KEY_Super_R) return false;
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+        super_draw_end(true);
+        return true;
+    }
+    super_held = true;
+    super_draw_begin();
+    return true;
+}
+
 static void pt_enter(void *d, struct wl_pointer *p, uint32_t serial,
                      struct wl_surface *sf, wl_fixed_t sx, wl_fixed_t sy) {
     ptr_output = output_for(sf);
@@ -1009,11 +1051,12 @@ static void pt_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_s
 static void pt_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
     ptr_x = wl_fixed_to_double(sx);
     ptr_y = wl_fixed_to_double(sy);
+    if (super_held && !super_drawing) super_draw_begin();
     input_motion(ptr_x, ptr_y);
 }
 static void pt_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time,
                       uint32_t button, uint32_t btn_state) {
-    if (button != BTN_LEFT) return;
+    if (button != BTN_LEFT || super_drawing) return;
     if (btn_state == WL_POINTER_BUTTON_STATE_PRESSED) input_press(ptr_output, ptr_x, ptr_y);
     else input_release(ptr_x, ptr_y);
 }

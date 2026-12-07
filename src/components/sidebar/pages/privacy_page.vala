@@ -107,6 +107,17 @@ namespace Singularity.SidebarPages {
             recent_group.visible = false;
             add_group(recent_group);
 
+            var log_group = new PreferencesGroup(null);
+            var log_row = new ActionRow(_("Access Log"),
+                _("When apps used the camera, the microphone or your location"), "document-open-recent-symbolic");
+            log_row.activatable = true;
+            log_row.add_suffix(PermissionRows.chevron());
+            log_row.activated.connect(() => view.navigate_to(PrivacyLogPage.PAGE));
+            log_group.add_row(log_row);
+            add_group(log_group);
+            add_search_action(_("Access Log"), _("When apps used the camera, the microphone or your location"),
+                () => view.navigate_to(PrivacyLogPage.PAGE));
+
             var devices = new PreferencesGroup(_("Devices"), _("Choose which apps can use your hardware."));
             add_category_rows(devices, { "camera", "microphone", "location" });
             add_group(devices);

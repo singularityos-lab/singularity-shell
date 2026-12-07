@@ -7,6 +7,7 @@ namespace Singularity.SidebarPages {
         private SettingsView view;
         private PreferencesGroup focus_group;
         private PreferencesGroup apps_group;
+        private PreferencesGroup? summary = null;
         private AppNotificationSettings store;
         private Gee.ArrayList<ulong> _focus_handlers = new Gee.ArrayList<ulong>();
 
@@ -37,7 +38,24 @@ namespace Singularity.SidebarPages {
             var lock_row = new SwitchRow(_("Show on Lock Screen"), _("Each app chooses whether its content is shown"));
             store.settings.bind("lock-screen-enabled", lock_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             history.add_row(lock_row);
+            if (store.settings.settings_schema.has_key("sound-on-active-device")) {
+                var where = new SwitchRow(_("Sound Only Where You Are"),
+                    _("Stay silent here while you use another of your devices nearby"));
+                store.settings.bind("sound-on-active-device", where.switch_btn, "active", SettingsBindFlags.DEFAULT);
+                history.add_row(where);
+            }
             add_group(history);
+
+            if (store.settings.settings_schema.has_key("digest-times")) {
+                summary = new PreferencesGroup(_("Scheduled Summary"),
+                    _("Apps set to the summary wait quietly in the notification centre and are announced together at these times."));
+                add_group(summary);
+                rebuild_summary();
+                ulong sh = store.settings.changed["digest-times"].connect(() => {
+                    if (store.settings.get_strv("digest-times").length != summary_rows) rebuild_summary();
+                });
+                destroy.connect(() => store.settings.disconnect(sh));
+            }
 
             var form = Singularity.FormFactor.get_default().kind;
             if (form == Singularity.FormFactorKind.PHONE || form == Singularity.FormFactorKind.TABLET) {
@@ -70,6 +88,52 @@ namespace Singularity.SidebarPages {
                 string id = mode.id;
                 add_search_action(FocusManager.display_name(mode), _("Focus mode"), () => open_mode(id));
             }
+        }
+
+        private int summary_rows = -1;
+
+        private void rebuild_summary() {
+            var group = summary;
+            group.clear();
+            string[] times = store.settings.get_strv("digest-times");
+            for (int i = 0; i < times.length; i++) {
+                int index = i;
+                var row = new ActionRow(_("Summary %d").printf(i + 1));
+                var picker = new TimePicker(times[i]);
+                picker.valign = Align.CENTER;
+                picker.changed.connect(() => {
+                    string[] now = store.settings.get_strv("digest-times");
+                    if (index >= now.length) return;
+                    now[index] = picker.time;
+                    store.settings.set_strv("digest-times", now);
+                });
+                row.add_suffix(picker);
+                var remove = new Button.from_icon_name("user-trash-symbolic");
+                remove.has_frame = false;
+                remove.valign = Align.CENTER;
+                remove.tooltip_text = _("Remove");
+                remove.clicked.connect(() => {
+                    string[] now = store.settings.get_strv("digest-times");
+                    string[] kept = {};
+                    for (int j = 0; j < now.length; j++) {
+                        if (j != index) kept += now[j];
+                    }
+                    store.settings.set_strv("digest-times", kept);
+                });
+                row.add_suffix(remove);
+                group.add_row(row);
+            }
+            if (times.length < 6) {
+                var add = new ActionRow(_("Add a Summary"), null, "list-add-symbolic");
+                add.activatable = true;
+                add.activated.connect(() => {
+                    string[] now = store.settings.get_strv("digest-times");
+                    now += "08:00";
+                    store.settings.set_strv("digest-times", now);
+                });
+                group.add_row(add);
+            }
+            summary_rows = times.length;
         }
 
         private SelectionRow retention_row() {
@@ -211,7 +275,49 @@ namespace Singularity.SidebarPages {
             var sounds = new SwitchRow(_("Sounds"), _("Play a sound when a notification arrives"));
             s.bind("sounds", sounds.switch_btn, "active", SettingsBindFlags.DEFAULT);
             delivery.add_row(sounds);
+            bool extended = s.settings_schema.has_key("delivery");
+            if (extended) {
+                delivery.add_row(choice(s, "delivery", _("When"),
+                    { "immediate", "summary" },
+                    { _("Right Away"), _("In the Scheduled Summary") },
+                    { _("Every notification is announced when it arrives"),
+                      _("Notifications wait quietly and are announced at the summary times, urgent ones still come through") }));
+            }
             add_group(delivery);
+
+            PreferencesGroup? alerts = null;
+            if (extended) {
+                alerts = new PreferencesGroup(_("Alerts"),
+                    _("Notifications that do not alert still reach the notification centre, quietly."));
+                alerts.add_row(choice(s, "alert-when", _("Alert For"),
+                    { "always", "matching" },
+                    { _("Every Notification"), _("Only Matching Words") },
+                    { _("Each notification shows a banner and plays a sound"),
+                      _("Only notifications that contain one of your words alert you") }));
+                var name = new SwitchRow(_("My Name"), _("Notifications that mention %s alert you").printf(Environment.get_real_name()));
+                s.bind("alert-my-name", name.switch_btn, "active", SettingsBindFlags.DEFAULT);
+                alerts.add_row(name);
+                var words = new EntryRow(_("Words"));
+                words.placeholder_text = _("Words separated by commas");
+                words.text = string.joinv(", ", s.get_strv("alert-words"));
+                words.entry_changed.connect(() => {
+                    string[] list = {};
+                    foreach (string w in words.text.split(",")) {
+                        if (w.strip() != "") list += w.strip();
+                    }
+                    s.set_strv("alert-words", list);
+                });
+                alerts.add_row(words);
+                add_group(alerts);
+                s.changed["alert-when"].connect(() => sync_rules(s, name, words));
+                sync_rules(s, name, words);
+
+                var muted = new PreferencesGroup(_("Muted Conversations"),
+                    _("Mute a conversation from its notification in the notification centre."));
+                add_group(muted);
+                fill_muted(s, muted);
+                s.changed["muted-threads"].connect(() => fill_muted(s, muted));
+            }
 
             var more = new PreferencesGroup(_("Privacy and Priority"));
             more.add_row(choice(s, "lock-screen", _("Lock Screen"),
@@ -230,6 +336,36 @@ namespace Singularity.SidebarPages {
 
             s.changed["enabled"].connect(() => sync_sensitivity(s, banners, sounds, more));
             sync_sensitivity(s, banners, sounds, more);
+        }
+
+        private static void sync_rules(GLib.Settings s, Widget name, Widget words) {
+            bool on = s.get_string("alert-when") == "matching";
+            name.sensitive = on;
+            words.sensitive = on;
+        }
+
+        private static void fill_muted(GLib.Settings s, PreferencesGroup group) {
+            group.clear();
+            string[] threads = s.get_strv("muted-threads");
+            if (threads.length == 0) {
+                group.add_row(new ActionRow(_("No Muted Conversations"), null, "notifications-disabled-symbolic"));
+                return;
+            }
+            foreach (string t in threads) {
+                string thread = t;
+                var row = new ActionRow(thread, null, "notifications-disabled-symbolic");
+                var unmute = new Button.with_label(_("Unmute"));
+                unmute.valign = Align.CENTER;
+                unmute.clicked.connect(() => {
+                    string[] kept = {};
+                    foreach (string x in s.get_strv("muted-threads")) {
+                        if (x != thread) kept += x;
+                    }
+                    s.set_strv("muted-threads", kept);
+                });
+                row.add_suffix(unmute);
+                group.add_row(row);
+            }
         }
 
         private static void sync_sensitivity(GLib.Settings s, Widget a, Widget b, Widget c) {

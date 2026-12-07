@@ -50,7 +50,60 @@ namespace Singularity {
             policy.lock_screen = s.get_string("lock-screen");
             policy.priority = s.get_string("priority");
             policy.grouping = s.get_string("grouping");
+            policy.delivery = read_string(s, "delivery", AppNotificationPolicy.DELIVERY_IMMEDIATE);
+            policy.alert_when = read_string(s, "alert-when", AppNotificationPolicy.ALERT_ALWAYS);
+            string[] words = read_strv(s, "alert-words");
+            if (read_bool(s, "alert-my-name", true)) {
+                foreach (string part in Environment.get_real_name().split(" ")) {
+                    if (part.strip() != "" && part != "Unknown") words += part.strip();
+                }
+                words += Environment.get_user_name();
+            }
+            policy.alert_words = words;
+            policy.muted_threads = read_strv(s, "muted-threads");
             return policy;
+        }
+
+        private static bool has_key(GLib.Settings s, string key) {
+            return s.settings_schema.has_key(key);
+        }
+
+        private static string read_string(GLib.Settings s, string key, string fallback) {
+            return has_key(s, key) ? s.get_string(key) : fallback;
+        }
+
+        private static string[] read_strv(GLib.Settings s, string key) {
+            return has_key(s, key) ? s.get_strv(key) : new string[0];
+        }
+
+        private static bool read_bool(GLib.Settings s, string key, bool fallback) {
+            return has_key(s, key) ? s.get_boolean(key) : fallback;
+        }
+
+        public void mute_thread(string key, string thread, bool muted) {
+            var s = for_app(key);
+            if (s == null || thread == "" || !has_key(s, "muted-threads")) return;
+            string[] kept = {};
+            foreach (string t in s.get_strv("muted-threads")) {
+                if (t != thread) kept += t;
+            }
+            if (muted) kept += thread;
+            s.set_strv("muted-threads", kept);
+        }
+
+        public bool thread_muted(string key, string thread) {
+            var s = for_app(key);
+            return s != null && thread != "" && thread in read_strv(s, "muted-threads");
+        }
+
+        public string[] digest_times() {
+            if (!available || !settings.settings_schema.has_key("digest-times")) return { "13:00", "19:00" };
+            return settings.get_strv("digest-times");
+        }
+
+        public bool sound_on_active_device() {
+            if (!available || !settings.settings_schema.has_key("sound-on-active-device")) return true;
+            return settings.get_boolean("sound-on-active-device");
         }
 
         public void remember(string key, string display_name, string icon) {

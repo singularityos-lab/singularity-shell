@@ -11,6 +11,8 @@ namespace Singularity {
         private const int LOCK = 3;
         private const int SUSPEND = 4;
         private const int PROBE = 5;
+        private const int PRESENCE = 6;
+        private const uint32 PRESENCE_MS = 60000;
 
         private static IdleManager? _instance = null;
         private GLib.Settings settings;
@@ -30,6 +32,7 @@ namespace Singularity {
         public bool dimmed { get; private set; default = false; }
         public bool blanked { get; private set; default = false; }
         public bool held_off { get; private set; default = false; }
+        public bool present { get; private set; default = true; }
         public signal void action_taken(string action);
 
         public static IdleManager get_default() {
@@ -102,8 +105,9 @@ namespace Singularity {
             if (!available) return;
             undim();
             if (blanked) blank_screens(false);
-            int[] all = { DIM, BLANK, LOCK, SUSPEND, PROBE };
+            int[] all = { DIM, BLANK, LOCK, SUSPEND, PROBE, PRESENCE };
             foreach (int id in all) IdleNotify.unwatch(id);
+            IdleNotify.watch(PRESENCE, PRESENCE_MS, IdleNotify.input_only_supported(), on_idle_event, this);
             fired.clear();
             probe_target = 0;
             int[] ids = { DIM, BLANK, LOCK, SUSPEND };
@@ -131,6 +135,10 @@ namespace Singularity {
         }
 
         private void handle_idle(int id) {
+            if (id == PRESENCE) {
+                update_presence(false);
+                return;
+            }
             if (id == PROBE) {
                 if (idle_since == 0) idle_since = get_monotonic_time();
                 if (probe_check != 0) Source.remove(probe_check);
@@ -195,7 +203,17 @@ namespace Singularity {
             }
         }
 
+        private void update_presence(bool value) {
+            if (present == value) return;
+            present = value;
+            NearbyClient.get_default().set_active.begin(value);
+        }
+
         private void handle_resume(int id) {
+            if (id == PRESENCE) {
+                update_presence(true);
+                return;
+            }
             fired.remove(id);
             if (postpone != 0) {
                 Source.remove(postpone);

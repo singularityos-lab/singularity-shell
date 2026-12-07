@@ -152,7 +152,67 @@ namespace Singularity.SidebarPages {
 
             rows_group = new PreferencesGroup(app.display_name, description());
             add_group(rows_group);
+            if (group == Sandbox.Group.NETWORK && backend.limits_domains) {
+                domains_group = new PreferencesGroup(_("Allowed Servers"),
+                    _("Limit the app to these servers and their subdomains. With none listed, the app can reach any server. The change applies the next time the app starts."));
+                add_group(domains_group);
+                reload_domains.begin();
+            }
             reload.begin();
+        }
+
+        private PreferencesGroup? domains_group = null;
+
+        private async void reload_domains() {
+            domains_group.clear();
+            string[] domains = yield backend.network_domains(app);
+            foreach (string d in domains) {
+                string domain = d;
+                var row = new ActionRow(domain, null, "network-server-symbolic");
+                var remove = new Button.from_icon_name("user-trash-symbolic");
+                remove.has_frame = false;
+                remove.valign = Align.CENTER;
+                remove.tooltip_text = _("Remove");
+                remove.clicked.connect(() => save_domains.begin(without(domains, domain)));
+                row.add_suffix(remove);
+                domains_group.add_row(row);
+            }
+            var entry = new EntryRow(_("Add a Server"));
+            entry.placeholder_text = _("example.com");
+            entry.entry_activated.connect(() => {
+                string clean = entry.text.strip().down();
+                if (!valid_domain(clean) || clean in domains) return;
+                string[] next = domains;
+                next += clean;
+                save_domains.begin(next);
+            });
+            domains_group.add_row(entry);
+        }
+
+        private async void save_domains(string[] domains) {
+            yield backend.set_network_domains(app, domains);
+            permissions_changed();
+            yield reload_domains();
+        }
+
+        private static string[] without(string[] list, string item) {
+            string[] result = {};
+            foreach (string s in list) {
+                if (s != item) result += s;
+            }
+            return result;
+        }
+
+        public static bool valid_domain(string text) {
+            if (text == "" || text.length > 253 || !text.contains(".")) return false;
+            foreach (string label in text.split(".")) {
+                if (label == "" || label.length > 63 || label.has_prefix("-") || label.has_suffix("-")) return false;
+                for (int i = 0; i < label.length; i++) {
+                    char c = label[i];
+                    if (!(c.isalnum() || c == '-')) return false;
+                }
+            }
+            return true;
         }
 
         private string description() {

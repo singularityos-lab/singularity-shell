@@ -10,6 +10,10 @@ namespace Singularity {
         public const string PRIORITY_TIME_SENSITIVE = "time-sensitive";
         public const string GROUP_BY_APP = "app";
         public const string GROUP_OFF = "off";
+        public const string DELIVERY_IMMEDIATE = "immediate";
+        public const string DELIVERY_SUMMARY = "summary";
+        public const string ALERT_ALWAYS = "always";
+        public const string ALERT_MATCHING = "matching";
 
         public bool allowed { get; set; default = true; }
         public bool banners { get; set; default = true; }
@@ -17,6 +21,10 @@ namespace Singularity {
         public string lock_screen { get; set; default = LOCK_HIDE_CONTENT; }
         public string priority { get; set; default = PRIORITY_NORMAL; }
         public string grouping { get; set; default = GROUP_BY_APP; }
+        public string delivery { get; set; default = DELIVERY_IMMEDIATE; }
+        public string alert_when { get; set; default = ALERT_ALWAYS; }
+        public string[] alert_words { get; set; default = {}; }
+        public string[] muted_threads { get; set; default = {}; }
 
         public bool time_sensitive { get { return priority == PRIORITY_TIME_SENSITIVE; } }
     }
@@ -30,6 +38,7 @@ namespace Singularity {
         public bool transient { get; set; default = false; }
         public bool repeated_call { get; set; default = false; }
         public bool muted { get; set; default = false; }
+        public string thread { get; set; default = ""; }
     }
 
     public class NotificationDecision : Object {
@@ -37,6 +46,8 @@ namespace Singularity {
         public bool banner { get; set; default = true; }
         public bool sound { get; set; default = true; }
         public bool silenced { get; set; default = false; }
+        public bool held { get; set; default = false; }
+        public string quiet_reason { get; set; default = ""; }
         public bool time_sensitive { get; set; default = false; }
         public string lock_screen { get; set; default = AppNotificationPolicy.LOCK_HIDE_CONTENT; }
     }
@@ -62,10 +73,45 @@ namespace Singularity {
                 return d;
             }
             d.silenced = !breaks_through(focus, policy, facts);
+            if (d.silenced) d.quiet_reason = "focus";
+            if (!d.silenced && facts.urgency < 2) {
+                if (facts.thread != "" && facts.thread in policy.muted_threads) {
+                    d.silenced = true;
+                    d.quiet_reason = "thread";
+                } else if (policy.alert_when == AppNotificationPolicy.ALERT_MATCHING && !matches(policy.alert_words, facts)) {
+                    d.silenced = true;
+                    d.quiet_reason = "rules";
+                } else if (policy.delivery == AppNotificationPolicy.DELIVERY_SUMMARY && !policy.time_sensitive) {
+                    d.silenced = true;
+                    d.held = true;
+                    d.quiet_reason = "summary";
+                }
+            }
             d.banner = !d.silenced && (policy.banners || facts.urgency >= 2);
             d.sound = !d.silenced && policy.sounds && !facts.suppress_sound && !facts.muted;
             d.store = !facts.transient || d.silenced;
             return d;
+        }
+
+        public static bool matches(string[] words, NotificationFacts facts) {
+            string text = facts.summary + "\n" + facts.body;
+            foreach (string w in words) {
+                string word = w.strip();
+                if (word == "") continue;
+                try {
+                    var re = new Regex("(?<![\\p{L}\\p{N}])" + Regex.escape_string(word) + "(?![\\p{L}\\p{N}])",
+                        RegexCompileFlags.CASELESS);
+                    if (re.match(text)) return true;
+                } catch (RegexError e) {
+                    continue;
+                }
+            }
+            return false;
+        }
+
+        public static string thread_of(string summary, string? hint) {
+            if (hint != null && hint.strip() != "") return hint.strip();
+            return summary.strip();
         }
 
         public static bool is_call(string? category) {

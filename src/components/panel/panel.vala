@@ -816,6 +816,7 @@ namespace Singularity {
             system_area.valign = Align.CENTER;
             system_area.append(new SidebarWaitIndicator());
             system_area.append(new MicrophoneIndicator());
+            system_area.append(new PrivacyIndicator());
             system_area.append(new InputIndicator());
             system_area.append(new AegisIndicator(main_box));
             system_area.append(new RecordingIndicator());

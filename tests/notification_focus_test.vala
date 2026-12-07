@@ -228,6 +228,56 @@ private void test_history_file() {
     Test.assert_expected_messages();
 }
 
+private void test_thread_muted() {
+    var policy = new AppNotificationPolicy();
+    policy.muted_threads = { "Anna" };
+    var f = facts("chat", "Anna");
+    f.thread = NotificationRules.thread_of("Anna", null);
+    var d = NotificationRules.decide(policy, null, f);
+    assert(d.silenced && d.store && !d.banner && !d.sound);
+    assert(d.quiet_reason == "thread");
+    var other = facts("chat", "Marco");
+    other.thread = "Marco";
+    assert(!NotificationRules.decide(policy, null, other).silenced);
+    var urgent = facts("chat", "Anna", 2);
+    urgent.thread = "Anna";
+    assert(!NotificationRules.decide(policy, null, urgent).silenced);
+    assert(NotificationRules.thread_of("Anna", " group-42 ") == "group-42");
+}
+
+private void test_alert_words() {
+    var policy = new AppNotificationPolicy();
+    policy.alert_when = AppNotificationPolicy.ALERT_MATCHING;
+    policy.alert_words = { "Mirko", "server down" };
+    var hit = facts("mail", "Ciao mirko, ci sei?");
+    assert(!NotificationRules.decide(policy, null, hit).silenced);
+    var part = facts("mail", "Mirkonia news");
+    var d = NotificationRules.decide(policy, null, part);
+    assert(d.silenced && d.quiet_reason == "rules");
+    var phrase = facts("ops", "Alert");
+    phrase.body = "The SERVER DOWN again";
+    assert(!NotificationRules.decide(policy, null, phrase).silenced);
+}
+
+private void test_summary_delivery() {
+    var policy = new AppNotificationPolicy();
+    policy.delivery = AppNotificationPolicy.DELIVERY_SUMMARY;
+    var d = NotificationRules.decide(policy, null, facts("news", "Headline"));
+    assert(d.held && d.silenced && d.store && !d.banner && !d.sound);
+    assert(!NotificationRules.decide(policy, null, facts("news", "Breaking", 2)).held);
+    policy.priority = AppNotificationPolicy.PRIORITY_TIME_SENSITIVE;
+    assert(!NotificationRules.decide(policy, null, facts("news", "Now")).held);
+}
+
+private void test_digest_times() {
+    var now = new DateTime.local(2026, 12, 7, 12, 30, 0);
+    assert(NotificationDigest.seconds_until(now, "13:00") == 30 * 60);
+    assert(NotificationDigest.seconds_until(now, "12:30") == 24 * 3600);
+    assert(NotificationDigest.seconds_until(now, "08:00") == (19 * 60 + 30) * 60);
+    assert(NotificationDigest.seconds_until(now, "25:00") == -1);
+    assert(NotificationDigest.seconds_until(now, "nope") == -1);
+}
+
 public static int main(string[] args) {
     Test.init(ref args);
     Test.add_func("/focus/schedule-same-day", test_schedule_same_day);
@@ -242,6 +292,10 @@ public static int main(string[] args) {
     Test.add_func("/rules/transient", test_decide_transient);
     Test.add_func("/rules/app-key", test_app_key);
     Test.add_func("/rules/profile", test_profile_rules);
+    Test.add_func("/rules/thread-muted", test_thread_muted);
+    Test.add_func("/rules/alert-words", test_alert_words);
+    Test.add_func("/rules/summary", test_summary_delivery);
+    Test.add_func("/digest/times", test_digest_times);
     Test.add_func("/history/roundtrip", test_history_roundtrip);
     Test.add_func("/history/prune", test_history_prune);
     Test.add_func("/history/file", test_history_file);

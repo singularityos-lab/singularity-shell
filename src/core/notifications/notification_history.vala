@@ -14,6 +14,9 @@ namespace Singularity {
         public string app_key { get; set; default = ""; }
         public string desktop_entry { get; set; default = ""; }
         public bool silenced { get; set; default = false; }
+        public bool held { get; set; default = false; }
+        public string quiet_reason { get; set; default = ""; }
+        public string thread { get; set; default = ""; }
         public bool time_sensitive { get; set; default = false; }
         public bool restored { get; set; default = false; }
         public string lock_screen { get; set; default = AppNotificationPolicy.LOCK_HIDE_CONTENT; }
@@ -119,6 +122,9 @@ namespace Singularity {
                 b.set_member_name("icon"); b.add_string_value(n.icon);
                 b.set_member_name("timestamp"); b.add_int_value(n.timestamp);
                 b.set_member_name("silenced"); b.add_boolean_value(n.silenced);
+                b.set_member_name("held"); b.add_boolean_value(n.held);
+                b.set_member_name("quiet-reason"); b.add_string_value(n.quiet_reason);
+                b.set_member_name("thread"); b.add_string_value(n.thread);
                 b.set_member_name("time-sensitive"); b.add_boolean_value(n.time_sensitive);
                 b.set_member_name("lock-screen"); b.add_string_value(n.lock_screen);
                 b.set_member_name("grouping"); b.add_string_value(n.grouping);
@@ -158,6 +164,9 @@ namespace Singularity {
                     n.desktop_entry = str_member(o, "desktop-entry");
                     n.silenced = o.has_member("silenced") && o.get_boolean_member("silenced");
                     n.time_sensitive = o.has_member("time-sensitive") && o.get_boolean_member("time-sensitive");
+                    n.held = o.has_member("held") && o.get_boolean_member("held");
+                    n.quiet_reason = str_member(o, "quiet-reason");
+                    n.thread = str_member(o, "thread");
                     n.lock_screen = str_member(o, "lock-screen", AppNotificationPolicy.LOCK_HIDE_CONTENT);
                     n.grouping = str_member(o, "grouping", AppNotificationPolicy.GROUP_BY_APP);
                     n.restored = true;
