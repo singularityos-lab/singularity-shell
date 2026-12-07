@@ -369,6 +369,20 @@ op_proto_h = custom_target(
   command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@']
 )
 
+pulse_proto_xml = 'protocols/singularity-pulse-unstable-v1.xml'
+pulse_proto_c = custom_target(
+  'singularity-pulse-unstable-v1-protocol.c',
+  output: 'singularity-pulse-unstable-v1-protocol.c',
+  input: pulse_proto_xml,
+  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@']
+)
+pulse_proto_h = custom_target(
+  'singularity-pulse-unstable-v1-client-protocol.h',
+  output: 'singularity-pulse-unstable-v1-client-protocol.h',
+  input: pulse_proto_xml,
+  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@']
+)
+
 kh_proto_xml = 'protocols/singularity-key-hold-unstable-v1.xml'
 kh_proto_c = custom_target(
   'singularity-key-hold-unstable-v1-protocol.c',
@@ -658,6 +672,11 @@ singularity_core_sources = files(
     'src/wayland/idle_notify.vapi',
     'src/wayland/key_hold.c',
     'src/wayland/key_hold.vapi',
+    'src/wayland/pulse_stroke.c',
+    'src/wayland/pulse_stroke.vapi',
+    'src/core/pulse_service.vala',
+    'src/components/pulse/pulse_overlay.vala',
+    'src/components/sidebar/pages/pulse_page.vala',
     'src/wayland/software_brightness.c',
     'src/wayland/software_brightness.vapi',
     'src/wayland/frame_pacing.c',
@@ -830,7 +849,7 @@ subdir('src/lockscreen')
 
 executable('singularity-desktop',
   sources: ['src/core/main.vala'] + singularity_core_sources + [
-    wl_proto_c, wl_proto_h, ws_proto_c, ws_proto_h, sp_proto_c, sp_proto_h, pip_proto_c, pip_proto_h, proj_proto_c, proj_proto_h, om_proto_c, om_proto_h, st_proto_c, st_proto_h, sg_proto_c, sg_proto_h, gc_proto_c, gc_proto_h, vk_proto_c, vk_proto_h, vp_proto_c, vp_proto_h, dc_proto_c, dc_proto_h, im_proto_c, im_proto_h, idle_proto_c, idle_proto_h, op_proto_c, op_proto_h, mo_proto_c, mo_proto_h, stg_proto_c, stg_proto_h, proc_proto_c, proc_proto_h, kh_proto_c, kh_proto_h, sb_proto_c, sb_proto_h, pace_proto_c, pace_proto_h, snap_proto_c, snap_proto_h
+    wl_proto_c, wl_proto_h, ws_proto_c, ws_proto_h, sp_proto_c, sp_proto_h, pip_proto_c, pip_proto_h, proj_proto_c, proj_proto_h, om_proto_c, om_proto_h, st_proto_c, st_proto_h, sg_proto_c, sg_proto_h, gc_proto_c, gc_proto_h, vk_proto_c, vk_proto_h, vp_proto_c, vp_proto_h, dc_proto_c, dc_proto_h, im_proto_c, im_proto_h, idle_proto_c, idle_proto_h, op_proto_c, op_proto_h, mo_proto_c, mo_proto_h, stg_proto_c, stg_proto_h, proc_proto_c, proc_proto_h, kh_proto_c, kh_proto_h, pulse_proto_c, pulse_proto_h, sb_proto_c, sb_proto_h, pace_proto_c, pace_proto_h, snap_proto_c, snap_proto_h
   ],
   dependencies: dependencies + [libsingularity_dep, system_dep, gee_dep, json_dep, cc.find_library('m'), cc.find_library('crypt'), dependency('xcb')],
   include_directories: [
@@ -1269,6 +1288,9 @@ notification_focus_test = executable('notification-focus-test',
 test('notification-focus', notification_focus_test)
 
 install_data('data/notifications/dev.sinty.desktop.notifications.gschema.xml',
+  install_dir: get_option('datadir') / 'glib-2.0' / 'schemas')
+
+install_data('data/pulse/dev.sinty.desktop.pulse.gschema.xml',
   install_dir: get_option('datadir') / 'glib-2.0' / 'schemas')
 
 otp_schema_dir = custom_target('otp-test-schemas',

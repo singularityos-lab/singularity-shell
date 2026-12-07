@@ -123,6 +123,7 @@ namespace Singularity {
                 case "firewall": return "aegis-security";
                 case "quick-unlock": return "preferences-system-privacy";
                 case "wallpaper-browser": return "singularity-dynamic-wallpaper";
+                case "pulse": return "singularity-pulse";
             }
             return null;
         }

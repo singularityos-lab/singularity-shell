@@ -285,6 +285,7 @@ namespace Singularity {
                 case "smart-home": return "go-home-symbolic";
                 case "car": return "sinty-car-symbolic";
                 case "keyboard": return "input-keyboard-symbolic";
+                case Singularity.SidebarPages.PulsePage.PAGE: return "input-touchpad-symbolic";
                 case "tablet": return "input-tablet-symbolic";
                 case "developer": return "applications-engineering-symbolic";
                 case "autostart": return "system-run-symbolic";
@@ -306,7 +307,7 @@ namespace Singularity {
         private string[] get_searchable_pages() {
             string[] pages = { "network", NetworkPage.WIFI, NetworkPage.WIRED, NetworkPage.VPN, NetworkPage.DYNAMIC,
                      NetworkPage.HOTSPOT, "sharing", "apps", "autostart", "privacy", "users", "accounts", "displays", "region", "datetime",
-                     "desktop", "sound", "notifications", "hub", "profiles", "wellbeing", "safety", "bluetooth", "connected-devices", "printers", "smart-home", "car", "keyboard", "tablet", "developer", "accessibility",
+                     "desktop", "sound", "notifications", "hub", "profiles", "wellbeing", "safety", "bluetooth", "connected-devices", "printers", "smart-home", "car", "keyboard", Singularity.SidebarPages.PulsePage.PAGE, "tablet", "developer", "accessibility",
                      "plugins", "power", "performance", "agent", "updates", "system", "sinty-key", "sinty-core", "storage" };
             if (MobileNetwork.get_default().supported) pages += Singularity.SidebarPages.MobilePage.PAGE;
             return pages;
@@ -668,6 +669,7 @@ namespace Singularity {
                 case "smart-home": page = new Singularity.SidebarPages.HomePage(this); break;
                 case "car": page = new Singularity.SidebarPages.CarPage(this); break;
                 case "keyboard": page = new KeyboardPage(this); break;
+                case Singularity.SidebarPages.PulsePage.PAGE: page = new Singularity.SidebarPages.PulsePage(this); break;
                 case "tablet": page = new Singularity.SidebarPages.TabletPage(this); break;
                 case "developer": page = new DeveloperPage(this); break;
                 case "autostart": page = new Singularity.SidebarPages.AutostartPage(this); break;
@@ -713,7 +715,8 @@ namespace Singularity {
                     // This drill-down page returns to Desktop, not Settings home.
                     if (page_name != "wallpaper-browser" && !page_name.has_prefix("privacy-")
                             && !page_name.has_prefix("sharing-") && !page_name.has_prefix("network-")
-                            && page_name != "firewall" && page_name != "quick-unlock" && page_name != "organization") {
+                            && page_name != "firewall" && page_name != "quick-unlock" && page_name != "organization"
+                            && page_name != Singularity.SidebarPages.PulsePage.PAGE) {
                         sp.back_clicked.connect(() => { go_home(); });
                     }
                 }
@@ -861,6 +864,7 @@ namespace Singularity {
                 case "smart-home": return _("Home");
                 case "car": return _("Car");
                 case "keyboard": return _("Keyboard");
+                case Singularity.SidebarPages.PulsePage.PAGE: return _("Pulse Gestures");
                 case "tablet": return _("Graphics Tablet");
                 case "developer": return _("Developer");
                 case "accessibility": return _("Accessibility");

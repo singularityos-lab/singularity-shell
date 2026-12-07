@@ -183,6 +183,7 @@ namespace Singularity {
                 _("Touchpad Scroll Speed"), _("How far content moves as your fingers scroll")));
             pointer_group.add_row(scroll_speed_row(settings, "mouse-scroll-speed",
                 _("Mouse Scroll Speed"), _("How far content moves for each wheel step")));
+            pointer_group.add_row(Singularity.SidebarPages.PulsePage.entry_row(view));
             add_group(pointer_group);
 
             var gesture_group = new PreferencesGroup(_("Touchpad Gestures"),

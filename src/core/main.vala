@@ -515,6 +515,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             clipboard_popup.toggle();
         });
         Singularity.ShortcutCheatsheet.setup(this);
+        Singularity.PulseService.setup(this);
         Singularity.GameOverlay.setup(this);
         Singularity.SignInConfirm.setup(this);
         Singularity.SystemMonitor.get_default().shortcuts.emoji_picker_triggered.connect(() => {
