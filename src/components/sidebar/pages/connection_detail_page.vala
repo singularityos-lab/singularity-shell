@@ -50,6 +50,7 @@ namespace Singularity {
         private ActionRow dns_row;
         private ActionRow hardware_row;
         private ActionRow speed_row;
+        private ActionRow band_row;
         private ActionRow disconnect_row;
         private SelectionRow method_row;
         private EntryRow address_entry;
@@ -85,11 +86,14 @@ namespace Singularity {
             dns_row = new ActionRow(_("DNS"), null, "network-transmit-receive-symbolic");
             hardware_row = new ActionRow(_("Hardware Address"), null, "network-wired-symbolic");
             speed_row = new ActionRow(_("Link Speed"), null, "preferences-other-symbolic");
+            band_row = new ActionRow(_("Band"), null, "network-wireless-symbolic");
+            band_row.visible = false;
             status_group.add_row(address_row);
             status_group.add_row(gateway_row);
             status_group.add_row(dns_row);
             status_group.add_row(hardware_row);
             status_group.add_row(speed_row);
+            status_group.add_row(band_row);
             add_group(status_group);
 
             add_group(build_ipv4_group());
@@ -265,6 +269,9 @@ namespace Singularity {
             hardware_row.subtitle = device.hw_address != "" ? device.hw_address : _("Unknown");
             uint speed = device.speed_mbps;
             speed_row.subtitle = speed > 0 ? "%u Mb/s".printf(speed) : _("Unknown");
+            string band = WifiBand.describe(device.frequency_mhz);
+            band_row.visible = band != "";
+            band_row.subtitle = band;
         }
 
         private static uint64 read_counter(string iface, string name) {
