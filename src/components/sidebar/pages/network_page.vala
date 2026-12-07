@@ -611,8 +611,8 @@ namespace Singularity {
                     bool secured = ap.secured;
                     if (secured) {
                         var dialog = new WifiPasswordDialog(ssid);
-                        dialog.response.connect((accepted) => {
-                            if (accepted) {
+                        dialog.response.connect((r) => {
+                            if (r == Singularity.Widgets.ConfirmDialog.Response.PRIMARY) {
                                 network.connect_to_ap(ap, dialog.password);
                             }
                         });

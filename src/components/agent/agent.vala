@@ -159,61 +159,28 @@ namespace Singularity {
         }
 
         private static void show(Gtk.Application app, DBusConnection conn, uint32 id, string text) {
-            var dialog = new Singularity.Shell.ShellDialog.anchored(app, true, true, true, true);
-            dialog.add_css_class("power-confirm-dialog");
+            var detail = text.length > 600 ? text.substring(0, text.index_of_nth_char(600)) : text;
+            var dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Allow this AI action?"),
+                "dialog-question-symbolic", detail, _("Deny"));
+            dialog.has_cancel = false;
             if (open_dialogs == null) open_dialogs = new Gee.HashMap<uint32, Singularity.Shell.ShellDialog>();
             open_dialogs[id] = dialog;
             dialog.notify["visible"].connect(() => {
                 if (!dialog.visible && open_dialogs[id] == dialog) open_dialogs.unset(id);
             });
-            var box = new Box(Orientation.VERTICAL, 14);
-            box.halign = Align.CENTER;
-            box.valign = Align.CENTER;
-            box.add_css_class("power-card");
-            box.margin_top = 28;
-            box.margin_bottom = 28;
-            box.margin_start = 40;
-            box.margin_end = 40;
-            dialog.content_box.append(box);
-
-            var title = new Label(_("Allow this AI action?"));
-            title.add_css_class("title-1");
-            box.append(title);
-
-            var detail = new Label(text.length > 600 ? text.substring(0, text.index_of_nth_char(600)) : text);
-            detail.add_css_class("dim-label");
-            detail.wrap = true;
-            detail.wrap_mode = Pango.WrapMode.WORD_CHAR;
-            detail.max_width_chars = 64;
-            box.append(detail);
-
-            var row = new Box(Orientation.HORIZONTAL, 12);
-            row.halign = Align.CENTER;
-            box.append(row);
-            var deny = new Button.with_label(_("Deny"));
-            deny.add_css_class("pill");
-            deny.clicked.connect(() => {
-                call(conn, "Answer", new Variant("(ub)", id, false));
-                dialog.close_dialog();
+            dialog.response.connect((r) => {
+                if (r == Singularity.Widgets.ConfirmDialog.Response.PRIMARY) call(conn, "Answer", new Variant("(ub)", id, false));
             });
-            row.append(deny);
-            var session = new Button.with_label(_("Allow for This Session"));
-            session.add_css_class("pill");
-            session.clicked.connect(() => {
-                call(conn, "AllowSession", new Variant("(u)", id));
-                dialog.close_dialog();
-            });
-            row.append(session);
-            var allow = new Button.with_label(_("Allow"));
-            allow.add_css_class("pill");
-            allow.add_css_class("suggested-action");
-            allow.clicked.connect(() => {
+            dialog.add_option(_("Allow")).clicked.connect(() => {
                 call(conn, "Answer", new Variant("(ub)", id, true));
                 dialog.close_dialog();
             });
-            row.append(allow);
+            dialog.add_option(_("Allow for This Session")).clicked.connect(() => {
+                call(conn, "AllowSession", new Variant("(u)", id));
+                dialog.close_dialog();
+            });
             dialog.open_dialog();
-            deny.grab_focus();
+            dialog.focus_primary();
         }
     }
 }

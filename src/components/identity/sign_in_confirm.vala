@@ -14,15 +14,12 @@ namespace Singularity {
         }
     }
 
-    public class SignInDialog : Singularity.Shell.ShellDialog {
-        private Label title_label;
-        private Label message_label;
+    public class SignInDialog : Singularity.Shell.ShellConfirmDialog {
         private PreferencesGroup number_group;
         private EntryRow number_entry;
         private Label error_label;
         private Button deny_btn;
         private Button allow_btn;
-        private Singularity.Animation.TimedAnimation? anim;
         private bool finished;
 
         public SignInRequest? request { get; private set; }
@@ -32,42 +29,13 @@ namespace Singularity {
         public signal void reconfirm();
 
         public SignInDialog(Gtk.Application app) {
-            Object(
-                application: app,
-                anchor_top: true,
-                anchor_bottom: true,
-                anchor_left: true,
-                anchor_right: true
-            );
+            base(app, "", "dialog-password-symbolic", null, _("Allow"),
+                Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
             add_css_class("auth-dialog");
-
-            var box = new Box(Orientation.VERTICAL, 16);
-            box.halign = Align.CENTER;
-            box.valign = Align.CENTER;
-            box.add_css_class("power-card");
-            box.margin_top = 28;
-            box.margin_bottom = 24;
-            box.margin_start = 40;
-            box.margin_end = 40;
-            content_box.append(box);
-
-            var icon = new Image.from_icon_name("dialog-password");
-            icon.pixel_size = 64;
-            box.append(icon);
-
-            title_label = new Label("");
-            title_label.add_css_class("title-2");
-            title_label.wrap = true;
-            title_label.max_width_chars = 36;
-            title_label.justify = Justification.CENTER;
-            box.append(title_label);
-
-            message_label = new Label("");
-            message_label.add_css_class("dim-label");
-            message_label.wrap = true;
-            message_label.max_width_chars = 42;
-            message_label.justify = Justification.CENTER;
-            box.append(message_label);
+            closes_on_response = false;
+            allow_btn = primary_button;
+            deny_btn = cancel_button;
+            deny_btn.label = _("Deny");
 
             number_group = new PreferencesGroup();
             number_entry = new EntryRow(_("Number on the Sign-in Page"));
@@ -78,23 +46,16 @@ namespace Singularity {
                 if (allow_btn.sensitive) allow();
             });
             number_group.add_row(number_entry);
-            box.append(number_group);
+            custom_area.append(number_group);
 
             error_label = new Label("");
             error_label.add_css_class("error");
             error_label.wrap = true;
-            error_label.max_width_chars = 42;
-            error_label.justify = Justification.CENTER;
+            error_label.max_width_chars = 40;
+            error_label.xalign = 0;
             error_label.visible = false;
-            box.append(error_label);
+            custom_area.append(error_label);
 
-            var buttons = new Box(Orientation.HORIZONTAL, 12);
-            buttons.halign = Align.CENTER;
-            box.append(buttons);
-
-            deny_btn = new Button.with_label(_("Deny"));
-            deny_btn.add_css_class("pill");
-            deny_btn.width_request = 120;
             deny_btn.clicked.connect(() => {
                 if (finished) {
                     close_dialog();
@@ -103,16 +64,7 @@ namespace Singularity {
                 set_busy(true);
                 answered(false, "");
             });
-            buttons.append(deny_btn);
-
-            allow_btn = new Button.with_label(_("Allow"));
-            allow_btn.add_css_class("pill");
-            allow_btn.add_css_class("suggested-action");
-            allow_btn.width_request = 140;
             allow_btn.clicked.connect(allow);
-            buttons.append(allow_btn);
-
-            visible = false;
         }
 
         private static string digits(string text) {
@@ -149,13 +101,13 @@ namespace Singularity {
         public void show_request(SignInRequest r, string organization) {
             request = r;
             if (r.is_login) {
-                title_label.label = _("Sign In to %s?").printf(r.name);
-                message_label.label = r.address != ""
+                heading = _("Sign In to %s?").printf(r.name);
+                body = r.address != ""
                     ? _("Someone is signing in as you at %s, from %s. If it is you, type the number shown on the sign-in page.").printf(organization, r.address)
                     : _("Someone is signing in as you at %s. If it is you, type the number shown on the sign-in page.").printf(organization);
             } else {
-                title_label.label = _("Trust %s?").printf(r.name);
-                message_label.label = _("A new device wants to confirm your sign-ins at %s. Allow it only if you are setting it up now.").printf(organization);
+                heading = _("Trust %s?").printf(r.name);
+                body = _("A new device wants to confirm your sign-ins at %s. Allow it only if you are setting it up now.").printf(organization);
             }
             finished = false;
             number_group.visible = r.is_login;
@@ -171,8 +123,8 @@ namespace Singularity {
         public void show_device_waiting(string device, string organization) {
             request = null;
             finished = true;
-            title_label.label = _("Confirm This Device");
-            message_label.label = _("Approve %s from a device you already use to sign in at %s. If this is your first device, sign in again to confirm it.").printf(device, organization);
+            heading = _("Confirm This Device");
+            body = _("Approve %s from a device you already use to sign in at %s. If this is your first device, sign in again to confirm it.").printf(device, organization);
             number_group.visible = false;
             error_label.visible = false;
             allow_btn.label = _("Sign In Again");
@@ -199,31 +151,8 @@ namespace Singularity {
         }
 
         public override void open_dialog() {
-            opacity = 0;
-            if (anim != null) anim.skip();
-            anim = new Singularity.Animation.TimedAnimation(
-                this, 0, 1, 160,
-                Singularity.Animation.TimedAnimation.Easing.EASE_OUT_CUBIC);
-            anim.tick.connect(() => { opacity = anim.value; });
-            anim.done.connect(() => {
-                anim = null;
-                if (number_group.visible && number_entry.sensitive) number_entry.grab_focus();
-            });
-            anim.play();
-            present();
-        }
-
-        public void fade_out() {
-            if (anim != null) anim.skip();
-            anim = new Singularity.Animation.TimedAnimation(
-                this, 1, 0, 120,
-                Singularity.Animation.TimedAnimation.Easing.EASE_IN_CUBIC);
-            anim.tick.connect(() => { opacity = anim.value; });
-            anim.done.connect(() => {
-                anim = null;
-                visible = false;
-            });
-            anim.play();
+            base.open_dialog();
+            if (number_group.visible && number_entry.sensitive) number_entry.grab_focus();
         }
 
         public override void close_dialog() {
