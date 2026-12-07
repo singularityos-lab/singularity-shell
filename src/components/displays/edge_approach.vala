@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
-    private class EdgeGlow : Gtk.Widget {
+    private class EdgeGlow : Sit.Widget {
         private const double REACH = 150.0;
 
         public string side { get; set; default = "left"; }
@@ -22,7 +22,7 @@ namespace Singularity.Shell {
             return side == "left" || side == "right";
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             double w = get_width(), h = get_height();
             double length = vertical_edge() ? h : w;
             double level = double.max(progress, burst);
@@ -161,27 +161,27 @@ namespace Singularity.Shell {
         }
     }
 
-    private class EdgeApproachWindow : Gtk.Window {
+    private class EdgeApproachWindow : Sit.Window {
         private const int THICKNESS = 220;
         public EdgeGlow glow;
         public string side { get; private set; }
         public Gdk.Monitor monitor { get; private set; }
 
-        public EdgeApproachWindow(Gtk.Application app, Gdk.Monitor monitor, string side) {
+        public EdgeApproachWindow(Sit.Application app, Gdk.Monitor monitor, string side) {
             Object(application: app);
             this.side = side;
             this.monitor = monitor;
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-edge-approach");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            GtkLayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-edge-approach");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_monitor(this, monitor);
             bool vertical = side == "left" || side == "right";
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, side != "right");
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, side != "left");
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, side != "bottom");
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, side != "top");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, side != "right");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, side != "left");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, side != "bottom");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, side != "top");
             if (vertical) set_default_size(THICKNESS, -1);
             else set_default_size(-1, THICKNESS);
             add_css_class("singularity");
@@ -203,17 +203,17 @@ namespace Singularity.Shell {
         private const string CORE_PATH = "/dev/sinty/Core1";
 
         private static EdgeApproach? instance = null;
-        private Gtk.Application app;
+        private Sit.Application app;
         private EdgeApproachWindow? window = null;
         private Singularity.Animation.TimedAnimation? animation = null;
         private uint idle_id = 0;
 
-        public static EdgeApproach get_default(Gtk.Application app) {
+        public static EdgeApproach get_default(Sit.Application app) {
             if (instance == null) instance = new EdgeApproach(app);
             return instance;
         }
 
-        private EdgeApproach(Gtk.Application app) {
+        private EdgeApproach(Sit.Application app) {
             this.app = app;
             Bus.get.begin(BusType.SYSTEM, null, (o, r) => {
                 try {

@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using GLib;
 using Gee;
 
@@ -16,7 +16,7 @@ namespace Singularity {
         private const int EDGE_TRIGGER = 4;
         private double _last_x = -1;
 
-        private Gtk.Application _app;
+        private Sit.Application _app;
         private GLib.Settings settings;
         private string[] _actions = { "none", "none", "none", "none" };
         private uint _timer_id = 0;
@@ -28,7 +28,7 @@ namespace Singularity {
         public signal void workspaces_triggered();
         public signal void settings_triggered();
 
-        public HotCornerManager(Gtk.Application app) {
+        public HotCornerManager(Sit.Application app) {
             _app = app;
             settings = new GLib.Settings("dev.sinty.desktop");
             reload_actions();
@@ -44,8 +44,8 @@ namespace Singularity {
             _actions[3] = settings.get_string("hot-corner-bottom-right");
         }
 
-        public void attach_to_panel(Gtk.Widget panel) {
-            var motion = new Gtk.EventControllerMotion();
+        public void attach_to_panel(Sit.Widget panel) {
+            var motion = new Sit.EventControllerMotion();
             motion.motion.connect((x, y) => {
                 handle_edge_motion(panel.get_width(), x, 0, 1);
             });
@@ -56,8 +56,8 @@ namespace Singularity {
             panel.add_controller(motion);
         }
 
-        public void attach_to_dock(Gtk.Widget dock) {
-            var motion = new Gtk.EventControllerMotion();
+        public void attach_to_dock(Sit.Widget dock) {
+            var motion = new Sit.EventControllerMotion();
             motion.motion.connect((x, y) => {
                 handle_edge_motion(dock.get_width(), x, 2, 3);
             });
@@ -164,24 +164,24 @@ namespace Singularity {
 
     }
 
-    internal class HotCornerHintWindow : Gtk.Window {
+    internal class HotCornerHintWindow : Sit.Window {
         private Overlay hint;
         private Image icon;
 
-        public HotCornerHintWindow(Gtk.Application app, int corner) {
+        public HotCornerHintWindow(Sit.Application app, int corner) {
             Object(application: app);
 
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            set_anchor(this, GtkLayerShell.Edge.TOP, corner == 0 || corner == 1);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, corner == 2 || corner == 3);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, corner == 0 || corner == 2);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, corner == 1 || corner == 3);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, corner == 0 || corner == 1);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, corner == 2 || corner == 3);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, corner == 0 || corner == 2);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, corner == 1 || corner == 3);
 
             var mon = Singularity.Panel.find_primary_monitor();
-            if (mon != null) GtkLayerShell.set_monitor(this, mon);
+            if (mon != null) Sit.LayerShell.set_monitor(this, mon);
 
             add_css_class("singularity");
             add_css_class("singularity-shell");

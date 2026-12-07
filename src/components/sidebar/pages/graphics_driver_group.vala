@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -172,7 +172,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             Singularity.Shell.ShellConfirmDialog dialog;
             if (chosen) {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the NVIDIA Driver?"), "user-trash",

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 // glibc allocator tuning: the shell runs many threads (Mesa + GLib pools), so
 // cap malloc arenas to keep heap fragmentation from being pinned in the process.
@@ -165,7 +165,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         // Optional debug: probe icon rendering by switching to Adwaita for 1s
         if (GLib.Environment.get_variable("SINGULARITY_ICON_THEME_PROBE") == "1" && !icon_theme_probe_done) {
             icon_theme_probe_done = true;
-            var gtk_settings = Gtk.Settings.get_default();
+            var gtk_settings = Sit.Settings.get_default();
             if (gtk_settings != null) {
                 string original_icon_theme = gtk_settings.gtk_icon_theme_name;
                 message("DEBUG: Icon theme probe: switching to Adwaita for 1s (was '%s')", original_icon_theme);
@@ -181,7 +181,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
 
         var display = Gdk.Display.get_default();
         if (display != null) {
-            var icon_theme = Gtk.IconTheme.get_for_display(display);
+            var icon_theme = Sit.IconTheme.get_for_display(display);
             var build_icons_path = GLib.Environment.get_current_dir() + "/build/share/icons";
             if (FileUtils.test(build_icons_path, FileTest.IS_DIR)) {
                 icon_theme.add_search_path(build_icons_path);
@@ -762,7 +762,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     }
 
     private void connect_panel_sidebar(Singularity.Panel p) {
-        var pull = new Gtk.GestureDrag();
+        var pull = new Sit.GestureDrag();
         bool pulling = false;
         pull.drag_begin.connect(() => pulling = false);
         pull.drag_update.connect((dx, dy) => {
@@ -771,7 +771,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
                 sidebar_on(p.get_target_monitor());
                 if (!sidebar.pull_begin()) return;
                 pulling = true;
-                pull.set_state(Gtk.EventSequenceState.CLAIMED);
+                pull.set_state(Sit.EventSequenceState.CLAIMED);
             }
             sidebar.pull_update(dy);
         });
@@ -779,7 +779,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             if (pulling) sidebar.pull_end(dy);
             pulling = false;
         });
-        ((Gtk.Widget) p).add_controller(pull);
+        ((Sit.Widget) p).add_controller(pull);
         p.clock_clicked.connect(() => {
             sidebar_on(p.get_target_monitor());
             if (phone_shade(p.get_target_monitor())) sidebar.toggle_system(); else sidebar.toggle_calendar();
@@ -1081,7 +1081,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
                 // the old surface -- the same stale-buffer fault.
                 // Cast required: GtkWindow implements GtkNative, so a bare
                 // unrealize() binds to gtk_native_unrealize, not the widget one.
-                ((Gtk.Widget) sidebar).unrealize();
+                ((Sit.Widget) sidebar).unrealize();
             }
             settings_window?.hide();
             if (bar_layout_edit_overlay == null) {
@@ -1586,11 +1586,11 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         var tm = Singularity.Style.ThemeMode.get_default();
         // The shell chrome follows the shell tone (dark unless full Light).
         bool shell_dark = tm.shell_dark();
-        var gtk_settings = Gtk.Settings.get_default();
+        var gtk_settings = Sit.Settings.get_default();
         if (gtk_settings != null) {
             gtk_settings.gtk_application_prefer_dark_theme = shell_dark;
         } else {
-            warning("Gtk.Settings.get_default() returned null");
+            warning("Sit.Settings.get_default() returned null");
         }
         Singularity.Style.StyleManager.get_default().apply_color_scheme(shell_dark);
         // Re-apply accent after scheme change so derived accent colors are
@@ -1763,7 +1763,7 @@ window.inactive.shadow.color: %s
     }
 
     public string snapshot_component(string name) throws IOError {
-        Gtk.Widget? w = null;
+        Sit.Widget? w = null;
         if (name == "panel") w = panel;
         else if (name == "dock") w = dock;
         else if (name == "background" && backgrounds.length() > 0) w = backgrounds.nth_data(0);
@@ -1773,8 +1773,8 @@ window.inactive.shadow.color: %s
         int scale = w.get_scale_factor();
         int width = w.get_width();
         int height = w.get_height();
-        var paintable = new Gtk.WidgetPaintable(w);
-        var snap = new Gtk.Snapshot();
+        var paintable = new Sit.WidgetPaintable(w);
+        var snap = new Sit.Snapshot();
         snap.scale(scale, scale);
         paintable.snapshot(snap, width, height);
         var node = snap.to_node();
@@ -1962,7 +1962,7 @@ window.inactive.shadow.color: %s
             if (privacy.get_boolean("remember-recent-files") != enabled)
                 privacy.set_boolean("remember-recent-files", enabled);
         }
-        var gtk_settings = Gtk.Settings.get_default();
+        var gtk_settings = Sit.Settings.get_default();
         if (gtk_settings != null) gtk_settings.gtk_recent_files_enabled = enabled;
     }
 
@@ -2140,7 +2140,7 @@ window.inactive.shadow.color: %s
         if (theme == "") return;
         GLib.Environment.set_variable("XCURSOR_PATH", cursor_search_path(), true);
 
-        var gtk_settings = Gtk.Settings.get_default();
+        var gtk_settings = Sit.Settings.get_default();
         if (gtk_settings != null) gtk_settings.gtk_cursor_theme_name = theme;
 
         // Sync to the XDG interface settings (the portal proxies cursor-theme,
@@ -2218,7 +2218,7 @@ window.inactive.shadow.color: %s
         if (theme == "") return;
         theme = Singularity.Style.StyleManager.resolve_icon_theme(theme);
 
-        var gtk_settings = Gtk.Settings.get_default();
+        var gtk_settings = Sit.Settings.get_default();
         if (gtk_settings != null) gtk_settings.gtk_icon_theme_name = theme;
 
         try {

@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class DesktopIcons : Gtk.Window {
+    public class DesktopIcons : Sit.Window {
         private GLib.Settings settings;
         private Fixed icon_container;
         private FileMonitor? monitor;
@@ -32,7 +32,7 @@ namespace Singularity {
             }
         }
 
-        public DesktopIcons(Gtk.Application app, Gdk.Monitor? monitor = null) {
+        public DesktopIcons(Sit.Application app, Gdk.Monitor? monitor = null) {
             Object(application: app);
             settings = new GLib.Settings("dev.sinty.desktop");
             desktop_path = XdgUserDirs.desktop_dir();
@@ -44,12 +44,12 @@ namespace Singularity {
             // surface follows the focused output, so the icons jump to another
             // monitor when it turns on and vanish when it turns off (#105/#56).
             if (monitor != null) set_monitor(this, monitor);
-            set_layer(this, GtkLayerShell.Layer.BACKGROUND);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             add_css_class("desktop-icons");
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -401,7 +401,7 @@ namespace Singularity {
                 return new Gdk.ContentProvider.for_value(filename);
             });
             drag_source.drag_begin.connect((drag) => {
-                var paintable = new Gtk.WidgetPaintable(item).get_current_image();
+                var paintable = new Sit.WidgetPaintable(item).get_current_image();
                 drag_source.set_icon(paintable, ICON_WIDTH / 2, ICON_HEIGHT / 2);
                 item.opacity = 0.0;
             });
@@ -420,7 +420,7 @@ namespace Singularity {
             var right_click = new GestureClick();
             right_click.button = Gdk.BUTTON_SECONDARY;
             right_click.pressed.connect((n_press, cx, cy) => {
-                right_click.set_state(Gtk.EventSequenceState.CLAIMED);
+                right_click.set_state(Sit.EventSequenceState.CLAIMED);
                 show_context_menu(item, file, info);
             });
             item.add_controller(right_click);
@@ -456,7 +456,7 @@ namespace Singularity {
             if (gicon == null) return false;
             if (gicon is ThemedIcon) {
                 var display = Gdk.Display.get_default();
-                var theme = (display != null) ? Gtk.IconTheme.get_for_display(display) : null;
+                var theme = (display != null) ? Sit.IconTheme.get_for_display(display) : null;
                 foreach (var name in ((ThemedIcon) gicon).get_names()) {
                     if (theme != null && theme.has_icon(name)) {
                         icon_widget.icon_name = name;
@@ -475,7 +475,7 @@ namespace Singularity {
             // Avoid blank/missing placeholders: if the themed icon can't be resolved, use a generic fallback.
             if (gicon is ThemedIcon) {
                 var display = Gdk.Display.get_default();
-                var theme = (display != null) ? Gtk.IconTheme.get_for_display(display) : null;
+                var theme = (display != null) ? Sit.IconTheme.get_for_display(display) : null;
                 foreach (var name in ((ThemedIcon) gicon).get_names()) {
                     if (theme != null && theme.has_icon(name)) {
                         icon_widget.icon_name = name;

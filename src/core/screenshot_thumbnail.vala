@@ -1,14 +1,14 @@
 using GLib;
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ScreenshotThumbnail : Gtk.Window {
+    public class ScreenshotThumbnail : Sit.Window {
         private static ScreenshotThumbnail? _instance = null;
-        private Gtk.Picture _picture;
-        private Gtk.Label _status;
-        private Gtk.Box _actions;
+        private Sit.Picture _picture;
+        private Sit.Label _status;
+        private Sit.Box _actions;
         private string _path = "";
         private uint _timeout_id = 0;
         private bool _hovered = false;
@@ -16,58 +16,58 @@ namespace Singularity {
 
         public signal void action_requested(string path, string action);
 
-        public static ScreenshotThumbnail get_default(Gtk.Application app) {
+        public static ScreenshotThumbnail get_default(Sit.Application app) {
             if (_instance == null) _instance = new ScreenshotThumbnail(app);
             return _instance;
         }
 
-        private ScreenshotThumbnail(Gtk.Application app) {
+        private ScreenshotThumbnail(Sit.Application app) {
             Object(application: app);
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-screenshot-thumbnail");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_margin(this, GtkLayerShell.Edge.BOTTOM, 24);
-            GtkLayerShell.set_margin(this, GtkLayerShell.Edge.RIGHT, 24);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-screenshot-thumbnail");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.BOTTOM, 24);
+            Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.RIGHT, 24);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("screenshot-thumbnail");
 
-            var card = new Gtk.Box(Gtk.Orientation.VERTICAL, 8);
+            var card = new Sit.Box(Sit.Orientation.VERTICAL, 8);
             card.add_css_class("dialog-card");
             card.add_css_class("screenshot-thumbnail-card");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
 
-            _picture = new Gtk.Picture();
-            _picture.content_fit = Gtk.ContentFit.CONTAIN;
+            _picture = new Sit.Picture();
+            _picture.content_fit = Sit.ContentFit.CONTAIN;
             _picture.can_shrink = true;
-            _picture.halign = Gtk.Align.CENTER;
+            _picture.halign = Sit.Align.CENTER;
             _picture.add_css_class("screenshot-thumbnail-image");
             _picture.tooltip_text = _("Mark Up");
             _picture.cursor = new Gdk.Cursor.from_name("pointer", null);
-            var click = new Gtk.GestureClick();
+            var click = new Sit.GestureClick();
             click.released.connect(() => run("markup"));
             _picture.add_controller(click);
 
-            var close_btn = new Gtk.Button.from_icon_name("window-close-symbolic");
+            var close_btn = new Sit.Button.from_icon_name("window-close-symbolic");
             close_btn.add_css_class("flat");
             close_btn.add_css_class("singularity-hover-btn");
-            close_btn.halign = Gtk.Align.END;
-            close_btn.valign = Gtk.Align.START;
+            close_btn.halign = Sit.Align.END;
+            close_btn.valign = Sit.Align.START;
             close_btn.margin_top = 6;
             close_btn.margin_end = 6;
             close_btn.tooltip_text = _("Close");
-            close_btn.update_property(Gtk.AccessibleProperty.LABEL, _("Close"), -1);
+            close_btn.update_property(Sit.AccessibleProperty.LABEL, _("Close"), -1);
             close_btn.clicked.connect(dismiss);
 
-            var overlay = new Gtk.Overlay();
+            var overlay = new Sit.Overlay();
             overlay.child = _picture;
             overlay.add_overlay(close_btn);
             overlay.add_css_class("singularity-hover-on-content");
             card.append(overlay);
 
-            _status = new Gtk.Label("");
+            _status = new Sit.Label("");
             _status.add_css_class("caption");
             _status.add_css_class("dim-label");
             _status.ellipsize = Pango.EllipsizeMode.END;
@@ -75,8 +75,8 @@ namespace Singularity {
             _status.margin_start = 4;
             card.append(_status);
 
-            _actions = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 2);
-            _actions.halign = Gtk.Align.CENTER;
+            _actions = new Sit.Box(Sit.Orientation.HORIZONTAL, 2);
+            _actions.halign = Sit.Align.CENTER;
             add_action("singularity-markup-symbolic", _("Mark Up"), "markup");
             var note_btn = add_action("document-send-symbolic", _("Add to a Note"), "");
             note_btn.visible = Singularity.Notes.NotePicker.available();
@@ -93,7 +93,7 @@ namespace Singularity {
             add_action("user-trash-symbolic", _("Move to Trash"), "trash");
             card.append(_actions);
 
-            var motion = new Gtk.EventControllerMotion();
+            var motion = new Sit.EventControllerMotion();
             motion.enter.connect(() => _hovered = true);
             motion.leave.connect(() => {
                 _hovered = false;
@@ -104,11 +104,11 @@ namespace Singularity {
             set_child(card);
         }
 
-        private Gtk.Button add_action(string icon, string label, string action) {
-            var btn = new Gtk.Button.from_icon_name(icon);
+        private Sit.Button add_action(string icon, string label, string action) {
+            var btn = new Sit.Button.from_icon_name(icon);
             btn.add_css_class("flat");
             btn.tooltip_text = label;
-            btn.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            btn.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             if (action != "") btn.clicked.connect(() => run(action));
             _actions.append(btn);
             return btn;
@@ -124,7 +124,7 @@ namespace Singularity {
                 warning("[ScreenshotThumbnail] preview failed: %s", e.message);
                 _picture.paintable = null;
             }
-            if (monitor != null) GtkLayerShell.set_monitor(this, monitor);
+            if (monitor != null) Sit.LayerShell.set_monitor(this, monitor);
             present();
             arm_timeout(8);
         }

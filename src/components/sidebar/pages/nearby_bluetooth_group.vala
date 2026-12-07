@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -45,7 +45,7 @@ namespace Singularity.SidebarPages {
         private void choose_files(string address) {
             var dialog = new FileDialog();
             dialog.title = _("Send Files");
-            dialog.open_multiple.begin(get_root() as Gtk.Window, null, (o, r) => {
+            dialog.open_multiple.begin(get_root() as Sit.Window, null, (o, r) => {
                 try {
                     var model = dialog.open_multiple.end(r);
                     File[] files = {};

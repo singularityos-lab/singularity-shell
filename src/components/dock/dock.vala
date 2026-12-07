@@ -1,10 +1,10 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using Gee;
 
 namespace Singularity {
 
-    public class Dock : Gtk.Window, Singularity.DebugInspectable {
+    public class Dock : Sit.Window, Singularity.DebugInspectable {
         private Box dock_box;
         private DockMotionHints? motion_hints = null;
         private DockMagnifier magnifier;
@@ -19,7 +19,7 @@ namespace Singularity {
         private ScrolledWindow end_viewport;
         private DockResourcesArea resources_area;
         private Box center_wrapper;
-        private HashMap<string, Gtk.Widget> layout_items = new HashMap<string, Gtk.Widget>();
+        private HashMap<string, Sit.Widget> layout_items = new HashMap<string, Sit.Widget>();
         private BarLayout? bar_layout;
         private BarLayoutEditController? layout_editor;
         private bool saving_bar_layout = false;
@@ -31,7 +31,7 @@ namespace Singularity {
         private Label clock_label;
         private uint _refresh_timeout_id = 0;
         private bool _app_items_dirty = false;
-        private HashMap<string, Gtk.Widget> _item_cache = new HashMap<string, Gtk.Widget>();
+        private HashMap<string, Sit.Widget> _item_cache = new HashMap<string, Sit.Widget>();
         private int _cached_icon_size = -1;
         private Gee.HashSet<string>? _open_apps = null;
         private bool _cached_extended = false;
@@ -60,8 +60,8 @@ namespace Singularity {
         private uint _slide_timer_id = 0;
         private uint _fade_timer_id = 0;
         private uint _leave_timeout_id = 0;
-        private Gtk.Window? _reveal_barrier = null;
-        private GtkLayerShell.Edge _reveal_barrier_edge = GtkLayerShell.Edge.BOTTOM;
+        private Sit.Window? _reveal_barrier = null;
+        private Sit.LayerShell.Edge _reveal_barrier_edge = Sit.LayerShell.Edge.BOTTOM;
         private int _last_dimension = 0;
         private int _current_margin = 0;
         private int _rest_margin = 0;
@@ -74,7 +74,7 @@ namespace Singularity {
             new HashMap<Singularity.DockItemExtension, ulong>();
         private HashSet<string> _kept_expanded = new HashSet<string>();
         private int _expanded_count = 0;
-        private Gtk.Popover? _preview_popover = null;
+        private Sit.Popover? _preview_popover = null;
         private uint _preview_dismiss_id = 0;
         private uint _preview_show_id = 0;
         private bool _preview_open = false;
@@ -109,7 +109,7 @@ namespace Singularity {
             return gdk_monitor;
         }
 
-        public Dock(Gtk.Application app, bool is_primary = true, Gdk.Monitor? target_monitor = null) {
+        public Dock(Sit.Application app, bool is_primary = true, Gdk.Monitor? target_monitor = null) {
             Object(application: app);
             this.is_primary = is_primary;
             this.gdk_monitor = target_monitor;
@@ -118,14 +118,14 @@ namespace Singularity {
 
             init_for_window(this);
             var _shell_mon = target_monitor ?? find_shell_monitor();
-            if (_shell_mon != null) GtkLayerShell.set_monitor(this, _shell_mon);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
+            if (_shell_mon != null) Sit.LayerShell.set_monitor(this, _shell_mon);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
             // Manual exclusive zone: exclude the bottom shadow margin so windows
             // snap to the visual dock edge, not the shadow area.
             set_exclusive_zone(this, 0);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
 
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -249,7 +249,7 @@ namespace Singularity {
                 update_visibility_mode();
                 update_autohide_state();
                 if (!_settings.get_boolean("bar-layout-edit-mode") && _hidden_for_fullscreen) {
-                    set_layer(this, GtkLayerShell.Layer.BACKGROUND);
+                    set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
                 }
                 update_input_region();
             }));
@@ -343,7 +343,7 @@ namespace Singularity {
                 update_autohide_state();
             });
 
-            var motion = new Gtk.EventControllerMotion();
+            var motion = new Sit.EventControllerMotion();
             motion.enter.connect(() => {
                 if (_leave_timeout_id != 0) {
                     GLib.Source.remove(_leave_timeout_id);
@@ -386,7 +386,7 @@ namespace Singularity {
             });
             // Attach to the window widget so the hot-strip at the screen edge
             // (visible when dock is hidden) reliably fires enter/leave.
-            ((Gtk.Widget) this).add_controller(motion);
+            ((Sit.Widget) this).add_controller(motion);
             map.connect_after(() => update_input_region());
 
             _sig_app_title_changed = app_system.app_title_changed.connect((win) => {
@@ -445,9 +445,9 @@ namespace Singularity {
         }
 
         private void update_background_effect() {
-            Gtk.Widget[] shapes = dock_style == "panel"
-                ? new Gtk.Widget[] { main_container }
-                : new Gtk.Widget[] { start_viewport, center_viewport, end_viewport };
+            Sit.Widget[] shapes = dock_style == "panel"
+                ? new Sit.Widget[] { main_container }
+                : new Sit.Widget[] { start_viewport, center_viewport, end_viewport };
             Singularity.Style.BackgroundEffect.apply_shapes(this, shapes,
                 Singularity.Style.BackgroundEffect.read(_settings));
         }
@@ -473,10 +473,10 @@ namespace Singularity {
             main_container.margin_bottom = 0;
             main_container.margin_start = 0;
             main_container.margin_end = 0;
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, 0);
-            set_margin(this, GtkLayerShell.Edge.LEFT, 0);
-            set_margin(this, GtkLayerShell.Edge.RIGHT, 0);
-            set_margin(this, GtkLayerShell.Edge.TOP, 0);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, 0);
+            set_margin(this, Sit.LayerShell.Edge.LEFT, 0);
+            set_margin(this, Sit.LayerShell.Edge.RIGHT, 0);
+            set_margin(this, Sit.LayerShell.Edge.TOP, 0);
             _rest_margin = 0;
             if (dock_style == "panel") {
                 _current_margin = 0;
@@ -485,12 +485,12 @@ namespace Singularity {
             if (pos == "left") {
                 _current_margin = gap;
                 _rest_margin = gap;
-                set_margin(this, GtkLayerShell.Edge.LEFT, gap);
+                set_margin(this, Sit.LayerShell.Edge.LEFT, gap);
                 main_container.margin_end = gap + magnifier.headroom(true);
             } else if (pos == "right") {
                 _current_margin = gap;
                 _rest_margin = gap;
-                set_margin(this, GtkLayerShell.Edge.RIGHT, gap);
+                set_margin(this, Sit.LayerShell.Edge.RIGHT, gap);
                 main_container.margin_start = gap + magnifier.headroom(true);
             } else {
                 _current_margin = gap;
@@ -499,7 +499,7 @@ namespace Singularity {
                 // much so the shadow is not clipped at the surface edge,
                 // while the dock stays at the same visual gap (#162).
                 _rest_margin = int.max(0, gap - 21);
-                set_margin(this, GtkLayerShell.Edge.BOTTOM, _rest_margin);
+                set_margin(this, Sit.LayerShell.Edge.BOTTOM, _rest_margin);
                 main_container.margin_top = gap + magnifier.headroom(true);
             }
         }
@@ -507,10 +507,10 @@ namespace Singularity {
         private void update_position() {
             string pos = _settings.get_string("dock-position");
 
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, false);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, false);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, false);
-            set_anchor(this, GtkLayerShell.Edge.TOP, false);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, false);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, false);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, false);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, false);
 
             dock_box.orientation = Orientation.HORIZONTAL;
             start_area.orientation = Orientation.HORIZONTAL;
@@ -532,9 +532,9 @@ namespace Singularity {
             // pill never moves, content scrolls inside it smoothly.
 
             if (pos == "left") {
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                 dock_box.orientation = Orientation.VERTICAL;
                 start_area.orientation = Orientation.VERTICAL;
                 start_viewport.halign = Align.CENTER;
@@ -546,9 +546,9 @@ namespace Singularity {
                 end_viewport.halign = Align.CENTER;
                 end_viewport.valign = Align.END;
             } else if (pos == "right") {
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-                set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+                set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                 dock_box.orientation = Orientation.VERTICAL;
                 start_area.orientation = Orientation.VERTICAL;
                 start_viewport.halign = Align.CENTER;
@@ -560,9 +560,9 @@ namespace Singularity {
                 end_viewport.halign = Align.CENTER;
                 end_viewport.valign = Align.END;
             } else {
-                set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+                set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             }
             update_layout_surface_size();
             update_layout_viewports();
@@ -627,11 +627,11 @@ namespace Singularity {
             if (_disposed) return;
             bool editing = _settings.get_boolean("bar-layout-edit-mode");
             bool vertical = is_dock_vertical();
-            Gtk.Adjustment start_adjustment = vertical
+            Sit.Adjustment start_adjustment = vertical
                 ? start_viewport.vadjustment : start_viewport.hadjustment;
-            Gtk.Adjustment center_adjustment = vertical
+            Sit.Adjustment center_adjustment = vertical
                 ? center_viewport.vadjustment : center_viewport.hadjustment;
-            Gtk.Adjustment end_adjustment = vertical
+            Sit.Adjustment end_adjustment = vertical
                 ? end_viewport.vadjustment : end_viewport.hadjustment;
 
             start_adjustment.value = start_adjustment.lower;
@@ -656,9 +656,9 @@ namespace Singularity {
             if (dock_style == "panel") {
                 add_css_class("dock-panel-mode");
                 remove_css_class("dock-floating-mode");
-                set_margin(this, GtkLayerShell.Edge.BOTTOM, 0);
-                set_margin(this, GtkLayerShell.Edge.LEFT, 0);
-                set_margin(this, GtkLayerShell.Edge.RIGHT, 0);
+                set_margin(this, Sit.LayerShell.Edge.BOTTOM, 0);
+                set_margin(this, Sit.LayerShell.Edge.LEFT, 0);
+                set_margin(this, Sit.LayerShell.Edge.RIGHT, 0);
             } else {
                 add_css_class("dock-floating-mode");
                 remove_css_class("dock-panel-mode");
@@ -714,7 +714,7 @@ namespace Singularity {
         private void apply_bar_layout() {
             if (bar_layout == null) return;
             layout_editor?.detach_controls();
-            foreach (Gtk.Widget widget in layout_items.values) detach_layout_item(widget);
+            foreach (Sit.Widget widget in layout_items.values) detach_layout_item(widget);
             append_layout_section(start_area, bar_layout.get_items(BarSection.LEFT));
             append_layout_section(center_wrapper, bar_layout.get_items(BarSection.CENTER));
             append_layout_section(end_area, bar_layout.get_items(BarSection.RIGHT));
@@ -746,25 +746,25 @@ namespace Singularity {
 
         private void append_layout_section(Box section, string[] item_ids) {
             foreach (string item_id in item_ids) {
-                Gtk.Widget? widget = layout_items[item_id];
+                Sit.Widget? widget = layout_items[item_id];
                 if (widget != null) section.append(widget);
             }
         }
 
-        private void detach_layout_item(Gtk.Widget widget) {
+        private void detach_layout_item(Sit.Widget widget) {
             if (widget.parent is Box) ((Box) widget.parent).remove(widget);
         }
 
         private void set_body_class(string css_class, bool enabled) {
-            Gtk.Widget[] bodies = { start_viewport, center_viewport, end_viewport };
-            foreach (Gtk.Widget body in bodies) {
+            Sit.Widget[] bodies = { start_viewport, center_viewport, end_viewport };
+            foreach (Sit.Widget body in bodies) {
                 if (enabled) body.add_css_class(css_class);
                 else body.remove_css_class(css_class);
             }
         }
 
         private void remove_dynamic_layout_item(string item_id) {
-            Gtk.Widget? widget = layout_items[item_id];
+            Sit.Widget? widget = layout_items[item_id];
             if (widget == null) return;
             detach_layout_item(widget);
             layout_items.unset(item_id);
@@ -782,7 +782,7 @@ namespace Singularity {
         private void pin_expansion() {
             _expanded_count++;
             if (_dock_pinned || is_dock_vertical() || !applications_centered()) return;
-            Gtk.Allocation alloc;
+            Sit.Allocation alloc;
             center_viewport.get_allocation(out alloc);
             if (alloc.x <= 0) return;
             center_viewport.margin_start = alloc.x;
@@ -810,7 +810,7 @@ namespace Singularity {
                 start_btn.add_css_class("start-button");
 
                 var logo = new Image.from_icon_name("view-app-grid-symbolic");
-                var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                 if (icon_theme.has_icon("emblem-singularity")) {
                     logo.icon_name = "emblem-singularity";
                 }
@@ -967,9 +967,9 @@ namespace Singularity {
 
         public string[] debug_list_vars() {
             var edge = _dock_edge();
-            int gls_margin = GtkLayerShell.get_margin(this, edge);
-            int excl = GtkLayerShell.get_exclusive_zone(this);
-            string layer = GtkLayerShell.get_layer(this).to_string();
+            int gls_margin = Sit.LayerShell.get_margin(this, edge);
+            int excl = Sit.LayerShell.get_exclusive_zone(this);
+            string layer = Sit.LayerShell.get_layer(this).to_string();
             string box_size = (dock_box != null)
                 ? "%dx%d".printf(dock_box.get_width(), dock_box.get_height()) : "null";
             string box_mapped = (dock_box != null) ? dock_box.get_mapped().to_string() : "null";
@@ -1055,11 +1055,11 @@ namespace Singularity {
             }
         }
 
-        private GtkLayerShell.Edge _dock_edge() {
+        private Sit.LayerShell.Edge _dock_edge() {
             string pos = _settings.get_string("dock-position");
-            if (pos == "left") return GtkLayerShell.Edge.LEFT;
-            if (pos == "right") return GtkLayerShell.Edge.RIGHT;
-            return GtkLayerShell.Edge.BOTTOM;
+            if (pos == "left") return Sit.LayerShell.Edge.LEFT;
+            if (pos == "right") return Sit.LayerShell.Edge.RIGHT;
+            return Sit.LayerShell.Edge.BOTTOM;
         }
 
         private bool is_any_window_maximized_on_my_monitor() {
@@ -1113,7 +1113,7 @@ namespace Singularity {
                 _fade_timer_id = 0;
             }
             if (!_hidden_for_fullscreen) {
-                set_layer(this, GtkLayerShell.Layer.OVERLAY);
+                set_layer(this, Sit.LayerShell.Layer.OVERLAY);
             }
             update_dock_reservation();
             if (!hide && !get_mapped()) present();
@@ -1121,8 +1121,8 @@ namespace Singularity {
             pulse_frame_clock();
         }
 
-        private void slide_content(bool hide, GtkLayerShell.Edge edge) {
-            bool vertical = edge != GtkLayerShell.Edge.BOTTOM;
+        private void slide_content(bool hide, Sit.LayerShell.Edge edge) {
+            bool vertical = edge != Sit.LayerShell.Edge.BOTTOM;
             string property = vertical ? "translate-x" : "translate-y";
             string other = vertical ? "translate-y" : "translate-x";
             Singularity.Motion.cancel(hide_motion, other);
@@ -1130,7 +1130,7 @@ namespace Singularity {
             else hide_motion.translate_x = 0.0;
             double distance = double.max(_last_dimension, vertical ? get_width() : get_height()) + 8.0;
             double target = 0.0;
-            if (hide) target = edge == GtkLayerShell.Edge.LEFT ? -distance : distance;
+            if (hide) target = edge == Sit.LayerShell.Edge.LEFT ? -distance : distance;
             if (Singularity.Motion.reduced()) {
                 Singularity.Motion.cancel(hide_motion, property);
                 if (vertical) hide_motion.translate_x = 0.0;
@@ -1152,7 +1152,7 @@ namespace Singularity {
             queue_draw();
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             Gdk.RGBA clear = { 0.0f, 0.0f, 0.0f, 0.0f };
             snapshot.append_color(clear, Graphene.Rect() { origin = { 0.0f, 0.0f }, size = { 1.0f, 1.0f } });
             update_background_effect();
@@ -1175,29 +1175,29 @@ namespace Singularity {
             }
             if (_reveal_barrier == null) {
                 _reveal_barrier_edge = edge;
-                var bar = new Gtk.Window();
+                var bar = new Sit.Window();
                 bar.application = this.application;
                 bar.add_css_class("dock-reveal-barrier");
-                GtkLayerShell.init_for_window(bar);
+                Sit.LayerShell.init_for_window(bar);
                 var mon = get_target_monitor() ?? find_shell_monitor();
-                if (mon != null) GtkLayerShell.set_monitor(bar, mon);
-                GtkLayerShell.set_layer(bar, GtkLayerShell.Layer.TOP);
-                GtkLayerShell.set_namespace(bar, "singularity-dock-reveal");
-                GtkLayerShell.set_exclusive_zone(bar, 0);
+                if (mon != null) Sit.LayerShell.set_monitor(bar, mon);
+                Sit.LayerShell.set_layer(bar, Sit.LayerShell.Layer.TOP);
+                Sit.LayerShell.set_namespace(bar, "singularity-dock-reveal");
+                Sit.LayerShell.set_exclusive_zone(bar, 0);
                 var content = new Box(Orientation.HORIZONTAL, 0);
-                if (edge == GtkLayerShell.Edge.BOTTOM) {
-                    GtkLayerShell.set_anchor(bar, GtkLayerShell.Edge.BOTTOM, true);
-                    GtkLayerShell.set_anchor(bar, GtkLayerShell.Edge.LEFT, true);
-                    GtkLayerShell.set_anchor(bar, GtkLayerShell.Edge.RIGHT, true);
+                if (edge == Sit.LayerShell.Edge.BOTTOM) {
+                    Sit.LayerShell.set_anchor(bar, Sit.LayerShell.Edge.BOTTOM, true);
+                    Sit.LayerShell.set_anchor(bar, Sit.LayerShell.Edge.LEFT, true);
+                    Sit.LayerShell.set_anchor(bar, Sit.LayerShell.Edge.RIGHT, true);
                     content.set_size_request(-1, 2);
                 } else {
-                    GtkLayerShell.set_anchor(bar, edge, true);
-                    GtkLayerShell.set_anchor(bar, GtkLayerShell.Edge.TOP, true);
-                    GtkLayerShell.set_anchor(bar, GtkLayerShell.Edge.BOTTOM, true);
+                    Sit.LayerShell.set_anchor(bar, edge, true);
+                    Sit.LayerShell.set_anchor(bar, Sit.LayerShell.Edge.TOP, true);
+                    Sit.LayerShell.set_anchor(bar, Sit.LayerShell.Edge.BOTTOM, true);
                     content.set_size_request(2, -1);
                 }
                 bar.set_child(content);
-                var motion = new Gtk.EventControllerMotion();
+                var motion = new Sit.EventControllerMotion();
                 motion.enter.connect(() => {
                     if (_leave_timeout_id != 0) {
                         GLib.Source.remove(_leave_timeout_id);
@@ -1207,7 +1207,7 @@ namespace Singularity {
                     _hover_start_us = GLib.get_monotonic_time();
                     update_autohide_state();
                 });
-                ((Gtk.Widget) bar).add_controller(motion);
+                ((Sit.Widget) bar).add_controller(motion);
                 _reveal_barrier = bar;
             }
             _reveal_barrier.present();
@@ -1222,7 +1222,7 @@ namespace Singularity {
                 return;
             }
             if (_settings.get_boolean("bar-layout-edit-mode")) {
-                set_layer(this, GtkLayerShell.Layer.OVERLAY);
+                set_layer(this, Sit.LayerShell.Layer.OVERLAY);
                 present();
                 queue_resize();
                 return;
@@ -1284,7 +1284,7 @@ namespace Singularity {
             bool fs = is_any_window_fullscreen_on_my_monitor();
             if (_settings.get_boolean("bar-layout-edit-mode")) {
                 _hidden_for_fullscreen = fs;
-                set_layer(this, GtkLayerShell.Layer.OVERLAY);
+                set_layer(this, Sit.LayerShell.Layer.OVERLAY);
                 present();
                 return;
             }
@@ -1292,9 +1292,9 @@ namespace Singularity {
             _hidden_for_fullscreen = fs;
             if (fs) {
                 set_exclusive_zone(this, 0);
-                set_layer(this, GtkLayerShell.Layer.BACKGROUND);
+                set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
             } else {
-                set_layer(this, GtkLayerShell.Layer.OVERLAY);
+                set_layer(this, Sit.LayerShell.Layer.OVERLAY);
                 // A layer change on an idle, occluded surface (e.g. a maximized
                 // window covering it) is not composited until a frame is
                 // committed, so closing a focused fullscreen window left the
@@ -1332,22 +1332,22 @@ namespace Singularity {
             while (child != null) {
                 // Dock items are wrapper Boxes that stash dock_button in data;
                 // workspace/window buttons are direct Buttons.
-                Gtk.Button? btn = child as Gtk.Button;
+                Sit.Button? btn = child as Sit.Button;
                 string? btn_id = null;
                 if (btn != null) {
                     btn_id = btn.get_data<string>("app_id");
-                } else if (child is Gtk.Box) {
-                    btn = (child as Gtk.Box).get_data<Gtk.Button>("dock_button");
+                } else if (child is Sit.Box) {
+                    btn = (child as Sit.Box).get_data<Sit.Button>("dock_button");
                     btn_id = child.get_data<string>("app_id");
                 }
                 if (btn != null && btn_id != null) {
                     bool match = app_id != null && app_system.app_ids_match(btn_id, app_id);
                     if (match) {
                         btn.add_css_class("active");
-                        (child as Gtk.Box)?.add_css_class("active-wrapper");
+                        (child as Sit.Box)?.add_css_class("active-wrapper");
                     } else {
                         btn.remove_css_class("active");
-                        (child as Gtk.Box)?.remove_css_class("active-wrapper");
+                        (child as Sit.Box)?.remove_css_class("active-wrapper");
                     }
                 }
                 child = child.get_next_sibling();
@@ -1361,7 +1361,7 @@ namespace Singularity {
             while (child != null) {
                 string? wrapper_id = child.get_data<string>("app_id");
                 if (wrapper_id != null && app_system.app_ids_match(wrapper_id, app_id)) {
-                    var wrapper = child as Gtk.Box;
+                    var wrapper = child as Sit.Box;
                     if (wrapper != null) {
                         DockLaunchFeedback.play(wrapper, _settings.get_string("dock-position"));
                     }
@@ -1470,20 +1470,20 @@ namespace Singularity {
          * (Re)build the icon and suffix-area of a dock item based on currently
          * registered DockItemExtensions and any DBus-pushed widgets. Idempotent.
          */
-        private void apply_extensions_to_item(Gtk.Widget wrapper, string app_id, GLib.AppInfo? app_info, int icon_size) {
+        private void apply_extensions_to_item(Sit.Widget wrapper, string app_id, GLib.AppInfo? app_info, int icon_size) {
             var btn = wrapper.get_data<Button>("dock_button");
             var item_overlay = wrapper.get_data<Overlay>("item_overlay");
-            var suffix_box = wrapper.get_data<Gtk.Box>("suffix_box");
-            var suffix_revealer = wrapper.get_data<Gtk.Revealer>("suffix_revealer");
+            var suffix_box = wrapper.get_data<Sit.Box>("suffix_box");
+            var suffix_revealer = wrapper.get_data<Sit.Revealer>("suffix_revealer");
             if (btn == null || item_overlay == null || suffix_box == null || suffix_revealer == null) return;
 
-            var previous = wrapper.get_data<Gee.ArrayList<Gtk.Widget>>("extension_overlays");
+            var previous = wrapper.get_data<Gee.ArrayList<Sit.Widget>>("extension_overlays");
             if (previous != null) {
                 foreach (var old in previous) {
                     if (old.get_parent() == item_overlay) item_overlay.remove_overlay(old);
                 }
             }
-            var added = new Gee.ArrayList<Gtk.Widget>();
+            var added = new Gee.ArrayList<Sit.Widget>();
             wrapper.set_data("extension_overlays", added);
             // Clear suffix area
             Widget? sc = suffix_box.get_first_child();
@@ -1497,7 +1497,7 @@ namespace Singularity {
             // all suffix widgets + icon overlays.
             Gdk.Paintable? icon_override = null;
             bool has_suffix = false;
-            var icon_overlays = new Gee.ArrayList<Gtk.Widget>();
+            var icon_overlays = new Gee.ArrayList<Sit.Widget>();
             foreach (var ext in _item_extensions) {
                 if (!ext.matches(app_id)) continue;
                 if (icon_override == null) icon_override = ext.get_icon_override(app_id);
@@ -1512,7 +1512,7 @@ namespace Singularity {
             }
 
             if (icon_override != null) {
-                // Use Gtk.Image (not Picture) so the paintable is rendered at
+                // Use Sit.Image (not Picture) so the paintable is rendered at
                 // exactly icon_size - Picture's natural size = the texture's
                 // natural size, which would blow up the dock.
                 var artwork = new Singularity.Widgets.MediaArtwork(icon_size, 18);
@@ -1546,7 +1546,7 @@ namespace Singularity {
             }
 
             // Pill styling only when there's a suffix widget to show.
-            var pill = wrapper.get_data<Gtk.Box>("pill");
+            var pill = wrapper.get_data<Sit.Box>("pill");
             if (pill != null) {
                 if (has_suffix) pill.add_css_class("has-suffix");
                 else pill.remove_css_class("has-suffix");
@@ -1714,7 +1714,7 @@ namespace Singularity {
             }
 
             // Reorder to match desired sequence
-            Gtk.Widget? prev = null;
+            Sit.Widget? prev = null;
             foreach (var key in desired_keys) {
                 if (_item_cache.has_key(key)) {
                     dock_box.reorder_child_after(_item_cache[key], prev);
@@ -1781,8 +1781,8 @@ namespace Singularity {
             return "%lu".printf((ulong) win.handle);
         }
 
-        private void update_dock_item_indicators(Gtk.Widget wrapper, int win_count) {
-            var indicator_row = wrapper.get_data<Gtk.Box>("indicator_row");
+        private void update_dock_item_indicators(Sit.Widget wrapper, int win_count) {
+            var indicator_row = wrapper.get_data<Sit.Box>("indicator_row");
             if (indicator_row == null) return;
             Widget? kept = null;
             if (win_count > 0) kept = DockLaunchFeedback.take_dot(wrapper);
@@ -1825,7 +1825,7 @@ namespace Singularity {
             }
         }
 
-        private void arm_preview_show(Gtk.Widget anchor, string app_id, void* handle = null) {
+        private void arm_preview_show(Sit.Widget anchor, string app_id, void* handle = null) {
             if (!_settings.get_boolean("dock-window-previews")) return;
             string key = "%s:%lu".printf(app_id, (ulong) handle);
             if (_preview_open && _preview_app_id != key) {
@@ -1847,7 +1847,7 @@ namespace Singularity {
             if (_preview_popover != null) {
                 var pop = _preview_popover;
                 _preview_popover = null;
-                var rev = pop.get_child() as Gtk.Revealer;
+                var rev = pop.get_child() as Sit.Revealer;
                 if (rev != null && rev.reveal_child) {
                     rev.reveal_child = false;
                     GLib.Timeout.add(rev.transition_duration, () => {
@@ -1866,14 +1866,14 @@ namespace Singularity {
             }
         }
 
-        private Gtk.Widget build_preview_tile(AppSystem.Window win) {
+        private Sit.Widget build_preview_tile(AppSystem.Window win) {
             void* h = win.handle;
-            var overlay = new Gtk.Overlay();
+            var overlay = new Sit.Overlay();
             overlay.add_css_class("dock-window-preview");
             overlay.set_size_request(240, 150);
 
-            var pic = new Gtk.Picture();
-            pic.content_fit = Gtk.ContentFit.CONTAIN;
+            var pic = new Sit.Picture();
+            pic.content_fit = Sit.ContentFit.CONTAIN;
             overlay.set_child(pic);
 
             if (h != null) {
@@ -1891,7 +1891,7 @@ namespace Singularity {
                 });
             }
 
-            var title = new Gtk.Label(win.title != null && win.title != "" ? win.title : win.app_id);
+            var title = new Sit.Label(win.title != null && win.title != "" ? win.title : win.app_id);
             title.add_css_class("dock-window-preview-title");
             title.ellipsize = Pango.EllipsizeMode.END;
             title.halign = Align.START;
@@ -1913,7 +1913,7 @@ namespace Singularity {
             });
             overlay.add_overlay(close);
 
-            var click = new Gtk.GestureClick();
+            var click = new Sit.GestureClick();
             click.pressed.connect(() => {
                 if (h != null) Singularity.wayland_activate_window(h);
                 dismiss_window_previews();
@@ -1923,7 +1923,7 @@ namespace Singularity {
             return overlay;
         }
 
-        private void show_window_previews(Gtk.Widget anchor, string app_id, void* handle = null) {
+        private void show_window_previews(Sit.Widget anchor, string app_id, void* handle = null) {
             if (_menu_open) return;
             var wins = new Gee.ArrayList<AppSystem.Window>();
             foreach (var win in app_system.get_windows()) {
@@ -1943,33 +1943,33 @@ namespace Singularity {
 
             dismiss_window_previews();
 
-            var pop = new Gtk.Popover();
+            var pop = new Sit.Popover();
             pop.autohide = false;
             pop.has_arrow = false;
             pop.add_css_class("dock-window-previews");
             var edge = _dock_edge();
-            pop.position = (edge == GtkLayerShell.Edge.LEFT) ? Gtk.PositionType.RIGHT
-                : (edge == GtkLayerShell.Edge.RIGHT) ? Gtk.PositionType.LEFT
-                : Gtk.PositionType.TOP;
+            pop.position = (edge == Sit.LayerShell.Edge.LEFT) ? Sit.PositionType.RIGHT
+                : (edge == Sit.LayerShell.Edge.RIGHT) ? Sit.PositionType.LEFT
+                : Sit.PositionType.TOP;
 
-            var row = new Gtk.Box(Orientation.HORIZONTAL, 8);
+            var row = new Sit.Box(Orientation.HORIZONTAL, 8);
             row.add_css_class("dock-window-previews-row");
             foreach (var win in wins) row.append(build_preview_tile(win));
 
-            var revealer = new Gtk.Revealer();
+            var revealer = new Sit.Revealer();
             revealer.transition_duration = 160;
-            revealer.transition_type = (edge == GtkLayerShell.Edge.LEFT) ? Gtk.RevealerTransitionType.SLIDE_RIGHT
-                : (edge == GtkLayerShell.Edge.RIGHT) ? Gtk.RevealerTransitionType.SLIDE_LEFT
-                : (edge == GtkLayerShell.Edge.TOP) ? Gtk.RevealerTransitionType.SLIDE_DOWN
-                : Gtk.RevealerTransitionType.SLIDE_UP;
+            revealer.transition_type = (edge == Sit.LayerShell.Edge.LEFT) ? Sit.RevealerTransitionType.SLIDE_RIGHT
+                : (edge == Sit.LayerShell.Edge.RIGHT) ? Sit.RevealerTransitionType.SLIDE_LEFT
+                : (edge == Sit.LayerShell.Edge.TOP) ? Sit.RevealerTransitionType.SLIDE_DOWN
+                : Sit.RevealerTransitionType.SLIDE_UP;
             revealer.reveal_child = false;
             revealer.set_child(row);
             pop.set_child(revealer);
 
-            var pm = new Gtk.EventControllerMotion();
+            var pm = new Sit.EventControllerMotion();
             pm.enter.connect((x, y) => cancel_preview_dismiss());
             pm.leave.connect(() => schedule_preview_dismiss());
-            ((Gtk.Widget) pop).add_controller(pm);
+            ((Sit.Widget) pop).add_controller(pm);
 
             pop.set_parent(main_container);
             pop.set_pointing_to(pointing_to);
@@ -1986,12 +1986,12 @@ namespace Singularity {
             return dock_box.orientation == Orientation.VERTICAL;
         }
 
-        // Plugin suffix widgets are authored as horizontal Gtk.Box rows
+        // Plugin suffix widgets are authored as horizontal Sit.Box rows
         // (icon, icon, icon). When the dock flips to vertical we recursively
-        // re-orient any contained Gtk.Box so the row stacks top-to-bottom
+        // re-orient any contained Sit.Box so the row stacks top-to-bottom
         // instead of left-to-right. The plugin ABI stays unchanged.
-        private void flip_suffix_to_vertical(Gtk.Widget w) {
-            var b = w as Gtk.Box;
+        private void flip_suffix_to_vertical(Sit.Widget w) {
+            var b = w as Sit.Box;
             if (b != null) b.orientation = Orientation.VERTICAL;
             for (var c = w.get_first_child(); c != null; c = c.get_next_sibling())
                 flip_suffix_to_vertical(c);
@@ -2003,26 +2003,26 @@ namespace Singularity {
          * bottom, downward on left/right) - items stay in their column /
          * row without forcing the dock perpendicular dimension to grow.
          */
-        private void build_shell_geometry(out Gtk.Box wrapper, out Gtk.Box pill, int icon_size) {
+        private void build_shell_geometry(out Sit.Box wrapper, out Sit.Box pill, int icon_size) {
             bool vertical = is_dock_vertical();
-            wrapper = new Gtk.Box(Orientation.VERTICAL, 0);
+            wrapper = new Sit.Box(Orientation.VERTICAL, 0);
             wrapper.add_css_class("dock-item-wrapper");
 
-            pill = new Gtk.Box(vertical ? Orientation.VERTICAL : Orientation.HORIZONTAL, 0);
+            pill = new Sit.Box(vertical ? Orientation.VERTICAL : Orientation.HORIZONTAL, 0);
             pill.add_css_class("dock-item-pill");
             pill.halign = Align.CENTER;
             wrapper.append(pill);
 
-            var indicator_row = new Gtk.Box(Orientation.HORIZONTAL, 3);
+            var indicator_row = new Sit.Box(Orientation.HORIZONTAL, 3);
             indicator_row.halign = Align.CENTER;
             indicator_row.add_css_class("dock-indicator-row");
             wrapper.append(indicator_row);
         }
 
-        private void animate_shell_button(Gtk.Box wrapper, Gtk.Box pill, Gtk.Button btn) {
+        private void animate_shell_button(Sit.Box wrapper, Sit.Box pill, Sit.Button btn) {
             wrapper.set_data("dock_button", btn);
-            unowned Gtk.Box item_weak = wrapper;
-            var hover = new Gtk.EventControllerMotion();
+            unowned Sit.Box item_weak = wrapper;
+            var hover = new Sit.EventControllerMotion();
             hover.enter.connect(() => DockIconMotion.entered(item_weak, magnifier.enabled));
             hover.leave.connect(() => DockIconMotion.left(item_weak));
             pill.add_controller(hover);
@@ -2030,13 +2030,13 @@ namespace Singularity {
             DockIconMotion.pressable(wrapper);
         }
 
-        private Gtk.Widget? create_item_for_key(string key, string[] pinned, int icon_size) {
+        private Sit.Widget? create_item_for_key(string key, string[] pinned, int icon_size) {
             if (key == "__update__") {
-                Gtk.Box wrapper, pill;
+                Sit.Box wrapper, pill;
                 build_shell_geometry(out wrapper, out pill, icon_size);
                 var indicator = new UpdateIndicator(icon_size);
                 indicator.restart_requested.connect((version) => {
-                    var app = (Gtk.Application) GLib.Application.get_default();
+                    var app = (Sit.Application) GLib.Application.get_default();
                     var dialog = new PowerConfirmDialog(
                         app,
                         version,
@@ -2048,7 +2048,7 @@ namespace Singularity {
                     dialog.open_dialog();
                 });
                 indicator.live_requested.connect((version, live_class) => {
-                    var app = (Gtk.Application) GLib.Application.get_default();
+                    var app = (Sit.Application) GLib.Application.get_default();
                     bool relogin = live_class == "relogin";
                     var dialog = new PowerConfirmDialog(
                         app,
@@ -2080,14 +2080,14 @@ namespace Singularity {
                 return wrapper;
             }
             if (key == "__activities__") {
-                Gtk.Box wrapper, pill;
+                Sit.Box wrapper, pill;
                 build_shell_geometry(out wrapper, out pill, icon_size);
                 var btn = new Button();
                 btn.add_css_class("dock-item");
                 btn.add_css_class("start-button");
                 btn.has_frame = false;
                 btn.set_size_request(icon_size + 4, icon_size + 4);
-                var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                 var logo = new Image.from_icon_name(
                     icon_theme.has_icon("emblem-singularity")
                         ? "emblem-singularity"
@@ -2099,7 +2099,7 @@ namespace Singularity {
                 return wrapper;
             }
             if (key == "__apps__") {
-                Gtk.Box wrapper, pill;
+                Sit.Box wrapper, pill;
                 build_shell_geometry(out wrapper, out pill, icon_size);
                 var btn = new Button();
                 btn.add_css_class("dock-item");
@@ -2110,13 +2110,13 @@ namespace Singularity {
                 apps_icon.pixel_size = icon_size;
                 btn.set_child(apps_icon);
                 btn.tooltip_text = _("Apps");
-                btn.update_property(Gtk.AccessibleProperty.LABEL, _("Apps"), -1);
+                btn.update_property(Sit.AccessibleProperty.LABEL, _("Apps"), -1);
                 btn.clicked.connect(() => { activities_clicked(); });
                 pill.append(btn);
                 return wrapper;
             }
             if (key == "__ws__") {
-                Gtk.Box wrapper, pill;
+                Sit.Box wrapper, pill;
                 build_shell_geometry(out wrapper, out pill, icon_size);
                 var btn = new Button();
                 btn.add_css_class("dock-item");
@@ -2244,9 +2244,9 @@ namespace Singularity {
             return null;
         }
 
-        private void load_app_icon(Gtk.Image img, string app_id, GLib.AppInfo? app_info,
+        private void load_app_icon(Sit.Image img, string app_id, GLib.AppInfo? app_info,
                                    AppSystem.Window? win = null) {
-            var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
             if (app_info != null) {
                 var icon = app_info.get_icon();
                 if (icon is ThemedIcon) {
@@ -2291,7 +2291,7 @@ namespace Singularity {
             bool is_running = win_count > 0;
             string display_name = app_info != null ? app_info.get_display_name() : app_id;
             var menu = new Singularity.Widgets.ContextMenu(parent);
-            menu.position = Gtk.PositionType.TOP;
+            menu.position = Sit.PositionType.TOP;
             menu.unmap.connect(() => {
                 _menu_open = false;
                 update_autohide_state();
@@ -2413,9 +2413,9 @@ namespace Singularity {
                             Singularity.close_window(win.handle);
                     }
                 });
-                var force_separator = new Gtk.Separator(Gtk.Orientation.HORIZONTAL);
+                var force_separator = new Sit.Separator(Sit.Orientation.HORIZONTAL);
                 var force_row = new Singularity.Widgets.MenuRow("Force Kill", "process-stop-symbolic");
-                force_row.halign = Gtk.Align.FILL;
+                force_row.halign = Sit.Align.FILL;
                 force_row.add_css_class("destructive-action");
                 force_separator.visible = shift_held;
                 force_row.visible = shift_held;
@@ -2441,9 +2441,9 @@ namespace Singularity {
                 }
             }
             if (app_system.app_ids_match(app_id, "dev.sinty.leafs") && FileUtils.test("/usr/bin/ush", FileTest.IS_EXECUTABLE)) {
-                var host_separator = new Gtk.Separator(Gtk.Orientation.HORIZONTAL);
+                var host_separator = new Sit.Separator(Sit.Orientation.HORIZONTAL);
                 var host_row = new Singularity.Widgets.MenuRow(_("Host Shell"), "utilities-terminal-symbolic");
-                host_row.halign = Gtk.Align.FILL;
+                host_row.halign = Sit.Align.FILL;
                 host_row.add_css_class("destructive-action");
                 host_separator.visible = shift_held;
                 host_row.visible = shift_held;
@@ -2547,8 +2547,8 @@ namespace Singularity {
         // A dropped resource rendered as a dock item - identical pill
         // geometry, hover and click behaviour to an app icon (no special
         // bounce / styling), just a different icon and click action.
-        private Gtk.Widget create_resource_item(string uri, int icon_size) {
-            Gtk.Box wrapper, pill;
+        private Sit.Widget create_resource_item(string uri, int icon_size) {
+            Sit.Box wrapper, pill;
             build_shell_geometry(out wrapper, out pill, icon_size);
             wrapper.set_data<string>("res_uri", uri);
 
@@ -2590,7 +2590,7 @@ namespace Singularity {
             return wrapper;
         }
 
-        private Gtk.Box create_dock_item(string app_id, GLib.AppInfo? app_info, int win_count, bool is_pinned_app, int icon_size) {
+        private Sit.Box create_dock_item(string app_id, GLib.AppInfo? app_info, int win_count, bool is_pinned_app, int icon_size) {
             bool is_running = win_count > 0;
             AppSystem.Window? rep_win = is_running ? find_window_for(app_id) : null;
             string display_name = app_info != null
@@ -2602,11 +2602,11 @@ namespace Singularity {
             // above the suffix). The wrapper stays VERTICAL in both cases
             // because the running-indicator dots always go below the pill.
             bool vertical = is_dock_vertical();
-            var wrapper = new Gtk.Box(Orientation.VERTICAL, 0);
+            var wrapper = new Sit.Box(Orientation.VERTICAL, 0);
             wrapper.set_data("app_id", app_id.dup());
             wrapper.add_css_class("dock-item-wrapper");
 
-            var pill = new Gtk.Box(vertical ? Orientation.VERTICAL : Orientation.HORIZONTAL, 0);
+            var pill = new Sit.Box(vertical ? Orientation.VERTICAL : Orientation.HORIZONTAL, 0);
             pill.add_css_class("dock-item-pill");
             pill.halign = Align.CENTER;
             wrapper.append(pill);
@@ -2637,13 +2637,13 @@ namespace Singularity {
 
             // Suffix revealer - slide direction matches the pill axis:
             // bottom dock -> slide-right, side dock -> slide-down.
-            var suffix_revealer = new Gtk.Revealer();
+            var suffix_revealer = new Sit.Revealer();
             suffix_revealer.transition_type = vertical
-                ? Gtk.RevealerTransitionType.SLIDE_DOWN
-                : Gtk.RevealerTransitionType.SLIDE_RIGHT;
+                ? Sit.RevealerTransitionType.SLIDE_DOWN
+                : Sit.RevealerTransitionType.SLIDE_RIGHT;
             suffix_revealer.transition_duration = 200;
             suffix_revealer.reveal_child = false;
-            var suffix_box = new Gtk.Box(
+            var suffix_box = new Sit.Box(
                 vertical ? Orientation.VERTICAL : Orientation.HORIZONTAL, 4);
             suffix_box.add_css_class("dock-suffix-area");
             suffix_box.halign = vertical ? Align.CENTER : Align.START;
@@ -2667,10 +2667,10 @@ namespace Singularity {
             wrapper.append(indicator_row);
 
             // Hover handled on the pill so the dot row never expands the suffix.
-            var hover = new Gtk.EventControllerMotion();
-            unowned Gtk.Box pill_weak = pill;
-            unowned Gtk.Revealer rev_weak = suffix_revealer;
-            unowned Gtk.Box item_weak = wrapper;
+            var hover = new Sit.EventControllerMotion();
+            unowned Sit.Box pill_weak = pill;
+            unowned Sit.Revealer rev_weak = suffix_revealer;
+            unowned Sit.Box item_weak = wrapper;
             hover.enter.connect(() => {
                 DockIconMotion.entered(item_weak, magnifier.enabled);
                 if (suffix_box.get_first_child() != null && !rev_weak.reveal_child) {
@@ -2707,7 +2707,7 @@ namespace Singularity {
             apply_extensions_to_item(wrapper, app_id, app_info, icon_size);
 
             // Click: minimize if app is active/focused, raise if running, launch if not
-            unowned Gtk.Box wrapper_weak = wrapper;
+            unowned Sit.Box wrapper_weak = wrapper;
             unowned Button btn_weak = btn;
             var pause = Singularity.AppPause.get_default();
             if (pause.is_paused(app_id)) btn.add_css_class("paused");
@@ -2783,7 +2783,7 @@ namespace Singularity {
                 } else if (app_info != null) {
                     var icon = app_info.get_icon();
                     if (icon is ThemedIcon) {
-                        var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                        var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                         var names = ((ThemedIcon)icon).get_names();
                         if (names.length > 0) {
                             var paintable = theme.lookup_icon(names[0], null, icon_size, 1, TextDirection.NONE, 0);
@@ -2897,7 +2897,7 @@ namespace Singularity {
             img.pixel_size = icon_size;
 
             if (icon is ThemedIcon) {
-                var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                 bool set = false;
                 foreach (var name in ((ThemedIcon) icon).get_names()) {
                     if (theme.has_icon(name)) {
@@ -2927,7 +2927,7 @@ namespace Singularity {
             drag_source.drag_begin.connect((drag) => {
                 var drag_icon = app_info.get_icon();
                 if (drag_icon != null && drag_icon is ThemedIcon) {
-                    var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                    var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                     var names = ((ThemedIcon)drag_icon).get_names();
                     if (names.length > 0) {
                         var paintable = theme.lookup_icon(names[0], null, icon_size, 1, TextDirection.NONE, 0);
@@ -3303,11 +3303,11 @@ namespace Singularity {
             if (_hidden) {
                 var edge = _dock_edge();
                 int strip = int.min(4, int.min(get_width(), get_height()));
-                if (edge == GtkLayerShell.Edge.BOTTOM) {
+                if (edge == Sit.LayerShell.Edge.BOTTOM) {
                     region.union_rectangle(Cairo.RectangleInt() {
                         x = 0, y = get_height() - strip, width = get_width(), height = strip
                     });
-                } else if (edge == GtkLayerShell.Edge.LEFT) {
+                } else if (edge == Sit.LayerShell.Edge.LEFT) {
                     region.union_rectangle(Cairo.RectangleInt() {
                         x = 0, y = 0, width = strip, height = get_height()
                     });
@@ -3329,7 +3329,7 @@ namespace Singularity {
                     add_input_bounds(region, center_viewport);
                     add_input_bounds(region, end_viewport);
                 } else {
-                    foreach (Gtk.Widget widget in layout_items.values) {
+                    foreach (Sit.Widget widget in layout_items.values) {
                         if (widget.visible) add_input_bounds(region, widget);
                     }
                 }
@@ -3407,11 +3407,11 @@ namespace Singularity {
         }
 
         // Snapshot a widget into a paintable for use as a DnD drag icon.
-        private Gdk.Paintable? snapshot_paintable(Gtk.Widget w) {
+        private Gdk.Paintable? snapshot_paintable(Sit.Widget w) {
             int width = w.get_width();
             int height = w.get_height();
             if (width <= 0 || height <= 0) return null;
-            var snapshot = new Gtk.Snapshot();
+            var snapshot = new Sit.Snapshot();
             w.snapshot(snapshot);
             var node = snapshot.to_node();
             if (node == null) return null;
@@ -3428,7 +3428,7 @@ namespace Singularity {
             this.node = node; this.w = w; this.h = h;
         }
         public void snapshot(Gdk.Snapshot snap, double width, double height) {
-            ((Gtk.Snapshot) snap).append_node(node);
+            ((Sit.Snapshot) snap).append_node(node);
         }
         public Gdk.PaintableFlags get_flags() { return 0; }
         public int get_intrinsic_width()  { return w; }

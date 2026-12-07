@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Tablet;
 
@@ -413,7 +413,7 @@ namespace Singularity.SidebarPages {
             margin_start = 12;
             margin_end = 12;
             set_draw_func(draw);
-            update_property(Gtk.AccessibleProperty.LABEL, _("Pressure curve"), -1);
+            update_property(Sit.AccessibleProperty.LABEL, _("Pressure curve"), -1);
         }
 
         public void set_curve(double[] c) {

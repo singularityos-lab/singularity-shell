@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class TvSettings : Gtk.Window {
+    public class TvSettings : Sit.Window {
         public const string SETTINGS_ICON = "singularity-settings";
         public const int GEAR_SIZE = 56;
         private const string MORE = "__more__";
@@ -41,10 +41,10 @@ namespace Singularity {
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-tv-settings");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("tv-settings");
@@ -147,7 +147,7 @@ namespace Singularity {
             child.set_data<string>("tv-page", name);
             child.set_data<string>("tv-icon", icon_name);
             child.set_data<Widget>("tv-motion", motion);
-            child.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            child.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             var focus = new EventControllerFocus();
             focus.enter.connect(() => Singularity.Motion.spring_to(motion, "scale", FOCUS_SCALE, Singularity.Motion.Spring.BOUNCY));
             focus.leave.connect(() => Singularity.Motion.spring_to(motion, "scale", 1.0, Singularity.Motion.Spring.SNAPPY));

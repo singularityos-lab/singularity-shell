@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <wayland-client.h>
 
 #ifdef GDK_WINDOWING_WAYLAND

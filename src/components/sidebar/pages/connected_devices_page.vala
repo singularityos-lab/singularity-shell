@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -385,7 +385,7 @@ namespace Singularity.SidebarPages {
             var dialog = new FileDialog();
             dialog.title = _("Received Files");
             if (client.receive_folder != "") dialog.initial_folder = File.new_for_path(client.receive_folder);
-            dialog.select_folder.begin(get_root() as Gtk.Window, null, (o, r) => {
+            dialog.select_folder.begin(get_root() as Sit.Window, null, (o, r) => {
                 try {
                     var folder = dialog.select_folder.end(r);
                     if (folder != null && folder.get_path() != null) set_prop("ReceiveFolder", new Variant.string(folder.get_path()));

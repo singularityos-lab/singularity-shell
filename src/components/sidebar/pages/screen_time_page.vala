@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -295,9 +295,9 @@ namespace Singularity.SidebarPages {
             col.append(top);
             var meter = new LevelBar.for_interval(0, 1);
             meter.value = (double) usage.seconds / max;
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_LOW);
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_HIGH);
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_FULL);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_LOW);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_HIGH);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_FULL);
             meter.add_css_class("screen-time-meter");
             meter.hexpand = true;
             col.append(meter);

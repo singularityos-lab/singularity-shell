@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class OnScreenKeyboard : Gtk.Window {
+    public class OnScreenKeyboard : Sit.Window {
         private const uint SHIFT = 1;
         private const uint CTRL = 2;
         private const uint ALT = 4;
@@ -118,18 +118,18 @@ namespace Singularity {
         public bool remote { get; private set; default = false; }
         public signal void remote_done(bool accepted);
 
-        public OnScreenKeyboard(Gtk.Application app) {
+        public OnScreenKeyboard(Sit.Application app) {
             Object(application: app);
             current = this;
             settings = new GLib.Settings("dev.sinty.desktop");
 
             init_for_window(this);
             set_namespace(this, "singularity-osk");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             auto_exclusive_zone_enable(this);
 
             add_css_class("singularity");
@@ -360,7 +360,7 @@ namespace Singularity {
             sync_local_focus();
         }
 
-        private void track_local_window(Gtk.Window window) {
+        private void track_local_window(Sit.Window window) {
             if (window == this || window.get_data<bool>("osk-tracked")) return;
             window.set_data<bool>("osk-tracked", true);
             window.notify["focus-widget"].connect(sync_local_focus);
@@ -380,8 +380,8 @@ namespace Singularity {
         }
 
         private static bool takes_text(Widget? widget) {
-            if (widget is Gtk.Text) return ((Gtk.Text) widget).editable;
-            if (widget is Gtk.TextView) return ((Gtk.TextView) widget).editable;
+            if (widget is Sit.Text) return ((Sit.Text) widget).editable;
+            if (widget is Sit.TextView) return ((Sit.TextView) widget).editable;
             return false;
         }
 

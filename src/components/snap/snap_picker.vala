@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class SnapLayoutTile : Gtk.Widget {
+    public class SnapLayoutTile : Sit.Widget {
         public SnapLayout layout { get; construct; }
         public int tile_width { get; construct; }
         public int tile_height { get; construct; }
@@ -80,7 +80,7 @@ namespace Singularity {
         }
     }
 
-    public class SnapPicker : Gtk.Window {
+    public class SnapPicker : Sit.Window {
         public const int SHADOW = 24;
         private const int TILE_BASE = 92;
         private const int GRACE_MS = 350;
@@ -107,22 +107,22 @@ namespace Singularity {
         public uint source { get { return _source; } }
         public bool is_open { get { return visible && !_closing; } }
 
-        public SnapPicker(Gtk.Application app) {
+        public SnapPicker(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-snap-picker");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("snap-picker-window");
 
             card = new Box(Orientation.VERTICAL, 8);
             card.add_css_class("snap-picker");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             var title = new Label(_("Snap Layouts"));
             title.add_css_class("snap-picker-title");
             title.halign = Align.START;
@@ -144,7 +144,7 @@ namespace Singularity {
                 _pointer_inside = false;
                 if (_source == 0) schedule_grace();
             });
-            ((Gtk.Widget) this).add_controller(motion);
+            ((Sit.Widget) this).add_controller(motion);
             map.connect_after(() => apply_input_region());
         }
 
@@ -229,8 +229,8 @@ namespace Singularity {
             y = int.max(area.y + 4, y);
             _surface = SnapRect(x - SHADOW, y - SHADOW, w, h);
             _card_rect = Cairo.RectangleInt() { x = SHADOW, y = SHADOW, width = card_w, height = card_h };
-            set_margin(this, GtkLayerShell.Edge.LEFT, _surface.x - mg.x);
-            set_margin(this, GtkLayerShell.Edge.TOP, _surface.y - mg.y);
+            set_margin(this, Sit.LayerShell.Edge.LEFT, _surface.x - mg.x);
+            set_margin(this, Sit.LayerShell.Edge.TOP, _surface.y - mg.y);
             card_bin.origin_x = 0.5;
             card_bin.origin_y = 0.0;
             present();

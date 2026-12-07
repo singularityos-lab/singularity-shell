@@ -6,10 +6,10 @@ namespace Singularity.Lock {
     public delegate void FinishedCallback(void* data);
 
     [CCode (cname = "singularity_lock_screen")]
-    public int lock_screen(Gtk.Widget widget, LockedCallback on_locked, FinishedCallback on_finished, void* user_data);
+    public int lock_screen(Sit.Widget widget, LockedCallback on_locked, FinishedCallback on_finished, void* user_data);
 
     [CCode (cname = "singularity_lock_get_lock_surface")]
-    public void* get_lock_surface(Gtk.Widget widget);
+    public void* get_lock_surface(Sit.Widget widget);
 
     [CCode (cname = "singularity_unlock_and_destroy")]
     public void unlock_and_destroy();

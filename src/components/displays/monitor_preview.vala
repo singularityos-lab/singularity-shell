@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gdk;
 using Cairo;
 
@@ -40,12 +40,12 @@ namespace Singularity.Shell {
             display_manager = DisplayManager.get_default();
             display_manager.monitors_changed.connect(queue_draw);
             set_draw_func(draw_func);
-            var gesture_drag = new Gtk.GestureDrag();
+            var gesture_drag = new Sit.GestureDrag();
             gesture_drag.drag_begin.connect(on_drag_begin);
             gesture_drag.drag_update.connect(on_drag_update);
             gesture_drag.drag_end.connect(on_drag_end);
             add_controller(gesture_drag);
-            var gesture_click = new Gtk.GestureClick();
+            var gesture_click = new Sit.GestureClick();
             gesture_click.button = 1;
             gesture_click.pressed.connect(on_click_pressed);
             add_controller(gesture_click);
@@ -373,7 +373,7 @@ namespace Singularity.Shell {
             remote_moved(r.id, r.output, r.side, r.start, r.end);
         }
 
-        private void on_drag_begin(Gtk.GestureDrag gesture, double start_x, double start_y) {
+        private void on_drag_begin(Sit.GestureDrag gesture, double start_x, double start_y) {
             _is_dragging = false;
             dragging_monitor = null;
             dragging_remote = remote_at(start_x, start_y);
@@ -408,7 +408,7 @@ namespace Singularity.Shell {
             }
         }
 
-        private void on_drag_update(Gtk.GestureDrag gesture, double offset_x, double offset_y) {
+        private void on_drag_update(Sit.GestureDrag gesture, double offset_x, double offset_y) {
             if (dragging_remote != null) {
                 if ((offset_x * offset_x + offset_y * offset_y) > 25.0) _is_dragging = true;
                 remote_drag_x = drag_start_x + offset_x;
@@ -428,7 +428,7 @@ namespace Singularity.Shell {
             }
         }
 
-        private void on_drag_end(Gtk.GestureDrag gesture, double offset_x, double offset_y) {
+        private void on_drag_end(Sit.GestureDrag gesture, double offset_x, double offset_y) {
             if (dragging_remote != null) {
                 var r = dragging_remote;
                 dragging_remote = null;
@@ -446,7 +446,7 @@ namespace Singularity.Shell {
             queue_draw();
         }
 
-        private void on_click_pressed(Gtk.GestureClick gesture, int n_press, double click_x, double click_y) {
+        private void on_click_pressed(Sit.GestureClick gesture, int n_press, double click_x, double click_y) {
             if (_is_dragging || remote_at(click_x, click_y) != null) return;
             unowned var monitors = display_manager.get_monitors();
             for (int i = (int)monitors.length() - 1; i >= 0; i--) {

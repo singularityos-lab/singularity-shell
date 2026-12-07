@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -58,7 +58,7 @@ namespace Singularity {
             get { return uris.length > 0 ? uris[index] : null; }
         }
 
-        public PreviewDialog(Gtk.Application app) {
+        public PreviewDialog(Sit.Application app) {
             Object(application: app, card: true);
         }
 
@@ -615,7 +615,7 @@ namespace Singularity {
             var language = GtkSource.LanguageManager.get_default().guess_language(file.get_basename(), content_type);
             if (language != null) source_buffer.language = language;
             source_buffer.highlight_syntax = language != null;
-            bool dark = Gtk.Settings.get_default().gtk_application_prefer_dark_theme;
+            bool dark = Sit.Settings.get_default().gtk_application_prefer_dark_theme;
             var schemes = GtkSource.StyleSchemeManager.get_default();
             var scheme = dark ? (schemes.get_scheme("classic-dark") ?? schemes.get_scheme("oblivion"))
                               : schemes.get_scheme("classic");
@@ -1226,7 +1226,7 @@ namespace Singularity {
             }
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             if (paintable == null || image_width == 0) return;
             double scale = current_scale();
             double left, top;

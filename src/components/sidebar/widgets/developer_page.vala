@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Vte;
 using Singularity.Widgets;
 
@@ -57,7 +57,7 @@ namespace Singularity {
         private uint _timer_id = 0;
 
         /* Optional per-display CSS provider for widget-border debug mode */
-        private Gtk.CssProvider? _border_css = null;
+        private Sit.CssProvider? _border_css = null;
 
         /* GSettings for tiling (kept alive as field) */
         private GLib.Settings _tiling_settings;
@@ -257,22 +257,22 @@ namespace Singularity {
                 "Inspect widget tree, CSS nodes and render tree",
                 "applications-engineering-symbolic");
             var inspector_btn = new Button.with_label (_("Open"));
-            inspector_btn.valign = Gtk.Align.CENTER;
+            inspector_btn.valign = Sit.Align.CENTER;
             inspector_btn.add_css_class ("pill");
             inspector_btn.clicked.connect (() => {
-                Gtk.Window.set_interactive_debugging (true);
+                Sit.Window.set_interactive_debugging (true);
             });
             inspector_row.add_suffix (inspector_btn);
             inspector_row.activated.connect (() => {
-                Gtk.Window.set_interactive_debugging (true);
+                Sit.Window.set_interactive_debugging (true);
             });
             gtk_group.add_row (inspector_row);
 
             var anim_switch = new SwitchRow (_("Enable Animations"),
                 "Toggle GTK animation system-wide");
-            anim_switch.active = Gtk.Settings.get_default ().gtk_enable_animations;
+            anim_switch.active = Sit.Settings.get_default ().gtk_enable_animations;
             anim_switch.switch_btn.notify["active"].connect (() => {
-                Gtk.Settings.get_default ().gtk_enable_animations = anim_switch.switch_btn.active;
+                Sit.Settings.get_default ().gtk_enable_animations = anim_switch.switch_btn.active;
             });
             gtk_group.add_row (anim_switch);
 
@@ -377,7 +377,7 @@ namespace Singularity {
                     "Trigger %s Corner".printf (corner_labels[i]),
                     null, corner_icons[i]);
                 var btn = new Button.with_label (_("Trigger"));
-                btn.valign = Gtk.Align.CENTER;
+                btn.valign = Sit.Align.CENTER;
                 btn.add_css_class ("pill");
                 btn.clicked.connect (() => {
                     DebugManager.get_default ().hot_corner_manager?.simulate_corner (idx);
@@ -463,7 +463,7 @@ namespace Singularity {
             var portal_status_row = make_kv_row ("Portal Backend Status", portal_status_val);
 
             var check_portal_btn = new Button.with_label (_("Check"));
-            check_portal_btn.valign = Gtk.Align.CENTER;
+            check_portal_btn.valign = Sit.Align.CENTER;
             check_portal_btn.add_css_class ("pill");
             check_portal_btn.clicked.connect (() => {
                 check_portal_status (portal_status_val);
@@ -475,7 +475,7 @@ namespace Singularity {
                 "Trigger a screenshot request via XDG Desktop Portal",
                 "camera-photo-symbolic");
             var screenshot_btn = new Button.with_label (_("Trigger"));
-            screenshot_btn.valign = Gtk.Align.CENTER;
+            screenshot_btn.valign = Sit.Align.CENTER;
             screenshot_btn.add_css_class ("pill");
             screenshot_btn.clicked.connect (() => {
                 ScreenshotPortal.get_default ().take_screenshot.begin (true);
@@ -487,7 +487,7 @@ namespace Singularity {
                 "Trigger the application selection dialog via XDG Portal",
                 "application-x-executable-symbolic");
             var chooser_btn = new Button.with_label (_("Trigger"));
-            chooser_btn.valign = Gtk.Align.CENTER;
+            chooser_btn.valign = Sit.Align.CENTER;
             chooser_btn.add_css_class ("pill");
             chooser_btn.clicked.connect (() => {
                 test_app_chooser.begin ();
@@ -507,7 +507,7 @@ namespace Singularity {
 
             var preview_row = new ActionRow (_("First Window"), null, "view-app-grid-symbolic");
             var preview_btn = new Button.with_label (_("Capture"));
-            preview_btn.valign = Gtk.Align.CENTER;
+            preview_btn.valign = Sit.Align.CENTER;
             preview_btn.add_css_class ("pill");
             preview_btn.clicked.connect (() => {
                 capture_window_preview (preview_image);
@@ -531,7 +531,7 @@ namespace Singularity {
             });
 
             var log_btns = new Box (Orientation.HORIZONTAL, 6);
-            log_btns.halign = Gtk.Align.END;
+            log_btns.halign = Sit.Align.END;
             log_btns.margin_end    = 8;
             log_btns.margin_top    = 4;
             log_btns.margin_bottom = 4;
@@ -618,7 +618,7 @@ namespace Singularity {
                 var row = new ActionRow (_("%s Preview").printf (form_factor_label (kind)),
                     _("Open a nested session at %s").printf (size.replace ("x", " × ")), null);
                 var open = new Button.with_label (_("Open"));
-                open.valign = Gtk.Align.CENTER;
+                open.valign = Sit.Align.CENTER;
                 open.clicked.connect (() => open_form_preview (kind, size));
                 row.add_suffix (open);
                 group.add_row (row);
@@ -638,7 +638,7 @@ namespace Singularity {
             var row = new ActionRow (_("%s with %s").printf (form_factor_label (main), form_factor_label (second)),
                 _("Two screens, each behaving its own way"), null);
             var open = new Button.with_label (_("Open"));
-            open.valign = Gtk.Align.CENTER;
+            open.valign = Sit.Align.CENTER;
             open.clicked.connect (() => {
                 string sizes = "%s,%s".printf (preview_size (main), preview_size (second));
                 string title = _("%s with %s").printf (form_factor_label (main), form_factor_label (second));
@@ -749,7 +749,7 @@ namespace Singularity {
 
         private Label make_val_label (string text) {
             var lbl = new Label (text);
-            lbl.halign = Gtk.Align.END;
+            lbl.halign = Sit.Align.END;
             lbl.hexpand = true;
             lbl.add_css_class ("caption");
             return lbl;
@@ -823,15 +823,15 @@ namespace Singularity {
         private void toggle_widget_borders (bool on) {
             if (on) {
                 if (_border_css == null) {
-                    _border_css = new Gtk.CssProvider ();
+                    _border_css = new Sit.CssProvider ();
                     _border_css.load_from_string (
                         "* { box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55); }");
                 }
-                Gtk.StyleContext.add_provider_for_display (
+                Sit.StyleContext.add_provider_for_display (
                     Gdk.Display.get_default (), _border_css,
-                    Gtk.STYLE_PROVIDER_PRIORITY_USER + 100);
+                    Sit.STYLE_PROVIDER_PRIORITY_USER + 100);
             } else if (_border_css != null) {
-                Gtk.StyleContext.remove_provider_for_display (
+                Sit.StyleContext.remove_provider_for_display (
                     Gdk.Display.get_default (), _border_css);
             }
         }
@@ -996,7 +996,7 @@ namespace Singularity {
                 _sig_log = 0;
             }
             if (_border_css != null) {
-                Gtk.StyleContext.remove_provider_for_display (
+                Sit.StyleContext.remove_provider_for_display (
                     Gdk.Display.get_default (), _border_css);
                 _border_css = null;
             }
@@ -1205,7 +1205,7 @@ namespace Singularity {
                 _("Shows a code on this screen for a development machine to type"),
                 "list-add-symbolic");
             _sdb_pair_btn = new Button.with_label (_("Start"));
-            _sdb_pair_btn.valign = Gtk.Align.CENTER;
+            _sdb_pair_btn.valign = Sit.Align.CENTER;
             _sdb_pair_btn.add_css_class ("pill");
             _sdb_pair_btn.clicked.connect (() => {
                 string message;
@@ -1233,7 +1233,7 @@ namespace Singularity {
                 _("Answers given with Always or for this session"),
                 "edit-clear-symbolic");
             var forget_btn = new Button.with_label (_("Forget"));
-            forget_btn.valign = Gtk.Align.CENTER;
+            forget_btn.valign = Sit.Align.CENTER;
             forget_btn.add_css_class ("pill");
             forget_btn.clicked.connect (() => forget_sdb_approvals.begin ());
             _sdb_forget_row.add_suffix (forget_btn);
@@ -1251,7 +1251,7 @@ namespace Singularity {
             _sdb_pair_host.visible = false;
 
             _sdb_code = new Label ("");
-            _sdb_code.halign = Gtk.Align.CENTER;
+            _sdb_code.halign = Sit.Align.CENTER;
             _sdb_code.selectable = true;
             _sdb_code.add_css_class ("large-title");
             _sdb_code.add_css_class ("monospace");
@@ -1263,7 +1263,7 @@ namespace Singularity {
             _sdb_expiry.add_css_class ("dim-label");
 
             _sdb_fp_caption = new Label (_("Host key fingerprint"));
-            _sdb_fp_caption.halign = Gtk.Align.CENTER;
+            _sdb_fp_caption.halign = Sit.Align.CENTER;
             _sdb_fp_caption.add_css_class ("heading");
 
             _sdb_fingerprint = new Label ("");
@@ -1281,7 +1281,7 @@ namespace Singularity {
             _sdb_attempts.visible = false;
 
             var cancel_btn = new Button.with_label (_("Cancel pairing"));
-            cancel_btn.halign = Gtk.Align.CENTER;
+            cancel_btn.halign = Sit.Align.CENTER;
             cancel_btn.add_css_class ("pill");
             cancel_btn.clicked.connect (() => {
                 string message;
@@ -2038,7 +2038,7 @@ namespace Singularity {
             allow_btn = new Button.with_label (_("Allow"));
             allow_btn.add_css_class ("destructive-action");
             allow_btn.add_css_class ("pill");
-            allow_btn.halign = Gtk.Align.CENTER;
+            allow_btn.halign = Sit.Align.CENTER;
             allow_btn.margin_top = 8;
             allow_btn.clicked.connect (on_allow);
             add_widget (allow_btn);

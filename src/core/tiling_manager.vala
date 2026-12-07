@@ -1,8 +1,8 @@
 using Singularity;
 using GLib;
 using Gee;
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -118,9 +118,9 @@ namespace Singularity {
         private AppSystem.Window? close_gesture_window;
         private ScrollingRect? close_gesture_rect;
         private double close_gesture_last_dy = 0;
-        private Gtk.Window? close_gesture_indicator;
-        private Gtk.Widget? close_gesture_danger;
-        private Gtk.Image? close_gesture_icon;
+        private Sit.Window? close_gesture_indicator;
+        private Sit.Widget? close_gesture_danger;
+        private Sit.Image? close_gesture_icon;
         private AppSystem.Window? organizer_hover_window;
         private AppSystem.Window? organizer_window;
 
@@ -183,31 +183,31 @@ namespace Singularity {
         }
 
         private void setup_close_gesture_indicator() {
-            close_gesture_indicator = new Gtk.Window();
-            GtkLayerShell.init_for_window(close_gesture_indicator);
-            GtkLayerShell.set_layer(close_gesture_indicator, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_exclusive_zone(close_gesture_indicator, -1);
-            GtkLayerShell.set_keyboard_mode(close_gesture_indicator, GtkLayerShell.KeyboardMode.NONE);
-            var overlay = new Gtk.Overlay();
-            close_gesture_danger = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            close_gesture_indicator = new Sit.Window();
+            Sit.LayerShell.init_for_window(close_gesture_indicator);
+            Sit.LayerShell.set_layer(close_gesture_indicator, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_exclusive_zone(close_gesture_indicator, -1);
+            Sit.LayerShell.set_keyboard_mode(close_gesture_indicator, Sit.LayerShell.KeyboardMode.NONE);
+            var overlay = new Sit.Overlay();
+            close_gesture_danger = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             close_gesture_danger.add_css_class("tiling-close-danger");
             close_gesture_danger.opacity = 0;
             overlay.set_child(close_gesture_danger);
-            close_gesture_icon = new Gtk.Image.from_icon_name("user-trash-symbolic");
+            close_gesture_icon = new Sit.Image.from_icon_name("user-trash-symbolic");
             close_gesture_icon.pixel_size = 42;
             close_gesture_icon.add_css_class("accent");
-            close_gesture_icon.halign = Gtk.Align.CENTER;
-            close_gesture_icon.valign = Gtk.Align.CENTER;
+            close_gesture_icon.halign = Sit.Align.CENTER;
+            close_gesture_icon.valign = Sit.Align.CENTER;
             close_gesture_icon.opacity = 0;
             overlay.add_overlay(close_gesture_icon);
             close_gesture_indicator.set_child(overlay);
             close_gesture_indicator.add_css_class("singularity");
             close_gesture_indicator.add_css_class("tiling-close-indicator");
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_string("""
 .tiling-close-danger {
     background-color: alpha(@destructive_color, 0.16);
@@ -221,8 +221,8 @@ namespace Singularity {
 """);
             var display = Gdk.Display.get_default();
             if (display != null) {
-                Gtk.StyleContext.add_provider_for_display(display, provider,
-                    Gtk.STYLE_PROVIDER_PRIORITY_USER + 2);
+                Sit.StyleContext.add_provider_for_display(display, provider,
+                    Sit.STYLE_PROVIDER_PRIORITY_USER + 2);
             }
             close_gesture_indicator.visible = false;
         }

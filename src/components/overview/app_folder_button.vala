@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 
 namespace Singularity {
@@ -7,7 +7,7 @@ namespace Singularity {
         private AppSystem app_system;
         private string folder_id;
         private int icon_size;
-        private Gtk.Image[] preview_images;
+        private Sit.Image[] preview_images;
         private Label name_label;
         private Button btn;
 
@@ -46,9 +46,9 @@ namespace Singularity {
             comp.column_spacing = gap;
             comp.row_spacing = gap;
 
-            preview_images = new Gtk.Image[4];
+            preview_images = new Sit.Image[4];
             for (int i = 0; i < 4; i++) {
-                preview_images[i] = new Gtk.Image();
+                preview_images[i] = new Sit.Image();
                 preview_images[i].pixel_size = mini;
                 preview_images[i].icon_name = "application-x-executable-symbolic";
                 comp.attach(preview_images[i], i % 2, i / 2, 1, 1);

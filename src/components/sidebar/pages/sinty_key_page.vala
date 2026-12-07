@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.SintyKey;
 
@@ -351,7 +351,7 @@ namespace Singularity.SidebarPages {
                         open_kind(view, drive, kind);
                         return;
                     }
-                    var app = GLib.Application.get_default() as Gtk.Application;
+                    var app = GLib.Application.get_default() as Sit.Application;
                     var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Use %s Anyway?").printf(drive.name), health.icon_name(),
                         "%s\n\n%s".printf(health.explain(), _("A Key on this drive may stop working and take your files with it.")),
                         _("Use Anyway"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
@@ -653,7 +653,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void choose_file() {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Choose a Backup");
             try {
                 var file = yield SidebarWait.choose_file(this, dialog, null);
@@ -1022,7 +1022,7 @@ namespace Singularity.SidebarPages {
                 status.label = _("Enter the PIN of the Key.");
                 return;
             }
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Save Backup");
             dialog.initial_name = "%s.sintykey".printf(Path.get_basename(drive));
             File? file = null;

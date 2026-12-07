@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ScreenChooser : Gtk.Window {
+    public class ScreenChooser : Sit.Window {
         private const uint LIFETIME_MS = 15000;
         private const uint TICK_MS = 50;
         private const int TILE_ICON = 64;
@@ -22,23 +22,23 @@ namespace Singularity {
 
         public signal void finished();
 
-        public ScreenChooser(Gtk.Application app, Gdk.Monitor? host, Gdk.Monitor screen) {
+        public ScreenChooser(Sit.Application app, Gdk.Monitor? host, Gdk.Monitor screen) {
             Object(application: app);
             _screen = screen;
             init_for_window(this);
             if (host != null) set_monitor(this, host);
             set_namespace(this, "singularity-screen-chooser");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_margin(this, GtkLayerShell.Edge.TOP, 56);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_margin(this, Sit.LayerShell.Edge.TOP, 56);
             _compact = host != null && host.geometry.width < COMPACT_WIDTH;
             if (_compact) {
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-                set_margin(this, GtkLayerShell.Edge.LEFT, EDGE);
-                set_margin(this, GtkLayerShell.Edge.RIGHT, EDGE);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+                set_margin(this, Sit.LayerShell.Edge.LEFT, EDGE);
+                set_margin(this, Sit.LayerShell.Edge.RIGHT, EDGE);
             }
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("screen-chooser");

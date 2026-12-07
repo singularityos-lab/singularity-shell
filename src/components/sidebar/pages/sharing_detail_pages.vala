@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -219,7 +219,7 @@ namespace Singularity.SidebarPages {
             var dialog = new FileDialog();
             dialog.title = _("Choose a Folder to Share");
             dialog.modal = true;
-            dialog.select_folder.begin(get_root() as Gtk.Window, null, (obj, res) => {
+            dialog.select_folder.begin(get_root() as Sit.Window, null, (obj, res) => {
                 try {
                     var file = dialog.select_folder.end(res);
                     if (file == null || file.get_path() == null || client.settings == null) return;

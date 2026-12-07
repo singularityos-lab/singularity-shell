@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <wayland-client.h>
 
 #ifdef GDK_WINDOWING_WAYLAND
@@ -10,15 +10,15 @@
 #include "blur_surface.h"
 
 void
-singularity_surface_set_input_passthrough(GtkWidget *widget)
+singularity_surface_set_input_passthrough(SitWidget *widget)
 {
 #ifdef GDK_WINDOWING_WAYLAND
-	GdkDisplay *gdk_display = gtk_widget_get_display(widget);
+	GdkDisplay *gdk_display = sit_widget_get_display(widget);
 	if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
 		return;
 	}
 
-	GdkSurface *gdk_surface = gtk_native_get_surface(GTK_NATIVE(widget));
+	GdkSurface *gdk_surface = sit_native_get_surface(SIT_NATIVE(widget));
 	if (!gdk_surface || !GDK_IS_WAYLAND_SURFACE(gdk_surface)) {
 		return;
 	}

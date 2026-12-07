@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -210,7 +210,7 @@ namespace Singularity.SidebarPages {
             AppInfo? chosen_app = null;
             app_btn.clicked.connect(() => {
                 var dialog = new AppChooserDialog.for_content_type(
-                    get_root() as Gtk.Window ?? null,
+                    get_root() as Sit.Window ?? null,
                     DialogFlags.MODAL,
                     mime_entry.get_text() == "" ? "*" : mime_entry.get_text()
                 );

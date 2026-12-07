@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Gee;
 using Singularity.Widgets;
@@ -29,7 +29,7 @@ namespace Singularity {
         private SelectionRow? decorations_side_row;
         private WallpaperPreviewWidget preview_widget;
         private FlowBox wallpaper_grid;
-        private Gtk.Box wallpaper_source_container;
+        private Sit.Box wallpaper_source_container;
         private string[] wallpaper_collection_roots;
 
         private Gee.ArrayList<WallpaperCollectionInfo> wallpaper_collections = new Gee.ArrayList<WallpaperCollectionInfo>();
@@ -100,7 +100,7 @@ namespace Singularity {
             return row;
         }
 
-        private void update_material_rows(Gtk.Widget[] effect_rows, Gtk.Widget[] liquid_rows) {
+        private void update_material_rows(Sit.Widget[] effect_rows, Sit.Widget[] liquid_rows) {
             string effect = settings.get_string("background-effect");
             foreach (var row in effect_rows) row.visible = effect != "disabled";
             foreach (var row in liquid_rows) row.visible = effect == "liquid";
@@ -210,12 +210,12 @@ namespace Singularity {
             var preview_group = new PreferencesGroup(_("Current Wallpaper"));
             var preview_widget = new WallpaperPreviewWidget();
             preview_widget.select_clicked.connect(() => {
-                var dialog = new Gtk.FileDialog();
+                var dialog = new Sit.FileDialog();
                 dialog.title = _("Select Wallpaper");
-                var images = new Gtk.FileFilter();
+                var images = new Sit.FileFilter();
                 images.name = _("Images");
                 images.add_pixbuf_formats();
-                var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+                var filters = new GLib.ListStore(typeof(Sit.FileFilter));
                 filters.append(images);
                 dialog.filters = filters;
                 dialog.default_filter = images;
@@ -223,7 +223,7 @@ namespace Singularity {
                     try {
                         var file = SidebarWait.choose_file.end(result);
                         set_wallpaper(file.get_uri());
-                    } catch (Gtk.DialogError.DISMISSED e) {
+                    } catch (Sit.DialogError.DISMISSED e) {
                         // The user dismissed the portal chooser.
                     } catch (Error e) {
                         warning("Wallpaper picker failed: %s", e.message);
@@ -238,7 +238,7 @@ namespace Singularity {
             var grid_group = new PreferencesGroup(_("Gallery"));
 
             wallpaper_collection_roots = compute_collection_roots();
-            wallpaper_source_container = new Gtk.Box(Orientation.VERTICAL, 0);
+            wallpaper_source_container = new Sit.Box(Orientation.VERTICAL, 0);
             var source_container_row = new PreferencesRow();
             source_container_row.set_child(wallpaper_source_container);
             grid_group.add_row(source_container_row);
@@ -688,8 +688,8 @@ namespace Singularity {
                 _("Light caught by the rim of liquid glass"), "liquid-highlight", 100);
             material_group.add_row(highlight_row);
 
-            Gtk.Widget[] effect_rows = { transparency_row, card_transparency_row, blur_strength_row, tint_row, shell_tint_row, vibrancy_row };
-            Gtk.Widget[] liquid_rows = { refraction_row, highlight_row };
+            Sit.Widget[] effect_rows = { transparency_row, card_transparency_row, blur_strength_row, tint_row, shell_tint_row, vibrancy_row };
+            Sit.Widget[] liquid_rows = { refraction_row, highlight_row };
             update_material_rows(effect_rows, liquid_rows);
             settings.changed["background-effect"].connect(() => {
                 update_material_rows(effect_rows, liquid_rows);
@@ -1417,7 +1417,7 @@ namespace Singularity {
                 bool editing = !settings.get_boolean("bar-layout-edit-mode");
                 settings.set_boolean("bar-layout-edit-mode", editing);
                 if (editing) {
-                    var window = get_root() as Gtk.Window;
+                    var window = get_root() as Sit.Window;
                     window?.hide();
                 }
             });
@@ -1622,10 +1622,10 @@ namespace Singularity {
 
             var provider = new CssProvider();
             provider.load_from_data(WALLPAPER_CSS.data);
-            Gtk.StyleContext.add_provider_for_display(
+            Sit.StyleContext.add_provider_for_display(
                 display,
                 provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION
             );
             wallpaper_css_loaded = true;
         }
@@ -2171,7 +2171,7 @@ namespace Singularity {
             });
             var old = wallpaper_source_container.get_first_child();
             if (old != null) wallpaper_source_container.remove(old);
-            var source_box = new Gtk.Box(Orientation.HORIZONTAL, 6);
+            var source_box = new Sit.Box(Orientation.HORIZONTAL, 6);
             row.hexpand = true;
             source_box.append(row);
             var selected_collection = find_collection(selected);
@@ -2220,7 +2220,7 @@ namespace Singularity {
         }
 
         private void confirm_delete_pack(WallpaperCollectionInfo collection) {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app,
                 _("Delete “%s”?").printf(collection.name), "user-trash-symbolic",
                 _("This permanently deletes every photo in this wallpaper pack."),
@@ -2425,7 +2425,7 @@ namespace Singularity {
                 } catch (Error e) {
                 }
             }
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app,
                 _("Delete “%s”?").printf(name), "user-trash-symbolic",
                 dynamic ? _("This dynamic wallpaper and the images it brought with it will be permanently deleted.")

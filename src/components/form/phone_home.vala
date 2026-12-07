@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class PhoneHome : Gtk.Window {
+    public class PhoneHome : Sit.Window {
         private const int COLUMNS = 4;
         private const int WIDE_SLOT = 150;
         private const int WIDE_MIN_COLUMNS = 6;
@@ -47,20 +47,20 @@ namespace Singularity {
         private bool _hub_drag = false;
         private bool _hub_closing_drag = false;
         private double _hub_origin = 0;
-        private Gtk.GestureSwipe? _hub_velocity = null;
+        private Sit.GestureSwipe? _hub_velocity = null;
 
         public bool editing { get { return _editing; } }
 
-        public PhoneHome(Gtk.Application app, Gdk.Monitor monitor, bool wide = false) {
+        public PhoneHome(Sit.Application app, Gdk.Monitor monitor, bool wide = false) {
             Object(application: app);
             _monitor = monitor;
             _wide = wide;
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-phone-home");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("phone-home");
@@ -183,7 +183,7 @@ namespace Singularity {
 
         private void apply_dock_inset() {
             int dock = int.max(0, AppSystem.get_default().shell_dock_height);
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, -dock);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, -dock);
             _stage.margin_bottom = dock;
             _bar.margin_bottom = 12 + dock;
         }

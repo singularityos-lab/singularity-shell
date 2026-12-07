@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class DeviceChargingIndicator : Gtk.Button {
+    public class DeviceChargingIndicator : Sit.Button {
         private const string USB_DEVICES = "/sys/bus/usb/devices";
         private const string TYPEC = "/sys/class/typec";
         private const string[] PHONE_VENDORS = {
@@ -263,7 +263,7 @@ namespace Singularity {
                     label = _("Charging %s").printf(first.name);
                 }
                 tooltip_text = label;
-                update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+                update_property(Sit.AccessibleProperty.LABEL, label, -1);
             }
             if (show == shown) return;
             shown = show;

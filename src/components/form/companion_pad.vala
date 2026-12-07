@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -8,7 +8,7 @@ namespace Singularity {
         REMOTE
     }
 
-    public class CompanionPad : Gtk.Window {
+    public class CompanionPad : Sit.Window {
         private const uint BTN_LEFT = 0x110;
         private const uint BTN_RIGHT = 0x111;
         private const double POINTER_GAIN = 1.8;
@@ -35,15 +35,15 @@ namespace Singularity {
         public signal void home_requested();
         public signal void done();
 
-        public CompanionPad(Gtk.Application app, Gdk.Monitor monitor, CompanionMode mode) {
+        public CompanionPad(Sit.Application app, Gdk.Monitor monitor, CompanionMode mode) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-companion");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("companion");
@@ -193,7 +193,7 @@ namespace Singularity {
             b.add_css_class("osk-key");
             b.add_css_class("companion-dpad-key");
             b.tooltip_text = label;
-            b.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            b.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             b.clicked.connect(() => press(code));
             return b;
         }

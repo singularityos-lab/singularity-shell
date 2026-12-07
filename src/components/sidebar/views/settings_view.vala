@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 
 namespace Singularity {
@@ -127,7 +127,7 @@ namespace Singularity {
                 append(split_box);
 
                 this.realize.connect(() => {
-                    var win = get_root() as Gtk.Window;
+                    var win = get_root() as Sit.Window;
                     if (win != null) {
                         win.notify["default-width"].connect(update_adaptive_layout);
                         update_adaptive_layout();
@@ -150,7 +150,7 @@ namespace Singularity {
         }
 
         private void update_adaptive_layout() {
-            var win = get_root() as Gtk.Window;
+            var win = get_root() as Sit.Window;
             if (win == null) return;
 
             bool should_fold = win.get_width() < 720;
@@ -333,8 +333,8 @@ namespace Singularity {
             // Type-ahead: start typing anywhere in the window to focus search.
             realize.connect(() => {
                 var root = get_root();
-                if (root is Gtk.Widget)
-                    search_entry.set_key_capture_widget((Gtk.Widget) root);
+                if (root is Sit.Widget)
+                    search_entry.set_key_capture_widget((Sit.Widget) root);
             });
         }
 

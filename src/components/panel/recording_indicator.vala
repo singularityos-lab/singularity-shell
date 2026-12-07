@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class RecordingIndicator : Gtk.Button {
+    public class RecordingIndicator : Sit.Button {
         private static bool _styled = false;
         private Label _time_label;
         private ulong _tick_id = 0;
@@ -17,7 +17,7 @@ namespace Singularity {
             add_css_class("system-pill-button");
             add_css_class("recording-indicator");
             tooltip_text = _("Stop Recording");
-            update_property(Gtk.AccessibleProperty.LABEL, _("Stop Recording"), -1);
+            update_property(Sit.AccessibleProperty.LABEL, _("Stop Recording"), -1);
 
             var box = new Box(Orientation.HORIZONTAL, 6);
             var dot = new Box(Orientation.HORIZONTAL, 0);
@@ -66,10 +66,10 @@ namespace Singularity {
             var display = Gdk.Display.get_default();
             if (display == null) return;
             _styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(RECORDING_CSS.data);
-            Gtk.StyleContext.add_provider_for_display(display, provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            Sit.StyleContext.add_provider_for_display(display, provider,
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
         private const string RECORDING_CSS = """

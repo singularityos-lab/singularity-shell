@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -28,7 +28,7 @@ namespace Singularity {
         public signal void dismissed(SignInRequest? request);
         public signal void reconfirm();
 
-        public SignInDialog(Gtk.Application app) {
+        public SignInDialog(Sit.Application app) {
             base(app, "", "dialog-password-symbolic", null, _("Allow"),
                 Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
             add_css_class("auth-dialog");
@@ -171,7 +171,7 @@ namespace Singularity {
 
         private static SignInConfirm? instance;
 
-        private Gtk.Application app;
+        private Sit.Application app;
         private DBusProxy? proxy;
         private SignInDialog? dialog;
         private Gee.ArrayList<SignInRequest> queue = new Gee.ArrayList<SignInRequest>();
@@ -179,11 +179,11 @@ namespace Singularity {
         private string organization = "";
         private bool asked_waiting = false;
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             if (instance == null) instance = new SignInConfirm(app);
         }
 
-        private SignInConfirm(Gtk.Application app) {
+        private SignInConfirm(Sit.Application app) {
             this.app = app;
             Bus.watch_name(BusType.SESSION, NAME, BusNameWatcherFlags.NONE,
                 (conn, name, owner) => connect_agent.begin(),

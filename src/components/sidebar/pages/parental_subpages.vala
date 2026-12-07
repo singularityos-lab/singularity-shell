@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -6,13 +6,13 @@ namespace Singularity.SidebarPages {
     public delegate void ParentalUpdate();
 
     public class ParentalAppsPage : ParentalSubpage {
-        private Gtk.SearchEntry search;
+        private Sit.SearchEntry search;
         private PreferencesGroup group;
         private Gee.ArrayList<ActionRow> rows = new Gee.ArrayList<ActionRow>();
 
         public ParentalAppsPage(SettingsView view, string back_name, ParentalSession session) {
             base(view, _("Apps"), back_name, session);
-            search = new Gtk.SearchEntry();
+            search = new Sit.SearchEntry();
             search.placeholder_text = _("Search apps");
             search.margin_top = 12;
             search.margin_start = 12;

@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ClipboardPopup : Gtk.Window {
+    public class ClipboardPopup : Sit.Window {
         private const int CARD_WIDTH = 360;
         private Box stage;
         private Singularity.Animation.MotionBin card_bin;
@@ -18,17 +18,17 @@ namespace Singularity {
         private uint _place_id = 0;
         private bool _closing = false;
 
-        public ClipboardPopup(Gtk.Application app) {
+        public ClipboardPopup(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-clipboard");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("clipboard-popup-window");
@@ -40,7 +40,7 @@ namespace Singularity {
 
             card = new Box(Orientation.VERTICAL, 8);
             card.add_css_class("clipboard-popup");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             card.width_request = CARD_WIDTH;
 
             var header = new Box(Orientation.HORIZONTAL, 8);

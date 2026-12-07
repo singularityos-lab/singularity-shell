@@ -49,7 +49,7 @@ namespace Singularity.InputMethods {
         }
 
         private static string font_family() {
-            var settings = Gtk.Settings.get_default();
+            var settings = Sit.Settings.get_default();
             if (settings != null && settings.gtk_font_name != null) {
                 var desc = Pango.FontDescription.from_string(settings.gtk_font_name);
                 if (desc.get_family() != null) return desc.get_family();

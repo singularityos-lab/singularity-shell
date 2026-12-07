@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -131,7 +131,7 @@ namespace Singularity {
 
         private static Gee.HashMap<uint32, Singularity.Shell.ShellDialog> open_dialogs;
 
-        public static void start(Gtk.Application app) {
+        public static void start(Sit.Application app) {
             if (!AgentConfig.available()) return;
             try {
                 var bus = Bus.get_sync(BusType.SESSION);
@@ -158,7 +158,7 @@ namespace Singularity {
             conn.call.begin(NAME, PATH, IFACE, method, args, null, DBusCallFlags.NO_AUTO_START, -1, null);
         }
 
-        private static void show(Gtk.Application app, DBusConnection conn, uint32 id, string text) {
+        private static void show(Sit.Application app, DBusConnection conn, uint32 id, string text) {
             var detail = text.length > 600 ? text.substring(0, text.index_of_nth_char(600)) : text;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Allow this AI action?"),
                 "dialog-question-symbolic", detail, _("Deny"));

@@ -13,15 +13,15 @@ namespace Singularity {
         public signal void cancelled();
         public signal void dismissed();
 
-        private Gtk.GestureDrag drag;
+        private Sit.GestureDrag drag;
         private Singularity.Animation.SpringAnimation? spring = null;
 
         public SwipeDismiss(Singularity.Animation.MotionBin bin) {
             Object(bin: bin);
-            drag = new Gtk.GestureDrag();
+            drag = new Sit.GestureDrag();
             var travel = Singularity.Animation.AnchoredDrag.attach(drag);
             drag.button = 1;
-            drag.propagation_phase = Gtk.PropagationPhase.CAPTURE;
+            drag.propagation_phase = Sit.PropagationPhase.CAPTURE;
             drag.drag_update.connect(() => on_update(travel.travel_x, travel.travel_y));
             drag.drag_end.connect(() => on_end(travel.travel_x, travel.travel_y));
             drag.cancel.connect(() => {
@@ -35,7 +35,7 @@ namespace Singularity {
             if (!dragging) {
                 if (Math.fabs(offset_x) < START_DISTANCE || Math.fabs(offset_x) < Math.fabs(offset_y)) return;
                 dragging = true;
-                drag.set_state(Gtk.EventSequenceState.CLAIMED);
+                drag.set_state(Sit.EventSequenceState.CLAIMED);
                 Singularity.Motion.cancel(bin, "translate-x");
                 spring = new Singularity.Animation.SpringAnimation(bin, bin.translate_x, 0.0,
                     Singularity.Motion.Spring.SNAPPY);

@@ -1,12 +1,12 @@
 namespace Singularity {
 
     public delegate string[] DockAliasFunc(string app_id);
-    public delegate Gtk.Widget[] DockItemsFunc();
+    public delegate Sit.Widget[] DockItemsFunc();
 
     public class DockMotionHints : Object {
 
-        private unowned Gtk.Window window;
-        private unowned Gtk.Widget? container;
+        private unowned Sit.Window window;
+        private unowned Sit.Widget? container;
         private DockItemsFunc? items = null;
         private DockAliasFunc aliases;
         private HashTable<string, string> sent = new HashTable<string, string>(str_hash, str_equal);
@@ -17,14 +17,14 @@ namespace Singularity {
         private ulong closed_id = 0;
         private unowned Gdk.FrameClock? clock = null;
 
-        public DockMotionHints(Gtk.Window window, Gtk.Widget container, owned DockAliasFunc aliases) {
+        public DockMotionHints(Sit.Window window, Sit.Widget container, owned DockAliasFunc aliases) {
             this.window = window;
             this.container = container;
             this.aliases = (owned) aliases;
             watch();
         }
 
-        public DockMotionHints.for_items(Gtk.Window window, owned DockItemsFunc items, owned DockAliasFunc aliases) {
+        public DockMotionHints.for_items(Sit.Window window, owned DockItemsFunc items, owned DockAliasFunc aliases) {
             this.window = window;
             this.container = null;
             this.items = (owned) items;
@@ -33,7 +33,7 @@ namespace Singularity {
         }
 
         private void watch() {
-            unowned Gtk.Widget widget = window;
+            unowned Sit.Widget widget = window;
             widget.realize.connect(attach_clock);
             widget.unrealize.connect(detach_clock);
             window.map.connect(() => {
@@ -86,9 +86,9 @@ namespace Singularity {
             closed_id = apps.app_closed.connect(() => sync());
         }
 
-        private Gtk.Widget[] current_items() {
+        private Sit.Widget[] current_items() {
             if (items != null) return items();
-            Gtk.Widget[] children = {};
+            Sit.Widget[] children = {};
             for (var child = container.get_first_child(); child != null; child = child.get_next_sibling()) children += child;
             return children;
         }

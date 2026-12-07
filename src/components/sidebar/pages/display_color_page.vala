@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -197,15 +197,15 @@ namespace Singularity.SidebarPages {
         }
 
         private void on_import() {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Import Color Profile");
-            var filter = new Gtk.FileFilter();
+            var filter = new Sit.FileFilter();
             filter.name = _("Color Profiles");
             filter.add_pattern("*.icc");
             filter.add_pattern("*.icm");
             filter.add_pattern("*.ICC");
             filter.add_pattern("*.ICM");
-            var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+            var filters = new GLib.ListStore(typeof(Sit.FileFilter));
             filters.append(filter);
             dialog.filters = filters;
             dialog.default_filter = filter;

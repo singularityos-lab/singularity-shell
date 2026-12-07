@@ -1,6 +1,6 @@
 namespace Singularity {
 
-    public class DockRipple : Gtk.Widget {
+    public class DockRipple : Sit.Widget {
         private double _progress = 0.0;
         private double _fade = 1.0;
 
@@ -17,13 +17,13 @@ namespace Singularity {
         construct {
             can_target = false;
             can_focus = false;
-            overflow = Gtk.Overflow.VISIBLE;
+            overflow = Sit.Overflow.VISIBLE;
             add_css_class("dock-launch-ripple");
         }
 
         public Singularity.Animation.MotionBin? icon { get; set; }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             double width = get_width();
             double height = get_height();
             if (width < 1 || height < 1 || _fade <= 0.0) return;
@@ -61,7 +61,7 @@ namespace Singularity {
         private Singularity.Animation.IconHover hover = new Singularity.Animation.IconHover();
         private bool launching = false;
 
-        private static DockIconMotion of(Gtk.Widget wrapper) {
+        private static DockIconMotion of(Sit.Widget wrapper) {
             var state = wrapper.get_data<DockIconMotion>("icon_motion");
             if (state != null) return state;
             state = new DockIconMotion();
@@ -69,24 +69,24 @@ namespace Singularity {
             return state;
         }
 
-        public static void entered(Gtk.Widget wrapper, bool magnified) {
+        public static void entered(Sit.Widget wrapper, bool magnified) {
             of(wrapper).hover.entered(icon_of(wrapper), magnified ? DockMagnifier.MAX_SCALE : 1.0);
         }
 
-        public static void left(Gtk.Widget wrapper) {
+        public static void left(Sit.Widget wrapper) {
             of(wrapper).hover.left();
         }
 
-        public static void activated(Gtk.Widget wrapper) {
+        public static void activated(Sit.Widget wrapper) {
             of(wrapper).hover.activated(icon_of(wrapper));
         }
 
-        public static void launched(Gtk.Widget wrapper) {
+        public static void launched(Sit.Widget wrapper) {
             of(wrapper).launching = true;
             activated(wrapper);
         }
 
-        public static void opened(Gtk.Widget wrapper) {
+        public static void opened(Sit.Widget wrapper) {
             var state = of(wrapper);
             if (state.launching) {
                 state.launching = false;
@@ -102,23 +102,23 @@ namespace Singularity {
             });
         }
 
-        public static void pressable(Gtk.Widget wrapper) {
-            var button = wrapper.get_data<Gtk.Button>("dock_button");
+        public static void pressable(Sit.Widget wrapper) {
+            var button = wrapper.get_data<Sit.Button>("dock_button");
             if (button == null) return;
-            unowned Gtk.Widget item = wrapper;
-            unowned Gtk.Button pressed = button;
+            unowned Sit.Widget item = wrapper;
+            unowned Sit.Button pressed = button;
             Singularity.Animation.IconPress.attach(button,
                 () => pressed.get_child() as Singularity.Animation.MotionBin,
                 () => icon_of(item));
         }
 
-        private static Gtk.Image? icon_of(Gtk.Widget wrapper) {
-            var button = wrapper.get_data<Gtk.Button>("dock_button");
+        private static Sit.Image? icon_of(Sit.Widget wrapper) {
+            var button = wrapper.get_data<Sit.Button>("dock_button");
             if (button == null) return null;
             var bin = button.get_child() as Singularity.Animation.MotionBin;
             var content = bin != null ? bin.child : button.get_child();
             var sharp = content as DockSharpIcon;
-            return sharp != null ? sharp.image : content as Gtk.Image;
+            return sharp != null ? sharp.image : content as Sit.Image;
         }
     }
 
@@ -127,24 +127,24 @@ namespace Singularity {
         public const double STRETCH = 3.0;
         public const uint GIVE_UP_SECONDS = 10;
 
-        public static void play(Gtk.Widget wrapper, string position) {
+        public static void play(Sit.Widget wrapper, string position) {
             DockIconMotion.launched(wrapper);
             ripple(wrapper);
             bounce(wrapper, position);
             stretch_dot(wrapper);
         }
 
-        private static void ripple(Gtk.Widget wrapper) {
-            var overlay = wrapper.get_data<Gtk.Overlay>("item_overlay");
+        private static void ripple(Sit.Widget wrapper) {
+            var overlay = wrapper.get_data<Sit.Overlay>("item_overlay");
             if (overlay == null) return;
             var previous = wrapper.get_data<DockRipple>("launch_ripple");
             if (previous != null && previous.get_parent() == overlay) overlay.remove_overlay(previous);
             var ripple = new DockRipple();
-            var button = wrapper.get_data<Gtk.Button>("dock_button");
+            var button = wrapper.get_data<Sit.Button>("dock_button");
             if (button != null) ripple.icon = button.get_child() as Singularity.Animation.MotionBin;
             overlay.add_overlay(ripple);
             wrapper.set_data("launch_ripple", ripple);
-            unowned Gtk.Overlay overlay_weak = overlay;
+            unowned Sit.Overlay overlay_weak = overlay;
             unowned DockRipple ripple_weak = ripple;
             Singularity.Animation.Animation animation;
             if (Singularity.Motion.reduced()) {
@@ -169,9 +169,9 @@ namespace Singularity {
             animation.play();
         }
 
-        private static void bounce(Gtk.Widget wrapper, string position) {
+        private static void bounce(Sit.Widget wrapper, string position) {
             if (Singularity.Motion.reduced()) return;
-            var button = wrapper.get_data<Gtk.Button>("dock_button");
+            var button = wrapper.get_data<Sit.Button>("dock_button");
             if (button == null) return;
             var bin = button.get_child() as Singularity.Animation.MotionBin;
             if (bin == null) return;
@@ -198,13 +198,13 @@ namespace Singularity {
             return Math.exp(-zeta * omega * time) * Math.sin(damped * time) / damped;
         }
 
-        private static void stretch_dot(Gtk.Widget wrapper) {
-            var row = wrapper.get_data<Gtk.Box>("indicator_row");
+        private static void stretch_dot(Sit.Widget wrapper) {
+            var row = wrapper.get_data<Sit.Box>("indicator_row");
             if (row == null || row.get_first_child() != null) return;
-            var dot = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            var dot = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             dot.add_css_class("dock-indicator-dot");
             var bin = new Singularity.Animation.MotionBin(dot);
-            bin.valign = Gtk.Align.CENTER;
+            bin.valign = Sit.Align.CENTER;
             bin.add_css_class("dock-launch-dot");
             row.append(bin);
             wrapper.set_data("launch_dot", bin);
@@ -214,19 +214,19 @@ namespace Singularity {
                 bin.scale_x = 1.0;
                 Singularity.Motion.spring_to(bin, "scale-x", STRETCH, Singularity.Motion.Spring.SNAPPY);
             }
-            Gtk.Widget wrapper_ref = wrapper;
+            Sit.Widget wrapper_ref = wrapper;
             Singularity.Animation.MotionBin bin_ref = bin;
             GLib.Timeout.add_seconds(GIVE_UP_SECONDS, () => {
                 if (wrapper_ref.get_data<Singularity.Animation.MotionBin>("launch_dot") == bin_ref) {
                     wrapper_ref.set_data<Singularity.Animation.MotionBin?>("launch_dot", null);
-                    var parent = bin_ref.get_parent() as Gtk.Box;
+                    var parent = bin_ref.get_parent() as Sit.Box;
                     if (parent != null) parent.remove(bin_ref);
                 }
                 return GLib.Source.REMOVE;
             });
         }
 
-        public static Gtk.Widget? take_dot(Gtk.Widget wrapper) {
+        public static Sit.Widget? take_dot(Sit.Widget wrapper) {
             var bin = wrapper.get_data<Singularity.Animation.MotionBin>("launch_dot");
             if (bin == null) return null;
             wrapper.set_data<Singularity.Animation.MotionBin?>("launch_dot", null);
@@ -239,7 +239,7 @@ namespace Singularity {
             return bin;
         }
 
-        public static bool launching(Gtk.Widget wrapper) {
+        public static bool launching(Sit.Widget wrapper) {
             return wrapper.get_data<Singularity.Animation.MotionBin>("launch_dot") != null;
         }
     }

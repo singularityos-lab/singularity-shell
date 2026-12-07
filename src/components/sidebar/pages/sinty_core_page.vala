@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.SintyCore;
 
@@ -429,7 +429,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void back_up(Button save) {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Save Backup");
             dialog.initial_name = "%s.sintycore".printf(client.core_name != "" ? client.core_name : "screens");
             File? file = null;
@@ -454,7 +454,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void choose_file() {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Choose a Backup");
             try {
                 var file = yield SidebarWait.choose_file(this, dialog, null);

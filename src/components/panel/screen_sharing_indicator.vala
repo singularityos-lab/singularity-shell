@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class ScreenSharingIndicator : Gtk.Button {
+    public class ScreenSharingIndicator : Sit.Button {
         public const string PORTAL_BUS = "org.freedesktop.impl.portal.desktop.singularity";
         public const string PORTAL_PATH = "/dev/sinty/portal/RemoteSessions";
         public const string PORTAL_IFACE = "dev.sinty.portal.RemoteSessions";
@@ -23,7 +23,7 @@ namespace Singularity {
             visible = false;
             add_css_class("system-pill-button");
             add_css_class("screen-sharing-indicator");
-            update_property(Gtk.AccessibleProperty.LABEL, _("Stop Screen Sharing"), -1);
+            update_property(Sit.AccessibleProperty.LABEL, _("Stop Screen Sharing"), -1);
 
             var box = new Box(Orientation.HORIZONTAL, 6);
             var dot = new Box(Orientation.HORIZONTAL, 0);
@@ -129,9 +129,9 @@ namespace Singularity {
             var display = Gdk.Display.get_default();
             if (display == null) return;
             _styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(SHARING_CSS.data);
-            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            Sit.StyleContext.add_provider_for_display(display, provider, Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
         private const string SHARING_CSS = """

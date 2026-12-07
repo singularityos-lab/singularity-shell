@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Gdk;
 
@@ -793,7 +793,7 @@ namespace Singularity {
 
             var show_on_action = new SimpleAction("show-on-screen", null);
             show_on_action.activate.connect(() => {
-                new Singularity.Shell.ShowOnDialog(GLib.Application.get_default() as Gtk.Application).present();
+                new Singularity.Shell.ShowOnDialog(GLib.Application.get_default() as Sit.Application).present();
             });
             group.add_action(show_on_action);
 

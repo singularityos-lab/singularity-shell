@@ -126,7 +126,7 @@ namespace Singularity {
             if (accel == "") return null;
             uint key;
             Gdk.ModifierType mods;
-            if (!Gtk.accelerator_parse(accel, out key, out mods) || key == 0) return null;
+            if (!Sit.accelerator_parse(accel, out key, out mods) || key == 0) return null;
             if ((key & 0xFFFF0000) == 0x10080000) return null;
             string[] keys = {};
             Gdk.ModifierType[] order = {

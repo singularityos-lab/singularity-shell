@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -39,7 +39,7 @@ namespace Singularity {
             _frame.hexpand = true;
             _frame.vexpand = true;
             append(_frame);
-            update_property(Gtk.AccessibleProperty.LABEL, label_for(provider_id), -1);
+            update_property(Sit.AccessibleProperty.LABEL, label_for(provider_id), -1);
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
@@ -215,7 +215,7 @@ namespace Singularity {
         }
     }
 
-    public class TvWidgetPicker : Gtk.Window {
+    public class TvWidgetPicker : Sit.Window {
         private const int HEAD_ICON = 88;
         private const string ACTION = "tv-widget";
 
@@ -227,15 +227,15 @@ namespace Singularity {
 
         public signal void dismissed();
 
-        public TvWidgetPicker(Gtk.Application app, Gdk.Monitor monitor) {
+        public TvWidgetPicker(Sit.Application app, Gdk.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-tv-widgets");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("tv-settings");
@@ -318,7 +318,7 @@ namespace Singularity {
                 TvHome.set_tile_checked((FlowBoxChild) c, added);
                 var provider = OverviewWidgetRegistry.get_default().find(id);
                 string name = provider != null ? provider.display_name : id;
-                c.update_property(Gtk.AccessibleProperty.LABEL, added ? _("%s, on the home screen").printf(name) : name, -1);
+                c.update_property(Sit.AccessibleProperty.LABEL, added ? _("%s, on the home screen").printf(name) : name, -1);
             }
         }
 

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -9,7 +9,7 @@ namespace Singularity {
         public string? password { get; private set; default = null; }
 
         public WifiPasswordDialog(string ssid) {
-            base((Gtk.Application) GLib.Application.get_default(),
+            base((Sit.Application) GLib.Application.get_default(),
                 _("Connect to %s").printf(ssid), "network-wireless-symbolic",
                 _("Enter the network password."), _("Connect"),
                 Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);

@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class AgentActivityIndicator : Gtk.Button {
+    public class AgentActivityIndicator : Sit.Button {
         private const string NAME = "dev.sinty.Agent";
         private const string PATH = "/dev/sinty/Agent";
         private const string IFACE = "dev.sinty.Agent1";
@@ -15,7 +15,7 @@ namespace Singularity {
         private uint working_sub = 0;
         private uint pointer_sub = 0;
         private uint idle_timer = 0;
-        private Gtk.Window? cursor = null;
+        private Sit.Window? cursor = null;
         private Label? cursor_label = null;
         private uint cursor_timer = 0;
 
@@ -92,7 +92,7 @@ namespace Singularity {
             who_label.label = name;
             string text = _("%s is working on this computer. Click to stop it.").printf(name);
             tooltip_text = text;
-            update_property(Gtk.AccessibleProperty.LABEL, text, -1);
+            update_property(Sit.AccessibleProperty.LABEL, text, -1);
             visible = true;
             orb.state = tool == "" ? AgentOrbState.THINK : AgentOrbState.ACT;
             orb.kick(0.4);
@@ -137,16 +137,16 @@ namespace Singularity {
             var mon = monitor_at(x, y, out area);
             if (mon == null) return;
             if (cursor == null) {
-                cursor = new Gtk.Window();
-                var app = GLib.Application.get_default() as Gtk.Application;
+                cursor = new Sit.Window();
+                var app = GLib.Application.get_default() as Sit.Application;
                 if (app != null) cursor.set_application(app);
-                GtkLayerShell.init_for_window(cursor);
-                GtkLayerShell.set_namespace(cursor, "sinty-agent-cursor");
-                GtkLayerShell.set_layer(cursor, GtkLayerShell.Layer.OVERLAY);
-                GtkLayerShell.set_keyboard_mode(cursor, GtkLayerShell.KeyboardMode.NONE);
-                GtkLayerShell.set_exclusive_zone(cursor, -1);
-                GtkLayerShell.set_anchor(cursor, GtkLayerShell.Edge.TOP, true);
-                GtkLayerShell.set_anchor(cursor, GtkLayerShell.Edge.LEFT, true);
+                Sit.LayerShell.init_for_window(cursor);
+                Sit.LayerShell.set_namespace(cursor, "sinty-agent-cursor");
+                Sit.LayerShell.set_layer(cursor, Sit.LayerShell.Layer.OVERLAY);
+                Sit.LayerShell.set_keyboard_mode(cursor, Sit.LayerShell.KeyboardMode.NONE);
+                Sit.LayerShell.set_exclusive_zone(cursor, -1);
+                Sit.LayerShell.set_anchor(cursor, Sit.LayerShell.Edge.TOP, true);
+                Sit.LayerShell.set_anchor(cursor, Sit.LayerShell.Edge.LEFT, true);
                 cursor.add_css_class("singularity");
                 cursor.add_css_class("agent-cursor");
                 cursor.can_target = false;
@@ -186,9 +186,9 @@ namespace Singularity {
                 });
             }
             cursor_label.label = display_name(who);
-            GtkLayerShell.set_monitor(cursor, mon);
-            GtkLayerShell.set_margin(cursor, GtkLayerShell.Edge.LEFT, int.max(0, x - area.x));
-            GtkLayerShell.set_margin(cursor, GtkLayerShell.Edge.TOP, int.max(0, y - area.y));
+            Sit.LayerShell.set_monitor(cursor, mon);
+            Sit.LayerShell.set_margin(cursor, Sit.LayerShell.Edge.LEFT, int.max(0, x - area.x));
+            Sit.LayerShell.set_margin(cursor, Sit.LayerShell.Edge.TOP, int.max(0, y - area.y));
             cursor.present();
             if (cursor_timer != 0) Source.remove(cursor_timer);
             cursor_timer = Timeout.add(CURSOR_MS, () => {

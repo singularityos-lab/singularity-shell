@@ -1,10 +1,10 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using Gee;
 
 namespace Singularity {
 
-    private class WorkspaceMarkers : Gtk.Widget {
+    private class WorkspaceMarkers : Sit.Widget {
         private const int ACTIVE_WIDTH = 26;
         private const int INACTIVE_WIDTH = 10;
         private const int HEIGHT = 10;
@@ -42,18 +42,18 @@ namespace Singularity {
                 + (levels.length - 1) * GAP;
         }
 
-        public override Gtk.SizeRequestMode get_request_mode() {
-            return Gtk.SizeRequestMode.CONSTANT_SIZE;
+        public override Sit.SizeRequestMode get_request_mode() {
+            return Sit.SizeRequestMode.CONSTANT_SIZE;
         }
 
-        public override void measure(Gtk.Orientation orientation, int for_size,
+        public override void measure(Sit.Orientation orientation, int for_size,
                                      out int minimum, out int natural,
                                      out int minimum_baseline, out int natural_baseline) {
-            minimum = natural = orientation == Gtk.Orientation.HORIZONTAL ? content_width() : HEIGHT;
+            minimum = natural = orientation == Sit.Orientation.HORIZONTAL ? content_width() : HEIGHT;
             minimum_baseline = natural_baseline = -1;
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             var color = get_color();
             float x = (float) ((get_width() - content_width()) / 2.0);
             float y = (float) ((get_height() - HEIGHT) / 2.0);
@@ -72,7 +72,7 @@ namespace Singularity {
         }
     }
 
-    public class WorkspaceSwitchFeedback : Gtk.Window {
+    public class WorkspaceSwitchFeedback : Sit.Window {
         private const double OPEN_SCALE = 0.82;
         private const double CLOSE_SCALE = 0.9;
         private const int SHADOW_SPACE = 40;
@@ -90,25 +90,25 @@ namespace Singularity {
         private Gdk.Monitor monitor;
         private Singularity.Animation.TimedAnimation? animation;
 
-        public WorkspaceSwitchFeedback(Gtk.Application app, Gdk.Monitor monitor) {
+        public WorkspaceSwitchFeedback(Sit.Application app, Gdk.Monitor monitor) {
             Object(application: app);
             app_system = AppSystem.get_default();
             this.monitor = monitor;
 
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-workspace-switch");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this,
-                GtkLayerShell.KeyboardMode.NONE);
-            GtkLayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-workspace-switch");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this,
+                Sit.LayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_monitor(this, monitor);
 
             add_css_class("singularity");
             add_css_class("workspace-switch-feedback-window");
 
             card = new Box(Orientation.HORIZONTAL, 0);
             card.add_css_class("workspace-switch-feedback");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             markers = new WorkspaceMarkers();
             markers.halign = Align.CENTER;
             markers.valign = Align.CENTER;

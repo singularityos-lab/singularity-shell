@@ -112,7 +112,7 @@ namespace Singularity {
         }
 
         private void ask() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (app == null) return;
             new PowerConfirmDialog(app, _("Power Off"), "system-shutdown-symbolic",
                 _("Your computer will turn off. Unsaved work in open apps may be lost."),

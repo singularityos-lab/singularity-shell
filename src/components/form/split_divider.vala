@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class SplitDivider : Gtk.Window {
+    public class SplitDivider : Sit.Window {
         private const int HANDLE = 36;
         private const double MIN_SHARE = 0.25;
         private const double DISMISS_SHARE = 0.14;
@@ -26,18 +26,18 @@ namespace Singularity {
 
         public signal void dismissed_side(void* gone, void* kept);
 
-        public SplitDivider(Gtk.Application app, Gdk.Monitor monitor, int top, int bottom) {
+        public SplitDivider(Sit.Application app, Gdk.Monitor monitor, int top, int bottom) {
             Object(application: app);
             _monitor = monitor;
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-split-divider");
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
-            set_margin(this, GtkLayerShell.Edge.TOP, top);
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, bottom);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_margin(this, Sit.LayerShell.Edge.TOP, top);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, bottom);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("split-divider");

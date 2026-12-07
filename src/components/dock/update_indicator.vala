@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class UpdateIndicator : Gtk.Button {
+    public class UpdateIndicator : Sit.Button {
         private const string SOCKET = "/run/updated.sock";
         private const uint POLL_SECONDS = 5;
         private const uint RETRY_SECONDS = 1;
@@ -44,18 +44,18 @@ namespace Singularity {
             has_frame = false;
             set_size_request(icon_size + 4, icon_size + 4);
 
-            var overlay = new Gtk.Overlay();
-            var logo = new Gtk.Image.from_icon_name("sinty");
+            var overlay = new Sit.Overlay();
+            var logo = new Sit.Image.from_icon_name("sinty");
             logo.pixel_size = icon_size;
             overlay.set_child(logo);
 
-            var badge = new Gtk.Image.from_icon_name("dev.sinty.installer");
+            var badge = new Sit.Image.from_icon_name("dev.sinty.installer");
             badge.pixel_size = int.max(14, (icon_size * 11) / 24);
             badge.halign = Align.END;
             badge.valign = Align.END;
             overlay.add_overlay(badge);
             set_child(overlay);
-            ((Gtk.Widget) this).visible = false;
+            ((Sit.Widget) this).visible = false;
             clicked.connect(on_clicked);
             poll();
         }
@@ -225,7 +225,7 @@ namespace Singularity {
             if (body == null) {
                 tag = "";
                 agent_available = false;
-                ((Gtk.Widget) this).visible = false;
+                ((Sit.Widget) this).visible = false;
                 adjust_interval();
                 return;
             }
@@ -236,7 +236,7 @@ namespace Singularity {
                 if (root == null || root.get_node_type() != Json.NodeType.OBJECT) {
                     tag = "";
                     agent_available = false;
-                    ((Gtk.Widget) this).visible = false;
+                    ((Sit.Widget) this).visible = false;
                     adjust_interval();
                     return;
                 }
@@ -255,7 +255,7 @@ namespace Singularity {
             } catch (Error e) {
                 tag = "";
                 agent_available = false;
-                ((Gtk.Widget) this).visible = false;
+                ((Sit.Widget) this).visible = false;
                 adjust_interval();
                 return;
             }
@@ -287,26 +287,26 @@ namespace Singularity {
             switch (state) {
                 case "available":
                     set_tooltip_text(_("Download %s").printf(version));
-                    ((Gtk.Widget) this).visible = true;
+                    ((Sit.Widget) this).visible = true;
                     break;
                 case "downloading":
                     set_tooltip_text(_("Downloading %s: %d%%").printf(version, percent));
-                    ((Gtk.Widget) this).visible = true;
+                    ((Sit.Widget) this).visible = true;
                     break;
                 case "ready":
                     set_tooltip_text(ready_tooltip(live_class, version));
-                    ((Gtk.Widget) this).visible = true;
+                    ((Sit.Widget) this).visible = true;
                     break;
                 case "error":
                     set_tooltip_text(format_error(error));
-                    ((Gtk.Widget) this).visible = true;
+                    ((Sit.Widget) this).visible = true;
                     break;
                 case "checking":
                     set_tooltip_text(_("Checking for updates"));
-                    ((Gtk.Widget) this).visible = true;
+                    ((Sit.Widget) this).visible = true;
                     break;
                 default:
-                    ((Gtk.Widget) this).visible = false;
+                    ((Sit.Widget) this).visible = false;
                     break;
             }
         }

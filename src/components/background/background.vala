@@ -1,15 +1,15 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 // GLib.Markup.escape_text -- used by the attribution overlay to safely
 // embed third-party OCS/Bing caption text in a Pango-markup Label.
 using GLib;
 
 namespace Singularity {
 
-    public class Background : Gtk.Window {
+    public class Background : Sit.Window {
         private Picture picture_a;
         private Picture picture_b;
-        private Gtk.Overlay wp_stack;
+        private Sit.Overlay wp_stack;
         private Singularity.Animation.TimedAnimation? wp_fade = null;
         private uint wp_fade_serial = 0;
         private Singularity.Animation.MotionBin wp_motion;
@@ -24,20 +24,20 @@ namespace Singularity {
         private GLib.Settings settings;
 
         // Attribution overlay. wp_stack is the wallpaper cross-fade;
-        // the attribution Label sits on top of it in a Gtk.Overlay so
+        // the attribution Label sits on top of it in a Sit.Overlay so
         // the wallpaper texture is the lower layer and the text is
         // painted over the corner of the screen. The label is hidden
         // when both WallpaperManager.attribution_title and
         // attribution_author are empty (the schema-default state and
         // the explicit-clear state at every background-picture-uri
         // write site).
-        private Gtk.Overlay? wp_overlay;
+        private Sit.Overlay? wp_overlay;
         private Label attribution_label;
         // Loads the attribution-label CSS once per process. Static +
         // null-guarded the same way panel.vala's compact_rows_provider is,
         // since Background windows are created per-monitor and the rules
         // are process-global, not per-instance.
-        private static Gtk.CssProvider? attribution_css_provider = null;
+        private static Sit.CssProvider? attribution_css_provider = null;
         // Corner-sample parameters. Sampled as a fractional rect inside
         // the cached medium pixbuf so the sample tracks whatever size
         // the manager uses for its display texture (currently 320x180,
@@ -78,17 +78,17 @@ namespace Singularity {
             base.dispose();
         }
 
-        public Background(Gtk.Application app, Gdk.Monitor? monitor = null) {
+        public Background(Sit.Application app, Gdk.Monitor? monitor = null) {
             Object(application: app);
             init_for_window(this);
             if (monitor != null) {
-                GtkLayerShell.set_monitor(this, monitor);
+                Sit.LayerShell.set_monitor(this, monitor);
             }
-            set_layer(this, GtkLayerShell.Layer.BACKGROUND);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -100,7 +100,7 @@ namespace Singularity {
             picture_b = new Picture();
             picture_b.content_fit = ContentFit.COVER;
 
-            wp_stack = new Gtk.Overlay();
+            wp_stack = new Sit.Overlay();
             wp_stack.set_child(picture_a);
             picture_b.opacity = 0.0;
             picture_b.can_target = false;
@@ -130,7 +130,7 @@ namespace Singularity {
             attribution_label.lines = 2;
             attribution_label.ellipsize = Pango.EllipsizeMode.END;
             attribution_label.max_width_chars = 40;
-            wp_overlay = new Gtk.Overlay();
+            wp_overlay = new Sit.Overlay();
             wp_motion = new Singularity.Animation.MotionBin(wp_stack);
             wp_overlay.set_child(wp_motion);
             wp_overlay.add_overlay(attribution_label);
@@ -185,7 +185,7 @@ namespace Singularity {
             click_controller.pressed.connect((n_press, x, y) => {
                 show_context_menu(x, y);
             });
-            ((Gtk.Widget)this).add_controller(click_controller);
+            ((Sit.Widget)this).add_controller(click_controller);
 
             // Left-click on desktop, switch global menu to OS menu
             var left_click = new GestureClick();
@@ -193,7 +193,7 @@ namespace Singularity {
             left_click.pressed.connect((n_press, x, y) => {
                 AppSystem.get_default().notify_desktop_focused();
             });
-            ((Gtk.Widget)this).add_controller(left_click);
+            ((Sit.Widget)this).add_controller(left_click);
         }
 
         private void emit_after_next_paint() {
@@ -246,12 +246,12 @@ namespace Singularity {
             if (attribution_css_provider != null) return;
             var display = Gdk.Display.get_default();
             if (display == null) return;
-            attribution_css_provider = new Gtk.CssProvider();
+            attribution_css_provider = new Sit.CssProvider();
             attribution_css_provider.load_from_string(ATTRIBUTION_CSS);
-            Gtk.StyleContext.add_provider_for_display(
+            Sit.StyleContext.add_provider_for_display(
                 display,
                 attribution_css_provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION
             );
         }
 

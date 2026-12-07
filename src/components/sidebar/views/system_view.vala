@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -88,7 +88,7 @@ namespace Singularity {
             header.append(snap_btn);
             snap_btn.clicked.connect(() => {
                 hide_sidebar();
-                var app = (Gtk.Application) GLib.Application.get_default();
+                var app = (Sit.Application) GLib.Application.get_default();
                 var tool = Singularity.ScreenshotTool.get_default(app);
                 if (!tool.ensure_screenshots()) return;
                 // prepare_for_invocation() resolves _target_monitor/_target_connector
@@ -402,7 +402,7 @@ namespace Singularity {
                             string ssid, pw; bool wpa3;
                             NetworkPage.ensure_hotspot_credentials(hs, out ssid, out pw, out wpa3);
                             if (network.hotspot_needs_disconnect()) {
-                                var app = GLib.Application.get_default() as Gtk.Application;
+                                var app = GLib.Application.get_default() as Sit.Application;
                                 var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Start Wi-Fi Hotspot?"),
                                     "network-wireless-hotspot-symbolic",
                                     _("Your current Wi-Fi connection will be disconnected, because the adapter can only join a network or host a hotspot, not both."),
@@ -702,7 +702,7 @@ namespace Singularity {
 
         private void confirm_session_action(string title, string icon, string description,
                                             string button_label, owned PowerConfirmDialog.ConfirmCallback action) {
-            var app = (Gtk.Application) GLib.Application.get_default();
+            var app = (Sit.Application) GLib.Application.get_default();
             var dlg = new PowerConfirmDialog(app, title, icon, description, button_label, (owned) action);
             dlg.open_dialog();
         }

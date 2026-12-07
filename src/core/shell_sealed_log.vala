@@ -16,7 +16,7 @@ namespace Singularity {
             }
         }
 
-        public static void watch (Gtk.Application app) {
+        public static void watch (Sit.Application app) {
             started = get_monotonic_time ();
             record ("start");
             SessionManager.get_default ().notify["locked"].connect (() => {

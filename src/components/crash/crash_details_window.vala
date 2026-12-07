@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Crash;
 
@@ -14,7 +14,7 @@ namespace Singularity.Shell {
         private ScrolledWindow trace_scroll;
 
         public CrashDetailsWindow(Report report, Config config) {
-            base(GLib.Application.get_default() as Gtk.Application, false, true);
+            base(GLib.Application.get_default() as Sit.Application, false, true);
             this.report = report;
             this.config = config;
             add_css_class("crash-details");

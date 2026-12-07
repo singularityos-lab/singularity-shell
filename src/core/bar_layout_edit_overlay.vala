@@ -1,24 +1,24 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class BarLayoutEditOverlay : Gtk.Window {
+    public class BarLayoutEditOverlay : Sit.Window {
         private GLib.Settings settings;
 
-        public BarLayoutEditOverlay(Gtk.Application app, Gdk.Monitor? monitor = null) {
+        public BarLayoutEditOverlay(Sit.Application app, Gdk.Monitor? monitor = null) {
             Object(application: app);
             settings = new GLib.Settings("dev.sinty.desktop");
 
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.TOP);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
             set_namespace(this, "singularity-layout-edit");
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, 0);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             if (monitor != null) set_monitor(this, monitor);
 
             add_css_class("singularity");
@@ -43,7 +43,7 @@ namespace Singularity {
                 finish_editing();
                 return true;
             });
-            ((Gtk.Widget) this).add_controller(keys);
+            ((Sit.Widget) this).add_controller(keys);
         }
 
         private void finish_editing() {

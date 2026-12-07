@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 
 namespace Singularity {
@@ -9,10 +9,10 @@ namespace Singularity {
         private Box left_box;
         private Box center_box;
         private Box right_box;
-        private HashMap<string, Gtk.Widget> items;
+        private HashMap<string, Sit.Widget> items;
         private string[] item_ids;
         private string[] item_titles;
-        private HashMap<string, Gtk.Button> drag_handles = new HashMap<string, Gtk.Button>();
+        private HashMap<string, Sit.Button> drag_handles = new HashMap<string, Sit.Button>();
         private Button left_add;
         private Button center_add;
         private Button right_add;
@@ -27,7 +27,7 @@ namespace Singularity {
             Box left_box,
             Box center_box,
             Box right_box,
-            HashMap<string, Gtk.Widget> items,
+            HashMap<string, Sit.Widget> items,
             string[] item_ids,
             string[] item_titles
         ) {
@@ -64,7 +64,7 @@ namespace Singularity {
             detach(left_add);
             detach(center_add);
             detach(right_add);
-            foreach (Gtk.Button handle in drag_handles.values) detach(handle);
+            foreach (Sit.Button handle in drag_handles.values) detach(handle);
         }
 
         public void sync() {
@@ -72,7 +72,7 @@ namespace Singularity {
             detach_controls();
 
             foreach (string item_id in item_ids) {
-                Gtk.Widget? widget = items[item_id];
+                Sit.Widget? widget = items[item_id];
                 if (widget == null) continue;
                 if (active && widget.parent is Box) {
                     ((Box) widget.parent).insert_child_after(drag_handles[item_id], widget);
@@ -124,10 +124,10 @@ namespace Singularity {
             return handle;
         }
 
-        private bool is_control(Gtk.Widget widget) {
+        private bool is_control(Sit.Widget widget) {
             if (widget == drop_placeholder) return true;
             if (widget == left_add || widget == center_add || widget == right_add) return true;
-            foreach (Gtk.Button handle in drag_handles.values) {
+            foreach (Sit.Button handle in drag_handles.values) {
                 if (widget == handle) return true;
             }
             return false;
@@ -318,7 +318,7 @@ namespace Singularity {
             return button;
         }
 
-        private void detach(Gtk.Widget widget) {
+        private void detach(Sit.Widget widget) {
             if (widget.parent is Box) ((Box) widget.parent).remove(widget);
         }
 

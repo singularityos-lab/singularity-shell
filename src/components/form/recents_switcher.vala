@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -31,7 +31,7 @@ namespace Singularity {
             minimum_baseline = natural_baseline = -1;
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             if (_paintable == null) return;
             double iw = _paintable.get_intrinsic_width();
             double ih = _paintable.get_intrinsic_height();
@@ -52,7 +52,7 @@ namespace Singularity {
         }
     }
 
-    public class RecentsSwitcher : Gtk.Window {
+    public class RecentsSwitcher : Sit.Window {
         private const double CLOSE_SWIPE = 120.0;
         private const double SWIPE_DECIDE = 4.0;
         private const double CARD_RATIO = 0.62;
@@ -72,14 +72,14 @@ namespace Singularity {
 
         public signal void dismissed();
 
-        public RecentsSwitcher(Gtk.Application app) {
+        public RecentsSwitcher(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-recents");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("recents");
@@ -223,7 +223,7 @@ namespace Singularity {
             var motion = new Singularity.Animation.MotionBin(box);
             motion.focusable = true;
             motion.set_data<void*>("switcher-window", win.handle);
-            motion.update_property(Gtk.AccessibleProperty.LABEL, win.title, -1);
+            motion.update_property(Sit.AccessibleProperty.LABEL, win.title, -1);
 
             var click = new GestureClick();
             click.released.connect(() => open_window(motion));

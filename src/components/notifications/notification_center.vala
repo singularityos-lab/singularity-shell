@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity;
 
 namespace Singularity {
@@ -188,7 +188,7 @@ namespace Singularity {
         private bool expanded;
         private Revealer revealer;
         private Image expand_icon;
-        private Gtk.Widget[] fan_items = {};
+        private Sit.Widget[] fan_items = {};
 
         public NotificationStack(Gee.List<unowned Notification> notifications, bool expanded) {
             Object(orientation: Orientation.VERTICAL, spacing: 0);
@@ -568,7 +568,7 @@ namespace Singularity {
         }
 
         if (icon_str != "") {
-            var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
             if (theme.has_icon(icon_str)) {
                 img.icon_name = icon_str;
                 return;

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -97,9 +97,9 @@ namespace Singularity {
 
         private void choose_file() {
             if (importing) return;
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Import Dynamic Wallpaper");
-            var filter = new Gtk.FileFilter();
+            var filter = new Sit.FileFilter();
             filter.name = _("Dynamic Wallpapers");
             filter.add_suffix("json");
             filter.add_suffix("xml");
@@ -107,7 +107,7 @@ namespace Singularity {
                 filter.add_suffix("heic");
                 filter.add_suffix("heif");
             }
-            var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+            var filters = new GLib.ListStore(typeof(Sit.FileFilter));
             filters.append(filter);
             dialog.filters = filters;
             dialog.default_filter = filter;

@@ -326,9 +326,9 @@ namespace Singularity.Crash {
         }
 
         public void show_details(Report report) {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (app != null) {
-                foreach (unowned Gtk.Window window in app.get_windows()) {
+                foreach (unowned Sit.Window window in app.get_windows()) {
                     var sidebar = window as Singularity.Sidebar;
                     if (sidebar != null) sidebar.dismiss();
                 }

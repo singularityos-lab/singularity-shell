@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -223,7 +223,7 @@ namespace Singularity.SidebarPages {
         private void choose_certificate() {
             var dialog = new FileDialog();
             dialog.title = picked_certificate == "" ? _("Certificate") : _("Private Key");
-            dialog.open.begin(get_root() as Gtk.Window, null, (o, r) => {
+            dialog.open.begin(get_root() as Sit.Window, null, (o, r) => {
                 try {
                     var file = dialog.open.end(r);
                     if (file == null || file.get_path() == null) return;

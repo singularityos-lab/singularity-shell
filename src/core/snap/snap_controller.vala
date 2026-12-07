@@ -6,7 +6,7 @@ namespace Singularity {
 
         private static SnapController? _instance = null;
 
-        private Gtk.Application? _app = null;
+        private Sit.Application? _app = null;
         private GLib.Settings? _settings = null;
         private SnapPicker? _picker = null;
         private SnapAssist? _assist = null;
@@ -19,7 +19,7 @@ namespace Singularity {
             return _instance;
         }
 
-        public void start(Gtk.Application app) {
+        public void start(Sit.Application app) {
             if (_started) return;
             _started = true;
             _app = app;

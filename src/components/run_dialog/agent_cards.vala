@@ -1,10 +1,10 @@
-using Gtk;
+using Sit;
 using GLib;
 
 namespace Singularity {
 
     [CCode (has_target = false)]
-    private delegate Gtk.Widget? AgentCardFactory(string intent, string args, string result);
+    private delegate Sit.Widget? AgentCardFactory(string intent, string args, string result);
 
     private class AgentCardSource : Object {
         public string app;

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Core.Users;
 using Polkit;
@@ -178,7 +178,7 @@ namespace Singularity.SidebarPages {
             driver_btn.clicked.connect(() => {
                 if (driver == null) return;
                 bool removing = driver.installed;
-                var app = GLib.Application.get_default() as Gtk.Application;
+                var app = GLib.Application.get_default() as Sit.Application;
                 Singularity.Shell.ShellConfirmDialog dialog;
                 if (removing) {
                     dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the Manufacturer's Driver?"), "user-trash-symbolic",
@@ -332,7 +332,7 @@ namespace Singularity.SidebarPages {
                 var filters = new GLib.ListStore(typeof(FileFilter));
                 filters.append(filter);
                 dialog.filters = filters;
-                SidebarWait.choose_file.begin(this, dialog, get_root() as Gtk.Window, (obj, res) => {
+                SidebarWait.choose_file.begin(this, dialog, get_root() as Sit.Window, (obj, res) => {
                     File file;
                     try {
                         file = SidebarWait.choose_file.end(res);
@@ -1245,7 +1245,7 @@ namespace Singularity.SidebarPages {
         private void fill(Image mark) {
             mark.remove_css_class("dim-label");
             mark.add_css_class("done");
-            if (!Gtk.Settings.get_default().gtk_enable_animations) return;
+            if (!Sit.Settings.get_default().gtk_enable_animations) return;
             var anim = new Singularity.Animation.TimedAnimation(mark, 0, 1, 320,
                 Singularity.Animation.TimedAnimation.Easing.EASE_OUT_CUBIC);
             anim.tick.connect(() => {

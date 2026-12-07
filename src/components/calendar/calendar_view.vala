@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Gee;
 using Singularity.Calendar;
@@ -202,7 +202,7 @@ namespace Singularity.Shell {
                         var provider = new CssProvider();
                         provider.load_from_string(".event-color-indicator { background-color: %s; border-radius: 2px; }".printf(evt.color));
                         color_box.add_css_class("event-color-indicator");
-                        color_box.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+                        color_box.get_style_context().add_provider(provider, Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
                     } catch {}
                     hbox.append(color_box);
 
@@ -298,7 +298,7 @@ namespace Singularity.Shell {
         }
 
         private void show_event_dialog(CalendarEvent? existing) {
-            var app = (Gtk.Application?) GLib.Application.get_default();
+            var app = (Sit.Application?) GLib.Application.get_default();
             if (app == null) return;
             var dialog = new Singularity.Shell.ShellDialog(app);
             dialog.set_default_size(360, -1);

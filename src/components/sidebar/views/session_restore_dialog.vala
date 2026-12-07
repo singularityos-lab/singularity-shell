@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 
 namespace Singularity {
@@ -14,7 +14,7 @@ namespace Singularity {
         private RestoreCallback _on_restore;
 
         public SessionRestoreDialog(
-            Gtk.Application app,
+            Sit.Application app,
             Gee.ArrayList<SessionEntry> entries,
             owned RestoreCallback on_restore
         ) {

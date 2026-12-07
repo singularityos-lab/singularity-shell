@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class StageStrip : Gtk.Window {
+    public class StageStrip : Sit.Window {
         public const int STRIP_WIDTH = 196;
         public const int PAD = 14;
         public const int SPACING = 14;
@@ -35,24 +35,24 @@ namespace Singularity {
             }
         }
 
-        public StageStrip(Gtk.Application app, StageManager manager, string connector) {
+        public StageStrip(Sit.Application app, StageManager manager, string connector) {
             Object(application: app);
             _manager = manager;
             _connector = connector;
             init_for_window(this);
             set_namespace(this, "singularity-stage");
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
             set_exclusive_zone(this, STRIP_WIDTH);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             var own_monitor = _manager.monitor_for_connector(_connector);
             if (own_monitor != null) set_monitor(this, own_monitor);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("stage-strip-window");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { _current, _new_set }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { _current, _new_set }; });
             set_default_size(STRIP_WIDTH, -1);
 
             _column = new Box(Orientation.VERTICAL, SPACING);

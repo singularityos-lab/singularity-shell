@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class PulseOverlay : Gtk.Window {
+    public class PulseOverlay : Sit.Window {
         private const int CARD_SIZE = 320;
         private const int SHADOW_SPACE = 32;
         private const int SETTLE_MS = 420;
@@ -17,7 +17,7 @@ namespace Singularity {
         private uint hide_id = 0;
         private uint card_tick = 0;
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             if (instance != null) return;
             instance = new PulseOverlay(app);
             var service = PulseService.get_default();
@@ -26,13 +26,13 @@ namespace Singularity {
             service.stroke_ended.connect((match, cancelled) => instance.end(match, cancelled));
         }
 
-        public PulseOverlay(Gtk.Application app) {
+        public PulseOverlay(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-pulse");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("pulse-overlay-window");
@@ -40,7 +40,7 @@ namespace Singularity {
             card = new Box(Orientation.VERTICAL, 10);
             card.add_css_class("pulse-overlay");
             card.width_request = CARD_SIZE;
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
 
             trail = new Pulse.TrailView();
             trail.stroke = PulseService.get_default().stroke;

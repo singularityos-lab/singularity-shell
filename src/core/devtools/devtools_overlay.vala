@@ -1,12 +1,12 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class DevtoolsOverlay : Gtk.Window {
+    public class DevtoolsOverlay : Sit.Window {
 
         private static bool _log_tap_installed = false;
 
-        private unowned Gtk.Application _app;
+        private unowned Sit.Application _app;
         private Fixed _canvas;
         private Box _sidebar;
         private GLib.HashTable<string, DevPanel> _panels;
@@ -19,20 +19,20 @@ namespace Singularity {
         private ulong _events_sig = 0;
         private int _events_count = 0;
 
-        public DevtoolsOverlay (Gtk.Application app) {
+        public DevtoolsOverlay (Sit.Application app) {
             Object (application: app);
             _app = app;
             _panels = new GLib.HashTable<string, DevPanel> (str_hash, str_equal);
             _buttons = new GLib.HashTable<string, Button> (str_hash, str_equal);
 
-            GtkLayerShell.init_for_window (this);
-            GtkLayerShell.set_layer (this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_namespace (this, "singularity-devtools");
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.TOP,    true);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.LEFT,   true);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.RIGHT,  true);
-            GtkLayerShell.set_keyboard_mode (this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            Sit.LayerShell.init_for_window (this);
+            Sit.LayerShell.set_layer (this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_namespace (this, "singularity-devtools");
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.TOP,    true);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.LEFT,   true);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.RIGHT,  true);
+            Sit.LayerShell.set_keyboard_mode (this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
 
             add_css_class ("devtools-overlay");
 
@@ -230,7 +230,7 @@ namespace Singularity {
                 preview.margin_top = 6;
                 dest.append (preview);
 
-                var pic = new Gtk.Picture.for_pixbuf (band);
+                var pic = new Sit.Picture.for_pixbuf (band);
                 pic.content_fit = ContentFit.FILL;
                 pic.width_request = 280;
                 pic.height_request = 64;

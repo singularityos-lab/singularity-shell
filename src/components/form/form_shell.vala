@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -31,7 +31,7 @@ namespace Singularity {
             }
         }
 
-        private unowned Gtk.Application _app;
+        private unowned Sit.Application _app;
         private Gee.ArrayList<Screen> _screens = new Gee.ArrayList<Screen>();
         private HashTable<void*, bool> _form_maximized = new HashTable<void*, bool>(direct_hash, direct_equal);
         private Gee.HashSet<string> _known_outputs = new Gee.HashSet<string>();
@@ -123,7 +123,7 @@ namespace Singularity {
         public signal void next_requested();
         public signal void previous_requested();
 
-        public FormShell(Gtk.Application app) {
+        public FormShell(Sit.Application app) {
             _app = app;
             Singularity.Home.Hub.get_default().doorbell.connect(on_doorbell);
             SystemMonitor.get_default().notifications.action_invoked.connect(on_doorbell_action);

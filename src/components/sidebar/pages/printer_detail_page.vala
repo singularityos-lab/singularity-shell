@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -332,7 +332,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm_remove() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (app == null) return;
             string shown = printer != null ? printer.display_name : printer_name;
             var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Remove “%s”?").printf(shown),

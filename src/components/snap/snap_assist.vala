@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class SnapAssist : Gtk.Window {
+    public class SnapAssist : Sit.Window {
         private const int ZONE_INSET = 8;
         private const int THUMB_W = 220;
         private const int THUMB_H = 138;
@@ -22,17 +22,17 @@ namespace Singularity {
 
         public bool is_open { get { return visible && !_closing; } }
 
-        public SnapAssist(Gtk.Application app) {
+        public SnapAssist(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-snap-assist");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("snap-assist-window");
@@ -58,7 +58,7 @@ namespace Singularity {
                 }
                 return false;
             });
-            ((Gtk.Widget) this).add_controller(keys);
+            ((Sit.Widget) this).add_controller(keys);
         }
 
         public bool open(Gdk.Monitor? monitor, SnapRect area, SnapZone[] zones, void* snapped) {

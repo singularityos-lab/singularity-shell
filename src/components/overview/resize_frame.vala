@@ -1,6 +1,6 @@
 namespace Singularity {
 
-    public class ResizeFrame : Gtk.Widget {
+    public class ResizeFrame : Sit.Widget {
         private const float RADIUS = 22f;
         private const float RING = 2f;
         private const float GRIP = 5f;
@@ -8,7 +8,7 @@ namespace Singularity {
         private const int64 SNAP_USEC = 160000;
         private const int64 FADE_USEC = 180000;
 
-        private Gtk.Widget? _anchor = null;
+        private Sit.Widget? _anchor = null;
         private bool _dragging = false;
         private Graphene.Rect _live;
         private Graphene.Rect _snap_from;
@@ -41,7 +41,7 @@ namespace Singularity {
             get { return _anchor != null || _settling || _alpha > 0; }
         }
 
-        public void show_for(Gtk.Widget anchor) {
+        public void show_for(Sit.Widget anchor) {
             _anchor = anchor;
             _dragging = false;
             _settling = false;
@@ -71,7 +71,7 @@ namespace Singularity {
             queue_draw();
         }
 
-        public void settle(Gtk.Widget? anchor) {
+        public void settle(Sit.Widget? anchor) {
             _dragging = false;
             _anchor = null;
             _settle_from = _live;
@@ -152,7 +152,7 @@ namespace Singularity {
             return r;
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             if (_alpha <= 0.001) return;
             Graphene.Rect frame;
             if (_dragging || _settling) {
@@ -182,7 +182,7 @@ namespace Singularity {
             snapshot.pop();
         }
 
-        private void draw_grips(Gtk.Snapshot snapshot, Graphene.Rect frame, Gdk.RGBA accent) {
+        private void draw_grips(Sit.Snapshot snapshot, Graphene.Rect frame, Gdk.RGBA accent) {
             float x = frame.origin.x, y = frame.origin.y;
             float w = frame.size.width, h = frame.size.height;
             float r = float.min(RADIUS, float.min(w, h) / 2);

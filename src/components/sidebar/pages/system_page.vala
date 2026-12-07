@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -309,7 +309,7 @@ namespace Singularity.SidebarPages {
         internal string get_distro_icon_name() {
             string? logo_icon = HardwareInfo.os_release("LOGO");
             string? distro_id = HardwareInfo.os_release("ID");
-            var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
             if (logo_icon != null && logo_icon != "" && icon_theme.has_icon(logo_icon)) {
                 return logo_icon;
             }

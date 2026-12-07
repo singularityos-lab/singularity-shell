@@ -1,6 +1,6 @@
 namespace Singularity {
 
-    public class KeyboardMode : Gtk.Application {
+    public class KeyboardMode : Sit.Application {
         private OnScreenKeyboard? keyboard = null;
 
         public KeyboardMode() {

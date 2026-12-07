@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -93,7 +93,7 @@ namespace Singularity.SidebarPages {
             build_nav_ui();
             on_monitors_changed();
             map.connect(() => {
-                var app = GLib.Application.get_default() as Gtk.Application;
+                var app = GLib.Application.get_default() as Sit.Application;
                 if (app != null) {
                     _osd.show(app, display_manager.get_monitors());
                 }
@@ -588,18 +588,18 @@ namespace Singularity.SidebarPages {
             }
         }
 
-        private Gtk.Button make_corner_button(string key, GLib.Settings s,
-                                              Gtk.Align halign, Gtk.Align valign) {
+        private Sit.Button make_corner_button(string key, GLib.Settings s,
+                                              Sit.Align halign, Sit.Align valign) {
             string[] labels = { "None", "Workspaces", "Overview", "Settings" };
             string[] values = { "none", "workspaces", "overview", "settings" };
             string current = s.get_string(key);
-            var btn = new Gtk.Button();
+            var btn = new Sit.Button();
             btn.add_css_class("flat");
             btn.add_css_class("circular");
             btn.halign = halign;
             btn.valign = valign;
 
-            var icon = new Gtk.Image.from_icon_name(corner_action_icon(current));
+            var icon = new Sit.Image.from_icon_name(corner_action_icon(current));
             icon.pixel_size = 16;
             btn.set_child(icon);
 
@@ -608,20 +608,20 @@ namespace Singularity.SidebarPages {
 
             btn.clicked.connect(() => {
                 // Build popover with action choices
-                var popover = new Gtk.Popover();
+                var popover = new Sit.Popover();
                 popover.set_parent(btn);
                 popover.has_arrow = true;
 
-                var box = new Gtk.Box(Gtk.Orientation.VERTICAL, 2);
+                var box = new Sit.Box(Sit.Orientation.VERTICAL, 2);
                 box.margin_top = 4; box.margin_bottom = 4;
                 box.margin_start = 4; box.margin_end = 4;
 
                 for (int i = 0; i < values.length; i++) {
                     var lbl   = labels[i];
                     var val   = values[i];
-                    var item  = new Gtk.Button.with_label(lbl);
+                    var item  = new Sit.Button.with_label(lbl);
                     item.add_css_class("flat");
-                    item.halign = Gtk.Align.FILL;
+                    item.halign = Sit.Align.FILL;
                     if (s.get_string(key) == val) item.add_css_class("accent");
                     item.clicked.connect(() => {
                         s.set_string(key, val);
@@ -652,38 +652,38 @@ namespace Singularity.SidebarPages {
             var s = new GLib.Settings("dev.sinty.desktop");
 
             // Outer container
-            var outer = new Gtk.Box(Gtk.Orientation.VERTICAL, 0);
+            var outer = new Sit.Box(Sit.Orientation.VERTICAL, 0);
             outer.margin_top = 16; outer.margin_bottom = 16;
             outer.margin_start = 24; outer.margin_end = 24;
-            outer.halign = Gtk.Align.CENTER;
+            outer.halign = Sit.Align.CENTER;
 
             // Screen frame
-            var screen = new Gtk.Frame(null);
+            var screen = new Sit.Frame(null);
             screen.add_css_class("hot-corner-screen");
             screen.set_size_request(260, 160);
-            screen.halign = Gtk.Align.CENTER;
+            screen.halign = Sit.Align.CENTER;
 
-            var overlay = new Gtk.Overlay();
+            var overlay = new Sit.Overlay();
             overlay.set_size_request(260, 160);
 
             // Dark fill
-            var bg = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            var bg = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             bg.hexpand = true; bg.vexpand = true;
             bg.add_css_class("hot-corner-bg");
             overlay.set_child(bg);
 
             // Center label
-            var center = new Gtk.Label(_("Screen"));
+            var center = new Sit.Label(_("Screen"));
             center.add_css_class("dim-label");
-            center.halign = Gtk.Align.CENTER;
-            center.valign = Gtk.Align.CENTER;
+            center.halign = Sit.Align.CENTER;
+            center.valign = Sit.Align.CENTER;
             overlay.add_overlay(center);
 
             // Four corner buttons
-            var tl = make_corner_button("hot-corner-top-left",     s, Gtk.Align.START, Gtk.Align.START);
-            var tr = make_corner_button("hot-corner-top-right",    s, Gtk.Align.END,   Gtk.Align.START);
-            var bl = make_corner_button("hot-corner-bottom-left",  s, Gtk.Align.START, Gtk.Align.END);
-            var br = make_corner_button("hot-corner-bottom-right", s, Gtk.Align.END,   Gtk.Align.END);
+            var tl = make_corner_button("hot-corner-top-left",     s, Sit.Align.START, Sit.Align.START);
+            var tr = make_corner_button("hot-corner-top-right",    s, Sit.Align.END,   Sit.Align.START);
+            var bl = make_corner_button("hot-corner-bottom-left",  s, Sit.Align.START, Sit.Align.END);
+            var br = make_corner_button("hot-corner-bottom-right", s, Sit.Align.END,   Sit.Align.END);
 
             tl.margin_top = 6;    tl.margin_start = 6;
             tr.margin_top = 6;    tr.margin_end   = 6;

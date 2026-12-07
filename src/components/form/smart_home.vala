@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -48,7 +48,7 @@ namespace Singularity {
             else remove_css_class("on");
             if (device.reachable) remove_css_class("offline");
             else add_css_class("offline");
-            update_property(Gtk.AccessibleProperty.LABEL, "%s, %s".printf(device.name, device.state_label), -1);
+            update_property(Sit.AccessibleProperty.LABEL, "%s, %s".printf(device.name, device.state_label), -1);
         }
     }
 
@@ -107,7 +107,7 @@ namespace Singularity {
             button.child = new Image.from_icon_name(icon);
             button.add_css_class("glance-round");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             button.clicked.connect(() => {
                 if (_device == null || _device.target.is_nan()) return;
                 var attrs = new HashTable<string, Variant>(str_hash, str_equal);
@@ -294,7 +294,7 @@ namespace Singularity {
         }
     }
 
-    public class SmartHome : Gtk.Window {
+    public class SmartHome : Sit.Window {
         private const string NIGHT_KEY = "smart-display-night-mode";
         private const int NIGHT_IDLE_SECONDS = 120;
         private const int NIGHT_FROM = 22;
@@ -318,15 +318,15 @@ namespace Singularity {
         private ulong _sig_hub = 0;
         private int64 _last_touch = 0;
 
-        public SmartHome(Gtk.Application app, Gdk.Monitor monitor) {
+        public SmartHome(Sit.Application app, Gdk.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-smart-home");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("smart-home");

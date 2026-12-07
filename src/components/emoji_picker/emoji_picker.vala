@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -178,7 +178,7 @@ namespace Singularity {
             "💰 money bag"
         };
 
-        public EmojiPicker(Gtk.Application app) {
+        public EmojiPicker(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,

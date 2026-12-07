@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class MicrophoneIndicator : Gtk.Button {
+    public class MicrophoneIndicator : Sit.Button {
         private static bool _styled = false;
         private ulong _changed_id = 0;
 
@@ -38,7 +38,7 @@ namespace Singularity {
             visible = usage.in_use;
             string names = string.joinv(", ", usage.labels());
             tooltip_text = _("Microphone in use by %s").printf(names);
-            update_property(Gtk.AccessibleProperty.LABEL, tooltip_text, -1);
+            update_property(Sit.AccessibleProperty.LABEL, tooltip_text, -1);
         }
 
         private static void ensure_style() {
@@ -46,9 +46,9 @@ namespace Singularity {
             var display = Gdk.Display.get_default();
             if (display == null) return;
             _styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(CSS.data);
-            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER);
+            Sit.StyleContext.add_provider_for_display(display, provider, Sit.STYLE_PROVIDER_PRIORITY_USER);
         }
 
         private const string CSS = """
@@ -65,7 +65,7 @@ namespace Singularity {
 """;
     }
 
-    public class InputIndicator : Gtk.Button {
+    public class InputIndicator : Sit.Button {
         private const int BARS = 4;
 
         private Label _source_label;
@@ -174,7 +174,7 @@ namespace Singularity {
                 if (spelling) parts += _("Checking spelling in this app");
                 tooltip_text = string.joinv("\n", parts);
             }
-            update_property(Gtk.AccessibleProperty.LABEL, tooltip_text, -1);
+            update_property(Sit.AccessibleProperty.LABEL, tooltip_text, -1);
         }
 
         private void draw_levels(DrawingArea area, Cairo.Context cr, int width, int height) {

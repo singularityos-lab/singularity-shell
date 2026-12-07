@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -16,7 +16,7 @@ namespace Singularity {
         private string current = "";
         private uint tick = 0;
 
-        public AegisDialog(Gtk.Application app) {
+        public AegisDialog(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -316,7 +316,7 @@ namespace Singularity {
             var display = Gdk.Display.get_default();
             if (display == null) return;
             styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(CSS.data);
             StyleContext.add_provider_for_display(display, provider, STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
         }

@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -173,7 +173,7 @@ namespace Singularity {
             var button = new Button();
             button.child = box;
             button.add_css_class(css);
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return button;
         }
 
@@ -290,7 +290,7 @@ namespace Singularity {
         }
 
         private bool has_focus_within() {
-            var root = get_root() as Gtk.Window;
+            var root = get_root() as Sit.Window;
             var focus = root != null ? root.get_focus() : null;
             return focus != null && focus.is_ancestor(this);
         }
@@ -318,7 +318,7 @@ namespace Singularity {
             _scale = scale;
             add_css_class("tv-watch-card");
             focusable = true;
-            update_property(Gtk.AccessibleProperty.LABEL, entry.title.name, -1);
+            update_property(Sit.AccessibleProperty.LABEL, entry.title.name, -1);
             var stage = new Overlay();
             stage.add_css_class("tv-watch-stage");
             stage.overflow = Overflow.HIDDEN;
@@ -487,7 +487,7 @@ namespace Singularity {
             var button = new Button();
             button.child = box;
             button.add_css_class("tv-sheet-offer");
-            button.update_property(Gtk.AccessibleProperty.LABEL, offer.platform.name, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, offer.platform.name, -1);
             button.clicked.connect(() => open_offer(title, offer));
             if (offer.logo_uri != null) {
                 Streaming.Catalog.get_default().image.begin(offer.logo_uri, TvWatchCard.LOGO * _scale, TvWatchCard.LOGO * _scale, null, (obj, res) => {
@@ -643,7 +643,7 @@ namespace Singularity {
             button.add_css_class("tv-hero-details");
             button.add_css_class("tv-now-round");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return button;
         }
 
@@ -685,7 +685,7 @@ namespace Singularity {
             }
             _play_icon.icon_name = np.playing ? "media-playback-pause-symbolic" : "media-playback-start-symbolic";
             _play_label.label = np.playing ? _("Pause") : _("Play");
-            _play.update_property(Gtk.AccessibleProperty.LABEL, _play_label.label, -1);
+            _play.update_property(Sit.AccessibleProperty.LABEL, _play_label.label, -1);
             if (np.playing) add_css_class("playing");
             else remove_css_class("playing");
             update_position();
@@ -744,7 +744,7 @@ namespace Singularity {
         }
     }
 
-    public class TvHome : Gtk.Window {
+    public class TvHome : Sit.Window {
         private const int APP_SLOTS = 6;
         private const int TILE_WIDTH = 222;
         private const int TILE_HEIGHT = 126;
@@ -784,16 +784,16 @@ namespace Singularity {
         private bool _owns_keyboard = false;
         private int64 _released_at = 0;
 
-        public TvHome(Gtk.Application app, Gdk.Monitor monitor) {
+        public TvHome(Sit.Application app, Gdk.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             _monitor = monitor;
             set_namespace(this, "singularity-tv-home");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("tv-home");
@@ -819,7 +819,7 @@ namespace Singularity {
             gear.child = gear_icon;
             gear.add_css_class("tv-home-gear");
             gear.tooltip_text = _("Settings");
-            gear.update_property(Gtk.AccessibleProperty.LABEL, _("Settings"), -1);
+            gear.update_property(Sit.AccessibleProperty.LABEL, _("Settings"), -1);
             gear.valign = Align.CENTER;
             gear.clicked.connect(() => open_settings());
             head.append(_greeting);
@@ -1112,7 +1112,7 @@ namespace Singularity {
             var child = new FlowBoxChild();
             child.child = motion;
             child.focusable = true;
-            child.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            child.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return child;
         }
 
@@ -1289,7 +1289,7 @@ namespace Singularity {
         public void own_keyboard(bool own) {
             if (_owns_keyboard == own) return;
             _owns_keyboard = own;
-            set_keyboard_mode(this, own ? GtkLayerShell.KeyboardMode.EXCLUSIVE : GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, own ? Sit.LayerShell.KeyboardMode.EXCLUSIVE : Sit.LayerShell.KeyboardMode.ON_DEMAND);
         }
     }
 }

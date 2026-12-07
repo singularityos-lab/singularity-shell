@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 
 namespace Singularity {
@@ -102,7 +102,7 @@ namespace Singularity {
             Widget widget;
             switch (preview.kind) {
             case SearchResultPreviewKind.COLOR:
-                var swatch = new Gtk.DrawingArea();
+                var swatch = new Sit.DrawingArea();
                 var color = preview.color;
                 swatch.set_draw_func((area, cr, w, h) => {
                     double r = 6;
@@ -162,7 +162,7 @@ namespace Singularity {
                 } else {
                     button.label = action.label;
                 }
-                button.update_property(Gtk.AccessibleProperty.LABEL, action.label, -1);
+                button.update_property(Sit.AccessibleProperty.LABEL, action.label, -1);
                 var captured = action;
                 button.clicked.connect(() => {
                     captured.activate();

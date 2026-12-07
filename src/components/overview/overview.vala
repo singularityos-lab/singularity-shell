@@ -1,12 +1,12 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using GLib;
 using Gdk;
 using Math;
 
 namespace Singularity {
 
-    public class Overview : Gtk.Window {
+    public class Overview : Sit.Window {
         private AppLauncherGrid launcher_grid;
         private ScrolledWindow scrolled_window;
         private Singularity.Widgets.ScrollFade grid_fade;
@@ -17,7 +17,7 @@ namespace Singularity {
         private ListBox search_results_list;
         private Stack content_stack;
         private ScrolledWindow results_scrolled;
-        private Gtk.Window? anchor_window;
+        private Sit.Window? anchor_window;
         private Box main_box;
         private Picture background_picture;
         private Box grid_container;
@@ -46,10 +46,10 @@ namespace Singularity {
         // "redirect to search bar" behavior so notes / calculator widgets
         // stay usable while the overview is open.
         private bool is_editable_focused() {
-            Gtk.Widget? f = get_focus();
+            Sit.Widget? f = get_focus();
             if (f == null) return false;
             if (f == search_entry || f.is_ancestor(search_entry)) return false;
-            return (f is Gtk.Editable) || (f is Gtk.TextView);
+            return (f is Sit.Editable) || (f is Sit.TextView);
         }
         private bool is_showing = false;
         private int64 last_toggle_time = 0;
@@ -67,11 +67,11 @@ namespace Singularity {
             if (surface == null || w <= 0 || h <= 0) return;
             var region = new Cairo.Region.rectangle(Cairo.RectangleInt() { x = 0, y = 0, width = w, height = h });
             var panel = anchor_window;
-            if (panel != null && panel.get_mapped() && GtkLayerShell.is_layer_window(panel)
-                    && GtkLayerShell.get_monitor(panel) == GtkLayerShell.get_monitor(this)) {
+            if (panel != null && panel.get_mapped() && Sit.LayerShell.is_layer_window(panel)
+                    && Sit.LayerShell.get_monitor(panel) == Sit.LayerShell.get_monitor(this)) {
                 int ph = panel.get_height();
-                bool bottom = GtkLayerShell.get_anchor(panel, GtkLayerShell.Edge.BOTTOM)
-                    && !GtkLayerShell.get_anchor(panel, GtkLayerShell.Edge.TOP);
+                bool bottom = Sit.LayerShell.get_anchor(panel, Sit.LayerShell.Edge.BOTTOM)
+                    && !Sit.LayerShell.get_anchor(panel, Sit.LayerShell.Edge.TOP);
                 if (ph > 0 && ph < h) {
                     region.subtract_rectangle(Cairo.RectangleInt() { x = 0, y = bottom ? h - ph : 0, width = w, height = ph });
                 }
@@ -102,20 +102,20 @@ namespace Singularity {
             else main_box.remove_css_class("overview-scrim");
         }
 
-        public Overview(Gtk.Application app, Gtk.Window? anchor = null) {
+        public Overview(Sit.Application app, Sit.Window? anchor = null) {
             Object(application: app);
             anchor_window = anchor;
             app_system = AppSystem.get_default();
             search_manager = SearchManager.get_default();
 
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
 
             var key_controller = new EventControllerKey();
             key_controller.set_propagation_phase(PropagationPhase.CAPTURE);
@@ -186,7 +186,7 @@ namespace Singularity {
                 }
                 return false;
             });
-            ((Gtk.Widget)this).add_controller(key_controller);
+            ((Sit.Widget)this).add_controller(key_controller);
 
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -395,7 +395,7 @@ namespace Singularity {
             if (is_showing) {
                 is_showing = false;
                 showing = false;
-                set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+                set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
                 hiding();
                 // A folder overlay is a separate toplevel layer window, so it
                 // does not go away with the launcher. Dismiss it here, next to
@@ -417,7 +417,7 @@ namespace Singularity {
                 showing = true;
                 search_entry.text = "";
                 content_stack.visible_child_name = "grid";
-                set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+                set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
                 // Pin overview to same monitor as panel (anchor_window)
                 if (anchor_window != null) {
                     var surface = anchor_window.get_surface();
@@ -433,7 +433,7 @@ namespace Singularity {
                 place_under_search();
                 scrolled_window.vadjustment.value = 0;
 
-                Gdk.Monitor? grid_mon = GtkLayerShell.get_monitor(this) ?? Singularity.FormFactor.main_monitor();
+                Gdk.Monitor? grid_mon = Sit.LayerShell.get_monitor(this) ?? Singularity.FormFactor.main_monitor();
                 bool under_dock = Singularity.FormShell.wants_dock(grid_mon)
                     && Singularity.FormFactor.at(grid_mon).is_touch_first();
                 grid_container.margin_bottom = under_dock
@@ -503,7 +503,7 @@ namespace Singularity {
         }
 
         private void update_grid_columns() {
-            Gdk.Monitor? grid_mon = GtkLayerShell.get_monitor(this);
+            Gdk.Monitor? grid_mon = Sit.LayerShell.get_monitor(this);
             if (grid_mon == null) {
                 var d = Gdk.Display.get_default();
                 if (d != null && d.get_monitors().get_n_items() > 0)
@@ -668,7 +668,7 @@ namespace Singularity {
         private void pull_settle_closed() {
             is_showing = false;
             showing = false;
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             hiding();
             launcher_grid.close_folder_overlays();
             begin_hide();
@@ -686,7 +686,7 @@ namespace Singularity {
 
         private void pull_close_update(GestureDrag drag, double dx, double dy) {
             if (!is_showing || _gesture_active) return;
-            if (Singularity.FormFactor.at(GtkLayerShell.get_monitor(this)) != Singularity.FormFactorKind.PHONE) return;
+            if (Singularity.FormFactor.at(Sit.LayerShell.get_monitor(this)) != Singularity.FormFactorKind.PHONE) return;
             if (!_pull_tracking) {
                 if (dy < 10 || Math.fabs(dx) > dy || !grid_at_top()) return;
                 _pull_tracking = true;
@@ -745,12 +745,12 @@ namespace Singularity {
             if (stay_open) {
                 is_showing = true;
                 showing = true;
-                set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+                set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
                 search_entry.grab_focus_entry();
             } else {
                 is_showing = false;
                 showing = false;
-                set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+                set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
                 hiding();
                 launcher_grid.close_folder_overlays();
                 begin_hide();
@@ -770,7 +770,7 @@ namespace Singularity {
         }
     }
 
-    internal class WorkspaceCard : Gtk.Box {
+    internal class WorkspaceCard : Sit.Box {
         public Singularity.AppSystem.Workspace? ws { get; construct; }
         public bool is_ghost { get; construct; }
         public int index { get; construct; }

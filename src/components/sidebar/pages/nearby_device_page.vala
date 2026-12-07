@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -130,7 +130,7 @@ namespace Singularity.SidebarPages {
         private void confirm_unpair() {
             var d = device;
             if (d == null) return;
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Unpair %s?").printf(d.name), d.icon_name,
                 _("It will no longer share files, the clipboard or notifications with this computer until you pair again."),
                 _("Unpair"), ConfirmDialog.ActionStyle.DESTRUCTIVE);

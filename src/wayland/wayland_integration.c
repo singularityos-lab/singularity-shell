@@ -13,7 +13,7 @@
 #include <wayland-client.h>
 #include <glib.h>
 #include "wayland_integration.h"
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <gdk/wayland/gdkwayland.h>
 
 static void crash_handler(int sig) {

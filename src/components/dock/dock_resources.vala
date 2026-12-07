@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 
 namespace Singularity {
@@ -75,13 +75,13 @@ namespace Singularity {
         }
 
         // Visual factory
-        public Gtk.Widget make_visual(string uri, int icon_size) {
+        public Sit.Widget make_visual(string uri, int icon_size) {
             if (is_web(uri)) {
-                var img = new Gtk.Image();
+                var img = new Sit.Image();
                 img.pixel_size = icon_size;
                 // Prefer the system web-browser icon (full colour) over a
                 // symbolic emblem.
-                var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                 if (theme.has_icon("web-browser")) img.icon_name = "web-browser";
                 else if (theme.has_icon("applications-internet")) img.icon_name = "applications-internet";
                 else img.icon_name = "emblem-web-symbolic";
@@ -92,13 +92,13 @@ namespace Singularity {
             if (FileUtils.test(path, FileTest.IS_DIR))
                 return build_folder_visual(file, path, icon_size);
 
-            var img = new Gtk.Image();
+            var img = new Sit.Image();
             img.pixel_size = icon_size;
             set_file_visual(img, file, path, icon_size);
             return img;
         }
 
-        public void activate(string uri, Gtk.Widget anchor) {
+        public void activate(string uri, Sit.Widget anchor) {
             if (is_web(uri)) { launch_uri(uri); return; }
             var file = File.new_for_uri(uri);
             string path = file.get_path() ?? "";
@@ -108,7 +108,7 @@ namespace Singularity {
                 launch_uri(uri);
         }
 
-        public void show_menu(string uri, Gtk.Widget anchor, double x, double y) {
+        public void show_menu(string uri, Sit.Widget anchor, double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(anchor);
             Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
@@ -122,7 +122,7 @@ namespace Singularity {
         }
 
         // File visual (thumbnail or themed icon)
-        private void set_file_visual(Gtk.Image img, GLib.File file, string path, int icon_size) {
+        private void set_file_visual(Sit.Image img, GLib.File file, string path, int icon_size) {
             string? ct = content_type_for(file);
             if (Singularity.FileSystem.ImageTypes.can_preview(ct)) {
                 try {
@@ -155,14 +155,14 @@ namespace Singularity {
             int total = count_entries(path);
             if (media.length >= 2 && media.length * 2 >= int.min(total, 6))
                 return build_polaroid_fan(media, icon_size);
-            var img = new Gtk.Image();
+            var img = new Sit.Image();
             img.pixel_size = icon_size;
             img.gicon = gicon_for(dir, "inode/directory");
             return img;
         }
 
         private Widget build_polaroid_fan(string[] media_paths, int icon_size) {
-            var overlay = new Gtk.Overlay();
+            var overlay = new Sit.Overlay();
             overlay.set_size_request(icon_size, icon_size);
             overlay.add_css_class("dock-polaroid-fan");
             int shown = int.min(3, media_paths.length);
@@ -170,7 +170,7 @@ namespace Singularity {
             int[] offx = { -6, 2, 8 };
             int[] offy = { 6, 0, -5 };
             for (int i = 0; i < shown; i++) {
-                var pic = new Gtk.Picture();
+                var pic = new Sit.Picture();
                 pic.content_fit = ContentFit.COVER;
                 pic.can_shrink = true;
                 pic.set_size_request(thumb, thumb);
@@ -193,18 +193,18 @@ namespace Singularity {
         }
 
         // Folder popover (opens instantly; thumbnails fill in async)
-        private void open_folder_popover(Gtk.Widget anchor, GLib.File dir) {
-            var pop = new Gtk.Popover();
+        private void open_folder_popover(Sit.Widget anchor, GLib.File dir) {
+            var pop = new Sit.Popover();
             pop.set_parent(anchor);
             pop.add_css_class("dock-folder-popover");
 
-            var scroller = new Gtk.ScrolledWindow();
+            var scroller = new Sit.ScrolledWindow();
             scroller.max_content_height = 360;
             scroller.min_content_width = 320;
             scroller.propagate_natural_height = true;
             scroller.hscrollbar_policy = PolicyType.NEVER;
 
-            var flow = new Gtk.FlowBox();
+            var flow = new Sit.FlowBox();
             flow.max_children_per_line = 4;
             flow.min_children_per_line = 4;
             flow.selection_mode = SelectionMode.NONE;
@@ -229,7 +229,7 @@ namespace Singularity {
                     string path = child.get_path() ?? "";
                     string? ct = info.get_content_type();
 
-                    var img = new Gtk.Image();
+                    var img = new Sit.Image();
                     img.pixel_size = 56;
                     img.gicon = info.get_icon() ?? icon_for_content_type(ct);
 
@@ -244,7 +244,7 @@ namespace Singularity {
                     shown++;
                 }
             } catch (Error e) {
-                flow.append(new Gtk.Label(_("Couldn't read folder")));
+                flow.append(new Sit.Label(_("Couldn't read folder")));
             }
 
             scroller.set_child(flow);
@@ -266,12 +266,12 @@ namespace Singularity {
 
         private class ThumbJob : Object {
             public string path;
-            public Gtk.Image img;
+            public Sit.Image img;
         }
 
         private Widget build_popover_entry(GLib.File file, string name,
-                                           Gtk.Image img, Gtk.Popover pop) {
-            var box = new Gtk.Box(Orientation.VERTICAL, 4);
+                                           Sit.Image img, Sit.Popover pop) {
+            var box = new Sit.Box(Orientation.VERTICAL, 4);
             box.add_css_class("dock-folder-entry");
             var btn = new Button();
             btn.has_frame = false;
@@ -285,7 +285,7 @@ namespace Singularity {
                 pop.popdown();
             });
             box.append(btn);
-            var lbl = new Gtk.Label(name);
+            var lbl = new Sit.Label(name);
             lbl.ellipsize = Pango.EllipsizeMode.MIDDLE;
             lbl.max_width_chars = 10;
             lbl.add_css_class("caption");

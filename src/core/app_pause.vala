@@ -91,10 +91,10 @@ namespace Singularity {
 
         public void start() {
             if (!available) return;
-            var css = new Gtk.CssProvider();
+            var css = new Sit.CssProvider();
             css.load_from_string(".dock-item.paused image { filter: grayscale(1); opacity: 0.55; }");
-            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            Sit.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
             var apps = AppSystem.get_default();
             apps.app_opened.connect((handle, app_id) => {
                 Timeout.add(300, () => {

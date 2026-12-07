@@ -8,20 +8,20 @@
 // (which sends a real wl_surface unmap before disconnect). That triggers
 // labwc's handle_unmap, try_to_focus_next_layer_or_toplevel(), which finds
 // no remaining EXCLUSIVE surfaces and restores keyboard focus.
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 void main() {
-    Gtk.init();
-    var win = new Gtk.Window();
-    GtkLayerShell.init_for_window(win);
-    GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY);
-    GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE);
-    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, true);
-    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.BOTTOM, true);
-    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, true);
-    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.RIGHT, true);
-    GtkLayerShell.set_exclusive_zone(win, -1);
+    Sit.init();
+    var win = new Sit.Window();
+    Sit.LayerShell.init_for_window(win);
+    Sit.LayerShell.set_layer(win, Sit.LayerShell.Layer.OVERLAY);
+    Sit.LayerShell.set_keyboard_mode(win, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
+    Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.TOP, true);
+    Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.BOTTOM, true);
+    Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.LEFT, true);
+    Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.RIGHT, true);
+    Sit.LayerShell.set_exclusive_zone(win, -1);
     win.present();
 
     var loop = new GLib.MainLoop();

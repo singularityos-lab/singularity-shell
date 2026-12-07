@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
-    private class RemotePointerMark : Gtk.Widget {
+    private class RemotePointerMark : Sit.Widget {
         private const double RING = 15.0;
 
         public double px { get; set; default = -1; }
@@ -16,7 +16,7 @@ namespace Singularity.Shell {
             notify.connect(() => queue_draw());
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             double w = get_width(), h = get_height();
             if (px < 0 || py < 0 || fade <= 0 || w <= 0 || h <= 0) return;
             var cr = snapshot.append_cairo(Graphene.Rect().init(0, 0, (float) w, (float) h));
@@ -61,22 +61,22 @@ namespace Singularity.Shell {
         }
     }
 
-    private class RemotePointerWindow : Gtk.Window {
+    private class RemotePointerWindow : Sit.Window {
         public RemotePointerMark mark;
         public Gdk.Monitor monitor { get; construct; }
 
-        public RemotePointerWindow(Gtk.Application app, Gdk.Monitor monitor) {
+        public RemotePointerWindow(Sit.Application app, Gdk.Monitor monitor) {
             Object(application: app, monitor: monitor);
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-remote-pointer");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            GtkLayerShell.set_monitor(this, monitor);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-remote-pointer");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
             add_css_class("singularity");
             add_css_class("remote-pointer-window");
             mark = new RemotePointerMark();
@@ -94,18 +94,18 @@ namespace Singularity.Shell {
         private const uint IDLE_MS = 2500;
 
         private static RemotePointer? instance = null;
-        private Gtk.Application app;
+        private Sit.Application app;
         private RemotePointerWindow? window = null;
         private string screen = "";
         private uint idle_id = 0;
         private Singularity.Animation.TimedAnimation? animation = null;
 
-        public static RemotePointer get_default(Gtk.Application app) {
+        public static RemotePointer get_default(Sit.Application app) {
             if (instance == null) instance = new RemotePointer(app);
             return instance;
         }
 
-        private RemotePointer(Gtk.Application app) {
+        private RemotePointer(Sit.Application app) {
             this.app = app;
             Bus.get.begin(BusType.SYSTEM, null, (o, r) => {
                 try {

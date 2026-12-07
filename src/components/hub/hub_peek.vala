@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -16,7 +16,7 @@ namespace Singularity {
         private string _expected_class = "";
         private int64 _expected_until = 0;
         private void* _handle = null;
-        private Gtk.Window? _strip = null;
+        private Sit.Window? _strip = null;
         private unowned Gdk.Monitor? _strip_monitor = null;
         private WindowCard? _card = null;
         private Graphene.Rect _rect;
@@ -170,17 +170,17 @@ namespace Singularity {
         }
 
         private void build_strip(Gdk.Monitor monitor) {
-            var strip = new Gtk.Window();
-            strip.application = (Gtk.Application) GLib.Application.get_default();
+            var strip = new Sit.Window();
+            strip.application = (Sit.Application) GLib.Application.get_default();
             init_for_window(strip);
             set_monitor(strip, monitor);
             set_namespace(strip, "singularity-hub-peek");
-            set_layer(strip, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(strip, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(strip, GtkLayerShell.Edge.TOP, true);
-            set_anchor(strip, GtkLayerShell.Edge.BOTTOM, true);
+            set_layer(strip, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(strip, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(strip, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(strip, Sit.LayerShell.Edge.BOTTOM, true);
             set_exclusive_zone(strip, -1);
-            set_keyboard_mode(strip, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(strip, Sit.LayerShell.KeyboardMode.NONE);
             strip.add_css_class("hub-peek-edge");
             strip.set_default_size(EDGE, -1);
             var area = new Box(Orientation.VERTICAL, 0);

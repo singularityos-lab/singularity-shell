@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -143,12 +143,12 @@ namespace Singularity.SidebarPages {
         }
 
         private void on_import(ActionRow row) {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Import Scene");
-            var filter = new Gtk.FileFilter();
+            var filter = new Sit.FileFilter();
             filter.name = _("LED Scenes");
             filter.add_pattern("*.json");
-            var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+            var filters = new GLib.ListStore(typeof(Sit.FileFilter));
             filters.append(filter);
             dialog.filters = filters;
             dialog.default_filter = filter;
@@ -159,7 +159,7 @@ namespace Singularity.SidebarPages {
                     string id = service.import_scene(file.get_path());
                     settings.set_string("led-matrix-scene", id);
                 } catch (Error e) {
-                    if (e is IOError.CANCELLED || e is Gtk.DialogError) return;
+                    if (e is IOError.CANCELLED || e is Sit.DialogError) return;
                     row.subtitle = e.message;
                 }
             });

@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class Sidebar : Gtk.Window {
+    public class Sidebar : Sit.Window {
         private Stack main_stack;
         private SystemView system_view;
         private Box? calendar_view = null;
@@ -17,21 +17,21 @@ namespace Singularity {
         public delegate void FilePickerCallback(File file);
         private uint _file_picker_token = 0;
 
-        public Sidebar(Gtk.Application app) {
+        public Sidebar(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, false); // Dynamic height
-            set_margin(this, GtkLayerShell.Edge.TOP, 0);
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, 10);
-            set_margin(this, GtkLayerShell.Edge.RIGHT, 0);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, false); // Dynamic height
+            set_margin(this, Sit.LayerShell.Edge.TOP, 0);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, 10);
+            set_margin(this, Sit.LayerShell.Edge.RIGHT, 0);
             // Fixed width for the whole sidebar, every page identical. Sized so
             // the Desktop page fits exactly two wallpaper columns (2x172 card +
             // gaps + paddings); narrower stacked them one per row with space wasted.
             set_default_size(SidebarWidth.CARD, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             desktop_settings = new GLib.Settings("dev.sinty.desktop");
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -134,7 +134,7 @@ namespace Singularity {
             close_layer_window (this);
 
             // Close on Escape key
-            var key_controller = new Gtk.EventControllerKey();
+            var key_controller = new Sit.EventControllerKey();
             key_controller.key_pressed.connect((keyval, keycode, state) => {
                 if (keyval == Gdk.Key.Escape) {
                     if (!Singularity.DebugManager.get_default().sidebar_pinned) {
@@ -145,7 +145,7 @@ namespace Singularity {
                 }
                 return false;
             });
-            ((Gtk.Widget)this).add_controller(key_controller);
+            ((Sit.Widget)this).add_controller(key_controller);
 
             watch_polkit_agent.begin();
 
@@ -200,12 +200,12 @@ namespace Singularity {
                 _focus_held = true;
                 return true;
             }
-            Gtk.Window? dialog = null;
-            foreach (unowned Gtk.Window window in application.get_windows()) {
+            Sit.Window? dialog = null;
+            foreach (unowned Sit.Window window in application.get_windows()) {
                 if (window == this || !window.visible) continue;
                 if (!(window is Singularity.Widgets.AppDialog) && !(window is Singularity.Shell.ShellDialog)) continue;
-                if (GtkLayerShell.is_layer_window(window)
-                    && GtkLayerShell.get_keyboard_mode(window) == GtkLayerShell.KeyboardMode.EXCLUSIVE) continue;
+                if (Sit.LayerShell.is_layer_window(window)
+                    && Sit.LayerShell.get_keyboard_mode(window) == Sit.LayerShell.KeyboardMode.EXCLUSIVE) continue;
                 dialog = window;
                 break;
             }
@@ -243,7 +243,7 @@ namespace Singularity {
                 if (main_box.compute_bounds(this, out bounds)) {
                     _blur_shift = (int) Math.round(_content_bin.translate_x);
                     Singularity.Style.BackgroundEffect.apply_shapes(this,
-                        new Gtk.Widget[] { main_box }, mode);
+                        new Sit.Widget[] { main_box }, mode);
                     var surface = get_surface();
                     if (surface != null) {
                         var region = new Cairo.Region.rectangle(Cairo.RectangleInt() {
@@ -294,7 +294,7 @@ namespace Singularity {
         public void set_target_monitor(Gdk.Monitor? monitor) {
             if (monitor == _target_monitor) return;
             _target_monitor = monitor;
-            if (monitor != null) GtkLayerShell.set_monitor(this, monitor);
+            if (monitor != null) Sit.LayerShell.set_monitor(this, monitor);
             apply_form();
         }
 
@@ -319,7 +319,7 @@ namespace Singularity {
             _phone = kind == Singularity.FormFactorKind.PHONE || kind == Singularity.FormFactorKind.WATCH;
             _pull = kind.is_touch_first();
             system_view.set_form(kind);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, _phone);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, _phone);
             set_exclusive_zone(this, _phone ? -1 : 0);
             int margin = _phone ? 0 : 20;
             main_box.margin_top = _phone ? SHADE_MARGIN : 20;
@@ -343,7 +343,7 @@ namespace Singularity {
             main_box.queue_resize();
         }
 
-        private static void set_css_class(Gtk.Widget widget, string name, bool on) {
+        private static void set_css_class(Sit.Widget widget, string name, bool on) {
             if (on) widget.add_css_class(name);
             else widget.remove_css_class(name);
         }
@@ -588,10 +588,10 @@ namespace Singularity {
         private void update_vertical_anchor() {
             if (_phone) {
                 int top = AppSystem.get_default().shell_panel_height;
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, top);
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.BOTTOM, 0);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, top);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.BOTTOM, 0);
                 return;
             }
             bool in_window = desktop_settings.get_boolean("settings-in-window");
@@ -614,16 +614,16 @@ namespace Singularity {
                 desktop_settings.get_string("dock-position") == "bottom";
 
             if (dock_at_bottom && !needs_full_height) {
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, false);
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, false);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                 // Leave clearance above the dock so it doesn't overlap visually.
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.BOTTOM, 10);
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, 0);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.BOTTOM, 10);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, 0);
             } else {
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, needs_full_height);
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, 0);
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.BOTTOM, 10);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, needs_full_height);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, 0);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.BOTTOM, 10);
             }
 
             // If window-mode is enabled, never show settings pages in the sidebar.

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Singularity.Widgets;
 
@@ -595,7 +595,7 @@ namespace Singularity {
 
         private void show_capture_dialog(string name, string icon_name, string accelerator,
                                          owned AcceleratorChosen chosen) {
-            var app = (Gtk.Application) GLib.Application.get_default();
+            var app = (Sit.Application) GLib.Application.get_default();
             var dialog = new Singularity.Shell.ShellDialog(app);
             var content = new Box(Orientation.VERTICAL, 16);
             content.margin_top = 32;
@@ -657,8 +657,8 @@ namespace Singularity {
                     case Gdk.Key.Meta_L: case Gdk.Key.Meta_R:
                         return true;
                 }
-                var modifiers = state & Gtk.accelerator_get_default_mod_mask();
-                string accel = Gtk.accelerator_name(keyval, modifiers);
+                var modifiers = state & Sit.accelerator_get_default_mod_mask();
+                string accel = Sit.accelerator_name(keyval, modifiers);
                 if (accel != "") {
                     chosen(accel);
                     dialog.close_dialog();

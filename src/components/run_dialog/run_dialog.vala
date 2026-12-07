@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -84,7 +84,7 @@ namespace Singularity {
 
         private PaletteAction[] _actions;
 
-        public RunDialog(Gtk.Application app) {
+        public RunDialog(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -173,7 +173,7 @@ namespace Singularity {
             ai_text_scroll.set_child(ai_text);
             ai_text_scroll.vadjustment.changed.connect(pin_ai_scroll);
             ai_text.notify["scale-factor"].connect(sync_ai_height);
-            var gtk_settings = Gtk.Settings.get_default();
+            var gtk_settings = Sit.Settings.get_default();
             if (gtk_settings != null) {
                 gtk_settings.notify["gtk-font-name"].connect(sync_ai_height);
                 gtk_settings.notify["gtk-xft-dpi"].connect(sync_ai_height);
@@ -995,10 +995,10 @@ namespace Singularity {
             ai_compact = compact;
             ai_close.visible = compact;
             reserve_ai_space();
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, !compact);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, !compact);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, !compact);
-            GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, compact ? 12 : 0);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, !compact);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, !compact);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, !compact);
+            Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, compact ? 12 : 0);
             content_box.margin_top = compact ? 36 : 0;
             content_box.margin_bottom = compact ? 60 : 0;
             content_box.margin_start = compact ? 48 : 0;

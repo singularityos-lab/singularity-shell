@@ -12,7 +12,7 @@ namespace Singularity {
         public int64 last_switch_us { get; private set; default = 0; }
 
         private GLib.Settings _settings;
-        private Gtk.Application? _app = null;
+        private Sit.Application? _app = null;
         private Gee.HashMap<string, StageModel> _models = new Gee.HashMap<string, StageModel>();
         private Gee.HashMap<string, StageStrip> _strips = new Gee.HashMap<string, StageStrip>();
         private Gee.ArrayList<string> _monitor_order = new Gee.ArrayList<string>();
@@ -46,7 +46,7 @@ namespace Singularity {
             return "%lx".printf((ulong) handle);
         }
 
-        public void start(Gtk.Application app) {
+        public void start(Sit.Application app) {
             _app = app;
             var apps = AppSystem.get_default();
             apps.app_opened.connect(on_window_opened);

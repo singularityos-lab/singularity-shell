@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -118,7 +118,7 @@ namespace Singularity {
             button.child = image;
             button.add_css_class("glance-round");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             button.clicked.connect(() => action());
             return button;
         }

@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class PrivacyIndicator : Gtk.Button {
+    public class PrivacyIndicator : Sit.Button {
         private static bool _styled = false;
         private ulong _changed_id = 0;
         private Image camera;
@@ -62,7 +62,7 @@ namespace Singularity {
             if (mic.length > 0) lines += _("Microphone: %s").printf(string.joinv(", ", mic));
             if (loc.length > 0) lines += _("Location: %s").printf(string.joinv(", ", loc));
             tooltip_text = string.joinv("\n", lines);
-            update_property(Gtk.AccessibleProperty.LABEL, tooltip_text, -1);
+            update_property(Sit.AccessibleProperty.LABEL, tooltip_text, -1);
         }
 
         private static void ensure_style() {
@@ -70,9 +70,9 @@ namespace Singularity {
             var display = Gdk.Display.get_default();
             if (display == null) return;
             _styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(CSS.data);
-            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER);
+            Sit.StyleContext.add_provider_for_display(display, provider, Sit.STYLE_PROVIDER_PRIORITY_USER);
         }
 
         private const string CSS = """

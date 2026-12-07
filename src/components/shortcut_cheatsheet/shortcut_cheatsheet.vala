@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ShortcutCheatsheet : Gtk.Window {
+    public class ShortcutCheatsheet : Sit.Window {
         private const int COLUMN_WIDTH = 300;
         private const int CARD_MAX_WIDTH = 1120;
         private const int MARGIN = 40;
@@ -29,7 +29,7 @@ namespace Singularity {
             new HashTable<string, GenericArray<AppAccel>>(str_hash, str_equal);
         private HashTable<string, bool> accel_pending = new HashTable<string, bool>(str_hash, str_equal);
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             get_for(app);
             var source = GLib.SettingsSchemaSource.get_default();
             var schema = source != null ? source.lookup("dev.sinty.desktop", true) : null;
@@ -59,13 +59,13 @@ namespace Singularity {
             Singularity.KeyHold.set_delay(enabled ? delay : 0);
         }
 
-        private static ShortcutCheatsheet get_for(Gtk.Application app) {
+        private static ShortcutCheatsheet get_for(Sit.Application app) {
             if (instance == null) instance = new ShortcutCheatsheet(app);
             return instance;
         }
 
         private static void on_hold(bool started, bool cancelled, void* data) {
-            var app = (Gtk.Application) data;
+            var app = (Sit.Application) data;
             var sheet = get_for(app);
             if (started) {
                 message("ShortcutCheatsheet: hold started");
@@ -79,17 +79,17 @@ namespace Singularity {
             if (cancelled || sheet.search.text == "") sheet.close_sheet();
         }
 
-        public ShortcutCheatsheet(Gtk.Application app) {
+        public ShortcutCheatsheet(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-shortcuts");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("shortcut-cheatsheet-window");
@@ -102,7 +102,7 @@ namespace Singularity {
 
             card = new Box(Orientation.VERTICAL, 12);
             card.add_css_class("shortcut-cheatsheet");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             card.halign = Align.CENTER;
             card.valign = Align.CENTER;
             card.vexpand = true;

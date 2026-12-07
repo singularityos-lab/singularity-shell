@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Profiles;
 
@@ -247,7 +247,7 @@ namespace Singularity.SidebarPages {
                 if (accel != "") {
                     uint key;
                     Gdk.ModifierType mods;
-                    if (!Gtk.accelerator_parse(accel, out key, out mods) || key == 0) return;
+                    if (!Sit.accelerator_parse(accel, out key, out mods) || key == 0) return;
                 }
                 if (accel == p.shortcut) return;
                 p.shortcut = accel;
@@ -992,7 +992,7 @@ namespace Singularity.SidebarPages {
                 var entry = e;
                 if (key == "open") {
                     if (screens.length > 0) {
-                        var options = new Gtk.StringList(null);
+                        var options = new Sit.StringList(null);
                         options.append(_("Any Screen"));
                         uint selected = 0;
                         for (int i = 0; i < screens.length; i++) {

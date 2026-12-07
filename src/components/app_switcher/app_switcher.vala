@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -133,7 +133,7 @@ namespace Singularity {
         private bool _list_mode = true;
         private uint _tap_check_id = 0;
 
-        public AppSwitcher(Gtk.Application app) {
+        public AppSwitcher(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -150,7 +150,7 @@ namespace Singularity {
                 rebuild_ui();
             });
 
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
 
             default_width = 800;
             default_height = 500;
@@ -165,12 +165,12 @@ namespace Singularity {
                 int oh = outer_box.get_allocated_height();
                 if (x < ox || x > ox + ow || y < oy || y > oy + oh) dismiss();
             });
-            ((Gtk.Widget)this).add_controller(click);
+            ((Sit.Widget)this).add_controller(click);
 
             var key_ctrl = new EventControllerKey();
             key_ctrl.key_pressed.connect(on_key_pressed);
             key_ctrl.key_released.connect(on_key_released);
-            ((Gtk.Widget)this).add_controller(key_ctrl);
+            ((Sit.Widget)this).add_controller(key_ctrl);
 
             outer_box = new Box(Orientation.VERTICAL, 0);
             outer_box.add_css_class("power-card");
@@ -379,7 +379,7 @@ namespace Singularity {
         // generic placeholder. Wayland toplevels do not expose their own icon.
         internal static void apply_window_icon(Image icon, AppSystem.Window win) {
             if (win.gicon != null) { icon.set_from_gicon(win.gicon); return; }
-            var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
             // Try themed names: the window icon_name, then the app_id and its
             // common variants. Only use a name the theme actually has, so we
             // do not set a bogus name (e.g. "Minecraft 26.1.2") that renders
@@ -423,8 +423,8 @@ namespace Singularity {
             }
         }
 
-        private void scroll_selected_into_view(Gtk.Widget item) {
-            Gtk.Widget content = _list_mode ? (Gtk.Widget) items_box : (Gtk.Widget) grid_box;
+        private void scroll_selected_into_view(Sit.Widget item) {
+            Sit.Widget content = _list_mode ? (Sit.Widget) items_box : (Sit.Widget) grid_box;
             Graphene.Rect bounds;
             if (!item.compute_bounds(content, out bounds)) return;
             int inset = GRID_INSET;
@@ -432,7 +432,7 @@ namespace Singularity {
             scroll_axis_into_view(scroll.vadjustment, (int) bounds.origin.y, (int) bounds.size.height + 2 * inset);
         }
 
-        private void scroll_axis_into_view(Gtk.Adjustment adj, int item_start, int item_size) {
+        private void scroll_axis_into_view(Sit.Adjustment adj, int item_start, int item_size) {
             int item_end = item_start + item_size;
             int viewport_size = (int)adj.page_size;
             if (item_start < (int)adj.value) {
@@ -501,7 +501,7 @@ namespace Singularity {
                 target_mon = Singularity.Panel.find_primary_monitor();
             }
             if (target_mon != null) {
-                GtkLayerShell.set_monitor(this, target_mon);
+                Sit.LayerShell.set_monitor(this, target_mon);
                 var geom = target_mon.get_geometry();
                 int max_w = int.max(320, (int)(geom.width * 0.70));
                 int max_h = int.max(180, (int)(geom.height * 0.60));

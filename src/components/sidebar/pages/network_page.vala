@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -479,14 +479,14 @@ namespace Singularity {
             import_row.activated.connect(() => {
                 var chooser = new FileDialog();
                 chooser.title = _("Import VPN Configuration");
-                var filter_store = new GLib.ListStore(typeof(Gtk.FileFilter));
-                var vpn_filter = new Gtk.FileFilter();
+                var filter_store = new GLib.ListStore(typeof(Sit.FileFilter));
+                var vpn_filter = new Sit.FileFilter();
                 vpn_filter.name = "VPN Config Files";
                 vpn_filter.add_pattern("*.ovpn");
                 vpn_filter.add_pattern("*.conf");
                 vpn_filter.add_pattern("*.nmconnection");
                 filter_store.append(vpn_filter);
-                var all_filter = new Gtk.FileFilter();
+                var all_filter = new Sit.FileFilter();
                 all_filter.name = "All Files";
                 all_filter.add_pattern("*");
                 filter_store.append(all_filter);
@@ -501,7 +501,7 @@ namespace Singularity {
                             }
                         }
                     } catch (Error e) {
-                        if (!e.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED))
+                        if (!e.matches(Sit.DialogError.quark(), Sit.DialogError.DISMISSED))
                             on_vpn_action_result(false, e.message);
                     }
                 });

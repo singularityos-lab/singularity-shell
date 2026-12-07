@@ -1,10 +1,10 @@
-using Gtk;
+using Sit;
 using GLib;
-using GtkLayerShell;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class AppFolderOverlay : Gtk.Window {
+    public class AppFolderOverlay : Sit.Window {
         private AppSystem app_system;
         private string folder_id;
         private FlowBox grid;
@@ -21,21 +21,21 @@ namespace Singularity {
         public LaunchCallback? on_app_launched;
         public signal void closed();
 
-        public AppFolderOverlay(Gtk.Application app, string folder_id) {
+        public AppFolderOverlay(Sit.Application app, string folder_id) {
             Object(application: app);
             this.folder_id = folder_id;
             app_system = AppSystem.get_default();
             desktop_settings = new GLib.Settings("dev.sinty.desktop");
 
             // Full-screen overlay (dims background)
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
             decorated = false;
             add_css_class("folder-overlay-window");
             add_css_class("folder-overlay-dimmer");
@@ -46,7 +46,7 @@ namespace Singularity {
             // buttons' own click gestures), so instead we hit-test here (#51).
             var bg_click = new GestureClick();
             bg_click.pressed.connect((n, x, y) => {
-                var picked = this.pick(x, y, Gtk.PickFlags.DEFAULT);
+                var picked = this.pick(x, y, Sit.PickFlags.DEFAULT);
                 for (var w = picked; w != null; w = w.get_parent()) {
                     if (w == card) return;
                 }
@@ -141,7 +141,7 @@ namespace Singularity {
                 Graphene.Rect bounds;
                 if (card.compute_bounds(this, out bounds)) {
                     Singularity.Style.BackgroundEffect.apply_shapes(this,
-                        new Gtk.Widget[] { card }, mode);
+                        new Sit.Widget[] { card }, mode);
                     return;
                 }
             }
@@ -268,7 +268,7 @@ namespace Singularity {
             drag.drag_begin.connect((d) => {
                 var gicon = app.get_icon();
                 if (gicon is ThemedIcon) {
-                    var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                    var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
                     foreach (var name in ((ThemedIcon)gicon).get_names()) {
                         var p = theme.lookup_icon(name, null, 48, 1, TextDirection.NONE, 0);
                         if (p != null) { drag.set_icon(p, 24, 24); break; }

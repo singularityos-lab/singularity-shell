@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 
 namespace Singularity {
@@ -130,7 +130,7 @@ namespace Singularity {
         }
 
         [DBus (visible = false)]
-        public Gtk.Widget? create_suffix_widget(string app_id) {
+        public Sit.Widget? create_suffix_widget(string app_id) {
             string nid = normalize_id(app_id);
             if (!_suffix_specs.has_key(nid)) return null;
             return build_widget_from_spec(nid, _suffix_specs[nid]);
@@ -361,8 +361,8 @@ namespace Singularity {
             return dflt;
         }
 
-        private Gtk.Widget build_widget_from_spec(string app_id, Variant spec) {
-            var box = new Gtk.Box(Orientation.HORIZONTAL, 4);
+        private Sit.Widget build_widget_from_spec(string app_id, Variant spec) {
+            var box = new Sit.Box(Orientation.HORIZONTAL, 4);
             box.valign = Align.CENTER;
             if (!spec.get_type().equal(new VariantType("a(sa{sv})"))) {
                 // Malformed spec; ignore.
@@ -373,13 +373,13 @@ namespace Singularity {
             while ((entry = iter.next_value()) != null) {
                 string kind = entry.get_child_value(0).get_string();
                 Variant props = entry.get_child_value(1);
-                Gtk.Widget? w = build_one(app_id, kind, props);
+                Sit.Widget? w = build_one(app_id, kind, props);
                 if (w != null) box.append(w);
             }
             return box;
         }
 
-        private Gtk.Widget? build_one(string app_id, string kind, Variant props) {
+        private Sit.Widget? build_one(string app_id, string kind, Variant props) {
             string? id = lookup_string(props, "id");
             string? tooltip = lookup_string(props, "tooltip");
             switch (kind) {
@@ -392,24 +392,24 @@ namespace Singularity {
                 if (tooltip != null) cp.tooltip_text = tooltip;
                 return cp;
             case "label":
-                var l = new Gtk.Label(lookup_string(props, "label") ?? "");
+                var l = new Sit.Label(lookup_string(props, "label") ?? "");
                 l.add_css_class("dock-suffix-label");
                 if (tooltip != null) l.tooltip_text = tooltip;
                 return l;
             case "badge":
-                var b = new Gtk.Label(lookup_string(props, "label") ?? "");
+                var b = new Sit.Label(lookup_string(props, "label") ?? "");
                 b.add_css_class("dock-suffix-badge");
                 if (tooltip != null) b.tooltip_text = tooltip;
                 return b;
             case "bubble":
-                var bb = new Gtk.Button();
+                var bb = new Sit.Button();
                 bb.add_css_class("dock-suffix-bubble");
                 bb.has_frame = false;
-                var inner = new Gtk.Box(Orientation.HORIZONTAL, 4);
+                var inner = new Sit.Box(Orientation.HORIZONTAL, 4);
                 inner.valign = Align.CENTER;
                 string? icon_path = lookup_string(props, "icon");
                 if (icon_path != null && icon_path.length > 0) {
-                    var img = new Gtk.Image();
+                    var img = new Sit.Image();
                     img.pixel_size = 22;
                     if (icon_path.has_prefix("/") || icon_path.has_prefix("file://")) {
                         try {
@@ -424,7 +424,7 @@ namespace Singularity {
                 }
                 string? text = lookup_string(props, "label");
                 if (text != null && text.length > 0) {
-                    var l = new Gtk.Label(text);
+                    var l = new Sit.Label(text);
                     inner.append(l);
                 }
                 bb.set_child(inner);
@@ -436,7 +436,7 @@ namespace Singularity {
                 }
                 return bb;
             case "button":
-                var btn = new Gtk.Button();
+                var btn = new Sit.Button();
                 btn.has_frame = false;
                 btn.add_css_class("dock-suffix-button");
                 string? bi = lookup_string(props, "icon");
@@ -470,7 +470,7 @@ namespace Singularity {
          * active downloads in the browser) without the dock's pill growing
          * horizontally per row.
          */
-        private Gtk.Widget? build_vstack(string app_id, Variant props) {
+        private Sit.Widget? build_vstack(string app_id, Variant props) {
             var children_var = props.lookup_value("children", null);
             if (children_var == null) return null;
             // Allow either a{sv}-boxed variant or raw array.
@@ -478,7 +478,7 @@ namespace Singularity {
                 children_var = children_var.get_variant();
             if (!children_var.is_of_type(new VariantType("a(sa{sv})"))) return null;
 
-            var box = new Gtk.Box(Orientation.VERTICAL, 4);
+            var box = new Sit.Box(Orientation.VERTICAL, 4);
             box.add_css_class("dock-suffix-vstack");
             int max_rows = (int)lookup_double(props, "max_rows", 4);
             int rendered = 0;
@@ -493,7 +493,7 @@ namespace Singularity {
                 if (w != null) { box.append(w); rendered++; }
             }
             if (total > rendered) {
-                var more = new Gtk.Label("+%d".printf(total - rendered));
+                var more = new Sit.Label("+%d".printf(total - rendered));
                 more.add_css_class("dock-suffix-badge");
                 more.halign = Align.CENTER;
                 box.append(more);
@@ -506,15 +506,15 @@ namespace Singularity {
          * Designed for download lists and similar "N things in progress"
          * scenarios where each row needs both a name and a progress indicator.
          */
-        private Gtk.Widget? build_progress_row(string app_id, Variant props,
+        private Sit.Widget? build_progress_row(string app_id, Variant props,
                                                 string? id, string? tooltip) {
-            var row = new Gtk.Box(Orientation.HORIZONTAL, 8);
+            var row = new Sit.Box(Orientation.HORIZONTAL, 8);
             row.add_css_class("dock-suffix-progress-row");
             row.valign = Align.CENTER;
 
             string? icon_path = lookup_string(props, "icon");
             if (icon_path != null && icon_path.length > 0) {
-                var img = new Gtk.Image();
+                var img = new Sit.Image();
                 img.pixel_size = 18;
                 if (icon_path.has_prefix("/") || icon_path.has_prefix("file://")) {
                     try {
@@ -531,7 +531,7 @@ namespace Singularity {
             }
 
             string label_text = lookup_string(props, "label") ?? "";
-            var lbl = new Gtk.Label(label_text);
+            var lbl = new Sit.Label(label_text);
             lbl.ellipsize = Pango.EllipsizeMode.MIDDLE;
             lbl.max_width_chars = 22;
             lbl.halign = Align.START;
@@ -550,7 +550,7 @@ namespace Singularity {
             else if (label_text.length > 0) row.tooltip_text = label_text;
 
             if (id != null) {
-                var click = new Gtk.GestureClick();
+                var click = new Sit.GestureClick();
                 string captured = id.dup();
                 string captured_app = app_id.dup();
                 click.released.connect(() => action_invoked(captured_app, captured));

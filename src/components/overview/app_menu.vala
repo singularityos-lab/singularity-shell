@@ -1,11 +1,11 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using GLib;
 using Math;
 
 namespace Singularity {
 
-    public class AppMenu : Gtk.Window {
+    public class AppMenu : Sit.Window {
         private AppMenuList app_list;
         private AppLauncherGrid? widgets_grid = null;
         private Singularity.Widgets.Carousel? carousel = null;
@@ -25,14 +25,14 @@ namespace Singularity {
         public signal void shown();
         public signal void hidden();
 
-        public AppMenu(Gtk.Application app) {
+        public AppMenu(Sit.Application app) {
             Object(application: app, decorated: false);
             search_manager = SearchManager.get_default();
             settings = new GLib.Settings("dev.sinty.desktop");
 
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
 
             // The window itself carries the visual style (rounded box with blur),
             // matching how Sidebar works - compositor handles alpha at corners correctly.
@@ -69,7 +69,7 @@ namespace Singularity {
             main_box = new Box(Orientation.VERTICAL, 0);
             main_box.overflow = Overflow.HIDDEN;
             main_box.add_css_class("app-menu-card");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { main_box }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { main_box }; });
             main_box.hexpand = true;
             main_box.vexpand = true;
             outer.append(main_box);
@@ -162,13 +162,13 @@ namespace Singularity {
                 }
                 return false;
             });
-            ((Gtk.Widget)this).add_controller(key_controller);
+            ((Sit.Widget)this).add_controller(key_controller);
 
             close_layer_window (this);
         }
 
         private void apply_monitor_sizing() {
-            Gdk.Monitor? mon = GtkLayerShell.get_monitor(this);
+            Gdk.Monitor? mon = Sit.LayerShell.get_monitor(this);
             if (mon == null) {
                 var dsp = Gdk.Display.get_default();
                 if (dsp != null && dsp.get_monitors().get_n_items() > 0)
@@ -199,10 +199,10 @@ namespace Singularity {
             string align  = settings.get_string("dock-alignment");
             bool fusion   = settings.get_boolean("panel-fusion");
 
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, false);
-            set_anchor(this, GtkLayerShell.Edge.TOP, false);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, false);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, false);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, false);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, false);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, false);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, false);
 
             // The menu always drops DOWN from the top of the screen
             // when the launcher button lives in the topbar or in the
@@ -210,11 +210,11 @@ namespace Singularity {
             // the bottom and runs separately, the menu rises above it.
             bool launcher_at_top = fusion || pos == "top";
             if (launcher_at_top) {
-                set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                set_margin(this, GtkLayerShell.Edge.TOP, 8);
+                set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                set_margin(this, Sit.LayerShell.Edge.TOP, 8);
             } else {
-                set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-                set_margin(this, GtkLayerShell.Edge.BOTTOM, 8);
+                set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+                set_margin(this, Sit.LayerShell.Edge.BOTTOM, 8);
             }
 
             // Horizontal: stick to the side where the launcher button
@@ -226,15 +226,15 @@ namespace Singularity {
             //   - panel + center: compositor centers.
             //   - floating: compositor centers.
             if (fusion) {
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_margin(this, GtkLayerShell.Edge.LEFT, 8);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_margin(this, Sit.LayerShell.Edge.LEFT, 8);
             } else if (style == "panel") {
                 if (align == "end") {
-                    set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-                    set_margin(this, GtkLayerShell.Edge.RIGHT, 8);
+                    set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+                    set_margin(this, Sit.LayerShell.Edge.RIGHT, 8);
                 } else if (align != "center") {
-                    set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                    set_margin(this, GtkLayerShell.Edge.LEFT, 8);
+                    set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                    set_margin(this, Sit.LayerShell.Edge.LEFT, 8);
                 }
             }
         }
@@ -357,7 +357,7 @@ namespace Singularity {
             _is_open = stay_open;
             double target = stay_open ? 1.0 : 0.0;
             double current = content_stack.opacity;
-            if (!Gtk.Settings.get_default().gtk_enable_animations
+            if (!Sit.Settings.get_default().gtk_enable_animations
                     || Math.fabs(current - target) < 0.001) {
                 search_entry.opacity = target;
                 content_stack.opacity = target;

@@ -7,7 +7,7 @@ namespace Singularity {
             Object();
             title = _("High Volume");
             subtitle = _("Listening this loud on headphones for a long time can damage your hearing.");
-            var icon = new Gtk.Image.from_icon_name(VolumeOsd.HEARING_RISK_ICON);
+            var icon = new Sit.Image.from_icon_name(VolumeOsd.HEARING_RISK_ICON);
             icon.add_css_class("row-icon");
             icon.add_css_class("warning");
             add_prefix(icon);

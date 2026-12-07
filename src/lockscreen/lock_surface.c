@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-client.h>
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 
 #ifdef GDK_WINDOWING_WAYLAND
 #include <gdk/wayland/gdkwayland.h>
@@ -95,12 +95,12 @@ get_lock_manager(struct wl_display *wl_display)
 #endif /* GDK_WINDOWING_WAYLAND */
 
 int
-singularity_lock_screen(GtkWidget *widget, LockLockedCallback on_locked,
+singularity_lock_screen(SitWidget *widget, LockLockedCallback on_locked,
                         LockFinishedCallback on_finished, void *user_data)
 {
 #ifdef GDK_WINDOWING_WAYLAND
     g_message("singularity_lock_screen: starting");
-    GdkDisplay *gdk_display = gtk_widget_get_display(widget);
+    GdkDisplay *gdk_display = sit_widget_get_display(widget);
     if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
         g_warning("singularity_lock_screen: not a Wayland display");
         return -1;
@@ -132,13 +132,13 @@ singularity_lock_screen(GtkWidget *widget, LockLockedCallback on_locked,
 }
 
 void *
-singularity_lock_get_lock_surface(GtkWidget *widget)
+singularity_lock_get_lock_surface(SitWidget *widget)
 {
 #ifdef GDK_WINDOWING_WAYLAND
     if (!active_lock)
         return NULL;
 
-    GdkSurface *gdk_surface = gtk_native_get_surface(GTK_NATIVE(widget));
+    GdkSurface *gdk_surface = sit_native_get_surface(SIT_NATIVE(widget));
     if (!gdk_surface || !GDK_IS_WAYLAND_SURFACE(gdk_surface))
         return NULL;
 

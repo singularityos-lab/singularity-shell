@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Firmware;
 
@@ -152,7 +152,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm_install(Device device, Release release, ActionRow row, Button button, Spinner spinner) {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             string description = device.needs_restart
                 ? _("%s updates to version %s. The update finishes while the computer restarts, so save your work first.").printf(device.name, release.version)
                 : _("%s updates to version %s. Do not unplug it or turn off the computer until it finishes.").printf(device.name, release.version);
@@ -273,7 +273,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm_driver(UserspaceDriver driver, string mode, ActionRow row, Button button, Spinner spinner, ExpanderRow parent) {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             Singularity.Shell.ShellConfirmDialog dialog;
             if (mode == "remove") {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the Manufacturer's Driver?"), "user-trash",

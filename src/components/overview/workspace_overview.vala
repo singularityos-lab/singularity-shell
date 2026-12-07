@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using GLib;
 using Gdk;
 using Math;
@@ -31,7 +31,7 @@ namespace Singularity {
             return Graphene.Matrix().init_from_float(m);
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             var paintable = backdrop != null ? backdrop.paintable : null;
             if (glass && paintable != null) {
                 double pw = paintable.get_intrinsic_width(), ph = paintable.get_intrinsic_height();
@@ -60,7 +60,7 @@ namespace Singularity {
         }
     }
 
-    public class WorkspaceOverview : Gtk.Window {
+    public class WorkspaceOverview : Sit.Window {
         private AppSystem app_system;
         private Box ws_box;
         private Stack window_stack;
@@ -68,7 +68,7 @@ namespace Singularity {
         private Box main_box;
         private WindowFade window_fade;
         private GlassStrip ws_strip_container;
-        private Gtk.Widget anim_box;
+        private Sit.Widget anim_box;
         private Singularity.Animation.MotionBin stage;
         private Singularity.Animation.MotionBin spread_bin;
         private Singularity.Animation.PageTransition page_transition;
@@ -103,18 +103,18 @@ namespace Singularity {
                 != Singularity.Style.BackgroundEffectMode.DISABLED;
         }
 
-        public WorkspaceOverview(Gtk.Application app, Gdk.Monitor? monitor = null) {
+        public WorkspaceOverview(Sit.Application app, Gdk.Monitor? monitor = null) {
             Object(application: app);
             app_system = AppSystem.get_default();
             pinned_monitor = monitor;
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
 
             var key_controller = new EventControllerKey();
             key_controller.key_pressed.connect((keyval, keycode, state) => {
@@ -139,7 +139,7 @@ namespace Singularity {
                 }
                 return false;
             });
-            ((Gtk.Widget)this).add_controller(key_controller);
+            ((Sit.Widget)this).add_controller(key_controller);
 
             var scroll_controller = new EventControllerScroll(EventControllerScrollFlags.VERTICAL | EventControllerScrollFlags.DISCRETE);
             double scroll_accum = 0.0;
@@ -154,7 +154,7 @@ namespace Singularity {
                 }
                 return true;
             });
-            ((Gtk.Widget)this).add_controller(scroll_controller);
+            ((Sit.Widget)this).add_controller(scroll_controller);
 
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -518,7 +518,7 @@ namespace Singularity {
         private Gdk.Monitor? target_monitor = null;
 
         private void screen_size(out int screen_w, out int screen_h) {
-            Gdk.Monitor? monitor = target_monitor ?? GtkLayerShell.get_monitor(this);
+            Gdk.Monitor? monitor = target_monitor ?? Sit.LayerShell.get_monitor(this);
             var display = Gdk.Display.get_default();
             if (monitor == null && display != null) {
                 var surface = get_surface();
@@ -543,7 +543,7 @@ namespace Singularity {
             target_monitor = pinned_monitor;
             if (target_monitor == null && app_system.workspaces_per_monitor())
                 target_monitor = app_system.get_active_monitor();
-            GtkLayerShell.set_monitor(this, target_monitor);
+            Sit.LayerShell.set_monitor(this, target_monitor);
         }
 
         public void toggle() {
@@ -954,7 +954,7 @@ namespace Singularity {
                 int sh = (int)(ph * scale);
                 var renderer = get_native().get_renderer();
                 if (renderer == null) return;
-                var snapshot = new Gtk.Snapshot();
+                var snapshot = new Sit.Snapshot();
                 snapshot.append_scaled_texture((Gdk.Texture)paintable, Gsk.ScalingFilter.LINEAR, { { 0, 0 }, { sw, sh } });
                 var root_node = snapshot.to_node();
                 if (root_node == null) return;
