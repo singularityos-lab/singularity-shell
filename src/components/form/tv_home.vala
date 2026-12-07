@@ -830,6 +830,7 @@ namespace Singularity {
             var body = new Box(Orientation.VERTICAL, 0);
             body.valign = Align.START;
             var area = monitor.geometry;
+            body.margin_bottom = area.height / 3;
             _hero = new TvHero(area.width - 2 * GUTTER, monitor.scale_factor);
             _hero.margin_start = GUTTER;
             _hero.margin_end = GUTTER;
@@ -857,17 +858,6 @@ namespace Singularity {
             _apps.margin_end = GUTTER - 8;
             _apps.child_activated.connect((child) => activate_tile(child));
             _apps.keynav_failed.connect((direction) => direction == DirectionType.LEFT || direction == DirectionType.RIGHT);
-            var rows = new EventControllerKey();
-            rows.propagation_phase = PropagationPhase.CAPTURE;
-            rows.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Up) return _now.visible ? _now.focus_primary() : _hero.focus_primary();
-                if (keyval != Gdk.Key.Down) return false;
-                var focus = get_focus();
-                if (!_watching_scroll.visible) return focus != null && _widgets.focus_nearest(focus);
-                var card = nearest(_watching);
-                return card != null && card.grab_focus();
-            });
-            _apps.add_controller(rows);
             body.append(_apps);
 
             _watching_title = section_label(_("Continue watching"));
@@ -881,28 +871,12 @@ namespace Singularity {
             _watching_scroll.vscrollbar_policy = PolicyType.NEVER;
             _watching_scroll.propagate_natural_height = true;
             _watching_scroll.child = _watching;
-            var edges = new EventControllerKey();
-            edges.key_pressed.connect((keyval, code, state) => {
-                var focus = get_focus();
-                if (keyval == Gdk.Key.Left) return focus != null && focus == _watching.get_first_child();
-                if (keyval == Gdk.Key.Right) return focus != null && focus == _watching.get_last_child();
-                if (keyval == Gdk.Key.Up) {
-                    var tile = nearest(_apps);
-                    return tile != null && tile.grab_focus();
-                }
-                if (keyval == Gdk.Key.Down) return focus != null && _widgets.focus_nearest(focus);
-                return false;
-            });
-            _watching_scroll.add_controller(edges);
+            ((Viewport) _watching_scroll.child).scroll_to_focus = false;
             body.append(_watching_scroll);
 
             body.append(section_label(_("Widgets")));
             _widgets = new TvWidgetRow(GUTTER);
             _widgets.edit.connect(() => open_widget_picker());
-            _widgets.leave_up.connect(() => {
-                var target = nearest(_watching_scroll.visible ? (Widget) _watching : (Widget) _apps);
-                return target != null && target.grab_focus();
-            });
             body.append(_widgets);
 
             var scroll = new ScrolledWindow();
@@ -925,6 +899,7 @@ namespace Singularity {
             root.child = _page;
             root.add_overlay(_sheet);
             set_child(root);
+            Singularity.Widgets.SpatialFocus.attach(root);
 
             var keys = new EventControllerKey();
             keys.propagation_phase = PropagationPhase.CAPTURE;
@@ -942,15 +917,9 @@ namespace Singularity {
                 var adj = scroll.vadjustment;
                 double target = 0;
                 if (!focus.is_ancestor(_hero) && !focus.is_ancestor(_now) && !focus.is_ancestor(_apps)) {
-                    Graphene.Rect bounds;
-                    if (!focus.compute_bounds(body, out bounds)) return;
-                    double top = bounds.origin.y - GUTTER;
-                    double bottom = bounds.origin.y + bounds.size.height + GUTTER;
-                    target = adj.value;
-                    if (top < target) target = top;
-                    else if (bottom > target + adj.page_size) target = bottom - adj.page_size;
-                    target = target.clamp(adj.lower, double.max(adj.lower, adj.upper - adj.page_size));
+                    target = section_offset(body, focus, adj);
                 }
+                if (focus.is_ancestor(_watching)) keep_in_row(_watching_scroll, focus);
                 if (target != adj.value) adj.value = target;
             });
 
@@ -1248,24 +1217,44 @@ namespace Singularity {
             return current != null && titles.length > 0 && titles[0] == current;
         }
 
-        private Widget? nearest(Widget row) {
-            var focus = get_focus();
-            if (focus == null) return row.get_first_child();
-            Graphene.Rect from;
-            if (!focus.compute_bounds(this, out from)) return row.get_first_child();
-            float x = from.get_x() + from.get_width() / 2;
-            Widget? best = null;
-            float best_distance = float.MAX;
-            for (var c = row.get_first_child(); c != null; c = c.get_next_sibling()) {
+        private static void keep_in_row(ScrolledWindow row, Widget focus) {
+            var adj = row.hadjustment;
+            Graphene.Rect b;
+            if (!focus.compute_bounds(row.child, out b)) return;
+            double left = adj.value + b.origin.x - GUTTER;
+            double right = adj.value + b.origin.x + b.size.width + GUTTER;
+            double target = adj.value;
+            if (left < target) target = left;
+            else if (right > target + adj.page_size) target = right - adj.page_size;
+            target = target.clamp(adj.lower, double.max(adj.lower, adj.upper - adj.page_size));
+            if (target != adj.value) adj.value = target;
+        }
+
+        private static double section_offset(Widget body, Widget focus, Adjustment adj) {
+            Widget? row = focus;
+            while (row != null && row.get_parent() != body) row = row.get_parent();
+            if (row == null) return adj.value;
+            Graphene.Rect bounds;
+            if (!row.compute_bounds(body, out bounds)) return adj.value;
+            Widget head = row;
+            var prev = row.get_prev_sibling();
+            if (prev is Label && prev.visible) head = prev;
+            Graphene.Rect head_bounds;
+            if (!head.compute_bounds(body, out head_bounds)) head_bounds = bounds;
+            double top = head_bounds.origin.y;
+            double bottom = bounds.origin.y + bounds.size.height + GUTTER;
+            double limit = double.max(adj.lower, adj.upper - adj.page_size);
+            if (top >= adj.value && bottom <= adj.value + adj.page_size) return adj.value;
+            if (top < adj.value) return top.clamp(adj.lower, limit);
+            double needed = bottom - adj.page_size;
+            double snap = top;
+            for (var child = body.get_first_child(); child != null; child = child.get_next_sibling()) {
+                if (!(child is Label) || !child.visible) continue;
                 Graphene.Rect b;
-                if (!c.compute_bounds(this, out b)) continue;
-                float d = Math.fabsf(b.get_x() + b.get_width() / 2 - x);
-                if (d < best_distance) {
-                    best_distance = d;
-                    best = c;
-                }
+                if (!child.compute_bounds(body, out b)) continue;
+                if (b.origin.y >= needed && b.origin.y < snap) snap = b.origin.y;
             }
-            return best;
+            return snap.clamp(adj.lower, limit);
         }
 
         private void fill_watching() {

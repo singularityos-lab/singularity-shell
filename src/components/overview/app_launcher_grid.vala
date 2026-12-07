@@ -45,10 +45,10 @@ namespace Singularity {
         private int _last_row = 0;
 
         private Gtk.Grid grid;
-        // Overlay wrapping the grid, used to float a translucent resize
-        // preview frame above the cells without disturbing grid layout.
         private Gtk.Overlay _grid_overlay;
-        private Gtk.Widget? _preview_frame = null;
+        private ResizeFrame _resize_frame;
+        private ulong _resize_scroll_sig = 0;
+        private Gtk.Adjustment? _resize_adj = null;
         // Live references to the resize chrome so we can add/remove it in
         // place instead of repopulating the whole grid (which reloaded every
         // widget instance and reset the scroll position).
@@ -135,6 +135,10 @@ namespace Singularity {
             _grid_overlay = new Gtk.Overlay();
             _grid_overlay.halign = Align.CENTER;
             _grid_overlay.set_child(grid);
+            _resize_frame = new ResizeFrame();
+            _grid_overlay.add_overlay(_resize_frame);
+            _grid_overlay.set_measure_overlay(_resize_frame, false);
+            _grid_overlay.set_clip_overlay(_resize_frame, false);
             append(_grid_overlay);
 
             var empty_drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
@@ -756,24 +760,36 @@ namespace Singularity {
                 OverviewWidgetProvider provider) {
             overlay.add_css_class("overview-widget-resize-active");
             _resize_overlay = overlay;
-
-            // Three handles: right edge (width), bottom edge (height),
-            // bottom-right corner (both). Each is a tiny pill the user
-            // drags. On release, the new (w,h) is snapped to the
-            // closest supported size.
             attach_handle(overlay, iid, inst, provider, "right",
                           Align.END, Align.CENTER, true,  false);
             attach_handle(overlay, iid, inst, provider, "bottom",
                           Align.CENTER, Align.END, false, true);
             attach_handle(overlay, iid, inst, provider, "corner",
                           Align.END, Align.END, true,  true);
+            _resize_frame.show_for(overlay);
+            watch_resize_scroll();
         }
 
-        // Remove the resize chrome (outline + handles) from whatever widget is
-        // currently in resize mode, in place. Replaces the old populate()-based
-        // exit so widgets don't reload and the scroll position is kept.
+        private void watch_resize_scroll() {
+            unwatch_resize_scroll();
+            _resize_adj = find_vadjustment();
+            if (_resize_adj != null)
+                _resize_scroll_sig = _resize_adj.value_changed.connect(() => _resize_frame.refresh());
+        }
+
+        private void unwatch_resize_scroll() {
+            if (_resize_adj != null && _resize_scroll_sig != 0) _resize_adj.disconnect(_resize_scroll_sig);
+            _resize_scroll_sig = 0;
+            _resize_adj = null;
+        }
+
         private void clear_resize_chrome() {
-            clear_preview_frame();
+            unwatch_resize_scroll();
+            _resize_frame.dismiss();
+            drop_resize_handles();
+        }
+
+        private void drop_resize_handles() {
             if (_resize_overlay != null) {
                 _resize_overlay.remove_css_class("overview-widget-resize-active");
                 for (int i = 0; i < _resize_handles.length; i++)
@@ -794,8 +810,8 @@ namespace Singularity {
             handle.add_css_class("overview-resize-handle-" + css_role);
             handle.halign = halign;
             handle.valign = valign;
-            handle.set_size_request(affects_w && affects_h ? 18 : (affects_w ? 8 : 24),
-                                     affects_w && affects_h ? 18 : (affects_h ? 8 : 24));
+            handle.set_size_request(affects_w && affects_h ? 40 : (affects_w ? 20 : 56),
+                                     affects_w && affects_h ? 40 : (affects_h ? 20 : 56));
             handle.set_cursor(new Gdk.Cursor.from_name(
                 affects_w && affects_h ? "nwse-resize"
                                        : (affects_w ? "ew-resize" : "ns-resize"),
@@ -807,18 +823,15 @@ namespace Singularity {
             int start_h = inst.h;
             int candidate_w = start_w;
             int candidate_h = start_h;
+            Graphene.Rect start_rect = Graphene.Rect();
 
             var drag = new Gtk.GestureDrag();
             drag.drag_begin.connect((sx, sy) => {
                 candidate_w = start_w;
                 candidate_h = start_h;
-                show_preview_frame(overlay, candidate_w, candidate_h);
+                if (!overlay.compute_bounds(_resize_frame, out start_rect)) start_rect = Graphene.Rect();
+                _resize_frame.begin_drag();
             });
-            // Live feedback is a translucent ghost frame floated over the grid
-            // (show_preview_frame). We deliberately do NOT touch the child's
-            // width_request / height_request mid-drag: with a homogeneous
-            // Gtk.Grid that reflows every cell and jumps the whole layout.
-            // The real reflow happens once, on release, via relayout().
             drag.drag_update.connect((dx, dy) => {
                 int col_px = cell_w + (int) grid.column_spacing;
                 int row_px = cell_h + (int) grid.row_spacing;
@@ -827,50 +840,35 @@ namespace Singularity {
                 var snap = snap_size(provider, nw, nh);
                 candidate_w = snap.w;
                 candidate_h = snap.h;
-                show_preview_frame(overlay, candidate_w, candidate_h);
+                float min_w = cell_w, min_h = cell_h;
+                var live = Graphene.Rect();
+                live.init(start_rect.origin.x, start_rect.origin.y,
+                          float.max(min_w, start_rect.size.width + (affects_w ? (float) dx : 0)),
+                          float.max(min_h, start_rect.size.height + (affects_h ? (float) dy : 0)));
+                var snapped = Graphene.Rect();
+                snapped.init(start_rect.origin.x, start_rect.origin.y,
+                             cell_w * candidate_w + (int) grid.column_spacing * (candidate_w - 1),
+                             cell_h * candidate_h + (int) grid.row_spacing * (candidate_h - 1));
+                _resize_frame.track(live, snapped);
             });
             drag.drag_end.connect((dx, dy) => {
                 bool changed = (candidate_w != start_w || candidate_h != start_h);
                 if (changed)
                     app_system.resize_overview_widget(iid, candidate_w, candidate_h);
-                clear_resize_chrome();
-                // Reposition existing children for the new footprint without
-                // recreating widget instances or resetting the scroll.
+                unwatch_resize_scroll();
+                var anchor = _resize_overlay;
+                drop_resize_handles();
                 if (changed) relayout();
+                if (anchor == null) {
+                    _resize_frame.dismiss();
+                    return;
+                }
+                Idle.add(() => {
+                    _resize_frame.settle(anchor);
+                    return GLib.Source.REMOVE;
+                }, Priority.LOW);
             });
             handle.add_controller(drag);
-        }
-
-        // Live resize preview
-        // A translucent frame floated over the grid showing the target
-        // footprint while dragging a handle. Positioned by margins relative to
-        // the resizing widget's top-left, sized to the candidate WxH. This
-        // never touches grid layout, so there's no cascade / jump.
-        private void show_preview_frame(Gtk.Widget anchor, int w, int h) {
-            if (_preview_frame == null) {
-                var f = new Gtk.Box(Orientation.HORIZONTAL, 0);
-                f.add_css_class("overview-resize-preview");
-                f.halign = Align.START;
-                f.valign = Align.START;
-                f.can_target = false;
-                _preview_frame = f;
-                _grid_overlay.add_overlay(f);
-            }
-            Graphene.Rect bounds;
-            if (!anchor.compute_bounds(_grid_overlay, out bounds)) return;
-            int spacing_col = (int) grid.column_spacing;
-            int spacing_row = (int) grid.row_spacing;
-            _preview_frame.margin_start = (int) bounds.origin.x;
-            _preview_frame.margin_top   = (int) bounds.origin.y;
-            _preview_frame.width_request  = cell_w * w + spacing_col * (w - 1);
-            _preview_frame.height_request = cell_h * h + spacing_row * (h - 1);
-        }
-
-        private void clear_preview_frame() {
-            if (_preview_frame != null) {
-                _grid_overlay.remove_overlay(_preview_frame);
-                _preview_frame = null;
-            }
         }
 
         // Re-pack existing grid children for their current sizes WITHOUT

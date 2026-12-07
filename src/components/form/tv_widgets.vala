@@ -101,7 +101,6 @@ namespace Singularity {
         private GLib.Queue<TvWidgetCard> _pending = new GLib.Queue<TvWidgetCard>();
 
         public signal void edit();
-        public signal bool leave_up();
 
         public static int span(int units) {
             return UNIT * units + GAP * (units - 1);
@@ -134,15 +133,6 @@ namespace Singularity {
             _scroll.child = strip;
             append(_scroll);
 
-            var keys = new EventControllerKey();
-            keys.propagation_phase = PropagationPhase.CAPTURE;
-            keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Up) return leave_up();
-                if (keyval == Gdk.Key.Down) return true;
-                return false;
-            });
-            add_controller(keys);
-
 
             _settings = new GLib.Settings("dev.sinty.desktop");
             _sig_settings = _settings.changed["overview-widgets"].connect(() => fill());
@@ -151,30 +141,6 @@ namespace Singularity {
             _sig_registry = registry.changed.connect(() => fill());
             map.connect(() => schedule_builds());
             fill();
-        }
-
-        public bool focus_nearest(Widget origin) {
-            var root = get_root() as Widget;
-            if (root == null) return focus_first();
-            Graphene.Rect from;
-            if (!origin.compute_bounds(root, out from)) return focus_first();
-            float x = from.get_x() + from.get_width() / 2;
-            Widget? best = null;
-            float best_distance = float.MAX;
-            Widget[] candidates = {};
-            for (var c = _cards.get_first_child(); c != null; c = c.get_next_sibling()) candidates += c;
-            var tile = _edit_row.get_child_at_index(0);
-            if (tile != null) candidates += tile;
-            foreach (var c in candidates) {
-                Graphene.Rect b;
-                if (!c.compute_bounds(root, out b)) continue;
-                float d = Math.fabsf(b.get_x() + b.get_width() / 2 - x);
-                if (d < best_distance) {
-                    best_distance = d;
-                    best = c;
-                }
-            }
-            return best != null ? best.grab_focus() : focus_first();
         }
 
         public bool focus_first() {
