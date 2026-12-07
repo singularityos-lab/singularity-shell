@@ -579,7 +579,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
                 try {
                     c.register_object<Singularity.Shell.UshPortalService>(
                         "/dev/sinty/ush/Portal",
-                        new Singularity.Shell.UshPortalService());
+                        new Singularity.Shell.UshPortalService(this));
                 } catch (IOError e) {
                     warning("Failed to register ush Portal: %s", e.message);
                 }
@@ -1842,38 +1842,6 @@ window.inactive.shadow.color: %s
         uint guard = 0;
         SourceFunc resume = show_permission.callback;
 
-        var dialog = new Singularity.Shell.ShellDialog.anchored(this, true, true, true, true);
-        GLib.Func<string> finish = (d) => {
-            if (done) return;
-            decision = d;
-            done = true;
-            if (guard != 0) {
-                Source.remove(guard);
-                guard = 0;
-            }
-            dialog.close_dialog();
-            Idle.add(() => {
-                resume();
-                return Source.REMOVE;
-            });
-        };
-        dialog.add_css_class("permission-dialog");
-
-        var card = new Gtk.Box(Gtk.Orientation.VERTICAL, 16);
-        card.halign = Gtk.Align.CENTER;
-        card.valign = Gtk.Align.CENTER;
-        card.add_css_class("power-card");
-        card.margin_top = 28;
-        card.margin_bottom = 28;
-        card.margin_start = 40;
-        card.margin_end = 40;
-
-        // Capability prompts use category "cap.<name>" and carry the app's
-        // executable path as the resource. They render Android-style: a
-        // capability icon and a human label, and the raw exe path is NOT shown
-        // (the reason already reads "<app> wants to use the Camera"). The
-        // decision the broker persists stays keyed on that resource (the exe
-        // path), so "Always" trusts the app for that capability, not a name.
         bool is_capability = category.has_prefix("cap.");
         string icon_name = "dialog-question-symbolic";
         string cat_display = category;
@@ -1889,64 +1857,32 @@ window.inactive.shadow.color: %s
             case "cap.usb": icon_name = "drive-removable-media-symbolic"; cat_display = "USB devices"; break;
         }
 
-        var icon = new Gtk.Image.from_icon_name(icon_name);
-        icon.pixel_size = 56;
-        card.append(icon);
-
-        var title_lbl = new Gtk.Label(is_capability ? cat_display : _("Permission Request"));
-        title_lbl.add_css_class("title-1");
-        card.append(title_lbl);
-
-        var reason_lbl = new Gtk.Label(reason);
-        reason_lbl.add_css_class("dim-label");
-        reason_lbl.add_css_class("body");
-        reason_lbl.wrap = true;
-        reason_lbl.max_width_chars = 52;
-        reason_lbl.justify = Gtk.Justification.CENTER;
-        card.append(reason_lbl);
-
-        // Only the technical (network/device/...) prompts show the raw resource.
-        // Capability prompts keep it clean (no exe path in the UI).
-        if (!is_capability) {
-            var detail_lbl = new Gtk.Label(_("%s: %s").printf(cat_display, resource));
-            detail_lbl.add_css_class("dim-label");
-            detail_lbl.wrap = true;
-            detail_lbl.max_width_chars = 52;
-            detail_lbl.justify = Gtk.Justification.CENTER;
-            card.append(detail_lbl);
-        }
-
-        var group = new Singularity.Widgets.PreferencesGroup();
-        var allow_row = new Singularity.Widgets.ActionRow(_("Allow"), _("Grant this time only"));
-        allow_row.activated.connect(() => finish("allow"));
-        group.add_row(allow_row);
-
-        var session_row = new Singularity.Widgets.ActionRow(_("This Session"), _("Grant until you log out"));
-        session_row.activated.connect(() => finish("allow_session"));
-        group.add_row(session_row);
-
-        var always_row = new Singularity.Widgets.ActionRow(_("Always"),
-            is_capability ? _("Always allow this app") : _("Remember and never ask again"));
-        always_row.activated.connect(() => finish("allow_always"));
-        group.add_row(always_row);
-
-        card.append(group);
-
-        var deny_btn = new Gtk.Button.with_label(_("Deny"));
-        deny_btn.add_css_class("pill");
-        deny_btn.add_css_class("destructive-action");
-        deny_btn.width_request = 128;
-        deny_btn.halign = Gtk.Align.CENTER;
-        deny_btn.margin_top = 4;
-        deny_btn.clicked.connect(() => finish("deny"));
-        card.append(deny_btn);
-
-        dialog.content_box.append(card);
-
-        dialog.close_request.connect(() => {
-            finish("deny");
-            return false;
-        });
+        string body = is_capability ? reason : "%s\n%s".printf(reason, _("%s: %s").printf(cat_display, resource));
+        var dialog = new Singularity.Shell.ShellConfirmDialog(this,
+            is_capability ? cat_display : _("Permission Request"), icon_name, body,
+            _("Deny"), Singularity.Widgets.ConfirmDialog.ActionStyle.DESTRUCTIVE);
+        dialog.add_css_class("permission-dialog");
+        dialog.has_cancel = false;
+        GLib.Func<string> finish = (d) => {
+            if (done) return;
+            decision = d;
+            done = true;
+            if (guard != 0) {
+                Source.remove(guard);
+                guard = 0;
+            }
+            dialog.close_dialog();
+            Idle.add(() => {
+                resume();
+                return Source.REMOVE;
+            });
+        };
+        dialog.response.connect(() => finish("deny"));
+        dialog.add_option(_("Allow"), _("Grant this time only")).clicked.connect(() => finish("allow"));
+        dialog.add_option(_("This Session"), _("Grant until you log out")).clicked.connect(() => finish("allow_session"));
+        dialog.add_option(_("Always"),
+            is_capability ? _("Always allow this app") : _("Remember and never ask again"))
+            .clicked.connect(() => finish("allow_always"));
 
         dialog.open_dialog();
         guard = Timeout.add_seconds(PROMPT_TIMEOUT_SECONDS, () => {
@@ -1973,7 +1909,11 @@ window.inactive.shadow.color: %s
         uint guard = 0;
         SourceFunc resume = run_confirm.callback;
 
-        var dialog = new Singularity.Shell.ShellDialog.anchored(this, true, true, true, true);
+        var dialog = new Singularity.Shell.ShellConfirmDialog(this, title, icon_name, body,
+            right_label, Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
+        dialog.add_css_class("permission-dialog");
+        dialog.has_cancel = false;
+        dialog.set_secondary(left_label);
         GLib.Func<int> finish = (answer) => {
             if (done) return;
             confirmed = answer;
@@ -1988,59 +1928,10 @@ window.inactive.shadow.color: %s
                 return Source.REMOVE;
             });
         };
-        dialog.add_css_class("permission-dialog");
-
-        var card = new Gtk.Box(Gtk.Orientation.VERTICAL, 16);
-        card.halign = Gtk.Align.CENTER;
-        card.valign = Gtk.Align.CENTER;
-        card.add_css_class("power-card");
-        card.margin_top = 28;
-        card.margin_bottom = 28;
-        card.margin_start = 40;
-        card.margin_end = 40;
-
-        var icon = new Gtk.Image.from_icon_name(icon_name);
-        icon.pixel_size = 56;
-        card.append(icon);
-
-        var title_lbl = new Gtk.Label(title);
-        title_lbl.add_css_class("title-1");
-        title_lbl.wrap = true;
-        title_lbl.max_width_chars = 52;
-        title_lbl.justify = Gtk.Justification.CENTER;
-        card.append(title_lbl);
-
-        var body_lbl = new Gtk.Label(body);
-        body_lbl.add_css_class("dim-label");
-        body_lbl.add_css_class("body");
-        body_lbl.wrap = true;
-        body_lbl.max_width_chars = 52;
-        body_lbl.justify = Gtk.Justification.CENTER;
-        card.append(body_lbl);
-
-        var buttons = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 12);
-        buttons.halign = Gtk.Align.CENTER;
-        buttons.margin_top = 8;
-
-        var cancel_btn = new Gtk.Button.with_label(left_label);
-        cancel_btn.add_css_class("pill");
-        cancel_btn.width_request = 128;
-        cancel_btn.clicked.connect(() => finish(0));
-        buttons.append(cancel_btn);
-
-        var confirm_btn = new Gtk.Button.with_label(right_label);
-        confirm_btn.add_css_class("pill");
-        confirm_btn.add_css_class("suggested-action");
-        confirm_btn.width_request = 128;
-        confirm_btn.clicked.connect(() => finish(1));
-        buttons.append(confirm_btn);
-
-        card.append(buttons);
-        dialog.content_box.append(card);
-
-        dialog.close_request.connect(() => {
-            finish(-1);
-            return false;
+        dialog.response.connect((r) => {
+            if (r == Singularity.Widgets.ConfirmDialog.Response.PRIMARY) finish(1);
+            else if (r == Singularity.Widgets.ConfirmDialog.Response.SECONDARY) finish(0);
+            else finish(-1);
         });
 
         dialog.open_dialog();
