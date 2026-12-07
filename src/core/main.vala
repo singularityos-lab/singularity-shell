@@ -155,6 +155,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         Idle.add(() => {
             update_accent_color();
             update_theme_mode();
+            Singularity.Style.SystemTheme.follow();
             Singularity.Style.StyleManager.get_default().load_user_theme(
                 settings.get_string("singularity-theme"));
             return Source.REMOVE;
@@ -1567,17 +1568,6 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         }
         Singularity.Style.StyleManager.get_default().apply_accent_color(color_name, wallpaper_path);
         apply_icon_theme();
-        // Sync to org.gnome.desktop.interface so GTK4/libadwaita apps pick up the accent color.
-        // Wallpaper-derived and custom colors have no named equivalent; skip syncing.
-        if (color_name != "wallpaper" && !color_name.has_prefix("#")) {
-            try {
-                var iface = new GLib.Settings("org.gnome.desktop.interface");
-                if (iface.settings_schema.has_key("accent-color"))
-                    iface.set_string("accent-color", color_name);
-            } catch (GLib.Error e) {
-                warning("Failed to sync accent-color to org.gnome.desktop.interface: %s", e.message);
-            }
-        }
         // Re-tint the labwc SSD titlebar to follow the new accent. The SSD frames
         // app windows, so it follows the app tone (light in Dual mode).
         apply_labwc_theme(Singularity.Style.ThemeMode.get_default().app_dark());
@@ -1594,11 +1584,8 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
 
     private void update_theme_mode() {
         var tm = Singularity.Style.ThemeMode.get_default();
-        // The shell chrome follows the shell tone (dark unless full Light); the
-        // app-facing settings below follow the app tone (light unless full Dark)
-        // so third-party apps are light in Dual mode while the shell stays dark.
+        // The shell chrome follows the shell tone (dark unless full Light).
         bool shell_dark = tm.shell_dark();
-        bool app_dark = tm.app_dark();
         var gtk_settings = Gtk.Settings.get_default();
         if (gtk_settings != null) {
             gtk_settings.gtk_application_prefer_dark_theme = shell_dark;
@@ -1609,28 +1596,6 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         // Re-apply accent after scheme change so derived accent colors are
         // re-generated against the correct dark/light palette.
         update_accent_color();
-        // Propagate the app tone so non-Singularity apps follow it.
-        try {
-            var iface = new GLib.Settings("org.gnome.desktop.interface");
-            iface.set_string("color-scheme", app_dark ? "prefer-dark" : "default");
-            // Do NOT touch gtk-theme in GSettings - that is a system-wide setting
-            // affecting all GTK apps. Our per-process gtk_theme_name override (set
-            // at startup with a notify guard) is sufficient for Singularity processes.
-        } catch (GLib.Error e) {
-            warning("Failed to sync theme to org.gnome.desktop.interface: %s", e.message);
-        }
-        // GTK3 has no portal appearance backend, so write its settings.ini for
-        // dark mode. GTK4 apps already follow color-scheme through the portal.
-        string prefer = app_dark ? "1" : "0";
-        try {
-            string gtk3_dir = GLib.Path.build_filename(GLib.Environment.get_home_dir(), ".config", "gtk-3.0");
-            GLib.DirUtils.create_with_parents(gtk3_dir, 0755);
-            GLib.FileUtils.set_contents(
-                GLib.Path.build_filename(gtk3_dir, "settings.ini"),
-                "[Settings]\ngtk-application-prefer-dark-theme=%s\n".printf(prefer));
-        } catch (GLib.Error e) {
-            warning("Failed to write gtk-3.0/settings.ini: %s", e.message);
-        }
         // labwc themerc is refreshed by update_accent_color() above (called via
         // the accent re-apply), so no separate call is needed here.
     }

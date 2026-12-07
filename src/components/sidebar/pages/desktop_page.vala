@@ -1012,6 +1012,7 @@ namespace Singularity {
                         // Hide the empty seam theme our own apps pin; the full
                         // "Singularity" theme is a normal selectable option.
                         if (name.has_prefix(".") || name == "SingularityShell") continue;
+                        if (name.has_prefix(Singularity.Style.SystemTheme.NAME + "-")) continue;
                         string gtk3_css = GLib.Path.build_filename(tdir, name, "gtk-3.0", "gtk.css");
                         string gtk4_css = GLib.Path.build_filename(tdir, name, "gtk-4.0", "gtk.css");
                         if (GLib.FileUtils.test(gtk3_css, GLib.FileTest.EXISTS) && !gtk3_themes.contains(name))
@@ -1040,17 +1041,7 @@ namespace Singularity {
                 } catch (Error e) {
                     warning("desktop: failed to set gtk-theme: %s", e.message);
                 }
-                try {
-                    string gtk3_dir = GLib.Path.build_filename(GLib.Environment.get_home_dir(), ".config", "gtk-3.0");
-                    GLib.DirUtils.create_with_parents(gtk3_dir, 0755);
-                    string ini_path = GLib.Path.build_filename(gtk3_dir, "settings.ini");
-                    bool dark = settings.get_boolean("dark-mode");
-                    string prefer = dark ? "1" : "0";
-                    GLib.FileUtils.set_contents(ini_path,
-                        "[Settings]\ngtk-application-prefer-dark-theme=%s\ngtk-theme-name=%s\n".printf(prefer, val));
-                } catch (Error e) {
-                    warning("desktop: failed to write gtk-3.0/settings.ini: %s", e.message);
-                }
+                Singularity.Style.SystemTheme.set_theme_name("gtk-3.0", val);
             });
             tuning_row.add_row(gtk3_row);
 
@@ -1070,41 +1061,10 @@ namespace Singularity {
             } catch (Error e) {}
             var gtk4_row = new SelectionRow(_("GTK4 Theme"), gtk4_themes.to_array(), current_gtk4_theme);
             gtk4_row.selected.connect((val) => {
-                try {
-                    string gtk4_dir = GLib.Path.build_filename(GLib.Environment.get_home_dir(), ".config", "gtk-4.0");
-                    GLib.DirUtils.create_with_parents(gtk4_dir, 0755);
-                    bool dark = settings.get_boolean("dark-mode");
-                    string prefer = dark ? "1" : "0";
-                    GLib.FileUtils.set_contents(GLib.Path.build_filename(gtk4_dir, "settings.ini"),
-                        "[Settings]\ngtk-application-prefer-dark-theme=%s\ngtk-theme-name=%s\n".printf(prefer, val));
-                } catch (Error e) {
-                    warning("desktop: failed to write gtk-4.0/settings.ini: %s", e.message);
-                }
+                Singularity.Style.SystemTheme.set_theme_name("gtk-4.0", val);
             });
             tuning_row.add_row(gtk4_row);
 
-            // Wire the Singularity-theme toggle: apply the theme + dark
-            // preference and lock the manual GTK selectors while it is on.
-            void apply_singularity_gtk_theme() {
-                bool dark = settings.get_boolean("dark-mode");
-                string prefer = dark ? "1" : "0";
-                try {
-                    var iface = new GLib.Settings("org.gnome.desktop.interface");
-                    iface.set_string("gtk-theme", "Singularity");
-                } catch (Error e) {
-                    warning("desktop: failed to set Singularity gtk-theme: %s", e.message);
-                }
-                foreach (string ver in new string[]{"gtk-3.0", "gtk-4.0"}) {
-                    try {
-                        string vdir = GLib.Path.build_filename(GLib.Environment.get_home_dir(), ".config", ver);
-                        GLib.DirUtils.create_with_parents(vdir, 0755);
-                        GLib.FileUtils.set_contents(GLib.Path.build_filename(vdir, "settings.ini"),
-                            "[Settings]\ngtk-application-prefer-dark-theme=%s\ngtk-theme-name=Singularity\n".printf(prefer));
-                    } catch (Error e) {
-                        warning("desktop: failed to write %s/settings.ini: %s", ver, e.message);
-                    }
-                }
-            }
             void update_singularity_theme_lock() {
                 bool on = settings.get_boolean("auto-gtk-theming");
                 gtk3_row.sensitive = !on;
@@ -1114,10 +1074,6 @@ namespace Singularity {
             auto_gtk_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("auto-gtk-theming", auto_gtk_row.switch_btn.active);
                 update_singularity_theme_lock();
-                if (auto_gtk_row.switch_btn.active) apply_singularity_gtk_theme();
-            });
-            settings.changed["dark-mode"].connect(() => {
-                if (settings.get_boolean("auto-gtk-theming")) apply_singularity_gtk_theme();
             });
 
             // Icon theme selector (applies to the shell and all apps)
