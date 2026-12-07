@@ -655,8 +655,10 @@ namespace Singularity {
             xml.append_printf("      <material>%s</material>\n", overlay_material);
             xml.append("    </overlay>\n  </snapping>\n");
             double vibrancy = settings.get_int("glass-vibrancy").clamp(0, 100) / 100.0;
-            xml.append_printf("  <blur>\n    <saturation>%s</saturation>\n  </blur>\n",
-                "%.2f".printf(0.8 + vibrancy * 0.6).replace(",", "."));
+            bool translucent = Singularity.Style.BackgroundEffect.read(settings) != Singularity.Style.BackgroundEffectMode.DISABLED;
+            xml.append_printf("  <blur>\n    <saturation>%s</saturation>\n", "%.2f".printf(0.8 + vibrancy * 0.6).replace(",", "."));
+            xml.append_printf("    <translucentWindows>%s</translucentWindows>\n    <windowRadius>8</windowRadius>\n  </blur>\n",
+                translucent ? "yes" : "no");
             xml.append("  <liquid>\n");
             xml.append_printf("    <refraction>%s</refraction>\n",
                 "%.2f".printf(1.0 + settings.get_int("liquid-refraction").clamp(0, 100) / 100.0).replace(",", "."));
