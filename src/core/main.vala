@@ -2221,13 +2221,6 @@ window.inactive.shadow.color: %s
         var gtk_settings = Gtk.Settings.get_default();
         if (gtk_settings != null) gtk_settings.gtk_icon_theme_name = theme;
 
-        var src = GLib.SettingsSchemaSource.get_default();
-        if (src != null && src.lookup("org.gnome.desktop.interface", true) != null) {
-            var iface = new GLib.Settings("org.gnome.desktop.interface");
-            if (iface.get_string("icon-theme") != theme)
-                iface.set_string("icon-theme", theme);
-        }
-
         try {
             Singularity.XSettingsDaemon.get_default().update(
                 { "Net/IconThemeName" }, { "Net/IconThemeName \"%s\"".printf(theme) });
