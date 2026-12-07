@@ -12,6 +12,13 @@ namespace Singularity.SidebarPages {
         private PreferencesGroup people_group;
         private PreferencesGroup sessions_group;
         private PreferencesGroup history_group;
+        private PreferencesGroup internet_group;
+        private PreferencesGroup links_group;
+        private SwitchRow internet_row;
+        private EntryRow relay_row;
+        private EntryRow join_row;
+        private Button join_btn;
+        private string relay_default = "";
         private bool syncing = false;
         private int generation = 0;
 
@@ -43,6 +50,37 @@ namespace Singularity.SidebarPages {
             general.add_row(enabled_row);
             add_group(general);
 
+            internet_group = new PreferencesGroup(_("Over the Internet"),
+                _("Invite anyone with a link, even far away. The connection goes through a relay and is encrypted from one device to the other, so the relay never sees what you share."));
+            internet_row = new SwitchRow(_("Invitations by Link"), _("You are asked before anyone joins"), true);
+            internet_row.switch_btn.notify["active"].connect(() => {
+                if (syncing) return;
+                string value = internet_row.active ? (relay_row.text.strip() != relay_default ? relay_row.text.strip() : "") : Singularity.Collab.Client.RELAY_OFF;
+                apply_relay(value);
+            });
+            internet_group.add_row(internet_row);
+            relay_row = new EntryRow(_("Relay"), "network-server-symbolic");
+            relay_row.input_purpose = InputPurpose.URL;
+            relay_row.entry_activated.connect(() => {
+                string v = relay_row.text.strip();
+                apply_relay(v == relay_default ? "" : v);
+            });
+            internet_group.add_row(relay_row);
+            join_row = new EntryRow(_("Join with a Link"), "insert-link-symbolic");
+            join_row.input_purpose = InputPurpose.URL;
+            join_btn = new Button.with_label(_("Join"));
+            join_btn.add_css_class("pill");
+            join_btn.valign = Align.CENTER;
+            join_btn.sensitive = false;
+            join_row.add_suffix(join_btn);
+            join_row.entry_changed.connect(() => join_btn.sensitive = Singularity.Collab.Client.looks_like_link(join_row.text));
+            join_row.entry_activated.connect(join_link);
+            join_btn.clicked.connect(join_link);
+            internet_group.add_row(join_row);
+            add_group(internet_group);
+            links_group = new PreferencesGroup(_("Invitation Links"), null);
+            add_group(links_group);
+
             sessions_group = new PreferencesGroup(_("Active Sessions"), null);
             add_group(sessions_group);
             people_group = new PreferencesGroup(_("People"), _("People reachable now, on every provider."));
@@ -54,11 +92,41 @@ namespace Singularity.SidebarPages {
 
             client.people_changed.connect(() => refresh.begin());
             client.sessions_changed.connect(() => refresh.begin());
+            client.links_changed.connect(() => refresh.begin());
             map.connect(() => {
                 refresh.begin();
                 client.refresh_people.begin();
             });
             add_search_action(_("Collaboration"), _("Work together with people nearby"), () => view.navigate_to("sharing-collab"));
+        }
+
+        private void apply_relay(string value) {
+            client.set_relay.begin(value, (o, r) => {
+                try {
+                    client.set_relay.end(r);
+                    relay_row.remove_css_class("error");
+                } catch (Error e) {
+                    relay_row.add_css_class("error");
+                }
+                refresh.begin();
+            });
+        }
+
+        private void join_link() {
+            string link = join_row.text.strip();
+            if (!Singularity.Collab.Client.looks_like_link(link)) return;
+            join_btn.sensitive = false;
+            client.join_link.begin(link, (o, r) => {
+                try {
+                    client.join_link.end(r);
+                    join_row.text = "";
+                    join_row.remove_css_class("error");
+                } catch (Error e) {
+                    join_row.add_css_class("error");
+                    join_btn.sensitive = true;
+                }
+                refresh.begin();
+            });
         }
 
         private ActionRow info_row(string title, string? subtitle, string icon) {
@@ -74,6 +142,9 @@ namespace Singularity.SidebarPages {
             var sessions = installed ? yield client.sessions() : new Gee.ArrayList<Singularity.Collab.SessionInfo>();
             var providers = installed ? yield client.records("ListProviders") : new HashTable<string, Variant>[0];
             var history = installed ? yield client.records("History") : new HashTable<string, Variant>[0];
+            var links = installed ? yield client.records("ListLinks") : new HashTable<string, Variant>[0];
+            string fallback = "";
+            string relay = installed ? yield client.relay(out fallback) : "";
             if (mine != generation) return;
             unavailable.visible = !installed;
             syncing = true;
@@ -84,7 +155,63 @@ namespace Singularity.SidebarPages {
             people_group.visible = installed && on;
             providers_group.visible = installed && on;
             history_group.visible = installed;
-            if (!installed) return;
+            if (!installed) {
+                internet_group.visible = false;
+                links_group.visible = false;
+                return;
+            }
+
+            relay_default = fallback;
+            bool online = relay != Singularity.Collab.Client.RELAY_OFF && (relay != "" || fallback != "");
+            syncing = true;
+            internet_row.active = online;
+            syncing = false;
+            internet_group.visible = on;
+            relay_row.placeholder_text = fallback != "" ? fallback : _("wss://relay.example.org");
+            if (!relay_row.has_focus) relay_row.text = relay != Singularity.Collab.Client.RELAY_OFF ? relay : "";
+            relay_row.sensitive = online;
+            join_row.sensitive = online;
+
+            links_group.clear();
+            foreach (var l in links) {
+                bool hosting = l["hosting"].get_boolean();
+                bool used = l["used"].get_boolean();
+                bool connected = l["connected"].get_boolean();
+                string title = l["title"].get_string();
+                string name = l["name"].get_string();
+                string subtitle;
+                if (hosting && !used) subtitle = _("Waiting for someone to open it");
+                else if (hosting) subtitle = connected ? _("%s is connected").printf(name) : _("Used by %s").printf(name);
+                else if (used) subtitle = connected ? _("Connected to %s").printf(name) : _("Joined %s, not connected now").printf(name);
+                else subtitle = _("Waiting for the host to let you in");
+                var row = info_row(title != "" ? title : _("Invitation"), subtitle, "insert-link-symbolic");
+                if (l.contains("link")) {
+                    string link = l["link"].get_string();
+                    var copy = new Button.from_icon_name("edit-copy-symbolic");
+                    copy.add_css_class("flat");
+                    copy.valign = Align.CENTER;
+                    copy.tooltip_text = _("Copy Link");
+                    copy.clicked.connect(() => copy.get_clipboard().set_text(link));
+                    row.add_suffix(copy);
+                }
+                var remove = new Button.with_label(hosting && !used ? _("Cancel") : _("Remove"));
+                remove.add_css_class("pill");
+                remove.valign = Align.CENTER;
+                string id = l["id"].get_string();
+                remove.clicked.connect(() => {
+                    client.remove_link.begin(id, (o, r) => {
+                        try {
+                            client.remove_link.end(r);
+                        } catch (Error e) {
+                            warning("collab: %s", e.message);
+                        }
+                        refresh.begin();
+                    });
+                });
+                row.add_suffix(remove);
+                links_group.add_row(row);
+            }
+            links_group.visible = on && links.length > 0;
 
             sessions_group.clear();
             foreach (var s in sessions) {
