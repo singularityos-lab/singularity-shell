@@ -13,7 +13,10 @@ namespace Singularity.SidebarPages {
         private PreferencesGroup people_group;
         private PreferencesGroup available_group;
         private PreferencesGroup computer_group;
-        private SwitchRow visible_row;
+        private NearbyVisibilityRow visible_row;
+        private PreferencesGroup clipboard_group;
+        private SwitchRow clipboard_row;
+        private SelectionRow keep_row;
         private ActionRow name_row;
         private ActionRow folder_row;
         private Label code_label;
@@ -115,19 +118,12 @@ namespace Singularity.SidebarPages {
             add_group(people_group);
 
             available_group = new PreferencesGroup(_("Available Devices"),
-                _("Devices on this network with KDE Connect or GSConnect open."));
+                _("Devices on this network with Sinty, KDE Connect, GSConnect, LocalSend or Quick Share."));
             add_group(available_group);
 
             computer_group = new PreferencesGroup(_("This Computer"),
-                _("Found on the local network. A firewall must allow TCP and UDP ports 1714 to 1764."));
-            visible_row = new SwitchRow(_("Visible to Nearby Devices"), _("Off keeps paired devices connected but hides this computer from others"), client.discoverable);
-            visible_row.switch_btn.notify["active"].connect(() => {
-                if (syncing) return;
-                set_prop("Discoverable", new Variant.boolean(visible_row.switch_btn.active));
-                if (visible_row.switch_btn.active)
-                    FirewallManager.get_default().register_app.begin("nearby", _("Nearby"),
-                        { "1714-1764/tcp", "1714-1764/udp" });
-            });
+                _("Found on the local network. A firewall must allow TCP ports 1714 to 1765 and 53317, and UDP ports 1714 to 1764 and 53317."));
+            visible_row = NearbyBridge.visibility_row();
             computer_group.add_row(visible_row);
             name_row = new ActionRow(_("Name"), client.device_name);
             name_row.activatable = true;
@@ -146,6 +142,27 @@ namespace Singularity.SidebarPages {
             address_row.activated.connect(() => open_address());
             computer_group.add_row(address_row);
             add_group(computer_group);
+
+            clipboard_group = new PreferencesGroup(_("Clipboard"),
+                _("Text you copy reaches your other devices signed in to the same account, end-to-end encrypted, even when they are not nearby."));
+            clipboard_row = new SwitchRow(_("Share Clipboard With My Devices"), null, client.account_clipboard);
+            clipboard_row.icon_name = "edit-paste-symbolic";
+            clipboard_row.switch_btn.notify["active"].connect(() => {
+                if (syncing) return;
+                set_prop("AccountClipboard", new Variant.boolean(clipboard_row.switch_btn.active));
+            });
+            clipboard_group.add_row(clipboard_row);
+            keep_row = new SelectionRow(_("Keep Copied Text For"), keep_labels(), keep_label(client.clipboard_minutes));
+            keep_row.icon_name = "document-open-recent-symbolic";
+            keep_row.selected.connect((label) => {
+                if (syncing) return;
+                for (int i = 0; i < KEEP_MINUTES.length; i++) {
+                    if (keep_label(KEEP_MINUTES[i]) == label) set_prop("ClipboardMinutes", new Variant.int32(KEEP_MINUTES[i]));
+                }
+            });
+            clipboard_group.add_row(keep_row);
+            clipboard_group.visible = false;
+            add_group(clipboard_group);
 
             if (Singularity.SintyCore.Client.installed()) {
                 var core_group = new PreferencesGroup();
@@ -175,6 +192,20 @@ namespace Singularity.SidebarPages {
             sync();
         }
 
+        private const int[] KEEP_MINUTES = { 10, 60, 480, 1440 };
+
+        private static string keep_label(int minutes) {
+            if (minutes < 60) return ngettext("%d Minute", "%d Minutes", minutes).printf(minutes);
+            int hours = minutes / 60;
+            return ngettext("%d Hour", "%d Hours", hours).printf(hours);
+        }
+
+        private static string[] keep_labels() {
+            string[] labels = {};
+            foreach (int m in KEEP_MINUTES) labels += keep_label(m);
+            return labels;
+        }
+
         private static Image chevron() {
             var img = new Image.from_icon_name("go-next-symbolic");
             img.pixel_size = 12;
@@ -197,6 +228,7 @@ namespace Singularity.SidebarPages {
             bool ok = client.available;
             unavailable.visible = !ok;
             computer_group.visible = ok;
+            clipboard_group.visible = ok && client.signed_in;
             if (!ok) {
                 welcome.visible = false;
                 mine_group.visible = false;
@@ -206,7 +238,11 @@ namespace Singularity.SidebarPages {
                 return;
             }
             syncing = true;
-            visible_row.switch_btn.active = client.discoverable;
+            clipboard_row.switch_btn.active = client.account_clipboard;
+            clipboard_row.subtitle = !client.account_clipboard ? null
+                : client.clipboard_synced ? _("Synced") : _("Waiting for the connection");
+            keep_row.current_value = keep_label(client.clipboard_minutes);
+            keep_row.sensitive = client.account_clipboard;
             syncing = false;
             name_row.subtitle = client.device_name;
             string home = Environment.get_home_dir();
@@ -262,7 +298,7 @@ namespace Singularity.SidebarPages {
 
             available_group.clear();
             if (others.size == 0) {
-                var row = new ActionRow(_("Looking for Devices…"), _("Open KDE Connect on the phone, on the same network."));
+                var row = new ActionRow(_("Looking for Devices…"), _("Open KDE Connect, LocalSend or Quick Share on the phone, on the same network."));
                 var spinner = new Spinner();
                 spinner.spinning = true;
                 spinner.valign = Align.CENTER;
@@ -279,7 +315,7 @@ namespace Singularity.SidebarPages {
                     cancel.valign = Align.CENTER;
                     cancel.clicked.connect(() => client.simple.begin("RejectPair", new Variant("(s)", id)));
                     row.add_suffix(cancel);
-                } else if (d.pair_state != "incoming") {
+                } else if (d.pair_state != "incoming" && d.pairable) {
                     var pair = new Button.with_label(_("Pair"));
                     pair.valign = Align.CENTER;
                     pair.add_css_class("suggested-action");

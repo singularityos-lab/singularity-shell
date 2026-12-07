@@ -10,6 +10,20 @@ namespace Singularity {
         private string last_received = "";
         private bool started = false;
 
+        public const string[] FIREWALL_PORTS = { "1714-1765/tcp", "1714-1764/udp", "53317/tcp", "53317/udp" };
+
+        public static void open_firewall() {
+            FirewallManager.get_default().register_app.begin("nearby", _("Nearby"), FIREWALL_PORTS);
+        }
+
+        public static NearbyVisibilityRow visibility_row() {
+            var row = new NearbyVisibilityRow();
+            row.mode_chosen.connect((mode) => {
+                if (mode == "everyone") open_firewall();
+            });
+            return row;
+        }
+
         public static NearbyBridge get_default() {
             if (_instance == null) _instance = new NearbyBridge();
             return _instance;
@@ -40,14 +54,9 @@ namespace Singularity {
             tile.detail_title = _("Nearby");
             tile.toggleable = false;
             tile.clicked.connect(() => {
-                bool on = !client.discoverable;
-                client.set_service_property.begin("Discoverable", new Variant.boolean(on), (o, r) => {
-                    try {
-                        client.set_service_property.end(r);
-                    } catch (Error e) {
-                        warning("nearby: %s", e.message);
-                    }
-                });
+                bool everyone = client.visibility == "everyone";
+                if (!everyone) open_firewall();
+                client.choose_visibility.begin(everyone ? "contacts" : "everyone");
             });
             tile.set_detail_page(() => NearbyTileDetail.build());
             PluginManager.get_default().get_context().add_quick_tile(tile);
@@ -57,7 +66,7 @@ namespace Singularity {
         private void sync_tile() {
             if (tile == null) return;
             var usable = client.usable_devices();
-            tile.active = client.discoverable || usable.size > 0;
+            tile.active = client.visibility == "everyone" || usable.size > 0;
             if (usable.size == 1) {
                 var d = usable[0];
                 tile.subtitle = d.battery >= 0 ? "%s, %d%%".printf(d.name, d.battery) : d.name;
@@ -66,7 +75,7 @@ namespace Singularity {
                 tile.subtitle = ngettext("%d device", "%d devices", usable.size).printf(usable.size);
                 tile.icon_name = "phone-symbolic";
             } else {
-                tile.subtitle = client.discoverable ? _("Visible") : _("Hidden");
+                tile.subtitle = client.visibility_status();
                 tile.icon_name = "phone-symbolic";
             }
         }
@@ -77,14 +86,7 @@ namespace Singularity {
             var client = NearbyClient.get_default();
             var box = new Box(Orientation.VERTICAL, 0);
             var visible_group = new PreferencesGroup(_("Visibility"));
-            var visible_row = new SwitchRow(_("Visible to Nearby Devices"),
-                _("Phones and computers on this network can find this computer and ask to pair."), client.discoverable);
-            bool syncing = false;
-            visible_row.switch_btn.notify["active"].connect(() => {
-                if (syncing) return;
-                client.set_service_property.begin("Discoverable", new Variant.boolean(visible_row.switch_btn.active));
-            });
-            visible_group.add_row(visible_row);
+            visible_group.add_row(NearbyBridge.visibility_row());
             var devices_group = new PreferencesGroup(_("Devices"));
             devices_group.margin_top = 12;
             box.append(devices_group);
@@ -94,9 +96,6 @@ namespace Singularity {
             Gee.HashSet<string> shown = new Gee.HashSet<string>();
             NearbyDetailFill fill = () => {};
             fill = () => {
-                syncing = true;
-                visible_row.switch_btn.active = client.discoverable;
-                syncing = false;
                 devices_group.clear();
                 var paired = new Gee.ArrayList<NearbyDevice>();
                 foreach (var d in client.devices) if (d.paired) paired.add(d);
