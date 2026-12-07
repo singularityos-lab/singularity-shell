@@ -9,6 +9,7 @@ namespace Singularity {
         private GLib.Settings settings;
         private uint pending = 0;
         private bool acted_closed = false;
+        private GenericArray<void*> tucked = new GenericArray<void*>();
 
         public bool foldable {
             get { return fold.foldable; }
@@ -131,9 +132,17 @@ namespace Singularity {
             bool closed = folded();
             string action = close_action();
             if (closed && !has_cover()) action = "suspend";
-            if (screens_disagree()) switch_screens(closed);
             bool newly_closed = closed && !acted_closed;
+            bool newly_open = !closed && acted_closed;
             acted_closed = closed;
+            if (fold.clamshell && newly_closed) tuck_windows();
+            if (screens_disagree()) switch_screens(closed);
+            if (fold.clamshell && newly_open) {
+                Timeout.add(SETTLE_MS, () => {
+                    if (!folded()) untuck_windows();
+                    return Source.REMOVE;
+                });
+            }
             if (!newly_closed) return;
             debug("FoldManager: folded, action %s", action);
             switch (action) {
@@ -146,6 +155,25 @@ namespace Singularity {
                 default:
                     break;
             }
+        }
+
+        private void tuck_windows() {
+            tucked = new GenericArray<void*>();
+            foreach (var win in AppSystem.get_default().get_windows()) {
+                if (win.is_minimized) continue;
+                tucked.add(win.handle);
+                minimize_window(win.handle);
+            }
+            debug("FoldManager: %u windows wait for the inner screen", tucked.length);
+        }
+
+        private void untuck_windows() {
+            var open = new GenericSet<void*>(direct_hash, direct_equal);
+            foreach (var win in AppSystem.get_default().get_windows()) open.add(win.handle);
+            for (uint i = 0; i < tucked.length; i++) {
+                if (open.contains(tucked[i])) unminimize_window(tucked[i]);
+            }
+            tucked = new GenericArray<void*>();
         }
 
         private void switch_screens(bool closed) {
