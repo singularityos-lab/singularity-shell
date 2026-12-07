@@ -93,6 +93,7 @@ namespace Singularity {
 
         private void act() {
             if (!closed || inhibitor == null) return;
+            if (FoldManager.get_default().foldable && !Fold.get_default().convertible) return;
             if (has_external()) {
                 debug("LidManager: lid closed with an external display, action %s", settings.get_string("lid-close-docked-action"));
                 if (settings.get_string("lid-close-docked-action") == "suspend") {

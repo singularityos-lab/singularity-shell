@@ -638,6 +638,8 @@ singularity_core_sources = files(
     'src/core/tablet/tablet_manager.vala',
     'src/components/sidebar/pages/tablet_page.vala',
     'src/core/lid_manager.vala',
+    'src/core/fold_manager.vala',
+    'src/core/orientation_manager.vala',
     'src/core/idle_inhibitors.vala',
     'src/core/idle_manager.vala',
     'src/core/kiosk_mode.vala',

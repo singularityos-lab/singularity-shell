@@ -270,6 +270,19 @@ namespace Singularity {
                             night_mgr.toggle();
                         });
 
+                        var turning = OrientationManager.get_default();
+                        var rotation_tile = new QuickSettingTile(_("Auto-Rotate"),
+                            turning.locked ? "rotation-locked-symbolic" : "rotation-allowed-symbolic", !turning.locked);
+                        rotation_tile.subtitle = turning.locked ? _("Off") : _("On");
+                        rotation_tile.auto_toggle = false;
+                        rotation_tile.clicked.connect(() => turning.locked = !turning.locked);
+                        turning.notify["locked"].connect(() => {
+                            rotation_tile.active = !turning.locked;
+                            rotation_tile.icon_name = turning.locked ? "rotation-locked-symbolic" : "rotation-allowed-symbolic";
+                            rotation_tile.subtitle = turning.locked ? _("Off") : _("On");
+                        });
+                        turning.notify["available"].connect(() => rebuild_quick_tiles());
+
                         bool paper_known = settings.settings_schema.has_key("dink");
                         bool paper_on = paper_known && settings.get_boolean("dink");
                         var paper_tile = new QuickSettingTile(_("D-Ink"), "display-ink-symbolic", paper_on);
@@ -436,6 +449,8 @@ namespace Singularity {
                         add_quick_tile("night-light", make_tile_with_nav(night_tile, "displays"), night_tile);
                         add_quick_tile("dink", make_tile_with_nav(paper_tile, "displays"), paper_tile, () => paper_known);
                         add_quick_tile("airplane-mode", make_tile_with_nav(airplane_tile, "network"), airplane_tile);
+                        add_quick_tile("auto-rotate", make_tile_with_nav(rotation_tile, "displays"), rotation_tile,
+                            () => turning.available);
                         add_quick_tile("keyboard-light", kbd_nav, kbd_tile, () => kbd_mgr.available);
                         add_quick_tile("audio", audio_mute_wrapper, audio_tile);
                         add_quick_tile("power-profile", ppm_wrapper, ppm_tile, () => ppm.available);

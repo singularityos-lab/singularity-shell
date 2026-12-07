@@ -216,6 +216,8 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         Singularity.Calendar.LocalProvider.register_all(cal_manager);
         Singularity.Calendar.WebCalendarProvider.register_all(cal_manager);
         Singularity.LidManager.get_default();
+        Singularity.FoldManager.get_default();
+        Singularity.OrientationManager.get_default();
         Singularity.IdleInhibitors.get_default().start();
         Singularity.IdleManager.get_default().start();
         Singularity.LogindLock.start();

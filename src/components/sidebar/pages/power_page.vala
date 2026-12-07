@@ -340,11 +340,26 @@ namespace Singularity.SidebarPages {
             docked_row.selected.connect((id) => settings.set_string("lid-close-docked-action", id));
             group.add_row(docked_row);
 
-            lid_row.visible = lid.lid_present;
-            docked_row.visible = lid.lid_present;
+            var fold = FoldManager.get_default();
+            bool folds_screens = fold.foldable && !Fold.get_default().convertible;
+            if (folds_screens && fold.has_close_action()) {
+                var fold_options = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
+                string[] fold_ids = { "continue", "lock", "suspend" };
+                string[] fold_names = { _("Keep Apps on the Outer Screen"), _("Lock the Screen"), _("Suspend") };
+                for (int i = 0; i < fold_ids.length; i++) {
+                    fold_options.add(new Singularity.Core.AppSettingOption() { id = fold_ids[i], label = fold_names[i] });
+                }
+                var fold_row = new SelectionRow.with_options(_("When Folded"), fold_options, fold.close_action());
+                fold_row.selected.connect((id) => fold.set_close_action(id));
+                group.add_row(fold_row);
+            }
+
+            bool lid_rows = lid.lid_present && !folds_screens;
+            lid_row.visible = lid_rows;
+            docked_row.visible = lid_rows;
             lid.notify["lid-present"].connect(() => {
-                lid_row.visible = lid.lid_present;
-                docked_row.visible = lid.lid_present;
+                lid_row.visible = lid.lid_present && !folds_screens;
+                docked_row.visible = lid.lid_present && !folds_screens;
             });
             add_group(group);
         }

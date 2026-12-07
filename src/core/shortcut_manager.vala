@@ -721,11 +721,21 @@ namespace Singularity {
                 xml.append_printf("      <disableWhileTyping>%s</disableWhileTyping>\n",
                     settings.get_boolean("touchpad-disable-while-typing") ? "yes" : "no");
             }
-            if (settings.settings_schema.has_key("touchpad-off-with-mouse")) {
+            bool folded_away = FoldManager.get_default().inputs_suspended;
+            if (folded_away) {
+                xml.append("      <sendEventsMode>no</sendEventsMode>\n");
+            } else if (settings.settings_schema.has_key("touchpad-off-with-mouse")) {
                 xml.append_printf("      <sendEventsMode>%s</sendEventsMode>\n",
                     settings.get_boolean("touchpad-off-with-mouse") ? "disabledOnExternalMouse" : "yes");
             }
             xml.append("    </device>\n");
+            if (folded_away) {
+                foreach (string keyboard in FoldManager.builtin_keyboards()) {
+                    xml.append_printf("    <device category=\"%s\">\n", Markup.escape_text(keyboard));
+                    xml.append("      <sendEventsMode>no</sendEventsMode>\n");
+                    xml.append("    </device>\n");
+                }
+            }
             xml.append("  </libinput>\n");
 
             xml.append("  <mouse>\n");
