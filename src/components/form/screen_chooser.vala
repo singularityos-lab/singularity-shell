@@ -53,7 +53,7 @@ namespace Singularity {
             var title = new Label(_("%s Connected").printf(screen_name(screen)));
             title.add_css_class("title-3");
             title.xalign = 0;
-            var subtitle = new Label(_("Choose how this screen behaves. You can change it later in Displays."));
+            var subtitle = new Label(_("Also in Settings, Displays."));
             subtitle.add_css_class("dim-label");
             subtitle.wrap = true;
             subtitle.xalign = 0;

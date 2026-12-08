@@ -236,7 +236,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             var hints = new HashTable<string, Variant>(str_hash, str_equal);
             Singularity.SystemMonitor.get_default().notifications.notify(_("Privacy"), 0, "preferences-system-privacy-symbolic",
                 _("Permission Removed from %s").printf(guard.label(app_id)),
-                _("%s was not used for 30 days. The app will ask again next time.").printf(
+                _("%s was unused for 30 days. It will ask again.").printf(
                     Singularity.SidebarPages.PermissionRows.category_title(category)),
                 {}, hints, -1);
         });

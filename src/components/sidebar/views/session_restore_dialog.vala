@@ -19,12 +19,12 @@ namespace Singularity {
             owned RestoreCallback on_restore
         ) {
             base(app, _("Reopen your windows?"), "view-restore-symbolic",
-                _("Pick which windows from your last session to restore."),
+                null,
                 _("Reopen"), Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
             add_css_class("session-restore-dialog");
             _on_restore = (owned) on_restore;
             has_cancel = false;
-            set_secondary(_("Not now"));
+            set_secondary(_("Not Now"));
 
             var scroller = new ScrolledWindow();
             scroller.hscrollbar_policy = PolicyType.NEVER;

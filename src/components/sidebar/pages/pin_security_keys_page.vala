@@ -25,16 +25,16 @@ namespace Singularity.SidebarPages {
 
         public static string message(string reason) {
             switch (reason) {
-                case "security-key-absent": return _("Plug in the security key.");
-                case "security-key-untouched": return _("The security key was not touched in time.");
-                case "security-key-unknown": return _("This security key does not belong to this account.");
-                case "security-key-pin-required": return _("This security key has its own PIN. Enter it too.");
-                case "security-key-pin-invalid": return _("The PIN of the security key is not correct.");
-                case "security-key-pin-blocked": return _("The PIN of the security key is blocked.");
-                case "security-key-unsupported": return _("This security key cannot keep a secret for the computer.");
-                case "security-key-exists": return _("This security key already belongs to this account.");
-                case "security-key-full": return _("This account already has as many security keys as it can hold.");
-                case "security-key-failed": return _("The security key did not answer.");
+                case "security-key-absent": return _("Insert the security key.");
+                case "security-key-untouched": return _("Security key not touched in time.");
+                case "security-key-unknown": return _("This security key belongs to another account.");
+                case "security-key-pin-required": return _("This security key has a PIN. Enter it too.");
+                case "security-key-pin-invalid": return _("Wrong security key PIN.");
+                case "security-key-pin-blocked": return _("The security key PIN is blocked.");
+                case "security-key-unsupported": return _("This security key does not support the hmac-secret extension.");
+                case "security-key-exists": return _("This security key is already registered.");
+                case "security-key-full": return _("This account has the maximum number of security keys.");
+                case "security-key-failed": return _("The security key did not respond.");
             }
             return reason;
         }
@@ -90,18 +90,18 @@ namespace Singularity.SidebarPages {
 
         public static async Gee.ArrayList<PinSecurityKey> list() throws Error {
             var lines = yield run("keys v1\n");
-            check(lines, _("The security keys could not be read."));
+            check(lines, _("Couldn't read the security keys."));
             return parse(lines);
         }
 
         public static async void add(string pin, string name, string key_pin) throws Error {
             var lines = yield run("add-key v1\n%s\n%s\n%s\n".printf(pin, name, key_pin));
-            check(lines, _("The PIN is not correct, or the security key was not added."));
+            check(lines, _("Wrong PIN, or the security key was not added."));
         }
 
         public static async void remove(string pin, string index) throws Error {
             var lines = yield run("remove-key v1\n%s\n%s\n".printf(pin, index));
-            check(lines, _("The PIN is not correct, or the security key was not removed."));
+            check(lines, _("Wrong PIN, or the security key was not removed."));
         }
     }
 
@@ -116,7 +116,7 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.navigate_to(back));
 
             var pin_group = new PreferencesGroup(_("PIN"),
-                _("With a FIDO2 security key this account opens only when one of its security keys is touched, together with the PIN. Register a spare and keep it apart. The recovery code still opens the account without them."));
+                _("With a FIDO2 security key, unlocking requires the PIN and a touch on one of the account's keys. Register a spare and store it separately. The recovery code still unlocks the account."));
             pin_row = new PasswordRow(_("PIN"));
             pin_group.add_row(pin_row);
             add_group(pin_group);
@@ -170,15 +170,15 @@ namespace Singularity.SidebarPages {
                 return;
             }
             if (name.text.strip() == "") {
-                say(_("Give the security key a name."));
+                say(_("Name the security key."));
                 return;
             }
             busy = true;
-            say(strong ? _("Touch a security key of this account, then touch the new one twice…")
-                       : _("Plug in the security key and touch it when it blinks, up to two times…"));
+            say(strong ? _("Touch a registered security key, then touch the new one twice…")
+                       : _("Insert the security key and touch it when it blinks, up to twice…"));
             try {
                 yield PinKeys.add(pin_row.text, name.text.strip().replace("\n", " "), key_pin.text);
-                say(_("The security key was added."));
+                say(_("Security key added."));
                 yield refresh();
             } catch (Error e) {
                 say(e.message);
@@ -193,10 +193,10 @@ namespace Singularity.SidebarPages {
                 return;
             }
             busy = true;
-            say(_("Touch a security key of this account…"));
+            say(_("Touch a registered security key…"));
             try {
                 yield PinKeys.remove(pin_row.text, index);
-                say(last ? _("The account opens with the PIN alone again.") : _("The security key was removed."));
+                say(last ? _("The PIN alone unlocks the account again.") : _("Security key removed."));
                 yield refresh();
             } catch (Error e) {
                 say(e.message);

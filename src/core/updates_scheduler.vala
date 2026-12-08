@@ -96,14 +96,14 @@ namespace Singularity {
             string body;
             if (provider.state == State.READY) {
                 title = _("Updates Ready to Install");
-                body = _("They are installed the next time you restart. Choose when in Settings.");
+                body = _("They install at the next restart.");
             } else if (provider.available_version != "") {
                 title = _("%s Is Available").printf(provider.available_version);
-                body = _("Download it from Settings when it suits you.");
+                body = _("Download it from Settings.");
             } else {
                 int count = provider.packages.size;
                 title = ngettext("%d Update Available", "%d Updates Available", count).printf(count);
-                body = _("Download them from Settings when it suits you.");
+                body = _("Download them from Settings.");
             }
             string[] actions = { "default", _("Open Settings") };
             uint id = SystemMonitor.get_default().notifications.notify(_("Updates"), 0, "singularity-updates",

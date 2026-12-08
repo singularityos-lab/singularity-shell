@@ -80,11 +80,6 @@ namespace Singularity {
             where.add_css_class("car-card-title");
             where.xalign = 0;
             _idle.append(where);
-            var hint = new Label(_("Ask for a place or open Maps to start a route."));
-            hint.add_css_class("car-card-subtitle");
-            hint.xalign = 0;
-            hint.wrap = true;
-            _idle.append(hint);
             var maps = new Button.with_label(_("Open Maps"));
             maps.add_css_class("suggested-action");
             maps.add_css_class("car-pill");

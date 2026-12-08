@@ -23,12 +23,12 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => leave.begin());
 
             accounts_group = new PreferencesGroup(_("Accounts"),
-                _("Open an account with its PIN or recovery code to copy its files to the Rescued folder in your home or to read the logs of this computer."));
+                _("Unlock an account with its PIN or recovery code to copy its files to Rescued in your home, or read this computer's logs."));
             accounts_group.visible = false;
             add_group(accounts_group);
 
             startup_group = new PreferencesGroup(_("Startup"),
-                _("Sinty OS is reinstalled from the copy on your Key. The files of every account stay where they are."));
+                _("Reinstalls Sinty OS from your Key. Account files stay."));
             startup_group.visible = false;
             add_group(startup_group);
 
@@ -81,7 +81,7 @@ namespace Singularity.SidebarPages {
                 return;
             }
             if (homes.size == 0) {
-                accounts_group.add_row(new ActionRow(problem != "" ? problem : _("No accounts were found on this computer."), "", "dialog-warning-symbolic"));
+                accounts_group.add_row(new ActionRow(problem != "" ? problem : _("No accounts on this computer."), "", "dialog-warning-symbolic"));
             }
             foreach (var h in homes) {
                 if (h.open) add_open(h);
@@ -156,20 +156,20 @@ namespace Singularity.SidebarPages {
         }
 
         private void build_startup() {
-            var repair = new ActionRow(_("Repair Startup"), _("Puts back the boot files of this computer."), "system-reboot-symbolic");
+            var repair = new ActionRow(_("Repair Startup"), _("Restores the boot files."), "system-reboot-symbolic");
             var repair_btn = row_button(_("Repair"), false);
             repair_btn.clicked.connect(() => run.begin("/repair-loader", "{}"));
             repair.add_suffix(repair_btn);
             startup_group.add_row(repair);
 
-            var again = new ActionRow(_("Reinstall Sinty OS"), _("From your Key, keeping the files."), "system-software-install-symbolic");
+            var again = new ActionRow(_("Reinstall Sinty OS"), _("From your Key, files stay."), "system-software-install-symbolic");
             reinstall = row_button(_("Reinstall"), false);
             reinstall.add_css_class("destructive-action");
             reinstall.clicked.connect(() => {
                 if (!confirm_reinstall) {
                     confirm_reinstall = true;
                     reinstall.label = _("Reinstall Now");
-                    say(_("Sinty OS on this computer is replaced with the version on your Key. Press again to go on."));
+                    say(_("Replaces Sinty OS with the version on your Key. Press again to continue."));
                     return;
                 }
                 confirm_reinstall = false;
@@ -185,7 +185,7 @@ namespace Singularity.SidebarPages {
             if (poll != 0) return;
             try {
                 if (!(yield rescue.start(path, body))) {
-                    say(_("Something else is still running on this drive."));
+                    say(_("Another process is using this drive."));
                     return;
                 }
             } catch (Error e) {

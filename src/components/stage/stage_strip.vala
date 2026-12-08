@@ -65,7 +65,7 @@ namespace Singularity {
             _current = new Box(Orientation.HORIZONTAL, 6);
             _current.add_css_class("stage-current");
             _current.height_request = CURRENT_HEIGHT;
-            _current.tooltip_text = _("Drop a window here to add it to the stage");
+            _current.tooltip_text = "";
             add_drop(_current, () => model.active != null ? model.active.id : 0, false);
             _column.append(_current);
 

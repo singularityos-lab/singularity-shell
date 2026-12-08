@@ -74,7 +74,7 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = "singularity-input-methods";
                 missing.title = _("Input Method Not Running");
-                missing.description = _("Its options appear here once the Sinty input service is running.");
+                missing.description = _("Requires the Sinty input service.");
                 add_widget(missing);
                 return;
             }
@@ -99,7 +99,7 @@ namespace Singularity.SidebarPages {
                 string[] labels = {};
                 foreach (string id in m.conversions) labels += conversion_label(id);
                 var conversion = new SelectionRow.with_options(_("Write In"), input_options(m.conversions, labels), m.conversion);
-                conversion.subtitle = _("Characters are converted as you type");
+                conversion.subtitle = "";
                 conversion.selected.connect((id) => set_option("conversion", new Variant.string(id)));
                 characters.add_row(conversion);
                 rows++;
@@ -108,7 +108,7 @@ namespace Singularity.SidebarPages {
                 string[] labels = {};
                 foreach (string id in m.dictionaries) labels += titles.has_key(id) ? titles[id] : id;
                 var dictionary = new SelectionRow.with_options(_("Dictionary"), input_options(m.dictionaries, labels), m.dictionary);
-                dictionary.subtitle = _("Which codes produce which characters");
+                dictionary.subtitle = "";
                 dictionary.selected.connect((id) => set_option("dictionary", new Variant.string(id)));
                 characters.add_row(dictionary);
                 rows++;
@@ -124,9 +124,9 @@ namespace Singularity.SidebarPages {
 
             if (m.configurable) {
                 var learning = new PreferencesGroup(_("Learning"),
-                    _("What is learned stays on this computer."));
+                    _("Stays on this computer."));
                 var learn = new SwitchRow(_("Learn From What You Type"),
-                    _("New phrases and the candidates you pick often come first"));
+                    _("Frequent phrases and candidates come first"));
                 learn.switch_btn.active = m.learn;
                 learn.switch_btn.notify["active"].connect(() => set_option("learn", new Variant.boolean(learn.switch_btn.active)));
                 learning.add_row(learn);
@@ -141,7 +141,7 @@ namespace Singularity.SidebarPages {
 
             if (info.name.has_prefix("table-")) {
                 var mine = new PreferencesGroup();
-                var remove = new ActionRow(_("Remove This Table"), _("Deletes the table you imported"));
+                var remove = new ActionRow(_("Remove This Table"), "");
                 var button = row_button(_("Remove"), false);
                 button.add_css_class("destructive-action");
                 button.clicked.connect(() => remove.confirmation_requested(_("Remove"), _("Cancel"),
@@ -201,18 +201,18 @@ namespace Singularity.SidebarPages {
             add_group(add);
 
             var copy = new PreferencesGroup(_("Keep a Copy"),
-                _("Move what %s has learned to another computer.").printf(info.label));
-            var export_row = new ActionRow(_("Export"), _("Save the phrases to a file"));
+                _("Transfer what %s learned to another computer.").printf(info.label));
+            var export_row = new ActionRow(_("Export"), "");
             var export_button = row_button(_("Export…"), false);
             export_button.clicked.connect(() => export_phrases());
             export_row.add_suffix(export_button);
             copy.add_row(export_row);
-            var import_row = new ActionRow(_("Import"), _("Add phrases from an exported file"));
+            var import_row = new ActionRow(_("Import"), "");
             var import_button = row_button(_("Import…"), false);
             import_button.clicked.connect(() => import_phrases());
             import_row.add_suffix(import_button);
             copy.add_row(import_row);
-            var forget = new ActionRow(_("Forget Everything"), _("Removes every learned phrase and frequency"));
+            var forget = new ActionRow(_("Forget Everything"), _("Deletes every learned phrase and frequency"));
             var forget_button = row_button(_("Forget"), false);
             forget_button.add_css_class("destructive-action");
             forget_button.clicked.connect(() => forget.confirmation_requested(_("Forget"), _("Cancel"),
@@ -236,7 +236,7 @@ namespace Singularity.SidebarPages {
             list.clear();
             if (phrases.size == 0) {
                 list.add_row(new ActionRow(_("Nothing Learned Yet"),
-                    _("Phrases you type and pick appear here."), "input-keyboard-symbolic"));
+                    "", "input-keyboard-symbolic"));
                 return;
             }
             phrases.sort((a, b) => b.weight - a.weight);
@@ -351,7 +351,7 @@ namespace Singularity.SidebarPages {
             add_widget(error);
 
             var table = new PreferencesGroup(_("Table"),
-                _("A table maps what you type to characters or phrases: Wubi, Cangjie and similar methods. Rime and fcitx tables work too."));
+                _("Maps keys to characters or phrases: Wubi, Cangjie and similar. Rime and fcitx tables work too."));
             file_row = new ActionRow(_("File"), _("No file chosen"));
             var choose = row_button(_("Choose…"), false);
             choose.clicked.connect(choose_file);
@@ -369,7 +369,7 @@ namespace Singularity.SidebarPages {
             add_group(table);
 
             var rights = new PreferencesGroup(_("Where It Comes From"),
-                _("Only tables you made, or whose license allows copying, can be imported."));
+                _("Only your own tables, or tables whose license allows copying."));
             var licenses = new SelectionRow.with_options(_("License"), input_options(
                 { "LicenseRef-own", "LicenseRef-public-domain", "CC0-1.0", "MIT", "BSD-3-Clause", "Apache-2.0",
                   "CC-BY-4.0", "CC-BY-SA-4.0", "GPL-2.0-or-later", "GPL-3.0-or-later", "LGPL-2.1-or-later", "LGPL-3.0-or-later" },

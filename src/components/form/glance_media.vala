@@ -85,11 +85,6 @@ namespace Singularity {
             nothing.add_css_class("glance-title");
             nothing.xalign = 0;
             _empty.append(nothing);
-            var hint = new Label(_("Music, podcasts and radio show up here."));
-            hint.add_css_class("glance-subtitle");
-            hint.xalign = 0;
-            hint.wrap = true;
-            _empty.append(hint);
             append(_empty);
 
             if (!full) {

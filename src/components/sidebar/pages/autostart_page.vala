@@ -15,10 +15,10 @@ namespace Singularity.SidebarPages {
             autostart = new AutostartManager();
 
             var add_grp = new PreferencesGroup(_("Autostart Apps"),
-                _("Programs added here start automatically when you log in."));
+                _("These start when you log in."));
 
             app_row = new SearchableExpanderRow(_("Add Application"),
-                _("Choose an installed app to start at login"), "list-add-symbolic");
+                "", "list-add-symbolic");
             app_row.search_entry.placeholder_text = _("Search applications");
             app_row.search_entry.search_changed.connect((entry) => {
                 populate_app_list(entry.text);
@@ -55,8 +55,8 @@ namespace Singularity.SidebarPages {
             entries_group.clear();
             var entries = autostart.visible_entries();
             if (entries.size == 0) {
-                var empty = new ActionRow(_("No startup applications"),
-                    _("Add an app or command above"), null);
+                var empty = new ActionRow(_("No Startup Applications"),
+                    "", null);
                 empty.activatable = false;
                 empty.sensitive = false;
                 entries_group.add_row(empty);

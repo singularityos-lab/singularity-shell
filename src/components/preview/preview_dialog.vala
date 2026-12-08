@@ -339,7 +339,7 @@ namespace Singularity {
             var icon = new Image.from_icon_name("dialog-warning");
             icon.pixel_size = 96;
             page.append(icon);
-            var label = new Label(_("This file cannot be previewed"));
+            var label = new Label(_("No preview for this file"));
             label.add_css_class("title-3");
             page.append(label);
             var detail = new Label(message);

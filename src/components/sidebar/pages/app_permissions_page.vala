@@ -82,7 +82,7 @@ namespace Singularity.SidebarPages {
             this.app = app;
             back_btn.visible = true;
             groups = new PreferencesGroup(app.display_name,
-                _("The app runs in a %s sandbox. These are the rest of its limits.").printf(backend.label));
+                _("Other limits of the app's %s sandbox.").printf(backend.label));
             add_group(groups);
             reload.begin();
         }
@@ -154,7 +154,7 @@ namespace Singularity.SidebarPages {
             add_group(rows_group);
             if (group == Sandbox.Group.NETWORK && backend.limits_domains) {
                 domains_group = new PreferencesGroup(_("Allowed Servers"),
-                    _("Limit the app to these servers and their subdomains. With none listed, the app can reach any server. The change applies the next time the app starts."));
+                    _("The app reaches only these servers and their subdomains. Empty allows any server. Applies at the next app start."));
                 add_group(domains_group);
                 reload_domains.begin();
             }
@@ -218,14 +218,14 @@ namespace Singularity.SidebarPages {
         private string description() {
             switch (group) {
                 case Sandbox.Group.FILES:
-                    return _("Folders the app can open without asking. Files you pick in the file chooser are always allowed.");
+                    return _("Folders the app opens without asking. Files picked in the file chooser are always allowed.");
                 case Sandbox.Group.SESSION_BUS:
                 case Sandbox.Group.SYSTEM_BUS:
-                    return _("Services the app can reach directly. Turning one off can break features that use it.");
+                    return _("Turning one off can break features that use it.");
                 case Sandbox.Group.ENVIRONMENT:
-                    return _("Variables set inside the sandbox.");
+                    return "";
                 default:
-                    return _("Turn off what the app should not reach. A reset returns to what the app asked for.");
+                    return _("Reset restores what the app requested.");
             }
         }
 

@@ -22,7 +22,7 @@ namespace Singularity.SidebarPages {
             empty = new StatusPage();
             empty.icon_name = "singularity-screen-time";
             empty.title = _("No Screen Time Yet");
-            empty.description = _("Time spent in each app is recorded on this computer and shown here.");
+            empty.description = _("Recorded on this computer only.");
             empty.compact = true;
             add_widget(empty);
 
@@ -30,7 +30,7 @@ namespace Singularity.SidebarPages {
             screen_time.app_limit = 4;
             add_widget(screen_time);
 
-            limits_group = new PreferencesGroup(_("Your Limits"), _("Set by an administrator of this computer."));
+            limits_group = new PreferencesGroup(_("Your Limits"), _("Set by an administrator."));
             limit_row = new ActionRow(_("Daily Limit"), "", "preferences-system-time-symbolic");
             limits_group.add_row(limit_row);
             bedtime_row = new ActionRow(_("Bedtime"), "", "weather-clear-night-symbolic");
@@ -42,7 +42,7 @@ namespace Singularity.SidebarPages {
             if (settings.settings_schema.has_key("break-reminder-enabled")) {
                 var breaks = new PreferencesGroup(_("Breaks"));
                 var remind = new SwitchRow(_("Remind Me to Take Breaks"),
-                    _("A five-minute pause starts a new period of use"),
+                    _("A five-minute pause resets the timer"),
                     settings.get_boolean("break-reminder-enabled"));
                 settings.bind("break-reminder-enabled", remind.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 breaks.add_row(remind);
@@ -60,11 +60,11 @@ namespace Singularity.SidebarPages {
             }
 
             var record_group = new PreferencesGroup(_("Recording"));
-            var record_row = new SwitchRow(_("Record Screen Time"), _("Only on this computer, never sent anywhere"),
+            var record_row = new SwitchRow(_("Record Screen Time"), _("Stays on this computer"),
                 settings.get_boolean("screen-time-enabled"));
             settings.bind("screen-time-enabled", record_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             record_group.add_row(record_row);
-            var clear_row = new ActionRow(_("Clear History"), _("Delete the recorded screen time of this account"), "user-trash-symbolic");
+            var clear_row = new ActionRow(_("Clear History"), "", "user-trash-symbolic");
             clear_row.activatable = true;
             clear_row.activated.connect(() => {
                 clear_row.confirmation_requested(_("Clear"), _("Cancel"), ConfirmationSuggestedAction.CANCEL);

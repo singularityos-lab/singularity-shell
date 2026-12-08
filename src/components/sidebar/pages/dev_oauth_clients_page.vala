@@ -53,15 +53,15 @@ namespace Singularity.SidebarPages {
                 case "distribution": return _("Distribution file %s").printf (p.client_path);
                 case "system": return _("System file %s").printf (p.client_path);
                 case "user": return _("Your override in %s").printf (p.client_path);
-                default: return _("No client configured; browser sign-in is unavailable");
+                default: return _("No client configured, browser sign-in unavailable");
             }
         }
 
         private PreferencesGroup build_group (ProviderInfo p) {
             bool google = p.id == "google";
             var group = new PreferencesGroup (p.name, google
-                ? _("Desktop app client with a secret. The override is stored for your user only and wins over every other source.")
-                : _("Public client without a secret. The override is stored for your user only and wins over every other source."));
+                ? _("Desktop app client with a secret. The override applies to your user only and takes precedence over every other source.")
+                : _("Public client without a secret. The override applies to your user only and takes precedence over every other source."));
             var source = new ActionRow (_("Active Source"), describe_source (p), p.icon_name + "-symbolic");
             group.add_row (source);
             var active = new ActionRow (_("Active Client ID"), p.client_id != "" ? p.client_id : _("None"), null);
@@ -80,7 +80,7 @@ namespace Singularity.SidebarPages {
             }
 
             var actions = new ActionRow (_("Override"), p.client_source == "user"
-                ? _("Remove it to go back to the system client") : _("Save to use this client for your user"), null);
+                ? _("Remove to restore the system client") : "", null);
             var status = new Label ("");
             status.add_css_class ("dim-label");
             status.wrap = true;

@@ -20,9 +20,9 @@ namespace Singularity.SidebarPages {
             guard.start();
 
             var options = new PreferencesGroup(null,
-                _("When apps used the camera, the microphone or your location, kept for %d days on this device only.").printf(DAYS));
+                _("Camera, microphone and location use, kept for %d days on this device only.").printf(DAYS));
             var revoke = new SwitchRow(_("Remove Unused Permissions"),
-                _("Take back camera, microphone and location from apps not used for 30 days"), guard.auto_revoke);
+                _("Revokes camera, microphone and location from apps unused for 30 days"), guard.auto_revoke);
             revoke.switch_btn.notify["active"].connect(() => guard.choose_auto_revoke(revoke.switch_btn.active));
             options.add_row(revoke);
             var clear = new ActionRow(_("Clear the Log"), null, "edit-clear-all-symbolic");
@@ -46,7 +46,7 @@ namespace Singularity.SidebarPages {
             if (entries.size == 0) {
                 empty_group = new PreferencesGroup(null);
                 empty_group.add_row(new ActionRow(_("Nothing Yet"),
-                    _("Apps that use the camera, the microphone or your location show up here."),
+                    "",
                     "preferences-system-privacy-symbolic"));
                 add_group(empty_group);
                 return;
@@ -80,7 +80,7 @@ namespace Singularity.SidebarPages {
             string subtitle;
             switch (e.kind) {
                 case "unused":
-                    subtitle = _("%s taken back at %s, not used for 30 days").printf(what, time);
+                    subtitle = _("%s revoked at %s, unused for 30 days").printf(what, time);
                     break;
                 case "expired":
                     subtitle = _("%s permission ended at %s").printf(what, time);

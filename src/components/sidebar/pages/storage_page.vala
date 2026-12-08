@@ -26,7 +26,7 @@ namespace Singularity.SidebarPages {
             computer.add_row(space_row);
             add_group(computer);
             drives_group = new PreferencesGroup(_("USB Drives"),
-                _("Sinty OS keeps an eye on the USB drives you use and warns you when one starts to wear out."));
+                _("Sinty OS tracks the wear of your USB drives and warns before they fail."));
             add_group(drives_group);
             update_space();
             health_id = DriveHealthMonitor.get_default().changed.connect(() => refresh.begin());
@@ -53,7 +53,7 @@ namespace Singularity.SidebarPages {
                 string text = _("%s free of %s").printf(format_size(free), format_size(size));
                 space_warning.visible = size > 0 && free * 100 < size * LOW_PERCENT;
                 if (space_warning.visible)
-                    text = _("%s. Less than %d%% is free: the disk slows down and updates may not fit. Remove files you no longer need.")
+                    text = _("%s. Under %d%% free: the disk slows down and updates may not fit.")
                         .printf(text, LOW_PERCENT);
                 space_row.subtitle = text;
             } catch (Error e) {
@@ -80,7 +80,7 @@ namespace Singularity.SidebarPages {
             var list = yield DriveHealth.all();
             drives_group.clear();
             if (list.size == 0) {
-                var empty = new ActionRow(_("No USB drives yet"), _("Drives you connect appear here with their condition."),
+                var empty = new ActionRow(_("No USB drives yet"), "",
                     "drive-removable-media-symbolic");
                 drives_group.add_row(empty);
                 return;
@@ -151,7 +151,7 @@ namespace Singularity.SidebarPages {
             var mount = DriveHealthAlerts.mount_for(health.device);
             if (mount != null) {
                 var actions = new PreferencesGroup();
-                var row = new ActionRow(_("Files on This Drive"), _("Copy them to this computer before the drive gets worse."));
+                var row = new ActionRow(_("Files on This Drive"), _("Copy them before the drive degrades further."));
                 var copy = row_button(_("Copy Files…"), health.troubled);
                 copy.clicked.connect(() => {
                     try {

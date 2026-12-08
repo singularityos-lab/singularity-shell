@@ -158,7 +158,7 @@ namespace Singularity {
             string r = info.hdr_reason;
             if (r.contains("renderer")) return _("The graphics driver cannot show HDR");
             if (r != "") return _("This display does not support HDR");
-            return _("HDR is not available");
+            return _("HDR is unavailable");
         }
     }
 }

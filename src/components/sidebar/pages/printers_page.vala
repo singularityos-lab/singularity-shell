@@ -91,14 +91,14 @@ namespace Singularity.SidebarPages {
                     : _("Only administrators can change printers.");
             }
             if (e is Print.PrintError.UNREACHABLE)
-                return _("The print service does not answer. Check that it is running, then try again.");
+                return _("The print service does not respond. Check that it is running and try again.");
             return e.message;
         }
 
         public static string error_title(Error e) {
             if (e is Print.PrintError.NOT_AUTHORIZED) return _("Not Allowed");
             if (e is Print.PrintError.UNREACHABLE) return _("Print Service Unavailable");
-            return _("Something Went Wrong");
+            return _("Printer Error");
         }
 
         public static async void fill_markers(Print.Printer printer) {
@@ -232,7 +232,7 @@ namespace Singularity.SidebarPages {
             add_box.append(new Label(_("Add Printer…")));
             add_btn.child = add_box;
             add_btn.valign = Align.CENTER;
-            add_btn.tooltip_text = _("Add a printer from your network or by its address");
+            add_btn.tooltip_text = _("Add Printer");
             add_btn.visible = can_add();
             add_btn.clicked.connect(() => open_add(false));
             header.append(add_btn);
@@ -260,19 +260,19 @@ namespace Singularity.SidebarPages {
             welcome.compact = true;
             welcome.is_state = true;
             welcome.app_icon_name = "dev.sinty.Printers";
-            welcome.title = _("No Printers Yet");
-            welcome.subtitle = _("Add a printer to print from every app. Modern printers work without installing drivers.");
+            welcome.title = _("No Printers");
+            welcome.subtitle = _("Modern printers need no driver.");
             if (backend.can(Print.BackendFeature.ADD_DISCOVERED))
                 welcome.add_action("printer-network", _("Add a Nearby Printer"),
-                    _("Printers on your network or connected by cable"), () => open_add(false));
+                    _("Network or cable"), () => open_add(false));
             if (backend.can(Print.BackendFeature.ADD_URI))
                 welcome.add_action("printer", _("Add by Address"),
-                    _("Enter the address or host name of a network printer"), () => open_add(true));
+                    "", () => open_add(true));
             welcome.visible = false;
             add_widget(welcome);
 
             printers_group = new PreferencesGroup(_("Your Printers"),
-                _("Select a printer to see its supplies, waiting documents and options."));
+                "");
             printers_group.visible = false;
             add_group(printers_group);
 

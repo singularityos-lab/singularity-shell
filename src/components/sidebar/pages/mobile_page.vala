@@ -65,7 +65,7 @@ namespace Singularity.SidebarPages {
                 reply = yield mobile.run(command, args);
                 report(done);
             } catch (Error e) {
-                report(_("That did not work"), ModemError.describe(e));
+                report(_("Failed"), ModemError.describe(e));
             }
             if (busy != null) busy.sensitive = true;
             sync();
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
             new_pin_row.entry_activated.connect(() => unblock());
             pin_group.add_row(new_pin_row);
             unblock_row = action_row(pin_group, _("Unblock SIM"),
-                _("Too many wrong PUKs disable the SIM for good"), "dialog-password-symbolic");
+                _("Too many wrong PUKs disable the SIM permanently"), "dialog-password-symbolic");
             unblock_row.activated.connect(() => unblock());
             current_pin_row = new PasswordRow(_("Current SIM PIN"));
             pin_group.add_row(current_pin_row);
@@ -138,31 +138,31 @@ namespace Singularity.SidebarPages {
             add_group(pin_group);
 
             var sims = new PreferencesGroup(_("SIMs"));
-            link_row(sims, _("eSIM"), _("Add, switch, rename and delete"), "media-flash-symbolic", EsimPage.PAGE);
-            var use_esim = action_row(sims, _("Use the eSIM"), _("Moves the line to the built-in chip"), "media-flash-symbolic");
+            link_row(sims, _("eSIM"), "", "media-flash-symbolic", EsimPage.PAGE);
+            var use_esim = action_row(sims, _("Use the eSIM"), "", "media-flash-symbolic");
             use_esim.activated.connect(() => apply.begin(MobileCommand.SELECT_SLOT,
-                new Variant("(u)", MobileNetwork.ESIM_SLOT), _("Switching to the eSIM, the modem is restarting"), use_esim));
-            var use_sim = action_row(sims, _("Use the SIM Card"), _("Moves the line to the card tray"), "media-flash-symbolic");
+                new Variant("(u)", MobileNetwork.ESIM_SLOT), _("Switching to the eSIM, modem restarting"), use_esim));
+            var use_sim = action_row(sims, _("Use the SIM Card"), "", "media-flash-symbolic");
             use_sim.activated.connect(() => apply.begin(MobileCommand.SELECT_SLOT,
-                new Variant("(u)", MobileNetwork.SIM_SLOT), _("Switching to the SIM card, the modem is restarting"), use_sim));
+                new Variant("(u)", MobileNetwork.SIM_SLOT), _("Switching to the SIM card, modem restarting"), use_sim));
             add_group(sims);
 
             var choice = new PreferencesGroup(_("Carrier Selection"));
             var automatic = action_row(choice, _("Choose Automatically"), null, "emblem-ok-symbolic");
             automatic.activated.connect(() => apply.begin(MobileCommand.SELECT_NETWORK,
                 new Variant("(s)", ""), _("The modem chooses the network"), automatic));
-            var search = action_row(choice, _("Search Networks"), _("Can take up to three minutes"), "system-search-symbolic");
+            var search = action_row(choice, _("Search Networks"), _("Up to three minutes"), "system-search-symbolic");
             search.activated.connect(() => search_networks.begin(search));
             add_group(choice);
             operators_box = new Box(Orientation.VERTICAL, 0);
             add_widget(operators_box);
 
             var data = new PreferencesGroup(_("Mobile Data"));
-            data_row = new SwitchRow(_("Mobile Data"), _("Internet away from Wi-Fi"));
+            data_row = new SwitchRow(_("Mobile Data"), "");
             data.add_row(data_row);
             roaming_row = new SwitchRow(_("Data Roaming"), _("Your carrier may charge for data abroad"));
             data.add_row(roaming_row);
-            lte_row = new SwitchRow(_("4G Only"), _("No signal where there is no 4G"));
+            lte_row = new SwitchRow(_("4G Only"), _("No signal without 4G coverage"));
             data.add_row(lte_row);
             usage_row = new ActionRow(_("Used This Month"), null);
             data.add_row(usage_row);
@@ -176,7 +176,7 @@ namespace Singularity.SidebarPages {
             var device = new PreferencesGroup(_("Identifiers and Help"));
             var imei_row = action_row(device, _("IMEI"), _("Tap to show"), "phone-symbolic");
             imei_row.activated.connect(() => show_imei.begin(imei_row));
-            link_row(device, _("Modem Recovery"), _("Restart, lines, requests and diagnostics"), "view-refresh-symbolic", ModemPage.PAGE);
+            link_row(device, _("Modem Recovery"), "", "view-refresh-symbolic", ModemPage.PAGE);
             add_group(device);
 
             bind_switch(radio_row, MobileCommand.SET_RADIO);
@@ -200,7 +200,7 @@ namespace Singularity.SidebarPages {
                 show_operators(yield mobile.search_operators());
                 report(_("Search finished"));
             } catch (Error e) {
-                report(_("The search did not work"), ModemError.describe(e));
+                report(_("Search failed"), ModemError.describe(e));
             }
             row.sensitive = true;
         }
@@ -278,7 +278,7 @@ namespace Singularity.SidebarPages {
             signal_row.visible = network != "";
             signal_row.subtitle = "%s, %u%%".printf(network, mobile.signal_quality);
             calls_row.visible = mobile.has_voice;
-            calls_row.subtitle = mobile.calls_ready ? _("Ready") : _("Not ready, emergency calls only");
+            calls_row.subtitle = mobile.calls_ready ? _("Ready") : _("Emergency calls only");
             radio_row.active = mobile.available && mobile.state != 3;
             radio_row.sensitive = mobile.available;
             data_row.active = mobile.data_enabled;
@@ -313,7 +313,7 @@ namespace Singularity.SidebarPages {
             add_widget(profiles_box);
 
             var add = new PreferencesGroup(_("Add an eSIM"),
-                _("Scan the carrier's QR code with Camera and paste it here, or type the activation code. Adding needs Wi-Fi."));
+                _("Paste the code from the carrier's QR code, scanned with Camera, or type it. Requires Wi-Fi."));
             code_row = new EntryRow(_("Activation Code"));
             code_row.placeholder_text = "LPA:1$";
             add.add_row(code_row);
@@ -321,14 +321,14 @@ namespace Singularity.SidebarPages {
             add.add_row(confirmation_row);
             var paste_row = action_row(add, _("Paste Code"), null, "edit-paste-symbolic");
             paste_row.activated.connect(() => paste.begin());
-            var install_row = action_row(add, _("Download eSIM"), _("Can take a few minutes"), "list-add-symbolic");
+            var install_row = action_row(add, _("Download eSIM"), _("Takes a few minutes"), "list-add-symbolic");
             install_row.activated.connect(() => install.begin(install_row));
             add_group(add);
 
             var chip = new PreferencesGroup(_("eSIM Chip"));
             var eid_row = action_row(chip, _("EID"), _("Tap to show"), "media-flash-symbolic");
             eid_row.activated.connect(() => show_eid.begin(eid_row));
-            var notify_row = action_row(chip, _("Send Pending Notices"), _("Tells the carrier about added or deleted eSIMs"), "send-to-symbolic");
+            var notify_row = action_row(chip, _("Send Pending Notices"), _("Notifies the carrier of added or deleted eSIMs"), "send-to-symbolic");
             notify_row.activated.connect(() => apply.begin(MobileCommand.SEND_NOTIFICATIONS, null, _("Notices sent"), notify_row));
             var reload_row = action_row(chip, _("Read the Chip Again"), null, "view-refresh-symbolic");
             reload_row.activated.connect(() => reload.begin());
@@ -386,7 +386,7 @@ namespace Singularity.SidebarPages {
             try {
                 profiles = yield mobile.list_profiles();
             } catch (Error e) {
-                report(_("The eSIMs could not be read"), ModemError.describe(e));
+                report(_("Couldn't read the eSIMs"), ModemError.describe(e));
                 return;
             }
             show_profiles();
@@ -409,7 +409,7 @@ namespace Singularity.SidebarPages {
             var use_row = new SwitchRow(_("Use This eSIM"), profile.name, profile.enabled);
             use_row.switch_btn.notify["active"].connect(() => change.begin(
                 use_row.active ? MobileCommand.ENABLE_PROFILE : MobileCommand.DISABLE_PROFILE,
-                new Variant("(s)", iccid), _("Saved. The modem is reloading."), use_row));
+                new Variant("(s)", iccid), _("Saved, modem reloading"), use_row));
             group.add_row(use_row);
             var name_row = new EntryRow(_("Name"));
             name_row.text = profile.nickname;
@@ -418,7 +418,7 @@ namespace Singularity.SidebarPages {
                 new Variant("(ss)", iccid, name_row.text.strip()), _("Renamed"), name_row));
             group.add_row(name_row);
             var delete_row = new ConfirmRow(_("Delete eSIM"),
-                profile.enabled ? _("Turn it off first") : _("It cannot be undone and may need a new code from the carrier"),
+                profile.enabled ? _("Turn it off first") : _("Permanent. Reinstalling may need a new code from the carrier."),
                 "user-trash-symbolic");
             delete_row.sensitive = !profile.enabled;
             delete_row.confirm_label = _("Delete");
@@ -449,9 +449,9 @@ namespace Singularity.SidebarPages {
             add_group(status);
 
             var restart = new PreferencesGroup(_("Restart"));
-            command_row(restart, _("Restart Modem"), _("Powers the modem off and on and clears the failed start lock"),
+            command_row(restart, _("Restart Modem"), _("Power cycles the modem and clears the failed start lock"),
                 MobileCommand.RESTART_MODEM, null, _("Modem restarted"));
-            command_row(restart, _("Restart Modem Service"), _("Reads the SIM and registers again"),
+            command_row(restart, _("Restart Modem Service"), _("Rereads the SIM and registers again"),
                 MobileCommand.RESTART_SERVICE, null, _("Service restarting"));
             command_row(restart, _("Radio Off"), null,
                 MobileCommand.SET_RADIO, new Variant("(b)", false), _("Radio is off"));
@@ -461,9 +461,9 @@ namespace Singularity.SidebarPages {
 
             var slots = new PreferencesGroup(_("SIM Line"));
             command_row(slots, _("Map the Line to the eSIM"), null,
-                MobileCommand.SELECT_SLOT, new Variant("(u)", MobileNetwork.ESIM_SLOT), _("Switching to the eSIM, the modem is restarting"));
+                MobileCommand.SELECT_SLOT, new Variant("(u)", MobileNetwork.ESIM_SLOT), _("Switching to the eSIM, modem restarting"));
             command_row(slots, _("Map the Line to the Card Tray"), null,
-                MobileCommand.SELECT_SLOT, new Variant("(u)", MobileNetwork.SIM_SLOT), _("Switching to the SIM card, the modem is restarting"));
+                MobileCommand.SELECT_SLOT, new Variant("(u)", MobileNetwork.SIM_SLOT), _("Switching to the SIM card, modem restarting"));
             command_row(slots, _("Send eSIM Notices"), null,
                 MobileCommand.SEND_NOTIFICATIONS, null, _("Notices sent"));
             command_row(slots, _("Both Lines on Standby"), null,
@@ -477,7 +477,7 @@ namespace Singularity.SidebarPages {
             add_group(slots);
 
             var request = new PreferencesGroup(_("Modem Request"),
-                _("Sends one message to the modem as it is written and shows the raw answer."));
+                _("Sends one raw message to the modem and shows the raw reply."));
             line_row = new EntryRow(_("Line"));
             line_row.placeholder_text = "1";
             line_row.input_purpose = InputPurpose.DIGITS;
@@ -492,7 +492,7 @@ namespace Singularity.SidebarPages {
             send_row.activated.connect(() => send_request.begin(send_row));
             add_group(request);
 
-            var logs = new PreferencesGroup(_("Diagnostics"), _("Numbers, addresses and identifiers are hidden."));
+            var logs = new PreferencesGroup(_("Diagnostics"), _("Numbers, addresses and identifiers are redacted."));
             var copy_row = action_row(logs, _("Copy Logs"), null, "edit-copy-symbolic");
             copy_row.activated.connect(() => copy_logs.begin(copy_row));
             var save_row = action_row(logs, _("Save Logs to Documents"), null, "document-save-symbolic");
@@ -552,14 +552,14 @@ namespace Singularity.SidebarPages {
             var payload = new VariantBuilder(VariantType.BYTESTRING);
             foreach (uint8 b in data) payload.add("y", b);
             var args = new Variant("(uqay)", (uint) line - 1, (uint16) (code[0] << 8 | code[1]), payload);
-            var reply = yield apply(MobileCommand.MODEM_REQUEST, args, _("The modem answered"), row);
+            var reply = yield apply(MobileCommand.MODEM_REQUEST, args, _("Modem replied"), row);
             if (reply == null) return;
             uint8 error = reply.get_child_value(0).get_byte();
             string answer = hex(reply.get_child_value(1));
             if (error != 0) {
                 report(_("The modem refused it with error %u").printf(error), answer);
             } else {
-                report(_("The modem answered"), answer != "" ? answer : _("No data"));
+                report(_("Modem replied"), answer != "" ? answer : _("No data"));
             }
         }
 
@@ -579,7 +579,7 @@ namespace Singularity.SidebarPages {
                 FileUtils.set_contents(path, reply.get_child_value(0).get_string());
                 report(_("Logs saved"), path);
             } catch (Error e) {
-                report(_("The logs could not be saved"), e.message);
+                report(_("Couldn't save the logs"), e.message);
             }
         }
 

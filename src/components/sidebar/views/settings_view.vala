@@ -90,7 +90,7 @@ namespace Singularity {
                 container_box.margin_bottom = 12;
                 var icon = new Image.from_icon_name("dialog-warning-symbolic");
                 container_box.append(icon);
-                var lbl = new Label(_("Container Mode\nSome features may be limited."));
+                var lbl = new Label(_("Container Mode\nSome features are limited."));
                 lbl.wrap = true;
                 lbl.xalign = 0;
                 container_box.append(lbl);
@@ -575,7 +575,7 @@ namespace Singularity {
                 empty.compact = true;
                 empty.icon_name = "edit-find-symbolic";
                 empty.title = _("No Results");
-                empty.description = _("Try other words, or look through the list of settings.");
+                empty.description = "";
                 var clear = new Button.with_label(_("Clear Search"));
                 clear.add_css_class("pill");
                 clear.clicked.connect(() => {

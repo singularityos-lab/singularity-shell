@@ -302,11 +302,11 @@ namespace Singularity {
                 string kind = name.has_prefix(NAME + ".Error.") ? name.substring(NAME.length + 7) : "";
                 switch (kind) {
                     case "NotConfirmed":
-                        dialog.show_error(_("Your PIN was not confirmed. Choose Allow to try again."), false);
+                        dialog.show_error(_("PIN not confirmed. Choose Allow to try again."), false);
                         break;
                     case "WrongNumber":
                         handled.add(r.id);
-                        dialog.show_error(_("That is not the number on the sign-in page, so the sign-in was refused. Start it again there."), true);
+                        dialog.show_error(_("Wrong number, sign-in refused. Start again on the sign-in page."), true);
                         break;
                     case "Gone":
                         handled.add(r.id);
@@ -316,7 +316,7 @@ namespace Singularity {
                         dialog.show_error(_("Too many wrong PINs. Wait a moment and try again."), false);
                         break;
                     default:
-                        dialog.show_error(_("The sign-in could not be answered. Check your connection and try again."), false);
+                        dialog.show_error(_("Couldn't send the answer. Check the connection and try again."), false);
                         break;
                 }
             }

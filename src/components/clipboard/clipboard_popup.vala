@@ -193,7 +193,7 @@ namespace Singularity {
             clear_btn.visible = history.enabled;
             if (!history.enabled) {
                 empty.title = _("Clipboard History Is Off");
-                empty.description = _("Turn it on to keep what you copy and paste it again later.");
+                empty.description = _("Keeps copied text and images for pasting later.");
                 var on = new Button.with_label(_("Turn On"));
                 on.add_css_class("pill");
                 on.add_css_class("suggested-action");
@@ -210,7 +210,7 @@ namespace Singularity {
             if (items.size == 0) {
                 bool searching = search.text.strip() != "";
                 empty.title = searching ? _("No Matches") : _("Nothing Copied Yet");
-                empty.description = searching ? _("Try other words.") : _("Text and images you copy show up here. Passwords are never kept.");
+                empty.description = searching ? "" : _("Passwords are never stored.");
                 empty.child = null;
                 body.visible_child_name = "empty";
                 return;

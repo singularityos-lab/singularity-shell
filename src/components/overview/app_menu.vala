@@ -75,7 +75,7 @@ namespace Singularity {
             outer.append(main_box);
 
             search_entry = new Singularity.Widgets.SearchEntry();
-            search_entry.placeholder_text = _("Search...");
+            search_entry.placeholder_text = _("Search…");
             search_entry.margin_top = 12;
             search_entry.margin_bottom = 8;
             search_entry.margin_start = 12;

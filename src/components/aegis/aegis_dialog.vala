@@ -244,9 +244,7 @@ namespace Singularity {
                 return;
             }
             bool line = o.get_int_member("lines") > 0;
-            var note = new Label(line
-                ? _("Choose a number to call it from this computer.")
-                : _("This computer has no phone line. Call one of these numbers from a phone."));
+            var note = new Label(line ? "" : _("This computer has no phone line. Call one of these numbers from a phone."));
             note.justify = Justification.CENTER;
             note.max_width_chars = 72;
             note.wrap = true;
@@ -276,7 +274,7 @@ namespace Singularity {
             }
             sos_box.append(row);
             if (o.get_boolean_member("located")) {
-                var where = new Label(_("Your position: %.4f, %.4f").printf(o.get_double_member("lat"), o.get_double_member("lon")));
+                var where = new Label(_("Position: %.4f, %.4f").printf(o.get_double_member("lat"), o.get_double_member("lon")));
                 where.selectable = true;
                 sos_box.append(where);
             }

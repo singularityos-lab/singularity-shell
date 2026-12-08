@@ -278,7 +278,7 @@ namespace Singularity {
             add_group(wifi_group);
             add_group(build_wifi_actions(network));
             var saved_group = new PreferencesGroup(null);
-            var saved_row = new ActionRow(_("Saved Networks"), _("Details and forgetting networks out of range"),
+            var saved_row = new ActionRow(_("Saved Networks"), _("Including networks out of range"),
                 "network-wireless-symbolic");
             saved_row.activatable = true;
             saved_row.add_suffix(new Image.from_icon_name("go-next-symbolic"));
@@ -304,7 +304,7 @@ namespace Singularity {
 
         private void build_dynamic(NetworkManagerWrapper network) {
             var dynamic_group = new PreferencesGroup(null,
-                _("Keeps available connections ready and switches when another link is healthier."));
+                _("Keeps connections ready and switches to the healthiest link."));
             var dynamic_toggle = new SwitchRow(_("Dynamic Internet"),
                 network.dynamic_internet.status, network.dynamic_internet.enabled);
             dynamic_group.add_row(dynamic_toggle);
@@ -333,15 +333,15 @@ namespace Singularity {
 
             var hs_group = new PreferencesGroup(null);
             var hotspot_row = new SwitchRow(_("Wi-Fi Hotspot"),
-                _("Share your connection over Wi-Fi"), network.wifi_hotspot_active);
+                "", network.wifi_hotspot_active);
             var ssid_row = new EntryRow(_("Hotspot Name"));
             ssid_row.text = init_ssid;
             var pw_row = new EntryRow(_("Hotspot Password"));
             pw_row.text = init_pw;
             var wpa3_row = new SwitchRow(_("WPA3"),
-                _("More secure, but newer devices only"), init_wpa3);
+                _("More secure, newer devices only"), init_wpa3);
             var eth_row = new SwitchRow(_("Share to Wired Device"),
-                _("Give internet to a device connected by cable"), network.ethernet_sharing_active);
+                _("Share internet with a device on a cable"), network.ethernet_sharing_active);
 
             var none_row = new PreferencesRow();
             var none_label = new Label(_("No Wi-Fi or wired adapter to share from"));
@@ -469,7 +469,7 @@ namespace Singularity {
             add_group(vpn_error_group);
 
             var vpn_setup_group = new PreferencesGroup(_("New Profile"));
-            var add_row = new ActionRow(_("Add VPN"), _("Enter WireGuard or OpenVPN details"), "list-add-symbolic");
+            var add_row = new ActionRow(_("Add VPN"), _("WireGuard or OpenVPN"), "list-add-symbolic");
             add_row.activated.connect(() => {
                 view.open_subpage(new VpnConfigPage(view, network), "vpn-config");
             });
@@ -869,7 +869,7 @@ namespace Singularity {
             string state_str;
             switch (link_state) {
                 case NetworkManagerWrapper.VpnLinkState.CONNECTED:  state_str = _("Connected"); break;
-                case NetworkManagerWrapper.VpnLinkState.CONNECTING: state_str = _("Connecting..."); break;
+                case NetworkManagerWrapper.VpnLinkState.CONNECTING: state_str = _("Connecting…"); break;
                 default:                                            state_str = _("Disconnected"); break;
             }
 
@@ -932,7 +932,7 @@ namespace Singularity {
             string state_str;
             switch (conn.state) {
                 case VpnState.CONNECTED:  state_str = _("Connected"); break;
-                case VpnState.CONNECTING: state_str = _("Connecting..."); break;
+                case VpnState.CONNECTING: state_str = _("Connecting…"); break;
                 default:                  state_str = _("Disconnected"); break;
             }
 

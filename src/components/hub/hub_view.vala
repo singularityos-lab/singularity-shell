@@ -101,7 +101,7 @@ namespace Singularity {
                 _detail_empty = new Singularity.Widgets.StatusPage();
                 _detail_empty.icon_name = "mail-inbox-symbolic";
                 _detail_empty.title = _("Nothing Selected");
-                _detail_empty.description = _("Choose a message to read it here.");
+                _detail_empty.description = "";
                 _detail_empty.vexpand = true;
                 _detail.append(_detail_empty);
                 var split = new Singularity.Widgets.SplitView(list_column, _detail);
@@ -337,7 +337,7 @@ namespace Singularity {
                 }
                 _empty.title = _unread_only ? _("No Unread Items") : _("Nothing Here");
                 _empty.description = _unread_only ? _("Pinch out to show everything again.")
-                    : _("Messages, calls and notifications appear here as they arrive.");
+                    : "";
                 _groups.append(_empty);
                 return;
             }

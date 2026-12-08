@@ -241,7 +241,7 @@ namespace Singularity.SidebarPages {
             int64 max = 1;
             foreach (var app in folded) max = int64.max(max, app.seconds);
             if (folded.size == 0) {
-                var empty = new ActionRow(_("No App Use Recorded"), _("Time spent in apps appears here."), "preferences-system-time-symbolic");
+                var empty = new ActionRow(_("No App Use Recorded"), "", "preferences-system-time-symbolic");
                 apps_group.add_row(empty);
                 app_rows.add(empty);
                 return;
@@ -319,7 +319,7 @@ namespace Singularity.SidebarPages {
                 var status = new StatusPage();
                 status.icon_name = "singularity-screen-time";
                 status.title = _("Screen Time Not Available");
-                status.description = _("The screen time of this account is kept in its own folder, which this account cannot read.");
+                status.description = _("This account cannot read its screen time folder.");
                 add_widget(status);
                 return;
             }

@@ -130,7 +130,7 @@ namespace Singularity {
             empty.compact = true;
             empty.icon_name = "system-search";
             empty.title = _("No Matching Shortcuts");
-            empty.description = _("Try another word, or the name of a key such as Ctrl.");
+            empty.description = _("Key names such as Ctrl also match.");
 
             body = new Stack();
             body.vhomogeneous = false;

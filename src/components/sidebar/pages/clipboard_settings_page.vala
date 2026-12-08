@@ -31,20 +31,20 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = "clipboard";
                 missing.title = _("Clipboard History Unavailable");
-                missing.description = _("The clipboard settings schema is not installed on this system.");
+                missing.description = _("The clipboard settings schema is missing.");
                 add_widget(missing);
                 return;
             }
 
             var general = new PreferencesGroup(_("History"),
-                _("Copied text and images are kept on this computer. Items that password managers mark as secret are never kept."));
-            var enabled = new SwitchRow(_("Keep Clipboard History"), _("Press Super+V to see what you copied"));
+                _("Stored on this computer only. Passwords from password managers are never stored."));
+            var enabled = new SwitchRow(_("Keep Clipboard History"), _("Super+V opens it"));
             history.settings.bind("history-enabled", enabled.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(enabled);
-            var paste = new SwitchRow(_("Paste When Chosen"), _("Choosing an item also pastes it into the app you were using"));
+            var paste = new SwitchRow(_("Paste When Chosen"), _("Choosing an item pastes it into the active app"));
             history.settings.bind("paste-on-select", paste.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(paste);
-            var panel = new SwitchRow(_("Show in Panel"), _("Open the history from a button in the panel"));
+            var panel = new SwitchRow(_("Show in Panel"), "");
             history.settings.bind("show-in-panel", panel.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(panel);
 
@@ -57,7 +57,7 @@ namespace Singularity.SidebarPages {
                 options.add(o);
             }
             var size = new SelectionRow.with_options(_("Items to Keep"), options, history.settings.get_int("history-limit").to_string());
-            size.subtitle = _("Pinned items are kept on top of these");
+            size.subtitle = _("Pinned items do not count");
             size.selected.connect((id) => history.settings.set_int("history-limit", int.parse(id)));
             general.add_row(size);
             add_group(general);
@@ -71,7 +71,7 @@ namespace Singularity.SidebarPages {
             manage.add_row(clear);
             if (!history.watching) {
                 var limited = new ActionRow(_("Limited on This System"),
-                    _("The compositor does not share the clipboard with the desktop, so only copies made while the desktop has focus are kept."),
+                    _("The compositor does not share the clipboard. Only copies made while the desktop has focus are stored."),
                     "dialog-warning-symbolic");
                 manage.add_row(limited);
             }

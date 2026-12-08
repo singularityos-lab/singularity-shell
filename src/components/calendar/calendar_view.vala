@@ -170,7 +170,7 @@ namespace Singularity.Shell {
                 empty.compact = true;
                 empty.icon_name = "x-office-calendar-symbolic";
                 empty.title = _("No Events");
-                empty.description = _("Nothing is planned for this day.");
+                empty.description = "";
                 var calendar_app = new GLib.DesktopAppInfo("dev.sinty.calendar.desktop");
                 if (calendar_app != null) {
                     var open = new Button.with_label(_("Open Calendar"));

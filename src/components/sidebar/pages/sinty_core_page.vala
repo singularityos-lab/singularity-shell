@@ -52,7 +52,7 @@ namespace Singularity.SidebarPages {
             client = Client.get_default();
 
             request_group = new PreferencesGroup(_("Pair a Screen"),
-                _("Start Sinty Screen on the TV or monitor. It shows a code to type here."));
+                _("Start Sinty Screen on the TV or monitor and type the code it shows."));
             var cancel = new Button.with_label(_("Cancel"));
             cancel.valign = Align.CENTER;
             cancel.clicked.connect(() => cancel_pairing.begin());
@@ -70,7 +70,7 @@ namespace Singularity.SidebarPages {
             add_group(request_group);
 
             screens_group = new PreferencesGroup(_("Paired Screens"),
-                _("Screens that can show this computer's desktop and send keyboard and pointer input to it."));
+                _("Show this desktop and send keyboard and pointer input to it."));
             add_button = new Button.with_label(_("Pair a Screen…"));
             add_button.valign = Align.CENTER;
             add_button.clicked.connect(() => start_pairing.begin());
@@ -78,7 +78,7 @@ namespace Singularity.SidebarPages {
             add_group(screens_group);
 
             browser_group = new PreferencesGroup(_("Show in a Browser"),
-                _("A browser on this network shows this computer's screen. Open the address there and type the code."));
+                _("Open the address in a browser on this network and type the code."));
             browser_button = new Button.with_label(_("Show…"));
             browser_button.valign = Align.CENTER;
             browser_button.clicked.connect(() => toggle_browser.begin());
@@ -98,7 +98,7 @@ namespace Singularity.SidebarPages {
             add_group(browser_group);
 
             tv_group = new PreferencesGroup(_("Show on a TV"),
-                _("TVs and media players on this network that can show this computer's screen."));
+                "");
             search_button = new Button.with_label(_("Search"));
             search_button.valign = Align.CENTER;
             search_button.clicked.connect(() => find_renderers.begin());
@@ -117,7 +117,7 @@ namespace Singularity.SidebarPages {
             device_group.add_row(form_row);
             string[] usb_labels = { _("Off"), _("Network Adapter"), _("Disk") };
             usb_row = new SelectionRow(_("USB-C Port"), usb_labels, usb_labels[0]);
-            usb_row.subtitle = _("How this computer appears to a computer it is plugged into");
+            usb_row.subtitle = _("Role on the computer this one plugs into");
             usb_row.selected.connect((item) => {
                 if (syncing) return;
                 int i = index_of(usb_labels, item);
@@ -132,11 +132,11 @@ namespace Singularity.SidebarPages {
             add_group(device_group);
 
             backup_group = new PreferencesGroup(_("Backup"),
-                _("One encrypted file with the screen key of this computer and the paired screens. It opens only with the recovery code shown when it is saved."));
+                _("One encrypted file with this computer's screen key and paired screens. Opens only with the recovery code shown at save time."));
             lost_row = new ActionRow(_("The screen key was lost"),
-                _("The security chip no longer opens it, so paired screens cannot connect. Restore a backup or pair them again."), "dialog-warning-symbolic");
+                _("The security chip rejects it and paired screens cannot connect. Restore a backup or pair them again."), "dialog-warning-symbolic");
             backup_group.add_row(lost_row);
-            var save_row = new ActionRow(_("Back Up Screens"), _("Save the backup on another drive or online"), "document-save-symbolic");
+            var save_row = new ActionRow(_("Back Up Screens"), _("Store it on another drive or online"), "document-save-symbolic");
             var save = row_button(_("Back Up…"), false);
             save.clicked.connect(() => back_up.begin(save));
             save_row.add_suffix(save);
@@ -146,7 +146,7 @@ namespace Singularity.SidebarPages {
             add_group(backup_group);
 
             code_group = new PreferencesGroup(_("Recovery Code"),
-                _("Write it down and keep it apart from the backup. Without it the backup cannot be opened."));
+                _("Write it down and store it apart from the backup. The backup opens only with it."));
             code_value = new ActionRow("", "", "dialog-password-symbolic");
             var copy = new Button.from_icon_name("edit-copy-symbolic");
             copy.add_css_class("flat");
@@ -159,7 +159,7 @@ namespace Singularity.SidebarPages {
             add_group(code_group);
 
             restore_group = new PreferencesGroup(_("Restore from a Backup"),
-                _("This computer takes the screen key from the backup, and the screens paired before connect again. Screens paired since the backup have to be paired again."));
+                _("Restores the screen key. Screens paired after the backup need pairing again."));
             file_row = new ActionRow(_("Backup File"), _("None chosen"), "document-open-symbolic");
             var choose = row_button(_("Choose…"), false);
             choose.clicked.connect(() => choose_file.begin());
@@ -191,7 +191,7 @@ namespace Singularity.SidebarPages {
             finished_id = client.pairing_finished.connect((screen, result) => finished(screen, result));
             failed_id = client.renderer_failed.connect((reason) => {
                 asked_location = "";
-                tv_status.label = _("The TV did not start showing the screen: %s").printf(reason);
+                tv_status.label = _("The TV failed to show the screen: %s").printf(reason);
                 tv_status.visible = true;
                 sync();
             });
@@ -237,7 +237,7 @@ namespace Singularity.SidebarPages {
             }
             if (!asked) waiting_row.subtitle = client.direct != ""
                 ? _("On the screen, join the Wi-Fi network %s").printf(client.direct)
-                : _("The screen must be on the same network or plugged in with a cable");
+                : _("Same network or a cable required");
 
             screens_group.clear();
             foreach (var s in client.screens) {
@@ -273,10 +273,10 @@ namespace Singularity.SidebarPages {
                     key_row.subtitle = _("Sealed in the security chip");
                     break;
                 case "replaced":
-                    key_row.subtitle = _("New, the previous key was lost");
+                    key_row.subtitle = _("New, previous key lost");
                     break;
                 default:
-                    key_row.subtitle = _("Kept in a file, this computer has no security chip");
+                    key_row.subtitle = _("In a file, no security chip");
                     break;
             }
             lost_row.visible = client.identity == "replaced";
@@ -409,13 +409,13 @@ namespace Singularity.SidebarPages {
                     status.visible = false;
                     break;
                 case "wrong-code":
-                    show_error(_("The code does not match. Type the new code shown on %s.").printf(screen));
+                    show_error(_("Wrong code. Type the new code shown on %s.").printf(screen));
                     break;
                 case "cancelled":
                     status.visible = false;
                     break;
                 default:
-                    show_error(_("%s could not be paired.").printf(screen));
+                    show_error(_("Couldn't pair %s.").printf(screen));
                     break;
             }
         }
@@ -468,11 +468,11 @@ namespace Singularity.SidebarPages {
         private async void restore() {
             restore_status.visible = true;
             if (source == null) {
-                restore_status.label = _("Choose the backup file first.");
+                restore_status.label = _("Choose a backup file.");
                 return;
             }
             if (recovery_row.text.strip() == "") {
-                restore_status.label = _("Type the recovery code of the backup.");
+                restore_status.label = _("Type the backup's recovery code.");
                 return;
             }
             restore_button.sensitive = false;
@@ -480,7 +480,7 @@ namespace Singularity.SidebarPages {
             try {
                 yield client.restore(source, recovery_row.text);
                 recovery_row.text = "";
-                restore_status.label = _("Restored. The screens in the backup can connect again.");
+                restore_status.label = _("Restored. Screens from the backup reconnect.");
             } catch (CoreError e) {
                 restore_status.label = e.message;
             }

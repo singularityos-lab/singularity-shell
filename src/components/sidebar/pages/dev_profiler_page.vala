@@ -43,7 +43,7 @@ namespace Singularity.SidebarPages {
             page_kb = Posix.sysconf (Posix._SC_PAGESIZE) / 1024;
 
             var control = new PreferencesGroup (_("Recording"));
-            control.description = _("Samples every process twice a second and ranks what used the processor while recording.");
+            control.description = _("Samples every process twice a second and ranks processor use.");
             var row = new ActionRow (_("System Activity"), _("Not recording"));
             status = new Label ("");
             status.add_css_class ("dim-label");
@@ -76,14 +76,14 @@ namespace Singularity.SidebarPages {
             add_group (charts);
 
             results = new PreferencesGroup (_("Busiest Processes"));
-            results.description = _("Start a recording to see which processes and threads use the processor.");
+            results.description = "";
             add_group (results);
 
             var perf_group = new PreferencesGroup (_("Call Stacks"));
             bool have_perf = Environment.find_program_in_path ("perf") != null;
             perf_group.description = have_perf
-                ? _("Samples the call stacks of the whole system for ten seconds with perf and lists the hottest functions.")
-                : _("Install perf to sample call stacks and find the hottest functions.");
+                ? _("Samples system-wide call stacks with perf for ten seconds and lists the hottest functions.")
+                : _("Requires perf.");
             var perf_row = new ActionRow (_("Capture Call Stacks"), _("Ten seconds"));
             perf_btn = new Button.with_label (_("Capture"));
             perf_btn.add_css_class ("pill");
@@ -263,8 +263,8 @@ namespace Singularity.SidebarPages {
                 return av < bv ? 1 : (av > bv ? -1 : 0);
             });
             results.description = list.size == 0
-                ? _("Start a recording to see which processes and threads use the processor.")
-                : _("Average and peak use of one core while recording.");
+                ? ""
+                : _("Average and peak use of one core.");
             for (int i = 0; i < int.min (TOP, list.size); i++) {
                 var e = list[i];
                 var s = e.value;
@@ -289,7 +289,7 @@ namespace Singularity.SidebarPages {
         private async void capture_perf () {
             perf_btn.sensitive = false;
             perf_output.visible = true;
-            perf_output.label = _("Capturing for ten seconds...");
+            perf_output.label = _("Capturing for ten seconds…");
             string data = Path.build_filename (Environment.get_user_runtime_dir (), "singularity-perf-%d.data".printf ((int) Posix.getpid ()));
             try {
                 var rec = new Subprocess.newv ({ "perf", "record", "-F", "99", "-g", "-a", "-o", data, "--", "sleep", "10" },
@@ -314,7 +314,7 @@ namespace Singularity.SidebarPages {
                     lines.append_c ('\n');
                     if (++kept >= 40) break;
                 }
-                perf_output.label = kept > 0 ? lines.str : _("No samples were recorded.");
+                perf_output.label = kept > 0 ? lines.str : _("No samples recorded.");
             } catch (Error e) {
                 perf_output.label = e.message;
             }

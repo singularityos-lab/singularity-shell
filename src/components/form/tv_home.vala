@@ -1204,7 +1204,7 @@ namespace Singularity {
             switch (catalog.state) {
                 case Streaming.CatalogState.OFFLINE:
                     _hero.show_message(_("Films and series are not available right now"),
-                        _("Check your internet connection. Your apps are still here."));
+                        _("Check the internet connection."));
                     break;
                 default:
                     _hero.show_message("", "");

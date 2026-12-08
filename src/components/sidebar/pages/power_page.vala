@@ -80,7 +80,7 @@ namespace Singularity.SidebarPages {
 
         private void build_inhibitors() {
             inhibit_group = new PreferencesGroup(_("Kept Awake"),
-                _("While these apps need it, the screen stays on and the computer does not suspend"));
+                _("These apps keep the screen on and block suspend"));
             add_group(inhibit_group);
         }
 
@@ -105,7 +105,7 @@ namespace Singularity.SidebarPages {
             }
             if (inhibitors.window_inhibit) {
                 var row = new ActionRow(_("Screen kept on by an open window"),
-                    _("A window asked the compositor to stay awake, for example a video playing full screen"),
+                    _("For example, a full screen video"),
                     "video-display-symbolic");
                 row.activatable = false;
                 inhibit_group.add_row(row);
@@ -151,7 +151,7 @@ namespace Singularity.SidebarPages {
                 private void build_idle() {
             var group = new PreferencesGroup(_("When Inactive"));
             var dim_row = new SwitchRow(_("Dim the Screen"),
-                _("Dim the screens shortly before they turn off"), settings.get_boolean("idle-dim-screen"));
+                "", settings.get_boolean("idle-dim-screen"));
             settings.bind("idle-dim-screen", dim_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             group.add_row(dim_row);
 
@@ -209,7 +209,7 @@ namespace Singularity.SidebarPages {
             var actions = PowerActions.get_default();
             PowerRefresh update = () => {
                 row.sensitive = actions.can_suspend;
-                row.subtitle = actions.can_suspend ? "" : _("Suspend is not available on this system");
+                row.subtitle = actions.can_suspend ? "" : _("Suspend is unavailable on this system");
             };
             update();
             actions.notify["can-suspend"].connect(() => update());
@@ -235,7 +235,7 @@ namespace Singularity.SidebarPages {
             reason_group = group;
             if (settings.settings_schema.has_key("battery-refresh-rate")) {
                 var refresh_row = new SwitchRow(_("Lower Refresh Rate on Battery"),
-                    _("Built-in screens run at 60 Hz until the computer is plugged in"));
+                    _("Built-in screens run at 60 Hz until plugged in"));
                 settings.bind("battery-refresh-rate", refresh_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 group.add_row(refresh_row);
             }
@@ -261,16 +261,16 @@ namespace Singularity.SidebarPages {
             switch (id) {
             case "thermal":
                 title = _("Limited by Temperature");
-                subtitle = _("The processor is at %s °C and gets %s%% of its power until it cools down").printf(a, b);
+                subtitle = _("Processor at %s °C, limited to %s%% power until it cools").printf(a, b);
                 return;
             case "battery":
                 title = _("Saving Energy on Battery");
-                subtitle = _("Balanced prefers efficiency while the computer runs on battery");
+                subtitle = _("Balanced favours efficiency on battery");
                 return;
             case "hold-power-saver":
                 if (a == "sinty-powerd") {
                     title = _("Saving Battery");
-                    subtitle = _("The battery is low, so Power Saver stays on until you plug in");
+                    subtitle = _("Low battery, Power Saver stays on until plugged in");
                 } else {
                     title = _("Power Saver Requested");
                     subtitle = b != "" ? "%s: %s".printf(a, b) : a;
@@ -393,7 +393,7 @@ namespace Singularity.SidebarPages {
 
             charging_group = new PreferencesGroup(_("Charging"));
             limit_row = new SwitchRow(_("Limit Charge to %d%%").printf(BatteryManager.LIMIT_PERCENT),
-                _("Keeps the battery healthier when the computer stays plugged in most of the time"));
+                _("For computers plugged in most of the time"));
             limit_row.switch_btn.notify["active"].connect(on_limit_toggled);
             charging_group.add_row(limit_row);
             add_group(charging_group);
@@ -419,7 +419,7 @@ namespace Singularity.SidebarPages {
                 empty.compact = true;
                 empty.icon_name = "battery-missing";
                 empty.title = _("No Battery");
-                empty.description = _("This computer runs on external power only.");
+                empty.description = _("External power only.");
                 groups_box.append(empty);
             }
             sync_limit();
@@ -429,7 +429,7 @@ namespace Singularity.SidebarPages {
             var group = new PreferencesGroup(index > 0 ? _("Battery %d").printf(index) : _("Health"),
                 battery.model != "" ? battery.model : null);
             var health = new ActionRow(_("Maximum Capacity"),
-                battery.health >= 0 ? _("Compared with the capacity when new") : _("This battery does not report its capacity"));
+                battery.health >= 0 ? _("Relative to the original capacity") : _("This battery does not report its capacity"));
             health.activatable = false;
             if (battery.health >= 0) health.add_suffix(value_label("%d%%".printf(battery.health)));
             group.add_row(health);
@@ -485,10 +485,10 @@ namespace Singularity.SidebarPages {
             limit_row.sensitive = manager.charge_limit_available;
             if (manager.charge_limit_available) {
                 limit_row.subtitle = manager.charge_limit_active
-                    ? _("Charging stops at %d%% to keep the battery healthier").printf(BatteryManager.LIMIT_PERCENT)
-                    : _("Keeps the battery healthier when the computer stays plugged in most of the time");
+                    ? _("Charging stops at %d%%").printf(BatteryManager.LIMIT_PERCENT)
+                    : _("For computers plugged in most of the time");
             } else if (manager.charge_limit_backend == null) {
-                limit_row.subtitle = _("Charge limits are turned off on this system");
+                limit_row.subtitle = _("Charge limits are disabled on this system");
             } else {
                 limit_row.subtitle = _("This battery does not support a charge limit");
             }
@@ -504,7 +504,7 @@ namespace Singularity.SidebarPages {
                     sync_limit();
                 } catch (Error e) {
                     sync_limit();
-                    limit_row.subtitle = _("Could not change the charge limit: %s").printf(e.message);
+                    limit_row.subtitle = _("Couldn't change the charge limit: %s").printf(e.message);
                 }
             });
         }

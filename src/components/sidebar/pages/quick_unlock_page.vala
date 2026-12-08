@@ -19,7 +19,7 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.navigate_to(back));
 
             var pin_group = new PreferencesGroup(_("Confirm With Your PIN"),
-                _("A quick PIN or a pattern opens the lock screen once you have signed in with your PIN. After a restart, after five wrong tries or after Lockdown, the full PIN is needed again."));
+                _("A quick PIN or pattern unlocks the lock screen after you sign in with your PIN. The full PIN is required after a restart, five wrong tries or Lockdown."));
             pin_row = new PasswordRow(_("PIN"));
             pin_group.add_row(pin_row);
             add_group(pin_group);
@@ -61,7 +61,7 @@ namespace Singularity.SidebarPages {
             choice_group.add_row(choice(QuickUnlockKind.PIN, _("Four to twelve digits"), "input-dialpad-symbolic", current));
             choice_group.add_row(choice(QuickUnlockKind.PATTERN, _("Connect at least four dots"), "view-app-grid-symbolic", current));
             if (current != QuickUnlockKind.NONE) {
-                var off = new ActionRow(_("Turn Off"), _("Unlock with the full PIN only"), "channel-secure-symbolic");
+                var off = new ActionRow(_("Turn Off"), _("Full PIN only"), "channel-secure-symbolic");
                 var button = row_button(_("Turn Off"), false);
                 button.add_css_class("destructive-action");
                 button.clicked.connect(() => turn_off.begin());
@@ -112,7 +112,7 @@ namespace Singularity.SidebarPages {
         private async void save_pin(PasswordRow neu, PasswordRow con) {
             if (busy || !pin_ready()) return;
             if (neu.text != con.text) {
-                say(_("The quick PINs do not match."));
+                say(_("The quick PINs differ."));
                 return;
             }
             yield store(QuickUnlockKind.PIN, neu.text);
@@ -122,13 +122,13 @@ namespace Singularity.SidebarPages {
             if (first_pattern == null) {
                 first_pattern = sequence;
                 pad.reset();
-                pattern_hint.label = _("Draw it again to confirm.");
+                pattern_hint.label = _("Draw it again.");
                 return;
             }
             if (sequence != first_pattern) {
                 first_pattern = null;
                 pad.show_error();
-                pattern_hint.label = _("The patterns do not match. Draw a pattern.");
+                pattern_hint.label = _("The patterns differ. Draw a pattern.");
                 return;
             }
             store.begin(QuickUnlockKind.PATTERN, sequence);
@@ -137,14 +137,14 @@ namespace Singularity.SidebarPages {
         private async void store(QuickUnlockKind kind, string secret) {
             if (busy || !pin_ready()) return;
             busy = true;
-            say(_("Checking the PIN…"));
+            say(_("Checking PIN…"));
             var result = yield QuickUnlock.set(pin_row.text, kind, secret);
             busy = false;
             first_pattern = null;
             switch (result) {
                 case QuickUnlockResult.OK:
-                    say(kind == QuickUnlockKind.PATTERN ? _("The lock screen now opens with your pattern.")
-                                                        : _("The lock screen now opens with your quick PIN."));
+                    say(kind == QuickUnlockKind.PATTERN ? _("Pattern unlock is on.")
+                                                        : _("Quick PIN unlock is on."));
                     setup_group.visible = false;
                     pattern_box.visible = false;
                     pin_row.text = "";
@@ -157,10 +157,10 @@ namespace Singularity.SidebarPages {
                     if (kind == QuickUnlockKind.PATTERN) pattern_hint.label = _("Draw a pattern.");
                     break;
                 case QuickUnlockResult.UNAVAILABLE:
-                    say(_("Quick unlock is not available right now."));
+                    say(_("Quick unlock is unavailable."));
                     break;
                 default:
-                    say(_("The PIN is not correct."));
+                    say(_("Wrong PIN."));
                     pad.reset();
                     if (kind == QuickUnlockKind.PATTERN) pattern_hint.label = _("Draw a pattern.");
                     break;
@@ -170,18 +170,18 @@ namespace Singularity.SidebarPages {
         private async void turn_off() {
             if (busy || !pin_ready()) return;
             busy = true;
-            say(_("Checking the PIN…"));
+            say(_("Checking PIN…"));
             var result = yield QuickUnlock.clear(pin_row.text);
             busy = false;
             if (result == QuickUnlockResult.OK) {
-                say(_("The lock screen opens with the full PIN only."));
+                say(_("Full PIN only."));
                 setup_group.visible = false;
                 pattern_box.visible = false;
                 pin_row.text = "";
                 refresh();
             } else {
-                say(result == QuickUnlockResult.UNAVAILABLE ? _("Quick unlock is not available right now.")
-                                                            : _("The PIN is not correct."));
+                say(result == QuickUnlockResult.UNAVAILABLE ? _("Quick unlock is unavailable.")
+                                                            : _("Wrong PIN."));
             }
         }
     }

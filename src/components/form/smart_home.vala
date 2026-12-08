@@ -366,7 +366,7 @@ namespace Singularity {
             _devices.valign = Align.START;
             var flow = new Box(Orientation.VERTICAL, 0);
             flow.append(_devices);
-            _empty = new Label(_("No devices yet. Add them from the Home settings."));
+            _empty = new Label(_("No devices. Add them in Home settings."));
             _empty.add_css_class("glance-subtitle");
             _empty.xalign = 0;
             flow.append(_empty);

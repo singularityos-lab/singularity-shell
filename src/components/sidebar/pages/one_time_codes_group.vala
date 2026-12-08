@@ -10,23 +10,23 @@ namespace Singularity.SidebarPages {
 
         public OneTimeCodesGroup() {
             base(_("One-Time Codes"),
-                _("Codes you receive appear when you fill in a code field. They stay in memory for ten minutes and never reach the clipboard or history."));
+                _("Received codes appear in code fields. They stay in memory for ten minutes and never reach the clipboard or history."));
             var source = SettingsSchemaSource.get_default();
             var schema = source != null ? source.lookup(SCHEMA, true) : null;
             if (schema != null && schema.has_key("one-time-codes")) settings = new GLib.Settings(SCHEMA);
 
-            var master = new SwitchRow(_("Suggest Codes"), _("Offer codes from messages in text fields"),
+            var master = new SwitchRow(_("Suggest Codes"), "",
                 settings == null || settings.get_boolean("one-time-codes"));
             if (settings != null) settings.bind("one-time-codes", master.switch_btn, "active", SettingsBindFlags.DEFAULT);
             else master.sensitive = false;
             add_row(master);
 
-            add_source("messages", _("Messages"), _("Text messages on this computer"));
+            add_source("messages", _("Messages"), "");
             add_source("mail", _("Mail"), _("Codes in Lettere"));
-            add_source("phone", _("Phone"), _("Messages from your phone through Nearby"));
-            add_source("apps", _("Other Apps"), _("Apps that declare they send codes"));
+            add_source("phone", _("Phone"), _("From your phone through Nearby"));
+            add_source("apps", _("Other Apps"), "");
 
-            var delete_used = new SwitchRow(_("Delete After Use"), _("Remove the message once its code has been used"),
+            var delete_used = new SwitchRow(_("Delete After Use"), _("Deletes the message after its code is used"),
                 settings != null && settings.get_boolean("one-time-code-delete-used"));
             if (settings != null) settings.bind("one-time-code-delete-used", delete_used.switch_btn, "active", SettingsBindFlags.DEFAULT);
             dependent.add(delete_used);

@@ -201,7 +201,7 @@ namespace Singularity.Shell {
             font.set_weight(Pango.Weight.NORMAL);
             layout.set_font_description(font);
             layout.set_width((int) ((window_w - 28 * ratio) * Pango.SCALE));
-            layout.set_text(_("Text and controls use this size. Pick the one that reads comfortably from where you sit."), -1);
+            layout.set_text(_("The quick brown fox jumps over the lazy dog."), -1);
             cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.75);
             cr.move_to(x + 14 * ratio, y + 42 * ratio);
             Pango.cairo_show_layout(cr, layout);

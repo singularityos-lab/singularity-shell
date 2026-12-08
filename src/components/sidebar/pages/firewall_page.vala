@@ -31,12 +31,12 @@ namespace Singularity.SidebarPages {
             unavailable.compact = true;
             unavailable.icon_name = "security-high";
             unavailable.title = _("No Firewall Available");
-            unavailable.description = _("Install firewalld or nftables to block connections you did not ask for.");
+            unavailable.description = _("Requires firewalld or nftables.");
             unavailable.visible = false;
             add_widget(unavailable);
 
             state_group = new PreferencesGroup(_("Protection"));
-            enabled_row = new SwitchRow(_("Block Incoming Connections"), _("Only apps and ports you allow can be reached"), false);
+            enabled_row = new SwitchRow(_("Block Incoming Connections"), _("Only allowed apps and ports are reachable"), false);
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (syncing) return;
                 change.begin(Change.ENABLED, enabled_row.switch_btn.active, FirewallProfile.HOME, "");
@@ -45,8 +45,8 @@ namespace Singularity.SidebarPages {
             add_group(state_group);
 
             profile_group = new PreferencesGroup(_("Network Profile"),
-                _("Use Public on networks you do not trust, such as in cafés and airports."));
-            home_row = profile_row(_("Home"), _("Allowed apps and nearby discovery work"), FirewallProfile.HOME, out home_check);
+                _("Public is for untrusted networks, such as cafés and airports."));
+            home_row = profile_row(_("Home"), _("Allowed apps and nearby discovery"), FirewallProfile.HOME, out home_check);
             public_row = profile_row(_("Public"), _("Only apps allowed on every network"), FirewallProfile.PUBLIC, out public_check);
             other_row = new ActionRow(_("Other Zone"), "");
             other_row.activatable = false;
@@ -136,7 +136,7 @@ namespace Singularity.SidebarPages {
             syncing = true;
             enabled_row.switch_btn.active = st.enabled;
             enabled_row.sensitive = st.can_toggle;
-            enabled_row.subtitle = st.can_toggle ? _("Only apps and ports you allow can be reached")
+            enabled_row.subtitle = st.can_toggle ? _("Only allowed apps and ports are reachable")
                 : _("Managed by %s").printf(firewall.backend.name);
             profile_group.sensitive = st.enabled;
             home_check.visible = st.profile == FirewallProfile.HOME;
@@ -162,7 +162,7 @@ namespace Singularity.SidebarPages {
                 rules_group.add_row(row);
             }
             if (st.rules.size == 0) {
-                var none = new ActionRow(_("Nothing Allowed"), _("Apps that you share on the network appear here"));
+                var none = new ActionRow(_("Nothing Allowed"), "");
                 none.activatable = false;
                 rules_group.add_row(none);
             }
@@ -182,7 +182,7 @@ namespace Singularity.SidebarPages {
             back_btn.visible = true;
             back_clicked.connect(() => view.navigate_to("firewall"));
 
-            var group = new PreferencesGroup(_("Rule"), _("Ports look like 8080/tcp or 6000-6010/udp. Separate several with commas."));
+            var group = new PreferencesGroup(_("Rule"), _("For example 8080/tcp or 6000-6010/udp, separated by commas."));
             name_row = new EntryRow(_("Name"));
             ports_row = new EntryRow(_("Ports"));
             public_row = new SwitchRow(_("Also on Public Networks"), null, false);
@@ -231,7 +231,7 @@ namespace Singularity.SidebarPages {
             string[] ports = parse_ports(ports_row.text);
             if (name == "") name = ports_row.text.strip();
             if (!FirewallPorts.valid(ports)) {
-                error_label.label = _("Enter ports like 8080/tcp or 6000-6010/udp.");
+                error_label.label = _("Format: 8080/tcp or 6000-6010/udp.");
                 error_label.visible = true;
                 return;
             }

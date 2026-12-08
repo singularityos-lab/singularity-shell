@@ -82,19 +82,19 @@ namespace Singularity.Shell {
             switch (mode) {
                 case "move":
                     heading = _("Let Go to Move %s to %s").printf(app_name, device);
-                    detail = _("It continues there exactly as it is now, and closes here.");
+                    detail = _("It closes here and continues there in the same state.");
                     break;
                 case "cast":
                     heading = _("Let Go to Use %s on %s").printf(app_name, device);
-                    detail = _("It keeps running here and shows there, where you can use it.");
+                    detail = _("It runs here and shows there.");
                     break;
                 case "close":
                     heading = _("Let Go to Stop Showing %s Here").printf(app_name);
-                    detail = _("It goes on running on the device it came from.");
+                    detail = _("It keeps running on its original device.");
                     break;
                 default:
                     heading = _("%s Cannot Move to %s").printf(app_name, device);
-                    detail = _("This app cannot continue on another device.");
+                    detail = "";
                     break;
             }
             var title = new Label(heading);
@@ -114,6 +114,7 @@ namespace Singularity.Shell {
             hint.margin_start = 6;
             hint.margin_end = 6;
             hint.margin_bottom = 4;
+            hint.visible = detail != "";
             card.append(hint);
 
             card_motion = new Singularity.Animation.MotionBin(card);

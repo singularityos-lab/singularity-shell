@@ -76,7 +76,7 @@ namespace Singularity.SidebarPages {
             gm_group.add_row(manual_row);
 
             var tearing_row = new SwitchRow(_("Allow Tearing"),
-                _("Lower input lag for fullscreen games that request it"),
+                _("Lower input lag in fullscreen games that request it"),
                 _settings.get_boolean("allow-tearing"));
             _settings.bind("allow-tearing", tearing_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             gm_group.add_row(tearing_row);
@@ -130,9 +130,9 @@ namespace Singularity.SidebarPages {
 
 
             var background_group = new PreferencesGroup(_("Background Apps"));
-            background_group.description = _("Apps you cannot see keep running, but give way to the one you are using.");
+            background_group.description = _("Hidden apps keep running with lower priority.");
             var background_row = new SwitchRow(_("Lighter Background Apps"),
-                _("When all the windows of an app are minimized or covered, it gets less processor, disk and memory, and its windows stop drawing. On battery this always happens, and an app left hidden and idle for ten minutes is paused until you open it again. Apps playing audio or video, keeping a connection open or holding off sleep are left alone."),
+                _("Apps with every window minimized or covered get less processor, disk and memory, and stop drawing. Always on battery, where apps hidden and idle for ten minutes pause until opened. Apps playing media, holding a connection or blocking sleep are exempt."),
                 SettingsGuard.has(_settings, "background-apps") && _settings.get_boolean("background-apps"));
             if (SettingsGuard.has(_settings, "background-apps"))
                 _settings.bind("background-apps", background_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
@@ -150,14 +150,14 @@ namespace Singularity.SidebarPages {
             build_fans();
 
             var tuning_group = new PreferencesGroup(_("Tuning"));
-            tuning_group.add_row(subpages.link(_("Games"), _("Game Mode, MangoHud and tearing"),
+            tuning_group.add_row(subpages.link(_("Games"), "",
                 "input-gaming-symbolic", games_page, "performance-games"));
-            tuning_group.add_row(subpages.link(_("Fans"), _("Fan speed, temperature and fan curves"),
+            tuning_group.add_row(subpages.link(_("Fans"), "",
                 "weather-windy-symbolic", fans_page, "performance-fans"));
             add_group(tuning_group);
 
             var display_group = new PreferencesGroup(_("Display"));
-            var vrr_link = new ActionRow(_("Variable Refresh Rate (VRR)"), _("Configure VRR in Display settings"), "video-display-symbolic");
+            var vrr_link = new ActionRow(_("Variable Refresh Rate (VRR)"), _("In Displays settings"), "video-display-symbolic");
             vrr_link.activatable = true;
             vrr_link.activated.connect(() => view.navigate_to("displays"));
             display_group.add_row(vrr_link);
@@ -166,10 +166,10 @@ namespace Singularity.SidebarPages {
 
         private void build_scheduler() {
             scheduler_group = new PreferencesGroup(_("Disk Priority"));
-            scheduler_group.description = _("Keeps the system responsive while builds, virtual machines and large copies write to disk.");
+            scheduler_group.description = _("Keeps the system responsive during builds, virtual machines and large copies.");
             scheduler_group.visible = false;
             scheduler_row = new SwitchRow(_("Sinty Scheduler"),
-                _("The app you are using reaches the disk first. Background work uses all the disk when nobody needs it and steps aside when you do."));
+                _("The active app gets disk access first. Background work uses the idle disk."));
             scheduler_row.switch_btn.notify["active"].connect(() => {
                 if (scheduler_guard) return;
                 set_scheduler.begin(scheduler_row.switch_btn.active);
@@ -203,7 +203,7 @@ namespace Singularity.SidebarPages {
         private async void set_scheduler(bool enabled) {
             var io = AppIoClasses.get_default();
             string? failure = yield io.switch_scheduler(enabled);
-            if (failure == null && io.switched_on != enabled) failure = _("The setting could not be applied.");
+            if (failure == null && io.switched_on != enabled) failure = _("Couldn't apply the setting.");
             scheduler_error.label = failure ?? "";
             scheduler_error.visible = failure != null;
             yield refresh_scheduler();
@@ -229,11 +229,11 @@ namespace Singularity.SidebarPages {
 
         private void build_compute() {
             _compute_group = new PreferencesGroup(_("Sinty Compute"));
-            _compute_group.description = _("Lets the kernel tell programs when the memory behind a stored result changed, so the result can be reused instead of computed again.");
+            _compute_group.description = _("The kernel reports when the memory behind a stored result changes, so programs reuse results instead of recomputing them.");
             _compute_group.visible = false;
 
             _compute_switch = new SwitchRow(_("Sinty Compute"),
-                _("Loads the kernel module and enables result reuse for programs that support it"));
+                _("Loads the kernel module for supporting programs"));
             _compute_switch.switch_btn.notify["active"].connect(() => {
                 if (_compute_guard) return;
                 compute_call.begin("SetEnabled", new Variant("(b)", _compute_switch.switch_btn.active));
@@ -241,9 +241,9 @@ namespace Singularity.SidebarPages {
             _compute_group.add_row(_compute_switch);
 
             var modes = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
-            modes.add(compute_option("measure", _("Measure"), _("Count what could be reused without reusing it")));
-            modes.add(compute_option("active", _("Active"), _("Reuse results that are still valid")));
-            modes.add(compute_option("verify", _("Verify"), _("Compute again and compare with the stored result")));
+            modes.add(compute_option("measure", _("Measure"), _("Counts reusable results without reusing them")));
+            modes.add(compute_option("active", _("Active"), _("Reuses valid results")));
+            modes.add(compute_option("verify", _("Verify"), _("Recomputes and compares with the stored result")));
             _compute_mode = new SelectionRow.with_options(_("Mode"), modes, "measure");
             _compute_mode.selected.connect((id) => {
                 if (_compute_guard) return;
@@ -278,7 +278,7 @@ namespace Singularity.SidebarPages {
 
         private void build_gpu_mode() {
             gpu_group = new PreferencesGroup(_("Graphics"));
-            gpu_group.description = _("Hybrid draws the desktop on the integrated GPU and wakes the dedicated one for the apps that ask for it. Dedicated GPU Only connects the screen to the dedicated GPU.");
+            gpu_group.description = _("Hybrid draws the desktop on the integrated GPU and wakes the dedicated GPU for apps that request it. Dedicated GPU Only drives the screen from the dedicated GPU.");
             gpu_group.visible = false;
             var modes = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
             modes.add(compute_option("hybrid", _("Hybrid"), _("Longer battery life")));
@@ -322,7 +322,7 @@ namespace Singularity.SidebarPages {
             gpu_guard = true;
             gpu_mode.current_value = mode;
             gpu_guard = false;
-            gpu_mode.subtitle = mode != booted ? _("Changes after a restart") : "";
+            gpu_mode.subtitle = mode != booted ? _("Applies after a restart") : "";
         }
 
         private async void set_gpu_mode(string mode) {
@@ -507,7 +507,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void build_fans() {
-            fans_group = new PreferencesGroup(_("Speed and Temperature"), _("Live fan speed and temperature"));
+            fans_group = new PreferencesGroup(_("Speed and Temperature"), "");
             fans_page.add_group(fans_group);
 
             var control = FanControlManager.get_default();
@@ -575,7 +575,7 @@ namespace Singularity.SidebarPages {
             fan_profile_row = null;
             if (fans.length == 0) {
                 var empty = new ActionRow(_("No fans reported"),
-                    _("This machine does not expose any fan to the system"));
+                    _("The firmware exposes no fans"));
                 empty.activatable = false;
                 fans_group.add_row(empty);
                 return;
@@ -603,7 +603,7 @@ namespace Singularity.SidebarPages {
         }
 
         private string fan_mode_text(FanReading fan, FanControlChannel? channel) {
-            if (channel != null && channel.active == "software") return _("Custom curve, kept by the fan control service");
+            if (channel != null && channel.active == "software") return _("Custom curve, from the fan control service");
             if (channel != null && channel.active == "hardware") return _("Custom curve, applied by the fan chip");
             switch (fan.mode) {
                 case FanMode.AUTOMATIC: return _("Auto (firmware)");
@@ -634,7 +634,7 @@ namespace Singularity.SidebarPages {
                 if (!custom && fan.mode != FanMode.MANUAL) follows_firmware = true;
             }
             fan_profile_row.visible = ppm.available && follows_firmware;
-            fan_profile_row.subtitle = _("The fans follow the %s power profile").printf(current_profile_label(ppm, extreme));
+            fan_profile_row.subtitle = _("Follows the %s power profile").printf(current_profile_label(ppm, extreme));
         }
 
         private void add_curve_row(Widget row) {
@@ -700,8 +700,8 @@ namespace Singularity.SidebarPages {
             }
 
             string how = channel.method == "hardware"
-                ? _("Written to the fan chip, which keeps applying it even if the service stops")
-                : _("Applied by the fan control service, which hands the fan back to the firmware if it stops");
+                ? _("Stored in the fan chip, active even if the service stops")
+                : _("Applied by the fan control service. The firmware takes over if it stops.");
             var header = new ActionRow(titled(name, channel.active == "firmware"
                 ? _("Firmware in control") : _("Custom curve active")), how);
             header.activatable = false;
@@ -731,7 +731,7 @@ namespace Singularity.SidebarPages {
             var add_btn = new Button.from_icon_name("list-add-symbolic");
             add_btn.add_css_class("flat");
             add_btn.tooltip_text = _("Add a point");
-            var status = new Label(_("Drag the points to shape the curve"));
+            var status = new Label("");
             status.add_css_class("caption");
             status.add_css_class("dim-label");
             status.hexpand = true;
@@ -757,7 +757,7 @@ namespace Singularity.SidebarPages {
             string id = channel.id;
             apply_btn.clicked.connect(() => {
                 apply_btn.sensitive = false;
-                status.label = _("Applying...");
+                status.label = _("Applying…");
                 control.set_curve.begin(id, editor.temps, editor.percents, (obj, res) => {
                     try {
                         control.set_curve.end(res);

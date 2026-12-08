@@ -105,7 +105,7 @@ namespace Singularity.SidebarPages {
 
         private void build_ui() {
             var group = new PreferencesGroup();
-            ntp_row = new SwitchRow(_("Automatic Date & Time"), _("Requires internet access"), manager.ntp_active);
+            ntp_row = new SwitchRow(_("Automatic Date & Time"), _("Requires internet"), manager.ntp_active);
             ntp_row.switch_btn.notify["active"].connect(() => {
                 manager.set_ntp(ntp_row.active);
             });

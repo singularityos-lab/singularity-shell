@@ -14,7 +14,7 @@ namespace Singularity {
         public DynamicWallpaperGroup(DesktopPage page) {
             Object();
             title = _("Dynamic Wallpaper");
-            description = _("Wallpapers that follow the time of day or the light and dark appearance.");
+            description = _("Follows the time of day or the appearance.");
             this.page = page;
             settings = new GLib.Settings("dev.sinty.desktop");
             var controller = DynamicWallpaperController.get_default();
@@ -47,8 +47,8 @@ namespace Singularity {
 
         private string import_hint() {
             if (DynamicWallpaperImporter.heic_supported())
-                return _("HEIC from macOS, a time-based XML slideshow or a Singularity manifest");
-            return _("A time-based XML slideshow or a Singularity manifest. HEIC needs a decoder that is not installed.");
+                return _("macOS HEIC, time-based XML slideshow or Singularity manifest");
+            return _("Time-based XML slideshow or Singularity manifest. HEIC requires a decoder that is not installed.");
         }
 
         private void save_location() {
@@ -92,7 +92,7 @@ namespace Singularity {
                     break;
             }
             status_row.subtitle = kind;
-            location_row.subtitle = _("Latitude and longitude, for example 45.46, 9.19. Leave empty to use the time zone.");
+            location_row.subtitle = _("Latitude and longitude, for example 45.46, 9.19. Empty uses the time zone.");
         }
 
         private void choose_file() {
@@ -136,7 +136,7 @@ namespace Singularity {
                 return () => {
                     importing = false;
                     if (failure != "") {
-                        import_row.subtitle = _("Could not import: %s").printf(failure);
+                        import_row.subtitle = _("Couldn't import: %s").printf(failure);
                         import_row.add_css_class("error");
                         return;
                     }

@@ -66,7 +66,7 @@ namespace Singularity.SidebarPages {
             status_group = new PreferencesGroup(_("Now"));
             add_group(status_group);
             list_group = new PreferencesGroup(_("Profiles"),
-                _("A profile changes only what you pick. Everything set to Don't Change stays as you left it, and is put back when the profile ends."));
+                _("Settings marked Don't Change stay untouched. The rest are restored when the profile ends."));
             add_group(list_group);
 
             var client = Client.get_default();
@@ -114,7 +114,7 @@ namespace Singularity.SidebarPages {
             if (!client.available) {
                 show_profile_artwork(null);
                 status_group.add_row(new ActionRow(_("Profiles Are Not Running"),
-                    _("The profiles service did not start. Log out and back in to try again."), "dialog-warning-symbolic"));
+                    _("The profiles service failed to start. Log out and back in to retry."), "dialog-warning-symbolic"));
                 return;
             }
             try {
@@ -139,7 +139,7 @@ namespace Singularity.SidebarPages {
                 row.add_suffix(off);
                 status_group.add_row(row);
             } else {
-                status_group.add_row(new ActionRow(_("No Profile"), _("Your settings are as you left them"), "focus-custom-symbolic"));
+                status_group.add_row(new ActionRow(_("No Profile"), "", "focus-custom-symbolic"));
             }
 
             foreach (var p in _set.profiles) {
@@ -156,7 +156,7 @@ namespace Singularity.SidebarPages {
                 row.activated.connect(() => open_profile.begin(id));
                 list_group.add_row(row);
             }
-            var add = new ActionRow(_("Add Profile…"), _("Starts with everything set to Don't Change"), "list-add-symbolic");
+            var add = new ActionRow(_("Add Profile…"), "", "list-add-symbolic");
             add.activatable = true;
             add.add_suffix(NotificationSettingsPage.chevron());
             add.activated.connect(() => create.begin());
@@ -208,7 +208,7 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.navigate_to("profiles"));
 
             var status = new PreferencesGroup(_("Status"));
-            on_row = new SwitchRow(_("Turn On Now"), _("Stays on until you turn it off or pick another profile"));
+            on_row = new SwitchRow(_("Turn On Now"), "");
             on_row.switch_btn.notify["active"].connect(() => {
                 if (_syncing) return;
                 if (on_row.switch_btn.active) {
@@ -232,7 +232,7 @@ namespace Singularity.SidebarPages {
                 });
                 status.add_row(name_row);
             }
-            var announce = new SwitchRow(_("Tell Me When It Changes"), _("A notification says which profile turned on and why"));
+            var announce = new SwitchRow(_("Tell Me When It Changes"), "");
             announce.switch_btn.active = p.announce;
             announce.switch_btn.notify["active"].connect(() => {
                 p.announce = announce.switch_btn.active;
@@ -265,7 +265,7 @@ namespace Singularity.SidebarPages {
             add_group(disturb);
 
             rules_group = new PreferencesGroup(_("Turn On Automatically"),
-                _("When more than one profile could turn on, the one with the most specific rule wins."));
+                _("When several profiles match, the most specific rule wins."));
             add_group(rules_group);
             rebuild_rules();
 
@@ -290,7 +290,7 @@ namespace Singularity.SidebarPages {
 
             var actions = new PreferencesGroup(_("Save"));
             var capture = new ActionRow(_("Save As It Is Now"),
-                _("Every setting this profile can change takes the value it has right now"), "document-save-symbolic");
+                _("Captures the current value of every setting"), "document-save-symbolic");
             var capture_btn = new Button.with_label(_("Save"));
             capture_btn.valign = Align.CENTER;
             capture_btn.add_css_class("pill");
@@ -315,7 +315,7 @@ namespace Singularity.SidebarPages {
                 });
             });
             actions.add_row(capture);
-            var reset = new ActionRow(_("Change Nothing"), _("Every setting goes back to Don't Change"), "edit-clear-symbolic");
+            var reset = new ActionRow(_("Change Nothing"), _("Resets every setting to Don't Change"), "edit-clear-symbolic");
             var reset_btn = new Button.with_label(_("Reset"));
             reset_btn.valign = Align.CENTER;
             reset_btn.add_css_class("pill");
@@ -332,7 +332,7 @@ namespace Singularity.SidebarPages {
 
             if (!p.builtin) {
                 var danger = new PreferencesGroup(_("Remove"));
-                var remove = new ConfirmRow(_("Remove Profile"), _("Its settings and rules are removed too"), "user-trash-symbolic");
+                var remove = new ConfirmRow(_("Remove Profile"), "", "user-trash-symbolic");
                 remove.confirm_label = _("Remove");
                 remove.confirmed.connect(() => {
                     client.remove.begin(p.id, (o, res) => {
@@ -360,7 +360,7 @@ namespace Singularity.SidebarPages {
             on_row.switch_btn.active = on;
             on_row.subtitle = on && client.reason != "manual" && client.detail != ""
                 ? client.detail
-                : _("Stays on until you turn it off or pick another profile");
+                : "";
             _syncing = false;
         }
 
@@ -622,22 +622,22 @@ namespace Singularity.SidebarPages {
             change_row.switch_btn.active = json != null;
             top.add_row(change_row);
             silence_row = new SwitchRow(_("Silence Notifications"),
-                _("Silenced notifications wait quietly in the notification centre"));
+                _("Silenced notifications wait in the notification centre"));
             silence_row.switch_btn.active = silence;
             top.add_row(silence_row);
             add_group(top);
 
-            people_group = new PreferencesGroup(_("Allowed People"), _("Notifications that name these contacts still come through."));
-            apps_group = new PreferencesGroup(_("Allowed Apps"), _("These apps can always notify you."));
+            people_group = new PreferencesGroup(_("Allowed People"), _("Notifications from these contacts come through."));
+            apps_group = new PreferencesGroup(_("Allowed Apps"), "");
             var exceptions = new PreferencesGroup(_("Exceptions"));
             exceptions.add_row(flag_row(_("Time-Sensitive Notifications"), _("Apps set to time-sensitive come through"),
                 () => mode.allow_time_sensitive, (v) => mode.allow_time_sensitive = v));
-            exceptions.add_row(flag_row(_("Repeated Calls"), _("A second call from the same person within three minutes comes through"),
+            exceptions.add_row(flag_row(_("Repeated Calls"), _("A second call within three minutes comes through"),
                 () => mode.allow_repeated_calls, (v) => mode.allow_repeated_calls = v));
             var extras = new PreferencesGroup(_("Badges and Sounds"));
-            extras.add_row(flag_row(_("Show Badges in the Dock"), _("Unread counts stay visible on app icons"),
+            extras.add_row(flag_row(_("Show Badges in the Dock"), "",
                 () => mode.show_badges, (v) => mode.show_badges = v));
-            extras.add_row(flag_row(_("Mute Notification Sounds"), _("Even notifications that come through stay quiet"),
+            extras.add_row(flag_row(_("Mute Notification Sounds"), _("Including notifications that come through"),
                 () => mode.mute_sounds, (v) => mode.mute_sounds = v));
             add_group(people_group);
             add_group(apps_group);
@@ -693,7 +693,7 @@ namespace Singularity.SidebarPages {
             foreach (var person in mode.allowed_people) {
                 people_group.add_row(new ActionRow(person.name, string.joinv(", ", person.handles), "avatar-default-symbolic"));
             }
-            var add_person = new ActionRow(_("Choose People…"), _("Pick from your contacts"), "list-add-symbolic");
+            var add_person = new ActionRow(_("Choose People…"), "", "list-add-symbolic");
             add_person.activatable = true;
             add_person.add_suffix(NotificationSettingsPage.chevron());
             add_person.activated.connect(() => view.open_subpage(new FocusPeoplePage(view, mode,
@@ -705,7 +705,7 @@ namespace Singularity.SidebarPages {
             foreach (string key in mode.allowed_apps) {
                 apps_group.add_row(new ActionRow(store.display_name(key), ""));
             }
-            var add_app = new ActionRow(_("Choose Apps…"), _("Pick apps that may notify you"), "list-add-symbolic");
+            var add_app = new ActionRow(_("Choose Apps…"), "", "list-add-symbolic");
             add_app.activatable = true;
             add_app.add_suffix(NotificationSettingsPage.chevron());
             add_app.activated.connect(() => view.open_subpage(new FocusAppsPage(view, mode,
@@ -727,7 +727,7 @@ namespace Singularity.SidebarPages {
             working = copy_rule(rule);
 
             conditions_group = new PreferencesGroup(_("When All of These Hold"),
-                _("A rule with more conditions is more specific and wins over simpler ones."));
+                _("More conditions make a rule more specific, and the most specific rule wins."));
             add_group(conditions_group);
 
             var add_box = new PreferencesGroup(_("Add a Condition"));
@@ -815,7 +815,7 @@ namespace Singularity.SidebarPages {
         private void rebuild() {
             conditions_group.clear();
             if (working.conditions.size == 0) {
-                conditions_group.add_row(new ActionRow(_("No Conditions Yet"), _("Add one below"), "dialog-information-symbolic"));
+                conditions_group.add_row(new ActionRow(_("No Conditions Yet"), "", "dialog-information-symbolic"));
             }
             foreach (var c in working.conditions) conditions_group.add_row(condition_row(c));
         }
@@ -903,7 +903,7 @@ namespace Singularity.SidebarPages {
                     return row;
                 }
                 case ConditionKind.BATTERY: {
-                    var row = new SpinRow(condition_kind_label(c.kind), _("Turns on below this charge, on battery"), 5, 95, 5, c.below_percent);
+                    var row = new SpinRow(condition_kind_label(c.kind), _("On battery, below this charge"), 5, 95, 5, c.below_percent);
                     row.spin_btn.value_changed.connect(() => c.below_percent = (int) row.spin_btn.value);
                     row.add_suffix(remove_button(c));
                     return row;
@@ -936,8 +936,8 @@ namespace Singularity.SidebarPages {
             chosen = ProfileAppEntry.list_from(value ?? "[]");
 
             var top = new PreferencesGroup(_("Apps"),
-                key == "open" ? _("These apps open when the profile starts, and close when it ends unless they hold unsaved work.")
-                              : _("These apps close when the profile starts and open again when it ends. Apps with unsaved work stay open."));
+                key == "open" ? _("Open when the profile starts and close when it ends, unless they hold unsaved work.")
+                              : _("Close when the profile starts and reopen when it ends. Apps with unsaved work stay open."));
             change_row = new SwitchRow(_("Change Apps"), _("Off means Don't Change"));
             change_row.switch_btn.active = value != null;
             change_row.switch_btn.notify["active"].connect(save);
@@ -982,7 +982,7 @@ namespace Singularity.SidebarPages {
         private void rebuild_chosen() {
             chosen_group.clear();
             if (chosen.size == 0) {
-                chosen_group.add_row(new ActionRow(_("No Apps"), _("Pick apps below"), "view-app-grid-symbolic"));
+                chosen_group.add_row(new ActionRow(_("No Apps"), "", "view-app-grid-symbolic"));
                 return;
             }
             string[] screens = editor.fact_list("screens");

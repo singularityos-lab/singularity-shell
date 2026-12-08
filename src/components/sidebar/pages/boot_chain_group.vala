@@ -25,7 +25,7 @@ namespace Singularity.SidebarPages {
         }
 
         public BootChainGroup() {
-            base(_("Startup"), _("The pieces that start this computer, and the version of each one."));
+            base(_("Startup"), "");
             visible = false;
 
             loader_row = new ActionRow(_("Boot Loader"));
@@ -39,7 +39,7 @@ namespace Singularity.SidebarPages {
             add_row(loader_row);
 
             auto_row = new SwitchRow(_("Update Boot Loader Automatically"),
-                _("A new boot loader is tried once on the next restart and kept only if the computer starts with it."));
+                _("A new boot loader runs once on trial and stays only if the computer starts."));
             auto_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing) set_auto.begin(auto_row.switch_btn.active);
             });
@@ -51,7 +51,7 @@ namespace Singularity.SidebarPages {
             pending_row = new ActionRow(_("Update Waiting for Restart"));
             pending_label = value_label(pending_row);
             add_row(pending_row);
-            previous_row = new ActionRow(_("Previous System"), _("Started automatically if the running system fails."));
+            previous_row = new ActionRow(_("Previous System"), _("Starts if the running system fails."));
             previous_label = value_label(previous_row);
             add_row(previous_row);
             recovery_row = new ActionRow(_("Recovery"));
@@ -105,9 +105,9 @@ namespace Singularity.SidebarPages {
             int latest = (int) status.get_int_member_with_default("available", 0);
             loader_label.label = installed > 0 ? _("Version %d").printf(installed) : _("Unknown");
             if (candidate > 0) {
-                loader_row.subtitle = _("Version %d is tried on the next restart.").printf(candidate);
+                loader_row.subtitle = _("Version %d runs on trial at the next restart.").printf(candidate);
             } else if (failed > 0 && failed >= latest) {
-                loader_row.subtitle = _("Version %d did not start on this computer, version %d stays.").printf(failed, installed);
+                loader_row.subtitle = _("Version %d failed to start, version %d stays.").printf(failed, installed);
             } else if (latest > installed) {
                 loader_row.subtitle = _("Version %d is available.").printf(latest);
             } else {
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
             string running = running_version();
             if (running == "") running = slot(status, "active");
             show_value(running_row, running_label, running);
-            running_row.subtitle = trial && candidate == 0 ? _("On trial: kept after it starts correctly.") : "";
+            running_row.subtitle = trial && candidate == 0 ? _("On trial until it starts correctly.") : "";
             string next = slot(status, "next");
             show_value(pending_row, pending_label, next.has_prefix("loader ") || next == running ? "" : next);
             show_value(previous_row, previous_label, slot(status, "prev"));
@@ -180,7 +180,7 @@ namespace Singularity.SidebarPages {
                 string? line;
                 while ((line = yield input.read_line_async(Priority.DEFAULT, cancellable)) != null) {
                     if (in_body) {
-                        if (body.len + line.length > 65536) throw new IOError.INVALID_DATA(_("The update service sent an invalid answer"));
+                        if (body.len + line.length > 65536) throw new IOError.INVALID_DATA(_("The update service sent an invalid reply"));
                         body.append(line);
                     } else if (line.chomp() == "") {
                         in_body = true;
@@ -190,11 +190,11 @@ namespace Singularity.SidebarPages {
                 parser.load_from_data(body.str);
                 var root = parser.get_root();
                 if (root == null || root.get_node_type() != Json.NodeType.OBJECT) {
-                    throw new IOError.INVALID_DATA(_("The update service sent an invalid answer"));
+                    throw new IOError.INVALID_DATA(_("The update service sent an invalid reply"));
                 }
                 return root.get_object();
             } catch (IOError.CANCELLED e) {
-                throw new IOError.TIMED_OUT(_("The update service did not answer in time"));
+                throw new IOError.TIMED_OUT(_("The update service timed out"));
             } finally {
                 if (!cancellable.is_cancelled()) Source.remove(timeout_id);
             }

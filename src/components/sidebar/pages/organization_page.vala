@@ -29,12 +29,12 @@ namespace Singularity.SidebarPages {
             unavailable.compact = true;
             unavailable.icon_name = "network-workgroup-symbolic";
             unavailable.title = _("Device Management Not Installed");
-            unavailable.description = _("This system cannot be managed by an organization.");
+            unavailable.description = _("This system does not support organization management.");
             unavailable.visible = false;
             add_widget(unavailable);
 
             enroll_group = new PreferencesGroup(_("Enroll This Device"),
-                _("Your organization gives you its address and an enrollment code. Once enrolled, it can see whether this device is up to date and protected, apply its settings, and lock or erase the device if it is lost."));
+                _("Requires the address and enrollment code from your organization. Once enrolled, it sees whether this device is updated and protected, applies its settings, and can lock or erase it if lost."));
             server_row = new EntryRow(_("Organization Address"));
             server_row.input_purpose = InputPurpose.URL;
             code_row = new EntryRow(_("Enrollment Code"));
@@ -58,7 +58,7 @@ namespace Singularity.SidebarPages {
             add_widget(enroll_btn);
 
             managed_group = new PreferencesGroup(_("Managed by Your Organization"),
-                _("Your organization can see whether this device is up to date and protected, apply its settings, and lock or erase the device if it is lost. It cannot read your files."));
+                _("Your organization sees whether this device is updated and protected, applies its settings, and can lock or erase it if lost. It cannot read your files."));
             server_info = info_row(_("Organization"), "network-workgroup-symbolic");
             device_info = info_row(_("Device ID"), "computer-symbolic");
             group_info = info_row(_("Group"), "system-users-symbolic");
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
             if (busy) return;
             string server = server_row.text.strip();
             if (server == "") {
-                fail(new OrganizationError.INVALID(_("Enter the address your organization gave you.")));
+                fail(new OrganizationError.INVALID(_("Enter your organization's address.")));
                 return;
             }
             busy = true;

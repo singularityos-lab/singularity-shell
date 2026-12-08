@@ -405,7 +405,7 @@ namespace Singularity {
                                 var app = GLib.Application.get_default() as Sit.Application;
                                 var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Start Wi-Fi Hotspot?"),
                                     "network-wireless-hotspot-symbolic",
-                                    _("Your current Wi-Fi connection will be disconnected, because the adapter can only join a network or host a hotspot, not both."),
+                                    _("This disconnects the current Wi-Fi. The adapter cannot join a network and host a hotspot at once."),
                                     _("Start Hotspot"), Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
                                 dlg.response.connect((r) => {
                                     if (r == Singularity.Widgets.ConfirmDialog.Response.PRIMARY)
@@ -486,7 +486,7 @@ namespace Singularity {
                         _inactive_tile_grid.add_css_class("quick-settings-inactive-grid");
 
                         var compact_row = new SwitchRow(_("Compact Mode"),
-                            _("Show quick settings as icon controls"),
+                            _("Icon-only quick settings"),
                             settings.get_boolean("quick-settings-compact"));
                         settings.bind("quick-settings-compact", compact_row.switch_btn,
                             "active", SettingsBindFlags.DEFAULT);

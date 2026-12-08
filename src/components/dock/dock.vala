@@ -2041,8 +2041,8 @@ namespace Singularity {
                         app,
                         version,
                         "sinty",
-                        _("The update was downloaded and verified. Restart to apply it. Your session will close."),
-                        _("Restart now"),
+                        _("Update verified. Restarting closes your session."),
+                        _("Restart Now"),
                         () => indicator.apply_update()
                     );
                     dialog.open_dialog();
@@ -2056,7 +2056,7 @@ namespace Singularity {
                         "sinty",
                         relogin
                             ? _("Log out and back in to finish updating.")
-                            : _("An update is ready and can be applied now: some parts of the desktop restart, your work and apps stay open."),
+                            : _("Applying restarts parts of the desktop. Apps stay open."),
                         relogin ? _("Log Out") : _("Apply Now"),
                         () => {
                             if (relogin)
@@ -2528,8 +2528,8 @@ namespace Singularity {
                 var info = app_system.resolve_app_for_id(app_id);
                 if (info != null && info.get_display_name() != null) name = info.get_display_name();
                 string body = has_windows
-                    ? _("The system could not tell which process owns its windows, so nothing was stopped.")
-                    : _("It has no open windows to identify its process, so nothing was stopped.");
+                    ? _("Couldn't identify the process that owns its windows.")
+                    : _("It has no open windows, so its process is unknown.");
                 var hints = new HashTable<string, Variant>(str_hash, str_equal);
                 hints.insert("urgency", new Variant.byte(1));
                 SystemMonitor.get_default().notifications.notify(_("Dock"), 0,

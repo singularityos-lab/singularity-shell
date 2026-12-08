@@ -302,11 +302,11 @@ namespace Singularity.Crash {
             string[] actions;
             if (verdict == RateLimiter.Verdict.REPEATED) {
                 summary = _("%s keeps quitting unexpectedly").printf(name);
-                body = _("It quit several times in the last few minutes. Details show what went wrong.");
+                body = _("It quit several times in the last few minutes.");
                 actions = { "default", _("Details"), "details", _("Details") };
             } else {
                 summary = _("%s quit unexpectedly").printf(name);
-                body = _("Nothing was sent anywhere. Details show what went wrong.");
+                body = _("Nothing was sent anywhere.");
                 actions = { "default", _("Details"), "reopen", _("Reopen"), "details", _("Details") };
             }
             var hints = new HashTable<string, Variant>(str_hash, str_equal);
@@ -344,7 +344,7 @@ namespace Singularity.Crash {
                 if (kind == SourceKind.COREDUMPCTL) return _("Collected by systemd-coredump, with backtraces.");
             }
             foreach (var kind in kinds) {
-                if (kind == SourceKind.LAUNCHER) return _("Only apps opened from the desktop are noticed, without backtraces.");
+                if (kind == SourceKind.LAUNCHER) return _("Only apps opened from the desktop, without backtraces.");
             }
             return _("No crash data is collected on this system.");
         }

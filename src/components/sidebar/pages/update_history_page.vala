@@ -18,7 +18,7 @@ namespace Singularity.SidebarPages {
             empty.compact = true;
             empty.icon_name = "document-open-recent";
             empty.title = _("No Updates Yet");
-            empty.description = _("Updates appear here after they are installed.");
+            empty.description = "";
             empty.visible = false;
             add_widget(empty);
 

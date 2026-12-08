@@ -550,7 +550,7 @@ namespace Singularity {
 
             var request = mode == "window" ? _window_recording_request() : _screen_recording_request();
             if (request == null) {
-                _notify_recording_failed(_("Could not find the screen to record."));
+                _notify_recording_failed(_("Couldn't find the screen to record."));
                 return;
             }
             _start_recording_after(request, delay_secs);
@@ -622,7 +622,7 @@ namespace Singularity {
                 picker = new GLib.Subprocess(
                     GLib.SubprocessFlags.STDOUT_PIPE | GLib.SubprocessFlags.STDERR_SILENCE, helper);
             } catch (Error e) {
-                _notify_recording_failed(_("Could not open the region selector: %s").printf(e.message));
+                _notify_recording_failed(_("Couldn't open the region selector: %s").printf(e.message));
                 return;
             }
             _region_picker = picker;
@@ -638,12 +638,12 @@ namespace Singularity {
 
                 int x, y, w, h;
                 if (!_parse_region(output, out x, out y, out w, out h)) {
-                    _notify_recording_failed(_("The selected region is not valid."));
+                    _notify_recording_failed(_("Invalid region."));
                     return;
                 }
                 var monitor = monitor_for_geometry(x, y, w, h);
                 if (monitor == null || monitor.get_connector() == null) {
-                    _notify_recording_failed(_("Could not find the screen to record."));
+                    _notify_recording_failed(_("Couldn't find the screen to record."));
                     return;
                 }
                 var geo = monitor.get_geometry();
@@ -841,7 +841,7 @@ namespace Singularity {
                 app,
                 _("Screenshots unavailable"),
                 "camera-photo-symbolic",
-                _("Singularity could not capture a screenshot. The screenshot service is not available in this session. This usually means you are not running inside the Singularity session, or xdg-desktop-portal-singularity is not installed. See the documentation for details."),
+                _("The screenshot service is unavailable in this session. Screenshots require the Singularity session and xdg-desktop-portal-singularity."),
                 _("Open documentation"),
                 () => {
                     try {

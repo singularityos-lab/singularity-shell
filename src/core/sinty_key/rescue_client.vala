@@ -44,11 +44,11 @@ namespace Singularity.SintyKey {
             data.length = (int) raw.get_data_size();
             string text = (string) data;
             int at = text.index_of("\r\n\r\n");
-            if (at < 0) throw new KeyError.FAILED(_("The rescue did not answer."));
+            if (at < 0) throw new KeyError.FAILED(_("The rescue service did not respond."));
             var parser = new Json.Parser();
             parser.load_from_data(text.substring(at + 4));
             var root = parser.get_root();
-            if (root == null || root.get_node_type() != Json.NodeType.OBJECT) throw new KeyError.FAILED(_("The rescue did not answer."));
+            if (root == null || root.get_node_type() != Json.NodeType.OBJECT) throw new KeyError.FAILED(_("The rescue service did not respond."));
             return root.get_object();
         }
 

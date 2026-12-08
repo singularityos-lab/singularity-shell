@@ -44,7 +44,7 @@ namespace Singularity.SidebarPages {
             add_widget(hero_orb);
 
             var general = new PreferencesGroup(_("Sinty AI"),
-                _("Off unless you turn it on. Without a model nothing on this computer uses AI."));
+                _("Off by default. Without a model, nothing uses AI."));
             enabled_row = new SwitchRow(_("Use AI"), _("Press Super+A to ask"));
             general.add_row(enabled_row);
             add_group(general);
@@ -54,7 +54,7 @@ namespace Singularity.SidebarPages {
             enabled_row.switch_btn.active = AgentConfig.configured();
 
             model_group = new PreferencesGroup(_("Model"),
-                _("Claude Code and Codex use your own login in their programs. Keys stay in the keyring."));
+                _("Claude Code and Codex use their own login. Keys are stored in the keyring."));
             string[] provider_names = { _("This Computer"), _("Claude Code"), _("Codex"), _("Claude API"), _("Ollama Cloud") };
             var provider_options = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
             for (int i = 0; i < PROVIDERS.length; i++) {
@@ -110,24 +110,24 @@ namespace Singularity.SidebarPages {
             voice_row.switch_btn.notify["active"].connect(() => save_flag("voice", voice_row.switch_btn.active));
             behaviour_group.add_row(voice_row);
             background_row = new SwitchRow(_("Work in the Background"),
-                _("Finish tasks while you use other apps. It still asks before anything that cannot be undone."),
+                _("Tasks continue while you use other apps. Irreversible actions still ask first."),
                 AgentConfig.flag("background", false));
             background_row.switch_btn.notify["active"].connect(() => save_flag("background", background_row.switch_btn.active));
             behaviour_group.add_row(background_row);
             add_group(behaviour_group);
 
             tasks_group = new PreferencesGroup(_("Background Tasks"),
-                _("Ask Sinty AI for one, such as: every morning at 8 sort my mail. They run only while Work in the Background is on."));
+                _("Ask Sinty AI for one, for example: every morning at 8 sort my mail. Requires Work in the Background."));
             add_group(tasks_group);
             fill_tasks();
 
             changes_group = new PreferencesGroup(_("Recent Changes"),
-                _("What Sinty AI changed on this computer, newest first."));
+                "");
             add_group(changes_group);
             fill_changes.begin();
 
             var phones = new PreferencesGroup(_("Phones"),
-                _("Ask Sinty AI from a paired phone. It has the same powers as this panel and asks you the same questions."));
+                _("Ask Sinty AI from a paired phone, with the same permissions as on this computer."));
             var phones_row = new ActionRow(_("Paired Phones"), phones_summary(), "phone-symbolic");
             phones_row.activatable = true;
             var arrow = new Image.from_icon_name("go-next-symbolic");
@@ -426,7 +426,7 @@ namespace Singularity.SidebarPages {
                     AgentConfig.BINARY, "key", provider_row.current_value);
                 yield process.communicate_utf8_async(key, null, null, null);
                 if (!process.get_successful()) {
-                    key_row.placeholder_text = _("Not saved: the keyring refused the key");
+                    key_row.placeholder_text = _("Not saved, the keyring rejected the key");
                     return false;
                 }
                 stored_key = key;
@@ -434,7 +434,7 @@ namespace Singularity.SidebarPages {
                 return true;
             } catch (Error e) {
                 warning("Cannot store the API key: %s", e.message);
-                key_row.placeholder_text = _("Not saved: the keyring refused the key");
+                key_row.placeholder_text = _("Not saved, the keyring rejected the key");
                 return false;
             }
         }

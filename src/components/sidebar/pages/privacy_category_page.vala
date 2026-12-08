@@ -43,7 +43,7 @@ namespace Singularity.SidebarPages {
                 add_group(live_group);
             } else if (category.id == "background") {
                 live_group = new PreferencesGroup(_("Running in Background"),
-                    _("Stop an app to close it until you open it again."));
+                    "");
                 live_group.visible = false;
                 add_group(live_group);
                 BackgroundApps.get_default().changed.connect(() => refresh_live.begin());
@@ -77,7 +77,7 @@ namespace Singularity.SidebarPages {
             loading = true;
             if (category.id == "location" && !(yield location_service_available())) {
                 show_unavailable(_("Location Services Unavailable"),
-                    _("This computer has no location service. Install GeoClue to let apps find where you are."));
+                    _("No location service. Requires GeoClue."));
                 loading = false;
                 return;
             }
@@ -85,7 +85,7 @@ namespace Singularity.SidebarPages {
             var sandboxed = yield sandboxed_rows();
             if (!store && sandboxed.length == 0) {
                 show_unavailable(_("Permissions Unavailable"),
-                    _("The permission store of the desktop portal is not running, so app permissions cannot be read."));
+                    _("The desktop portal permission store is not running."));
                 loading = false;
                 return;
             }
@@ -202,7 +202,7 @@ namespace Singularity.SidebarPages {
                 PrivacyInUse[] clients = category.id == "camera" ? yield PrivacyInUse.camera() : yield PrivacyInUse.microphone();
                 foreach (var client in clients) {
                     var row = live_row(client.app_id, client.name,
-                        category.id == "camera" ? _("Using a camera now") : _("Recording sound now"));
+                        category.id == "camera" ? _("Using a camera") : _("Recording sound"));
                     live_group.add_row(row);
                     count++;
                 }

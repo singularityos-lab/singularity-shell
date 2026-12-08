@@ -47,7 +47,7 @@ namespace Singularity.SidebarPages {
 
         private void build_ui() {
             var group = new PreferencesGroup(_("General"));
-            power_row = new SwitchRow(_("Bluetooth"), _("Turn Bluetooth on or off"), false);
+            power_row = new SwitchRow(_("Bluetooth"), "", false);
             power_row.switch_btn.notify["active"].connect(() => {
                 if (_syncing) return;
                 manager.set_power.begin(power_row.active);
@@ -56,7 +56,7 @@ namespace Singularity.SidebarPages {
             add_group(group);
             devices_group = new PreferencesGroup(_("Devices"));
             var search = new Singularity.Widgets.SearchEntry();
-            search.placeholder_text = _("Search devices...");
+            search.placeholder_text = _("Search devices…");
             search.margin_top = 4;
             search.margin_bottom = 4;
             search.margin_start = 8;
@@ -128,7 +128,7 @@ namespace Singularity.SidebarPages {
                 if (manager.connecting_path == dev_path) {
                     var spinner = new Spinner();
                     spinner.spinning = true;
-                    spinner.tooltip_text = _("Connecting...");
+                    spinner.tooltip_text = _("Connecting…");
                     row.add_suffix(spinner);
                 } else {
                     var btn = new Button();

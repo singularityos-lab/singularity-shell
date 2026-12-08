@@ -22,25 +22,25 @@ namespace Singularity.SidebarPages {
             unavailable.compact = true;
             unavailable.icon_name = "singularity-firmware";
             unavailable.title = _("Firmware Updates Unavailable");
-            unavailable.description = _("The firmware update service, fwupd, is not installed or not running on this system.");
+            unavailable.description = _("fwupd is not installed or not running.");
             unavailable.visible = false;
             add_widget(unavailable);
 
-            devices_group = new PreferencesGroup(_("Devices"), _("Firmware comes from device makers through the Linux Vendor Firmware Service."));
+            devices_group = new PreferencesGroup(_("Devices"), _("From device makers, through the Linux Vendor Firmware Service."));
             refresh_spinner = new Spinner();
             refresh_spinner.valign = Align.CENTER;
             refresh_spinner.visible = false;
             devices_group.add_header_suffix(refresh_spinner);
             refresh_btn = new Button.with_label(_("Refresh"));
             refresh_btn.valign = Align.CENTER;
-            refresh_btn.tooltip_text = _("Download the latest list of firmware from the Linux Vendor Firmware Service");
+            refresh_btn.tooltip_text = _("Refresh Firmware List");
             refresh_btn.clicked.connect(() => refresh_metadata.begin());
             devices_group.add_header_suffix(refresh_btn);
             devices_group.visible = false;
             add_group(devices_group);
 
             drivers_group = new PreferencesGroup(_("Drivers"),
-                _("Extra drivers from device makers, installed outside the system packages."));
+                _("Drivers from device makers, outside the system packages."));
             add_group(drivers_group);
 
             if (GraphicsDriverGroup.available()) add_group(new GraphicsDriverGroup());
@@ -72,7 +72,7 @@ namespace Singularity.SidebarPages {
                 foreach (var remote in yield Client.get_default().remotes()) {
                     if (remote.enabled && remote.downloads && remote.modified > newest) newest = remote.modified;
                 }
-                string base_text = _("Firmware comes from device makers through the Linux Vendor Firmware Service.");
+                string base_text = _("From device makers, through the Linux Vendor Firmware Service.");
                 devices_group.description = newest > 0
                     ? _("%s Last refreshed %s.").printf(base_text, UpdatesPage.ago((int64) newest))
                     : _("%s Not refreshed yet.").printf(base_text);
@@ -94,7 +94,7 @@ namespace Singularity.SidebarPages {
             devices_group.clear();
             if (devices.size == 0) {
                 devices_group.add_row(new ActionRow(_("No Supported Devices"),
-                    _("None of the devices in this computer can receive firmware updates this way."), "object-select-symbolic"));
+                    _("No device in this computer supports firmware updates through fwupd."), "object-select-symbolic"));
                 return;
             }
             foreach (var device in devices) devices_group.add_row(device_row(device));
@@ -112,7 +112,7 @@ namespace Singularity.SidebarPages {
             var latest = device.latest;
             string subtitle;
             if (device.update_state == 4) {
-                subtitle = _("Restart the computer to finish the update");
+                subtitle = _("Restart to finish the update");
             } else if (latest != null) {
                 subtitle = _("Version %s, update to %s available").printf(device.version, latest.version);
             } else if (device.version != "") {
@@ -127,11 +127,11 @@ namespace Singularity.SidebarPages {
             if (latest != null) {
                 string notes = latest.notes != "" ? latest.notes : latest.summary;
                 var release_row = new ActionRow(_("Version %s").printf(latest.version),
-                    notes != "" ? notes : _("The maker did not publish release notes."));
+                    notes != "" ? notes : _("No release notes."));
                 row.add_row(release_row);
                 string[] needs = {};
-                if (device.needs_restart) needs += _("The computer restarts to install it.");
-                if (device.requires_ac) needs += _("The charger must be connected.");
+                if (device.needs_restart) needs += _("Installs during a restart.");
+                if (device.requires_ac) needs += _("Requires the charger.");
                 if (latest.size > 0) needs += _("Download size %s.").printf(format_size(latest.size));
                 var update_row = new ActionRow(_("Update Firmware"), string.joinv(" ", needs));
                 var spinner = new Spinner();
@@ -154,12 +154,12 @@ namespace Singularity.SidebarPages {
         private void confirm_install(Device device, Release release, ActionRow row, Button button, Spinner spinner) {
             var app = GLib.Application.get_default() as Sit.Application;
             string description = device.needs_restart
-                ? _("%s updates to version %s. The update finishes while the computer restarts, so save your work first.").printf(device.name, release.version)
-                : _("%s updates to version %s. Do not unplug it or turn off the computer until it finishes.").printf(device.name, release.version);
+                ? _("%s updates to version %s during a restart. Save your work first.").printf(device.name, release.version)
+                : _("%s updates to version %s. Keep it connected and the computer on until it finishes.").printf(device.name, release.version);
             var dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Update Firmware?"), "singularity-firmware", description,
                 _("Update"), ConfirmDialog.ActionStyle.SUGGESTED);
             if (device.requires_ac) {
-                var label = new Label(_("Connect the charger before you continue."));
+                var label = new Label(_("Connect the charger first."));
                 label.wrap = true;
                 label.max_width_chars = 42;
                 label.add_css_class("dim-label");
@@ -177,7 +177,7 @@ namespace Singularity.SidebarPages {
             button.visible = false;
             spinner.visible = true;
             spinner.spinning = true;
-            row.subtitle = _("Downloading and installing...");
+            row.subtitle = _("Downloading and installing…");
             try {
                 yield Client.get_default().install(device, release);
                 installing = false;
@@ -220,7 +220,7 @@ namespace Singularity.SidebarPages {
             }
             if (count == 0) {
                 drivers_group.add_row(new ActionRow(_("No Extra Drivers Needed"),
-                    _("The devices in this computer work with the drivers the system already has."), "object-select-symbolic"));
+                    _("The system drivers cover every device."), "object-select-symbolic"));
             }
         }
 
@@ -238,13 +238,13 @@ namespace Singularity.SidebarPages {
             if (driver.license != "") row.add_row(new ActionRow(_("License"), driver.license));
 
             if (driver.installed) {
-                row.add_row(driver_action(driver, "reinstall", _("Reinstall the Driver"), _("Download it again if the device stops working"), _("Reinstall"), row));
-                row.add_row(driver_action(driver, "remove", _("Remove the Driver"), _("The device stops working until the driver is installed again"), _("Remove"), row));
+                row.add_row(driver_action(driver, "reinstall", _("Reinstall the Driver"), _("Downloads it again"), _("Reinstall"), row));
+                row.add_row(driver_action(driver, "remove", _("Remove the Driver"), _("The device stops working without it"), _("Remove"), row));
             } else {
                 row.add_row(driver_action(driver, "install", _("Install Driver"), _("Downloaded from %s").printf(driver.host), _("Install"), row));
             }
             if (driver.provider.setup_page != "") {
-                var setup = new ActionRow(_("Set Up the Device"), _("Open the settings that use this device"));
+                var setup = new ActionRow(_("Set Up the Device"), "");
                 setup.activatable = true;
                 var chevron = new Image.from_icon_name("go-next-symbolic");
                 chevron.pixel_size = 12;
@@ -277,20 +277,20 @@ namespace Singularity.SidebarPages {
             Singularity.Shell.ShellConfirmDialog dialog;
             if (mode == "remove") {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the Manufacturer's Driver?"), "user-trash",
-                    _("The %s stops working until the driver is installed again. Its settings are kept.").printf(driver.provider.name.down()),
+                    _("The %s stops working until the driver is reinstalled. Its settings remain.").printf(driver.provider.name.down()),
                     _("Remove"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             } else {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app,
                     mode == "reinstall" ? _("Reinstall the Manufacturer's Driver?") : _("Install the Manufacturer's Driver?"),
                     "dialog-warning",
-                    _("%s is proprietary software from %s. It is not part of Singularity, its source code is not available, and Singularity cannot review or update it.").printf(driver.name, driver.vendor),
+                    _("%s is proprietary software from %s, without source code. Singularity cannot review or update it.").printf(driver.name, driver.vendor),
                     mode == "reinstall" ? _("Reinstall") : _("Install"), ConfirmDialog.ActionStyle.SUGGESTED);
                 string[] details = {
-                    _("Downloaded from: %s, where the vendor publishes it").printf(driver.host),
-                    _("Installed as a Singularity driver plugin. No system packages are installed or changed."),
+                    _("Source: %s").printf(driver.host),
+                    _("Installs as a Singularity driver plugin. System packages stay unchanged."),
                     _("Version: %s, %s").printf(driver.version, format_size((uint64) driver.size)),
                     _("License: %s").printf(driver.license),
-                    _("The download is checked against a known fingerprint before anything is installed."),
+                    _("Verified against a known fingerprint before installing."),
                 };
                 foreach (string text in details) {
                     var label = new Label(text);
@@ -312,7 +312,7 @@ namespace Singularity.SidebarPages {
             button.visible = false;
             spinner.visible = true;
             spinner.spinning = true;
-            row.subtitle = mode == "remove" ? _("Removing the driver...") : _("Downloading and installing the driver...");
+            row.subtitle = mode == "remove" ? _("Removing the driver…") : _("Downloading and installing the driver…");
             try {
                 if (mode == "remove") {
                     yield driver.uninstall();
@@ -322,7 +322,7 @@ namespace Singularity.SidebarPages {
                 yield load_drivers();
                 return;
             } catch (Error e) {
-                row.subtitle = (e is IOError.CANCELLED) ? _("Nothing was changed") : e.message;
+                row.subtitle = (e is IOError.CANCELLED) ? _("Nothing changed") : e.message;
             }
             spinner.spinning = false;
             spinner.visible = false;

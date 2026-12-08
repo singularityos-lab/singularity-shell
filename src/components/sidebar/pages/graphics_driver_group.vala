@@ -25,7 +25,7 @@ namespace Singularity.SidebarPages {
 
         public GraphicsDriverGroup() {
             base(_("NVIDIA Graphics"),
-                _("The open driver works from the first start. The NVIDIA driver is installed only when you ask for it here."));
+                _("The open driver works out of the box. The NVIDIA driver installs only from here."));
             cards = read_cards();
             bool any_modern = false;
             foreach (var card in cards) {
@@ -34,7 +34,7 @@ namespace Singularity.SidebarPages {
             }
             if (!any_modern) return;
 
-            driver_row = new ActionRow(_("NVIDIA Driver"), _("Checking what this system offers"));
+            driver_row = new ActionRow(_("NVIDIA Driver"), _("Checking…"));
             spinner = new Spinner();
             spinner.valign = Align.CENTER;
             spinner.visible = true;
@@ -48,7 +48,7 @@ namespace Singularity.SidebarPages {
             add_row(driver_row);
 
             add_row(new ActionRow(_("Speed"),
-                _("In games the open driver reaches between about 40% and 70% of the NVIDIA driver. CUDA and some professional apps need the NVIDIA driver.")));
+                _("In games the open driver reaches about 40% to 70% of the NVIDIA driver. CUDA and some professional apps require the NVIDIA driver.")));
             refresh.begin();
         }
 
@@ -99,12 +99,12 @@ namespace Singularity.SidebarPages {
             }
             string subtitle = card.device >= FIRST_GSP_DEVICE
                 ? _("Device %04x at %s").printf(card.device, card.address)
-                : _("This card predates the GeForce 16 and RTX series. It keeps the open driver at its current speed, and the NVIDIA driver is not offered for it.");
+                : _("This card predates the GeForce 16 and RTX series. No NVIDIA driver is offered for it.");
             var row = new ActionRow(_("Graphics Card"), subtitle, "video-display-symbolic");
             var label = new Label(driver);
             label.add_css_class("dim-label");
             row.add_suffix(label);
-            if (card.driver == "") row.subtitle = _("It did not start. Details are in Logs.");
+            if (card.driver == "") row.subtitle = _("Failed to start. Details in Logs.");
             return row;
         }
 
@@ -127,7 +127,7 @@ namespace Singularity.SidebarPages {
                 action_btn.visible = false;
                 driver_row.subtitle = error != ""
                     ? _("Cannot reach the update service: %s").printf(error)
-                    : _("Not offered for this version of Sinty OS yet.");
+                    : _("Not available for this Sinty OS version yet.");
                 return;
             }
             chosen = bundle.get_boolean_member_with_default("chosen", false);
@@ -144,15 +144,15 @@ namespace Singularity.SidebarPages {
                 action_btn.label = _("Remove");
                 action_btn.add_css_class("destructive-action");
                 if (pending) {
-                    driver_row.subtitle = _("Installed. Restart to start using it.");
+                    driver_row.subtitle = _("Installed. Active after a restart.");
                 } else if (active) {
                     driver_row.subtitle = _("In use, version %d.").printf(installed);
                 } else {
-                    driver_row.subtitle = _("Installed, but it did not start, so the open driver is in use. Details are in Logs.");
+                    driver_row.subtitle = _("Installed but failed to start. The open driver is in use. Details in Logs.");
                 }
             } else if (!fits) {
                 action_btn.visible = false;
-                driver_row.subtitle = _("Update Sinty OS first: the NVIDIA driver on offer is built for a newer system.");
+                driver_row.subtitle = _("Update Sinty OS first. The available NVIDIA driver requires a newer version.");
             } else {
                 action_btn.label = _("Install");
                 action_btn.add_css_class("suggested-action");
@@ -176,16 +176,16 @@ namespace Singularity.SidebarPages {
             Singularity.Shell.ShellConfirmDialog dialog;
             if (chosen) {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the NVIDIA Driver?"), "user-trash",
-                    _("After a restart the open driver takes over. Games run slower and CUDA stops working."),
+                    _("The open driver takes over after a restart. Games run slower and CUDA stops working."),
                     _("Remove"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             } else {
                 dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Install the NVIDIA Driver?"), "dialog-warning",
-                    _("The NVIDIA driver is proprietary software from NVIDIA. Its source code is not available, and only NVIDIA can fix it."),
+                    _("Proprietary software from NVIDIA, without source code. Only NVIDIA can fix it."),
                     _("Install"), ConfirmDialog.ActionStyle.SUGGESTED);
                 string[] details = {
-                    _("It comes from the Sinty OS update service, signed and checked before it is used."),
-                    _("It is built for the system version you are running, and is updated together with it."),
-                    _("If it does not start, the open driver takes over on its own."),
+                    _("Signed and verified, from the Sinty OS update service."),
+                    _("Built for this system version and updated with it."),
+                    _("If it fails to start, the open driver takes over."),
                 };
                 foreach (string text in details) {
                     var label = new Label(text);

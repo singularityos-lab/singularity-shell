@@ -45,7 +45,7 @@ namespace Singularity.Dictation {
                 start_file();
             } else {
                 string[]? argv = recorder_argv();
-                if (argv == null) throw new IOError.NOT_FOUND(_("No audio recorder is available"));
+                if (argv == null) throw new IOError.NOT_FOUND(_("No audio recorder"));
                 process = new Subprocess.newv(argv, SubprocessFlags.STDOUT_PIPE | SubprocessFlags.STDERR_SILENCE);
                 read_loop.begin(process.get_stdout_pipe());
             }

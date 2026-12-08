@@ -54,7 +54,7 @@ namespace Singularity.Shell {
             body.append(header);
 
             var trace = new PreferencesGroup(_("Backtrace"),
-                _("The functions that were running when the app stopped."));
+                "");
             var trace_box = new Box(Orientation.VERTICAL, 8);
             var status_row = new Box(Orientation.HORIZONTAL, 8);
             status_row.margin_start = 12;
@@ -97,7 +97,7 @@ namespace Singularity.Shell {
             add_info(about, _("Kernel"), report.kernel);
             body.append(about);
 
-            var note = new Label(_("Nothing is sent automatically. Report Issue opens the page of the app's developers, where you can paste the copied report."));
+            var note = new Label(_("Nothing is sent automatically. Report Issue opens the developers' issue page."));
             note.add_css_class("dim-label");
             note.add_css_class("caption");
             note.wrap = true;
@@ -173,7 +173,7 @@ namespace Singularity.Shell {
         private async void load_backtrace() {
             if (report.backtrace == "") {
                 spinner.spinning = true;
-                backtrace_status.label = _("Reading the crash data...");
+                backtrace_status.label = _("Reading crash data…");
                 yield Symbolizer.fill(report, config);
                 spinner.spinning = false;
             }
@@ -185,11 +185,11 @@ namespace Singularity.Shell {
             }
             trace_scroll.visible = false;
             if (report.source == SourceKind.LAUNCHER) {
-                backtrace_status.label = _("No crash data was saved. Your distribution can turn on the Singularity crash handler or systemd-coredump to get backtraces.");
+                backtrace_status.label = _("No crash data saved. Backtraces require the Singularity crash handler or systemd-coredump.");
             } else if (Environment.find_program_in_path("gdb") == null && Environment.find_program_in_path("eu-stack") == null) {
                 backtrace_status.label = _("Install gdb or elfutils to read the crash data.");
             } else {
-                backtrace_status.label = _("The crash data could not be read.");
+                backtrace_status.label = _("Couldn't read the crash data.");
             }
         }
 

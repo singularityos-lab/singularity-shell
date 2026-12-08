@@ -29,7 +29,7 @@ namespace Singularity.SidebarPages {
             var group = new PreferencesGroup(_("Schedule"));
             add_group(group);
 
-            enabled_row = new SwitchRow(_("Night Light"), _("Warm the screen color temperature in the evening"));
+            enabled_row = new SwitchRow(_("Night Light"), "");
             settings.bind("night-light-enabled", enabled_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             group.add_row(enabled_row);
 
@@ -51,7 +51,7 @@ namespace Singularity.SidebarPages {
             to_picker.changed.connect(() => night_light.set_schedule_to(to_picker.time));
             group.add_row(to_row);
 
-            dark_theme_row = new SwitchRow(_("Dark Theme"), _("Switch to the dark appearance during the schedule"));
+            dark_theme_row = new SwitchRow(_("Dark Theme"), _("Dark appearance during the schedule"));
             settings.bind("night-light-dark-theme", dark_theme_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             group.add_row(dark_theme_row);
 
@@ -75,7 +75,7 @@ namespace Singularity.SidebarPages {
                 if (!syncing) night_light.set_temperature((int) temp_scale.get_value());
             });
             temp_box.append(temp_scale);
-            var temp_hint = new Label(_("Color temperature in Kelvin, lower values are warmer"));
+            var temp_hint = new Label(_("Kelvin, lower is warmer"));
             temp_hint.add_css_class("dim-label");
             temp_hint.wrap = true;
             temp_hint.xalign = 0;
@@ -128,7 +128,7 @@ namespace Singularity.SidebarPages {
             string source = settings.get_string("night-light-sun-source");
             string from = settings.get_string("night-light-sun-from");
             string to = settings.get_string("night-light-sun-to");
-            if (source == "") return _("Your location and time zone are unknown, so the times cannot be worked out");
+            if (source == "") return _("Unknown location and time zone, times unavailable");
             string range;
             if (from == to) range = _("The sun does not set today");
             else if (from == "00:00" && to == "23:59") range = _("The sun does not rise today");

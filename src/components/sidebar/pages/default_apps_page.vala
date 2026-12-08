@@ -195,7 +195,7 @@ namespace Singularity.SidebarPages {
 
             var mime_row = new ActionRow(_("MIME Type"));
             var mime_entry = new Entry();
-            mime_entry.placeholder_text = _("e.g. application/x-custom");
+            mime_entry.placeholder_text = _("application/x-custom");
             mime_entry.hexpand = true;
             mime_entry.valign = Align.CENTER;
             mime_row.add_suffix(mime_entry);

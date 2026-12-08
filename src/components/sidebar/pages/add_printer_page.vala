@@ -81,7 +81,7 @@ namespace Singularity.SidebarPages {
             var box = new Box(Orientation.VERTICAL, 0);
             if (backend.can(Print.BackendFeature.ADD_DISCOVERED)) {
                 nearby_group = new PreferencesGroup(_("Nearby Printers"),
-                    _("Printers on your network or connected by cable. Printers that need no driver come first."));
+                    _("Driverless printers first."));
                 search_btn = new Button.with_label(_("Search Again"));
                 search_btn.valign = Align.CENTER;
                 search_btn.clicked.connect(() => search.begin());
@@ -91,8 +91,8 @@ namespace Singularity.SidebarPages {
             }
             if (backend.can(Print.BackendFeature.ADD_URI)) {
                 var group = new PreferencesGroup(_("Add by Address"), backend.can(Print.BackendFeature.LEGACY_DRIVER)
-                    ? _("Enter an ipp://, ipps://, lpd:// or socket:// address, or just the host name of the printer.")
-                    : _("Enter an ipp:// or ipps:// address, or just the host name of the printer."));
+                    ? _("An ipp://, ipps://, lpd:// or socket:// address, or a host name.")
+                    : _("An ipp:// or ipps:// address, or a host name."));
                 address_row = new EntryRow(_("Printer Address or Host Name"), "network-server-symbolic");
                 address_row.entry_activated.connect(() => check.begin());
                 address_row.entry_changed.connect(() => {
@@ -157,7 +157,7 @@ namespace Singularity.SidebarPages {
             var cancellable = new Cancellable();
             discovery = cancellable;
             search_btn.sensitive = false;
-            show_status_row(_("Looking for Printers…"), _("This takes a few seconds"), "printer-network-symbolic", true);
+            show_status_row(_("Looking for Printers…"), "", "printer-network-symbolic", true);
             if (discovery_ticket != null) discovery_ticket.end_quietly();
             discovery_ticket = SidebarWait.get_default().begin(this, _("Looking for printers"), "printer-symbolic",
                 () => cancellable.cancel());
@@ -177,7 +177,7 @@ namespace Singularity.SidebarPages {
             }
             search_btn.sensitive = true;
             if (cancellable.is_cancelled()) {
-                show_status_row(_("Search Stopped"), _("Search again to see printers nearby"), "printer-network-symbolic", false);
+                show_status_row(_("Search Stopped"), "", "printer-network-symbolic", false);
                 return;
             }
             if (failure != null) {
@@ -209,7 +209,7 @@ namespace Singularity.SidebarPages {
             }
             if (shown == 0) {
                 show_status_row(_("No New Printers Found"),
-                    _("Turn the printer on and connect it to the same network, or add it by its address below."),
+                    _("Check that the printer is on and on this network, or add it by address."),
                     "printer-network-symbolic", false);
             }
         }
@@ -242,7 +242,7 @@ namespace Singularity.SidebarPages {
             }
             if (legacy_only) {
                 if (!backend.can(Print.BackendFeature.LEGACY_DRIVER)) {
-                    show_address_error(_("This kind of address needs a legacy driver, which this print service does not use. Try the printer's ipp:// address."));
+                    show_address_error(_("This address type requires a legacy driver, which is not supported. Use the printer's ipp:// address."));
                     return;
                 }
                 target_device = null;
@@ -384,7 +384,7 @@ namespace Singularity.SidebarPages {
 
             string? already = known_name_for(target_uri);
             if (already != null) {
-                var note = new Banner(_("This printer is already set up as “%s”. Adding it again creates a second queue.").printf(already),
+                var note = new Banner(_("Already added as “%s”. Adding it again creates a second queue.").printf(already),
                     BannerStyle.WARNING);
                 note.icon_name = "dialog-information-symbolic";
                 note.margin_top = 12;
@@ -392,7 +392,7 @@ namespace Singularity.SidebarPages {
             }
 
             var details = new PreferencesGroup(_("Name and Location"),
-                _("How the printer appears in the print dialog of every app."));
+                "");
             details.margin_top = 12;
             name_row = new EntryRow(_("Name"));
             name_row.text = name;
@@ -451,7 +451,7 @@ namespace Singularity.SidebarPages {
             group.add_row(driver_row);
             if (backend.can(Print.BackendFeature.LEGACY_DRIVER)) {
                 var legacy = new SearchableExpanderRow(_("Legacy Driver…"),
-                    _("Only for old printers that do not work without a driver"), "application-x-executable-symbolic");
+                    _("For old printers without driverless support"), "application-x-executable-symbolic");
                 legacy.expanded = !target_driverless;
                 legacy.search_entry.placeholder_text = _("Search by make or model");
                 legacy.notify["expanded"].connect(() => {
@@ -472,12 +472,12 @@ namespace Singularity.SidebarPages {
                 clear_driver_btn.visible = target_driverless;
             } else if (target_driverless) {
                 driver_row.title = _("Driverless");
-                driver_row.subtitle = _("IPP Everywhere, no driver to install");
+                driver_row.subtitle = _("IPP Everywhere");
                 driver_row.icon_name = "emblem-ok-symbolic";
                 clear_driver_btn.visible = false;
             } else {
                 driver_row.title = _("Choose a Driver");
-                driver_row.subtitle = _("This printer needs a legacy driver; pick its model below");
+                driver_row.subtitle = _("This printer requires a legacy driver");
                 driver_row.icon_name = "dialog-warning-symbolic";
                 clear_driver_btn.visible = false;
             }
@@ -548,7 +548,7 @@ namespace Singularity.SidebarPages {
                 if (++shown >= 80) break;
             }
             if (shown == 0) {
-                var none = new ActionRow(_("No Matching Drivers"), _("Search for the printer's make and model"),
+                var none = new ActionRow(_("No Matching Drivers"), "",
                     "edit-find-symbolic");
                 none.activatable = false;
                 row.list_box.append(none);

@@ -11,7 +11,7 @@ namespace Singularity {
         public WifiPasswordDialog(string ssid) {
             base((Sit.Application) GLib.Application.get_default(),
                 _("Connect to %s").printf(ssid), "network-wireless-symbolic",
-                _("Enter the network password."), _("Connect"),
+                null, _("Connect"),
                 Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
             add_css_class("wifi-password-dialog");
 

@@ -38,9 +38,9 @@ namespace Singularity.SidebarPages {
             if (count == 0) return;
             var subpages = new SettingsSubpages(view, this, "app-details");
             var page = subpages.create(_("Plugins"));
-            var group = new PreferencesGroup(_("Plugins"), _("Sources and services this app can load"));
+            var group = new PreferencesGroup(_("Plugins"), "");
             page.add_group(group);
-            var widgets = new PreferencesGroup(_("Widgets"), _("Widgets become active when you add them to the launcher"));
+            var widgets = new PreferencesGroup(_("Widgets"), _("Widgets run once added to the launcher"));
             page.add_group(widgets);
             Singularity.AppPluginRows.fill(group, app_id);
             Singularity.AppPluginRows.fill_widgets(widgets, app_id);
@@ -94,7 +94,7 @@ namespace Singularity.SidebarPages {
 
         private void build_permissions_section() {
             permissions_group = new PreferencesGroup(_("Permissions"),
-                _("What the app asked for through the desktop. Changes also show in Privacy."));
+                _("Also in Privacy."));
             permissions_group.visible = false;
             add_group(permissions_group);
             sandbox_group = new PreferencesGroup(_("Sandbox"));
@@ -156,7 +156,7 @@ namespace Singularity.SidebarPages {
             }
             if (count == 0) {
                 permissions_group.add_row(PermissionRows.empty_row("preferences-system-privacy",
-                    _("No Permissions Requested"), _("Camera, location and other requests from this app appear here.")));
+                    _("No Permissions Requested"), ""));
             }
             permissions_group.visible = true;
         }
@@ -171,7 +171,7 @@ namespace Singularity.SidebarPages {
             var sandboxed = resolved.sandboxed;
             source_badge.label = backend.label;
             source_badge.visible = true;
-            sandbox_group.description = _("The app runs in a %s sandbox. These are the limits of that sandbox.").printf(backend.label);
+            sandbox_group.description = _("Limits of the app's %s sandbox.").printf(backend.label);
             var permissions = yield backend.permissions(sandboxed);
             bool changed_any = false;
             int other_changes = 0;
@@ -204,7 +204,7 @@ namespace Singularity.SidebarPages {
                 sandbox_group.add_row(more);
             }
             if (changed_any) {
-                var reset = new ActionRow(_("Reset All to Defaults"), _("Undo every change you made to this sandbox"),
+                var reset = new ActionRow(_("Reset All to Defaults"), "",
                     "edit-undo-symbolic");
                 reset.activatable = false;
                 var button = new Button.with_label(_("Reset"));
@@ -241,7 +241,7 @@ namespace Singularity.SidebarPages {
         private void build_settings_section() {
             var group = new PreferencesGroup(_("App Settings"));
             var loading_row = new PreferencesRow();
-            var loading = new Label(_("Loading settings..."));
+            var loading = new Label(_("Loading settings…"));
             loading.add_css_class("dim-label");
             loading.margin_top = 12;
             loading.margin_bottom = 12;
@@ -258,7 +258,7 @@ namespace Singularity.SidebarPages {
             if (descriptor == null) {
                 group.remove_row(loading_row);
                 var row = new PreferencesRow();
-                var lbl = new Label(_("No settings available"));
+                var lbl = new Label(_("No settings"));
                 lbl.add_css_class("dim-label");
                 lbl.margin_top = 12;
                 lbl.margin_bottom = 12;

@@ -106,25 +106,25 @@ namespace Singularity {
                 new PaletteAction("customize", "e", "document-edit-symbolic",
                     _("Customize Panel and Dock"), _("Arrange desktop bar items directly on screen")),
                 new PaletteAction("settings", "s", "preferences-system-symbolic",
-                    _("Open Settings"), _("Open Singularity desktop settings")),
+                    _("Open Settings"), ""),
                 new PaletteAction("lock", "l", "system-lock-screen-symbolic",
-                    _("Lock Screen"), _("Lock this session")),
+                    _("Lock Screen"), ""),
                 new PaletteAction("workspaces", "w", "view-grid-symbolic",
                     _("Workspace Overview"), _("Show windows and workspaces")),
                 new PaletteAction("launcher", "a", "view-app-grid-symbolic",
-                    _("Application Launcher"), _("Browse installed applications")),
+                    _("Application Launcher"), ""),
                 new PaletteAction("terminal", "t", "utilities-terminal-symbolic",
-                    _("Open Terminal"), _("Start the default terminal")),
+                    _("Open Terminal"), ""),
                 new PaletteAction("emoji", "m", "face-smile-symbolic",
                     _("Emoji Picker"), _("Insert an emoji or symbol")),
                 new PaletteAction("screenshot", "p", "camera-photo-symbolic",
-                    _("Take Screenshot"), _("Open the screenshot tool")),
+                    _("Take Screenshot"), ""),
                 new PaletteAction("tiling", "i", "view-grid-symbolic",
                     _("Toggle Tiling"), _("Enable or disable automatic window tiling")),
                 new PaletteAction("retile", "g", "view-refresh-symbolic",
                     _("Retile Windows"), _("Arrange the current windows again")),
                 new PaletteAction("restart", "r", "system-reboot-symbolic",
-                    _("Restart Shell"), _("Restart the desktop shell")),
+                    _("Restart Shell"), ""),
                 new PaletteAction("reload", "c", "view-refresh-symbolic",
                     _("Reload Compositor Configuration"), _("Regenerate and reload labwc settings"), true),
                 new PaletteAction("nested", "n", "utilities-terminal-symbolic",
@@ -132,7 +132,7 @@ namespace Singularity {
             };
 
             entry = new Entry();
-            entry.placeholder_text = _("Search apps or run a command...");
+            entry.placeholder_text = _("Search apps or run a command…");
             entry.primary_icon_name = "system-search-symbolic";
             entry.primary_icon_activatable = false;
             entry.primary_icon_sensitive = false;
@@ -292,7 +292,7 @@ namespace Singularity {
             ai_undo = new Button.from_icon_name("edit-undo-symbolic");
             ai_undo.add_css_class("flat");
             ai_undo.add_css_class("circular");
-            ai_undo.tooltip_text = _("Undo the last change made by Sinty AI (Ctrl+Z)");
+            ai_undo.tooltip_text = _("Undo Sinty AI's last change (Ctrl+Z)");
             ai_undo.visible = false;
             ai_undo.clicked.connect(() => undo_agent_change.begin());
             ai_controls.append(ai_undo);
@@ -541,7 +541,7 @@ namespace Singularity {
             action_mode = false;
             action_prefix.visible = false;
             entry.remove_css_class("action-mode");
-            entry.placeholder_text = _("Search apps or run a command...");
+            entry.placeholder_text = _("Search apps or run a command…");
             entry.primary_icon_name = "system-search-symbolic";
             updating_text = true;
             entry.text = "";
@@ -663,7 +663,7 @@ namespace Singularity {
             ai_working.visible = false;
             set_input_sensitive(true);
             entry.remove_css_class("action-mode");
-            entry.placeholder_text = _("Search apps or run a command...");
+            entry.placeholder_text = _("Search apps or run a command…");
             entry.primary_icon_name = "system-search-symbolic";
             updating_text = true;
             entry.text = "";

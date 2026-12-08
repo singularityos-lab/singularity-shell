@@ -34,7 +34,7 @@ namespace Singularity {
             empty_label.compact = true;
             empty_label.icon_name = "preferences-system-notifications-symbolic";
             empty_label.title = _("No New Notifications");
-            empty_label.description = _("Messages from your apps will appear here.");
+            empty_label.description = "";
             empty_label.vexpand = true;
             append(empty_label);
 

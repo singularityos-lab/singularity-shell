@@ -69,7 +69,7 @@ namespace Singularity.Shell {
             title.margin_start = 8;
             title.margin_top = 4;
             card.append(title);
-            var hint = new Label(_("Its pointer and keyboard will come from this computer when you cross this edge."));
+            var hint = new Label(_("Crossing this edge moves the pointer and keyboard to it."));
             hint.add_css_class("dim-label");
             hint.add_css_class("caption");
             hint.wrap = true;

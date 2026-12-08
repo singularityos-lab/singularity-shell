@@ -47,7 +47,7 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = "singularity-input-methods";
                 missing.title = _("No Input Method Framework");
-                missing.description = _("Typing Chinese, Japanese, Korean or Vietnamese needs the Sinty input service, which is not part of this system.");
+                missing.description = _("Chinese, Japanese, Korean and Vietnamese input require the Sinty input service, missing on this system.");
                 add_widget(missing);
                 return;
             }
@@ -59,16 +59,16 @@ namespace Singularity.SidebarPages {
             welcome.app_icon_name = "singularity-input-methods";
             welcome.title = _("Input Methods");
             welcome.add_action("singularity-input-methods", _("Add an Input Method"),
-                _("Choose from the engines installed on this computer"), open_add);
+                "", open_add);
             add_widget(welcome);
 
             engines_group = new PreferencesGroup(_("Your Input Methods"),
-                _("Switch between them and the keyboard layout with the shortcut or from the panel."));
+                _("Switch with the shortcut or from the panel."));
             add_group(engines_group);
 
             options_group = new PreferencesGroup(_("Switching"));
             var shortcut = find_shortcut("switch_input_method");
-            var shortcut_row = new ActionRow(_("Switch Shortcut"), _("Change it in Keyboard Shortcuts"));
+            var shortcut_row = new ActionRow(_("Switch Shortcut"), _("Set in Keyboard Shortcuts"));
             var label = new ShortcutLabel(shortcut != null ? shortcut.accelerator : "");
             label.disabled_text = _("Disabled");
             label.valign = Align.CENTER;
@@ -77,7 +77,7 @@ namespace Singularity.SidebarPages {
             shortcut_row.activated.connect(() => view.navigate_to("keyboard"));
             options_group.add_row(shortcut_row);
             var indicator = new SwitchRow(_("Show in the Panel"),
-                _("See the current input method and switch with a click"));
+                "");
             sources.settings.bind("input-method-show-indicator", indicator.switch_btn, "active", SettingsBindFlags.DEFAULT);
             options_group.add_row(indicator);
             if (sources.installed_frameworks().length > 1 || sources.settings.get_string("input-method-framework") != "auto") {
@@ -92,12 +92,12 @@ namespace Singularity.SidebarPages {
                 }
                 var framework = new SelectionRow.with_options(_("Framework"), options,
                     sources.settings.get_string("input-method-framework"));
-                framework.subtitle = _("Which installed framework provides the engines");
+                framework.subtitle = "";
                 framework.selected.connect((id) => sources.settings.set_string("input-method-framework", id));
                 options_group.add_row(framework);
             }
             var x11 = new ActionRow(_("Apps for X11"),
-                _("Older X11 apps type through the framework's own bridge, with its own candidate window."),
+                _("X11 apps use the framework's bridge and candidate window."),
                 "dialog-information-symbolic");
             options_group.add_row(x11);
             add_group(options_group);
@@ -162,7 +162,7 @@ namespace Singularity.SidebarPages {
                 engines_group.add_row(row);
             }
             var add_row = new ActionRow(_("Add Input Method"),
-                _("Choose from the engines installed on this computer"), "list-add-symbolic");
+                "", "list-add-symbolic");
             add_row.activatable = true;
             add_row.activated.connect(open_add);
             engines_group.add_row(add_row);
@@ -189,7 +189,7 @@ namespace Singularity.SidebarPages {
             sources = InputSources.get_default();
 
             search = new Singularity.Widgets.SearchEntry();
-            search.placeholder_text = _("Search languages and engines...");
+            search.placeholder_text = _("Search languages and engines…");
             search.margin_start = 12;
             search.margin_end = 12;
             search.margin_bottom = 4;
@@ -222,8 +222,8 @@ namespace Singularity.SidebarPages {
                 empty.icon_name = "singularity-input-methods";
                 empty.title = query == "" ? _("Everything Is Added") : _("No Input Methods Found");
                 empty.description = query == ""
-                    ? _("Every available engine is already in your list.")
-                    : _("Try another language or engine name.");
+                    ? ""
+                    : "";
                 groups_box.append(empty);
                 own_table(view, query);
                 return;

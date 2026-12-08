@@ -1510,7 +1510,7 @@ namespace Singularity {
                 (Sit.Application) GLib.Application.get_default(),
                 _("Uninstall %s?").printf(app.get_display_name()),
                 "user-trash-symbolic",
-                _("The app and its files will be removed from this device."),
+                _("Deletes the app and its files."),
                 _("Uninstall"),
                 () => {
                     try {

@@ -421,7 +421,7 @@ namespace Singularity {
         private void build_system() {
             var a = area(Areas.SYSTEM, "preferences-system-symbolic");
             a.add(new Option("keep-awake", _("Keep the Screen On"), OptionKind.BOOLEAN)
-                .with_subtitle(_("The screen does not dim, lock or sleep")));
+                .with_subtitle(_("No dimming, locking or sleep")));
             a.handlers((key) => key == "keep-awake" ? bool_value(_awake_cookie != 0) : null,
                 (key, json) => {
                     if (key != "keep-awake") return;

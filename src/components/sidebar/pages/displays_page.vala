@@ -67,7 +67,7 @@ namespace Singularity.SidebarPages {
             monitor_list.row_selected.connect(on_monitor_selected);
             add_group(monitor_list);
             remote_group = new PreferencesGroup(_("Other Sinty Devices"));
-            remote_group.description = _("Your pointer and keyboard move onto them when you cross the edge they sit on. Drag one in the picture above, or push the pointer against a free edge.");
+            remote_group.description = _("The pointer and keyboard move to a device when you cross its edge. Drag one in the picture, or push the pointer against a free edge.");
             remote_group.visible = false;
             add_group(remote_group);
             nearby = NearbyClient.get_default();
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void build_settings_ui() {
-            enabled_row = new SwitchRow(_("Enabled"), _("Enable or disable this display"));
+            enabled_row = new SwitchRow(_("Enabled"), "");
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (syncing_controls) return;
                 if (selected_monitor == null) return;
@@ -151,7 +151,7 @@ namespace Singularity.SidebarPages {
             scale_apply_btn.clicked.connect(apply_changes);
             scale_page.header.append(scale_apply_btn);
             var scale_group = new PreferencesGroup(_("Size"));
-            scale_group.description = _("Make text and controls bigger or smaller");
+            scale_group.description = _("Size of text and controls");
             scale_page.add_group(scale_group);
             var chooser_row = new PreferencesRow();
             scale_row = make_nav_row(_("Scale"), "", "zoom-in-symbolic");
@@ -211,7 +211,7 @@ namespace Singularity.SidebarPages {
             Singularity.FormFactor.get_default().outputs_changed.connect(() => sync_behaves_row());
             Singularity.FormFactor.get_default().changed.connect(() => sync_behaves_row());
             settings_group.add_row(behaves_row);
-            vrr_row = new SwitchRow(_("Variable Refresh Rate"), _("Reduce screen tearing for games (requires VRR-capable display)"));
+            vrr_row = new SwitchRow(_("Variable Refresh Rate"), _("Less tearing in games. Requires a VRR display."));
             vrr_row.switch_btn.notify["active"].connect(() => {
                 if (syncing_controls) return;
                 if (selected_monitor != null) {
@@ -264,7 +264,7 @@ namespace Singularity.SidebarPages {
             syncing_controls = was;
             behaves_row.sensitive = main ? ff.configurable : ff.outputs_configurable;
             if (main) {
-                behaves_row.subtitle = _("Main screen, sets how the whole session starts");
+                behaves_row.subtitle = _("Main screen, sets the session layout at start");
             } else {
                 var suggested = gdk != null ? Singularity.FormFactor.detect(gdk) : Singularity.FormFactorKind.DESKTOP;
                 behaves_row.subtitle = _("Automatic picks %s for this screen").printf(FormShell.kind_label(suggested));
@@ -443,9 +443,9 @@ namespace Singularity.SidebarPages {
         private void build_brightness_ui() {
             brightness_page = make_subpage(_("Brightness"));
             brightness_group = new PreferencesGroup(_("Levels"));
-            brightness_scale = brightness_slider(_("Brightness"), _("Current brightness of this display"), 0, 100);
-            brightness_min_scale = brightness_slider(_("Minimum Brightness"), _("The darkest the display gets at 0%"), 0, 99);
-            brightness_max_scale = brightness_slider(_("Maximum Brightness"), _("The brightest the display gets at 100%"), 1, 100);
+            brightness_scale = brightness_slider(_("Brightness"), "", 0, 100);
+            brightness_min_scale = brightness_slider(_("Minimum Brightness"), _("Brightness at 0%"), 0, 99);
+            brightness_max_scale = brightness_slider(_("Maximum Brightness"), _("Brightness at 100%"), 1, 100);
             brightness_scale.value_changed.connect(() => {
                 if (!syncing_brightness && shown_brightness != null) shown_brightness.set_level(brightness_scale.get_value());
             });
@@ -453,7 +453,7 @@ namespace Singularity.SidebarPages {
             brightness_max_scale.value_changed.connect(store_brightness_limits);
             brightness_page.add_group(brightness_group);
             var method_group = new PreferencesGroup(_("Control"),
-                _("Press Ctrl+Alt+Super+B anywhere to bring back full brightness."));
+                _("Ctrl+Alt+Super+B restores full brightness."));
             brightness_method_row = new ActionRow(_("Method"), "");
             brightness_method_row.activatable = false;
             method_group.add_row(brightness_method_row);
@@ -502,11 +502,11 @@ namespace Singularity.SidebarPages {
             brightness_max_scale.set_value(shown_brightness.max_percent);
             brightness_method_row.title = shown_brightness.method.to_label();
             if (shown_brightness.method != BrightnessMethod.SOFTWARE)
-                brightness_method_row.subtitle = _("The display lowers its own light, which saves energy");
+                brightness_method_row.subtitle = _("Dims the backlight, saves energy");
             else if (shown_brightness.emissive)
-                brightness_method_row.subtitle = _("This display makes its own light, so darker pixels save energy");
+                brightness_method_row.subtitle = _("Darker pixels save energy on this display");
             else
-                brightness_method_row.subtitle = _("The backlight stays on, so this does not save energy");
+                brightness_method_row.subtitle = _("The backlight stays on, no energy saved");
             syncing_brightness = false;
         }
 
@@ -644,7 +644,7 @@ namespace Singularity.SidebarPages {
         private void build_hot_corners_ui() {
             hot_corners_page = make_subpage(_("Hot Corners"));
             var hot_corners_group = new PreferencesGroup(_("Corner Actions"));
-            hot_corners_group.description = _("Choose what happens when the pointer reaches a corner of the screen");
+            hot_corners_group.description = "";
             hot_corners_page.add_group(hot_corners_group);
 
             var corners_row = new PreferencesRow();
@@ -708,7 +708,7 @@ namespace Singularity.SidebarPages {
             legacy_apps_page.add_group(group);
             var s = new GLib.Settings("dev.sinty.desktop");
             var row = new SwitchRow(_("Sharp Scaling"),
-                _("Render X11 apps at full resolution on scaled displays. Some apps may look smaller"),
+                _("X11 apps at full resolution on scaled displays. Some apps look smaller."),
                 s.get_boolean("xwayland-native-scaling"));
             s.bind("xwayland-native-scaling", row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             group.add_row(row);
@@ -751,7 +751,7 @@ namespace Singularity.SidebarPages {
             nl_settings = new GLib.Settings("dev.sinty.desktop");
             var paper_settings = nl_settings;
             var paper_row = new SwitchRow(_("D-Ink"),
-                _("Shades of grey, no motion and no transparency, like electronic paper"));
+                _("Greyscale, no motion or transparency, like e-paper"));
             paper_row.icon_name = "display-ink-symbolic";
             if (paper_settings.settings_schema.has_key("dink")) {
                 paper_row.active = paper_settings.get_boolean("dink");

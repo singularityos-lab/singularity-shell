@@ -31,7 +31,7 @@ namespace Singularity.SidebarPages {
             empty = new StatusPage();
             empty.icon_name = "input-tablet";
             empty.title = _("No Tablet Connected");
-            empty.description = _("Connect a graphics tablet to map it to a screen and choose what its pen and buttons do.");
+            empty.description = "";
             add_widget(empty);
 
             device_group = new PreferencesGroup(_("Device"));
@@ -42,12 +42,12 @@ namespace Singularity.SidebarPages {
             screen_row.selected.connect(on_screen_selected);
             screen_group.add_row(screen_row);
             var aspect_row = new SwitchRow(_("Keep Aspect Ratio"),
-                _("Use only the part of the tablet that has the shape of the screen"),
+                _("Trims the tablet area to the screen shape"),
                 settings.get_boolean("tablet-keep-aspect"));
             settings.bind("tablet-keep-aspect", aspect_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             screen_group.add_row(aspect_row);
             var left_row = new SwitchRow(_("Left-Handed"),
-                _("Turn the tablet around so that its buttons are on the right"),
+                _("Buttons on the right"),
                 settings.get_boolean("tablet-left-handed"));
             settings.bind("tablet-left-handed", left_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             screen_group.add_row(left_row);
@@ -55,7 +55,7 @@ namespace Singularity.SidebarPages {
                 () => view.open_subpage(new TabletAreaPage(view), "tablet-area"));
             screen_group.add_row(area_row);
             var mouse_row = new SwitchRow(_("Mouse Mode"),
-                _("Move the pointer from where it is, like a mouse, instead of to the point under the pen"),
+                _("Relative movement, like a mouse"),
                 settings.get_boolean("tablet-mouse-mode"));
             settings.bind("tablet-mouse-mode", mouse_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             screen_group.add_row(mouse_row);
@@ -65,7 +65,7 @@ namespace Singularity.SidebarPages {
             pressure_row = make_nav_row(_("Pressure"), "", "singularity-markup-pen-symbolic",
                 () => view.open_subpage(new TabletPressurePage(view), "tablet-pressure"));
             buttons_group.add_row(pressure_row);
-            pen_buttons_row = make_nav_row(_("Pen Buttons"), _("Clicks for the buttons on the side of the pen"),
+            pen_buttons_row = make_nav_row(_("Pen Buttons"), "",
                 "input-mouse-symbolic", () => view.open_subpage(new TabletPenButtonsPage(view), "tablet-pen-buttons"));
             buttons_group.add_row(pen_buttons_row);
             pad_buttons_row = make_nav_row(_("Tablet Buttons"), "", "input-keyboard-symbolic",
@@ -107,7 +107,7 @@ namespace Singularity.SidebarPages {
                 device_rows.add(row);
             }
             device_group.description = manager.state.devices.size > 1
-                ? _("These settings apply to every connected tablet.") : "";
+                ? _("Applies to every connected tablet.") : "";
             refresh_screens();
             refresh_summaries();
         }
@@ -187,7 +187,7 @@ namespace Singularity.SidebarPages {
             double th = dev != null ? dev.height_mm : 0;
 
             var preview_group = new PreferencesGroup(_("Preview"),
-                _("The highlighted part of the tablet covers the screen."));
+                _("The highlighted area maps to the screen."));
             var preview_row = new PreferencesRow();
             preview_row.activatable = false;
             preview = new TabletAreaPreview();
@@ -196,9 +196,9 @@ namespace Singularity.SidebarPages {
             add_group(preview_group);
 
             var area_group = new PreferencesGroup(_("Area"),
-                _("Measured in millimetres from the top left corner, with the tablet held normally."));
+                _("Millimetres from the top left corner, tablet in normal orientation."));
             var custom_row = new SwitchRow(_("Use Part of the Tablet"),
-                _("Draw with less arm movement on a large tablet"),
+                _("Less arm movement on large tablets"),
                 settings.get_boolean("tablet-area-custom"));
             settings.bind("tablet-area-custom", custom_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             area_group.add_row(custom_row);
@@ -330,7 +330,7 @@ namespace Singularity.SidebarPages {
             settings = new GLib.Settings("dev.sinty.desktop");
 
             var feel_group = new PreferencesGroup(_("Feel"),
-                _("A soft pen reaches full pressure with a light touch, a firm pen needs you to press harder."));
+                _("Soft reaches full pressure with a light touch, firm needs more force."));
             var preview_row = new PreferencesRow();
             preview_row.activatable = false;
             preview = new TabletCurvePreview();
@@ -373,7 +373,7 @@ namespace Singularity.SidebarPages {
             feel_group.add_row(feel_row);
             add_group(feel_group);
 
-            var try_group = new PreferencesGroup(_("Try It"), _("Draw here with the pen to feel the pressure."));
+            var try_group = new PreferencesGroup(_("Try It"), _("Draw here to test the pressure."));
             var try_row = new PreferencesRow();
             try_row.activatable = false;
             var pad = new TabletTryArea();
@@ -560,7 +560,7 @@ namespace Singularity.SidebarPages {
             choices.add(new TabletChoice("middle", _("Middle Click")));
             choices.add(new TabletChoice("back", _("Back")));
             choices.add(new TabletChoice("none", _("Nothing")));
-            var group = new PreferencesGroup(_("Pen"), _("The lower button is the one closer to the tip."));
+            var group = new PreferencesGroup(_("Pen"), _("The lower button is closer to the tip."));
             group.add_row(button_row(_("Lower Button"), "Stylus", "right", choices));
             group.add_row(button_row(_("Upper Button"), "Stylus2", "middle", choices));
             if (TabletManager.get_default().state.has_button("Stylus3"))
@@ -592,7 +592,7 @@ namespace Singularity.SidebarPages {
             choices.add(new TabletChoice("action:toggle_screen_keyboard", _("Screen Keyboard")));
             choices.add(new TabletChoice("none", _("Nothing")));
             var group = new PreferencesGroup(_("Tablet"),
-                _("Send to the App lets drawing apps decide. The other choices work the same in every app."));
+                _("Send to the App leaves the choice to drawing apps. Other choices work in every app."));
             int count = int.min(TabletManager.get_default().state.pad_buttons, Rc.PAD_BUTTONS.length);
             for (int i = 0; i < count; i++)
                 group.add_row(button_row(_("Button %d").printf(i + 1), Rc.PAD_BUTTONS[i], "default", choices));

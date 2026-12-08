@@ -6,7 +6,7 @@ namespace Singularity {
         public HearingRiskRow(AudioManager audio) {
             Object();
             title = _("High Volume");
-            subtitle = _("Listening this loud on headphones for a long time can damage your hearing.");
+            subtitle = _("Long listening at this level on headphones can damage your hearing.");
             var icon = new Sit.Image.from_icon_name(VolumeOsd.HEARING_RISK_ICON);
             icon.add_css_class("row-icon");
             icon.add_css_class("warning");

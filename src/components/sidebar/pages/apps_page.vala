@@ -23,7 +23,7 @@ namespace Singularity.SidebarPages {
             });
             // Default Apps entry
             var defaults_group = new PreferencesGroup(_("Defaults"));
-            var defaults_row = new ActionRow(_("Default Apps"), _("Set which app opens each file type"));
+            var defaults_row = new ActionRow(_("Default Apps"), "");
             var defaults_icon = new Image.from_icon_name("preferences-system-symbolic");
             defaults_icon.pixel_size = 24;
             defaults_icon.margin_end = 8;
@@ -37,7 +37,7 @@ namespace Singularity.SidebarPages {
 
             var privacy_group = new PreferencesGroup(_("Privacy"));
             var history_row = new SwitchRow(_("File History"),
-                _("Let apps and the dock remember recently used files"), true);
+                _("Recently used files in apps and the dock"), true);
             var desktop_settings = new GLib.Settings("dev.sinty.desktop");
             if (desktop_settings.settings_schema.has_key(Singularity.Runtime.FILE_HISTORY_KEY)) {
                 desktop_settings.bind(Singularity.Runtime.FILE_HISTORY_KEY, history_row.switch_btn, "active",
@@ -49,7 +49,7 @@ namespace Singularity.SidebarPages {
             // Installed apps
             apps_group = new PreferencesGroup(_("Installed"));
             var search = new Singularity.Widgets.SearchEntry();
-            search.placeholder_text = _("Search apps...");
+            search.placeholder_text = _("Search apps…");
             search.margin_top = 4;
             search.margin_bottom = 4;
             search.margin_start = 8;

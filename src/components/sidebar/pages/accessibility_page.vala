@@ -45,7 +45,7 @@ namespace Singularity.SidebarPages {
             var general_group = new PreferencesGroup(_("General"));
             add_group(general_group);
             var menu_row = new SwitchRow(_("Always Show Accessibility Menu"),
-                _("Show the accessibility menu in the top bar"));
+                "");
             bind_switch(menu_row, desktop_settings, "accessibility-menu");
             general_group.add_row(menu_row);
             var keyboard_enable_row = new SwitchRow(_("Enable by Keyboard"),
@@ -139,7 +139,7 @@ namespace Singularity.SidebarPages {
             page.add_group(display_group);
 
             var high_contrast_row = new SwitchRow(_("High Contrast"),
-                _("Increase the contrast of text and controls"));
+                "");
             bind_switch(high_contrast_row, a11y_iface_settings, "high-contrast");
             display_group.add_row(high_contrast_row);
 
@@ -161,7 +161,7 @@ namespace Singularity.SidebarPages {
             display_group.add_row(reduce_motion_row);
 
             var scrollbars_row = new SwitchRow(_("Always Show Scrollbars"),
-                _("Keep scrollbars visible instead of showing them on scroll"));
+                "");
             bind_switch(scrollbars_row, iface_settings, "overlay-scrolling", true);
             display_group.add_row(scrollbars_row);
 
@@ -322,7 +322,7 @@ namespace Singularity.SidebarPages {
             desktop_settings.bind("screen-keyboard-enabled", screen_keyboard_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             keys_group.add_row(screen_keyboard_row);
 
-            var repeat_row = new SwitchRow(_("Repeat Keys"), _("Repeat a key while it is held down"));
+            var repeat_row = new SwitchRow(_("Repeat Keys"), "");
             bind_switch(repeat_row, keyboard_settings, "repeat");
             keys_group.add_row(repeat_row);
             var delay_row = bind_spin_uint(_("Repeat Delay"), _("Milliseconds before a held key repeats"), keyboard_settings, "delay", 100, 2000, 50);
@@ -333,7 +333,7 @@ namespace Singularity.SidebarPages {
 
             var cursor_group = new PreferencesGroup(_("Text Cursor"));
             page.add_group(cursor_group);
-            var blink_row = new SwitchRow(_("Cursor Blinking"), _("Let the text cursor blink in text fields"));
+            var blink_row = new SwitchRow(_("Cursor Blinking"), "");
             bind_switch(blink_row, iface_settings, "cursor-blink");
             cursor_group.add_row(blink_row);
             var blink_time_row = bind_spin_int(_("Blink Speed"), _("Milliseconds for one blink"), iface_settings, "cursor-blink-time", 100, 2500, 100);
@@ -378,11 +378,11 @@ namespace Singularity.SidebarPages {
             bind_switch(mouse_keys_row, a11y_kb_settings, "mousekeys-enable");
             pointer_group.add_row(mouse_keys_row);
 
-            var locate_row = new SwitchRow(_("Locate Pointer"), _("Show where the pointer is when you press Ctrl"));
+            var locate_row = new SwitchRow(_("Locate Pointer"), _("Press Ctrl to show the pointer"));
             bind_switch(locate_row, iface_settings, "locate-pointer");
             pointer_group.add_row(locate_row);
 
-            var hover_focus_row = new SwitchRow(_("Activate Windows on Hover"), _("Focus a window when the pointer rests on it"));
+            var hover_focus_row = new SwitchRow(_("Activate Windows on Hover"), "");
             if (has_key(wm_settings, "focus-mode")) {
                 hover_focus_row.active = wm_settings.get_string("focus-mode") != "click";
                 hover_focus_row.switch_btn.notify["active"].connect(() => {

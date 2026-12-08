@@ -9,7 +9,7 @@ namespace Singularity.SidebarPages {
         private string status = "";
 
         public NearbyBluetoothGroup() {
-            base(_("File Transfer"), _("Send files to paired devices. Files other devices send you need your approval."));
+            base(_("File Transfer"), _("Incoming files need your approval."));
             client = NearbyClient.get_default();
             visible = false;
             changed_id = client.changed.connect(() => fill.begin());

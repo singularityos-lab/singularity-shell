@@ -446,7 +446,7 @@ namespace Singularity {
                 ? _("The Computer Is Working Hard")
                 : _("Memory Is Running Low");
             string body = ngettext("%s is using a lot of resources. Pause it until you need it again?",
-                "%s are using a lot of resources. Pause them until you need them again?",
+                "%s are using a lot of resources. Pause them?",
                 names.length).printf(string.joinv(", ", names));
             string[] actions = { "pause", ngettext("Pause App", "Pause Apps", names.length), "later", _("Not Now") };
             suggestion = SystemMonitor.get_default().notifications.notify(_("System"), suggestion,

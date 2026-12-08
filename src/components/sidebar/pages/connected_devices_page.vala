@@ -38,7 +38,7 @@ namespace Singularity.SidebarPages {
             unavailable = new StatusPage();
             unavailable.icon_name = "dev.sinty.Nearby";
             unavailable.title = _("Nearby Is Not Available");
-            unavailable.description = _("The Nearby service is not installed on this system.");
+            unavailable.description = _("The Nearby service is not installed.");
             unavailable.visible = false;
             add_widget(unavailable);
 
@@ -49,7 +49,7 @@ namespace Singularity.SidebarPages {
             welcome.app_icon_name = "dev.sinty.Nearby";
             welcome.title = _("Connect Your Phone");
             welcome.add_action("phone", _("Get the App for Your Phone"),
-                _("KDE Connect is free on Android and iPhone"), () => {
+                _("KDE Connect, free on Android and iPhone"), () => {
                     try {
                         AppInfo.launch_default_for_uri("https://kdeconnect.kde.org/download.html", null);
                     } catch (Error e) {
@@ -57,10 +57,10 @@ namespace Singularity.SidebarPages {
                     }
                 });
             welcome.add_action("network-workgroup", _("Add a Device by Address"),
-                _("When the phone is on another network segment"), () => open_address());
+                _("For phones on another network segment"), () => open_address());
             if (NearbyClient.app_installed()) {
                 welcome.add_action("dev.sinty.Nearby", _("Open Nearby"),
-                    _("Send files, read messages and notifications"), () => NearbyClient.open_app());
+                    "", () => NearbyClient.open_app());
             }
             welcome.visible = false;
             add_widget(welcome);
@@ -113,16 +113,16 @@ namespace Singularity.SidebarPages {
             add_group(mine_group);
 
             people_group = new PreferencesGroup(_("People"),
-                _("Computers paired as equals: chat, shared files and documents."));
+                _("Computers pair as equals: chat, files and documents."));
             people_group.visible = false;
             add_group(people_group);
 
             available_group = new PreferencesGroup(_("Available Devices"),
-                _("Devices on this network with Sinty, KDE Connect, GSConnect, LocalSend or Quick Share."));
+                _("Sinty, KDE Connect, GSConnect, LocalSend and Quick Share devices on this network."));
             add_group(available_group);
 
             computer_group = new PreferencesGroup(_("This Computer"),
-                _("Found on the local network. A firewall must allow TCP ports 1714 to 1765 and 53317, and UDP ports 1714 to 1764 and 53317."));
+                _("Requires TCP ports 1714 to 1765 and 53317, and UDP ports 1714 to 1764 and 53317, open in the firewall."));
             visible_row = NearbyBridge.visibility_row();
             computer_group.add_row(visible_row);
             name_row = new ActionRow(_("Name"), client.device_name);
@@ -144,7 +144,7 @@ namespace Singularity.SidebarPages {
             add_group(computer_group);
 
             clipboard_group = new PreferencesGroup(_("Clipboard"),
-                _("Text you copy reaches your other devices signed in to the same account, end-to-end encrypted, even when they are not nearby."));
+                _("Copied text reaches your devices on the same account, end-to-end encrypted, from any distance."));
             clipboard_row = new SwitchRow(_("Share Clipboard With My Devices"), null, client.account_clipboard);
             clipboard_row.icon_name = "edit-paste-symbolic";
             clipboard_row.switch_btn.notify["active"].connect(() => {
@@ -166,7 +166,7 @@ namespace Singularity.SidebarPages {
 
             if (Singularity.SintyCore.Client.installed()) {
                 var core_group = new PreferencesGroup();
-                var core_row = new ActionRow(_("Screens"), _("Show this computer's desktop on a TV or monitor paired with it."), "video-display-symbolic");
+                var core_row = new ActionRow(_("Screens"), _("Show this desktop on a paired TV or monitor."), "video-display-symbolic");
                 core_row.activatable = true;
                 core_row.add_suffix(chevron());
                 core_row.activated.connect(() => SintyCorePage.open(view));
@@ -240,7 +240,7 @@ namespace Singularity.SidebarPages {
             syncing = true;
             clipboard_row.switch_btn.active = client.account_clipboard;
             clipboard_row.subtitle = !client.account_clipboard ? null
-                : client.clipboard_synced ? _("Synced") : _("Waiting for the connection");
+                : client.clipboard_synced ? _("Synced") : _("Not connected");
             keep_row.current_value = keep_label(client.clipboard_minutes);
             keep_row.sensitive = client.account_clipboard;
             syncing = false;
@@ -262,7 +262,7 @@ namespace Singularity.SidebarPages {
                 request_id = incoming.id;
                 request_title.label = _("%s wants to pair with this computer").printf(incoming.name);
                 request_group.description = incoming.full_icon_name == "computer"
-                    ? _("Pair only if both devices show the same code. Computers pair as equals: they can send each other files and messages. Clipboard, notifications and media control stay off until you turn them on.")
+                    ? _("Pair only if both devices show the same code. Paired computers exchange files and messages. Clipboard, notifications and media control start off.")
                     : _("Pair only if both devices show the same code.");
                 code_label.label = incoming.verification;
                 if (shown_request != incoming.id + incoming.verification) {
@@ -298,7 +298,7 @@ namespace Singularity.SidebarPages {
 
             available_group.clear();
             if (others.size == 0) {
-                var row = new ActionRow(_("Looking for Devices…"), _("Open KDE Connect, LocalSend or Quick Share on the phone, on the same network."));
+                var row = new ActionRow(_("Looking for Devices…"), _("Open KDE Connect, LocalSend or Quick Share on a phone on this network."));
                 var spinner = new Spinner();
                 spinner.spinning = true;
                 spinner.valign = Align.CENTER;
@@ -338,7 +338,7 @@ namespace Singularity.SidebarPages {
             var page = new SettingsPage(_("Name"));
             page.back_btn.visible = true;
             page.back_clicked.connect(() => view.navigate_to("connected-devices"));
-            var group = new PreferencesGroup(_("Name"), _("Shown on your phone and on other computers."));
+            var group = new PreferencesGroup(_("Name"), _("Visible to phones and other computers."));
             var entry = new EntryRow(_("Computer Name"));
             entry.text = client.device_name;
             group.add_row(entry);
@@ -361,7 +361,7 @@ namespace Singularity.SidebarPages {
             var page = new SettingsPage(_("Add by Address"));
             page.back_btn.visible = true;
             page.back_clicked.connect(() => view.navigate_to("connected-devices"));
-            var group = new PreferencesGroup(_("Address"), _("The IP address or host name of the phone. It appears under Available Devices when it answers."));
+            var group = new PreferencesGroup(_("Address"), _("IP address or host name. The phone appears under Available Devices when it answers."));
             var entry = new EntryRow(_("Address"));
             group.add_row(entry);
             page.add_group(group);

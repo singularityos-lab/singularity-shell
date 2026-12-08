@@ -75,7 +75,7 @@ namespace Singularity {
 
         private void notify_denied(string app_name) {
             message("ParentalEnforcer: launch of %s denied by parental controls", app_name);
-            send(_("App Not Allowed"), _("%s is blocked by parental controls on this account.").printf(app_name));
+            send(_("App Not Allowed"), _("Parental controls block %s on this account.").printf(app_name));
         }
 
         private void notify_kiosk(string app_name) {
@@ -84,7 +84,7 @@ namespace Singularity {
             hints.insert("urgency", new Variant.byte(1));
             SystemMonitor.get_default().notifications.notify(_("Your Organization"), 0,
                 "system-lock-screen-symbolic", _("App Not Available"),
-                _("This device is set up to run %s only.").printf(KioskMode.get_default().app_name), {}, hints, -1);
+                _("This device runs only %s.").printf(KioskMode.get_default().app_name), {}, hints, -1);
         }
 
         private void send(string summary, string body) {
@@ -158,7 +158,7 @@ namespace Singularity {
                     if (stopped_key != day + reason) {
                         stopped_key = day + reason;
                         send(verdict == Parental.Verdict.BEDTIME ? _("It's Bedtime") : _("Screen Time Is Up"),
-                            _("The screen locks now. An administrator can change the limits in Settings."));
+                            _("The screen locks now. Administrators can change limits in Settings."));
                     }
                     int64 mono = get_monotonic_time() / 1000000;
                     if (last_lock != 0 && mono - last_lock < RELOCK_SECONDS) break;

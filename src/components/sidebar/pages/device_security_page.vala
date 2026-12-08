@@ -16,7 +16,7 @@ namespace Singularity.SidebarPages {
             base(_("Security"));
 
             protection_group = new PreferencesGroup(_("Protection"),
-                _("How this computer protects your data while it starts and while it is off."));
+                "");
             tpm_row = new ActionRow(_("Security Chip"), "", "changes-prevent-symbolic");
             boot_row = new ActionRow(_("Secure Boot"), "", "system-reboot-symbolic");
             disk_row = new ActionRow(_("Disk Encryption"), "", "drive-harddisk-symbolic");
@@ -27,7 +27,7 @@ namespace Singularity.SidebarPages {
 
             if (Singularity.SintyKey.Client.installed()) {
                 var key_group = new PreferencesGroup();
-                var key_row = new ActionRow(_("Sinty Key"), _("Your files on a USB drive, opened with your PIN on any Sinty OS computer."), "drive-removable-media-symbolic");
+                var key_row = new ActionRow(_("Sinty Key"), _("Your files on a USB drive, unlocked with your PIN on any Sinty OS computer."), "drive-removable-media-symbolic");
                 key_row.activatable = true;
                 key_row.add_suffix(new Image.from_icon_name("go-next-symbolic"));
                 key_row.activated.connect(() => SintyKeyPage.open(view));
@@ -36,7 +36,7 @@ namespace Singularity.SidebarPages {
             }
 
             firmware_group = new PreferencesGroup(_("Firmware Security"),
-                _("Checks by fwupd, rated on the Host Security ID scale from 0 to 5."));
+                _("fwupd checks, rated 0 to 5 on the Host Security ID scale."));
             add_group(firmware_group);
 
             var local = new DeviceSecurity(root());
@@ -87,12 +87,12 @@ namespace Singularity.SidebarPages {
         private void show_tpm(bool present, string version) {
             if (present) {
                 tpm_row.title = version != "" ? _("TPM %s").printf(version) : _("TPM");
-                tpm_row.subtitle = _("Present. It keeps encryption keys safe and records how the computer started.");
+                tpm_row.subtitle = _("Present. Protects encryption keys and measures the boot.");
                 set_status(tpm_row, version != "1.2");
-                if (version == "1.2") tpm_row.subtitle = _("Present, but an old version. Some protections need TPM 2.0.");
+                if (version == "1.2") tpm_row.subtitle = _("Present, version 1.2. Some protections require TPM 2.0.");
             } else {
                 tpm_row.title = _("Security Chip");
-                tpm_row.subtitle = _("No TPM found. Encryption keys cannot be tied to this computer's hardware.");
+                tpm_row.subtitle = _("Not found. Encryption keys are not bound to this hardware.");
                 set_status(tpm_row, false);
             }
         }
@@ -100,19 +100,19 @@ namespace Singularity.SidebarPages {
         private void show_secure_boot(SecureBootState state) {
             switch (state) {
                 case SecureBootState.ENABLED:
-                    boot_row.subtitle = _("On. Only signed boot loaders and kernels can start.");
+                    boot_row.subtitle = _("On. Only signed boot loaders and kernels start.");
                     set_status(boot_row, true);
                     break;
                 case SecureBootState.DISABLED:
-                    boot_row.subtitle = _("Off. Any boot loader can start, including malicious ones. Turn it on in the firmware setup.");
+                    boot_row.subtitle = _("Off. Any boot loader starts, including malicious ones. Turn it on in the firmware setup.");
                     set_status(boot_row, false);
                     break;
                 case SecureBootState.SETUP_MODE:
-                    boot_row.subtitle = _("Setup mode. No keys are enrolled, so nothing is checked when the computer starts.");
+                    boot_row.subtitle = _("Setup mode. No keys enrolled, nothing is verified at boot.");
                     set_status(boot_row, false);
                     break;
                 case SecureBootState.UNSUPPORTED:
-                    boot_row.subtitle = _("Not supported. This computer starts in legacy BIOS mode.");
+                    boot_row.subtitle = _("Not supported in legacy BIOS mode.");
                     set_status(boot_row, false);
                     break;
                 default:
@@ -128,16 +128,16 @@ namespace Singularity.SidebarPages {
             switch (local.encryption) {
                 case EncryptionState.ENCRYPTED:
                     disk_row.subtitle = local.encryption_scope == "home"
-                        ? _("Your home folder is encrypted with %s. Your files cannot be read without your password.").printf(local.encryption_method)
-                        : _("Encrypted with %s. Nothing on the disk can be read without the key.").printf(local.encryption_method);
+                        ? _("Home folder encrypted with %s. Unreadable without your password.").printf(local.encryption_method)
+                        : _("Encrypted with %s. Unreadable without the key.").printf(local.encryption_method);
                     set_status(disk_row, true);
                     break;
                 case EncryptionState.NOT_ENCRYPTED:
-                    disk_row.subtitle = _("Not encrypted. Anyone who takes the disk out can read your files.");
+                    disk_row.subtitle = _("Not encrypted. Anyone with the disk can read your files.");
                     set_status(disk_row, false);
                     break;
                 default:
-                    disk_row.subtitle = _("Unknown. The storage layout could not be read.");
+                    disk_row.subtitle = _("Unknown. Couldn't read the storage layout.");
                     set_status(disk_row, null);
                     break;
             }
@@ -145,21 +145,21 @@ namespace Singularity.SidebarPages {
 
         private static string level_explanation(int level) {
             switch (level) {
-                case 0: return _("The firmware lacks basic protections, or a problem was found while the system runs.");
-                case 1: return _("The most important firmware protections are in place.");
-                case 2: return _("Important protections are in place, beyond the basics.");
-                case 3: return _("Protections against uncommon attacks are in place too.");
-                case 4: return _("The system also protects itself while it runs.");
-                case 5: return _("The system can prove to others that it has not been tampered with.");
+                case 0: return _("Basic firmware protections are missing, or a runtime problem was found.");
+                case 1: return _("Essential firmware protections in place.");
+                case 2: return _("Essential and important protections in place.");
+                case 3: return _("Protections against uncommon attacks also in place.");
+                case 4: return _("Runtime protections also in place.");
+                case 5: return _("The system can prove to others that it is untampered.");
             }
-            return _("The level could not be worked out on this computer.");
+            return _("Couldn't determine the level on this computer.");
         }
 
         private async void load_fwupd(DeviceSecurity local) {
             var client = Client.get_default();
             if (!(yield client.probe())) {
                 firmware_group.add_row(new ActionRow(_("Not Available"),
-                    _("Install fwupd to see how well the firmware of this computer is protected."), "dialog-information-symbolic"));
+                    _("Requires fwupd."), "dialog-information-symbolic"));
                 return;
             }
             Gee.ArrayList<SecurityAttr> attrs;
@@ -183,7 +183,7 @@ namespace Singularity.SidebarPages {
             var level_row = new ActionRow(level >= 0 ? _("Security Level %d").printf(level) : _("Security Level Unknown"),
                 level_explanation(level), "security-high-symbolic");
             if (Client.hsi_has_runtime_issue(client.host_security_id)) {
-                level_row.subtitle = _("%s A problem was found while the system runs.").printf(level_explanation(level));
+                level_row.subtitle = _("%s A runtime problem was found.").printf(level_explanation(level));
             }
             var id_label = new Label(client.host_security_id.split(" ")[0]);
             id_label.add_css_class("dim-label");

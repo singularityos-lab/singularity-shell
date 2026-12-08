@@ -16,12 +16,12 @@ namespace Singularity.SidebarPages {
             back_clicked.connect (() => view.navigate_to ("developer"));
 
             var search = new Singularity.Widgets.SearchEntry ();
-            search.placeholder_text = _("Search schemas and keys...");
+            search.placeholder_text = _("Search schemas and keys…");
             search.margin_bottom = 8;
             add_widget (search);
 
             group = new PreferencesGroup (_("Schemas"));
-            group.description = _("Every setting installed on this system, grouped by schema.");
+            group.description = "";
             add_group (group);
             empty = new StatusPage ();
             empty.icon_name = "system-search";

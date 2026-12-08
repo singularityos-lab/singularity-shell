@@ -60,12 +60,12 @@ namespace Singularity {
             unavailable.compact = true;
             unavailable.icon_name = "singularity-equalizer";
             unavailable.title = _("Equalizer Not Available");
-            unavailable.description = _("The equalizer needs PipeWire. Your distribution can also connect its own sound effects program.");
+            unavailable.description = _("Requires PipeWire or a sound effects program set by the distribution.");
             unavailable.visible = false;
             add_widget(unavailable);
 
-            output_group = new PreferencesGroup(_("Output"), _("Each output device keeps its own settings."));
-            enabled_row = new SwitchRow(_("Output Device"), _("Use the equalizer on this output"), false);
+            output_group = new PreferencesGroup(_("Output"), _("Settings are per output device."));
+            enabled_row = new SwitchRow(_("Output Device"), "", false);
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (loading || profile == null) return;
                 profile.enabled = enabled_row.switch_btn.active;
@@ -92,7 +92,7 @@ namespace Singularity {
             tone_group.add_row(preset_row);
             add_group(tone_group);
 
-            bands_group = new PreferencesGroup(_("Bands"), _("Drag a slider up to boost a range, down to soften it."));
+            bands_group = new PreferencesGroup(_("Bands"), "");
             var row = new PreferencesRow();
             row.activatable = false;
             var grid = new Box(Orientation.HORIZONTAL, 0);

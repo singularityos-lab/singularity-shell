@@ -263,7 +263,7 @@ namespace Singularity {
             scroller.margin_end = 8;
             content_box.append(scroller);
 
-            hint = new Label(_("Enter or click to copy, then paste with Ctrl+V. Esc to close."));
+            hint = new Label(_("Enter or click copies, Esc closes"));
             hint.add_css_class("dim-label");
             hint.add_css_class("emoji-hint");
             hint.halign = Align.CENTER;

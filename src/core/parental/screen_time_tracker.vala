@@ -118,7 +118,7 @@ namespace Singularity {
                     var hints = new HashTable<string, Variant>(str_hash, str_equal);
                     reminder_id = SystemMonitor.get_default().notifications.notify(_("Wellbeing"), reminder_id,
                         "singularity-screen-time", _("Time for a Break"),
-                        _("You have been using the computer for %d minutes. Step away for a few minutes.").printf(interval / 60),
+                        _("%d minutes of continuous use.").printf(interval / 60),
                         {}, hints, -1);
                 }
             }
