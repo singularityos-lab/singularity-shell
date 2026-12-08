@@ -1,0 +1,837 @@
+package shell
+
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sit.glib
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+// Returns the day mask of a schedule that runs every day.
+fn FocusAllDays() i32 {
+    127
+}
+
+// Returns the day mask of a schedule that runs Monday to Friday.
+fn FocusWeekdays() i32 {
+    31
+}
+
+// A weekly time span during which a focus mode turns on by itself.
+struct FocusSchedule implements col.Cloner<FocusSchedule> {
+    // The days it runs, one bit per day from Monday.
+    Days i32
+    // The minute of the day it starts.
+    StartMinute i32
+    // The minute of the day it ends; before the start it ends the next day.
+    EndMinute i32
+    // Whether the schedule is in use.
+    Enabled bool
+
+    // Reports whether the schedule runs on a day, 1 for Monday to 7.
+    fn HasDay(self, dayOfWeek i32) bool {
+        if dayOfWeek < 1 || dayOfWeek > 31 return false
+        (self.Days & (1 << (dayOfWeek - 1))) != 0
+    }
+
+    // Reports whether the schedule covers a moment.
+    fn Covers(self, time glib.LocalTime) bool {
+        if !self.Enabled || self.Days == 0 return false
+        const minute = time.Hour * 60 + time.Minute
+        const today = time.DayOfWeek
+        if self.StartMinute == self.EndMinute return self.HasDay(today)
+        if self.StartMinute < self.EndMinute {
+            return self.HasDay(today) && minute >= self.StartMinute &&
+                minute < self.EndMinute
+        }
+        if minute >= self.StartMinute return self.HasDay(today)
+        var yesterday = today - 1
+        if today == 1 {
+            yesterday = 7
+        }
+        minute < self.EndMinute && self.HasDay(yesterday)
+    }
+
+    // Writes the schedule as a JSON object.
+    fn WriteJson(self, &writer sjson.Writer) void {
+        writer.BeginObject()
+        writer.SetMemberName("days")
+        writer.AddIntValue(i64.From(self.Days))
+        writer.SetMemberName("start")
+        writer.AddStringValue(FormatFocusMinute(self.StartMinute))
+        writer.SetMemberName("end")
+        writer.AddStringValue(FormatFocusMinute(self.EndMinute))
+        writer.SetMemberName("enabled")
+        writer.AddBooleanValue(self.Enabled)
+        writer.EndObject()
+    }
+
+    // Returns a copy of the schedule.
+    fn Clone(self) FocusSchedule {
+        FocusSchedule {
+            Days = self.Days
+            StartMinute = self.StartMinute
+            EndMinute = self.EndMinute
+            Enabled = self.Enabled
+        }
+    }
+}
+
+// Returns a schedule, keeping both minutes inside the day.
+fn NewFocusSchedule(
+    days i32,
+    startMinute i32,
+    endMinute i32,
+    enabled bool
+) FocusSchedule {
+    FocusSchedule {
+        Days = days
+        StartMinute = clampMinute(startMinute)
+        EndMinute = clampMinute(endMinute)
+        Enabled = enabled
+    }
+}
+
+fn clampMinute(minute i32) i32 {
+    if minute < 0 return 0
+    if minute > 24 * 60 - 1 return 24 * 60 - 1
+    minute
+}
+
+// Writes a minute of the day as HH:MM.
+fn FormatFocusMinute(minute i32) String {
+    twoDigits(minute / 60) + ":" + twoDigits(minute % 60)
+}
+
+fn twoDigits(value i32) String {
+    if value >= 0 && value < 10 return "0" + format.I32(value)
+    format.I32(value)
+}
+
+// Reads HH:MM as a minute of the day, or returns fallback.
+fn ParseFocusMinute(value String, fallback i32) i32 {
+    const parts = texts.Split(texts.Trim(value), 58)
+    if parts.Len() != 2 return fallback
+    const hours = numeric.ParseInt(parts.At(0))
+    const minutes = numeric.ParseInt(parts.At(1))
+    if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 return fallback
+    hours * 60 + minutes
+}
+
+// Reads a schedule from a JSON object, with the defaults for missing
+// members.
+fn FocusScheduleFromJson(&object tree.Object) FocusSchedule {
+    var days = FocusAllDays()
+    const daysValue = object.Take("days")
+    match daysValue {
+        Some(found): {
+            days = lowBits(sjson.IntOf(found))
+        }
+        None: {}
+    }
+    const start = ParseFocusMinute(memberText(&object, "start", ""), 22 * 60)
+    const end = ParseFocusMinute(memberText(&object, "end", ""), 7 * 60)
+    const enabled = memberBool(&object, "enabled", true)
+    NewFocusSchedule(days & FocusAllDays(), start, end, enabled)
+}
+
+fn lowBits(value i64) i32 {
+    const low = value & 127
+    const narrow = i32.From(low) else {
+        return 0
+    }
+    narrow
+}
+
+fn memberText(&object tree.Object, key String, fallback String) String {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            const content = sjson.TextOf(value)
+            match content {
+                Some(written): {
+                    return written
+                }
+                None: {
+                    return ""
+                }
+            }
+        }
+        None: {
+            return fallback + ""
+        }
+    }
+}
+
+fn memberBool(&object tree.Object, key String, fallback bool) bool {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            return sjson.BoolOf(value)
+        }
+        None: {
+            return fallback
+        }
+    }
+}
+
+// Someone whose notifications get through a focus mode.
+struct FocusPerson implements col.Cloner<FocusPerson> {
+    // The name as it appears in notifications.
+    Name String
+    // Other ways the person shows up, such as addresses.
+    Handles col.Vec<String>
+
+    // Reports whether a notification comes from the person.
+    fn Matches(self, summary String, body String) bool {
+        const haystack = glib.Utf8Strdown(summary + "\n" + body, -1)
+        const name = glib.Utf8Strdown(texts.Trim(self.Name), -1)
+        if text.ByteLen(name) >= 2 && text.Contains(haystack, name) {
+            return true
+        }
+        var index = 0
+        while index < self.Handles.Len() {
+            const handle = glib.Utf8Strdown(
+                texts.Trim(col.TextAt(self.Handles, index)),
+                -1
+            )
+            if text.ByteLen(handle) >= 3 && text.Contains(haystack, handle) {
+                return true
+            }
+            index += 1
+        }
+        false
+    }
+
+    // Returns a copy of the person.
+    fn Clone(self) FocusPerson {
+        FocusPerson { Name = self.Name + "" Handles = cloneTexts(self.Handles) }
+    }
+}
+
+// Returns a person with handles.
+fn NewFocusPerson(name String, $handles col.Vec<String>) FocusPerson {
+    FocusPerson { Name = name + "" Handles = $handles }
+}
+
+fn cloneTexts(list col.Vec<String>) col.Vec<String> {
+    var copy = col.NewVec<String>()
+    var index = 0
+    while index < list.Len() {
+        copy.Push(col.TextAt(list, index))
+        index += 1
+    }
+    copy
+}
+
+// Returns the identifier of the built-in Do Not Disturb mode.
+fn FocusDoNotDisturb() String {
+    "do-not-disturb"
+}
+
+// A focus mode: what it lets through and when it turns on.
+struct FocusMode implements col.Cloner<FocusMode> {
+    // The stable identifier.
+    Id String
+    // The name shown to people.
+    Name String
+    // The icon name.
+    IconName String
+    // Whether the mode ships with the desktop.
+    Builtin bool
+    // Whether time-sensitive notifications get through.
+    AllowTimeSensitive bool
+    // Whether the mode turns on while presenting.
+    WhilePresenting bool
+    // Whether the mode turns on while a window is fullscreen.
+    WhileFullscreen bool
+    // Whether a second call from the same caller gets through.
+    AllowRepeatedCalls bool
+    // Whether badges stay visible.
+    ShowBadges bool
+    // Whether notification sounds are muted.
+    MuteSounds bool
+    // The apps whose notifications get through.
+    AllowedApps col.Vec<String>
+    // The people whose notifications get through.
+    AllowedPeople col.Vec<FocusPerson>
+    // When the mode turns on by itself.
+    Schedules col.Vec<FocusSchedule>
+
+    // Reports whether an app gets through.
+    fn AllowsApp(self, appKey String) bool {
+        var index = 0
+        while index < self.AllowedApps.Len() {
+            if col.TextAt(self.AllowedApps, index) == appKey return true
+            index += 1
+        }
+        false
+    }
+
+    // Reports whether a notification comes from an allowed person.
+    fn AllowsSender(self, summary String, body String) bool {
+        var index = 0
+        while index < self.AllowedPeople.Len() {
+            if col.At(self.AllowedPeople, index).Matches(summary, body) {
+                return true
+            }
+            index += 1
+        }
+        false
+    }
+
+    // Reports whether a schedule of the mode covers a moment.
+    fn ScheduledAt(self, time glib.LocalTime) bool {
+        var index = 0
+        while index < self.Schedules.Len() {
+            if col.At(self.Schedules, index).Covers(time) return true
+            index += 1
+        }
+        false
+    }
+
+    // Writes the mode as a JSON object.
+    fn WriteJson(self, &writer sjson.Writer) void {
+        writer.BeginObject()
+        writeText(&writer, "id", self.Id)
+        writeText(&writer, "name", self.Name)
+        writeText(&writer, "icon", self.IconName)
+        writeFlag(&writer, "builtin", self.Builtin)
+        writeFlag(&writer, "allow-time-sensitive", self.AllowTimeSensitive)
+        writeFlag(&writer, "while-presenting", self.WhilePresenting)
+        writeFlag(&writer, "while-fullscreen", self.WhileFullscreen)
+        writeFlag(&writer, "allow-repeated-calls", self.AllowRepeatedCalls)
+        writeFlag(&writer, "show-badges", self.ShowBadges)
+        writeFlag(&writer, "mute-sounds", self.MuteSounds)
+        writer.SetMemberName("apps")
+        writeTexts(&writer, self.AllowedApps)
+        writer.SetMemberName("people")
+        writer.BeginArray()
+        var index = 0
+        while index < self.AllowedPeople.Len() {
+            const person = col.At(self.AllowedPeople, index)
+            writer.BeginObject()
+            writeText(&writer, "name", person.Name)
+            writer.SetMemberName("handles")
+            writeTexts(&writer, person.Handles)
+            writer.EndObject()
+            index += 1
+        }
+        writer.EndArray()
+        writer.SetMemberName("schedules")
+        writer.BeginArray()
+        index = 0
+        while index < self.Schedules.Len() {
+            col.At(self.Schedules, index).WriteJson(&writer)
+            index += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+    }
+
+    // Returns a copy of the mode.
+    fn Clone(self) FocusMode {
+        FocusMode {
+            Id = self.Id + ""
+            Name = self.Name + ""
+            IconName = self.IconName + ""
+            Builtin = self.Builtin
+            AllowTimeSensitive = self.AllowTimeSensitive
+            WhilePresenting = self.WhilePresenting
+            WhileFullscreen = self.WhileFullscreen
+            AllowRepeatedCalls = self.AllowRepeatedCalls
+            ShowBadges = self.ShowBadges
+            MuteSounds = self.MuteSounds
+            AllowedApps = cloneTexts(self.AllowedApps)
+            AllowedPeople = col.CloneVec(self.AllowedPeople)
+            Schedules = col.CloneVec(self.Schedules)
+        }
+    }
+}
+
+fn writeText(&writer sjson.Writer, key String, value String) void {
+    writer.SetMemberName(key)
+    writer.AddStringValue(value)
+}
+
+fn writeFlag(&writer sjson.Writer, key String, value bool) void {
+    writer.SetMemberName(key)
+    writer.AddBooleanValue(value)
+}
+
+fn writeTexts(&writer sjson.Writer, list col.Vec<String>) void {
+    writer.BeginArray()
+    var index = 0
+    while index < list.Len() {
+        writer.AddStringValue(col.TextAt(list, index))
+        index += 1
+    }
+    writer.EndArray()
+}
+
+// Returns a mode with the default settings.
+fn NewFocusMode(
+    id String,
+    name String,
+    iconName String,
+    builtin bool
+) FocusMode {
+    FocusMode {
+        Id = id + ""
+        Name = name + ""
+        IconName = iconName + ""
+        Builtin = builtin
+        AllowTimeSensitive = true
+        WhilePresenting = false
+        WhileFullscreen = false
+        AllowRepeatedCalls = true
+        ShowBadges = true
+        MuteSounds = false
+        AllowedApps = col.NewVec<String>()
+        AllowedPeople = col.NewVec<FocusPerson>()
+        Schedules = col.NewVec<FocusSchedule>()
+    }
+}
+
+// Reads a mode from a JSON object; a missing or empty identifier gives
+// nothing. Members that are not strings read as empty text.
+fn FocusModeFromJson(&object tree.Object) Option<FocusMode> {
+    const id = memberText(&object, "id", "")
+    if id == "" return .None
+    var mode = NewFocusMode(
+        id,
+        memberText(&object, "name", id),
+        memberText(&object, "icon", "notifications-disabled-symbolic"),
+        memberBool(&object, "builtin", false)
+    )
+    mode.AllowTimeSensitive = memberBool(
+        &object,
+        "allow-time-sensitive",
+        mode.AllowTimeSensitive
+    )
+    mode.WhilePresenting = memberBool(
+        &object,
+        "while-presenting",
+        mode.WhilePresenting
+    )
+    mode.WhileFullscreen = memberBool(
+        &object,
+        "while-fullscreen",
+        mode.WhileFullscreen
+    )
+    mode.AllowRepeatedCalls = memberBool(
+        &object,
+        "allow-repeated-calls",
+        mode.AllowRepeatedCalls
+    )
+    mode.ShowBadges = memberBool(&object, "show-badges", mode.ShowBadges)
+    mode.MuteSounds = memberBool(&object, "mute-sounds", mode.MuteSounds)
+    mode.AllowedApps = readApps(&object)
+    mode.AllowedPeople = readPeople(&object)
+    mode.Schedules = readSchedules(&object)
+    .Some(mode)
+}
+
+fn takeArray(&object tree.Object, key String) Option<own tree.Array> {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            match value {
+                Array(items): {
+                    return .Some(items)
+                }
+                _: {
+                    return .None
+                }
+            }
+        }
+        None: {
+            return .None
+        }
+    }
+}
+
+fn readApps(&object tree.Object) col.Vec<String> {
+    var apps = col.NewVec<String>()
+    const found = takeArray(&object, "apps")
+    match found {
+        Some(items): {
+            var list = items
+            var running = true
+            while running {
+                const next = list.PopFront()
+                match next {
+                    Some(value): {
+                        const content = sjson.TextOf(value)
+                        match content {
+                            Some(written): {
+                                apps.Push($written)
+                            }
+                            None: {}
+                        }
+                    }
+                    None: {
+                        running = false
+                    }
+                }
+            }
+        }
+        None: {}
+    }
+    apps
+}
+
+fn readHandles(&object tree.Object) col.Vec<String> {
+    var handles = col.NewVec<String>()
+    const found = takeArray(&object, "handles")
+    match found {
+        Some(items): {
+            var list = items
+            var running = true
+            while running {
+                const next = list.PopFront()
+                match next {
+                    Some(value): {
+                        handles.Push(textOrEmpty(value))
+                    }
+                    None: {
+                        running = false
+                    }
+                }
+            }
+        }
+        None: {}
+    }
+    handles
+}
+
+fn textOrEmpty(value tree.Value) String {
+    const content = sjson.TextOf(value)
+    match content {
+        Some(written): written
+        None: ""
+    }
+}
+
+fn readPeople(&object tree.Object) col.Vec<FocusPerson> {
+    var people = col.NewVec<FocusPerson>()
+    const found = takeArray(&object, "people")
+    match found {
+        Some(items): {
+            var list = items
+            var running = true
+            while running {
+                const next = list.PopFront()
+                match next {
+                    Some(value): {
+                        match value {
+                            Object(members): {
+                                var person = members
+                                const name = memberText(&person, "name", "")
+                                const handles = readHandles(&person)
+                                people.Push(NewFocusPerson(name, $handles))
+                            }
+                            _: {}
+                        }
+                    }
+                    None: {
+                        running = false
+                    }
+                }
+            }
+        }
+        None: {}
+    }
+    people
+}
+
+fn readSchedules(&object tree.Object) col.Vec<FocusSchedule> {
+    var schedules = col.NewVec<FocusSchedule>()
+    const found = takeArray(&object, "schedules")
+    match found {
+        Some(items): {
+            var list = items
+            var running = true
+            while running {
+                const next = list.PopFront()
+                match next {
+                    Some(value): {
+                        match value {
+                            Object(members): {
+                                var schedule = members
+                                schedules.Push(FocusScheduleFromJson(&schedule))
+                            }
+                            _: {}
+                        }
+                    }
+                    None: {
+                        running = false
+                    }
+                }
+            }
+        }
+        None: {}
+    }
+    schedules
+}
+
+// Why a focus mode is on.
+enum FocusReason {
+    // No mode is on.
+    None
+    // Someone turned it on.
+    Manual
+    // A schedule turned it on.
+    Schedule
+    // Presenting turned it on.
+    Presenting
+    // A fullscreen window turned it on.
+    Fullscreen
+    // A profile turned it on.
+    Profile
+}
+
+// Returns the stable identifier of a reason; no reason gives empty text.
+fn FocusReasonId(reason FocusReason) String {
+    match reason {
+        Manual: "manual"
+        Schedule: "schedule"
+        Presenting: "presenting"
+        Fullscreen: "fullscreen"
+        Profile: "profile"
+        None: ""
+    }
+}
+
+// The focus mode that is on, if any, and why.
+struct FocusState {
+    // The mode that is on.
+    Mode Option<FocusMode>
+    // Why it is on; None when no mode is on.
+    Reason FocusReason
+
+    // Reports whether a mode is on.
+    fn Active(self) bool {
+        isPresent(self.Mode)
+    }
+}
+
+// Returns a state; without a mode the reason is always None.
+fn NewFocusState($mode Option<FocusMode>, reason FocusReason) FocusState {
+    if !isPresent(mode) return FocusState { Mode = $mode Reason = .None }
+    FocusState { Mode = $mode Reason = reason }
+}
+
+fn isPresent(mode Option<FocusMode>) bool {
+    match mode {
+        Some(found): true
+        None: false
+    }
+}
+
+// The focus modes someone has, in order.
+struct FocusModeSet {
+    // The modes.
+    Modes col.Vec<FocusMode>
+
+    // Returns the position of the mode with an identifier, or -1.
+    fn IndexOf(self, id String) i32 {
+        var index = 0
+        while index < self.Modes.Len() {
+            if col.At(self.Modes, index).Id == id return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns a copy of the mode with an identifier.
+    fn Find(self, id String) Option<FocusMode> {
+        const index = self.IndexOf(id)
+        if index < 0 return .None
+        .Some(col.At(self.Modes, index))
+    }
+
+    // Returns an identifier for a new mode named name that no mode uses.
+    fn UniqueId(self, name String) String {
+        const slug = asciiSlug(glib.Utf8Strdown(name, -1))
+        var baseId = "custom"
+        if slug != "" {
+            baseId = "custom-" + slug
+        }
+        var candidate = baseId + ""
+        var count = 2
+        while self.IndexOf(candidate) >= 0 {
+            candidate = baseId + "-" + format.I32(count)
+            count += 1
+        }
+        candidate
+    }
+
+    // Decides which mode is on: the one turned on by hand, then the
+    // first scheduled one, then the first for presenting or fullscreen.
+    fn Evaluate(
+        self,
+        manualId String,
+        now glib.LocalTime,
+        presenting bool,
+        fullscreen bool
+    ) FocusState {
+        const manual = self.IndexOf(manualId)
+        if manualId != "" && manual >= 0 return self.stateAt(manual, .Manual)
+        const scheduled = self.scheduledIndex(now)
+        if scheduled >= 0 return self.stateAt(scheduled, .Schedule)
+        const presenter = self.firstWith(true)
+        if presenting && presenter >= 0 {
+            return self.stateAt(presenter, .Presenting)
+        }
+        const covering = self.firstWith(false)
+        if fullscreen && covering >= 0 {
+            return self.stateAt(covering, .Fullscreen)
+        }
+        NewFocusState(.None, .None)
+    }
+
+    fn stateAt(self, index i32, reason FocusReason) FocusState {
+        NewFocusState(.Some(col.At(self.Modes, index)), reason)
+    }
+
+    fn scheduledIndex(self, now glib.LocalTime) i32 {
+        var index = 0
+        while index < self.Modes.Len() {
+            if col.At(self.Modes, index).ScheduledAt(now) return index
+            index += 1
+        }
+        - 1
+    }
+
+    fn firstWith(self, presenting bool) i32 {
+        var index = 0
+        while index < self.Modes.Len() {
+            const mode = col.At(self.Modes, index)
+            if presenting && mode.WhilePresenting return index
+            if !presenting && mode.WhileFullscreen return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Writes the modes as the pretty JSON the focus file holds.
+    fn ToData(self) String {
+        var writer = sjson.NewWriter(true)
+        writer.BeginObject()
+        writer.SetMemberName("version")
+        writer.AddIntValue(1)
+        writer.SetMemberName("modes")
+        writer.BeginArray()
+        var index = 0
+        while index < self.Modes.Len() {
+            col.At(self.Modes, index).WriteJson(&writer)
+            index += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+        writer.Text()
+    }
+}
+
+fn isAsciiAlnum(code u64) bool {
+    (code >= 48 && code <= 57) || (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122)
+}
+
+// Returns the built-in modes: Do Not Disturb, Work, Sleep and Personal.
+fn FocusModeSetDefaults() FocusModeSet {
+    var modes = col.NewVec<FocusMode>()
+    var dnd = NewFocusMode(
+        FocusDoNotDisturb(),
+        "Do Not Disturb",
+        "notifications-disabled-symbolic",
+        true
+    )
+    dnd.AllowTimeSensitive = false
+    modes.Push($dnd)
+    var work = NewFocusMode("work", "Work", "focus-work-symbolic", true)
+    work.WhilePresenting = true
+    modes.Push($work)
+    var sleep = NewFocusMode("sleep", "Sleep", "focus-sleep-symbolic", true)
+    sleep.Schedules.Push(
+        NewFocusSchedule(FocusAllDays(), 23 * 60, 7 * 60, false)
+    )
+    modes.Push($sleep)
+    modes.Push(
+        NewFocusMode("personal", "Personal", "focus-personal-symbolic", true)
+    )
+    FocusModeSet { Modes = $modes }
+}
+
+// Reads the focus file. Text that is not a JSON object with modes gives
+// the built-in modes; Do Not Disturb is always kept first when missing.
+fn FocusModeSetFromData(data String) FocusModeSet {
+    const parsed = tree.Parse(data) else {
+        return FocusModeSetDefaults()
+    }
+    match parsed {
+        Object(members): {
+            var root = members
+            const found = root.Take("modes")
+            match found {
+                Some(modes): {
+                    return modeSetFrom($modes)
+                }
+                None: {
+                    return FocusModeSetDefaults()
+                }
+            }
+        }
+        _: {
+            return FocusModeSetDefaults()
+        }
+    }
+}
+
+fn modeSetFrom($modes tree.Value) FocusModeSet {
+    var set = FocusModeSet { Modes = col.NewVec<FocusMode>() }
+    match modes {
+        Array(items): {
+            var list = items
+            var running = true
+            while running {
+                const next = list.PopFront()
+                match next {
+                    Some(value): {
+                        addModeFrom(&set, $value)
+                    }
+                    None: {
+                        running = false
+                    }
+                }
+            }
+        }
+        _: {}
+    }
+    if set.IndexOf(FocusDoNotDisturb()) < 0 {
+        const defaults = FocusModeSetDefaults()
+        set.Modes.Insert(0, col.At(defaults.Modes, 0))
+    }
+    set
+}
+
+fn addModeFrom(&set FocusModeSet, $value tree.Value) void {
+    match value {
+        Object(members): {
+            var object = members
+            const mode = FocusModeFromJson(&object)
+            match mode {
+                Some(found): {
+                    if set.IndexOf(found.Id) < 0 {
+                        set.Modes.Push($found)
+                    }
+                }
+                None: {}
+            }
+        }
+        _: {}
+    }
+}
