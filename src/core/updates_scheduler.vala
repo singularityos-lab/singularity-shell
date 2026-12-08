@@ -11,6 +11,7 @@ namespace Singularity {
         private GLib.Settings settings;
         private bool running = false;
         private bool started = false;
+        private bool mirroring = false;
         private Gee.HashMap<uint, string> shown = new Gee.HashMap<uint, string>();
 
         public signal void open_requested(string page);
@@ -32,6 +33,12 @@ namespace Singularity {
                 if (shown.has_key(id) && action == "default") open_requested("updates");
             });
             notifications.notification_closed.connect((id, reason) => shown.unset(id));
+            settings.changed.connect((key) => {
+                if (!mirroring && (key == "updates-automatic-download" || key == "updates-automatic-check")) {
+                    forward_automatic_download.begin();
+                }
+            });
+            sync_automatic_download.begin();
             Timeout.add_seconds(FIRST_RUN_DELAY, () => {
                 tick();
                 return Source.REMOVE;
@@ -66,7 +73,7 @@ namespace Singularity {
                 if (provider.kind == "none" || provider.state.is_busy() || provider.state == State.SCHEDULED) return;
                 yield provider.check();
                 settings.set_int64("updates-last-check", get_real_time() / 1000000);
-                if (provider.state == State.AVAILABLE && provider.can_download
+                if (provider.state == State.AVAILABLE && provider.can_download && !provider.system_downloads
                         && settings.get_boolean("updates-automatic-download")
                         && !NetworkMonitor.get_default().network_metered) {
                     yield provider.download();
@@ -76,6 +83,44 @@ namespace Singularity {
                 debug("Updates: automatic check failed: %s", e.message);
             } finally {
                 running = false;
+            }
+        }
+
+        private bool wants_automatic_download() {
+            return settings.get_boolean("updates-automatic-check") && settings.get_boolean("updates-automatic-download");
+        }
+
+        private async void sync_automatic_download() {
+            var provider = yield Backend.get_default();
+            if (!provider.system_downloads) return;
+            if (settings.get_user_value("updates-automatic-download") != null
+                    || !settings.get_boolean("updates-automatic-check")) {
+                yield forward_automatic_download();
+                return;
+            }
+            yield mirror_automatic_download(provider);
+        }
+
+        private async void mirror_automatic_download(Provider provider) {
+            try {
+                bool enabled = yield provider.automatic_download();
+                if (enabled == settings.get_boolean("updates-automatic-download")) return;
+                mirroring = true;
+                settings.set_boolean("updates-automatic-download", enabled);
+                mirroring = false;
+            } catch (Error e) {
+                debug("Updates: reading automatic downloads failed: %s", e.message);
+            }
+        }
+
+        private async void forward_automatic_download() {
+            var provider = yield Backend.get_default();
+            if (!provider.system_downloads) return;
+            try {
+                yield provider.set_automatic_download(wants_automatic_download());
+            } catch (Error e) {
+                warning("Updates: changing automatic downloads failed: %s", e.message);
+                yield mirror_automatic_download(provider);
             }
         }
 
