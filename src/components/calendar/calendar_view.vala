@@ -177,7 +177,7 @@ namespace Singularity.Shell {
                     open.add_css_class("pill");
                     open.clicked.connect(() => {
                         try {
-                            calendar_app.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                            calendar_app.launch(null, Sit.Display.get_default().get_app_launch_context());
                         } catch (Error e) {
                             warning("calendar: %s", e.message);
                         }

@@ -290,7 +290,7 @@ namespace Singularity.SidebarPages {
             perf_btn.sensitive = false;
             perf_output.visible = true;
             perf_output.label = _("Capturing for ten seconds…");
-            string data = Path.build_filename (Environment.get_user_runtime_dir (), "singularity-perf-%d.data".printf ((int) Posix.getpid ()));
+            string data = GLib.Path.build_filename (Environment.get_user_runtime_dir (), "singularity-perf-%d.data".printf ((int) Posix.getpid ()));
             try {
                 var rec = new Subprocess.newv ({ "perf", "record", "-F", "99", "-g", "-a", "-o", data, "--", "sleep", "10" },
                     SubprocessFlags.STDOUT_SILENCE | SubprocessFlags.STDERR_PIPE);

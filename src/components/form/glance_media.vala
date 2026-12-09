@@ -138,10 +138,10 @@ namespace Singularity {
             _artwork.set_app(np.app_id);
             if (np.cover_serial != _cover_serial) {
                 _cover_serial = np.cover_serial;
-                Gdk.Texture? cover = null;
+                Sit.Texture? cover = null;
                 if (np.cover_path != "") {
                     try {
-                        cover = Gdk.Texture.from_filename(np.cover_path);
+                        cover = Sit.Texture.from_filename(np.cover_path);
                     } catch (Error e) {
                         cover = null;
                     }

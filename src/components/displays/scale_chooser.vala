@@ -174,7 +174,7 @@ namespace Singularity.Shell {
         }
 
         private void draw_preview(DrawingArea area, Cairo.Context cr, int width, int height) {
-            Gdk.RGBA fg = area.get_color();
+            Sit.RGBA fg = area.get_color();
             double ratio = current / applied;
 
             double window_w = 300 * ratio;
@@ -206,7 +206,7 @@ namespace Singularity.Shell {
             cr.move_to(x + 14 * ratio, y + 42 * ratio);
             Pango.cairo_show_layout(cr, layout);
 
-            var accent = Gdk.RGBA();
+            var accent = Sit.RGBA();
             accent.parse(Singularity.Style.StyleManager.get_default().accent_hex);
             rounded(cr, x + 14 * ratio, y + 104 * ratio, 90 * ratio, 28 * ratio, 14 * ratio);
             cr.set_source_rgba(accent.red, accent.green, accent.blue, 1);

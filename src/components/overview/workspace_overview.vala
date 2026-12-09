@@ -1,7 +1,6 @@
 using Sit;
 using Sit.LayerShell;
 using GLib;
-using Gdk;
 using Math;
 
 namespace Singularity {
@@ -52,7 +51,7 @@ namespace Singularity {
                     snapshot.restore();
                     snapshot.pop();
                     snapshot.pop();
-                    snapshot.append_color(Gdk.RGBA() { red = 0, green = 0, blue = 0, alpha = 0.22f }, bounds);
+                    snapshot.append_color(Sit.RGBA() { red = 0, green = 0, blue = 0, alpha = 0.22f }, bounds);
                     snapshot.pop();
                 }
             }
@@ -89,7 +88,7 @@ namespace Singularity {
         private int64[] _gesture_times = {};
         private double[] _gesture_xs = {};
         private int viewed_index = -1;
-        private Gdk.Monitor? pinned_monitor = null;
+        private Sit.Monitor? pinned_monitor = null;
 
         public bool closing { get; private set; default = false; }
         private Gee.HashSet<WindowPreview> selected_previews = new Gee.HashSet<WindowPreview>();
@@ -103,7 +102,7 @@ namespace Singularity {
                 != Singularity.Style.BackgroundEffectMode.DISABLED;
         }
 
-        public WorkspaceOverview(Sit.Application app, Gdk.Monitor? monitor = null) {
+        public WorkspaceOverview(Sit.Application app, Sit.Monitor? monitor = null) {
             Object(application: app);
             app_system = AppSystem.get_default();
             pinned_monitor = monitor;
@@ -118,22 +117,22 @@ namespace Singularity {
 
             var key_controller = new EventControllerKey();
             key_controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     toggle();
                     return true;
                 }
                 // Tab / Right / Down, next workspace (immediate, no hover delay)
-                if (keyval == Gdk.Key.Tab || keyval == Gdk.Key.Right || keyval == Gdk.Key.Down) {
+                if (keyval == Sit.Key.Tab || keyval == Sit.Key.Right || keyval == Sit.Key.Down) {
                     cycle_viewed_workspace(1);
                     return true;
                 }
                 // Shift+Tab / Left / Up, previous workspace
-                if (keyval == Gdk.Key.ISO_Left_Tab || keyval == Gdk.Key.Left || keyval == Gdk.Key.Up) {
+                if (keyval == Sit.Key.ISO_Left_Tab || keyval == Sit.Key.Left || keyval == Sit.Key.Up) {
                     cycle_viewed_workspace(-1);
                     return true;
                 }
                 // Enter, activate the currently previewed workspace and close overview
-                if (keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter) {
+                if (keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter) {
                     activate_viewed_workspace();
                     return true;
                 }
@@ -515,16 +514,16 @@ namespace Singularity {
             selected_previews.remove(preview);
         }
 
-        private Gdk.Monitor? target_monitor = null;
+        private Sit.Monitor? target_monitor = null;
 
         private void screen_size(out int screen_w, out int screen_h) {
-            Gdk.Monitor? monitor = target_monitor ?? Sit.LayerShell.get_monitor(this);
-            var display = Gdk.Display.get_default();
+            Sit.Monitor? monitor = target_monitor ?? Sit.LayerShell.get_monitor(this);
+            var display = Sit.Display.get_default();
             if (monitor == null && display != null) {
                 var surface = get_surface();
                 if (surface != null) monitor = display.get_monitor_at_surface(surface);
                 if (monitor == null && display.get_monitors().get_n_items() > 0)
-                    monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                    monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             }
             if (monitor != null) {
                 var geom = monitor.get_geometry();
@@ -859,17 +858,17 @@ namespace Singularity {
             var click = new GestureClick();
             click.button = 0;
             click.released.connect((n, x, y) => {
-                if (click.get_current_button() == Gdk.BUTTON_MIDDLE) {
+                if (click.get_current_button() == Sit.BUTTON_MIDDLE) {
                     close_preview();
                     return;
                 }
-                if (click.get_current_button() == Gdk.BUTTON_SECONDARY) {
+                if (click.get_current_button() == Sit.BUTTON_SECONDARY) {
                     show_menu(x, y);
                     return;
                 }
-                if (click.get_current_button() != Gdk.BUTTON_PRIMARY) return;
+                if (click.get_current_button() != Sit.BUTTON_PRIMARY) return;
                 var mods = click.get_current_event_state();
-                if ((mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)) != 0) {
+                if ((mods & (Sit.ModifierType.CONTROL_MASK | Sit.ModifierType.SHIFT_MASK)) != 0) {
                     var root = get_root() as WorkspaceOverview;
                     if (root != null) root.toggle_selected(this);
                     return;
@@ -879,7 +878,7 @@ namespace Singularity {
             add_controller(click);
 
             drag_source = new DragSource();
-            drag_source.set_actions(Gdk.DragAction.MOVE);
+            drag_source.set_actions(Sit.DragAction.MOVE);
             drag_source.prepare.connect(on_drag_prepare);
             drag_source.drag_begin.connect(on_drag_begin);
             add_controller(drag_source);
@@ -931,12 +930,12 @@ namespace Singularity {
             title_label.label = win.title != null ? win.title : win.app_id;
         }
 
-        private Gdk.ContentProvider? on_drag_prepare(double x, double y) {
+        private Sit.ContentProvider? on_drag_prepare(double x, double y) {
             ulong handle_val = (ulong)win.handle;
             return new ContentProvider.for_value(handle_val.to_string());
         }
 
-        private void on_drag_begin(Gdk.Drag drag) {
+        private void on_drag_begin(Sit.DragOperation drag) {
             if (preview_img.paintable != null) {
                 var paintable = preview_img.paintable;
                 int pw = (int)paintable.get_intrinsic_width();
@@ -955,7 +954,7 @@ namespace Singularity {
                 var renderer = get_native().get_renderer();
                 if (renderer == null) return;
                 var snapshot = new Sit.Snapshot();
-                snapshot.append_scaled_texture((Gdk.Texture)paintable, Gsk.ScalingFilter.LINEAR, { { 0, 0 }, { sw, sh } });
+                snapshot.append_scaled_texture((Sit.Texture)paintable, Sit.ScalingFilter.LINEAR, { { 0, 0 }, { sw, sh } });
                 var root_node = snapshot.to_node();
                 if (root_node == null) return;
                 try {

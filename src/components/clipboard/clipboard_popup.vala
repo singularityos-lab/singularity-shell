@@ -114,15 +114,15 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.set_propagation_phase(PropagationPhase.CAPTURE);
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     close_popup();
                     return true;
                 }
-                if (keyval == Gdk.Key.Down || keyval == Gdk.Key.Up) {
-                    move_selection(keyval == Gdk.Key.Down ? 1 : -1);
+                if (keyval == Sit.Key.Down || keyval == Sit.Key.Up) {
+                    move_selection(keyval == Sit.Key.Down ? 1 : -1);
                     return true;
                 }
-                if (keyval == Gdk.Key.Delete && search.text == "") {
+                if (keyval == Sit.Key.Delete && search.text == "") {
                     var row = list.get_selected_row();
                     if (row != null) ClipboardHistory.get_default().model.remove(row.get_data<uint>("entry-id"));
                     return true;
@@ -136,7 +136,7 @@ namespace Singularity {
                 int ox = 0;
                 int oy = 0;
                 var surface = get_surface();
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (surface != null && display != null) {
                     var monitor = display.get_monitor_at_surface(surface);
                     if (monitor != null) {
@@ -232,7 +232,7 @@ namespace Singularity {
             box.margin_end = 4;
             if (entry.is_image) {
                 try {
-                    var tex = Gdk.Texture.from_bytes(entry.data);
+                    var tex = Sit.Texture.from_bytes(entry.data);
                     var pic = new Image.from_paintable(tex);
                     pic.pixel_size = 72;
                     pic.hexpand = true;

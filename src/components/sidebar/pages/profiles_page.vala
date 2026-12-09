@@ -246,7 +246,7 @@ namespace Singularity.SidebarPages {
                 string accel = shortcut_row.text.strip();
                 if (accel != "") {
                     uint key;
-                    Gdk.ModifierType mods;
+                    Sit.ModifierType mods;
                     if (!Sit.accelerator_parse(accel, out key, out mods) || key == 0) return;
                 }
                 if (accel == p.shortcut) return;
@@ -550,7 +550,7 @@ namespace Singularity.SidebarPages {
             var n = parse_value(json);
             if (n.get_value_type() == typeof(string)) {
                 string s = n.get_string();
-                if (s.has_prefix("file://")) s = Path.get_basename(s);
+                if (s.has_prefix("file://")) s = GLib.Path.get_basename(s);
                 return s == "" ? _("Empty") : s;
             }
             if (n.get_node_type() == Json.NodeType.ARRAY) {

@@ -35,7 +35,7 @@ namespace Singularity {
         public signal void home_requested();
         public signal void done();
 
-        public CompanionPad(Sit.Application app, Gdk.Monitor monitor, CompanionMode mode) {
+        public CompanionPad(Sit.Application app, Sit.Monitor monitor, CompanionMode mode) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);

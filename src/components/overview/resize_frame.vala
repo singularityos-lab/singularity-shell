@@ -165,29 +165,29 @@ namespace Singularity {
             if (_dragging || _settling) {
                 var fill = accent;
                 fill.alpha = 0.16f;
-                var snap = Gsk.RoundedRect();
+                var snap = Sit.RoundedRect();
                 snap.init_from_rect(_snap_now, RADIUS);
                 snapshot.push_rounded_clip(snap);
                 snapshot.append_color(fill, _snap_now);
                 snapshot.pop();
             }
-            var ring = Gsk.RoundedRect();
+            var ring = Sit.RoundedRect();
             var outer = Graphene.Rect();
             outer.init(frame.origin.x - RING, frame.origin.y - RING, frame.size.width + 2 * RING, frame.size.height + 2 * RING);
             ring.init_from_rect(outer, RADIUS + RING);
             float[] widths = { RING, RING, RING, RING };
-            Gdk.RGBA[] colors = { accent, accent, accent, accent };
+            Sit.RGBA[] colors = { accent, accent, accent, accent };
             snapshot.append_border(ring, widths, colors);
             draw_grips(snapshot, frame, accent);
             snapshot.pop();
         }
 
-        private void draw_grips(Sit.Snapshot snapshot, Graphene.Rect frame, Gdk.RGBA accent) {
+        private void draw_grips(Sit.Snapshot snapshot, Graphene.Rect frame, Sit.RGBA accent) {
             float x = frame.origin.x, y = frame.origin.y;
             float w = frame.size.width, h = frame.size.height;
             float r = float.min(RADIUS, float.min(w, h) / 2);
             float inset = RING + GRIP / 2 + 3;
-            var b = new Gsk.PathBuilder();
+            var b = new Sit.PathBuilder();
             float cx = x + w - r, cy = y + h - r;
             float rr = r + inset;
             b.move_to(cx + rr, cy - r * 0.55f);
@@ -201,14 +201,14 @@ namespace Singularity {
             b.move_to(mx - BAR / 2, y + h + inset);
             b.line_to(mx + BAR / 2, y + h + inset);
             var path = b.to_path();
-            var halo = new Gsk.Stroke(GRIP + 3);
-            halo.set_line_cap(Gsk.LineCap.ROUND);
-            halo.set_line_join(Gsk.LineJoin.ROUND);
-            var shade = Gdk.RGBA() { red = 1, green = 1, blue = 1, alpha = 0.55f };
+            var halo = new Sit.Stroke(GRIP + 3);
+            halo.set_line_cap(Sit.LineCap.ROUND);
+            halo.set_line_join(Sit.LineJoin.ROUND);
+            var shade = Sit.RGBA() { red = 1, green = 1, blue = 1, alpha = 0.55f };
             snapshot.append_stroke(path, halo, shade);
-            var stroke = new Gsk.Stroke(GRIP);
-            stroke.set_line_cap(Gsk.LineCap.ROUND);
-            stroke.set_line_join(Gsk.LineJoin.ROUND);
+            var stroke = new Sit.Stroke(GRIP);
+            stroke.set_line_cap(Sit.LineCap.ROUND);
+            stroke.set_line_join(Sit.LineJoin.ROUND);
             snapshot.append_stroke(path, stroke, accent);
         }
 

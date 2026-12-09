@@ -246,8 +246,8 @@ namespace Singularity {
             });
         }
 
-        private bool on_key(uint keyval, uint code, Gdk.ModifierType state) {
-            if (keyval == Gdk.Key.Escape) {
+        private bool on_key(uint keyval, uint code, Sit.ModifierType state) {
+            if (keyval == Sit.Key.Escape) {
                 if (search.text != "" && holding) {
                     search.text = "";
                     return true;
@@ -255,14 +255,14 @@ namespace Singularity {
                 close_sheet();
                 return true;
             }
-            if (keyval == Gdk.Key.Super_L || keyval == Gdk.Key.Super_R) return true;
-            if ((state & Gdk.ModifierType.SUPER_MASK) == 0) return false;
-            if (keyval == Gdk.Key.BackSpace) {
+            if (keyval == Sit.Key.Super_L || keyval == Sit.Key.Super_R) return true;
+            if ((state & Sit.ModifierType.SUPER_MASK) == 0) return false;
+            if (keyval == Sit.Key.BackSpace) {
                 string t = search.text;
                 if (t.length > 0) search.text = t.substring(0, t.index_of_nth_char(t.char_count() - 1));
                 return true;
             }
-            unichar c = Gdk.keyval_to_unicode(keyval);
+            unichar c = Sit.keyval_to_unicode(keyval);
             if (c != 0 && (c.isgraph() || c == ' ')) {
                 search.text = search.text + c.to_string();
                 search.entry.set_position(-1);
@@ -326,10 +326,10 @@ namespace Singularity {
         private int column_count() {
             int width = get_width();
             if (width <= 0) {
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 var monitors = display != null ? display.get_monitors() : null;
                 if (monitors != null && monitors.get_n_items() > 0) {
-                    width = ((Gdk.Monitor) monitors.get_item(0)).geometry.width;
+                    width = ((Sit.Monitor) monitors.get_item(0)).geometry.width;
                 }
             }
             if (width <= 0) width = 1280;

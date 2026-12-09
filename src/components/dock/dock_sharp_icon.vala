@@ -81,7 +81,7 @@ namespace Singularity {
             large.measure(Sit.Orientation.VERTICAL, -1, out minimum, out large_height,
                 out minimum_baseline, out natural_baseline);
             float shrink = (float) (1.0 / factor);
-            var transform = new Gsk.Transform()
+            var transform = new Sit.Transform()
                 .translate({ width / 2.0f, height / 2.0f })
                 .scale(shrink, shrink)
                 .translate({ -large_width / 2.0f, -large_height / 2.0f });

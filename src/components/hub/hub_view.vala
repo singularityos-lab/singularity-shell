@@ -266,12 +266,12 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if ((state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK)) != 0) return false;
+                if ((state & (Sit.ModifierType.CONTROL_MASK | Sit.ModifierType.ALT_MASK)) != 0) return false;
                 switch (keyval) {
-                    case Gdk.Key.t: _scroller.vadjustment.value = 0; return true;
-                    case Gdk.Key.b: _scroller.vadjustment.value = _scroller.vadjustment.upper; return true;
-                    case Gdk.Key.u: next_unread(); return true;
-                    case Gdk.Key.Escape: return close_card();
+                    case Sit.Key.t: _scroller.vadjustment.value = 0; return true;
+                    case Sit.Key.b: _scroller.vadjustment.value = _scroller.vadjustment.upper; return true;
+                    case Sit.Key.u: next_unread(); return true;
+                    case Sit.Key.Escape: return close_card();
                     default: return false;
                 }
             });
@@ -389,10 +389,10 @@ namespace Singularity {
             strip.add_css_class(css);
             strip.width_request = 4;
             strip.vexpand = true;
-            Gdk.RGBA rgba = Gdk.RGBA();
+            Sit.RGBA rgba = Sit.RGBA();
             rgba.parse(css == "hub-priority-strip" ? "#d9363e" : account_color(id));
             strip.set_draw_func((area, cr, w, h) => {
-                Gdk.cairo_set_source_rgba(cr, rgba);
+                Sit.cairo_set_source_rgba(cr, rgba);
                 cr.rectangle(0, 0, w, h);
                 cr.fill();
             });
@@ -405,7 +405,7 @@ namespace Singularity {
             if (app_id == "") return null;
             string desktop = app_id.has_suffix(".desktop") ? app_id : app_id + ".desktop";
             var info = new DesktopAppInfo(desktop);
-            var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = IconTheme.get_for_display(Sit.Display.get_default());
             if (info != null && info.get_icon() != null) {
                 var icon = info.get_icon();
                 if (!(icon is ThemedIcon) || theme.has_gicon(icon)) return icon;
@@ -422,7 +422,7 @@ namespace Singularity {
             if (item.icon.has_prefix("/")) {
                 gicon = new FileIcon(File.new_for_path(item.icon));
             } else if (item.icon != "" && !HubStore.from_notifications(item.account)
-                    && IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(item.icon)) {
+                    && IconTheme.get_for_display(Sit.Display.get_default()).has_icon(item.icon)) {
                 gicon = new ThemedIcon(item.icon);
             }
             if (gicon == null) gicon = app_icon(item.app_id);

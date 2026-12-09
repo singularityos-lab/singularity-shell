@@ -105,7 +105,7 @@ void singularity_wayland_move_to_workspace(void* toplevel_handle, uint32_t works
 void singularity_wayland_set_night_light(int temperature);
 void singularity_wayland_reset_night_light();
 
-/* Returns the GdkMonitor* (as void*) for the monitor this toplevel is on.
+/* Returns the SitMonitor* (as void*) for the monitor this toplevel is on.
  * Returns NULL if unknown. Transfer full - caller must g_object_unref when done. */
 void* singularity_wayland_get_window_monitor(void *handle);
 void singularity_wayland_set_maximized(void *handle, int maximized);

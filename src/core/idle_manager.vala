@@ -320,9 +320,9 @@ namespace Singularity {
                 if (saved_backlight > DIM_BACKLIGHT_PERCENT) brightness.set_level(DIM_BACKLIGHT_PERCENT);
             }
             var app = GLib.Application.get_default() as Sit.Application;
-            var monitors = Gdk.Display.get_default().get_monitors();
+            var monitors = Sit.Display.get_default().get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 if (panel != null && monitor.connector == panel) continue;
                 var window = new DimWindow(app, monitor);
                 dim_windows.add(window);
@@ -345,14 +345,14 @@ namespace Singularity {
     internal class DimWindow : Sit.Window {
         private static Sit.CssProvider? provider = null;
 
-        public DimWindow(Sit.Application? app, Gdk.Monitor monitor) {
+        public DimWindow(Sit.Application? app, Sit.Monitor monitor) {
             Object(application: app);
             if (provider == null) {
                 provider = new Sit.CssProvider();
                 provider.load_from_string(
                     "window.idle-dim { background: black; opacity: 0; transition: opacity %ums %s; }\n".printf(fade_ms(), Motion.Curve.ENTER.to_css())
                     + "window.idle-dim.dimmed { opacity: %s; }".printf(IdleManager.DIM_OPACITY));
-                Sit.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                Sit.StyleContext.add_provider_for_display(Sit.Display.get_default(), provider,
                     Sit.STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
             }
             Sit.LayerShell.init_for_window(this);

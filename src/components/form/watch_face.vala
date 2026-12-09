@@ -15,7 +15,7 @@ namespace Singularity {
         private const int PREVIEW_SIZE = 132;
         private const int SWATCH_SIZE = 30;
 
-        private unowned Gdk.Monitor _monitor;
+        private unowned Sit.Monitor _monitor;
         private Stack _stack;
         private WatchFaceView _face;
         private FlowBox _apps;
@@ -47,7 +47,7 @@ namespace Singularity {
         public signal void pull_update(double dy);
         public signal void pull_end(double dy);
 
-        public WatchFace(Sit.Application app, Gdk.Monitor monitor) {
+        public WatchFace(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             _monitor = monitor;
             init_for_window(this);
@@ -76,7 +76,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 if (_stack.visible_child_name == "customize") show_picker();
                 else if (_stack.visible_child_name != "face") show_face();
                 else return false;
@@ -101,7 +101,7 @@ namespace Singularity {
             base.dispose();
         }
 
-        public Gdk.Monitor monitor { get { return _monitor; } }
+        public Sit.Monitor monitor { get { return _monitor; } }
 
         public override void size_allocate(int width, int height, int baseline) {
             base.size_allocate(width, height, baseline);
@@ -170,7 +170,7 @@ namespace Singularity {
             _face_motion.add_controller(hold);
 
             var context = new GestureClick();
-            context.button = Gdk.BUTTON_SECONDARY;
+            context.button = Sit.BUTTON_SECONDARY;
             context.pressed.connect(() => {
                 _suppress_tap = true;
                 show_picker();

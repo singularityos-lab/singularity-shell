@@ -28,8 +28,8 @@ namespace Singularity.InputMethods {
             public double bg_b;
             public double fg;
             public double border;
-            public Gdk.RGBA accent;
-            public Gdk.RGBA accent_fg;
+            public Sit.RGBA accent;
+            public Sit.RGBA accent_fg;
         }
 
         private Palette palette() {
@@ -41,17 +41,17 @@ namespace Singularity.InputMethods {
             p.bg_b = dark ? 0.14 : 0.98;
             p.fg = dark ? 1.0 : 0.1;
             p.border = dark ? 0.12 : 0.14;
-            p.accent = Gdk.RGBA();
+            p.accent = Sit.RGBA();
             p.accent.parse(style.accent_hex);
-            p.accent_fg = Gdk.RGBA();
+            p.accent_fg = Sit.RGBA();
             p.accent_fg.parse(style.accent_fg_hex);
             return p;
         }
 
         private static string font_family() {
             var settings = Sit.Settings.get_default();
-            if (settings != null && settings.gtk_font_name != null) {
-                var desc = Pango.FontDescription.from_string(settings.gtk_font_name);
+            if (settings != null && settings.sit_font_name != null) {
+                var desc = Pango.FontDescription.from_string(settings.sit_font_name);
                 if (desc.get_family() != null) return desc.get_family();
             }
             return "Sans";
@@ -65,11 +65,11 @@ namespace Singularity.InputMethods {
 
         private int output_scale() {
             int scale = 1;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return scale;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 scale = int.max(scale, (int) Math.ceil(monitor.scale));
             }
             return scale;

@@ -1,5 +1,4 @@
 using Sit;
-using Gdk;
 using Singularity;
 
 namespace Singularity {

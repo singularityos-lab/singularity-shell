@@ -226,7 +226,7 @@ namespace Singularity.SidebarPages {
             bool custom = settings.get_boolean("tablet-area-custom");
             double x, y, w, h;
             settings.get("tablet-area", "(dddd)", out x, out y, out w, out h);
-            var shown = Geometry.clamp(Area(x, y, w, h), tw, th);
+            var shown = Singularity.Tablet.Geometry.clamp(Area(x, y, w, h), tw, th);
             if (shown.is_empty()) shown = Area(0, 0, tw, th);
             syncing = true;
             left_row.spin_btn.set_value(shown.x);
@@ -237,7 +237,7 @@ namespace Singularity.SidebarPages {
             foreach (var row in new SpinRow[] { left_row, top_row, width_row, height_row }) row.sensitive = custom;
             double sw, sh;
             manager.screen_size(out sw, out sh);
-            var active = Geometry.active_area(tw, th, custom, shown, settings.get_boolean("tablet-keep-aspect"),
+            var active = Singularity.Tablet.Geometry.active_area(tw, th, custom, shown, settings.get_boolean("tablet-keep-aspect"),
                 sw, sh);
             preview.set_areas(tw, th, active);
         }
@@ -483,7 +483,7 @@ namespace Singularity.SidebarPages {
 
         private void add_dot(GestureStylus stylus, double x, double y, bool start) {
             double pressure;
-            if (!stylus.get_axis(Gdk.AxisUse.PRESSURE, out pressure)) pressure = 0.5;
+            if (!stylus.get_axis(Sit.AxisUse.PRESSURE, out pressure)) pressure = 0.5;
             if (!start && stylus.get_device_tool() == null) return;
             dots.add(Dot() { x = x, y = y, pressure = pressure, start = start });
             queue_draw();

@@ -82,7 +82,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void load_devices() {
-            Gee.ArrayList<Device> devices;
+            Gee.ArrayList<Singularity.Firmware.Device> devices;
             try {
                 devices = yield Client.get_default().devices();
             } catch (Error e) {
@@ -100,15 +100,15 @@ namespace Singularity.SidebarPages {
             foreach (var device in devices) devices_group.add_row(device_row(device));
         }
 
-        private string device_icon(Device device) {
-            var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+        private string device_icon(Singularity.Firmware.Device device) {
+            var theme = IconTheme.get_for_display(Sit.Display.get_default());
             foreach (string icon in device.icons) {
                 if (theme.has_icon(icon + "-symbolic")) return icon + "-symbolic";
             }
             return "application-x-firmware-symbolic";
         }
 
-        private Widget device_row(Device device) {
+        private Widget device_row(Singularity.Firmware.Device device) {
             var latest = device.latest;
             string subtitle;
             if (device.update_state == 4) {
@@ -151,7 +151,7 @@ namespace Singularity.SidebarPages {
             return row;
         }
 
-        private void confirm_install(Device device, Release release, ActionRow row, Button button, Spinner spinner) {
+        private void confirm_install(Singularity.Firmware.Device device, Release release, ActionRow row, Button button, Spinner spinner) {
             var app = GLib.Application.get_default() as Sit.Application;
             string description = device.needs_restart
                 ? _("%s updates to version %s during a restart. Save your work first.").printf(device.name, release.version)
@@ -172,7 +172,7 @@ namespace Singularity.SidebarPages {
             dialog.present();
         }
 
-        private async void install(Device device, Release release, ActionRow row, Button button, Spinner spinner) {
+        private async void install(Singularity.Firmware.Device device, Release release, ActionRow row, Button button, Spinner spinner) {
             installing = true;
             button.visible = false;
             spinner.visible = true;

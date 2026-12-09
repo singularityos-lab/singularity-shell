@@ -22,7 +22,7 @@ namespace Singularity {
             add_css_class("search-result-row");
 
             var rc = new GestureClick();
-            rc.set_button(Gdk.BUTTON_SECONDARY);
+            rc.set_button(Sit.BUTTON_SECONDARY);
             rc.pressed.connect((n, x, y) => show_context_menu(x, y));
             add_controller(rc);
 
@@ -112,7 +112,7 @@ namespace Singularity {
                     cr.arc(r, h - r, r, Math.PI / 2, Math.PI);
                     cr.arc(r, r, r, Math.PI, 3 * Math.PI / 2);
                     cr.close_path();
-                    Gdk.cairo_set_source_rgba(cr, color);
+                    Sit.cairo_set_source_rgba(cr, color);
                     cr.fill_preserve();
                     cr.set_source_rgba(0, 0, 0, 0.18);
                     cr.set_line_width(1);
@@ -258,7 +258,7 @@ namespace Singularity {
 
             try {
                 var pixbuf = Singularity.Compute.load_scaled(path, 600, 220, true);
-                var texture = Gdk.Texture.for_pixbuf(pixbuf);
+                var texture = Singularity.Imaging.texture_from_pixbuf(pixbuf);
 
                 var pic = new Picture();
                 pic.set_paintable(texture);
@@ -334,7 +334,7 @@ namespace Singularity {
             string? app_id = app.get_id();
 
             var menu = new Singularity.Widgets.ContextMenu(this);
-            Gdk.Rectangle rect = { (int) x, (int) y, 1, 1 };
+            Sit.Rectangle rect = { (int) x, (int) y, 1, 1 };
             menu.set_pointing_to(rect);
 
             menu.add_item("Open", "system-run-symbolic", () => {
@@ -366,7 +366,7 @@ namespace Singularity {
             string uri = result.action_id;
 
             var menu = new Singularity.Widgets.ContextMenu(this);
-            Gdk.Rectangle rect = { (int) x, (int) y, 1, 1 };
+            Sit.Rectangle rect = { (int) x, (int) y, 1, 1 };
             menu.set_pointing_to(rect);
 
             menu.add_item("Open", "system-run-symbolic", () => {

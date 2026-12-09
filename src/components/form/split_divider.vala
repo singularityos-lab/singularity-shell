@@ -9,8 +9,8 @@ namespace Singularity {
         private const double DISMISS_SHARE = 0.14;
         private const double[] STOPS = { 1.0 / 3.0, 0.5, 2.0 / 3.0 };
 
-        private unowned Gdk.Monitor _monitor;
-        private Gdk.Rectangle _area;
+        private unowned Sit.Monitor _monitor;
+        private Sit.Rectangle _area;
         private void* _left = null;
         private void* _right = null;
         private int _gap = 0;
@@ -26,7 +26,7 @@ namespace Singularity {
 
         public signal void dismissed_side(void* gone, void* kept);
 
-        public SplitDivider(Sit.Application app, Gdk.Monitor monitor, int top, int bottom) {
+        public SplitDivider(Sit.Application app, Sit.Monitor monitor, int top, int bottom) {
             Object(application: app);
             _monitor = monitor;
             init_for_window(this);
@@ -79,7 +79,7 @@ namespace Singularity {
             map.connect_after(() => update_input_region());
         }
 
-        public Gdk.Monitor monitor { get { return _monitor; } }
+        public Sit.Monitor monitor { get { return _monitor; } }
 
         public void track(void* left, void* right, int split, int gap) {
             if (_dragging) return;

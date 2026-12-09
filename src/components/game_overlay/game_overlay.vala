@@ -88,7 +88,7 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape || keyval == Gdk.Key.BackSpace) {
+                if (keyval == Sit.Key.Escape || keyval == Sit.Key.BackSpace) {
                     close_overlay();
                     return true;
                 }

@@ -6,7 +6,7 @@ namespace Singularity {
         public const string BINARY = "/usr/bin/sinty";
 
         public static string path() {
-            return Path.build_filename(Environment.get_user_config_dir(), "sinty-agent", "config.json");
+            return GLib.Path.build_filename(Environment.get_user_config_dir(), "sinty-agent", "config.json");
         }
 
         public static bool available() {
@@ -50,7 +50,7 @@ namespace Singularity {
             node.set_object(root);
             var generator = new Json.Generator();
             generator.set_root(node);
-            DirUtils.create_with_parents(Path.get_dirname(path()), 0700);
+            DirUtils.create_with_parents(GLib.Path.get_dirname(path()), 0700);
             FileUtils.set_contents(path(), generator.to_data(null));
         }
 

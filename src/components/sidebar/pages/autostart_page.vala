@@ -64,7 +64,7 @@ namespace Singularity.SidebarPages {
             }
             foreach (var path in entries) {
                 var info = new DesktopAppInfo.from_filename(path);
-                string name = info != null ? info.get_display_name() : Path.get_basename(path);
+                string name = info != null ? info.get_display_name() : GLib.Path.get_basename(path);
                 string subtitle = info != null ? (info.get_string("Comment") ?? "") : "";
                 var row = new ActionRow(name, subtitle != "" ? subtitle : null, null);
                 row.activatable = false;

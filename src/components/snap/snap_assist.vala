@@ -12,7 +12,7 @@ namespace Singularity {
 
         private Fixed stage;
         private SnapRect _area;
-        private Gdk.Rectangle _monitor_geometry;
+        private Sit.Rectangle _monitor_geometry;
         private SnapZone[] _zones = {};
         private int _zone_index = 0;
         private Gee.ArrayList<AppSystem.Window> _candidates = new Gee.ArrayList<AppSystem.Window>();
@@ -52,7 +52,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     dismiss();
                     return true;
                 }
@@ -61,7 +61,7 @@ namespace Singularity {
             ((Sit.Widget) this).add_controller(keys);
         }
 
-        public bool open(Gdk.Monitor? monitor, SnapRect area, SnapZone[] zones, void* snapped) {
+        public bool open(Sit.Monitor? monitor, SnapRect area, SnapZone[] zones, void* snapped) {
             _closing = false;
             _area = area;
             _zones = zones;

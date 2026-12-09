@@ -10,9 +10,9 @@ namespace Singularity {
         private static uint _reload = 0;
 
         public static string class_for(GLib.Icon? icon) {
-            var c = Gdk.RGBA();
+            var c = Sit.RGBA();
             if (icon == null || !Singularity.Style.IconColor.sample(icon, out c)) {
-                c = Gdk.RGBA() { red = 0.45f, green = 0.48f, blue = 0.52f, alpha = 1 };
+                c = Sit.RGBA() { red = 0.45f, green = 0.48f, blue = 0.52f, alpha = 1 };
             }
             double h, s, v;
             Singularity.ColorUtil.rgb_to_hsv(c.red, c.green, c.blue, out h, out s, out v);
@@ -35,7 +35,7 @@ namespace Singularity {
             if (_reload != 0) return;
             _reload = Idle.add(() => {
                 _reload = 0;
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (display == null) return Source.REMOVE;
                 if (_provider == null) {
                     _provider = new CssProvider();
@@ -63,7 +63,7 @@ namespace Singularity {
         private Box _actions;
         private Box _dots;
         private GenericArray<Streaming.Title> _titles = new GenericArray<Streaming.Title>();
-        private HashTable<string, Gdk.Texture> _art = new HashTable<string, Gdk.Texture>(str_hash, str_equal);
+        private HashTable<string, Sit.Texture> _art = new HashTable<string, Sit.Texture>(str_hash, str_equal);
         private Cancellable? _loading = null;
         private int _index = 0;
         private uint _rotate = 0;
@@ -149,11 +149,11 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
                 if (_titles.length < 2) return false;
-                if (keyval == Gdk.Key.Left && _watch.has_focus) {
+                if (keyval == Sit.Key.Left && _watch.has_focus) {
                     show_index(_index - 1);
                     return true;
                 }
-                if (keyval == Gdk.Key.Right && _details.has_focus) {
+                if (keyval == Sit.Key.Right && _details.has_focus) {
                     show_index(_index + 1);
                     return true;
                 }
@@ -193,7 +193,7 @@ namespace Singularity {
             _titles = titles;
             if (_loading != null) _loading.cancel();
             _loading = new Cancellable();
-            var keep = new HashTable<string, Gdk.Texture>(str_hash, str_equal);
+            var keep = new HashTable<string, Sit.Texture>(str_hash, str_equal);
             foreach (var t in titles) {
                 if (t.backdrop_uri == null) continue;
                 var tex = _art.lookup(t.backdrop_uri);
@@ -667,12 +667,12 @@ namespace Singularity {
             _artwork.set_app(np.app_id);
             if (np.cover_serial != _cover_serial) {
                 _cover_serial = np.cover_serial;
-                Gdk.Texture? cover = null;
-                Gdk.Texture? backdrop = null;
+                Sit.Texture? cover = null;
+                Sit.Texture? backdrop = null;
                 if (np.cover_path != "") {
                     try {
-                        cover = Gdk.Texture.from_filename(np.cover_path);
-                        var small = Gdk.Texture.for_pixbuf(Singularity.Compute.load_scaled(np.cover_path, 256, 256, true));
+                        cover = Sit.Texture.from_filename(np.cover_path);
+                        var small = Singularity.Imaging.texture_from_pixbuf(Singularity.Compute.load_scaled(np.cover_path, 256, 256, true));
                         backdrop = Singularity.Imaging.backdrop(small, _width, BACKDROP_BLUR, BACKDROP_SATURATION);
                     } catch (Error e) {
                         cover = null;
@@ -770,7 +770,7 @@ namespace Singularity {
         private Label _greeting;
         private Label _clock;
         private Widget? _sheet_return = null;
-        private unowned Gdk.Monitor _monitor;
+        private unowned Sit.Monitor _monitor;
         private TvSettings? _settings_screen = null;
         private TvAppsFolder? _folder = null;
         private TvWidgetPicker? _widget_picker = null;
@@ -784,7 +784,7 @@ namespace Singularity {
         private bool _owns_keyboard = false;
         private int64 _released_at = 0;
 
-        public TvHome(Sit.Application app, Gdk.Monitor monitor) {
+        public TvHome(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
@@ -905,7 +905,7 @@ namespace Singularity {
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
                 if (!_sheet.visible) return false;
-                if (keyval != Gdk.Key.Escape && keyval != Gdk.Key.BackSpace) return false;
+                if (keyval != Sit.Key.Escape && keyval != Sit.Key.BackSpace) return false;
                 _sheet.dismiss();
                 return true;
             });

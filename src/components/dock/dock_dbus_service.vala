@@ -21,7 +21,7 @@ namespace Singularity {
         private DBusConnection? _connection = null;
 
         private HashMap<string, Variant> _suffix_specs = new HashMap<string, Variant>();
-        private HashMap<string, Gdk.Texture> _icon_overrides = new HashMap<string, Gdk.Texture>();
+        private HashMap<string, Sit.Texture> _icon_overrides = new HashMap<string, Sit.Texture>();
         // Track which DBus peer owns each app_id's state so we can auto-clear
         // when the peer disconnects (process exited / crashed).
         private HashMap<string, string> _owner_of = new HashMap<string, string>();
@@ -124,7 +124,7 @@ namespace Singularity {
         }
 
         [DBus (visible = false)]
-        public Gdk.Paintable? get_icon_override(string app_id) {
+        public Sit.Paintable? get_icon_override(string app_id) {
             var t = _icon_overrides[normalize_id(app_id)];
             return t;
         }
@@ -214,7 +214,7 @@ namespace Singularity {
                     _icon_overrides.unset(nid);
                 } else {
                     var pixbuf = Singularity.Compute.load_scaled(p, 256, 256, true);
-                    _icon_overrides[nid] = Gdk.Texture.for_pixbuf(pixbuf);
+                    _icon_overrides[nid] = Singularity.Imaging.texture_from_pixbuf(pixbuf);
                 }
             } catch (Error e) {
                 _icon_overrides.unset(nid);
@@ -415,7 +415,7 @@ namespace Singularity {
                         try {
                             string p = icon_path.has_prefix("file://") ? GLib.Uri.unescape_string(icon_path.substring(7)) : icon_path;
                             var pb = Singularity.Compute.load_scaled(p, 22, 22, true);
-                            img.paintable = Gdk.Texture.for_pixbuf(pb);
+                            img.paintable = Singularity.Imaging.texture_from_pixbuf(pb);
                         } catch {}
                     } else {
                         img.icon_name = icon_path;
@@ -522,7 +522,7 @@ namespace Singularity {
                             ? GLib.Uri.unescape_string(icon_path.substring(7))
                             : icon_path;
                         var pb = Singularity.Compute.load_scaled(p, 18, 18, true);
-                        img.paintable = Gdk.Texture.for_pixbuf(pb);
+                        img.paintable = Singularity.Imaging.texture_from_pixbuf(pb);
                     } catch {}
                 } else {
                     img.icon_name = icon_path;

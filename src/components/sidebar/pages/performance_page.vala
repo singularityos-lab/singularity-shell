@@ -533,7 +533,7 @@ namespace Singularity.SidebarPages {
 
         private FanControlChannel? control_for(FanReading fan) {
             if (fan.pwm_channel <= 0) return null;
-            return FanControlManager.get_default().find(Path.get_basename(fan.hwmon_path), fan.pwm_channel);
+            return FanControlManager.get_default().find(GLib.Path.get_basename(fan.hwmon_path), fan.pwm_channel);
         }
 
         private void update_fans() {

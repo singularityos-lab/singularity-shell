@@ -69,14 +69,14 @@ namespace Singularity.SidebarPages {
                 var dir = Dir.open(ROOT);
                 string? name;
                 while ((name = dir.read_name()) != null) {
-                    string path = Path.build_filename(ROOT, name);
-                    if (read_line(Path.build_filename(path, "vendor")) != "0x10de") continue;
-                    if (!read_line(Path.build_filename(path, "class")).has_prefix("0x03")) continue;
+                    string path = GLib.Path.build_filename(ROOT, name);
+                    if (read_line(GLib.Path.build_filename(path, "vendor")) != "0x10de") continue;
+                    if (!read_line(GLib.Path.build_filename(path, "class")).has_prefix("0x03")) continue;
                     var card = new Card();
                     card.address = name;
-                    card.device = (uint) uint64.parse(read_line(Path.build_filename(path, "device")));
+                    card.device = (uint) uint64.parse(read_line(GLib.Path.build_filename(path, "device")));
                     try {
-                        card.driver = Path.get_basename(FileUtils.read_link(Path.build_filename(path, "driver")));
+                        card.driver = GLib.Path.get_basename(FileUtils.read_link(GLib.Path.build_filename(path, "driver")));
                     } catch (FileError e) {
                         card.driver = "";
                     }

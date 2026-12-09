@@ -220,7 +220,7 @@ namespace Singularity.SidebarPages {
         }
 
         private static string phone_address(string path) {
-            string tail = Path.get_basename(path);
+            string tail = GLib.Path.get_basename(path);
             return tail.has_prefix("dev_") ? tail.substring(4).replace("_", ":") : tail;
         }
 

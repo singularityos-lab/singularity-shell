@@ -8,9 +8,9 @@ namespace Singularity {
 
         private int _width;
         private int _height;
-        private Gdk.Paintable? _paintable = null;
+        private Sit.Paintable? _paintable = null;
 
-        public Gdk.Paintable? paintable {
+        public Sit.Paintable? paintable {
             get { return _paintable; }
             set { _paintable = value; queue_draw(); }
         }
@@ -42,7 +42,7 @@ namespace Singularity {
             double dw = iw * scale;
             double dh = ih * scale;
             var bounds = Graphene.Rect().init(0, 0, w, h);
-            var clip = Gsk.RoundedRect().init_from_rect(bounds, RADIUS);
+            var clip = Sit.RoundedRect().init_from_rect(bounds, RADIUS);
             snapshot.push_rounded_clip(clip);
             snapshot.save();
             snapshot.translate(Graphene.Point().init((float) ((w - dw) / 2.0), 0));
@@ -68,7 +68,7 @@ namespace Singularity {
         private int _card_height = 460;
         private bool _closing = false;
         private Singularity.Animation.MotionBin? _swiping = null;
-        private Gdk.Monitor? _monitor = null;
+        private Sit.Monitor? _monitor = null;
 
         public signal void dismissed();
 
@@ -128,11 +128,11 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape || keyval == Gdk.Key.BackSpace) {
+                if (keyval == Sit.Key.Escape || keyval == Sit.Key.BackSpace) {
                     dismiss();
                     return true;
                 }
-                if (keyval == Gdk.Key.Up) {
+                if (keyval == Sit.Key.Up) {
                     var focus = get_focus();
                     var card = focus != null ? find_card(focus) : null;
                     if (card != null) {
@@ -145,7 +145,7 @@ namespace Singularity {
             ((Widget) this).add_controller(keys);
         }
 
-        public void open(Gdk.Monitor? monitor) {
+        public void open(Sit.Monitor? monitor) {
             _monitor = monitor;
             if (monitor != null) set_monitor(this, monitor);
             measure_cards();
@@ -175,9 +175,9 @@ namespace Singularity {
         }
 
         private void measure_cards() {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null || display.get_monitors().get_n_items() == 0) return;
-            var monitor = _monitor ?? display.get_monitors().get_item(0) as Gdk.Monitor;
+            var monitor = _monitor ?? display.get_monitors().get_item(0) as Sit.Monitor;
             var geo = monitor.geometry;
             bool tv = Singularity.FormFactor.at(monitor) == Singularity.FormFactorKind.TV;
             _card_width = tv ? TV_CARD_WIDTH : int.min(CARD_MAX_WIDTH, (int) (geo.width * CARD_RATIO));
@@ -188,7 +188,7 @@ namespace Singularity {
             Widget? w;
             while ((w = _cards.get_first_child()) != null) _cards.remove(w);
             int n = 0;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             bool filter = _monitor != null && display != null && display.get_monitors().get_n_items() > 1;
             foreach (var win in AppSystem.get_default().get_mru_windows()) {
                 if (filter && Singularity.wayland_get_window_monitor(win.handle) != _monitor) continue;
@@ -230,7 +230,7 @@ namespace Singularity {
             motion.add_controller(click);
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter || keyval == Gdk.Key.space) {
+                if (keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter || keyval == Sit.Key.space) {
                     open_window(motion);
                     return true;
                 }

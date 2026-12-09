@@ -49,8 +49,8 @@ namespace Singularity {
         }
 
         private static string[] data_dirs() {
-            string[] dirs = { Path.build_filename(Environment.get_user_data_dir(), "singularity", "cards") };
-            foreach (var d in Environment.get_system_data_dirs()) dirs += Path.build_filename(d, "singularity", "cards");
+            string[] dirs = { GLib.Path.build_filename(Environment.get_user_data_dir(), "singularity", "cards") };
+            foreach (var d in Environment.get_system_data_dirs()) dirs += GLib.Path.build_filename(d, "singularity", "cards");
             dirs += "/opt/local/share/singularity/cards";
             return dirs;
         }
@@ -60,7 +60,7 @@ namespace Singularity {
             foreach (var root in new string[] { "/opt/local", "/usr/local", "/usr" }) {
                 foreach (var lib in new string[] { "lib", "lib64", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu" }) {
                     foreach (var kind in new string[] { "cards", "widgets" }) {
-                        dirs += Path.build_filename(root, lib, "singularity", kind);
+                        dirs += GLib.Path.build_filename(root, lib, "singularity", kind);
                     }
                 }
             }
@@ -68,14 +68,14 @@ namespace Singularity {
         }
 
         private static string? locate(string manifest, string module) {
-            if (Path.is_absolute(module)) return FileUtils.test(module, FileTest.EXISTS) ? module : null;
-            var here = Path.get_dirname(manifest);
-            foreach (var dir in new string[] { here, Path.build_filename(Path.get_dirname(here), "widgets") }) {
-                var near = Path.build_filename(dir, module);
+            if (GLib.Path.is_absolute(module)) return FileUtils.test(module, FileTest.EXISTS) ? module : null;
+            var here = GLib.Path.get_dirname(manifest);
+            foreach (var dir in new string[] { here, GLib.Path.build_filename(GLib.Path.get_dirname(here), "widgets") }) {
+                var near = GLib.Path.build_filename(dir, module);
                 if (FileUtils.test(near, FileTest.EXISTS)) return near;
             }
             foreach (var d in module_dirs()) {
-                var p = Path.build_filename(d, module);
+                var p = GLib.Path.build_filename(d, module);
                 if (FileUtils.test(p, FileTest.EXISTS)) return p;
             }
             return null;
@@ -98,7 +98,7 @@ namespace Singularity {
                 while ((name = handle.read_name()) != null) {
                     if (!name.has_suffix(".card") || seen.contains(name)) continue;
                     seen.add(name);
-                    var path = Path.build_filename(dir, name);
+                    var path = GLib.Path.build_filename(dir, name);
                     var kf = new KeyFile();
                     try {
                         kf.load_from_file(path, KeyFileFlags.NONE);

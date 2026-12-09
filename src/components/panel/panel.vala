@@ -20,7 +20,7 @@ namespace Singularity {
             Object(orientation: Orientation.HORIZONTAL, spacing: 0);
             valign = Align.CENTER;
             this.settings = settings;
-            history = new WallpaperHistory(Path.build_filename(
+            history = new WallpaperHistory(GLib.Path.build_filename(
                 WallpaperRotationState.default_config_dir(), "history.ini"));
             favorites = new WallpaperFavorites(settings);
             rotation_state = new WallpaperRotationState(
@@ -208,7 +208,7 @@ namespace Singularity {
 
         public TilingSlotOrganizer(Sit.Application app, TilingManager manager,
                                    AppSystem.Window dragged,
-                                   Gdk.Monitor monitor, int anchor_x,
+                                   Sit.Monitor monitor, int anchor_x,
                                    int cursor_x) {
             Object(application: app);
             this.manager = manager;
@@ -463,7 +463,7 @@ namespace Singularity {
         private string _clock_format_str = "%b %e  %H:%M";
         private bool is_greeter_mode = false;
         private bool is_primary = true;
-        private Gdk.Monitor? gdk_monitor = null;
+        private Sit.Monitor? gdk_monitor = null;
         private string? last_monitor_app_id = null;
         private ulong _sig_clock = 0;
         // Set by teardown(), which destroy() runs. A destroyed panel stays alive
@@ -506,7 +506,7 @@ namespace Singularity {
         public signal void system_clicked();
         public signal void workspace_clicked();
 
-        public Panel(Sit.Application app, bool greeter_mode = false, bool is_primary = true, Gdk.Monitor? target_monitor = null) {
+        public Panel(Sit.Application app, bool greeter_mode = false, bool is_primary = true, Sit.Monitor? target_monitor = null) {
             Object(application: app);
             this.is_greeter_mode = greeter_mode;
             this.is_primary = is_primary;
@@ -604,7 +604,7 @@ namespace Singularity {
                 }));
 
                 var logo = new Image.from_icon_name("emblem-singularity");
-                var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
 
                 if (icon_theme.has_icon("emblem-singularity")) {
                     logo.icon_name = "emblem-singularity";
@@ -984,14 +984,14 @@ namespace Singularity {
             var app_sys = AppSystem.get_default();
             void* fh = app_sys.get_focused_window_handle();
             if (fh == null) return false;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.gdk_monitor ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
             foreach (var win in app_sys.get_windows()) {
@@ -1044,14 +1044,14 @@ namespace Singularity {
 
         private bool has_fullscreen_on_my_monitor() {
             var app_sys = AppSystem.get_default();
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.gdk_monitor ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
             foreach (var win in app_sys.get_windows()) {
@@ -1085,7 +1085,7 @@ namespace Singularity {
         }
 
         private static void apply_flat_opacity(GLib.Settings s) {
-            var disp = Gdk.Display.get_default();
+            var disp = Sit.Display.get_default();
             if (disp == null) return;
             if (_flat_provider == null) {
                 _flat_provider = new Sit.CssProvider();
@@ -1154,7 +1154,7 @@ namespace Singularity {
             return true;
         }
 
-        private bool panel_monitor_matches(Gdk.Monitor? monitor) {
+        private bool panel_monitor_matches(Sit.Monitor? monitor) {
             if (monitor == null || gdk_monitor == null) return is_primary;
             if (monitor == gdk_monitor) return true;
             string? source = monitor.get_connector();
@@ -1164,7 +1164,7 @@ namespace Singularity {
 
         private void handle_tiling_drag(TilingManager manager,
                                         AppSystem.Window win,
-                                        Gdk.Monitor? monitor, uint32 phase,
+                                        Sit.Monitor? monitor, uint32 phase,
                                         int cursor_x, int cursor_y) {
             if (!panel_monitor_matches(monitor)) return;
             if (phase == 2) {
@@ -1473,29 +1473,29 @@ namespace Singularity {
             base.dispose();
         }
 
-        private static Gdk.Monitor? find_shell_monitor() {
+        private static Sit.Monitor? find_shell_monitor() {
             var settings = new GLib.Settings("dev.sinty.desktop");
             string connector = settings.get_string("shell-monitor");
             if (connector == "") return null;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var mon = (Gdk.Monitor)monitors.get_item(i);
+                var mon = (Sit.Monitor)monitors.get_item(i);
                 if (mon.get_connector() == connector) return mon;
             }
             return null;
         }
 
-        public static Gdk.Monitor? find_primary_monitor() {
+        public static Sit.Monitor? find_primary_monitor() {
             var mon = find_shell_monitor();
             if (mon != null) return mon;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
-            return display.get_monitors().get_item(0) as Gdk.Monitor;
+            return display.get_monitors().get_item(0) as Sit.Monitor;
         }
 
-        public Gdk.Monitor? get_target_monitor() {
+        public Sit.Monitor? get_target_monitor() {
             return gdk_monitor;
         }
 
@@ -1506,7 +1506,7 @@ namespace Singularity {
          */
         public static double topbar_lum_threshold = 0.72;
 
-        public static double topbar_strip_fraction(Gdk.Monitor? mon, int fallback_h) {
+        public static double topbar_strip_fraction(Sit.Monitor? mon, int fallback_h) {
             int ph = AppSystem.get_default().shell_panel_height;
             if (ph <= 0) ph = fallback_h > 0 ? fallback_h : 40;
             if (mon != null) {

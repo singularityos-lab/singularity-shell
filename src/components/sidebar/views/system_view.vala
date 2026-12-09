@@ -761,17 +761,17 @@ namespace Singularity {
             item.editor.add_overlay(action);
 
             var drag = item.drag;
-            drag.actions = Gdk.DragAction.MOVE;
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(id));
+            drag.actions = Sit.DragAction.MOVE;
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(id));
             drag.drag_begin.connect((source) => item.editor.add_css_class("dragging"));
             drag.drag_end.connect((source, action_taken, delete_data) =>
                 item.editor.remove_css_class("dragging"));
             item.editor.add_controller(drag);
 
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.enter.connect((x, y) => {
                 set_drop_target(item);
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => clear_tile_drop_target());
             drop.drop.connect((value, x, y) => {
@@ -920,7 +920,7 @@ namespace Singularity {
                 item.action.visible = _editing_tiles;
                 item.action.can_target = _editing_tiles;
                 item.drag.actions = _editing_tiles
-                    ? Gdk.DragAction.MOVE : (Gdk.DragAction) 0;
+                    ? Sit.DragAction.MOVE : (Sit.DragAction) 0;
                 item.tile.can_target = !_editing_tiles;
                 item.wrapper.can_target = !_editing_tiles;
                 if (active) _tile_grid.append(item.editor);
@@ -1031,7 +1031,7 @@ namespace Singularity {
         }
 
         private void configure_tile_drop_target(FlowBox grid, bool active) {
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.drop.connect((value, x, y) => {
                 string? dragged = value.get_string();
                 clear_tile_drop_target();

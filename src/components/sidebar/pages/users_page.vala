@@ -311,7 +311,7 @@ namespace Singularity.SidebarPages {
 
             var color_row = new ActionRow(_("Color"), null);
             var picker = new ColorPickerButton();
-            var initial = Gdk.RGBA();
+            var initial = Sit.RGBA();
             initial.parse(current_color ?? "#1e1e2e");
             picker.color = initial;
             picker.valign = Align.CENTER;
@@ -670,7 +670,7 @@ namespace Singularity.SidebarPages {
 
         private static string? avatars_dir() {
             foreach (var d in GLib.Environment.get_system_data_dirs()) {
-                var p = Path.build_filename(d, "singularity", "avatars");
+                var p = GLib.Path.build_filename(d, "singularity", "avatars");
                 if (FileUtils.test(p, FileTest.IS_DIR)) return p;
             }
             if (FileUtils.test("/usr/share/singularity/avatars", FileTest.IS_DIR))
@@ -696,7 +696,7 @@ namespace Singularity.SidebarPages {
             if (ids.size == 0) return null;
             ids.sort();
 
-            string current = Path.get_basename(user.icon_file);
+            string current = GLib.Path.get_basename(user.icon_file);
             if (current.has_suffix(".png"))
                 current = current.substring(0, current.length - 4);
 
@@ -1218,7 +1218,7 @@ namespace Singularity.SidebarPages {
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
             var provider = new CssProvider();
@@ -1244,7 +1244,7 @@ namespace Singularity.SidebarPages {
         private void fill(Image mark) {
             mark.remove_css_class("dim-label");
             mark.add_css_class("done");
-            if (!Sit.Settings.get_default().gtk_enable_animations) return;
+            if (!Sit.Settings.get_default().sit_enable_animations) return;
             var anim = new Singularity.Animation.TimedAnimation(mark, 0, 1, 320,
                 Singularity.Animation.TimedAnimation.Easing.EASE_OUT_CUBIC);
             anim.tick.connect(() => {

@@ -102,11 +102,11 @@ namespace Singularity {
                     return Source.REMOVE;
                 });
             });
-            var monitors = Gdk.Display.get_default() != null ? Gdk.Display.get_default().get_monitors() : null;
+            var monitors = Sit.Display.get_default() != null ? Sit.Display.get_default().get_monitors() : null;
             if (monitors != null) monitors.items_changed.connect(() => _origin_valid = false);
         }
 
-        public Gdk.Rectangle? slot_rect(int index) {
+        public Sit.Rectangle? slot_rect(int index) {
             if (index < 0) return null;
             if (!_origin_valid) refresh_origin();
             double top = PAD + CURRENT_HEIGHT + SPACING;
@@ -121,7 +121,7 @@ namespace Singularity {
             } else if (_sets.compute_bounds(this, out bounds)) {
                 top = bounds.get_y();
             }
-            var rect = Gdk.Rectangle();
+            var rect = Sit.Rectangle();
             rect.x = _origin_x + PAD;
             rect.y = _origin_y + (int) Math.round(top + index * step);
             rect.width = TILE_WIDTH;
@@ -239,7 +239,7 @@ namespace Singularity {
             click.released.connect(() => _manager.activate(id));
             stack.add_controller(click);
             stack.tooltip_text = string.joinv(", ", names.to_array());
-            stack.cursor = new Gdk.Cursor.from_name("pointer", null);
+            stack.cursor = new Sit.Cursor.from_name("pointer", null);
             tile.append(stack);
 
             var icons = new Box(Orientation.HORIZONTAL, 4);
@@ -325,8 +325,8 @@ namespace Singularity {
             image.add_css_class("stage-icon");
             image.tooltip_text = win.title;
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(key));
+            drag.actions = Sit.DragAction.MOVE;
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(key));
             drag.drag_begin.connect((source) => {
                 drag.set_icon(new WidgetPaintable(image), size / 2, size / 2);
                 set_dragging(true);
@@ -354,10 +354,10 @@ namespace Singularity {
         private delegate uint SetIdFunc();
 
         private void add_drop(Widget target, owned SetIdFunc set_id, bool new_set) {
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.enter.connect((x, y) => {
                 target.add_css_class("stage-drop-hover");
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => target.remove_css_class("stage-drop-hover"));
             drop.drop.connect((value, x, y) => {

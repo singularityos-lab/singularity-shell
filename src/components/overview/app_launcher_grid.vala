@@ -141,7 +141,7 @@ namespace Singularity {
             _grid_overlay.set_clip_overlay(_resize_frame, false);
             append(_grid_overlay);
 
-            var empty_drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var empty_drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             empty_drop.drop.connect((val, x, y) => {
                 string? dragged = val.get_string();
                 if (dragged == null || !reorder_enabled) return false;
@@ -154,7 +154,7 @@ namespace Singularity {
 
             app_system.apps_changed.connect(on_apps_changed);
             app_system.folders_changed.connect(on_apps_changed);
-            IconTheme.get_for_display(Gdk.Display.get_default()).changed.connect(() => {
+            IconTheme.get_for_display(Sit.Display.get_default()).changed.connect(() => {
                 _icon_textures.remove_all();
                 on_apps_changed();
             });
@@ -167,10 +167,10 @@ namespace Singularity {
 
             // Container-level drop: dragged item is reordered relative to
             // whatever child is under the pointer.
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.motion.connect((x, y) => {
                 update_drop_indicator(x, y);
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => clear_drop_indicator());
             drop.drop.connect((val, x, y) => {
@@ -189,7 +189,7 @@ namespace Singularity {
             // Otherwise dragging an edge handle (which presses inside the
             // widget) would immediately tear down the resize chrome.
             var bg_click = new GestureClick();
-            bg_click.button = Gdk.BUTTON_PRIMARY;
+            bg_click.button = Sit.BUTTON_PRIMARY;
             bg_click.set_propagation_phase(PropagationPhase.BUBBLE);
             bg_click.pressed.connect((n, x, y) => {
                 if (_resize_mode_iid == null) return;
@@ -212,7 +212,7 @@ namespace Singularity {
             // ESC -> exit resize mode.
             var key = new EventControllerKey();
             key.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape && _resize_mode_iid != null) {
+                if (keyval == Sit.Key.Escape && _resize_mode_iid != null) {
                     clear_resize_chrome();
                     return true;
                 }
@@ -647,7 +647,7 @@ namespace Singularity {
             handle.valign = Align.START;
             handle.margin_top = 4;
             handle.add_css_class("overview-widget-handle");
-            handle.set_cursor(new Gdk.Cursor.from_name("grab", null));
+            handle.set_cursor(new Sit.Cursor.from_name("grab", null));
             handle.opacity = 0.0;
             overlay.add_overlay(handle);
 
@@ -682,7 +682,7 @@ namespace Singularity {
 
             // Right-click anywhere on the widget -> context menu.
             var rc = new GestureClick();
-            rc.button = Gdk.BUTTON_SECONDARY;
+            rc.button = Sit.BUTTON_SECONDARY;
             rc.pressed.connect((n, x, y) => {
                 show_widget_context_menu(overlay, iid, inst, provider, x, y);
             });
@@ -691,9 +691,9 @@ namespace Singularity {
             // Drag source: lives on the handle (NOT on the whole widget) so
             // the widget's own clickable controls keep working normally.
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             string captured = "widget:" + iid;
-            drag.prepare.connect((x, y) => !reorder_enabled ? null : new Gdk.ContentProvider.for_value(captured));
+            drag.prepare.connect((x, y) => !reorder_enabled ? null : new Sit.ContentProvider.for_value(captured));
             drag.drag_begin.connect((d) => {
                 // Take a live snapshot of the actual widget so the drag
                 // icon mirrors what the user is grabbing, not a placeholder.
@@ -711,8 +711,8 @@ namespace Singularity {
             handle.add_controller(drag);
 
             var body_drag = new DragSource();
-            body_drag.actions = Gdk.DragAction.MOVE;
-            body_drag.prepare.connect((x, y) => !_edit_mode || !reorder_enabled ? null : new Gdk.ContentProvider.for_value(captured));
+            body_drag.actions = Sit.DragAction.MOVE;
+            body_drag.prepare.connect((x, y) => !_edit_mode || !reorder_enabled ? null : new Sit.ContentProvider.for_value(captured));
             body_drag.drag_begin.connect((d) => {
                 clear_resize_chrome();
                 var paintable = paintable_for(overlay);
@@ -734,7 +734,7 @@ namespace Singularity {
 
             // Accept drops anywhere on the widget so dragged items can land
             // at its grid position, interspersed among the icons.
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             string self_key = "widget:" + iid;
             drop.drop.connect((val, x, y) => {
                 string? dragged = val.get_string();
@@ -812,7 +812,7 @@ namespace Singularity {
             handle.valign = valign;
             handle.set_size_request(affects_w && affects_h ? 40 : (affects_w ? 20 : 56),
                                      affects_w && affects_h ? 40 : (affects_h ? 20 : 56));
-            handle.set_cursor(new Gdk.Cursor.from_name(
+            handle.set_cursor(new Sit.Cursor.from_name(
                 affects_w && affects_h ? "nwse-resize"
                                        : (affects_w ? "ew-resize" : "ns-resize"),
                 null));
@@ -951,10 +951,10 @@ namespace Singularity {
             return null;
         }
 
-        // Snapshot a widget into a Gdk.Paintable so it can be used as a
+        // Snapshot a widget into a Sit.Paintable so it can be used as a
         // DnD icon. Returns null if the widget isn't realised yet (the
         // caller falls back to GTK's default).
-        private Gdk.Paintable? paintable_for(Sit.Widget w) {
+        private Sit.Paintable? paintable_for(Sit.Widget w) {
             int width = w.get_width();
             int height = w.get_height();
             if (width <= 0 || height <= 0) return null;
@@ -1041,10 +1041,10 @@ namespace Singularity {
             box.append(sub);
 
             var rc = new GestureClick();
-            rc.button = Gdk.BUTTON_SECONDARY;
+            rc.button = Sit.BUTTON_SECONDARY;
             rc.pressed.connect((n, x, y) => {
                 var menu = new Singularity.Widgets.ContextMenu(box);
-                Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+                Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
                 menu.set_pointing_to(rect);
                 menu.add_item(_("Remove"), "edit-delete-symbolic", () => {
                     app_system.remove_overview_widget(iid);
@@ -1059,7 +1059,7 @@ namespace Singularity {
                 AppSystem.OverviewWidgetInstance inst,
                 OverviewWidgetProvider provider, double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(parent);
-            Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+            Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
 
             // Single "Resize" entry that toggles edge-handle mode - more
@@ -1163,12 +1163,12 @@ namespace Singularity {
             });
 
             var right_click = new GestureClick();
-            right_click.button = Gdk.BUTTON_SECONDARY;
+            right_click.button = Sit.BUTTON_SECONDARY;
             unowned Button btn_weak = btn;
             unowned GestureClick rc_weak = right_click;
             right_click.pressed.connect((n, x, y) => {
                 var state = rc_weak.get_current_event_state();
-                bool alt = (state & Gdk.ModifierType.ALT_MASK) != 0;
+                bool alt = (state & Sit.ModifierType.ALT_MASK) != 0;
                 rc_weak.set_state(EventSequenceState.CLAIMED);
                 show_app_context_menu(btn_weak, app, x, y, alt);
             });
@@ -1176,10 +1176,10 @@ namespace Singularity {
 
             // Drag source
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             string captured_id = app_id.dup();
             unowned DragSource drag_weak = drag;
-            drag.prepare.connect((x, y) => !reorder_enabled ? null : new Gdk.ContentProvider.for_value(captured_id));
+            drag.prepare.connect((x, y) => !reorder_enabled ? null : new Sit.ContentProvider.for_value(captured_id));
             drag.drag_begin.connect((d) => {
                 // Snapshot the actual button so the drag icon shows the
                 // exact thing the user is dragging (icon + label).
@@ -1199,7 +1199,7 @@ namespace Singularity {
             // Drop on app:
             //   - app on app           -> create folder
             //   - widget/folder on app -> reorder, place dragged before this app
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             string captured_app_id = app_id.dup();
             drop.drop.connect((val, x, y) => {
                 string? dragged = val.get_string();
@@ -1224,7 +1224,7 @@ namespace Singularity {
                     btn_weak.add_css_class("drop-target-shift");
                     btn_weak.remove_css_class("drop-target-hover");
                 }
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => {
                 btn_weak.remove_css_class("drop-target-hover");
@@ -1241,13 +1241,13 @@ namespace Singularity {
             public int px;
         }
 
-        private static GLib.HashTable<string, Gdk.Texture> _icon_textures =
-            new GLib.HashTable<string, Gdk.Texture>(str_hash, str_equal);
+        private static GLib.HashTable<string, Sit.Texture> _icon_textures =
+            new GLib.HashTable<string, Sit.Texture>(str_hash, str_equal);
         private static GLib.HashTable<string, GLib.GenericArray<Sit.Image>> _icon_waiters =
             new GLib.HashTable<string, GLib.GenericArray<Sit.Image>>(str_hash, str_equal);
 
         private void load_app_icon(Sit.Image img, GLib.Icon? icon) {
-            var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = IconTheme.get_for_display(Sit.Display.get_default());
             string fallback = "application-x-executable";
             GLib.File? file = null;
             int scale = icon_scale();
@@ -1295,25 +1295,25 @@ namespace Singularity {
 
         private int icon_scale() {
             int scale = int.max(1, get_scale_factor());
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return scale;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor != null) scale = int.max(scale, (int) Math.ceil(monitor.get_scale()));
             }
             return scale;
         }
 
         private static Async.Apply rasterize_icon(IconJob job) {
-            Gdk.Texture? texture = null;
+            Sit.Texture? texture = null;
             try {
                 var path = job.file.get_path();
                 var pixbuf = path != null
                     ? Singularity.Compute.load_icon_scaled(path, job.px)
                     : new Gdk.Pixbuf.from_stream_at_scale(job.file.read(), job.px, job.px, true);
-                texture = new Gdk.MemoryTexture(pixbuf.width, pixbuf.height,
-                    pixbuf.has_alpha ? Gdk.MemoryFormat.R8G8B8A8 : Gdk.MemoryFormat.R8G8B8,
+                texture = new Sit.MemoryTexture(pixbuf.width, pixbuf.height,
+                    pixbuf.has_alpha ? Sit.MemoryFormat.R8G8B8A8 : Sit.MemoryFormat.R8G8B8,
                     pixbuf.read_pixel_bytes(), pixbuf.rowstride);
             } catch (Error e) {
                 texture = null;
@@ -1324,7 +1324,7 @@ namespace Singularity {
             };
         }
 
-        private static void deliver_icon(string key, Gdk.Texture? texture) {
+        private static void deliver_icon(string key, Sit.Texture? texture) {
             GLib.GenericArray<Sit.Image>? waiting = _icon_waiters.lookup(key);
             _icon_waiters.remove(key);
             if (texture != null) _icon_textures.insert(key, texture);
@@ -1439,7 +1439,7 @@ namespace Singularity {
                 double x, double y, bool alt_pressed) {
             string? app_id = app.get_id();
             var menu = new Singularity.Widgets.ContextMenu(parent);
-            Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+            Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
 
             menu.add_item("Open", "system-run-symbolic", () => {
@@ -1532,7 +1532,7 @@ namespace Singularity {
         public void show_widget_picker(Widget parent, double x = -1, double y = -1) {
             var menu = new Singularity.Widgets.ContextMenu(parent);
             if (x >= 0 && y >= 0) {
-                Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+                Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
                 menu.set_pointing_to(rect);
             }
             var providers = OverviewWidgetRegistry.get_default().list();
@@ -1562,21 +1562,21 @@ namespace Singularity {
         }
     }
 
-    // Minimal Gdk.Paintable implementation that draws a captured render
+    // Minimal Sit.Paintable implementation that draws a captured render
     // node - used as a DnD drag icon so the user sees the actual widget
     // they're dragging instead of a generic placeholder.
-    private class SnapshotPaintable : Object, Gdk.Paintable {
-        private Gsk.RenderNode node;
+    private class SnapshotPaintable : Object, Sit.Paintable {
+        private Sit.RenderNode node;
         private int w;
         private int h;
-        public SnapshotPaintable(Gsk.RenderNode node, int w, int h) {
+        public SnapshotPaintable(Sit.RenderNode node, int w, int h) {
             this.node = node; this.w = w; this.h = h;
         }
-        public override void snapshot(Gdk.Snapshot snap, double width, double height) {
+        public override void snapshot(Sit.SnapshotBase snap, double width, double height) {
             ((Sit.Snapshot) snap).append_node(node);
         }
         public override int get_intrinsic_width()  { return w; }
         public override int get_intrinsic_height() { return h; }
-        public override Gdk.PaintableFlags get_flags() { return 0; }
+        public override Sit.PaintableFlags get_flags() { return 0; }
     }
 }

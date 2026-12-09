@@ -12,7 +12,7 @@ namespace Singularity {
      */
     public class ShellSurfaceHost : Sit.Window {
         public ShellSurfaceHost(Sit.Application app, ShellSurfaceProvider provider,
-                                Gdk.Monitor monitor) {
+                                Sit.Monitor monitor) {
             Object(application: app);
             add_css_class("singularity");
             add_css_class("singularity-shell");

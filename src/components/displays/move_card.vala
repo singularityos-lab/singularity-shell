@@ -217,12 +217,12 @@ namespace Singularity.Shell {
             return icon ?? new ThemedIcon.from_names({ app_id, "application-x-executable" });
         }
 
-        private static Gdk.Monitor? monitor_named(string name) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_named(string name) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var list = display.get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 if (m.connector == name) return m;
             }
             return null;

@@ -467,9 +467,9 @@ namespace Singularity {
         }
 
         private static bool compact_screen() {
-            var monitors = Gdk.Display.get_default().get_monitors();
+            var monitors = Sit.Display.get_default().get_monitors();
             if (monitors.get_n_items() == 0) return false;
-            var monitor = (Gdk.Monitor) monitors.get_item(0);
+            var monitor = (Sit.Monitor) monitors.get_item(0);
             var area = monitor.geometry;
             return area.width < 640 || area.height > area.width;
         }
@@ -743,7 +743,7 @@ namespace Singularity {
             close_accents();
             var ime = InputMethodService.get_default();
             ime.osk_other_key();
-            if (!ime.commit_text(text)) Singularity.osk_press_keysym(Gdk.unicode_to_keyval(text.get_char()), 0);
+            if (!ime.commit_text(text)) Singularity.osk_press_keysym(Sit.unicode_to_keyval(text.get_char()), 0);
             latched = 0;
             refresh();
         }

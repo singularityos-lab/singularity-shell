@@ -311,7 +311,7 @@ namespace Singularity {
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
             var provider = new Sit.CssProvider();

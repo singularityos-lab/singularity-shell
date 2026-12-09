@@ -145,11 +145,11 @@ namespace Singularity {
             var key_controller = new EventControllerKey();
             key_controller.set_propagation_phase(PropagationPhase.CAPTURE);
             key_controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     toggle();
                     return true;
                 }
-                if ((keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter) &&
+                if ((keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter) &&
                     content_stack.visible_child_name == "search") {
                     var row = search_results_list.get_selected_row();
                     if (row == null) row = search_results_list.get_row_at_index(0);
@@ -168,14 +168,14 @@ namespace Singularity {
         }
 
         private void apply_monitor_sizing() {
-            Gdk.Monitor? mon = Sit.LayerShell.get_monitor(this);
+            Sit.Monitor? mon = Sit.LayerShell.get_monitor(this);
             if (mon == null) {
-                var dsp = Gdk.Display.get_default();
+                var dsp = Sit.Display.get_default();
                 if (dsp != null && dsp.get_monitors().get_n_items() > 0)
-                    mon = dsp.get_monitors().get_item(0) as Gdk.Monitor;
+                    mon = dsp.get_monitors().get_item(0) as Sit.Monitor;
             }
             if (mon == null) return;
-            Gdk.Rectangle geo = mon.get_geometry();
+            Sit.Rectangle geo = mon.get_geometry();
 
             int target_w = int.min(340, geo.width - 24);
             main_box.set_size_request(target_w, -1);
@@ -357,7 +357,7 @@ namespace Singularity {
             _is_open = stay_open;
             double target = stay_open ? 1.0 : 0.0;
             double current = content_stack.opacity;
-            if (!Sit.Settings.get_default().gtk_enable_animations
+            if (!Sit.Settings.get_default().sit_enable_animations
                     || Math.fabs(current - target) < 0.001) {
                 search_entry.opacity = target;
                 content_stack.opacity = target;

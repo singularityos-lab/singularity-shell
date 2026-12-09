@@ -19,10 +19,10 @@ namespace Singularity.LockScreen {
             Singularity.Style.StyleManager.get_default().apply_accent_color(
                 settings.get_string("accent-color"));
 
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var mon = (Gdk.Monitor) monitors.get_item(i);
+                var mon = (Sit.Monitor) monitors.get_item(i);
                 window = new LockScreenWindow(this, mon);
                 window.present();
             }
@@ -60,7 +60,7 @@ namespace Singularity.LockScreen {
         private uint _clock_timer_id = 0;
         private bool _authenticating = false;
 
-        public LockScreenWindow(Sit.Application app, Gdk.Monitor monitor) {
+        public LockScreenWindow(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
 
             add_css_class("lock-screen-window");

@@ -79,7 +79,7 @@ namespace Singularity.SidebarPages {
             copy.tooltip_text = _("Copy");
             copy.add_css_class("flat");
             copy.clicked.connect(() => {
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (display != null && row.subtitle != "") display.get_clipboard().set_text(row.subtitle);
             });
             row.add_suffix(copy);
@@ -257,7 +257,7 @@ namespace Singularity.SidebarPages {
             if (samba) protocol_row.current_value = s.get_string("file-sharing-protocol") == "samba" ? "Samba" : "WebDAV";
             folders_group.clear();
             foreach (string folder in s.get_strv("shared-folders")) {
-                var row = new ActionRow(Path.get_basename(folder), short_path(folder), "folder-symbolic");
+                var row = new ActionRow(GLib.Path.get_basename(folder), short_path(folder), "folder-symbolic");
                 row.activatable = false;
                 var remove = new Button.from_icon_name("list-remove-symbolic");
                 remove.valign = Align.CENTER;
@@ -334,12 +334,12 @@ namespace Singularity.SidebarPages {
                 for (int i = 0; i < dirs.length; i++) {
                     string? path = Environment.get_user_special_dir(dirs[i]);
                     if (path == null || path == Environment.get_home_dir())
-                        path = Path.build_filename(Environment.get_home_dir(), names[i]);
+                        path = GLib.Path.build_filename(Environment.get_home_dir(), names[i]);
                     if (FileUtils.test(path, FileTest.IS_DIR)) folders += path;
                 }
             }
             foreach (string folder in folders) {
-                var row = new ActionRow(Path.get_basename(folder), short_path(folder), "folder-symbolic");
+                var row = new ActionRow(GLib.Path.get_basename(folder), short_path(folder), "folder-symbolic");
                 row.activatable = false;
                 folders_group.add_row(row);
             }

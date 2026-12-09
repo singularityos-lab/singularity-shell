@@ -144,7 +144,7 @@ namespace Singularity {
             AppSystem.get_default().any_fullscreen_changed.connect(() => a.notify_changed({ "fullscreen" }));
             GameModeManager.get_default().state_changed.connect(() => a.notify_changed({ "game" }));
             FocusManager.get_default().changed.connect(() => a.notify_changed({ "presenting" }));
-            var monitors = Gdk.Display.get_default().get_monitors();
+            var monitors = Sit.Display.get_default().get_monitors();
             monitors.items_changed.connect(() => a.notify_changed({ "screens" }));
 
             _udev = new GUdev.Client({ "usb", "thunderbolt" });
@@ -190,9 +190,9 @@ namespace Singularity {
 
         private string[] screen_names() {
             string[] names = {};
-            var monitors = Gdk.Display.get_default().get_monitors();
+            var monitors = Sit.Display.get_default().get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var m = (Gdk.Monitor) monitors.get_item(i);
+                var m = (Sit.Monitor) monitors.get_item(i);
                 string label = string.joinv(" ", { m.connector ?? "", m.manufacturer ?? "", m.model ?? "" }).strip();
                 if (label != "") names += label;
             }

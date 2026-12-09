@@ -9,7 +9,7 @@ namespace Singularity.Shell {
         public double py { get; set; default = -1; }
         public double fade { get; set; default = 1.0; }
         public string label { get; set; default = ""; }
-        public Gdk.RGBA tint { get; set; }
+        public Sit.RGBA tint { get; set; }
 
         construct {
             can_target = false;
@@ -63,9 +63,9 @@ namespace Singularity.Shell {
 
     private class RemotePointerWindow : Sit.Window {
         public RemotePointerMark mark;
-        public Gdk.Monitor monitor { get; construct; }
+        public Sit.Monitor monitor { get; construct; }
 
-        public RemotePointerWindow(Sit.Application app, Gdk.Monitor monitor) {
+        public RemotePointerWindow(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app, monitor: monitor);
             Sit.LayerShell.init_for_window(this);
             Sit.LayerShell.set_namespace(this, "singularity-remote-pointer");
@@ -130,7 +130,7 @@ namespace Singularity.Shell {
         }
 
         public void moved(string id, string label, double x, double y) {
-            Gdk.Rectangle area;
+            Sit.Rectangle area;
             if (!layout_area(out area)) return;
             double gx = area.x + x.clamp(0, 1) * area.width;
             double gy = area.y + y.clamp(0, 1) * area.height;
@@ -149,15 +149,15 @@ namespace Singularity.Shell {
             watch_idle();
         }
 
-        private static bool layout_area(out Gdk.Rectangle area) {
+        private static bool layout_area(out Sit.Rectangle area) {
             area = { 0, 0, 0, 0 };
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return false;
             var list = display.get_monitors();
             if (list.get_n_items() == 0) return false;
             int x1 = int.MAX, y1 = int.MAX, x2 = int.MIN, y2 = int.MIN;
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var g = ((Gdk.Monitor) list.get_item(i)).get_geometry();
+                var g = ((Sit.Monitor) list.get_item(i)).get_geometry();
                 x1 = int.min(x1, g.x);
                 y1 = int.min(y1, g.y);
                 x2 = int.max(x2, g.x + g.width);
@@ -167,17 +167,17 @@ namespace Singularity.Shell {
             return area.width > 0 && area.height > 0;
         }
 
-        private static Gdk.Monitor? monitor_at(double x, double y) {
-            var list = Gdk.Display.get_default().get_monitors();
+        private static Sit.Monitor? monitor_at(double x, double y) {
+            var list = Sit.Display.get_default().get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 var g = m.get_geometry();
                 if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) return m;
             }
             return null;
         }
 
-        private RemotePointerWindow ensure(Gdk.Monitor monitor) {
+        private RemotePointerWindow ensure(Sit.Monitor monitor) {
             if (window != null && window.monitor == monitor) return window;
             close_window();
             window = new RemotePointerWindow(app, monitor);

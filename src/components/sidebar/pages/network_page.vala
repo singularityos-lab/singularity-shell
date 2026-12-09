@@ -751,11 +751,11 @@ namespace Singularity {
             }
             if (shown.length == 0) return;
             var menu_click = new GestureClick();
-            menu_click.button = Gdk.BUTTON_SECONDARY;
+            menu_click.button = Sit.BUTTON_SECONDARY;
             menu_click.pressed.connect((n, x, y) => {
                 menu_click.set_state(EventSequenceState.CLAIMED);
                 var menu = new Singularity.Widgets.ContextMenu(row);
-                Gdk.Rectangle rect = { (int) x, (int) y, 1, 1 };
+                Sit.Rectangle rect = { (int) x, (int) y, 1, 1 };
                 menu.set_pointing_to(rect);
                 foreach (var action in shown) {
                     var captured = action;

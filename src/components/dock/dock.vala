@@ -46,8 +46,8 @@ namespace Singularity {
         private Singularity.SignalBag _signals = new Singularity.SignalBag();
         private ulong _sig_clock = 0;
         private bool is_primary = true;
-        private Gdk.Monitor? gdk_monitor = null;
-        private Gee.List<Gdk.Monitor> secondary_monitors = new ArrayList<Gdk.Monitor>();
+        private Sit.Monitor? gdk_monitor = null;
+        private Gee.List<Sit.Monitor> secondary_monitors = new ArrayList<Sit.Monitor>();
         private bool autohide = false;
         private bool intellihide = false;
         private bool _enabled = true;
@@ -100,16 +100,16 @@ namespace Singularity {
         private Widget _corner_br;
 
 
-        public void set_secondary_monitors(Gee.List<Gdk.Monitor> monitors) {
+        public void set_secondary_monitors(Gee.List<Sit.Monitor> monitors) {
             secondary_monitors = monitors;
             schedule_refresh();
         }
 
-        public Gdk.Monitor? get_target_monitor() {
+        public Sit.Monitor? get_target_monitor() {
             return gdk_monitor;
         }
 
-        public Dock(Sit.Application app, bool is_primary = true, Gdk.Monitor? target_monitor = null) {
+        public Dock(Sit.Application app, bool is_primary = true, Sit.Monitor? target_monitor = null) {
             Object(application: app);
             this.is_primary = is_primary;
             this.gdk_monitor = target_monitor;
@@ -368,12 +368,12 @@ namespace Singularity {
                     }
                     var surface = get_surface();
                     if (surface != null) {
-                        var display = Gdk.Display.get_default();
+                        var display = Sit.Display.get_default();
                         var seat = display?.get_default_seat();
                         var pointer = seat?.get_pointer();
                         if (pointer != null) {
                             double cx, cy;
-                            Gdk.ModifierType mod_type;
+                            Sit.ModifierType mod_type;
                             if (surface.get_device_position(pointer, out cx, out cy, out mod_type)) {
                                 return GLib.Source.REMOVE;
                             }
@@ -810,7 +810,7 @@ namespace Singularity {
                 start_btn.add_css_class("start-button");
 
                 var logo = new Image.from_icon_name("view-app-grid-symbolic");
-                var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                 if (icon_theme.has_icon("emblem-singularity")) {
                     logo.icon_name = "emblem-singularity";
                 }
@@ -1063,14 +1063,14 @@ namespace Singularity {
         }
 
         private bool is_any_window_maximized_on_my_monitor() {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.get_target_monitor() ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
 
@@ -1153,7 +1153,7 @@ namespace Singularity {
         }
 
         public override void snapshot(Sit.Snapshot snapshot) {
-            Gdk.RGBA clear = { 0.0f, 0.0f, 0.0f, 0.0f };
+            Sit.RGBA clear = { 0.0f, 0.0f, 0.0f, 0.0f };
             snapshot.append_color(clear, Graphene.Rect() { origin = { 0.0f, 0.0f }, size = { 1.0f, 1.0f } });
             update_background_effect();
             base.snapshot(snapshot);
@@ -1257,14 +1257,14 @@ namespace Singularity {
         private bool is_any_window_fullscreen_on_my_monitor() {
             void* focused = app_system.get_focused_window_handle();
             if (focused == null) return false;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.get_target_monitor() ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
             foreach (var win in app_system.get_windows()) {
@@ -1495,7 +1495,7 @@ namespace Singularity {
 
             // Pick first matching extension for icon override and collect
             // all suffix widgets + icon overlays.
-            Gdk.Paintable? icon_override = null;
+            Sit.Paintable? icon_override = null;
             bool has_suffix = false;
             var icon_overlays = new Gee.ArrayList<Sit.Widget>();
             foreach (var ext in _item_extensions) {
@@ -1880,14 +1880,14 @@ namespace Singularity {
                 int scale = get_scale_factor();
                 PreviewCache.get_default().request(h, 240 * scale, 150 * scale, (tex) => {
                     if (tex == null) return;
-                    var pb = Gdk.pixbuf_get_from_texture(tex);
+                    var pb = Singularity.Imaging.pixbuf_from_texture(tex);
                     if (pb == null) { pic.paintable = tex; return; }
                     double sc = double.min(240.0 * scale / pb.width, 150.0 * scale / pb.height);
                     if (sc > 1.0) sc = 1.0;
                     int nw = int.max(1, (int)(pb.width * sc));
                     int nh = int.max(1, (int)(pb.height * sc));
                     var sp = pb.scale_simple(nw, nh, Gdk.InterpType.BILINEAR);
-                    pic.paintable = (sp != null) ? Gdk.Texture.for_pixbuf(sp) : tex;
+                    pic.paintable = (sp != null) ? Singularity.Imaging.texture_from_pixbuf(sp) : tex;
                 });
             }
 
@@ -1934,7 +1934,7 @@ namespace Singularity {
 
             Graphene.Rect anchor_bounds;
             if (!anchor.compute_bounds(main_container, out anchor_bounds)) return;
-            var pointing_to = Gdk.Rectangle() {
+            var pointing_to = Sit.Rectangle() {
                 x = (int)Math.floor(anchor_bounds.origin.x),
                 y = (int)Math.floor(anchor_bounds.origin.y),
                 width = (int)Math.ceil(anchor_bounds.size.width),
@@ -2087,7 +2087,7 @@ namespace Singularity {
                 btn.add_css_class("start-button");
                 btn.has_frame = false;
                 btn.set_size_request(icon_size + 4, icon_size + 4);
-                var icon_theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                 var logo = new Image.from_icon_name(
                     icon_theme.has_icon("emblem-singularity")
                         ? "emblem-singularity"
@@ -2246,7 +2246,7 @@ namespace Singularity {
 
         private void load_app_icon(Sit.Image img, string app_id, GLib.AppInfo? app_info,
                                    AppSystem.Window? win = null) {
-            var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
             if (app_info != null) {
                 var icon = app_info.get_icon();
                 if (icon is ThemedIcon) {
@@ -2370,7 +2370,7 @@ namespace Singularity {
                     menu.add_item_gicon(action_name, icon, () => {
                         if (!ParentalEnforcer.get_default().allows(dai)) return;
                         if (wants_reply) activate_action_reply.begin(dai, captured_id);
-                        else dai.launch_action(captured_id, Gdk.Display.get_default().get_app_launch_context());
+                        else dai.launch_action(captured_id, Sit.Display.get_default().get_app_launch_context());
                     });
                 }
             }
@@ -2430,7 +2430,7 @@ namespace Singularity {
                 var keyboard = seat != null ? seat.get_keyboard() : null;
                 if (keyboard != null) {
                     ulong watch = keyboard.notify["modifier-state"].connect(() => {
-                        bool shift = (keyboard.modifier_state & Gdk.ModifierType.SHIFT_MASK) != 0;
+                        bool shift = (keyboard.modifier_state & Sit.ModifierType.SHIFT_MASK) != 0;
                         force_separator.visible = shift;
                         force_row.visible = shift;
                     });
@@ -2458,7 +2458,7 @@ namespace Singularity {
                 var host_keyboard = host_seat != null ? host_seat.get_keyboard() : null;
                 if (host_keyboard != null) {
                     ulong host_watch = host_keyboard.notify["modifier-state"].connect(() => {
-                        bool shift = (host_keyboard.modifier_state & Gdk.ModifierType.SHIFT_MASK) != 0;
+                        bool shift = (host_keyboard.modifier_state & Sit.ModifierType.SHIFT_MASK) != 0;
                         host_separator.visible = shift;
                         host_row.visible = shift;
                     });
@@ -2475,7 +2475,7 @@ namespace Singularity {
             string exe = app_info != null && app_info.get_executable() != null ? app_info.get_executable() : "singularity-leafs";
             try {
                 var host = GLib.AppInfo.create_from_commandline(GLib.Shell.quote(exe) + " --host-shell", _("Host Shell"), AppInfoCreateFlags.NONE);
-                host.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                host.launch(null, Sit.Display.get_default().get_app_launch_context());
             } catch (Error e) {
                 warning("dock: cannot open the host shell: %s", e.message);
             }
@@ -2494,7 +2494,7 @@ namespace Singularity {
                     warning("dock: cannot reach %s: %s", app_id, e.message);
                 }
             }
-            if (!done && ParentalEnforcer.get_default().allows(dai)) dai.launch_action(action_id, Gdk.Display.get_default().get_app_launch_context());
+            if (!done && ParentalEnforcer.get_default().allows(dai)) dai.launch_action(action_id, Sit.Display.get_default().get_app_launch_context());
         }
 
         private bool launch_new_window_action(GLib.AppInfo app_info) {
@@ -2504,7 +2504,7 @@ namespace Singularity {
                 string an = dai.get_action_name(aid).down();
                 if (an.contains("new window") || aid.down().contains("new-window")) {
                     if (!ParentalEnforcer.get_default().allows(dai)) return true;
-                    dai.launch_action(aid, Gdk.Display.get_default().get_app_launch_context());
+                    dai.launch_action(aid, Sit.Display.get_default().get_app_launch_context());
                     return true;
                 }
             }
@@ -2566,7 +2566,7 @@ namespace Singularity {
             btn.clicked.connect(() => resources_area.activate(uri, btn));
 
             var rc = new GestureClick();
-            rc.button = Gdk.BUTTON_SECONDARY;
+            rc.button = Sit.BUTTON_SECONDARY;
             unowned Button btn_weak = btn;
             rc.pressed.connect((n, x, y) => {
                 resources_area.show_menu(uri, btn_weak, x, y);
@@ -2575,10 +2575,10 @@ namespace Singularity {
 
             // Drag source to reorder among resources / apps.
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             string captured = "res:" + uri;
             unowned Button vis_weak = btn;
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(captured));
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(captured));
             drag.drag_begin.connect((d) => {
                 var snap = snapshot_paintable(vis_weak);
                 if (snap != null)
@@ -2755,22 +2755,22 @@ namespace Singularity {
             // (Force Kill) - the gesture's current_event_state lets us peek
             // at the modifier without a separate controller.
             var right_click = new GestureClick();
-            right_click.button = Gdk.BUTTON_SECONDARY;
+            right_click.button = Sit.BUTTON_SECONDARY;
             unowned GestureClick rc_weak = right_click;
             right_click.pressed.connect((n, x, y) => {
                 dismiss_window_previews();
                 int current_win_count = count_app_windows(app_id);
-                bool shift = (rc_weak.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK) != 0;
+                bool shift = (rc_weak.get_current_event_state() & Sit.ModifierType.SHIFT_MASK) != 0;
                 show_app_context_menu(btn_weak, app_id, app_info, current_win_count, is_pinned_app, shift);
             });
             btn.add_controller(right_click);
 
             // Drag source for reordering pinned apps
             var drag_source = new DragSource();
-            drag_source.set_actions(Gdk.DragAction.MOVE);
+            drag_source.set_actions(Sit.DragAction.MOVE);
             unowned DragSource ds_weak = drag_source;
             drag_source.prepare.connect((x, y) => {
-                return new Gdk.ContentProvider.for_value(app_id);
+                return new Sit.ContentProvider.for_value(app_id);
             });
             unowned Button icon_btn_weak = btn;
             drag_source.drag_begin.connect((drag) => {
@@ -2783,7 +2783,7 @@ namespace Singularity {
                 } else if (app_info != null) {
                     var icon = app_info.get_icon();
                     if (icon is ThemedIcon) {
-                        var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                        var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                         var names = ((ThemedIcon)icon).get_names();
                         if (names.length > 0) {
                             var paintable = theme.lookup_icon(names[0], null, icon_size, 1, TextDirection.NONE, 0);
@@ -2865,16 +2865,16 @@ namespace Singularity {
             });
             btn.add_controller(motion);
             var context = new GestureClick();
-            context.button = Gdk.BUTTON_SECONDARY;
+            context.button = Sit.BUTTON_SECONDARY;
             context.pressed.connect(() => {
                 dismiss_window_previews();
-                bool shift = (context.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK) != 0;
+                bool shift = (context.get_current_event_state() & Sit.ModifierType.SHIFT_MASK) != 0;
                 show_app_context_menu(btn, win.app_id, app_info, count_app_windows(win.app_id),
                     app_system.is_pinned(win.app_id), shift, win);
             });
             btn.add_controller(context);
             var close = new GestureClick();
-            close.button = Gdk.BUTTON_MIDDLE;
+            close.button = Sit.BUTTON_MIDDLE;
             close.pressed.connect(() => {
                 if (win.handle != null) Singularity.close_window(win.handle);
             });
@@ -2897,7 +2897,7 @@ namespace Singularity {
             img.pixel_size = icon_size;
 
             if (icon is ThemedIcon) {
-                var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                 bool set = false;
                 foreach (var name in ((ThemedIcon) icon).get_names()) {
                     if (theme.has_icon(name)) {
@@ -2919,15 +2919,15 @@ namespace Singularity {
             }
 
             var drag_source = new DragSource();
-            drag_source.set_actions(Gdk.DragAction.MOVE);
+            drag_source.set_actions(Sit.DragAction.MOVE);
             unowned DragSource ds2_weak = drag_source;
             drag_source.prepare.connect((x, y) => {
-                return new Gdk.ContentProvider.for_value(app_info.get_id());
+                return new Sit.ContentProvider.for_value(app_info.get_id());
             });
             drag_source.drag_begin.connect((drag) => {
                 var drag_icon = app_info.get_icon();
                 if (drag_icon != null && drag_icon is ThemedIcon) {
-                    var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                    var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                     var names = ((ThemedIcon)drag_icon).get_names();
                     if (names.length > 0) {
                         var paintable = theme.lookup_icon(names[0], null, icon_size, 1, TextDirection.NONE, 0);
@@ -2942,10 +2942,10 @@ namespace Singularity {
                 AppSystem.launch_app(app_info);
             });
             var context = new GestureClick();
-            context.button = Gdk.BUTTON_SECONDARY;
+            context.button = Sit.BUTTON_SECONDARY;
             context.pressed.connect(() => {
                 dismiss_window_previews();
-                bool shift = (context.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK) != 0;
+                bool shift = (context.get_current_event_state() & Sit.ModifierType.SHIFT_MASK) != 0;
                 show_app_context_menu(btn, app_info.get_id(), app_info,
                     count_app_windows(app_info.get_id()), app_system.is_pinned(app_info.get_id()), shift);
             });
@@ -3024,7 +3024,7 @@ namespace Singularity {
         }
 
         private void setup_dnd() {
-            var drop_target = new DropTarget(typeof(string), Gdk.DragAction.COPY | Gdk.DragAction.MOVE);
+            var drop_target = new DropTarget(typeof(string), Sit.DragAction.COPY | Sit.DragAction.MOVE);
             var drop_motion = new DropControllerMotion();
 
             drop_motion.enter.connect((x, y) => {
@@ -3123,14 +3123,14 @@ namespace Singularity {
         private void setup_resource_dnd() {
             // GdkFileList covers files dragged from file managers; the URI /
             // string types cover links dragged from browsers and editors.
-            var rt = new DropTarget(typeof(Gdk.FileList), Gdk.DragAction.COPY);
+            var rt = new DropTarget(typeof(Sit.FileList), Sit.DragAction.COPY);
             rt.set_gtypes(new GLib.Type[] {
-                typeof(Gdk.FileList), typeof(GLib.File), typeof(string)
+                typeof(Sit.FileList), typeof(GLib.File), typeof(string)
             });
             rt.drop.connect((value, x, y) => {
                 bool handled = false;
-                if (value.holds(typeof(Gdk.FileList))) {
-                    var fl = (Gdk.FileList) value.get_boxed();
+                if (value.holds(typeof(Sit.FileList))) {
+                    var fl = (Sit.FileList) value.get_boxed();
                     foreach (unowned GLib.File f in fl.get_files()) {
                         resources_area.add_uri(f.get_uri());
                         handled = true;
@@ -3263,7 +3263,7 @@ namespace Singularity {
         // For the primary dock in multi-monitor mode: returns true if app has
         // at least one window NOT on a known secondary dock monitor.
 
-        private bool app_visible_on_primary(string app_id, Gee.List<Gdk.Monitor> secondary_monitors) {
+        private bool app_visible_on_primary(string app_id, Gee.List<Sit.Monitor> secondary_monitors) {
             if (scrolling_tiling_active() || secondary_monitors.is_empty)
                 return true;
             foreach (var win in app_system.get_windows()) {
@@ -3279,7 +3279,7 @@ namespace Singularity {
             return false;
         }
 
-        private static Gdk.Monitor? find_shell_monitor() {
+        private static Sit.Monitor? find_shell_monitor() {
             return Singularity.Panel.find_primary_monitor();
         }
 
@@ -3407,7 +3407,7 @@ namespace Singularity {
         }
 
         // Snapshot a widget into a paintable for use as a DnD drag icon.
-        private Gdk.Paintable? snapshot_paintable(Sit.Widget w) {
+        private Sit.Paintable? snapshot_paintable(Sit.Widget w) {
             int width = w.get_width();
             int height = w.get_height();
             if (width <= 0 || height <= 0) return null;
@@ -3420,17 +3420,17 @@ namespace Singularity {
     }
 
     // Paintable that renders a captured render node - drag icon for dock items.
-    private class DockSnapshotPaintable : Object, Gdk.Paintable {
-        private Gsk.RenderNode node;
+    private class DockSnapshotPaintable : Object, Sit.Paintable {
+        private Sit.RenderNode node;
         private int w;
         private int h;
-        public DockSnapshotPaintable(Gsk.RenderNode node, int w, int h) {
+        public DockSnapshotPaintable(Sit.RenderNode node, int w, int h) {
             this.node = node; this.w = w; this.h = h;
         }
-        public void snapshot(Gdk.Snapshot snap, double width, double height) {
+        public void snapshot(Sit.SnapshotBase snap, double width, double height) {
             ((Sit.Snapshot) snap).append_node(node);
         }
-        public Gdk.PaintableFlags get_flags() { return 0; }
+        public Sit.PaintableFlags get_flags() { return 0; }
         public int get_intrinsic_width()  { return w; }
         public int get_intrinsic_height() { return h; }
     }

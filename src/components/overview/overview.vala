@@ -1,7 +1,6 @@
 using Sit;
 using Sit.LayerShell;
 using GLib;
-using Gdk;
 using Math;
 
 namespace Singularity {
@@ -120,13 +119,13 @@ namespace Singularity {
             var key_controller = new EventControllerKey();
             key_controller.set_propagation_phase(PropagationPhase.CAPTURE);
             key_controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     toggle();
                     return true;
                 }
 
-                bool is_arrow = (keyval == Gdk.Key.Up   || keyval == Gdk.Key.Down ||
-                                 keyval == Gdk.Key.Left || keyval == Gdk.Key.Right);
+                bool is_arrow = (keyval == Sit.Key.Up   || keyval == Sit.Key.Down ||
+                                 keyval == Sit.Key.Left || keyval == Sit.Key.Right);
 
                 // Arrow keys when search is empty, navigate the launcher grid.
                 if (is_arrow && search_entry.text.strip() == "") {
@@ -137,7 +136,7 @@ namespace Singularity {
                 }
 
                 // Up/Down while searching: navigate the results list.
-                if ((keyval == Gdk.Key.Up || keyval == Gdk.Key.Down) &&
+                if ((keyval == Sit.Key.Up || keyval == Sit.Key.Down) &&
                     search_entry.text.strip() != "") {
                     var selected = search_results_list.get_selected_row();
                     if (selected == null) {
@@ -145,7 +144,7 @@ namespace Singularity {
                         if (first != null) select_result(first);
                     } else {
                         int idx = selected.get_index();
-                        if (keyval == Gdk.Key.Down) {
+                        if (keyval == Sit.Key.Down) {
                             var next = search_results_list.get_row_at_index(idx + 1);
                             if (next != null) select_result(next);
                         } else if (idx > 0) {
@@ -156,7 +155,7 @@ namespace Singularity {
                     return true;
                 }
 
-                if ((keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter) &&
+                if ((keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter) &&
                     search_entry.text.strip() != "") {
                     var row = search_results_list.get_selected_row();
                     if (row == null) row = search_results_list.get_row_at_index(0);
@@ -173,11 +172,11 @@ namespace Singularity {
                 // the user is typing inside an overview widget (notes
                 // textview, calculator input, etc.) we must NOT steal
                 // their keystrokes.
-                unichar unicode = Gdk.keyval_to_unicode(keyval);
+                unichar unicode = Sit.keyval_to_unicode(keyval);
                 if (unicode != 0 &&
-                    keyval != Gdk.Key.Return &&
-                    keyval != Gdk.Key.KP_Enter &&
-                    keyval != Gdk.Key.Tab &&
+                    keyval != Sit.Key.Return &&
+                    keyval != Sit.Key.KP_Enter &&
+                    keyval != Sit.Key.Tab &&
                     !is_arrow &&
                     !is_editable_focused()) {
                     if (!search_entry.has_focus) {
@@ -260,7 +259,7 @@ namespace Singularity {
             main_box.add_controller(pull_close);
 
             var grid_rc = new GestureClick();
-            grid_rc.button = Gdk.BUTTON_SECONDARY;
+            grid_rc.button = Sit.BUTTON_SECONDARY;
             grid_rc.pressed.connect((n, x, y) => {
                 // Only popup if no child consumed the event (i.e. right-click
                 // on background). The app/widget right-clicks claim the
@@ -433,7 +432,7 @@ namespace Singularity {
                 place_under_search();
                 scrolled_window.vadjustment.value = 0;
 
-                Gdk.Monitor? grid_mon = Sit.LayerShell.get_monitor(this) ?? Singularity.FormFactor.main_monitor();
+                Sit.Monitor? grid_mon = Sit.LayerShell.get_monitor(this) ?? Singularity.FormFactor.main_monitor();
                 bool under_dock = Singularity.FormShell.wants_dock(grid_mon)
                     && Singularity.FormFactor.at(grid_mon).is_touch_first();
                 grid_container.margin_bottom = under_dock
@@ -503,14 +502,14 @@ namespace Singularity {
         }
 
         private void update_grid_columns() {
-            Gdk.Monitor? grid_mon = Sit.LayerShell.get_monitor(this);
+            Sit.Monitor? grid_mon = Sit.LayerShell.get_monitor(this);
             if (grid_mon == null) {
-                var d = Gdk.Display.get_default();
+                var d = Sit.Display.get_default();
                 if (d != null && d.get_monitors().get_n_items() > 0)
-                    grid_mon = d.get_monitors().get_item(0) as Gdk.Monitor;
+                    grid_mon = d.get_monitors().get_item(0) as Sit.Monitor;
             }
             if (grid_mon == null) return;
-            Gdk.Rectangle gg = grid_mon.get_geometry();
+            Sit.Rectangle gg = grid_mon.get_geometry();
             int avail = gg.width - 48;
             int avail_h = gg.height;
             string dock_pos = desktop_settings.get_string("dock-position");
@@ -871,7 +870,7 @@ namespace Singularity {
             var click_controller = new GestureClick();
             click_controller.released.connect(on_card_clicked);
             add_controller(click_controller);
-            var drop_target = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop_target = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop_target.enter.connect(on_drag_enter);
             drop_target.leave.connect(on_drag_leave);
             drop_target.drop.connect(on_drop);
@@ -975,9 +974,9 @@ namespace Singularity {
             }
         }
 
-        private Gdk.DragAction on_drag_enter(double x, double y) {
+        private Sit.DragAction on_drag_enter(double x, double y) {
             add_css_class("drag-over");
-            return Gdk.DragAction.MOVE;
+            return Sit.DragAction.MOVE;
         }
 
         private void on_drag_leave() {

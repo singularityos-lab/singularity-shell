@@ -1035,7 +1035,7 @@ namespace Singularity.Shell {
                 int captured_index = i;
                 Idle.add(() => {
                     if (gen == generation && thumbnail_requested.contains(captured_index) && captured_card.card != null)
-                        captured_card.card.set_paintable(Gdk.Texture.for_pixbuf(captured_pb));
+                        captured_card.card.set_paintable(Singularity.Imaging.texture_from_pixbuf(captured_pb));
                     return GLib.Source.REMOVE;
                 });
             }

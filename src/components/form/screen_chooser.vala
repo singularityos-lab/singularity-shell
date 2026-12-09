@@ -11,7 +11,7 @@ namespace Singularity {
         private const int COMPACT_WIDTH = 600;
         private const int EDGE = 8;
 
-        private unowned Gdk.Monitor _screen;
+        private unowned Sit.Monitor _screen;
         private ProgressBar _countdown;
         private Singularity.Animation.MotionBin _card;
         private uint _tick = 0;
@@ -22,7 +22,7 @@ namespace Singularity {
 
         public signal void finished();
 
-        public ScreenChooser(Sit.Application app, Gdk.Monitor? host, Gdk.Monitor screen) {
+        public ScreenChooser(Sit.Application app, Sit.Monitor? host, Sit.Monitor screen) {
             Object(application: app);
             _screen = screen;
             init_for_window(this);
@@ -88,7 +88,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 dismiss();
                 return true;
             });
@@ -102,7 +102,7 @@ namespace Singularity {
             });
         }
 
-        private static string screen_name(Gdk.Monitor monitor) {
+        private static string screen_name(Sit.Monitor monitor) {
             string? model = monitor.get_model();
             if (model != null && model.strip() != "" && model.strip() != "Unknown") return model.strip();
             return monitor.get_connector() ?? _("Screen");

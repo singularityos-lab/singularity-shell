@@ -93,7 +93,7 @@ namespace Singularity {
             if (!available) return;
             var css = new Sit.CssProvider();
             css.load_from_string(".dock-item.paused image { filter: grayscale(1); opacity: 0.55; }");
-            Sit.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+            Sit.StyleContext.add_provider_for_display(Sit.Display.get_default(), css,
                 Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
             var apps = AppSystem.get_default();
             apps.app_opened.connect((handle, app_id) => {

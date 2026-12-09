@@ -43,7 +43,7 @@ namespace Singularity {
 
         private static void ensure_style() {
             if (_styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             _styled = true;
             var provider = new Sit.CssProvider();
@@ -178,7 +178,7 @@ namespace Singularity {
         }
 
         private void draw_levels(DrawingArea area, Cairo.Context cr, int width, int height) {
-            var accent = Gdk.RGBA();
+            var accent = Sit.RGBA();
             accent.parse(Singularity.Style.StyleManager.get_default().accent_hex);
             double level = Singularity.Dictation.DictationService.get_default().level;
             bool reduced = Singularity.Motion.reduced();

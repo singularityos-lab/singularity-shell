@@ -98,7 +98,7 @@ namespace Singularity {
                 "window.run-dialog.run-compact { background-color: transparent; }" +
                 ".agent-card { padding: 12px; border-radius: 14px; background-color: alpha(currentColor, 0.06); }" +
                 "button.agent-voice.live, button.agent-voice.live image { color: @accent_color; }");
-            StyleContext.add_provider_for_display(Gdk.Display.get_default(), compact_css,
+            StyleContext.add_provider_for_display(Sit.Display.get_default(), compact_css,
                 STYLE_PROVIDER_PRIORITY_USER);
             search_manager = SearchManager.get_default();
 
@@ -155,8 +155,8 @@ namespace Singularity {
             });
             var ai_text_keys = new EventControllerKey();
             ai_text_keys.key_pressed.connect((keyval, keycode, state) => {
-                if ((keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter)
-                        && (state & Gdk.ModifierType.SHIFT_MASK) == 0) {
+                if ((keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter)
+                        && (state & Sit.ModifierType.SHIFT_MASK) == 0) {
                     on_activate();
                     return true;
                 }
@@ -175,8 +175,8 @@ namespace Singularity {
             ai_text.notify["scale-factor"].connect(sync_ai_height);
             var gtk_settings = Sit.Settings.get_default();
             if (gtk_settings != null) {
-                gtk_settings.notify["gtk-font-name"].connect(sync_ai_height);
-                gtk_settings.notify["gtk-xft-dpi"].connect(sync_ai_height);
+                gtk_settings.notify["sit-font-name"].connect(sync_ai_height);
+                gtk_settings.notify["sit-xft-dpi"].connect(sync_ai_height);
             }
             ai_text_scroll.vadjustment.value_changed.connect(pin_ai_scroll);
             ai_text_scroll.visible = false;
@@ -423,11 +423,11 @@ namespace Singularity {
 
             var card_keys = new EventControllerKey();
             card_keys.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.z && (state & Gdk.ModifierType.CONTROL_MASK) != 0 && ai_last_change != 0) {
+                if (keyval == Sit.Key.z && (state & Sit.ModifierType.CONTROL_MASK) != 0 && ai_last_change != 0) {
                     undo_agent_change.begin();
                     return true;
                 }
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 close_dialog();
                 return true;
             });
@@ -844,8 +844,8 @@ namespace Singularity {
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, keycode, state) => {
                 if (!ai_mode || input_text() != "" || ai_last_change == 0) return false;
-                if (keyval != Gdk.Key.z || (state & Gdk.ModifierType.CONTROL_MASK) == 0
-                        || (state & Gdk.ModifierType.SHIFT_MASK) != 0) return false;
+                if (keyval != Sit.Key.z || (state & Sit.ModifierType.CONTROL_MASK) == 0
+                        || (state & Sit.ModifierType.SHIFT_MASK) != 0) return false;
                 undo_agent_change.begin();
                 return true;
             });
@@ -1500,7 +1500,7 @@ namespace Singularity {
             if (path == null) return;
             try {
                 var pixbuf = Singularity.Compute.load_scaled(path, 300, 240, true);
-                var texture = Gdk.Texture.for_pixbuf(pixbuf);
+                var texture = Singularity.Imaging.texture_from_pixbuf(pixbuf);
                 var picture = new Picture();
                 picture.set_paintable(texture);
                 picture.content_fit = ContentFit.CONTAIN;
@@ -1561,8 +1561,8 @@ namespace Singularity {
             return count;
         }
 
-        private bool on_entry_key_pressed(uint keyval, uint keycode, Gdk.ModifierType state) {
-            if (keyval == Gdk.Key.Escape) {
+        private bool on_entry_key_pressed(uint keyval, uint keycode, Sit.ModifierType state) {
+            if (keyval == Sit.Key.Escape) {
                 if (ai_mode) {
                     if (ai_direct || ai_compact) close_dialog();
                     else leave_ai_mode();
@@ -1571,7 +1571,7 @@ namespace Singularity {
                 return true;
             }
             if (ai_mode) return false;
-            if (keyval == Gdk.Key.Down) {
+            if (keyval == Sit.Key.Down) {
                 if (focus_suggestion(false)) return true;
                 if (_history_pos <= 0) {
                     _history_pos = -1;
@@ -1583,7 +1583,7 @@ namespace Singularity {
                 }
                 return true;
             }
-            if (keyval == Gdk.Key.Up) {
+            if (keyval == Sit.Key.Up) {
                 if (focus_suggestion(true)) return true;
                 if (_history.length == 0) return true;
                 _history_pos = int.min(_history_pos + 1, (int)_history.length - 1);
@@ -1591,13 +1591,13 @@ namespace Singularity {
                 entry.set_position(-1);
                 return true;
             }
-            if (keyval == Gdk.Key.Page_Down) return focus_suggestion(true);
-            if (keyval == Gdk.Key.Page_Up) return focus_suggestion(false);
+            if (keyval == Sit.Key.Page_Down) return focus_suggestion(true);
+            if (keyval == Sit.Key.Page_Up) return focus_suggestion(false);
             return false;
         }
 
-        private bool on_list_key_pressed(uint keyval, uint keycode, Gdk.ModifierType state) {
-            if (keyval == Gdk.Key.Escape) {
+        private bool on_list_key_pressed(uint keyval, uint keycode, Sit.ModifierType state) {
+            if (keyval == Sit.Key.Escape) {
                 if (action_mode) leave_action_mode();
                 else close_dialog();
                 return true;
@@ -1729,8 +1729,8 @@ set -e
 export LD_LIBRARY_PATH=%s/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export GSETTINGS_SCHEMA_DIR=%s/share/glib-2.0/schemas
 export PATH=%s/bin:$PATH
-export GDK_BACKEND=wayland
-export GSK_RENDERER=gl
+export SIT_BACKEND=wayland
+export SIT_RENDERER=gl
 export XDG_CURRENT_DESKTOP=Singularity
 S=$(mktemp /tmp/sing-nested.XXXXXX.sh)
 cat > "$S" <<'INNER'

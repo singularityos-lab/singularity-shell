@@ -34,7 +34,7 @@ namespace Singularity.SidebarPages {
             css_installed = true;
             var provider = new CssProvider();
             provider.load_from_string(".screen-time-hero { font-size: 2em; font-weight: 700; } .screen-time-meter trough, .screen-time-meter block { min-height: 6px; border-radius: 3px; } .screen-time-meter block.filled { background-color: @accent_bg_color; } .screen-time-meter block.empty { background-color: alpha(currentColor, 0.1); }");
-            StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, STYLE_PROVIDER_PRIORITY_APPLICATION);
+            StyleContext.add_provider_for_display(Sit.Display.get_default(), provider, STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
         public void set_week(int64[] week, string[] day_names, int selected_index) {
@@ -70,7 +70,7 @@ namespace Singularity.SidebarPages {
 
         private void draw(DrawingArea area, Cairo.Context cr, int width, int height) {
             var fg = get_color();
-            var accent = Gdk.RGBA();
+            var accent = Sit.RGBA();
             if (!accent.parse(Singularity.Style.StyleManager.get_default().accent_hex)) accent = fg;
             int64 max = 3600;
             foreach (int64 v in values) max = int64.max(max, v);

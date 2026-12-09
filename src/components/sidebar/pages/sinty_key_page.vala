@@ -710,7 +710,7 @@ namespace Singularity.SidebarPages {
         private bool strong = false;
 
         public SintyKeyDetailPage(SettingsView view, string drive) {
-            base(Path.get_basename(drive));
+            base(GLib.Path.get_basename(drive));
             this.drive = drive;
             state_group = new PreferencesGroup();
             computers_group = new PreferencesGroup(_("Remembered Computers"),
@@ -1024,7 +1024,7 @@ namespace Singularity.SidebarPages {
             }
             var dialog = new Sit.FileDialog();
             dialog.title = _("Save Backup");
-            dialog.initial_name = "%s.sintykey".printf(Path.get_basename(drive));
+            dialog.initial_name = "%s.sintykey".printf(GLib.Path.get_basename(drive));
             File? file = null;
             try {
                 file = yield SidebarWait.save_file(this, dialog, null);

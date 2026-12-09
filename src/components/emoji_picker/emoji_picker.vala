@@ -194,7 +194,7 @@ namespace Singularity {
             var esc = new EventControllerKey();
             esc.set_propagation_phase(PropagationPhase.CAPTURE);
             esc.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     close_dialog();
                     return true;
                 }
@@ -310,7 +310,7 @@ namespace Singularity {
             string? emoji = child.get_data<string>("emoji");
             if (emoji == null) return;
             // Also copy to the clipboard as a fallback (Ctrl+V).
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) display.get_clipboard().set_text(emoji);
             close_dialog();
             // Type it into whatever regains focus once the picker closes, via

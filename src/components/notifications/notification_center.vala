@@ -340,7 +340,7 @@ namespace Singularity {
             var pop = new Popover();
             pop.has_arrow = false;
             pop.set_parent(anchor);
-            pop.pointing_to = Gdk.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 };
+            pop.pointing_to = Sit.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 };
             var button = new Button.with_label(muted ? _("Unmute This Conversation") : _("Mute This Conversation"));
             button.add_css_class("flat");
             button.clicked.connect(() => {
@@ -441,7 +441,7 @@ namespace Singularity {
 
             if (notif.thread != "" && notif.app_key != "") {
                 var secondary = new GestureClick();
-                secondary.button = Gdk.BUTTON_SECONDARY;
+                secondary.button = Sit.BUTTON_SECONDARY;
                 secondary.pressed.connect((n, x, y) => thread_menu(notif, content_box, x, y));
                 content_box.add_controller(secondary);
                 var hold = new GestureLongPress();
@@ -533,7 +533,7 @@ namespace Singularity {
             if (info == null) info = AppNotificationSettings.app_info(notif.app_key);
             if (info == null) return;
             try {
-                info.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                info.launch(null, Sit.Display.get_default().get_app_launch_context());
             } catch (Error e) {
                 warning("notification: could not open %s: %s", info.get_id(), e.message);
             }
@@ -555,20 +555,20 @@ namespace Singularity {
         if (icon_str.has_prefix("/")) {
             try {
                 var pixbuf = Singularity.Compute.load_scaled(icon_str, 48, 48, true);
-                img.paintable = Gdk.Texture.for_pixbuf(pixbuf);
+                img.paintable = Singularity.Imaging.texture_from_pixbuf(pixbuf);
                 return;
             } catch {}
         } else if (icon_str.has_prefix("file://")) {
             try {
                 var path = GLib.Filename.from_uri(icon_str);
                 var pixbuf = Singularity.Compute.load_scaled(path, 48, 48, true);
-                img.paintable = Gdk.Texture.for_pixbuf(pixbuf);
+                img.paintable = Singularity.Imaging.texture_from_pixbuf(pixbuf);
                 return;
             } catch {}
         }
 
         if (icon_str != "") {
-            var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
             if (theme.has_icon(icon_str)) {
                 img.icon_name = icon_str;
                 return;

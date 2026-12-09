@@ -107,7 +107,7 @@ namespace Singularity.Shell {
             cr.close_path();
         }
 
-        private void draw_bubble(Cairo.Context cr, Gdk.RGBA accent, double radius, double center) {
+        private void draw_bubble(Cairo.Context cr, Sit.RGBA accent, double radius, double center) {
             var halo = new Cairo.Pattern.radial(center, 0, radius * 0.6, center, 0, radius * 1.7);
             halo.add_color_stop_rgba(0, accent.red, accent.green, accent.blue, 0.28);
             halo.add_color_stop_rgba(1, accent.red, accent.green, accent.blue, 0);
@@ -128,7 +128,7 @@ namespace Singularity.Shell {
             cr.stroke();
         }
 
-        private void draw_burst(Cairo.Context cr, Gdk.RGBA accent, double radius, double center, double length) {
+        private void draw_burst(Cairo.Context cr, Sit.RGBA accent, double radius, double center, double length) {
             double fade = 1.0 - burst;
             double ring = radius * (1 + burst * 1.4);
             cr.set_source_rgba(0.61, 0.78, 1, 0.9 * fade);
@@ -165,9 +165,9 @@ namespace Singularity.Shell {
         private const int THICKNESS = 220;
         public EdgeGlow glow;
         public string side { get; private set; }
-        public Gdk.Monitor monitor { get; private set; }
+        public Sit.Monitor monitor { get; private set; }
 
-        public EdgeApproachWindow(Sit.Application app, Gdk.Monitor monitor, string side) {
+        public EdgeApproachWindow(Sit.Application app, Sit.Monitor monitor, string side) {
             Object(application: app);
             this.side = side;
             this.monitor = monitor;
@@ -239,7 +239,7 @@ namespace Singularity.Shell {
             show(InputSides.monitor_at(side), side, screen, position, progress, false);
         }
 
-        private void show(Gdk.Monitor? monitor, string side, string screen, double position, double progress, bool leaving) {
+        private void show(Sit.Monitor? monitor, string side, string screen, double position, double progress, bool leaving) {
             if (!(side in InputSides.ALL)) return;
             if (progress <= 0) {
                 fade_out(false);
@@ -271,18 +271,18 @@ namespace Singularity.Shell {
             });
         }
 
-        private static Gdk.Monitor? monitor_named(string connector) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_named(string connector) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var list = display.get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 if (m.get_connector() == connector) return m;
             }
             return null;
         }
 
-        private EdgeApproachWindow ensure(Gdk.Monitor monitor, string side) {
+        private EdgeApproachWindow ensure(Sit.Monitor monitor, string side) {
             if (window != null && window.side == side && window.monitor == monitor) return window;
             close_window();
             window = new EdgeApproachWindow(app, monitor, side);
@@ -326,14 +326,14 @@ namespace Singularity.Shell {
     public class InputSides {
         public const string[] ALL = { "left", "right", "top", "bottom" };
 
-        public static Gdk.Monitor? monitor_at(string side) {
-            var display = Gdk.Display.get_default();
+        public static Sit.Monitor? monitor_at(string side) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var list = display.get_monitors();
-            Gdk.Monitor? best = null;
+            Sit.Monitor? best = null;
             int best_value = 0;
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 var g = m.get_geometry();
                 int value;
                 switch (side) {

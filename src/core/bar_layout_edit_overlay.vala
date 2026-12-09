@@ -6,7 +6,7 @@ namespace Singularity {
     public class BarLayoutEditOverlay : Sit.Window {
         private GLib.Settings settings;
 
-        public BarLayoutEditOverlay(Sit.Application app, Gdk.Monitor? monitor = null) {
+        public BarLayoutEditOverlay(Sit.Application app, Sit.Monitor? monitor = null) {
             Object(application: app);
             settings = new GLib.Settings("dev.sinty.desktop");
 
@@ -39,7 +39,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 finish_editing();
                 return true;
             });

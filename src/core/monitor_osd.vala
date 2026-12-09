@@ -37,13 +37,13 @@ namespace Singularity {
             _osds = {};
         }
 
-        private Gdk.Monitor? find_gdk_monitor_by_name(string name) {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? find_gdk_monitor_by_name(string name) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var mons = display.get_monitors();
             uint n = mons.get_n_items();
             for (uint i = 0; i < n; i++) {
-                var mon = (Gdk.Monitor) mons.get_item(i);
+                var mon = (Sit.Monitor) mons.get_item(i);
                 if (mon.get_connector() == name) return mon;
             }
             return null;

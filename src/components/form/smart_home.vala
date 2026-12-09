@@ -318,7 +318,7 @@ namespace Singularity {
         private ulong _sig_hub = 0;
         private int64 _last_touch = 0;
 
-        public SmartHome(Sit.Application app, Gdk.Monitor monitor) {
+        public SmartHome(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);

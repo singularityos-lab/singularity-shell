@@ -203,7 +203,7 @@ namespace Singularity {
 
             var mon = Singularity.Panel.find_primary_monitor ();
             int ph = Singularity.AppSystem.get_default ().shell_panel_height;
-            Gdk.Rectangle geo = { 0, 0, 0, 0 };
+            Sit.Rectangle geo = { 0, 0, 0, 0 };
             if (mon != null) geo = mon.get_geometry ();
             double frac = Singularity.Panel.topbar_strip_fraction (mon, 40);
 
@@ -230,7 +230,7 @@ namespace Singularity {
                 preview.margin_top = 6;
                 dest.append (preview);
 
-                var pic = new Sit.Picture.for_pixbuf (band);
+                var pic = new Sit.Picture.for_paintable(Singularity.Imaging.texture_from_pixbuf(band));
                 pic.content_fit = ContentFit.FILL;
                 pic.width_request = 280;
                 pic.height_request = 64;

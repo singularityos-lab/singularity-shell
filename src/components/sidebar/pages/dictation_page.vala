@@ -156,7 +156,7 @@ namespace Singularity.SidebarPages {
                 string title = model.name;
                 string subtitle = engine_name;
                 foreach (var info in catalog) {
-                    if (Path.get_basename(model.path) != info.file) continue;
+                    if (GLib.Path.get_basename(model.path) != info.file) continue;
                     title = info.name;
                     subtitle = "%s, %s".printf(engine_name, model_language(info.language));
                 }

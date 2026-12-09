@@ -24,7 +24,7 @@ namespace Singularity {
         private Sit.Button _capture_btn;
         private string? _frozen_plain = null;
         private string? _frozen_cursor = null;
-        private Gdk.Rectangle _frozen_geo;
+        private Sit.Rectangle _frozen_geo;
         private int _freeze_pending = 0;
         private uint _freeze_timeout = 0;
         private ScreenRecordingRequest? _last_recording = null;
@@ -32,7 +32,7 @@ namespace Singularity {
         private ulong screenshot_handler_id = 0;
         private bool _pending_region = false;
         private bool _pending_window = false;
-        private Gdk.Monitor? _target_monitor = null;
+        private Sit.Monitor? _target_monitor = null;
         private string? _target_connector = null;
         private Gee.HashMap<uint, string> _screenshot_notification_actions = new Gee.HashMap<uint, string>();
         private bool _thumbnail_connected = false;
@@ -179,7 +179,7 @@ namespace Singularity {
             var keys = new Sit.EventControllerKey();
             keys.propagation_phase = Sit.PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Return && keyval != Gdk.Key.KP_Enter) return false;
+                if (keyval != Sit.Key.Return && keyval != Sit.Key.KP_Enter) return false;
                 if (!_capture_btn.sensitive || _timer_btn.active) return false;
                 if (_video_btn.active) on_video_clicked();
                 else on_take_clicked();
@@ -450,7 +450,7 @@ namespace Singularity {
             }
         }
 
-        private Gdk.Monitor? resolve_monitor_for_window(void* handle) {
+        private Sit.Monitor? resolve_monitor_for_window(void* handle) {
             int x, y, w, h, maximized, fullscreen;
             string? connector;
             bool got_geometry = Singularity.wayland_get_window_geometry(handle,
@@ -467,33 +467,33 @@ namespace Singularity {
             return Singularity.wayland_get_window_monitor(handle);
         }
 
-        private Gdk.Monitor? monitor_for_connector(string? connector) {
+        private Sit.Monitor? monitor_for_connector(string? connector) {
             if (connector == null || connector == "") return null;
 
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
 
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 if (monitor.get_connector() == connector) return monitor;
             }
             return null;
         }
 
-        private Gdk.Monitor? monitor_for_geometry(int x, int y, int w, int h) {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? monitor_for_geometry(int x, int y, int w, int h) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
 
             var monitors = display.get_monitors();
             int center_x = x + (w / 2);
             int center_y = y + (h / 2);
-            Gdk.Monitor? best_monitor = null;
+            Sit.Monitor? best_monitor = null;
             int best_area = 0;
 
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
 
                 var geo = monitor.get_geometry();
@@ -589,7 +589,7 @@ namespace Singularity {
             bool got_geometry = Singularity.wayland_get_window_geometry(handle,
                 out x, out y, out w, out h, out maximized, out fullscreen, out connector);
 
-            Gdk.Monitor? monitor = got_geometry ? monitor_for_connector(connector) : null;
+            Sit.Monitor? monitor = got_geometry ? monitor_for_connector(connector) : null;
             if (monitor == null && got_geometry && w > 0 && h > 0) monitor = monitor_for_geometry(x, y, w, h);
             if (monitor == null) monitor = _target_monitor;
             if (monitor == null) return null;
@@ -994,12 +994,12 @@ namespace Singularity {
             return null;
         }
 
-        private Gdk.Monitor? first_monitor() {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? first_monitor() {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             if (monitors.get_n_items() == 0) return null;
-            return monitors.get_item(0) as Gdk.Monitor;
+            return monitors.get_item(0) as Sit.Monitor;
         }
 
         private bool file_has_data(string path) {
@@ -1015,7 +1015,7 @@ namespace Singularity {
             var provider = new Sit.CssProvider();
             provider.load_from_data(SCREENSHOT_CSS.data);
             Sit.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(), provider,
+                Sit.Display.get_default(), provider,
                 Sit.STYLE_PROVIDER_PRIORITY_USER + 1);
         }
 

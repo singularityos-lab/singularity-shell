@@ -214,7 +214,7 @@ namespace Singularity {
                 dialog.title = _("Select Wallpaper");
                 var images = new Sit.FileFilter();
                 images.name = _("Images");
-                images.add_pixbuf_formats();
+                images.add_image_formats();
                 var filters = new GLib.ListStore(typeof(Sit.FileFilter));
                 filters.append(images);
                 dialog.filters = filters;
@@ -454,7 +454,7 @@ namespace Singularity {
                 bool shell_dark = _tm != "light";
                 bool app_dark = _tm == "dark";
                 string accent_name = settings.get_string("accent-color");
-                Gdk.RGBA ac = Gdk.RGBA();
+                Sit.RGBA ac = Sit.RGBA();
                 switch (accent_name) {
                     case "teal":   ac.parse("#2190a4"); break;
                     case "green":  ac.parse("#3a944a"); break;
@@ -784,7 +784,7 @@ namespace Singularity {
                 var da = new DrawingArea();
                 da.set_size_request(24, 24);
                 da.set_draw_func((area, ctx, w, h) => {
-                    Gdk.RGBA c = Gdk.RGBA();
+                    Sit.RGBA c = Sit.RGBA();
                     if (color == "wallpaper") {
                         string uri = settings.get_string("background-picture-uri");
                         string dyn_hex = "#3584e4";
@@ -887,7 +887,7 @@ namespace Singularity {
             // Init HSV from stored value
             {
                 string stored = settings.get_string("custom-accent-color");
-                Gdk.RGBA ic = Gdk.RGBA();
+                Sit.RGBA ic = Sit.RGBA();
                 if (stored != "" && ic.parse(stored))
                     picker_rgb_to_hsv(ic.red, ic.green, ic.blue,
                                       out picker_h, out picker_s, out picker_v);
@@ -1510,7 +1510,7 @@ namespace Singularity {
                 settings.set_boolean("panel-multi-monitor", panel_multi_row.switch_btn.active);
             });
             panel_group.add_row(panel_multi_row);
-            var _disp = Gdk.Display.get_default();
+            var _disp = Sit.Display.get_default();
             if (_disp != null) {
                 var _mons = _disp.get_monitors();
                 bool multi = _mons.get_n_items() > 1;
@@ -1617,7 +1617,7 @@ namespace Singularity {
 
         private static void ensure_wallpaper_css() {
             if (wallpaper_css_loaded) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
 
             var provider = new CssProvider();
@@ -2097,7 +2097,7 @@ namespace Singularity {
                 }
                 return () => {
                     if (pb != null && preview_widget != null)
-                        preview_widget.set_image(Gdk.Texture.for_pixbuf(pb));
+                        preview_widget.set_image(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }
@@ -2552,7 +2552,7 @@ namespace Singularity {
             string txt = picker_hex_entry.text.strip();
             if (!txt.has_prefix("#")) txt = "#" + txt;
             if (txt.length != 7) return;
-            Gdk.RGBA c = Gdk.RGBA();
+            Sit.RGBA c = Sit.RGBA();
             if (!c.parse(txt)) return;
             picker_rgb_to_hsv(c.red, c.green, c.blue, out picker_h, out picker_s, out picker_v);
             if (picker_sv_area  != null) picker_sv_area.queue_draw();
@@ -2609,7 +2609,7 @@ namespace Singularity {
                 var da = new DrawingArea();
                 da.set_size_request(24, 24);
                 da.set_draw_func((area, ctx, w, h) => {
-                    Gdk.RGBA c = Gdk.RGBA();
+                    Sit.RGBA c = Sit.RGBA();
                     if (!c.parse(swatch_hex)) return;
                     ctx.set_source_rgba(c.red, c.green, c.blue, 1.0);
                     ctx.arc(w / 2.0, h / 2.0, w / 2.0 - 2, 0, 2 * Math.PI);
@@ -2632,7 +2632,7 @@ namespace Singularity {
                     if (accent_colors_box != null) refresh_all_swatches(accent_colors_box);
                 });
                 var rc = new GestureClick();
-                rc.button = Gdk.BUTTON_SECONDARY;
+                rc.button = Sit.BUTTON_SECONDARY;
                 rc.pressed.connect((n, x, y) => {
                     remove_custom_color(swatch_hex);
                 });
@@ -2811,7 +2811,7 @@ namespace Singularity {
             append(btn);
         }
 
-        public void set_image(Gdk.Paintable paintable) {
+        public void set_image(Sit.Paintable paintable) {
             preview_picture.set_paintable(paintable);
         }
 
@@ -3040,7 +3040,7 @@ namespace Singularity {
         // they fetched themselves, bypassing the local-file or remote-loader
         // path entirely. Safe to call multiple times; replaces any prior
         // paintable on the picture.
-        public void set_paintable(Gdk.Paintable? paintable) {
+        public void set_paintable(Sit.Paintable? paintable) {
             picture.set_paintable(paintable);
         }
 
@@ -3072,7 +3072,7 @@ namespace Singularity {
 
                 return () => {
                     if (pb != null)
-                        picture.set_paintable(Gdk.Texture.for_pixbuf(pb));
+                        picture.set_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }
@@ -3104,7 +3104,7 @@ namespace Singularity {
 
                 return () => {
                     if (pb != null)
-                        picture.set_paintable(Gdk.Texture.for_pixbuf(pb));
+                        picture.set_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }

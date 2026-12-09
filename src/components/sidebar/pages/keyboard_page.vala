@@ -645,16 +645,16 @@ namespace Singularity {
             var controller = new EventControllerKey();
             controller.propagation_phase = PropagationPhase.CAPTURE;
             controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     dialog.close_dialog();
                     return true;
                 }
                 switch (keyval) {
-                    case Gdk.Key.Control_L: case Gdk.Key.Control_R:
-                    case Gdk.Key.Shift_L: case Gdk.Key.Shift_R:
-                    case Gdk.Key.Alt_L: case Gdk.Key.Alt_R:
-                    case Gdk.Key.Super_L: case Gdk.Key.Super_R:
-                    case Gdk.Key.Meta_L: case Gdk.Key.Meta_R:
+                    case Sit.Key.Control_L: case Sit.Key.Control_R:
+                    case Sit.Key.Shift_L: case Sit.Key.Shift_R:
+                    case Sit.Key.Alt_L: case Sit.Key.Alt_R:
+                    case Sit.Key.Super_L: case Sit.Key.Super_R:
+                    case Sit.Key.Meta_L: case Sit.Key.Meta_R:
                         return true;
                 }
                 var modifiers = state & Sit.accelerator_get_default_mod_mask();

@@ -16,7 +16,7 @@ class RegionPicker {
     public void run() {
         Sit.init();
 
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display == null) {
             stderr.printf("singularity-region-picker: cannot open display\n");
             Posix.exit(1);
@@ -30,7 +30,7 @@ class RegionPicker {
 
         var monitors = display.get_monitors();
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var mon = (Gdk.Monitor)monitors.get_item(i);
+            var mon = (Sit.Monitor)monitors.get_item(i);
             var overlay = new SelectionOverlay(this, mon);
             overlays.append(overlay);
             overlay.present();
@@ -94,10 +94,10 @@ class RegionPicker {
 
 class SelectionOverlay : Sit.Window {
     private RegionPicker picker;
-    private Gdk.Rectangle geo;
+    private Sit.Rectangle geo;
     private DrawingArea da;
 
-    public SelectionOverlay(RegionPicker p, Gdk.Monitor mon) {
+    public SelectionOverlay(RegionPicker p, Sit.Monitor mon) {
         Object();
         picker = p;
         geo = mon.get_geometry();
@@ -116,7 +116,7 @@ class SelectionOverlay : Sit.Window {
         da.set_draw_func(on_draw);
         da.hexpand = true;
         da.vexpand = true;
-        da.set_cursor(new Gdk.Cursor.from_name("crosshair", null));
+        da.set_cursor(new Sit.Cursor.from_name("crosshair", null));
         set_child(da);
 
         // Mouse input on the drawing area

@@ -411,7 +411,7 @@ namespace Singularity.SidebarPages {
             if (printer == null) return;
             test_btn.sensitive = false;
             var ticket = SidebarWait.get_default().begin(this, _("Sending test page"), "document-print-symbolic");
-            string path = Path.build_filename(Environment.get_tmp_dir(),
+            string path = GLib.Path.build_filename(Environment.get_tmp_dir(),
                 "singularity-test-page-%s.pdf".printf(Uuid.string_random()));
             try {
                 Print.TestPage.write(printer, path);

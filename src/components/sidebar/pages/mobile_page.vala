@@ -572,7 +572,7 @@ namespace Singularity.SidebarPages {
             var reply = yield apply(MobileCommand.DIAGNOSTICS, null, _("Logs ready"), row);
             if (reply == null) return;
             string dir = Environment.get_user_special_dir(UserDirectory.DOCUMENTS) ?? Environment.get_home_dir();
-            string path = Path.build_filename(dir,
+            string path = GLib.Path.build_filename(dir,
                 "modem-%s.txt".printf(new DateTime.now_local().format("%Y%m%d-%H%M%S")));
             try {
                 DirUtils.create_with_parents(dir, 0700);

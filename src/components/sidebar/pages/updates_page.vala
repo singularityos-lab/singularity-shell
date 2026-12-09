@@ -208,7 +208,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void load() {
-            provider = yield Backend.get_default();
+            provider = yield Singularity.Updates.Backend.get_default();
             provider_handler = provider.changed.connect(() => update_status());
             build_welcome();
             auto_row.visible = provider.kind != "none";
@@ -234,7 +234,7 @@ namespace Singularity.SidebarPages {
                 os_row.subtitle = _("Store is not installed");
                 return;
             }
-            var context = Gdk.Display.get_default().get_app_launch_context();
+            var context = Sit.Display.get_default().get_app_launch_context();
             if (info.list_actions().length > 0 && "updates" in info.list_actions()) {
                 info.launch_action("updates", context);
             } else {

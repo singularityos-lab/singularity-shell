@@ -30,8 +30,8 @@ namespace Singularity {
         public static string? find_theme_sound(string name) {
             string[] themes = { "freedesktop" };
             var gtk = Sit.Settings.get_default();
-            if (gtk != null && gtk.gtk_sound_theme_name != null && gtk.gtk_sound_theme_name != "") {
-                themes = { gtk.gtk_sound_theme_name, "freedesktop" };
+            if (gtk != null && gtk.sit_sound_theme_name != null && gtk.sit_sound_theme_name != "") {
+                themes = { gtk.sit_sound_theme_name, "freedesktop" };
             }
             var dirs = new Gee.ArrayList<string>();
             dirs.add(Environment.get_user_data_dir());

@@ -30,7 +30,7 @@ namespace Singularity {
 
         public HomeGesture? gesture { get; set; default = null; }
 
-        public PhoneNavBar(Sit.Application app, Gdk.Monitor monitor, bool handle_only = false) {
+        public PhoneNavBar(Sit.Application app, Sit.Monitor monitor, bool handle_only = false) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);

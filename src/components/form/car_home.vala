@@ -481,11 +481,11 @@ namespace Singularity {
         private int _cover;
         private string _size_class;
         private ulong _geometry_id = 0;
-        private Gdk.Monitor _monitor;
+        private Sit.Monitor _monitor;
         private GlanceMedia _media_card;
         private GlanceMedia _media_page;
 
-        public CarHome(Sit.Application app, Gdk.Monitor monitor) {
+        public CarHome(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
@@ -537,7 +537,7 @@ namespace Singularity {
             _monitor = monitor;
         }
 
-        private void fit(Gdk.Monitor monitor) {
+        private void fit(Sit.Monitor monitor) {
             int height = monitor.geometry.height;
             string wanted = size_class(height);
             if (wanted != _size_class) {

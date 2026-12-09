@@ -33,7 +33,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void load() {
-            var provider = yield Backend.get_default();
+            var provider = yield Singularity.Updates.Backend.get_default();
             if (provider.has_history) {
                 try {
                     fill(system_group, yield provider.history());

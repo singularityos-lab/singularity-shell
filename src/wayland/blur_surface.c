@@ -3,8 +3,8 @@
 #include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "blur_surface.h"
@@ -12,21 +12,21 @@
 void
 singularity_surface_set_input_passthrough(SitWidget *widget)
 {
-#ifdef GDK_WINDOWING_WAYLAND
-	GdkDisplay *gdk_display = sit_widget_get_display(widget);
-	if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+#ifdef SIT_WINDOWING_WAYLAND
+	SitDisplay *sit_display = sit_widget_get_display(widget);
+	if (!SIT_IS_WAYLAND_DISPLAY(sit_display)) {
 		return;
 	}
 
-	GdkSurface *gdk_surface = sit_native_get_surface(SIT_NATIVE(widget));
-	if (!gdk_surface || !GDK_IS_WAYLAND_SURFACE(gdk_surface)) {
+	SitSurface *sit_surface = sit_native_get_surface(SIT_NATIVE(widget));
+	if (!sit_surface || !SIT_IS_WAYLAND_SURFACE(sit_surface)) {
 		return;
 	}
 
 	struct wl_compositor *compositor =
-		gdk_wayland_display_get_wl_compositor(GDK_WAYLAND_DISPLAY(gdk_display));
+		sit_wayland_display_get_wl_compositor(SIT_WAYLAND_DISPLAY(sit_display));
 	struct wl_surface *wl_surface =
-		gdk_wayland_surface_get_wl_surface(GDK_WAYLAND_SURFACE(gdk_surface));
+		sit_wayland_surface_get_wl_surface(SIT_WAYLAND_SURFACE(sit_surface));
 	if (!compositor || !wl_surface) {
 		return;
 	}

@@ -81,7 +81,7 @@ namespace Singularity {
                 img.pixel_size = icon_size;
                 // Prefer the system web-browser icon (full colour) over a
                 // symbolic emblem.
-                var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                 if (theme.has_icon("web-browser")) img.icon_name = "web-browser";
                 else if (theme.has_icon("applications-internet")) img.icon_name = "applications-internet";
                 else img.icon_name = "emblem-web-symbolic";
@@ -110,7 +110,7 @@ namespace Singularity {
 
         public void show_menu(string uri, Sit.Widget anchor, double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(anchor);
-            Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+            Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
             if (!is_web(uri)) {
                 menu.add_item("Open", "document-open-symbolic", () => launch_uri(uri));
@@ -127,7 +127,7 @@ namespace Singularity {
             if (Singularity.FileSystem.ImageTypes.can_preview(ct)) {
                 try {
                     var pb = Singularity.Compute.load_scaled(path, icon_size, icon_size, true);
-                    img.set_from_paintable(Gdk.Texture.for_pixbuf(pb));
+                    img.set_from_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                     img.add_css_class("dock-resource-thumb");
                     return;
                 } catch (Error e) { /* fall through */ }
@@ -184,7 +184,7 @@ namespace Singularity {
                 pic.margin_bottom = int.max(0, -offy[i]);
                 try {
                     var pb = Singularity.Compute.load_scaled(media_paths[i], thumb, thumb, true);
-                    pic.set_paintable(Gdk.Texture.for_pixbuf(pb));
+                    pic.set_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 } catch (Error e) {}
                 if (i == 0) overlay.set_child(pic);
                 else overlay.add_overlay(pic);
@@ -258,7 +258,7 @@ namespace Singularity {
                 var job = pending[idx++];
                 try {
                     var pb = Singularity.Compute.load_scaled(job.path, 56, 56, true);
-                    job.img.set_from_paintable(Gdk.Texture.for_pixbuf(pb));
+                    job.img.set_from_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 } catch (Error e) {}
                 return GLib.Source.CONTINUE;
             });

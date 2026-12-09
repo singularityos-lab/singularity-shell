@@ -60,7 +60,7 @@ namespace Singularity {
             foreach (double level in levels) {
                 float width = (float) (INACTIVE_WIDTH + (ACTIVE_WIDTH - INACTIVE_WIDTH) * level);
                 var rect = Graphene.Rect().init(x, y, width, HEIGHT);
-                var rounded = Gsk.RoundedRect().init_from_rect(rect, HEIGHT / 2.0f);
+                var rounded = Sit.RoundedRect().init_from_rect(rect, HEIGHT / 2.0f);
                 var fill = color;
                 fill.alpha = (float) (color.alpha * (INACTIVE_OPACITY
                     + (ACTIVE_OPACITY - INACTIVE_OPACITY) * level));
@@ -87,10 +87,10 @@ namespace Singularity {
         private bool gesture_active = false;
         private uint hide_timeout_id = 0;
         private ulong workspaces_changed_id = 0;
-        private Gdk.Monitor monitor;
+        private Sit.Monitor monitor;
         private Singularity.Animation.TimedAnimation? animation;
 
-        public WorkspaceSwitchFeedback(Sit.Application app, Gdk.Monitor monitor) {
+        public WorkspaceSwitchFeedback(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             app_system = AppSystem.get_default();
             this.monitor = monitor;
@@ -288,14 +288,14 @@ namespace Singularity {
         }
 
         private double workspace_span_width() {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return 1;
             var monitors = display.get_monitors();
             if (monitors.get_n_items() == 0) return 1;
             int left = int.MAX;
             int right = int.MIN;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 var geometry = monitor.get_geometry();
                 left = int.min(left, geometry.x);

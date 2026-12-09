@@ -49,10 +49,10 @@ namespace Singularity {
                 origin = { (float) (cx - radius), (float) (cy - radius) },
                 size = { (float) (radius * 2.0), (float) (radius * 2.0) }
             };
-            var rounded = Gsk.RoundedRect();
+            var rounded = Sit.RoundedRect();
             rounded.init_from_rect(rect, (float) radius);
             float[] widths = { (float) ring, (float) ring, (float) ring, (float) ring };
-            Gdk.RGBA[] colors = { color, color, color, color };
+            Sit.RGBA[] colors = { color, color, color, color };
             snapshot.append_border(rounded, widths, colors);
         }
     }

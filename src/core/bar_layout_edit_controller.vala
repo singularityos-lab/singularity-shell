@@ -111,10 +111,10 @@ namespace Singularity {
             handle.tooltip_text = _("Move item");
             handle.set_cursor_from_name("grab");
             var source = new DragSource();
-            source.actions = Gdk.DragAction.MOVE;
+            source.actions = Sit.DragAction.MOVE;
             source.prepare.connect((x, y) => {
                 if (!editing) return null;
-                return new Gdk.ContentProvider.for_value(key_prefix + ":" + item_id);
+                return new Sit.ContentProvider.for_value(key_prefix + ":" + item_id);
             });
             source.drag_begin.connect(() => handle.set_cursor_from_name("grabbing"));
             source.drag_end.connect(() => {
@@ -134,18 +134,18 @@ namespace Singularity {
         }
 
         private void add_drop_target(Box section, BarSection target_section) {
-            var target = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var target = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             var add_button = add_button_for(target_section);
             target.enter.connect((x, y) => {
                 if (!editing) return 0;
                 add_button.add_css_class("suggested-action");
                 update_drop_placeholder(section, x, y);
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             target.motion.connect((x, y) => {
                 if (!editing) return 0;
                 update_drop_placeholder(section, x, y);
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             target.leave.connect(() => {
                 add_button.remove_css_class("suggested-action");

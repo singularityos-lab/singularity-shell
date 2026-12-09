@@ -242,12 +242,12 @@ namespace Singularity.SidebarPages {
             settings_group.add_row(shell_row);
         }
 
-        private static Gdk.Monitor? gdk_monitor_for(string? connector) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? gdk_monitor_for(string? connector) {
+            var display = Sit.Display.get_default();
             if (display == null || connector == null) return null;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var m = (Gdk.Monitor) monitors.get_item(i);
+                var m = (Sit.Monitor) monitors.get_item(i);
                 if (m.get_connector() == connector) return m;
             }
             return null;

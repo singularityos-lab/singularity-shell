@@ -111,14 +111,14 @@ namespace Singularity {
             if (cursor != null) cursor.visible = false;
         }
 
-        private static Gdk.Monitor? monitor_at(int x, int y, out Gdk.Rectangle area) {
-            area = Gdk.Rectangle();
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_at(int x, int y, out Sit.Rectangle area) {
+            area = Sit.Rectangle();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var mons = display.get_monitors();
-            Gdk.Monitor? first = null;
+            Sit.Monitor? first = null;
             for (uint i = 0; i < mons.get_n_items(); i++) {
-                var mon = (Gdk.Monitor) mons.get_item(i);
+                var mon = (Sit.Monitor) mons.get_item(i);
                 var g = mon.get_geometry();
                 if (first == null) {
                     first = mon;
@@ -133,7 +133,7 @@ namespace Singularity {
         }
 
         private void show_cursor(int x, int y, string who) {
-            Gdk.Rectangle area;
+            Sit.Rectangle area;
             var mon = monitor_at(x, y, out area);
             if (mon == null) return;
             if (cursor == null) {

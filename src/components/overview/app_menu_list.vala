@@ -129,7 +129,7 @@ namespace Singularity {
             row.set_child(hb);
 
             var rc = new GestureClick();
-            rc.button = Gdk.BUTTON_SECONDARY;
+            rc.button = Sit.BUTTON_SECONDARY;
             unowned ListBoxRow row_weak = row;
             unowned GestureClick rc_weak = rc;
             rc.pressed.connect((n, x, y) => {
@@ -144,7 +144,7 @@ namespace Singularity {
         private void resolve_icon(Image img, AppInfo app) {
             var icon = app.get_icon();
             if (icon is ThemedIcon) {
-                var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = IconTheme.get_for_display(Sit.Display.get_default());
                 foreach (var name in ((ThemedIcon) icon).get_names()) {
                     if (theme.has_icon(name)) { img.icon_name = name; return; }
                 }
@@ -166,7 +166,7 @@ namespace Singularity {
         private void show_context_menu(Widget parent, AppInfo app, double x, double y) {
             string? app_id = app.get_id();
             var menu = new Singularity.Widgets.ContextMenu(parent);
-            Gdk.Rectangle rect = { (int) x, (int) y, 1, 1 };
+            Sit.Rectangle rect = { (int) x, (int) y, 1, 1 };
             menu.set_pointing_to(rect);
 
             menu.add_item("Open", "system-run-symbolic", () => {

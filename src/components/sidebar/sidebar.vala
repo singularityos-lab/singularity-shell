@@ -70,9 +70,9 @@ namespace Singularity {
             // Cap height so the sidebar never overlaps the topbar, dock, or screen edges.
             // update_max_height() is called from the shell after panel/dock heights are known.
             int max_h = 600;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
-                var monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                var monitor = display.get_monitors().get_item(0) as Sit.Monitor;
                 if (monitor != null) max_h = int.max(400, monitor.geometry.height - 180);
             }
             sidebar_scroll.max_content_height = max_h;
@@ -136,7 +136,7 @@ namespace Singularity {
             // Close on Escape key
             var key_controller = new Sit.EventControllerKey();
             key_controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     if (!Singularity.DebugManager.get_default().sidebar_pinned) {
                         desktop_settings.set_boolean("bar-layout-edit-mode", false);
                         close_layer_window (this);
@@ -289,23 +289,23 @@ namespace Singularity {
             return _pull ? -SHADE_DROP : SLIDE_DISTANCE;
         }
 
-        private Gdk.Monitor? _target_monitor = null;
+        private Sit.Monitor? _target_monitor = null;
 
-        public void set_target_monitor(Gdk.Monitor? monitor) {
+        public void set_target_monitor(Sit.Monitor? monitor) {
             if (monitor == _target_monitor) return;
             _target_monitor = monitor;
             if (monitor != null) Sit.LayerShell.set_monitor(this, monitor);
             apply_form();
         }
 
-        private Gdk.Monitor? form_monitor() {
+        private Sit.Monitor? form_monitor() {
             return _target_monitor ?? Singularity.FormFactor.main_monitor();
         }
 
-        private Gdk.Monitor? _geometry_monitor = null;
+        private Sit.Monitor? _geometry_monitor = null;
         private ulong _geometry_id = 0;
 
-        private void watch_geometry(Gdk.Monitor? monitor) {
+        private void watch_geometry(Sit.Monitor? monitor) {
             if (monitor == _geometry_monitor) return;
             if (_geometry_monitor != null && _geometry_id != 0) _geometry_monitor.disconnect(_geometry_id);
             _geometry_monitor = monitor;
@@ -794,9 +794,9 @@ namespace Singularity {
         // Called by the shell once panel/dock heights are known so the sidebar
         // never overflows onto or below the dock.
         public void update_max_height(int panel_height, int dock_height) {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
-                var monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                var monitor = display.get_monitors().get_item(0) as Sit.Monitor;
                 if (monitor != null) {
                     // top_margin(10) + panel + bottom_margin(10) + dock + buffer(20)
                     int reserved = 10 + panel_height + 10 + dock_height + 20;

@@ -1,5 +1,4 @@
 using Sit;
-using Gdk;
 using Cairo;
 
 namespace Singularity.Shell {
@@ -285,7 +284,7 @@ namespace Singularity.Shell {
             if (live) cr.set_source_rgba(1, 1, 1, 1);
             else cr.set_source_rgba(0.1, 0.1, 0.1, 1);
             cr.set_line_width(2.0);
-            cr.set_line_cap(LineCap.ROUND);
+            cr.set_line_cap(Cairo.LineCap.ROUND);
             double wy = cy + 5;
             for (int i = 1; i <= 2; i++) {
                 cr.arc(cx, wy, 4.5 * i, Math.PI * 1.25, Math.PI * 1.75);
@@ -293,7 +292,7 @@ namespace Singularity.Shell {
             }
             cr.arc(cx, wy, 1.6, 0, 2 * Math.PI);
             cr.fill();
-            cr.set_line_cap(LineCap.BUTT);
+            cr.set_line_cap(Cairo.LineCap.BUTT);
 
             var layout = create_pango_layout(r.name);
             var font = get_pango_context().get_font_description().copy();

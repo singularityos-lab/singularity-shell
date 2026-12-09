@@ -15,7 +15,7 @@ namespace Singularity {
         private ulong layout_id = 0;
         private ulong opened_id = 0;
         private ulong closed_id = 0;
-        private unowned Gdk.FrameClock? clock = null;
+        private unowned Sit.FrameClock? clock = null;
 
         public DockMotionHints(Sit.Window window, Sit.Widget container, owned DockAliasFunc aliases) {
             this.window = window;

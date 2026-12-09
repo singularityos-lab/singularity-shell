@@ -94,7 +94,7 @@ namespace Singularity {
         private SnapLayoutTile[] tiles = {};
         private SnapRect _area;
         private SnapRect _surface;
-        private Gdk.Monitor? _monitor = null;
+        private Sit.Monitor? _monitor = null;
         private uint _source = 0;
         private bool _pointer_inside = false;
         private bool _button_hovered = false;
@@ -155,15 +155,15 @@ namespace Singularity {
             surface.set_input_region(region);
         }
 
-        private static Gdk.Monitor? monitor_for(SnapRect area) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_for(SnapRect area) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             int cx = area.x + area.width / 2;
             int cy = area.y + area.height / 2;
-            Gdk.Monitor? first = null;
+            Sit.Monitor? first = null;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 if (first == null) first = monitor;
                 var g = monitor.geometry;
                 if (cx >= g.x && cx < g.x + g.width && cy >= g.y && cy < g.y + g.height) return monitor;
@@ -171,7 +171,7 @@ namespace Singularity {
             return first;
         }
 
-        private void rebuild(uint source, Gdk.Rectangle output) {
+        private void rebuild(uint source, Sit.Rectangle output) {
             foreach (var tile in tiles) grid.remove(tile);
             tiles = {};
             var layouts = SnapLayoutModel.layouts_for(output.width, output.height);
@@ -203,7 +203,7 @@ namespace Singularity {
             _button_hovered = source == 0;
             _pointer_inside = false;
             _monitor = monitor_for(area);
-            Gdk.Rectangle mg = { area.x, area.y, area.width, area.height };
+            Sit.Rectangle mg = { area.x, area.y, area.width, area.height };
             if (_monitor != null) {
                 mg = _monitor.geometry;
                 set_monitor(this, _monitor);

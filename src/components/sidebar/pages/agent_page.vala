@@ -176,11 +176,11 @@ namespace Singularity.SidebarPages {
         }
 
         private static string tasks_path() {
-            return Path.build_filename(Environment.get_user_config_dir(), "sinty-agent", "tasks.json");
+            return GLib.Path.build_filename(Environment.get_user_config_dir(), "sinty-agent", "tasks.json");
         }
 
         private static string state_path(string name) {
-            return Path.build_filename(Environment.get_user_state_dir(), "sinty-agent", name);
+            return GLib.Path.build_filename(Environment.get_user_state_dir(), "sinty-agent", name);
         }
 
         private static Json.Node? read_json(string path) {
@@ -197,7 +197,7 @@ namespace Singularity.SidebarPages {
             var generator = new Json.Generator();
             generator.pretty = true;
             generator.set_root(node);
-            DirUtils.create_with_parents(Path.get_dirname(path), 0700);
+            DirUtils.create_with_parents(GLib.Path.get_dirname(path), 0700);
             FileUtils.set_contents(path, generator.to_data(null));
         }
 
@@ -210,7 +210,7 @@ namespace Singularity.SidebarPages {
             if (task.has_member("at")) return _("Every day at %s").printf(task.get_string_member("at"));
             var e = task.get_string_member_with_default("event", "");
             if (e == "login") return _("When you log in");
-            if (e.has_prefix("files:")) return _("When files arrive in %s").printf(Path.get_basename(e.substring(6)));
+            if (e.has_prefix("files:")) return _("When files arrive in %s").printf(GLib.Path.get_basename(e.substring(6)));
             return "";
         }
 

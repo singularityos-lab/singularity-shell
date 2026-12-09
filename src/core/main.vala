@@ -38,8 +38,8 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     private Singularity.Overview? overview = null;
     private Singularity.AppMenu? app_menu = null;
     private Singularity.WorkspaceOverview? workspace_overview = null;
-    private Gee.HashMap<Gdk.Monitor, Singularity.WorkspaceOverview> monitor_workspace_overviews =
-        new Gee.HashMap<Gdk.Monitor, Singularity.WorkspaceOverview>();
+    private Gee.HashMap<Sit.Monitor, Singularity.WorkspaceOverview> monitor_workspace_overviews =
+        new Gee.HashMap<Sit.Monitor, Singularity.WorkspaceOverview>();
     private Gee.ArrayList<Singularity.WorkspaceOverview> gesture_workspace_overviews =
         new Gee.ArrayList<Singularity.WorkspaceOverview>();
     private bool workspace_overviews_closing = false;
@@ -77,8 +77,8 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     private Singularity.SettingsWindow? settings_window = null;
     private Singularity.BarLayoutEditOverlay? bar_layout_edit_overlay = null;
     private Singularity.AppSwitcher? app_switcher = null;
-    private Gee.HashMap<Gdk.Monitor, Singularity.WorkspaceSwitchFeedback> workspace_switch_feedbacks =
-        new Gee.HashMap<Gdk.Monitor, Singularity.WorkspaceSwitchFeedback>();
+    private Gee.HashMap<Sit.Monitor, Singularity.WorkspaceSwitchFeedback> workspace_switch_feedbacks =
+        new Gee.HashMap<Sit.Monitor, Singularity.WorkspaceSwitchFeedback>();
     private bool icon_theme_probe_done = false;
     public Singularity.DesktopIcons? desktop_icons = null;
     public Singularity.PreviewManager preview_manager;
@@ -167,11 +167,11 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             icon_theme_probe_done = true;
             var gtk_settings = Sit.Settings.get_default();
             if (gtk_settings != null) {
-                string original_icon_theme = gtk_settings.gtk_icon_theme_name;
+                string original_icon_theme = gtk_settings.sit_icon_theme_name;
                 message("DEBUG: Icon theme probe: switching to Adwaita for 1s (was '%s')", original_icon_theme);
-                gtk_settings.gtk_icon_theme_name = "Adwaita";
+                gtk_settings.sit_icon_theme_name = "Adwaita";
                 GLib.Timeout.add(1000, () => {
-                    gtk_settings.gtk_icon_theme_name = original_icon_theme;
+                    gtk_settings.sit_icon_theme_name = original_icon_theme;
                     message("DEBUG: Icon theme probe: restored '%s'", original_icon_theme);
                     return GLib.Source.REMOVE;
                 });
@@ -179,7 +179,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         }
 #endif
 
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display != null) {
             var icon_theme = Sit.IconTheme.get_for_display(display);
             var build_icons_path = GLib.Environment.get_current_dir() + "/build/share/icons";
@@ -384,7 +384,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         screen_keyboard_service.own_bus();
         Singularity.InputMethodService.get_default().start();
         Singularity.Dictation.DictationBus.export();
-        Gdk.Display.get_default().get_monitors().items_changed.connect(() => {
+        Sit.Display.get_default().get_monitors().items_changed.connect(() => {
             Idle.add(() => {
                 sync_workspace_switch_feedbacks();
                 return Source.REMOVE;
@@ -794,7 +794,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         });
     }
 
-    private void sidebar_on(Gdk.Monitor? monitor) {
+    private void sidebar_on(Sit.Monitor? monitor) {
         ensure_sidebar();
         sidebar.set_target_monitor(monitor);
     }
@@ -824,14 +824,14 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     private void activate_shell_surface(Singularity.ShellRole role) {
         var provider = Singularity.ShellSurfaceRegistry.get_default().claimant(role);
         if (provider == null) return;
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display == null) return;
         if (provider.mode == Singularity.ShellSurfaceMode.CONTENT_INJECTION) {
             // Shell-owned host window on the primary monitor (multi-monitor
             // hosts can be added the same way as secondary surfaces).
             var mon = Singularity.Panel.find_primary_monitor();
             if (mon == null && display.get_monitors().get_n_items() > 0)
-                mon = display.get_monitors().get_item(0) as Gdk.Monitor;
+                mon = display.get_monitors().get_item(0) as Sit.Monitor;
             if (mon != null)
                 _surface_hosts[(int) role] =
                     new Singularity.ShellSurfaceHost(this, provider, mon);
@@ -839,7 +839,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             // SURFACE_OWNERSHIP: the provider runs its own surface.
             var mon = Singularity.Panel.find_primary_monitor();
             if (mon == null && display.get_monitors().get_n_items() > 0)
-                mon = display.get_monitors().get_item(0) as Gdk.Monitor;
+                mon = display.get_monitors().get_item(0) as Sit.Monitor;
             if (mon != null) provider.surface_activate(mon);
         }
     }
@@ -887,7 +887,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         });
     }
 
-    private void toggle_overview_on_monitor(Gdk.Monitor? monitor) {
+    private void toggle_overview_on_monitor(Sit.Monitor? monitor) {
         if (Singularity.KioskMode.get_default().active) return;
         if (monitor == null || Singularity.FormFactor.is_main(monitor)) {
             toggle_overview();
@@ -974,10 +974,10 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         var provider = Singularity.ShellSurfaceRegistry.get_default().claimant(role);
         if (provider != null &&
             provider.mode == Singularity.ShellSurfaceMode.SURFACE_OWNERSHIP) {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
                 for (uint i = 0; i < display.get_monitors().get_n_items(); i++) {
-                    var mon = display.get_monitors().get_item(i) as Gdk.Monitor;
+                    var mon = display.get_monitors().get_item(i) as Sit.Monitor;
                     if (mon != null) provider.surface_deactivate(mon);
                 }
             }
@@ -989,12 +989,12 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         bool panel_multi = settings.get_boolean("panel-multi-monitor");
 
         var primary_mon = Singularity.Panel.find_primary_monitor();
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display == null) return;
         var monitors = display.get_monitors();
 
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var mon = (Gdk.Monitor)monitors.get_item(i);
+            var mon = (Sit.Monitor)monitors.get_item(i);
             if (mon == primary_mon) continue;
             var kind = Singularity.FormFactor.at(mon);
             bool own_form = kind != Singularity.FormFactorKind.DESKTOP;
@@ -1021,7 +1021,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
 
         // Tell primary dock which secondary monitors exist so it can filter
         if (secondary_docks.length() > 0) {
-            var sec_mons = new Gee.ArrayList<Gdk.Monitor>();
+            var sec_mons = new Gee.ArrayList<Sit.Monitor>();
             foreach (var sd in secondary_docks) {
                 var sm = sd.get_target_monitor();
                 if (sm != null) sec_mons.add(sm);
@@ -1241,7 +1241,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         return true;
     }
 
-    private Singularity.WorkspaceOverview create_workspace_overview(Gdk.Monitor? monitor) {
+    private Singularity.WorkspaceOverview create_workspace_overview(Sit.Monitor? monitor) {
         var ws_overview = new Singularity.WorkspaceOverview(this, monitor);
         ws_overview.shown.connect(() => {
             set_tiling_layout_hold(ws_overview, true);
@@ -1273,12 +1273,12 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     private Gee.ArrayList<Singularity.WorkspaceOverview> workspace_overviews_to_open() {
         var result = new Gee.ArrayList<Singularity.WorkspaceOverview>();
         var app_system = Singularity.AppSystem.get_default();
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (!app_system.workspaces_per_monitor() || display == null) {
             result.add(workspace_overview);
             return result;
         }
-        var stale = new Gee.ArrayList<Gdk.Monitor>();
+        var stale = new Gee.ArrayList<Sit.Monitor>();
         foreach (var monitor in monitor_workspace_overviews.keys) {
             if (!monitor.is_valid()) stale.add(monitor);
         }
@@ -1289,7 +1289,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         var active = app_system.get_active_monitor();
         var monitors = display.get_monitors();
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var monitor = (Gdk.Monitor)monitors.get_item(i);
+            var monitor = (Sit.Monitor)monitors.get_item(i);
             if (!monitor_workspace_overviews.has_key(monitor)) {
                 monitor_workspace_overviews[monitor] = create_workspace_overview(monitor);
             }
@@ -1325,9 +1325,9 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
     }
 
     private void sync_workspace_switch_feedbacks() {
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display == null) return;
-        var stale = new Gee.ArrayList<Gdk.Monitor>();
+        var stale = new Gee.ArrayList<Sit.Monitor>();
         foreach (var monitor in workspace_switch_feedbacks.keys) {
             if (!monitor.is_valid()) stale.add(monitor);
         }
@@ -1337,18 +1337,18 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         }
         var monitors = display.get_monitors();
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var monitor = (Gdk.Monitor)monitors.get_item(i);
+            var monitor = (Sit.Monitor)monitors.get_item(i);
             if (!workspace_switch_feedbacks.has_key(monitor)) {
                 workspace_switch_feedbacks[monitor] = new Singularity.WorkspaceSwitchFeedback(this, monitor);
             }
         }
     }
 
-    private static bool shade_pull(Gdk.Monitor? monitor) {
+    private static bool shade_pull(Sit.Monitor? monitor) {
         return Singularity.FormFactor.at(monitor ?? Singularity.FormFactor.main_monitor()).is_touch_first();
     }
 
-    private static bool phone_shade(Gdk.Monitor? monitor) {
+    private static bool phone_shade(Sit.Monitor? monitor) {
         var kind = Singularity.FormFactor.at(monitor ?? Singularity.FormFactor.main_monitor());
         return kind == Singularity.FormFactorKind.PHONE || kind == Singularity.FormFactorKind.WATCH;
     }
@@ -1524,10 +1524,10 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
             bg.destroy();
         }
         backgrounds = new List<Singularity.Background>();
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         var monitors = display.get_monitors();
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var monitor = (Gdk.Monitor)monitors.get_item(i);
+            var monitor = (Sit.Monitor)monitors.get_item(i);
             backgrounds.append(new Singularity.Background(this, monitor));
         }
         // Connect items_changed only once on first call (store the ListModel)
@@ -1588,7 +1588,7 @@ public class SingularityApp : Singularity.ShellApplication, Singularity.Shell.Sh
         bool shell_dark = tm.shell_dark();
         var gtk_settings = Sit.Settings.get_default();
         if (gtk_settings != null) {
-            gtk_settings.gtk_application_prefer_dark_theme = shell_dark;
+            gtk_settings.sit_application_prefer_dark_theme = shell_dark;
         } else {
             warning("Sit.Settings.get_default() returned null");
         }
@@ -1963,7 +1963,7 @@ window.inactive.shadow.color: %s
                 privacy.set_boolean("remember-recent-files", enabled);
         }
         var gtk_settings = Sit.Settings.get_default();
-        if (gtk_settings != null) gtk_settings.gtk_recent_files_enabled = enabled;
+        if (gtk_settings != null) gtk_settings.sit_recent_files_enabled = enabled;
     }
 
     private bool _autostart_done = false;
@@ -2141,7 +2141,7 @@ window.inactive.shadow.color: %s
         GLib.Environment.set_variable("XCURSOR_PATH", cursor_search_path(), true);
 
         var gtk_settings = Sit.Settings.get_default();
-        if (gtk_settings != null) gtk_settings.gtk_cursor_theme_name = theme;
+        if (gtk_settings != null) gtk_settings.sit_cursor_theme_name = theme;
 
         // Sync to the XDG interface settings (the portal proxies cursor-theme,
         // so Wayland apps follow) and export XCURSOR_THEME for newly spawned
@@ -2219,7 +2219,7 @@ window.inactive.shadow.color: %s
         theme = Singularity.Style.StyleManager.resolve_icon_theme(theme);
 
         var gtk_settings = Sit.Settings.get_default();
-        if (gtk_settings != null) gtk_settings.gtk_icon_theme_name = theme;
+        if (gtk_settings != null) gtk_settings.sit_icon_theme_name = theme;
 
         try {
             Singularity.XSettingsDaemon.get_default().update(
@@ -2349,13 +2349,13 @@ window.inactive.shadow.color: %s
         Singularity.cap_malloc_arenas();
         // Don't keep a large herd of idle worker threads alive.
         GLib.ThreadPool.set_max_unused_threads(2);
-        Environment.set_variable("GDK_BACKEND", "wayland", true);
-        if (Environment.get_variable("GSK_RENDERER") == null) {
+        Environment.set_variable("SIT_BACKEND", "wayland", true);
+        if (Environment.get_variable("SIT_RENDERER") == null) {
             var rs = GLib.SettingsSchemaSource.get_default();
             if (rs != null && rs.lookup("dev.sinty.desktop", true) != null) {
                 string mode = new GLib.Settings("dev.sinty.desktop").get_string("rendering-mode");
-                if (mode == "hardware") Environment.set_variable("GSK_RENDERER", "gl", true);
-                else if (mode == "software") Environment.set_variable("GSK_RENDERER", "cairo", true);
+                if (mode == "hardware") Environment.set_variable("SIT_RENDERER", "gl", true);
+                else if (mode == "software") Environment.set_variable("SIT_RENDERER", "cairo", true);
             }
         }
         string? wayland_display = Environment.get_variable("WAYLAND_DISPLAY");

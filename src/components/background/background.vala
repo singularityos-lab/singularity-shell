@@ -78,7 +78,7 @@ namespace Singularity {
             base.dispose();
         }
 
-        public Background(Sit.Application app, Gdk.Monitor? monitor = null) {
+        public Background(Sit.Application app, Sit.Monitor? monitor = null) {
             Object(application: app);
             init_for_window(this);
             if (monitor != null) {
@@ -244,7 +244,7 @@ namespace Singularity {
         // Background construction.
         private static void ensure_attribution_css() {
             if (attribution_css_provider != null) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             attribution_css_provider = new Sit.CssProvider();
             attribution_css_provider.load_from_string(ATTRIBUTION_CSS);
@@ -404,7 +404,7 @@ namespace Singularity {
 
         private void show_context_menu(double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(this);
-            Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+            Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
             menu.add_item("Set Background", "preferences-desktop-wallpaper-symbolic", () => {
                 var app = (SingularityApp)application;

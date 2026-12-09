@@ -270,9 +270,9 @@ namespace Singularity {
 
             var anim_switch = new SwitchRow (_("Enable Animations"),
                 "Toggle GTK animation system-wide");
-            anim_switch.active = Sit.Settings.get_default ().gtk_enable_animations;
+            anim_switch.active = Sit.Settings.get_default ().sit_enable_animations;
             anim_switch.switch_btn.notify["active"].connect (() => {
-                Sit.Settings.get_default ().gtk_enable_animations = anim_switch.switch_btn.active;
+                Sit.Settings.get_default ().sit_enable_animations = anim_switch.switch_btn.active;
             });
             gtk_group.add_row (anim_switch);
 
@@ -828,11 +828,11 @@ namespace Singularity {
                         "* { box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55); }");
                 }
                 Sit.StyleContext.add_provider_for_display (
-                    Gdk.Display.get_default (), _border_css,
+                    Sit.Display.get_default (), _border_css,
                     Sit.STYLE_PROVIDER_PRIORITY_USER + 100);
             } else if (_border_css != null) {
                 Sit.StyleContext.remove_provider_for_display (
-                    Gdk.Display.get_default (), _border_css);
+                    Sit.Display.get_default (), _border_css);
             }
         }
 
@@ -930,8 +930,8 @@ namespace Singularity {
                 unowned uint8[] buf = (uint8[]) data;
                 buf.length = h * s;
                 var bytes   = new Bytes (buf);
-                var texture = new Gdk.MemoryTexture (
-                    w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, bytes, s);
+                var texture = new Sit.MemoryTexture (
+                    w, h, Sit.MemoryFormat.B8G8R8A8_PREMULTIPLIED, bytes, s);
                 target.set_paintable (texture);
             });
         }
@@ -947,8 +947,8 @@ namespace Singularity {
             _terminal.height_request = 220;
             _terminal.vexpand = false;
             _terminal.hexpand = true;
-            var bg = Gdk.RGBA (); bg.parse ("#1e1e1e");
-            var fg = Gdk.RGBA (); fg.parse ("#ffffff");
+            var bg = Sit.RGBA (); bg.parse ("#1e1e1e");
+            var fg = Sit.RGBA (); fg.parse ("#ffffff");
             _terminal.set_color_background (bg);
             _terminal.set_color_foreground (fg);
             log_expander.add_row (_terminal);
@@ -997,7 +997,7 @@ namespace Singularity {
             }
             if (_border_css != null) {
                 Sit.StyleContext.remove_provider_for_display (
-                    Gdk.Display.get_default (), _border_css);
+                    Sit.Display.get_default (), _border_css);
                 _border_css = null;
             }
             base.dispose ();

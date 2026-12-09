@@ -45,7 +45,7 @@ namespace Singularity {
             _picture.halign = Sit.Align.CENTER;
             _picture.add_css_class("screenshot-thumbnail-image");
             _picture.tooltip_text = _("Mark Up");
-            _picture.cursor = new Gdk.Cursor.from_name("pointer", null);
+            _picture.cursor = new Sit.Cursor.from_name("pointer", null);
             var click = new Sit.GestureClick();
             click.released.connect(() => run("markup"));
             _picture.add_controller(click);
@@ -114,12 +114,12 @@ namespace Singularity {
             return btn;
         }
 
-        public void show_for(string path, string message, Gdk.Monitor? monitor) {
+        public void show_for(string path, string message, Sit.Monitor? monitor) {
             _path = path;
             _status.label = message;
             try {
                 var pixbuf = Singularity.Compute.load_scaled(path, 256, 160, true);
-                _picture.paintable = Gdk.Texture.for_pixbuf(pixbuf);
+                _picture.paintable = Singularity.Imaging.texture_from_pixbuf(pixbuf);
             } catch (Error e) {
                 warning("[ScreenshotThumbnail] preview failed: %s", e.message);
                 _picture.paintable = null;

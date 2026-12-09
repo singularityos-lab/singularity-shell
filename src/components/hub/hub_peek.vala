@@ -17,7 +17,7 @@ namespace Singularity {
         private int64 _expected_until = 0;
         private void* _handle = null;
         private Sit.Window? _strip = null;
-        private unowned Gdk.Monitor? _strip_monitor = null;
+        private unowned Sit.Monitor? _strip_monitor = null;
         private WindowCard? _card = null;
         private Graphene.Rect _rect;
         private bool _dragging = false;
@@ -169,7 +169,7 @@ namespace Singularity {
             if (_strip != null && !_dragging) close_layer_window(_strip);
         }
 
-        private void build_strip(Gdk.Monitor monitor) {
+        private void build_strip(Sit.Monitor monitor) {
             var strip = new Sit.Window();
             strip.application = (Sit.Application) GLib.Application.get_default();
             init_for_window(strip);

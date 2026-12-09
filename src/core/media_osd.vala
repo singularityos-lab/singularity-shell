@@ -43,10 +43,10 @@ namespace Singularity {
         }
 
         private static void present(NowPlayingCache np) {
-            Gdk.Texture? cover = null;
+            Sit.Texture? cover = null;
             if (np.cover_path != "") {
                 try {
-                    cover = Gdk.Texture.from_filename(np.cover_path);
+                    cover = Sit.Texture.from_filename(np.cover_path);
                 } catch (Error e) {
                     cover = null;
                 }

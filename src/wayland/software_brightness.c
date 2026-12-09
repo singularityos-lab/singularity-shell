@@ -5,8 +5,8 @@
 #include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "singularity-brightness-unstable-v1-client-protocol.h"
@@ -133,13 +133,13 @@ singularity_software_brightness_init(SingularitySoftwareBrightnessReset reset, v
 	if (sb.registry) {
 		return sb.manager != NULL;
 	}
-#ifdef GDK_WINDOWING_WAYLAND
-	GdkDisplay *gdk_display = gdk_display_get_default();
-	if (!gdk_display || !GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+#ifdef SIT_WINDOWING_WAYLAND
+	SitDisplay *sit_display = sit_display_get_default();
+	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
 		return 0;
 	}
 	sb.pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	sb.display = gdk_wayland_display_get_wl_display(GDK_WAYLAND_DISPLAY(gdk_display));
+	sb.display = sit_wayland_display_get_wl_display(SIT_WAYLAND_DISPLAY(sit_display));
 	sb.registry = wl_display_get_registry(sb.display);
 	wl_registry_add_listener(sb.registry, &registry_listener, NULL);
 	wl_display_roundtrip(sb.display);

@@ -36,7 +36,7 @@ namespace Singularity {
 
         public signal void dismissed();
 
-        public TvSettings(SingularityApp app, Gdk.Monitor monitor) {
+        public TvSettings(SingularityApp app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
@@ -64,7 +64,7 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 go_back();
                 return true;
             });

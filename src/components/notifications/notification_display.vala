@@ -323,7 +323,7 @@ namespace Singularity {
             reply_revealer.reveal_child = true;
             var esc = new EventControllerKey();
             esc.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 closed();
                 return true;
             });

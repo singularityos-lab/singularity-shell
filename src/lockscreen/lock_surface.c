@@ -4,14 +4,14 @@
 #include <wayland-client.h>
 #include <sit/sit.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "ext-session-lock-v1-client-protocol.h"
 #include "lock_surface.h"
 
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 
 static struct ext_session_lock_manager_v1 *cached_lock_manager = NULL;
 static struct wl_display *cached_wl_display = NULL;
@@ -92,22 +92,22 @@ get_lock_manager(struct wl_display *wl_display)
     return manager;
 }
 
-#endif /* GDK_WINDOWING_WAYLAND */
+#endif /* SIT_WINDOWING_WAYLAND */
 
 int
 singularity_lock_screen(SitWidget *widget, LockLockedCallback on_locked,
                         LockFinishedCallback on_finished, void *user_data)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
     g_message("singularity_lock_screen: starting");
-    GdkDisplay *gdk_display = sit_widget_get_display(widget);
-    if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+    SitDisplay *sit_display = sit_widget_get_display(widget);
+    if (!SIT_IS_WAYLAND_DISPLAY(sit_display)) {
         g_warning("singularity_lock_screen: not a Wayland display");
         return -1;
     }
 
     struct wl_display *wl_display =
-        gdk_wayland_display_get_wl_display(GDK_WAYLAND_DISPLAY(gdk_display));
+        sit_wayland_display_get_wl_display(SIT_WAYLAND_DISPLAY(sit_display));
     struct ext_session_lock_manager_v1 *manager = get_lock_manager(wl_display);
     if (!manager) {
         g_warning("singularity_lock_screen: ext_session_lock_manager_v1 not available");
@@ -134,25 +134,25 @@ singularity_lock_screen(SitWidget *widget, LockLockedCallback on_locked,
 void *
 singularity_lock_get_lock_surface(SitWidget *widget)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
     if (!active_lock)
         return NULL;
 
-    GdkSurface *gdk_surface = sit_native_get_surface(SIT_NATIVE(widget));
-    if (!gdk_surface || !GDK_IS_WAYLAND_SURFACE(gdk_surface))
+    SitSurface *sit_surface = sit_native_get_surface(SIT_NATIVE(widget));
+    if (!sit_surface || !SIT_IS_WAYLAND_SURFACE(sit_surface))
         return NULL;
 
     struct wl_surface *wl_surface =
-        gdk_wayland_surface_get_wl_surface(GDK_WAYLAND_SURFACE(gdk_surface));
+        sit_wayland_surface_get_wl_surface(SIT_WAYLAND_SURFACE(sit_surface));
     if (!wl_surface)
         return NULL;
 
-    GdkMonitor *gdk_monitor = g_object_get_data(G_OBJECT(widget), "lock-monitor");
-    if (!gdk_monitor)
+    SitMonitor *sit_monitor = g_object_get_data(G_OBJECT(widget), "lock-monitor");
+    if (!sit_monitor)
         return NULL;
 
     struct wl_output *wl_output =
-        gdk_wayland_monitor_get_wl_output(gdk_monitor);
+        sit_wayland_monitor_get_wl_output(sit_monitor);
 
     struct ext_session_lock_surface_v1 *lock_surface =
         ext_session_lock_v1_get_lock_surface(active_lock, wl_surface, wl_output);
@@ -167,7 +167,7 @@ singularity_lock_get_lock_surface(SitWidget *widget)
 void
 singularity_unlock_and_destroy(void)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
     if (active_lock) {
         ext_session_lock_v1_unlock_and_destroy(active_lock);
         active_lock = NULL;
