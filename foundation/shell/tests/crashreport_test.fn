@@ -1,0 +1,441 @@
+package shell
+
+import sinty.collections as col
+import sinty.system
+import std.fs
+import std.text
+import texts
+
+fn crashDirectory(name String) String {
+    const directory = scratchDirectory("crash-" + name)
+    fs.CreateDirectory(directory) else {
+        fail("cannot create " + directory)
+    }
+    directory
+}
+
+fn cleanCrash(directory String) void {
+    fs.RemoveTree(directory, 64, 4) else {
+        fail("cannot remove " + directory)
+    }
+}
+
+fn writeCrashFile(path String, contents String) void {
+    fs.WriteTextAtomic(path, contents, 1048576) else {
+        fail("cannot write " + path)
+    }
+}
+
+fn reportOrFail(found Option<CrashReport>) CrashReport {
+    match found {
+        Some(report): {
+            return report.Clone()
+        }
+        None: {
+            fail("no report")
+        }
+    }
+}
+
+fn isNoReport(found Option<CrashReport>) bool {
+    match found {
+        Some(_): {
+            return false
+        }
+        None: {
+            return true
+        }
+    }
+}
+
+fn isSource(kind CrashSourceKind, wanted CrashSourceKind) bool {
+    CrashSourceKindId(kind) == CrashSourceKindId(wanted)
+}
+
+test "crash reports are read from the handler key file" {
+    const data = "[Crash]\nSource=handler\nPid=4242\nUid=1000\nSignal=11\n" +
+        "Time=1790000000\nExecutable=/usr/bin/crashy\n" +
+        "CommandLine=/usr/bin/crashy --now\n" +
+        "DesktopFile=/usr/share/applications/org.example.Crashy.desktop\n" +
+        "Core=1790000000-4242.core\n"
+    const report = reportOrFail(
+        CrashReportFromKeyfileData(
+            data,
+            "/var/lib/singularity/crashes/1000/1790000000-4242.crash"
+        )
+    )
+    expect(report.Pid == 4242)
+    expect(report.Uid == 1000)
+    expect(report.SignalNumber == 11)
+    expect(report.Timestamp == 1790000000)
+    expect(report.Executable == "/usr/bin/crashy")
+    expect(report.AppId == "org.example.Crashy")
+    expect(
+        report.CorePath ==
+        "/var/lib/singularity/crashes/1000/1790000000-4242.core"
+    )
+    expect(isSource(report.Source, .Handler))
+    expect(!report.Seen)
+    expect(isNoReport(CrashReportFromKeyfileData("[Crash]\nPid=1\n", "")))
+    expect(isNoReport(CrashReportFromKeyfileData("not a key file", "")))
+    expect(
+        isNoReport(
+            CrashReportFromKeyfileData(
+                "[Other]\nPid=1\nExecutable=/bin/x\n",
+                ""
+            )
+        )
+    )
+}
+
+test "backtrace blocks escape onto one line" {
+    const trace = "#0 main () at a.c:3\n#1 \\x start\n"
+    expect(CrashUnescapeBlock(CrashEscapeBlock(trace)) == trace)
+    expect(!text.Contains(CrashEscapeBlock(trace), "\n"))
+}
+
+test "marking a report seen keeps the backtrace" {
+    const directory = crashDirectory("seen")
+    const path = system.BuildFilename2(directory, "1-7.crash")
+    writeCrashFile(
+        path,
+        "[Crash]\nPid=7\nSignal=6\nTime=1\nExecutable=/bin/x\nCore=1-7.core\n"
+    )
+    var report = reportOrFail(CrashReportFromFile(path))
+    report.Backtrace = "#0 abort ()\n#1 main ()"
+    report.BacktraceTool = "gdb"
+    report.CorePath = ""
+    expect(report.MarkSeen())
+    expect(report.Seen)
+    const again = reportOrFail(CrashReportFromFile(path))
+    expect(again.Seen)
+    expect(again.Backtrace == "#0 abort ()\n#1 main ()")
+    expect(again.BacktraceTool == "gdb")
+    expect(again.CorePath == "")
+    cleanCrash(directory)
+}
+
+test "reports read as text for a bug tracker" {
+    var report = NewCrashReport()
+    report.Pid = 99
+    report.Executable = "/usr/bin/files"
+    report.AppName = "Files"
+    report.AppId = "dev.sinty.Files"
+    report.AppVersion = "1.2"
+    report.SignalNumber = 11
+    report.OsName = "Example Linux 1"
+    report.Source = .Launcher
+    const written = report.ToText()
+    expect(text.Contains(written, "App: Files\n"))
+    expect(text.Contains(written, "Version: 1.2\n"))
+    expect(text.Contains(written, "Signal: SIGSEGV (Segmentation fault)\n"))
+    expect(text.Contains(written, "Collected By: App launcher\n"))
+    expect(text.Contains(written, "Backtrace\nNot available"))
+    expect(!text.Contains(written, "Command Line"))
+    report.Backtrace = "#0 crash ()"
+    report.BacktraceTool = "eu-stack"
+    expect(text.Contains(report.ToText(), "Backtrace (eu-stack)\n#0 crash ()"))
+    expect(report.DisplayName() == "Files")
+}
+
+test "crash signals are named" {
+    expect(IsCrashSignal(11))
+    expect(IsCrashSignal(6))
+    expect(!IsCrashSignal(15))
+    expect(!IsCrashSignal(9))
+    expect(CrashSignalLabel(6) == "SIGABRT (Aborted)")
+    expect(CrashSignalLabel(0) == "")
+}
+
+test "backtraces lose the debugger chatter" {
+    const raw = "[New LWP 12]\n" +
+        "[Thread debugging using libthread_db enabled]\n#0 a ()\n#1 b ()\n"
+    expect(
+        TrimCrashBacktrace(raw, DefaultCrashBacktraceLines()) ==
+        "#0 a ()\n#1 b ()"
+    )
+    var many = ""
+    var index = 0
+    while index < 20 {
+        const unsigned = u64.From(index) else {
+            fail("index")
+        }
+        many += "#" + texts.FormatUnsigned(unsigned, 10) + " f ()\n"
+        index += 1
+    }
+    const gdb = "[New LWP 5]\nCore was generated by `x'.\n" +
+        "Program terminated with signal SIGSEGV.\n#0 a ()\n\n" +
+        "Thread 1 (LWP 5):\n#0 a ()\n#1 main ()\n"
+    expect(
+        TrimCrashBacktrace(gdb, DefaultCrashBacktraceLines()) ==
+        "Thread 1 (LWP 5):\n#0 a ()\n#1 main ()"
+    )
+    const cut = TrimCrashBacktrace(many, 5)
+    expect(text.EndsWith(cut, "..."))
+    expect(texts.Split(cut, 10).Len() == 6)
+}
+
+test "coredumpctl output becomes reports" {
+    const info = "           PID: 12 (crashy)\n        Signal: 11 (SEGV)\n\n" +
+        "                Stack trace of thread 12:\n" +
+        "                #0  0x0000 crash (crashy + 0x10)\n" +
+        "                #1  0x0000 main (crashy + 0x20)\n\n\n" +
+        "        ELF object binary architecture: AMD x86-64\n"
+    const stack = ExtractCoredumpctlStack(info)
+    expect(text.StartsWith(stack, "Stack trace of thread 12:"))
+    expect(text.Contains(stack, "\n  #1  0x0000 main"))
+    expect(!text.Contains(stack, "ELF object"))
+    expect(ExtractCoredumpctlStack("nothing") == "")
+    const json = "[{\"time\":1790000000000000,\"pid\":10,\"uid\":1000," +
+        "\"gid\":1000,\"sig\":11,\"corefile\":\"present\"," +
+        "\"exe\":\"/usr/bin/crashy\",\"size\":1}," +
+        "{\"time\":1790000001000000,\"pid\":11,\"uid\":0,\"gid\":0," +
+        "\"sig\":6,\"corefile\":\"missing\",\"exe\":\"/usr/sbin/daemon\"," +
+        "\"size\":null},{\"time\":1700000000000000,\"pid\":9,\"uid\":1000," +
+        "\"gid\":1000,\"sig\":6,\"corefile\":\"present\"," +
+        "\"exe\":\"/usr/bin/old\",\"size\":1}]"
+    const reports = ParseCoredumpctlJson(json, 1000, 1780000000000000)
+    expect(reports.Len() == 1)
+    const first = col.At(reports, 0)
+    expect(first.Pid == 10)
+    expect(first.Timestamp == 1790000000)
+    expect(isSource(first.Source, .Coredumpctl))
+    expect(first.CorePath == "coredumpctl:10")
+    expect(ParseCoredumpctlJson("garbage", 1000, 0).Len() == 0)
+    expect(ParseCoredumpctlJson("{}", 1000, 0).Len() == 0)
+}
+
+test "coredump file names become reports" {
+    const named = reportOrFail(
+        ParseCoredumpName(
+            "core.my\\x2dapp.v2.1000.0123456789abcdef0123456789abcdef." +
+            "4242.1790000000123456.zst",
+            1000,
+            1780000000000000
+        )
+    )
+    expect(named.Pid == 4242)
+    expect(named.Uid == 1000)
+    expect(named.Timestamp == 1790000000)
+    expect(named.Executable == "my-app.v2")
+    expect(isSource(named.Source, .Coredumpctl))
+    expect(
+        isNoReport(
+            ParseCoredumpName(
+                "core.app.0.0123456789abcdef0123456789abcdef.1." +
+                "1790000000123456",
+                1000,
+                0
+            )
+        )
+    )
+    expect(
+        isNoReport(
+            ParseCoredumpName(
+                "core.app.1000.0123456789abcdef0123456789abcdef.1." +
+                "1700000000000000",
+                1000,
+                1780000000000000
+            )
+        )
+    )
+    expect(
+        isNoReport(
+            ParseCoredumpName(
+                "core.app.1000.short.1.1790000000123456",
+                1000,
+                0
+            )
+        )
+    )
+    expect(isNoReport(ParseCoredumpName("notes.txt", 1000, 0)))
+}
+
+test "journal messages give the stack of one process" {
+    var messages = texts.NewList()
+    messages.Append(
+        "Process 99 (other) of user 1000 dumped core.\n\n" +
+        "Stack trace of thread 99:\n#0  0x1 other (other)\n"
+    )
+    messages.Append(
+        "Process 4242 (my-app) of user 1000 dumped core.\n\n" +
+        "Module libc.so.6\nStack trace of thread 4242:\n" +
+        "#0  0x0000 raise (libc.so.6 + 0x1)\n" +
+        "#1  0x0001 main (my-app + 0x2)\n"
+    )
+    const stack = CoredumpStackFromJournal(messages, 4242)
+    expect(text.StartsWith(stack, "Stack trace of thread 4242:"))
+    expect(text.Contains(stack, "  #1  0x0001 main"))
+    expect(CoredumpStackFromJournal(messages, 7) == "")
+}
+
+test "crash sources are chosen from the configuration" {
+    const all = SelectCrashSources("auto", true, true)
+    expect(all.Count == 3)
+    expect(isSource(all.At(0), .Handler))
+    expect(isSource(all.At(1), .Coredumpctl))
+    expect(isSource(all.At(2), .Launcher))
+    const fallback = SelectCrashSources("", false, false)
+    expect(fallback.Count == 1 && isSource(fallback.At(0), .Launcher))
+    const coredump = SelectCrashSources("auto", false, true)
+    expect(coredump.Count == 2 && isSource(coredump.At(0), .Coredumpctl))
+    const listed = SelectCrashSources(
+        "launcher, handler,bogus,handler",
+        false,
+        false
+    )
+    expect(listed.Count == 2)
+    expect(isSource(listed.At(0), .Launcher))
+    expect(isSource(listed.At(1), .Handler))
+    expect(SelectCrashSources("none", true, true).Count == 0)
+    expect(
+        CorePatternUsesHandler(
+            "|/usr/libexec/singularity-crash-handler %P %u %g %s %t %d %e"
+        )
+    )
+    expect(!CorePatternUsesHandler("core"))
+    expect(
+        CorePatternUsesCoredump(
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h"
+        )
+    )
+    expect(!CorePatternUsesCoredump("/var/tmp/core.%e.%p"))
+}
+
+test "the crash configuration reads its group" {
+    var config = NewCrashConfig()
+    expect(config.Sources == "auto")
+    expect(config.SpoolDir == CrashDefaultSpool())
+    config.Apply(
+        "[Crash Reporter]\nSources=handler,launcher\nSpoolDir=/srv/crash\n" +
+        "BacktraceTool=EU-STACK\nBacktraceTimeout=9999\n" +
+        "NotifyUnknownPrograms=true\n[Handler]\nMinUid=1000\n"
+    )
+    expect(config.Sources == "handler,launcher")
+    expect(config.SpoolDir == "/srv/crash")
+    expect(config.BacktraceTool == "eu-stack")
+    expect(config.BacktraceTimeout == 30)
+    expect(config.NotifyUnknown)
+    expect(config.UserSpoolDir(1000) == "/srv/crash/1000")
+    var untouched = NewCrashConfig()
+    untouched.Apply("garbage")
+    expect(untouched.Sources == "auto")
+}
+
+test "metainfo gives the version and a safe bug link" {
+    const xml = "<component><url type=\"homepage\">https://example.org</url>" +
+        "<url type=\"bugtracker\">https://example.org/issues?a=1&amp;b=2" +
+        "</url><releases><release version=\"3.1\" date=\"2026-01-01\"/>" +
+        "<release version=\"3.0\"/></releases></component>"
+    expect(MetainfoVersion(xml) == "3.1")
+    expect(MetainfoBugUrl(xml) == "https://example.org/issues?a=1&b=2")
+    expect(
+        MetainfoBugUrl("<url type=\"bugtracker\">javascript:alert(1)</url>") ==
+        ""
+    )
+    expect(SanitizeCrashUrl("file:///etc/passwd") == "")
+    expect(SanitizeCrashUrl(" https://x.org/bugs ") == "https://x.org/bugs")
+    expect(MetainfoVersion("<component/>") == "")
+}
+
+fn isVerdict(verdict CrashVerdict, wanted i32) bool {
+    match verdict {
+        Show: wanted == 0
+        Repeated: wanted == 1
+        Suppress: wanted == 2
+    }
+}
+
+test "crash notifications are rate limited" {
+    var limiter = NewCrashRateLimiter(600, 3, 60, 5)
+    expect(isVerdict(limiter.Check("a", 1000), 0))
+    expect(isVerdict(limiter.Check("a", 1010), 0))
+    expect(isVerdict(limiter.Check("a", 1020), 1))
+    expect(isVerdict(limiter.Check("a", 1030), 2))
+    expect(isVerdict(limiter.Check("a", 1700), 0))
+    var burst = NewDefaultCrashRateLimiter()
+    var index = 0
+    while index < 5 {
+        const unsigned = u64.From(index) else {
+            fail("index")
+        }
+        const app = "app" + texts.FormatUnsigned(unsigned, 10)
+        expect(isVerdict(burst.Check(app, 2000), 0))
+        index += 1
+    }
+    expect(isVerdict(burst.Check("app9", 2001), 2))
+    expect(isVerdict(burst.Check("app9", 2100), 0))
+}
+
+fn optionIs(found Option<String>, wanted String) bool {
+    match found {
+        Some(value): {
+            return value == wanted
+        }
+        None: {
+            return false
+        }
+    }
+}
+
+fn optionNone(found Option<String>) bool {
+    match found {
+        Some(_): {
+            return false
+        }
+        None: {
+            return true
+        }
+    }
+}
+
+fn makeCrashDirectory(path String) void {
+    fs.CreateDirectory(path) else {
+        fail("cannot create " + path)
+    }
+}
+
+test "package databases name the owner version" {
+    const root = crashDirectory("pkgdb")
+    const dpkg = system.BuildFilename2(root, "dpkg")
+    makeCrashDirectory(dpkg)
+    makeCrashDirectory(system.BuildFilename2(dpkg, "info"))
+    writeCrashFile(
+        system.BuildFilename3(dpkg, "info", "other.list"),
+        "/usr/bin/other\n"
+    )
+    writeCrashFile(
+        system.BuildFilename3(dpkg, "info", "crashy:amd64.list"),
+        "/.\n/usr/bin\n/usr/bin/crashy\n"
+    )
+    writeCrashFile(
+        system.BuildFilename2(dpkg, "status"),
+        "Package: other\nStatus: install ok installed\nVersion: 1.0\n\n" +
+        "Package: crashy\nStatus: install ok installed\n" +
+        "Architecture: amd64\nVersion: 2.3-1\n"
+    )
+    const pacman = system.BuildFilename2(root, "pacman")
+    makeCrashDirectory(pacman)
+    makeCrashDirectory(system.BuildFilename2(pacman, "crashy-4.5-2"))
+    writeCrashFile(
+        system.BuildFilename3(pacman, "crashy-4.5-2", "files"),
+        "%FILES%\nusr/\nusr/bin/crashy\n"
+    )
+    writeCrashFile(
+        system.BuildFilename3(pacman, "crashy-4.5-2", "desc"),
+        "%NAME%\ncrashy\n\n%VERSION%\n4.5-2\n"
+    )
+    expect(optionIs(DpkgPackageVersion(dpkg, "/usr/bin/crashy"), "2.3-1"))
+    expect(optionNone(DpkgPackageVersion(dpkg, "/usr/bin/missing")))
+    expect(
+        optionNone(
+            DpkgPackageVersion(
+                system.BuildFilename2(root, "none"),
+                "/usr/bin/crashy"
+            )
+        )
+    )
+    expect(optionIs(PacmanPackageVersion(pacman, "/usr/bin/crashy"), "4.5-2"))
+    expect(optionNone(PacmanPackageVersion(pacman, "/usr/bin/other")))
+    cleanCrash(root)
+}

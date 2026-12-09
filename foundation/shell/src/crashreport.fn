@@ -1,0 +1,1190 @@
+package shell
+
+import keyfile
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sinty.system
+import sit.glib
+import std.bytes
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+// Where a crash report came from.
+enum CrashSourceKind {
+    // The Singularity crash handler named in core_pattern.
+    Handler
+    // systemd-coredump, read through coredumpctl.
+    Coredumpctl
+    // The app launcher, which saw its child die from a signal.
+    Launcher
+}
+
+// Returns the configuration name of a crash source.
+fn CrashSourceKindId(kind CrashSourceKind) String {
+    match kind {
+        Handler: "handler"
+        Coredumpctl: "coredumpctl"
+        Launcher: "launcher"
+    }
+}
+
+// Reads a crash source from its configuration name, ignoring case and
+// surrounding white space.
+fn CrashSourceKindFromId(id String) Option<CrashSourceKind> {
+    const name = glib.Utf8Strdown(texts.Trim(id), -1)
+    if name == "handler" return .Some(.Handler)
+    if name == "coredumpctl" return .Some(.Coredumpctl)
+    if name == "launcher" return .Some(.Launcher)
+    .None
+}
+
+fn crashGroup() String {
+    "Crash"
+}
+
+// One crash of one process, as shown to the person and copied into a bug
+// report.
+struct CrashReport implements col.Cloner<CrashReport> {
+    // Which source saw the crash.
+    Source CrashSourceKind
+    // Process id of the program that crashed.
+    Pid i32
+    // User id the program ran as.
+    Uid i32
+    // The signal that ended it.
+    SignalNumber i32
+    // When it crashed, in Unix seconds.
+    Timestamp i64
+    // Path of the program.
+    Executable String
+    // Its command line.
+    CommandLine String
+    // The app id, when the program is an app.
+    AppId String
+    // The desktop entry of the app.
+    DesktopFile String
+    // Where the core dump is, when one was kept.
+    CorePath String
+    // The backtrace, trimmed.
+    Backtrace String
+    // The debugger that wrote the backtrace.
+    BacktraceTool String
+    // The name of the app for people.
+    AppName String
+    // The version of the app.
+    AppVersion String
+    // Where to report bugs in the app.
+    BugUrl String
+    // The operating system that ran it.
+    OsName String
+    // The kernel release that ran it.
+    Kernel String
+    // Where the report is stored.
+    ReportPath String
+    // Whether the person has already seen the report.
+    Seen bool
+
+    // Returns a copy.
+    fn Clone(self) CrashReport {
+        CrashReport {
+            Source = self.Source
+            Pid = self.Pid
+            Uid = self.Uid
+            SignalNumber = self.SignalNumber
+            Timestamp = self.Timestamp
+            Executable = self.Executable + ""
+            CommandLine = self.CommandLine + ""
+            AppId = self.AppId + ""
+            DesktopFile = self.DesktopFile + ""
+            CorePath = self.CorePath + ""
+            Backtrace = self.Backtrace + ""
+            BacktraceTool = self.BacktraceTool + ""
+            AppName = self.AppName + ""
+            AppVersion = self.AppVersion + ""
+            BugUrl = self.BugUrl + ""
+            OsName = self.OsName + ""
+            Kernel = self.Kernel + ""
+            ReportPath = self.ReportPath + ""
+            Seen = self.Seen
+        }
+    }
+
+    // Identifies the crash by process id and executable name.
+    fn Key(self) String {
+        format.I32(self.Pid) + ":" + glib.PathGetBasename(self.Executable)
+    }
+
+    // Names the crashed program for people.
+    fn DisplayName(self) String {
+        if self.AppName != "" return self.AppName + ""
+        if self.AppId != "" return self.AppId + ""
+        if self.Executable != "" return glib.PathGetBasename(self.Executable)
+        ""
+    }
+
+    // Records in the report file that the person has seen the crash,
+    // with the backtrace collected since.
+    fn MarkSeen(&self) bool {
+        if self.ReportPath == "" return false
+        const flags = keyfile.Flags {
+            KeepComments = true
+            KeepTranslations = false
+        }
+        const opened = keyfile.Open(self.ReportPath, flags) else {
+            return false
+        }
+        var file = opened
+        if !self.writeSeen(&file) return false
+        fs.WriteTextAtomic(self.ReportPath, file.Text(), 268435456) else {
+            return false
+        }
+        self.Seen = true
+        true
+    }
+
+    fn writeSeen(self, &file keyfile.KeyFile) bool {
+        file.SetString(crashGroup(), "Seen", "true") else {
+            return false
+        }
+        if self.Backtrace != "" {
+            file.SetString(
+                crashGroup(),
+                "Backtrace",
+                CrashEscapeBlock(self.Backtrace)
+            ) else {
+                return false
+            }
+            file.SetString(
+                crashGroup(),
+                "BacktraceTool",
+                self.BacktraceTool
+            ) else {
+                return false
+            }
+        }
+        if self.CorePath == "" {
+            file.RemoveKey(crashGroup(), "Core") else {
+                return false
+            }
+        }
+        true
+    }
+
+    // Writes the crash time in the local time zone, or nothing when the
+    // time is unknown.
+    fn FormatTime(self) String {
+        if self.Timestamp <= 0 return ""
+        var moment = glib.LocalTimeAt(self.Timestamp)
+        moment.UnixSeconds = self.Timestamp
+        glib.FormatLocalTime(moment, "%Y-%m-%d %H:%M:%S")
+    }
+
+    // Writes the report as plain text for a bug tracker.
+    fn ToText(self) String {
+        var out = "Crash Report\n"
+        var pid = ""
+        if self.Pid > 0 {
+            pid = format.I32(self.Pid)
+        }
+        out += reportLine("App", self.DisplayName())
+        out += reportLine("App ID", self.AppId)
+        out += reportLine("Version", self.AppVersion)
+        out += reportLine("Executable", self.Executable)
+        out += reportLine("Command Line", self.CommandLine)
+        out += reportLine("Process ID", pid)
+        out += reportLine("Signal", CrashSignalLabel(self.SignalNumber))
+        out += reportLine("Time", self.FormatTime())
+        out += reportLine("Operating System", self.OsName)
+        out += reportLine("Kernel", self.Kernel)
+        out += reportLine("Collected By", CrashSourceLabel(self.Source))
+        out += "\nBacktrace"
+        if self.BacktraceTool != "" {
+            out += " (" + self.BacktraceTool + ")"
+        }
+        out += "\n"
+        if self.Backtrace != "" {
+            out += texts.Trim(self.Backtrace)
+        } else {
+            out += "Not available"
+        }
+        out + "\n"
+    }
+}
+
+fn reportLine(label String, value String) String {
+    if value == "" return ""
+    label + ": " + value + "\n"
+}
+
+// Returns an empty report from the app launcher.
+fn NewCrashReport() CrashReport {
+    CrashReport {
+        Source = .Launcher
+        Pid = 0
+        Uid = -1
+        SignalNumber = 0
+        Timestamp = 0
+        Executable = ""
+        CommandLine = ""
+        AppId = ""
+        DesktopFile = ""
+        CorePath = ""
+        Backtrace = ""
+        BacktraceTool = ""
+        AppName = ""
+        AppVersion = ""
+        BugUrl = ""
+        OsName = ""
+        Kernel = ""
+        ReportPath = ""
+        Seen = false
+    }
+}
+
+fn readCrashString(file keyfile.KeyFile, key String) String {
+    if !file.HasKey(crashGroup(), key) return ""
+    const value = file.String(crashGroup(), key) else {
+        return ""
+    }
+    texts.Trim(value)
+}
+
+fn readCrashInt(file keyfile.KeyFile, key String, fallback i32) i32 {
+    const value = readCrashString(file, key)
+    if value == "" return fallback
+    match numeric.TryParseInt64(value) {
+        Some(parsed): {
+            return lowWord(parsed)
+        }
+        None: {
+            return fallback
+        }
+    }
+}
+
+fn readCrashTime(file keyfile.KeyFile) i64 {
+    const value = readCrashString(file, "Time")
+    if value == "" return 0
+    const parsed = match numeric.TryParseDouble(value) {
+        Some(got): got
+        None: {
+            return 0
+        }
+    }
+    numeric.Int64(parsed)
+}
+
+// Reads a crash report written by the crash handler. A report without a
+// process id or an executable is not a report.
+fn CrashReportFromKeyfileData(data String, path String) Option<CrashReport> {
+    const file = keyfile.Parse(data, keyfile.NoFlags()) else {
+        return .None
+    }
+    if !file.HasGroup(crashGroup()) return .None
+    var report = NewCrashReport()
+    report.ReportPath = path + ""
+    match CrashSourceKindFromId(readCrashString(file, "Source")) {
+        Some(kind): {
+            report.Source = kind
+        }
+        None: {
+            report.Source = .Handler
+        }
+    }
+    report.Pid = readCrashInt(file, "Pid", 0)
+    report.Uid = readCrashInt(file, "Uid", -1)
+    report.SignalNumber = readCrashInt(file, "Signal", 0)
+    report.Timestamp = readCrashTime(file)
+    report.Executable = readCrashString(file, "Executable")
+    report.CommandLine = readCrashString(file, "CommandLine")
+    report.DesktopFile = readCrashString(file, "DesktopFile")
+    report.AppId = readCrashString(file, "AppId")
+    if report.AppId == "" && report.DesktopFile != "" {
+        report.AppId = CrashAppIdFromDesktopPath(report.DesktopFile)
+    }
+    report.CorePath = coreBesideReport(readCrashString(file, "Core"), path)
+    report.Backtrace = CrashUnescapeBlock(readCrashString(file, "Backtrace"))
+    report.BacktraceTool = readCrashString(file, "BacktraceTool")
+    report.Seen = readCrashString(file, "Seen") == "true"
+    if report.Pid <= 0 || report.Executable == "" return .None
+    .Some(report)
+}
+
+fn coreBesideReport(core String, path String) String {
+    if core == "" || glib.PathIsAbsolute(core) || path == "" return core + ""
+    system.BuildFilename2(glib.PathGetDirname(path), core)
+}
+
+// Reads a crash report file.
+fn CrashReportFromFile(path String) Option<CrashReport> {
+    const data = fs.ReadTextSync(path, 268435456) else {
+        return .None
+    }
+    CrashReportFromKeyfileData(data, path)
+}
+
+// Escapes a multi-line block so it fits on one key file line.
+fn CrashEscapeBlock(value String) String {
+    texts.Replace(texts.Replace(value, "\\", "\\\\"), "\n", "\\n")
+}
+
+// Reverses CrashEscapeBlock.
+fn CrashUnescapeBlock(value String) String {
+    const size = text.ByteLen(value)
+    var out = ""
+    var escaped = false
+    var start u64 = 0
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if escaped {
+            escaped = false
+            start = index
+            if code == 110 {
+                out += "\n"
+                start = index + 1
+            }
+            index += 1
+            continue
+        }
+        if code == 92 {
+            out += texts.Slice(value, start, index)
+            escaped = true
+            start = index + 1
+        }
+        index += 1
+    }
+    out + texts.Slice(value, start, size)
+}
+
+// Turns a desktop file path into an app id.
+fn CrashAppIdFromDesktopPath(path String) String {
+    const name = glib.PathGetBasename(path)
+    if text.EndsWith(name, ".desktop") {
+        return texts.Slice(name, 0, text.ByteLen(name) - 8)
+    }
+    name
+}
+
+// Names who collected a crash report.
+fn CrashSourceLabel(kind CrashSourceKind) String {
+    match kind {
+        Handler: "Singularity crash handler"
+        Coredumpctl: "systemd-coredump"
+        Launcher: "App launcher"
+    }
+}
+
+fn crashSignalIndex(number i32) i32 {
+    const numbers = texts.Split("4,5,6,7,8,11,31", 44)
+    const wanted = format.I32(number)
+    var index = 0
+    while index < numbers.Len() {
+        if numbers.At(index) == wanted return index
+        index += 1
+    }
+    - 1
+}
+
+// Returns the short name of a signal, such as SIGSEGV.
+fn CrashSignalName(number i32) String {
+    const index = crashSignalIndex(number)
+    if index >= 0 {
+        const names = texts.Split("ILL,TRAP,ABRT,BUS,FPE,SEGV,SYS", 44)
+        return "SIG" + names.At(index)
+    }
+    if number > 0 return "SIG" + format.I32(number)
+    ""
+}
+
+// Describes a crash signal in words.
+fn CrashSignalDescription(number i32) String {
+    const index = crashSignalIndex(number)
+    if index < 0 return ""
+    const descriptions = texts.Split(
+        "Illegal instruction|Trace or breakpoint trap|Aborted|Bus error|" +
+        "Arithmetic exception|Segmentation fault|Bad system call",
+        124
+    )
+    descriptions.At(index)
+}
+
+// Names a signal with its description, such as "SIGABRT (Aborted)".
+fn CrashSignalLabel(number i32) String {
+    const name = CrashSignalName(number)
+    const description = CrashSignalDescription(number)
+    if name == "" return ""
+    if description != "" return name + " (" + description + ")"
+    name
+}
+
+// Reports whether a signal means the program crashed.
+fn IsCrashSignal(number i32) bool {
+    CrashSignalDescription(number) != ""
+}
+
+fn isBacktraceNoise(line String) bool {
+    text.StartsWith(line, "[New LWP") ||
+        text.StartsWith(line, "[Thread debugging") ||
+        text.StartsWith(line, "Using host libthread_db") ||
+        text.StartsWith(line, "warning: Can't open file") ||
+        text.StartsWith(line, "Downloading")
+}
+
+// Returns how many backtrace lines are kept unless told otherwise.
+fn DefaultCrashBacktraceLines() i32 {
+    400
+}
+
+// Drops the debugger chatter from a backtrace and keeps at most
+// maxLines lines.
+fn TrimCrashBacktrace(value String, maxLines i32) String {
+    var body = value + ""
+    match text.Find(body, "\nThread ") {
+        Some(threads): {
+            if text.Contains(body, "Core was generated") {
+                body = texts.Slice(body, threads + 1, text.ByteLen(body))
+            }
+        }
+        None: {}
+    }
+    const lines = texts.Split(body, 10)
+    var out = ""
+    var kept = 0
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if isBacktraceNoise(line) continue
+        if kept >= maxLines {
+            out += "...\n"
+            break
+        }
+        out += line + "\n"
+        kept += 1
+    }
+    texts.Trim(out)
+}
+
+// Takes the stack trace out of coredumpctl info output.
+fn ExtractCoredumpctlStack(info String) String {
+    const found = match text.Find(info, "Stack trace of thread") {
+        Some(got): got
+        None: {
+            return ""
+        }
+    }
+    const tail = texts.Slice(info, found, text.ByteLen(info))
+    var block = tail + ""
+    match text.Find(tail, "\n\n\n") {
+        Some(end): {
+            if end > 0 {
+                block = texts.Slice(tail, 0, end)
+            }
+        }
+        None: {}
+    }
+    const lines = texts.Split(texts.Trim(block), 10)
+    var out = ""
+    var index = 0
+    while index < lines.Len() {
+        const clean = texts.Trim(lines.At(index))
+        index += 1
+        if clean == "" continue
+        if out != "" {
+            out += "\n"
+        }
+        if text.StartsWith(clean, "#") {
+            out += "  "
+        }
+        out += clean
+    }
+    out
+}
+
+// The version and bug tracker of an app, from its metainfo.
+struct CrashAppMetadata {
+    // The version of the app.
+    Version String
+    // Where to report bugs in the app.
+    BugUrl String
+}
+
+fn firstRegexGroup(pattern String, subject String) Option<String> {
+    const expression = glib.RegexNew(pattern, 0, 0) else {
+        return .None
+    }
+    const found = expression.Match(subject, 0)
+    if !found.Matches() return .None
+    found.Fetch(1)
+}
+
+// Returns the version of the first release in a metainfo file.
+fn MetainfoVersion(xml String) String {
+    const found = match firstRegexGroup(
+        "<release\\b[^>]*\\bversion=\"([^\"]+)\"",
+        xml
+    ) {
+        Some(got): got
+        None: {
+            return ""
+        }
+    }
+    texts.Trim(found)
+}
+
+// Returns the bug tracker link of a metainfo file, when it is a web link.
+fn MetainfoBugUrl(xml String) String {
+    const found = match firstRegexGroup(
+        "<url\\b[^>]*\\btype=\"bugtracker\"[^>]*>\\s*([^<\\s]+)\\s*</url>",
+        xml
+    ) {
+        Some(got): got
+        None: {
+            return ""
+        }
+    }
+    SanitizeCrashUrl(found)
+}
+
+// Keeps a link only when it is a plain http or https address.
+fn SanitizeCrashUrl(url String) String {
+    const value = texts.Replace(texts.Trim(url), "&amp;", "&")
+    const lower = glib.Utf8Strdown(value, -1)
+    if !text.StartsWith(lower, "https://") &&
+        !text.StartsWith(lower, "http://") {
+        return ""
+    }
+    if text.Contains(value, " ") || text.Contains(value, "\n") return ""
+    value
+}
+
+// What to do with a new crash notification.
+enum CrashVerdict {
+    // Show the notification.
+    Show
+    // Show it, saying the app keeps crashing.
+    Repeated
+    // Stay quiet.
+    Suppress
+}
+
+struct crashStamp implements col.Cloner<crashStamp> {
+    app String
+    time i64
+
+    // Returns a copy.
+    fn Clone(self) crashStamp {
+        crashStamp { app = self.app + "" time = self.time }
+    }
+}
+
+// Limits crash notifications per app and overall, so a crash loop does
+// not flood the screen.
+struct CrashRateLimiter {
+    // How far back crashes of one app count.
+    WindowSeconds i32
+    // How many crashes of one app are reported in that window.
+    MaxPerApp i32
+    // How far back crashes of all apps count.
+    GlobalWindowSeconds i32
+    // How many crashes are reported in that window overall.
+    MaxGlobal i32
+    perApp col.Vec<crashStamp>
+    global col.Vec<crashStamp>
+
+    // Decides about a crash of app at now, in seconds.
+    fn Check(&self, app String, now i64) CrashVerdict {
+        const globalSince = now - i64.From(self.GlobalWindowSeconds)
+        const appSince = now - i64.From(self.WindowSeconds)
+        pruneStamps(&self.global, "", globalSince)
+        pruneStamps(&self.perApp, app, appSince)
+        const count = countStamps(self.perApp, app)
+        if self.global.Len() >= self.MaxGlobal return .Suppress
+        if count >= self.MaxPerApp return .Suppress
+        self.perApp.Push(crashStamp { app = app + "" time = now })
+        self.global.Push(crashStamp { app = "" time = now })
+        if count + 1 == self.MaxPerApp return .Repeated
+        .Show
+    }
+}
+
+fn firstStamp(list col.Vec<crashStamp>, app String) i32 {
+    var index = 0
+    while index < list.Len() {
+        if col.At(list, index).app == app return index
+        index += 1
+    }
+    - 1
+}
+
+fn pruneStamps(&list col.Vec<crashStamp>, app String, cutoff i64) void {
+    while true {
+        const index = firstStamp(list, app)
+        if index < 0 return
+        if col.At(list, index).time > cutoff return
+        discard list.RemoveAt(index)
+    }
+}
+
+fn countStamps(list col.Vec<crashStamp>, app String) i32 {
+    var count = 0
+    var index = 0
+    while index < list.Len() {
+        if col.At(list, index).app == app {
+            count += 1
+        }
+        index += 1
+    }
+    count
+}
+
+// Returns a limiter allowing maxPerApp notifications per app in
+// windowSeconds and maxGlobal overall in globalWindowSeconds.
+fn NewCrashRateLimiter(
+    windowSeconds i32,
+    maxPerApp i32,
+    globalWindowSeconds i32,
+    maxGlobal i32
+) CrashRateLimiter {
+    CrashRateLimiter {
+        WindowSeconds = windowSeconds
+        MaxPerApp = maxPerApp
+        GlobalWindowSeconds = globalWindowSeconds
+        MaxGlobal = maxGlobal
+        perApp = col.NewVec<crashStamp>()
+        global = col.NewVec<crashStamp>()
+    }
+}
+
+// Returns the limiter with the default limits: three crashes of one app in
+// ten minutes, five crashes in a minute overall.
+fn NewDefaultCrashRateLimiter() CrashRateLimiter {
+    NewCrashRateLimiter(600, 3, 60, 5)
+}
+
+fn crashSourceRank(kind CrashSourceKind) i32 {
+    match kind {
+        Handler: 0
+        Coredumpctl: 1
+        Launcher: 2
+    }
+}
+
+// The crash sources to use, in order, at most one of each kind.
+struct CrashSources {
+    // How many sources are chosen.
+    Count i32
+    // The chosen sources, the first Count in order.
+    Kinds [3]CrashSourceKind
+
+    // Returns the source at index.
+    fn At(self, index i32) CrashSourceKind {
+        const at = usize.From(index) else {
+            return .Launcher
+        }
+        self.Kinds[at]
+    }
+
+    // Reports whether kind is among the sources.
+    fn Has(self, kind CrashSourceKind) bool {
+        var index = 0
+        while index < self.Count {
+            if crashSourceRank(self.At(index)) == crashSourceRank(kind) {
+                return true
+            }
+            index += 1
+        }
+        false
+    }
+
+    fn add(&self, kind CrashSourceKind) void {
+        if self.Has(kind) return
+        const at = usize.From(self.Count) else {
+            return
+        }
+        self.Kinds[at] = kind
+        self.Count += 1
+    }
+}
+
+// Chooses the crash sources from the configured list: "auto" takes what is
+// present, "none" takes nothing, otherwise the named kinds in order.
+fn SelectCrashSources(
+    requested String,
+    handlerPresent bool,
+    coredumpctlPresent bool
+) CrashSources {
+    var result = CrashSources {
+        Count = 0
+        Kinds = [.Launcher, .Launcher, .Launcher]
+    }
+    const value = glib.Utf8Strdown(texts.Trim(requested), -1)
+    if value == "" || value == "auto" {
+        if handlerPresent {
+            result.add(.Handler)
+        }
+        if coredumpctlPresent {
+            result.add(.Coredumpctl)
+        }
+        result.add(.Launcher)
+        return result
+    }
+    if value == "none" return result
+    const parts = texts.Split(value, 44)
+    var index = 0
+    while index < parts.Len() {
+        match CrashSourceKindFromId(parts.At(index)) {
+            Some(kind): result.add(kind)
+            None: {}
+        }
+        index += 1
+    }
+    result
+}
+
+// Reports whether core_pattern pipes crashes to the Singularity handler.
+fn CorePatternUsesHandler(corePattern String) bool {
+    text.StartsWith(corePattern, "|") &&
+        text.Contains(corePattern, "singularity-crash-handler")
+}
+
+// Reports whether core_pattern pipes crashes to systemd-coredump.
+fn CorePatternUsesCoredump(corePattern String) bool {
+    text.StartsWith(corePattern, "|") &&
+        text.Contains(corePattern, "systemd-coredump")
+}
+
+fn isCompressionSuffix(part String) bool {
+    part == "zst" || part == "xz" || part == "lz4"
+}
+
+fn joinParts(parts texts.List, count i32) String {
+    var out = ""
+    var index = 0
+    while index < count {
+        if index > 0 {
+            out += "."
+        }
+        out += parts.At(index)
+        index += 1
+    }
+    out
+}
+
+struct coredumpFields {
+    usec i64
+    pid i64
+    owner i64
+}
+
+fn coredumpNameFields(parts texts.List, n i32) Option<coredumpFields> {
+    const usec = match numeric.TryParseInt64(parts.At(n - 1)) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    const pid = match numeric.TryParseInt64(parts.At(n - 2)) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    if text.ByteLen(parts.At(n - 3)) != 32 return .None
+    const owner = match numeric.TryParseInt64(parts.At(n - 4)) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    .Some(coredumpFields { usec = usec pid = pid owner = owner })
+}
+
+// Reads a crash from the name of a systemd-coredump file, such as
+// core.app.1000.<boot id>.4242.1790000000123456.zst. Crashes not newer
+// than sinceUsec or of another user than uid (when uid is not negative)
+// are skipped.
+fn ParseCoredumpName(name String, uid i32, sinceUsec i64) Option<CrashReport> {
+    if !text.StartsWith(name, "core.") return .None
+    const parts = texts.Split(texts.Slice(name, 5, text.ByteLen(name)), 46)
+    var n = parts.Len()
+    if n > 0 && isCompressionSuffix(parts.At(n - 1)) {
+        n -= 1
+    }
+    if n < 5 return .None
+    const fields = match coredumpNameFields(parts, n) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    if fields.usec <= sinceUsec || fields.pid <= 0 return .None
+    if uid >= 0 && fields.owner != i64.From(uid) return .None
+    var report = NewCrashReport()
+    report.Source = .Coredumpctl
+    report.Timestamp = fields.usec / 1000000
+    report.Pid = lowWord(fields.pid)
+    report.Uid = lowWord(fields.owner)
+    report.Executable = unescapeComm(joinParts(parts, n - 4))
+    .Some(report)
+}
+
+fn hexDigitValue(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    if code >= 65 && code <= 70 return code - 55
+    16
+}
+
+fn isHexEscape(comm String, index u64) bool {
+    const size = text.ByteLen(comm)
+    if texts.ByteAt(comm, index) != 92 || index + 3 >= size return false
+    texts.ByteAt(comm, index + 1) == 120 &&
+        hexDigitValue(texts.ByteAt(comm, index + 2)) < 16 &&
+        hexDigitValue(texts.ByteAt(comm, index + 3)) < 16
+}
+
+fn unescapeComm(comm String) String {
+    if !text.Contains(comm, "\\x") return comm + ""
+    const size = text.ByteLen(comm)
+    const made = bytes.NewBuilder(size) else {
+        return comm + ""
+    }
+    var out = made
+    var index u64 = 0
+    while index < size {
+        var code = texts.ByteAt(comm, index)
+        if isHexEscape(comm, index) {
+            code = hexDigitValue(texts.ByteAt(comm, index + 2)) * 16 +
+                hexDigitValue(texts.ByteAt(comm, index + 3))
+            index += 3
+        }
+        index += 1
+        if code == 0 break
+        out.WriteByte(code) else {
+            return comm + ""
+        }
+    }
+    const finished = out.Finish() else {
+        return comm + ""
+    }
+    const written = finished.Text() else {
+        return comm + ""
+    }
+    written
+}
+
+// Finds the stack trace of process pid in systemd-coredump journal
+// messages, the newest first.
+fn CoredumpStackFromJournal(messages texts.List, pid i32) String {
+    const head = "Process " + format.I32(pid) + " ("
+    var index = messages.Len() - 1
+    while index >= 0 {
+        if text.StartsWith(messages.At(index), head) {
+            return ExtractCoredumpctlStack(messages.At(index))
+        }
+        index -= 1
+    }
+    ""
+}
+
+fn jsonInt(&object tree.Object, key String) Option<i64> {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            return .Some(sjson.IntOf(value))
+        }
+        None: {
+            return .None
+        }
+    }
+}
+
+fn jsonText(&object tree.Object, key String) Option<String> {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            match sjson.TextOf(value) {
+                Some(written): {
+                    return .Some(written)
+                }
+                None: {
+                    return .Some("")
+                }
+            }
+        }
+        None: {
+            return .None
+        }
+    }
+}
+
+fn intOr(value Option<i64>, fallback i64) i64 {
+    match value {
+        Some(found): {
+            return found
+        }
+        None: {
+            return fallback
+        }
+    }
+}
+
+fn textOr(value Option<String>, fallback String) String {
+    match value {
+        Some(found): {
+            return found + ""
+        }
+        None: {
+            return fallback + ""
+        }
+    }
+}
+
+fn coredumpctlEntry(
+    &object tree.Object,
+    uid i32,
+    sinceUsec i64
+) Option<CrashReport> {
+    const time = intOr(jsonInt(&object, "time"), 0)
+    if time <= sinceUsec return .None
+    const owner = jsonInt(&object, "uid")
+    match owner {
+        Some(found): {
+            if uid >= 0 && found != i64.From(uid) return .None
+        }
+        None: {}
+    }
+    var report = NewCrashReport()
+    report.Source = .Coredumpctl
+    report.Timestamp = time / 1000000
+    report.Pid = lowWord(intOr(jsonInt(&object, "pid"), 0))
+    report.Uid = lowWord(intOr(owner, -1))
+    report.SignalNumber = lowWord(intOr(jsonInt(&object, "sig"), 0))
+    report.Executable = textOr(jsonText(&object, "exe"), "")
+    const state = jsonText(&object, "corefile")
+    if textOr(state, "") == "present" {
+        report.CorePath = "coredumpctl:" + format.I32(report.Pid)
+    }
+    if report.Pid > 0 && report.Executable != "" return .Some(report)
+    .None
+}
+
+// Reads the crashes listed by coredumpctl --json=short, skipping those not
+// newer than sinceUsec or of another user than uid (when uid is not
+// negative).
+fn ParseCoredumpctlJson(
+    json String,
+    uid i32,
+    sinceUsec i64
+) col.Vec<CrashReport> {
+    var result = col.NewVec<CrashReport>()
+    const parsed = tree.Parse(json) else {
+        return result
+    }
+    match parsed {
+        Array(items): {
+            var entries = items
+            while true {
+                const next = entries.PopFront()
+                match next {
+                    Some(entry): {
+                        addCoredumpctlEntry(&result, $entry, uid, sinceUsec)
+                    }
+                    None: {
+                        return result
+                    }
+                }
+            }
+        }
+        _: {}
+    }
+    result
+}
+
+fn addCoredumpctlEntry(
+    &result col.Vec<CrashReport>,
+    $entry tree.Value,
+    uid i32,
+    sinceUsec i64
+) void {
+    match entry {
+        Object(members): {
+            var object = members
+            match coredumpctlEntry(&object, uid, sinceUsec) {
+                Some(report): result.Push($report)
+                None: {}
+            }
+        }
+        _: {}
+    }
+}
+
+fn readSmallText(path String) Option<String> {
+    const data = fs.ReadTextSync(path, 268435456) else {
+        return .None
+    }
+    .Some(data)
+}
+
+fn dpkgOwner(root String, path String) Option<String> {
+    const info = system.BuildFilename2(root, "info")
+    const names = system.DirectoryNames(info)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.EndsWith(name, ".list") continue
+        const listed = match readSmallText(system.BuildFilename2(info, name)) {
+            Some(got): got
+            None: {
+                continue
+            }
+        }
+        if !texts.Split(listed, 10).Contains(path) continue
+        const owner = texts.Slice(name, 0, text.ByteLen(name) - 5)
+        match text.Find(owner, ":") {
+            Some(colon): {
+                if colon > 0 return .Some(texts.Slice(owner, 0, colon))
+            }
+            None: {}
+        }
+        return .Some(owner)
+    }
+    .None
+}
+
+struct dpkgStanza {
+    name String
+    version String
+    hasPackage bool
+    hasVersion bool
+    installed bool
+}
+
+fn readDpkgStanza(block String) dpkgStanza {
+    var stanza = dpkgStanza {
+        name = ""
+        version = ""
+        hasPackage = false
+        hasVersion = false
+        installed = false
+    }
+    const lines = texts.Split(block, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const size = text.ByteLen(line)
+        if text.StartsWith(line, "Package: ") {
+            stanza.name = texts.Trim(texts.Slice(line, 9, size))
+            stanza.hasPackage = true
+            continue
+        }
+        if text.StartsWith(line, "Version: ") {
+            stanza.version = texts.Trim(texts.Slice(line, 9, size))
+            stanza.hasVersion = true
+            continue
+        }
+        if text.StartsWith(line, "Status: ") {
+            stanza.installed = text.EndsWith(line, " installed")
+        }
+    }
+    stanza
+}
+
+fn splitBlocks(value String) texts.List {
+    var blocks = texts.NewList()
+    var rest = value + ""
+    while true {
+        const found = match text.Find(rest, "\n\n") {
+            Some(got): got
+            None: {
+                blocks.Append($rest)
+                return blocks
+            }
+        }
+        blocks.Append(texts.Slice(rest, 0, found))
+        rest = texts.Slice(rest, found + 2, text.ByteLen(rest))
+    }
+    blocks
+}
+
+// Returns the version of the dpkg package that installed path, from the
+// dpkg database at root.
+fn DpkgPackageVersion(root String, path String) Option<String> {
+    const owner = match dpkgOwner(root, path) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    const status = match readSmallText(system.BuildFilename2(root, "status")) {
+        Some(got): got
+        None: {
+            return .None
+        }
+    }
+    const blocks = splitBlocks(status)
+    var index = 0
+    while index < blocks.Len() {
+        const stanza = readDpkgStanza(blocks.At(index))
+        index += 1
+        if stanza.hasPackage && stanza.name == owner && stanza.installed &&
+            stanza.hasVersion {
+            return .Some(stanza.version + "")
+        }
+    }
+    .None
+}
+
+fn pacmanVersionIn(desc String) Option<String> {
+    const lines = texts.Split(desc, 10)
+    var index = 0
+    while index + 1 < lines.Len() {
+        if lines.At(index) == "%VERSION%" {
+            return .Some(texts.Trim(lines.At(index + 1)))
+        }
+        index += 1
+    }
+    .None
+}
+
+// Returns the version of the pacman package that installed path, from the
+// local pacman database.
+fn PacmanPackageVersion(localDb String, path String) Option<String> {
+    var relative = path + ""
+    if text.StartsWith(path, "/") {
+        relative = texts.Slice(path, 1, text.ByteLen(path))
+    }
+    const names = system.DirectoryNames(localDb)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const files = match readSmallText(
+            system.BuildFilename3(localDb, name, "files")
+        ) {
+            Some(got): got
+            None: {
+                continue
+            }
+        }
+        if !texts.Split(files, 10).Contains(relative) continue
+        const desc = match readSmallText(
+            system.BuildFilename3(localDb, name, "desc")
+        ) {
+            Some(got): got
+            None: {
+                return .None
+            }
+        }
+        return pacmanVersionIn(desc)
+    }
+    .None
+}

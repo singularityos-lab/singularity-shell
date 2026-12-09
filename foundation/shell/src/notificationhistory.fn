@@ -1,0 +1,549 @@
+package shell
+
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.system
+import sit.glib
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+// A notification as the shell shows it and keeps it in the history.
+struct Notification implements col.Cloner<Notification> {
+    // The identifier the notification server gave it.
+    Id u32
+    // The name of the app that sent it.
+    AppName String
+    // The title.
+    Summary String
+    // The text.
+    Body String
+    // Parts of the body hidden in the history, such as one-time codes.
+    Secrets col.Vec<String>
+    // The icon name or file.
+    Icon String
+    // The actions, as identifier and label pairs.
+    Actions col.Vec<String>
+    // When it arrived, in microseconds since the epoch.
+    Timestamp i64
+    // The key that groups the app's notifications.
+    AppKey String
+    // The desktop entry of the app.
+    DesktopEntry String
+    // Whether it arrived without sound or banner.
+    Silenced bool
+    // Whether it waits for the next summary.
+    Held bool
+    // Why it arrived quietly.
+    QuietReason String
+    // The conversation it belongs to.
+    Thread String
+    // Whether it breaks through quiet times.
+    TimeSensitive bool
+    // Whether it came back from the history file.
+    Restored bool
+    // What the lock screen shows of it.
+    LockScreen String
+    // How it groups with others.
+    Grouping String
+    // The hint shown in the reply field.
+    ReplyPlaceholder String
+    // The label of the reply button.
+    ReplySubmit String
+
+    // Returns the body with every secret replaced by dots, one per
+    // character that is not a space or a dash.
+    fn MaskedBody(self) String {
+        var masked = self.Body + ""
+        var index = 0
+        while index < self.Secrets.Len() {
+            const secret = col.TextAt(self.Secrets, index)
+            if secret != "" {
+                masked = texts.Replace(masked, secret, dotsFor(secret))
+            }
+            index += 1
+        }
+        masked
+    }
+
+    // Reports whether it offers a reply field; never once restored.
+    fn HasInlineReply(self) bool {
+        if self.Restored return false
+        var index = 0
+        while index + 1 < self.Actions.Len() {
+            if col.TextAt(self.Actions, index) == "inline-reply" return true
+            index += 2
+        }
+        false
+    }
+
+    // Returns the key of the group it is shown in.
+    fn GroupKey(self) String {
+        if self.Grouping == NotificationGroupOff() {
+            return "single:" + texts.FormatUnsigned(u64.From(self.Id), 10)
+        }
+        if self.AppKey != "" return self.AppKey + ""
+        self.AppName + ""
+    }
+
+    // Returns a copy of the notification.
+    fn Clone(self) Notification {
+        Notification {
+            Id = self.Id
+            AppName = self.AppName + ""
+            Summary = self.Summary + ""
+            Body = self.Body + ""
+            Secrets = cloneTexts(self.Secrets)
+            Icon = self.Icon + ""
+            Actions = cloneTexts(self.Actions)
+            Timestamp = self.Timestamp
+            AppKey = self.AppKey + ""
+            DesktopEntry = self.DesktopEntry + ""
+            Silenced = self.Silenced
+            Held = self.Held
+            QuietReason = self.QuietReason + ""
+            Thread = self.Thread + ""
+            TimeSensitive = self.TimeSensitive
+            Restored = self.Restored
+            LockScreen = self.LockScreen + ""
+            Grouping = self.Grouping + ""
+            ReplyPlaceholder = self.ReplyPlaceholder + ""
+            ReplySubmit = self.ReplySubmit + ""
+        }
+    }
+}
+
+fn dotsFor(secret String) String {
+    const kept = texts.Replace(texts.Replace(secret, " ", ""), "-", "")
+    var dots = ""
+    var index u64 = 0
+    while index < text.ByteLen(kept) {
+        dots += "•"
+        index += 1
+    }
+    dots
+}
+
+// Returns a notification that arrived now.
+fn NewNotification(
+    id u32,
+    appName String,
+    summary String,
+    body String,
+    icon String,
+    $actions col.Vec<String>
+) Notification {
+    NewNotificationWithTime(
+        id,
+        appName,
+        summary,
+        body,
+        icon,
+        $actions,
+        glib.GetRealTime()
+    )
+}
+
+// Returns a notification that arrived at a time, in microseconds since
+// the epoch.
+fn NewNotificationWithTime(
+    id u32,
+    appName String,
+    summary String,
+    body String,
+    icon String,
+    $actions col.Vec<String>,
+    timestamp i64
+) Notification {
+    Notification {
+        Id = id
+        AppName = appName + ""
+        Summary = summary + ""
+        Body = body + ""
+        Secrets = col.NewVec<String>()
+        Icon = icon + ""
+        Actions = $actions
+        Timestamp = timestamp
+        AppKey = ""
+        DesktopEntry = ""
+        Silenced = false
+        Held = false
+        QuietReason = ""
+        Thread = ""
+        TimeSensitive = false
+        Restored = false
+        LockScreen = NotificationLockHideContent()
+        Grouping = NotificationGroupByApp()
+        ReplyPlaceholder = ""
+        ReplySubmit = ""
+    }
+}
+
+// The most notifications a history keeps unless told otherwise.
+fn NotificationHistoryDefaultLimit() i32 {
+    200
+}
+
+// Returns where the notification history is kept.
+fn NotificationHistoryDefaultPath() String {
+    glib.GetUserStateDir() + "/singularity/notifications/history.json"
+}
+
+// Keeps the notifications newer than retentionDays before nowUs, at most
+// limit of them in their order; zero or less turns either bound off.
+fn PruneNotifications(
+    items col.Vec<Notification>,
+    retentionDays i32,
+    nowUs i64,
+    limit i32
+) col.Vec<Notification> {
+    var kept = col.NewVec<Notification>()
+    var cutoff i64 = -9223372036854775807 - 1
+    if retentionDays > 0 {
+        cutoff = nowUs - i64.From(retentionDays) * 86400 * 1000000
+    }
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        if item.Timestamp < cutoff continue
+        if limit > 0 && kept.Len() >= limit break
+        kept.Push($item)
+    }
+    kept
+}
+
+// Writes the notifications as the compact JSON the history file holds,
+// with bodies masked.
+fn SerializeNotifications(items col.Vec<Notification>, nextId u32) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("version")
+    writer.AddIntValue(1)
+    writer.SetMemberName("next-id")
+    writer.AddIntValue(i64.From(nextId))
+    writer.SetMemberName("notifications")
+    writer.BeginArray()
+    var index = 0
+    while index < items.Len() {
+        writeNotification(&writer, col.At(items, index))
+        index += 1
+    }
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn writeNotification(&writer sjson.Writer, item Notification) void {
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddIntValue(i64.From(item.Id))
+    writeHistoryText(&writer, "app-name", item.AppName)
+    writeHistoryText(&writer, "app-key", item.AppKey)
+    writeHistoryText(&writer, "desktop-entry", item.DesktopEntry)
+    writeHistoryText(&writer, "summary", item.Summary)
+    writeHistoryText(&writer, "body", item.MaskedBody())
+    writeHistoryText(&writer, "icon", item.Icon)
+    writer.SetMemberName("timestamp")
+    writer.AddIntValue(item.Timestamp)
+    writeHistoryFlag(&writer, "silenced", item.Silenced)
+    writeHistoryFlag(&writer, "held", item.Held)
+    writeHistoryText(&writer, "quiet-reason", item.QuietReason)
+    writeHistoryText(&writer, "thread", item.Thread)
+    writeHistoryFlag(&writer, "time-sensitive", item.TimeSensitive)
+    writeHistoryText(&writer, "lock-screen", item.LockScreen)
+    writeHistoryText(&writer, "grouping", item.Grouping)
+    writer.EndObject()
+}
+
+fn writeHistoryText(&writer sjson.Writer, key String, value String) void {
+    writer.SetMemberName(key)
+    writer.AddStringValue(value)
+}
+
+fn writeHistoryFlag(&writer sjson.Writer, key String, value bool) void {
+    writer.SetMemberName(key)
+    writer.AddBooleanValue(value)
+}
+
+fn historyMemberText(
+    &object tree.Object,
+    key String,
+    fallback String
+) String {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            const content = sjson.TextOf(value)
+            match content {
+                Some(written): {
+                    return written
+                }
+                None: {
+                    return fallback + ""
+                }
+            }
+        }
+        None: {
+            return fallback + ""
+        }
+    }
+}
+
+fn historyMemberFlag(&object tree.Object, key String) bool {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            return sjson.BoolOf(value)
+        }
+        None: {
+            return false
+        }
+    }
+}
+
+fn historyMemberInt(&object tree.Object, key String) Option<i64> {
+    const found = object.Take(key)
+    match found {
+        Some(value): {
+            return .Some(sjson.IntOf(value))
+        }
+        None: {
+            return .None
+        }
+    }
+}
+
+fn historyWord(value i64) u32 {
+    var low = value % 4294967296
+    if low < 0 {
+        low += 4294967296
+    }
+    const word = u32.From(low) else {
+        return 0
+    }
+    word
+}
+
+fn isJsonBlank(data String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(data) {
+        const code = texts.ByteAt(data, index)
+        if code != 32 && code != 9 && code != 10 && code != 13 return false
+        index += 1
+    }
+    true
+}
+
+fn parseHistory(data String, warn bool) Option<own tree.Object> {
+    if isJsonBlank(data) return .None
+    const parsed = tree.Parse(data) else error {
+        if warn {
+            warning(
+                "notification history: unreadable file: " +
+                sjson.ErrorText(data, error)
+            )
+        }
+        return .None
+    }
+    match parsed {
+        Object(members): {
+            return .Some(members)
+        }
+        _: {
+            return .None
+        }
+    }
+}
+
+// Reads the notifications of a history file, marked as restored.
+// Entries without an id or a timestamp are skipped.
+fn DeserializeNotifications(data String) col.Vec<Notification> {
+    var list = col.NewVec<Notification>()
+    const root = parseHistory(data, true)
+    match root {
+        Some(members): {
+            var object = members
+            const found = object.Take("notifications")
+            match found {
+                Some(value): {
+                    match value {
+                        Array(items): {
+                            var entries = items
+                            var running = true
+                            while running {
+                                const next = entries.PopFront()
+                                match next {
+                                    Some(entry): {
+                                        addHistoryEntry(&list, $entry)
+                                    }
+                                    None: {
+                                        running = false
+                                    }
+                                }
+                            }
+                        }
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    list
+}
+
+
+fn addHistoryEntry(&list col.Vec<Notification>, $entry tree.Value) void {
+    match entry {
+        Object(members): {
+            var object = members
+            const id = historyMemberInt(&object, "id")
+            const timestamp = historyMemberInt(&object, "timestamp")
+            match id {
+                Some(idValue): {
+                    match timestamp {
+                        Some(time): {
+                            list.Push(restoredFrom(&object, idValue, time))
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        _: {}
+    }
+}
+
+fn restoredFrom(
+    &object tree.Object,
+    id i64,
+    timestamp i64
+) Notification {
+    var item = NewNotificationWithTime(
+        historyWord(id),
+        historyMemberText(&object, "app-name", ""),
+        historyMemberText(&object, "summary", ""),
+        historyMemberText(&object, "body", ""),
+        historyMemberText(&object, "icon", ""),
+        col.NewVec<String>(),
+        timestamp
+    )
+    item.AppKey = historyMemberText(&object, "app-key", "")
+    item.DesktopEntry = historyMemberText(&object, "desktop-entry", "")
+    item.Silenced = historyMemberFlag(&object, "silenced")
+    item.TimeSensitive = historyMemberFlag(&object, "time-sensitive")
+    item.Held = historyMemberFlag(&object, "held")
+    item.QuietReason = historyMemberText(&object, "quiet-reason", "")
+    item.Thread = historyMemberText(&object, "thread", "")
+    item.LockScreen = historyMemberText(
+        &object,
+        "lock-screen",
+        NotificationLockHideContent()
+    )
+    item.Grouping = historyMemberText(
+        &object,
+        "grouping",
+        NotificationGroupByApp()
+    )
+    item.Restored = true
+    item
+}
+
+// Reads the next notification identifier a history file keeps; 0 when
+// it has none.
+fn ReadNotificationNextId(data String) u32 {
+    const root = parseHistory(data, false)
+    match root {
+        Some(members): {
+            var object = members
+            const found = historyMemberInt(&object, "next-id")
+            match found {
+                Some(value): {
+                    return historyWord(value)
+                }
+                None: {
+                    return 0
+                }
+            }
+        }
+        None: {
+            return 0
+        }
+    }
+}
+
+// The file that keeps the notifications across restarts.
+struct NotificationHistoryFile {
+    path String
+    writer system.DurableFile
+
+    // Returns the file.
+    fn Path(self) String {
+        self.path + ""
+    }
+
+    // Returns the folder that keeps the icons of the notifications.
+    fn IconDir(self) String {
+        glib.PathGetDirname(self.path) + "/icons"
+    }
+
+    // Reads the next notification identifier; 0 when the file cannot be
+    // read.
+    fn LoadNextId(self) u32 {
+        const data = fs.ReadTextSync(self.path, 268435456) else {
+            return 0
+        }
+        ReadNotificationNextId(data)
+    }
+
+    // Reads the notifications; none when the file cannot be read.
+    fn Load(self) col.Vec<Notification> {
+        const data = fs.ReadTextSync(self.path, 268435456) else {
+            return col.NewVec<Notification>()
+        }
+        DeserializeNotifications(data)
+    }
+
+    // Saves the notifications in the background.
+    fn Save(self, items col.Vec<Notification>, nextId u32) void {
+        self.writer.Write(SerializeNotifications(items, nextId))
+    }
+
+    // Waits until the last save has reached the disk.
+    fn Flush(self) void {
+        self.writer.Flush()
+    }
+
+    // Removes the icons no kept notification uses.
+    fn ClearIcons(self, keep col.Vec<Notification>) void {
+        var used = texts.NewList()
+        var index = 0
+        while index < keep.Len() {
+            const item = col.At(keep, index)
+            used.Append(item.Icon + "")
+            index += 1
+        }
+        const directory = self.IconDir()
+        const names = system.DirectoryNames(directory)
+        var position = 0
+        while position < names.Len() {
+            const full = directory + "/" + names.At(position)
+            if !used.Contains(full) {
+                discard glib.Remove(full)
+            }
+            position += 1
+        }
+    }
+}
+
+// Returns the history kept in a file.
+fn NewNotificationHistoryFile(path String) NotificationHistoryFile {
+    NotificationHistoryFile {
+        path = path + ""
+        writer = system.NewPrivateDurableFile(path)
+    }
+}

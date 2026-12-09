@@ -1,0 +1,266 @@
+package shell
+
+import sinty.collections as col
+import sinty.numeric as numeric
+import std.text
+import texts
+
+// One way to encode a screen recording with GStreamer.
+struct EncoderPlan implements col.Cloner<EncoderPlan> {
+    // The encoder element.
+    Encoder String
+    // The caps, encoder, and parser part of the pipeline.
+    VideoChain String
+    // The muxer element.
+    Muxer String
+    // The file extension of the result.
+    Extension String
+    // Whether the encoder runs on the GPU.
+    Hardware bool
+
+    // Returns the elements the plan needs, the muxer last; caps are
+    // skipped.
+    fn RequiredElements(self) texts.List {
+        var names = texts.NewList()
+        const parts = texts.Split(self.VideoChain, 33)
+        var index = 0
+        while index < parts.Len() {
+            const words = texts.Split(texts.Trim(parts.At(index)), 32)
+            const element = words.At(0)
+            if element != "" && !text.Contains(element, "/") {
+                names.Append(element + "")
+            }
+            index += 1
+        }
+        names.Append(self.Muxer + "")
+        names
+    }
+
+    // Returns the muxer part of the pipeline description.
+    fn MuxerDescription(self) String {
+        if self.Muxer == "mp4mux" return "mp4mux faststart=true name=mux"
+        self.Muxer + " name=mux"
+    }
+
+    // Returns a copy of the plan.
+    fn Clone(self) EncoderPlan {
+        encoderPlan(
+            self.Encoder + "",
+            self.VideoChain + "",
+            self.Muxer + "",
+            self.Extension + "",
+            self.Hardware
+        )
+    }
+}
+
+fn encoderPlan(
+    encoder String,
+    videoChain String,
+    muxer String,
+    extension String,
+    hardware bool
+) EncoderPlan {
+    EncoderPlan {
+        Encoder = encoder + ""
+        VideoChain = videoChain + ""
+        Muxer = muxer + ""
+        Extension = extension + ""
+        Hardware = hardware
+    }
+}
+
+// Returns the elements every recording needs.
+fn RecorderBaseElements() texts.List {
+    var names = texts.NewList()
+    names.Append("pipewiresrc")
+    names.Append("queue")
+    names.Append("videoconvert")
+    names.Append("videocrop")
+    names.Append("videoscale")
+    names.Append("videorate")
+    names.Append("capsfilter")
+    names.Append("filesink")
+    names
+}
+
+// Returns the elements a recording with sound needs.
+fn RecorderAudioElements() texts.List {
+    var names = texts.NewList()
+    names.Append("pipewiresrc")
+    names.Append("audioconvert")
+    names.Append("audioresample")
+    names.Append("opusenc")
+    names
+}
+
+// Returns every encoder plan, the preferred first.
+fn EncoderCandidates() [6]EncoderPlan {
+    [
+        encoderPlan(
+            "vah264lpenc",
+            "video/x-raw,format=NV12 ! vah264lpenc ! h264parse",
+            "mp4mux",
+            "mp4",
+            true
+        ),
+        encoderPlan(
+            "vah264enc",
+            "video/x-raw,format=NV12 ! vah264enc ! h264parse",
+            "mp4mux",
+            "mp4",
+            true
+        ),
+        encoderPlan(
+            "vaapih264enc",
+            "video/x-raw,format=NV12 ! vaapih264enc ! h264parse",
+            "mp4mux",
+            "mp4",
+            true
+        ),
+        encoderPlan(
+            "x264enc",
+            "video/x-raw,format=I420 ! x264enc speed-preset=veryfast " +
+            "tune=zerolatency ! h264parse",
+            "mp4mux",
+            "mp4",
+            false
+        ),
+        encoderPlan(
+            "openh264enc",
+            "video/x-raw,format=I420 ! openh264enc ! h264parse",
+            "mp4mux",
+            "mp4",
+            false
+        ),
+        encoderPlan(
+            "vp8enc",
+            "video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=8",
+            "webmmux",
+            "webm",
+            false
+        )
+    ]
+}
+
+// Returns the plans whose elements are all available, the preferred
+// first; a non-empty only keeps just that encoder.
+fn UsableEncoderPlans(
+    available fn(String) bool,
+    only Option<String>
+) col.Vec<EncoderPlan> {
+    var forced = ""
+    match only {
+        Some(value): {
+            forced = value + ""
+        }
+        None: {}
+    }
+    const candidates = EncoderCandidates()
+    var plans = col.NewVec<EncoderPlan>()
+    var index usize = 0
+    while index < 6 {
+        const plan = candidates[index].Clone()
+        index += 1
+        if forced != "" && plan.Encoder != forced continue
+        const names = plan.RequiredElements()
+        var usable = true
+        var at = 0
+        while usable && at < names.Len() {
+            usable = available(names.At(at))
+            at += 1
+        }
+        if usable {
+            plans.Push(plan.Clone())
+        }
+    }
+    plans
+}
+
+// Returns the names that are not available, in order.
+fn MissingElements(available fn(String) bool, names texts.List) texts.List {
+    var absent = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        if !available(name) {
+            absent.Append(name + "")
+        }
+        index += 1
+    }
+    absent
+}
+
+// Pixels to cut from each edge of a captured frame.
+struct CropBox {
+    // Pixels cut on the left.
+    Left i32
+    // Pixels cut on the top.
+    Top i32
+    // Pixels cut on the right.
+    Right i32
+    // Pixels cut on the bottom.
+    Bottom i32
+
+    // Returns the width left of a frame frameWidth wide.
+    fn Width(self, frameWidth i32) i32 {
+        frameWidth - self.Left - self.Right
+    }
+
+    // Returns the height left of a frame frameHeight tall.
+    fn Height(self, frameHeight i32) i32 {
+        frameHeight - self.Top - self.Bottom
+    }
+}
+
+fn clampInt(value i32, low i32, high i32) i32 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+// Turns a region in logical pixels into the crop of a frame of
+// frameWidth by frameHeight buffer pixels; both sizes left are even.
+fn ComputeCrop(
+    frameWidth i32,
+    frameHeight i32,
+    logicalWidth i32,
+    logicalHeight i32,
+    x i32,
+    y i32,
+    w i32,
+    h i32
+) CropBox {
+    var box = CropBox { Left = 0 Top = 0 Right = 0 Bottom = 0 }
+    if w > 0 && h > 0 && logicalWidth > 0 && logicalHeight > 0 {
+        const sx = f64.From(frameWidth) / f64.From(logicalWidth)
+        const sy = f64.From(frameHeight) / f64.From(logicalHeight)
+        const left = f64.From(x) * sx
+        const top = f64.From(y) * sy
+        const right = f64.From(x + w) * sx
+        const bottom = f64.From(y + h) * sy
+        const x1 = clampInt(numeric.FloorInt(left), 0, frameWidth)
+        const y1 = clampInt(numeric.FloorInt(top), 0, frameHeight)
+        const x2 = clampInt(numeric.CeilInt(right), x1, frameWidth)
+        const y2 = clampInt(numeric.CeilInt(bottom), y1, frameHeight)
+        box.Left = x1
+        box.Top = y1
+        box.Right = frameWidth - x2
+        box.Bottom = frameHeight - y2
+    }
+    if box.Width(frameWidth) % 2 != 0 {
+        box.Right += 1
+    }
+    if box.Height(frameHeight) % 2 != 0 {
+        box.Bottom += 1
+    }
+    if box.Width(frameWidth) < 2 || box.Height(frameHeight) < 2 {
+        box = CropBox {
+            Left = 0
+            Top = 0
+            Right = frameWidth % 2
+            Bottom = frameHeight % 2
+        }
+    }
+    box
+}
