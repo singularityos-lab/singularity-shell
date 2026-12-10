@@ -1,0 +1,508 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import std.bytes
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+fn clipboardTextMime() String {
+    "text/plain;charset=utf-8"
+}
+
+// How many entries that are not pinned the history keeps by default.
+fn ClipboardDefaultLimit() i32 {
+    50
+}
+
+// Something that was copied: text or an image.
+struct ClipboardEntry implements col.Cloner<ClipboardEntry> {
+    // Tells the entry apart from the others.
+    Id u32
+    // The type, such as text/plain;charset=utf-8 or image/png.
+    Mime String
+    // The copied bytes.
+    Data own bytes.Bytes
+    // The SHA-256 of the bytes, in hexadecimal.
+    Digest String
+    // Tells whether the entry is kept whatever the limit.
+    Pinned bool
+    // When it was copied, in microseconds.
+    Timestamp i64
+
+    // Returns a copy.
+    fn Clone(self) ClipboardEntry {
+        ClipboardEntry {
+            Id = self.Id
+            Mime = self.Mime + ""
+            Data = copyBytes(self.Data)
+            Digest = self.Digest + ""
+            Pinned = self.Pinned
+            Timestamp = self.Timestamp
+        }
+    }
+
+    // Tells whether the entry is an image.
+    fn IsImage(self) bool {
+        text.StartsWith(self.Mime, "image/")
+    }
+
+    // Returns the text, up to the first zero byte and made valid UTF-8;
+    // images give an empty text.
+    fn Text(self) String {
+        if self.IsImage() return ""
+        texts.MadeValid(untilZero(self.Data))
+    }
+
+    // Returns the first three lines that are not blank, joined with spaces
+    // and cut to a number of characters.
+    fn Preview(self, maxChars i32) String {
+        const cleaned = texts.Replace(
+            texts.Replace(texts.Trim(self.Text()), "\r", ""),
+            "\t",
+            " "
+        )
+        const lines = texts.Split(cleaned, 10)
+        var first = ""
+        var shown = 0
+        var index = 0
+        while index < lines.Len() && shown < 3 {
+            const line = texts.Trim(lines.At(index))
+            index += 1
+            if line == "" continue
+            if first == "" {
+                first = line + ""
+            } else {
+                first = first + " " + line
+            }
+            shown += 1
+        }
+        cutChars(first, maxChars)
+    }
+
+    // Tells whether the entry matches a search, ignoring case.
+    fn Matches(self, query String) bool {
+        const wanted = glib.Utf8Strdown(texts.Trim(query), -1)
+        if wanted == "" return true
+        if self.IsImage() {
+            return text.Contains("image", wanted) ||
+                text.Contains(self.Mime, wanted)
+        }
+        text.Contains(glib.Utf8Strdown(self.Text(), -1), wanted)
+    }
+}
+
+fn copyBytes(data bytes.Bytes) own bytes.Bytes {
+    const copied = data.Copy() else {
+        return bytes.FromText("")
+    }
+    copied
+}
+
+fn bytesLength(data bytes.Bytes) u64 {
+    const length = data.Len() else {
+        return 0
+    }
+    length
+}
+
+fn untilZero(data bytes.Bytes) own bytes.Bytes {
+    const length = bytesLength(data)
+    var index u64 = 0
+    while index < length {
+        const value = data.At(index) else {
+            break
+        }
+        if value == 0 break
+        index += 1
+    }
+    if index == length return copyBytes(data)
+    const head = data.Slice(0, index) else {
+        return bytes.FromText("")
+    }
+    head
+}
+
+fn cutChars(value String, maxChars i32) String {
+    var count = 0
+    var offset u64 = 0
+    const size = text.ByteLen(value)
+    while offset < size {
+        if count == maxChars {
+            const head = text.Slice(value, 0, offset) else {
+                return value + ""
+            }
+            return head + "…"
+        }
+        const rune = texts.RuneAt(value, offset)
+        if rune.Width == 0 break
+        offset += rune.Width
+        count += 1
+    }
+    value + ""
+}
+
+fn digestOf(data bytes.Bytes) String {
+    const digest = glib.ComputeChecksum(.Sha256, data) else {
+        return ""
+    }
+    digest
+}
+
+fn newClipboardEntry(
+    id u32,
+    mime String,
+    $data own bytes.Bytes,
+    timestamp i64
+) ClipboardEntry {
+    const digest = digestOf(data)
+    ClipboardEntry {
+        Id = id
+        Mime = mime + ""
+        Data = data
+        Digest = digest
+        Pinned = false
+        Timestamp = timestamp
+    }
+}
+
+// Tells whether a clipboard type holds text.
+fn IsTextMime(mime String) bool {
+    text.StartsWith(mime, "text/") || mime == "UTF8_STRING" ||
+        mime == "STRING" || mime == "TEXT"
+}
+
+// The clipboard history: newest first, pinned entries kept beyond the
+// limit, the same content kept once.
+struct ClipboardModel {
+    // The entries, newest first.
+    Entries col.Vec<ClipboardEntry>
+    // How many entries that are not pinned are kept.
+    Limit i32
+    // Fires whenever the entries change.
+    Changed sinty.Signal
+    nextId u32
+
+    fn takeId(&self) u32 {
+        const id = self.nextId
+        self.nextId += 1
+        id
+    }
+
+    fn indexOf(self, id u32) i32 {
+        var index = 0
+        while index < self.Entries.Len() {
+            if col.At(self.Entries, index).Id == id return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Adds what was copied; returns the id of its entry, or nothing when
+    // it is empty, blank text or neither text nor an image. Content already
+    // in the history moves to the top with the new time.
+    fn Add(
+        &self,
+        mime String,
+        $data own bytes.Bytes,
+        timestamp i64
+    ) Option<u32> {
+        if bytesLength(data) == 0 return .None
+        const textual = IsTextMime(mime)
+        if !textual && !text.StartsWith(mime, "image/") return .None
+        var kind = mime + ""
+        if textual {
+            kind = clipboardTextMime()
+        }
+        const entry = newClipboardEntry(self.takeId(), kind, $data, timestamp)
+        if textual && texts.Trim(entry.Text()) == "" return .None
+        var index = 0
+        while index < self.Entries.Len() {
+            if col.At(self.Entries, index).Digest == entry.Digest {
+                var found = self.Entries.RemoveAt(index)
+                found.Timestamp = timestamp
+                const id = found.Id
+                self.Entries.Insert(0, $found)
+                self.Changed.Emit()
+                return .Some(id)
+            }
+            index += 1
+        }
+        const id = entry.Id
+        self.Entries.Insert(0, $entry)
+        self.trim()
+        self.Changed.Emit()
+        .Some(id)
+    }
+
+    fn trim(&self) void {
+        var unpinned = 0
+        var index = 0
+        while index < self.Entries.Len() {
+            if col.At(self.Entries, index).Pinned {
+                index += 1
+                continue
+            }
+            unpinned += 1
+            if unpinned > self.Limit {
+                discard self.Entries.RemoveAt(index)
+                continue
+            }
+            index += 1
+        }
+    }
+
+    // Returns a copy of the entry with an id.
+    fn Find(self, id u32) Option<ClipboardEntry> {
+        const index = self.indexOf(id)
+        if index < 0 return .None
+        .Some(col.At(self.Entries, index))
+    }
+
+    // Pins or unpins an entry.
+    fn SetPinned(&self, id u32, pinned bool) void {
+        const index = self.indexOf(id)
+        if index < 0 return
+        var entry = self.Entries.Take(index)
+        if entry.Pinned == pinned {
+            self.Entries.Put(index, $entry)
+            return
+        }
+        entry.Pinned = pinned
+        self.Entries.Put(index, $entry)
+        self.trim()
+        self.Changed.Emit()
+    }
+
+    // Removes an entry.
+    fn Remove(&self, id u32) void {
+        const index = self.indexOf(id)
+        if index < 0 return
+        discard self.Entries.RemoveAt(index)
+        self.Changed.Emit()
+    }
+
+    // Removes every entry, or every entry that is not pinned.
+    fn Clear(&self, keepPinned bool) void {
+        var kept = col.NewVec<ClipboardEntry>()
+        if keepPinned {
+            var index = 0
+            while index < self.Entries.Len() {
+                const entry = col.At(self.Entries, index)
+                if entry.Pinned {
+                    kept.Push($entry)
+                }
+                index += 1
+            }
+        }
+        self.Entries = kept
+        self.Changed.Emit()
+    }
+
+    // Lists the entries matching a search, pinned ones first.
+    fn Ordered(self, query String) col.Vec<ClipboardEntry> {
+        var pinned = col.NewVec<ClipboardEntry>()
+        var rest = col.NewVec<ClipboardEntry>()
+        var index = 0
+        while index < self.Entries.Len() {
+            const entry = col.At(self.Entries, index)
+            index += 1
+            if !entry.Matches(query) continue
+            if entry.Pinned {
+                pinned.Push($entry)
+            } else {
+                rest.Push($entry)
+            }
+        }
+        index = 0
+        while index < rest.Len() {
+            pinned.Push(col.At(rest, index))
+            index += 1
+        }
+        pinned
+    }
+
+    // Writes the pinned entries as JSON; images go to files named by
+    // their digest in a folder.
+    fn PinnedToJson(self, imageFolder String) String {
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("version")
+        writer.AddIntValue(1)
+        writer.SetMemberName("pinned")
+        writer.BeginArray()
+        var index = 0
+        while index < self.Entries.Len() {
+            const entry = col.At(self.Entries, index)
+            index += 1
+            if !entry.Pinned continue
+            writer.BeginObject()
+            writer.SetMemberName("mime")
+            writer.AddStringValue(entry.Mime)
+            writer.SetMemberName("timestamp")
+            writer.AddIntValue(entry.Timestamp)
+            if entry.IsImage() {
+                const name = entry.Digest + ".img"
+                if !writeBytes(imageFolder + "/" + name, entry.Data) {
+                    warning("clipboard: could not keep pinned image: " + name)
+                }
+                writer.SetMemberName("file")
+                writer.AddStringValue(name)
+            } else {
+                writer.SetMemberName("text")
+                writer.AddStringValue(entry.Text())
+            }
+            writer.EndObject()
+        }
+        writer.EndArray()
+        writer.EndObject()
+        writer.Text()
+    }
+
+    // Reads pinned entries written by PinnedToJson. An entry whose content
+    // is already in the history pins that entry instead.
+    fn LoadPinned(&self, json String, imageFolder String) void {
+        const parsed = tree.Parse(json) else error {
+            warning(
+                "clipboard: unreadable pinned items: " +
+                sjson.ErrorText(json, error)
+            )
+            return
+        }
+        var object = match parsed {
+            Object(members): members
+            _: { return }
+        }
+        const found = object.Take("pinned")
+        var items = match found {
+            Some(value): match value {
+                Array(list): list
+                _: { return }
+            }
+            None: { return }
+        }
+        var loaded = col.NewVec<ClipboardEntry>()
+        while true {
+            const next = items.PopFront()
+            match next {
+                Some(item): self.readPinned(&loaded, $item, imageFolder)
+                None: { break }
+            }
+        }
+        var index = 0
+        while index < loaded.Len() {
+            const entry = col.At(loaded, index)
+            index += 1
+            var duplicate = false
+            var at = 0
+            while at < self.Entries.Len() {
+                if col.At(self.Entries, at).Digest == entry.Digest {
+                    var same = self.Entries.Take(at)
+                    same.Pinned = true
+                    self.Entries.Put(at, $same)
+                    duplicate = true
+                }
+                at += 1
+            }
+            if !duplicate {
+                self.Entries.Push($entry)
+            }
+        }
+        self.Changed.Emit()
+    }
+
+    fn readPinned(
+        &self,
+        &loaded col.Vec<ClipboardEntry>,
+        $item tree.Value,
+        imageFolder String
+    ) void {
+        var object = match item {
+            Object(members): members
+            _: { return }
+        }
+        const mime = clipboardMemberText(&object, "mime", clipboardTextMime())
+        const timestamp = memberInt(&object, "timestamp")
+        var data = bytes.FromText("")
+        var hasText = false
+        const written = memberOption(&object, "text")
+        match written {
+            Some(content): {
+                data = bytes.FromText(content)
+                hasText = true
+            }
+            None: {}
+        }
+        if !hasText {
+            const file = clipboardMemberText(&object, "file", "")
+            if file != "" {
+                const path = imageFolder + "/" + glib.PathGetBasename(file)
+                const read = fs.ReadBytesSync(path, 268435456) else {
+                    return
+                }
+                data = read
+            }
+        }
+        if bytesLength(data) == 0 return
+        var entry = newClipboardEntry(self.takeId(), mime, $data, timestamp)
+        entry.Pinned = true
+        loaded.Push($entry)
+    }
+}
+
+// Makes an empty clipboard history with the default limit.
+fn NewClipboardModel() ClipboardModel {
+    ClipboardModel {
+        Entries = col.NewVec<ClipboardEntry>()
+        Limit = ClipboardDefaultLimit()
+        Changed = sinty.NewSignal()
+        nextId = 1
+    }
+}
+
+fn clipboardMemberText(
+    &object tree.Object,
+    key String,
+    fallback String
+) String {
+    const found = object.Take(key)
+    match found {
+        Some(value): match sjson.TextOf(value) {
+            Some(written): written
+            None: fallback + ""
+        }
+        None: fallback + ""
+    }
+}
+
+fn memberOption(&object tree.Object, key String) Option<String> {
+    const found = object.Take(key)
+    match found {
+        Some(value): sjson.TextOf(value)
+        None: .None
+    }
+}
+
+fn memberInt(&object tree.Object, key String) i64 {
+    const found = object.Take(key)
+    match found {
+        Some(value): sjson.IntOf(value)
+        None: 0
+    }
+}
+
+fn writeBytes(path String, data bytes.Bytes) bool {
+    glib.FileSetContents(
+        path,
+        data,
+        glib.FileSetContentsFlagsConsistent(),
+        420
+    ) else {
+        return false
+    }
+    true
+}

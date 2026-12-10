@@ -1,0 +1,1550 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sit.glib
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+extern c fn markupNewContext(
+    parser *const MarkupParser,
+    flags u32,
+    data *void,
+    destroy *void
+) *void as g_markup_parse_context_new
+
+extern c fn markupParse(
+    context *void,
+    source *const u8,
+    length isize,
+    error **void
+) i32 as g_markup_parse_context_parse
+
+extern c fn markupEndParse(
+    context *void,
+    error **void
+) i32 as g_markup_parse_context_end_parse
+
+extern c fn markupFreeContext(context *void) void as g_markup_parse_context_free
+
+extern c fn markupStringNew(initial *const u8) *void as g_string_new
+
+extern c fn markupStringAppend(
+    target *void,
+    value *const u8
+) *void as g_string_append
+
+extern c fn markupStringAppendLength(
+    target *void,
+    value *const u8,
+    length isize
+) *void as g_string_append_len
+
+extern c fn markupStringFree(target *void, segment i32) *u8 as g_string_free
+
+extern c fn markupErrorFree(error *void) void as g_error_free
+
+// GLib GMarkupParser callback table for XML wallpaper parsing.
+@layout(c)
+struct MarkupParser {
+    // Called on each opening XML element.
+    Start extern c fn(
+        *void,
+        *const u8,
+        **const u8,
+        **const u8,
+        *void,
+        **void
+    ) void
+    // Called on each closing XML element.
+    End extern c fn(*void, *const u8, *void, **void) void
+    // Called on each text node.
+    Text extern c fn(*void, *const u8, usize, *void, **void) void
+    // Optional passthrough callback pointer.
+    Passthrough *void
+    // Optional error callback pointer.
+    Error *void
+}
+
+extern c fn markupOnStart(
+    context *void,
+    element *const u8,
+    names **const u8,
+    values **const u8,
+    data *void,
+    error **void
+) void as singularity_shell_markup_start {
+    discard context
+    discard error
+    const startTag = glib.NewCText(texts.FromCode(28) + "S")
+    const unitSep = glib.NewCText(texts.FromCode(31))
+    const recSep = glib.NewCText(texts.FromCode(30))
+    // SAFETY: GLib passes NUL-ended attribute arrays and the GString.
+    unsafe {
+        discard markupStringAppend(data, startTag.Pointer())
+        discard markupStringAppend(data, element)
+        var index usize = 0
+        while !isNull(*(names + index)) {
+            discard markupStringAppend(data, unitSep.Pointer())
+            discard markupStringAppend(data, *(names + index))
+            discard markupStringAppend(data, recSep.Pointer())
+            discard markupStringAppend(data, *(values + index))
+            index += 1
+        }
+    }
+}
+
+extern c fn markupOnEnd(
+    context *void,
+    element *const u8,
+    data *void,
+    error **void
+) void as singularity_shell_markup_end {
+    discard context
+    discard error
+    const endTag = glib.NewCText(texts.FromCode(28) + "E")
+    // SAFETY: GLib passes the element name and the GString user data.
+    unsafe {
+        discard markupStringAppend(data, endTag.Pointer())
+        discard markupStringAppend(data, element)
+    }
+}
+
+extern c fn markupOnText(
+    context *void,
+    value *const u8,
+    length usize,
+    data *void,
+    error **void
+) void as singularity_shell_markup_text {
+    discard context
+    discard error
+    const textTag = glib.NewCText(texts.FromCode(28) + "T")
+    // SAFETY: GLib passes a text chunk of this length and the GString.
+    unsafe {
+        const signed = isize.From(length) else {
+            return
+        }
+        discard markupStringAppend(data, textTag.Pointer())
+        discard markupStringAppendLength(data, value, signed)
+    }
+}
+
+export c const markupCallbacks MarkupParser as singularity_shell_markup =
+    MarkupParser {
+    Start = markupOnStart
+    End = markupOnEnd
+    Text = markupOnText
+}
+
+// Reads an XML document with GMarkup and returns its events, each started
+// by byte 28 and a letter: S for a start tag with its attributes, E for an
+// end tag, T for text. Attributes follow the name, each after byte 31,
+// with byte 30 between name and value.
+fn markupEvents(contents String) Option<String> {
+    const spelled = glib.NewCText(contents)
+    const length = isize.From(text.ByteLen(contents)) else {
+        return .None
+    }
+    // SAFETY: context and GString are freed here; callbacks only append.
+    unsafe {
+        const events = markupStringNew(cString(""))
+        const context = markupNewContext(
+            addressOf(markupCallbacks),
+            0,
+            events,
+            null<*void>()
+        )
+        var error = null<*void>()
+        const source = spelled.Pointer()
+        var done = markupParse(context, source, length, addressOf(error))
+        if done != 0 {
+            done = markupEndParse(context, addressOf(error))
+        }
+        markupFreeContext(context)
+        const written = markupStringFree(events, 0)
+        if !isNull(error) {
+            markupErrorFree(error)
+        }
+        const result = glib.TextFromFull(written)
+        if done == 0 return .None
+        return .Some(result)
+    }
+}
+
+// How a dynamic wallpaper chooses its image.
+enum DynamicWallpaperKind {
+    // Frames at clock times.
+    Time
+    // Frames at sun elevations.
+    Solar
+    // A light and a dark image.
+    Appearance
+    // A timed cycle read from a background XML file.
+    Cycle
+}
+
+// Returns the manifest word for a kind.
+fn DynamicKindToken(kind DynamicWallpaperKind) String {
+    match kind {
+        Solar: "solar"
+        Appearance: "appearance"
+        Cycle: "cycle"
+        Time: "time"
+    }
+}
+
+// Returns the kind a manifest word names; unknown words mean Time.
+fn DynamicKindFrom(token String) DynamicWallpaperKind {
+    if token == "solar" return .Solar
+    if token == "appearance" return .Appearance
+    if token == "cycle" return .Cycle
+    .Time
+}
+
+fn dynamicKindSame(left DynamicWallpaperKind, right DynamicWallpaperKind) bool {
+    DynamicKindToken(left) == DynamicKindToken(right)
+}
+
+// One image of a dynamic wallpaper and when it shows.
+struct DynamicWallpaperFrame implements col.Cloner<DynamicWallpaperFrame> {
+    // The image path.
+    Image String
+    // Tells whether Elevation is set.
+    HasElevation bool
+    // The sun elevation in degrees.
+    Elevation f64
+    // Tells whether the elevation is reached as the sun rises.
+    Rising bool
+    // The clock time in seconds after midnight, or -1.
+    TimeSeconds i32
+
+    // Returns a copy.
+    fn Clone(self) DynamicWallpaperFrame {
+        DynamicWallpaperFrame {
+            Image = self.Image + ""
+            HasElevation = self.HasElevation
+            Elevation = self.Elevation
+            Rising = self.Rising
+            TimeSeconds = self.TimeSeconds
+        }
+    }
+}
+
+// Makes a frame showing an image, with no time and no elevation.
+fn NewDynamicFrame(image String) DynamicWallpaperFrame {
+    DynamicWallpaperFrame {
+        Image = image + ""
+        HasElevation = false
+        Elevation = 0.0
+        Rising = true
+        TimeSeconds = -1
+    }
+}
+
+// A stretch of time showing one image or blending two.
+struct DynamicWallpaperSegment implements col.Cloner<DynamicWallpaperSegment> {
+    // Seconds from the start of the cycle.
+    Start i64
+    // Length in seconds.
+    Duration i64
+    // The image at the start.
+    From String
+    // The image at the end.
+    To String
+
+    // Returns a copy.
+    fn Clone(self) DynamicWallpaperSegment {
+        DynamicWallpaperSegment {
+            Start = self.Start
+            Duration = self.Duration
+            From = self.From + ""
+            To = self.To + ""
+        }
+    }
+
+    // Tells whether the segment blends two images.
+    fn IsTransition(self) bool {
+        self.From != self.To
+    }
+}
+
+fn newSegment(
+    start i64,
+    duration i64,
+    from String,
+    to String
+) DynamicWallpaperSegment {
+    DynamicWallpaperSegment {
+        Start = start
+        Duration = duration
+        From = from + ""
+        To = to + ""
+    }
+}
+
+// What a dynamic wallpaper shows at one moment.
+struct DynamicWallpaperState {
+    // The image blended from.
+    From String
+    // The image blended to.
+    To String
+    // How far the blend is, from 0 to 1.
+    Progress f64
+    // Seconds until the image changes, or -1.
+    SecondsToChange i64
+
+    // Tells whether two images show blended.
+    fn IsBlend(self) bool {
+        self.From != self.To && self.Progress > 0.0 && self.Progress < 1.0
+    }
+
+    // The image to show when blending is not possible.
+    fn SingleImage(self) String {
+        if self.Progress >= 0.5 return self.To + ""
+        self.From + ""
+    }
+
+    // Returns the state rounded to one of a number of blend steps.
+    fn Quantized(self, steps i32) DynamicWallpaperState {
+        const wait = self.SecondsToChange
+        if self.From == self.To || steps <= 1 {
+            return NewDynamicState(self.From, self.From, 0.0, wait)
+        }
+        const step = numeric.RoundInt(self.Progress * numeric.Real(steps))
+        if step <= 0 return NewDynamicState(self.From, self.From, 0.0, wait)
+        if step >= steps return NewDynamicState(self.To, self.To, 0.0, wait)
+        const part = numeric.Real(step) / numeric.Real(steps)
+        NewDynamicState(self.From, self.To, part, wait)
+    }
+
+    // Names the picture this state shows, to tell when it changed.
+    fn Key(self) String {
+        if !self.IsBlend() return self.SingleImage()
+        self.From + "|" + self.To + "|" + numeric.Fixed(self.Progress, 4)
+    }
+}
+
+// Makes a state, with the progress kept between 0 and 1.
+fn NewDynamicState(
+    from String,
+    to String,
+    progress f64,
+    secondsToChange i64
+) DynamicWallpaperState {
+    DynamicWallpaperState {
+        From = from + ""
+        To = to + ""
+        Progress = numeric.Clamp(progress, 0.0, 1.0)
+        SecondsToChange = secondsToChange
+    }
+}
+
+// The elevation of nautical twilight, in degrees.
+fn SunNautical() f64 {
+    -12.0
+}
+
+fn isLeapYear(year i64) bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn daysFromCivil(year i64, month i64, day i64) i64 {
+    var shifted = year
+    if month <= 2 {
+        shifted -= 1
+    }
+    var era = shifted / 400
+    if shifted < 0 && shifted % 400 != 0 {
+        era -= 1
+    }
+    const yearOfEra = shifted - era * 400
+    var monthIndex = month + 9
+    if month > 2 {
+        monthIndex = month - 3
+    }
+    const dayOfYear = (monthIndex * 153 + 2) / 5 + day - 1
+    const dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 +
+        dayOfYear
+    era * 146097 + dayOfEra - 719468
+}
+
+// A day of the Gregorian calendar.
+struct CivilDate {
+    // Full Gregorian year.
+    Year i64
+    // Month of year in 1..=12.
+    Month i64
+    // Day of month in 1..=31.
+    Day i64
+}
+
+fn civilFromDays(days i64) CivilDate {
+    const shifted = days + 719468
+    var era = shifted / 146097
+    if shifted < 0 && shifted % 146097 != 0 {
+        era -= 1
+    }
+    const dayOfEra = shifted - era * 146097
+    const yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 -
+        dayOfEra / 146096) / 365
+    const dayOfYear = dayOfEra -
+        (yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100)
+    const monthIndex = (dayOfYear * 5 + 2) / 153
+    const day = dayOfYear - (monthIndex * 153 + 2) / 5 + 1
+    var month = monthIndex + 3
+    if monthIndex >= 10 {
+        month = monthIndex - 9
+    }
+    var year = yearOfEra + era * 400
+    if month <= 2 {
+        year += 1
+    }
+    CivilDate { Year = year Month = month Day = day }
+}
+
+fn floorDiv(value i64, divisor i64) i64 {
+    var quotient = value / divisor
+    if value % divisor != 0 && (value < 0) != (divisor < 0) {
+        quotient -= 1
+    }
+    quotient
+}
+
+fn wrapped(value i64, size i64) i64 {
+    ((value % size) + size) % size
+}
+
+// The solar declination and the equation of time of a day.
+struct SunTerms {
+    // Solar declination in radians.
+    Declination f64
+    // Equation of time in minutes.
+    EquationOfTime f64
+}
+
+fn sunTerms(date CivilDate) SunTerms {
+    const dayOfYear = daysFromCivil(date.Year, date.Month, date.Day) -
+        daysFromCivil(date.Year, 1, 1) + 1
+    var days = 365.0
+    if isLeapYear(date.Year) {
+        days = 366.0
+    }
+    const ordinal = i32.From(dayOfYear - 1) else {
+        return SunTerms { Declination = 0.0 EquationOfTime = 0.0 }
+    }
+    const gamma = 2.0 * numeric.Pi() / days * numeric.Real(ordinal)
+    const equation = 229.18 * (0.000075 + 0.001868 * numeric.Cos(gamma) -
+        0.032077 * numeric.Sin(gamma) - 0.014615 * numeric.Cos(2.0 * gamma) -
+        0.040849 * numeric.Sin(2.0 * gamma))
+    const declination = 0.006918 - 0.399912 * numeric.Cos(gamma) +
+        0.070257 * numeric.Sin(gamma) - 0.006758 * numeric.Cos(2.0 * gamma) +
+        0.000907 * numeric.Sin(2.0 * gamma) -
+        0.002697 * numeric.Cos(3.0 * gamma) + 0.00148 * numeric.Sin(3.0 * gamma)
+    SunTerms { Declination = declination EquationOfTime = equation }
+}
+
+fn utcMinutes(unixSeconds i64) f64 {
+    const seconds = i32.From(wrapped(unixSeconds, 86400)) else {
+        return 0.0
+    }
+    numeric.Real(seconds) / 60.0
+}
+
+fn utcDate(unixSeconds i64) CivilDate {
+    civilFromDays(floorDiv(unixSeconds, 86400))
+}
+
+fn radians(degrees f64) f64 {
+    degrees * numeric.Pi() / 180.0
+}
+
+// Returns the sun elevation in degrees at a moment and a place.
+fn SunElevation(unixSeconds i64, latitude f64, longitude f64) f64 {
+    const terms = sunTerms(utcDate(unixSeconds))
+    const trueSolar = utcMinutes(unixSeconds) + terms.EquationOfTime +
+        4.0 * longitude
+    const angle = radians(trueSolar / 4.0 - 180.0)
+    const place = radians(numeric.Clamp(latitude, -89.99, 89.99))
+    const cosZenith = numeric.Sin(place) * numeric.Sin(terms.Declination) +
+        numeric.Cos(place) * numeric.Cos(terms.Declination) * numeric.Cos(angle)
+    90.0 - numeric.Acos(numeric.Clamp(cosZenith, -1.0, 1.0)) * 180.0 /
+        numeric.Pi()
+}
+
+// Tells whether the sun is rising at a moment and a place.
+fn SunRising(unixSeconds i64, latitude f64, longitude f64) bool {
+    discard latitude
+    const terms = sunTerms(utcDate(unixSeconds))
+    const noon = 720.0 - 4.0 * longitude - terms.EquationOfTime
+    const delta = numeric.Mod(utcMinutes(unixSeconds) - noon + 2160.0, 1440.0) -
+        720.0
+    delta < 0.0
+}
+
+// Returns the start of the local day holding a moment.
+fn LocalMidnight(unixSeconds i64) i64 {
+    const local = glib.LocalTimeAt(unixSeconds)
+    const midnight =
+        glib.LocalTimeOf(local.Year, local.Month, local.Day, 0, 0, 0)
+    match midnight {
+        Some(found): found.UnixSeconds
+        None: unixSeconds - i64.From(local.Hour) * 3600 -
+            i64.From(local.Minute) * 60 - i64.From(local.Second)
+    }
+}
+
+fn nextLocalMidnight(midnight i64) i64 {
+    LocalMidnight(midnight + 26 * 3600)
+}
+
+// Returns when, on the local day of a moment, the sun reaches an
+// elevation while rising or setting.
+fn SunTimeForElevation(
+    localDay i64,
+    latitude f64,
+    longitude f64,
+    target f64,
+    rising bool
+) i64 {
+    const midnight = LocalMidnight(localDay)
+    const noonDay = utcDate(midnight + 12 * 3600)
+    const terms = sunTerms(noonDay)
+    const place = radians(numeric.Clamp(latitude, -89.99, 89.99))
+    const cosAngle = (numeric.Sin(radians(target)) -
+        numeric.Sin(place) * numeric.Sin(terms.Declination)) /
+        (numeric.Cos(place) * numeric.Cos(terms.Declination))
+    var angle = 0.0
+    if cosAngle <= -1.0 {
+        angle = 180.0
+    }
+    if cosAngle > -1.0 && cosAngle < 1.0 {
+        angle = numeric.Acos(cosAngle) * 180.0 / numeric.Pi()
+    }
+    const noonUtc = 720.0 - 4.0 * longitude - terms.EquationOfTime
+    var eventUtc = noonUtc + 4.0 * angle
+    if rising {
+        eventUtc = noonUtc - 4.0 * angle
+    }
+    const noonDays = daysFromCivil(noonDay.Year, noonDay.Month, noonDay.Day)
+    const utcMidnight = noonDays * 86400
+    var result = utcMidnight + numeric.Int64(numeric.Round(eventUtc * 60.0))
+    const next = nextLocalMidnight(midnight)
+    if result < midnight {
+        result += next - midnight
+    }
+    if result >= next {
+        result -= next - midnight
+    }
+    result
+}
+
+// The seconds in a day.
+fn DynamicDay() i64 {
+    86400
+}
+
+// The default blend between frames, in seconds.
+fn DynamicDefaultTransition() i32 {
+    2700
+}
+
+// The file name ending of a dynamic wallpaper manifest.
+fn DynamicManifestSuffix() String {
+    ".dynamic.json"
+}
+
+// A wallpaper whose image follows the time of day, the sun, or the light
+// or dark look.
+struct DynamicWallpaper {
+    // The manifest or XML file it was read from.
+    Path String
+    // The name given in the file.
+    Name String
+    // How it chooses its image.
+    Kind DynamicWallpaperKind
+    // The preview image.
+    Preview String
+    // The light image.
+    Light String
+    // The dark image.
+    Dark String
+    // The blend between frames, in seconds.
+    Transition i32
+    // Tells whether CycleStart is set.
+    HasCycleStart bool
+    // When the cycle starts, in seconds since the Unix epoch.
+    CycleStart i64
+    // The frames.
+    Frames col.Vec<DynamicWallpaperFrame>
+    // The timed cycle.
+    Cycle col.Vec<DynamicWallpaperSegment>
+
+    // Returns the name to show.
+    fn DisplayName(self) String {
+        if self.Name != "" return self.Name + ""
+        var name = glib.PathGetBasename(self.Path)
+        const suffix = DynamicManifestSuffix()
+        if HasDynamicManifestName(name) {
+            const kept = text.ByteLen(name) - text.ByteLen(suffix)
+            name = texts.Slice(name, 0, kept)
+        } else {
+            if text.EndsWith(glib.Utf8Strdown(name, -1), ".xml") {
+                name = texts.Slice(name, 0, text.ByteLen(name) - 4)
+            }
+        }
+        texts.Replace(texts.Replace(name, "-", " "), "_", " ")
+    }
+
+    // Returns the image to preview the wallpaper with.
+    fn PreviewImage(self, darkMode bool) String {
+        if self.Preview != "" return self.Preview + ""
+        if dynamicKindSame(self.Kind, .Appearance) {
+            if darkMode && self.Dark != "" return self.Dark + ""
+            if self.Light != "" return self.Light + ""
+            return self.Dark + ""
+        }
+        if self.Frames.Len() > 0 return col.At(self.Frames, 0).Image + ""
+        if self.Cycle.Len() > 0 return col.At(self.Cycle, 0).From + ""
+        if self.Light != "" return self.Light + ""
+        self.Dark + ""
+    }
+
+    // Lists every image the wallpaper uses, once each.
+    fn Images(self) texts.List {
+        var list = texts.NewList()
+        var index = 0
+        while index < self.Frames.Len() {
+            addUnique(&list, col.At(self.Frames, index).Image)
+            index += 1
+        }
+        index = 0
+        while index < self.Cycle.Len() {
+            const segment = col.At(self.Cycle, index)
+            addUnique(&list, segment.From)
+            addUnique(&list, segment.To)
+            index += 1
+        }
+        if self.Light != "" {
+            addUnique(&list, self.Light)
+        }
+        if self.Dark != "" {
+            addUnique(&list, self.Dark)
+        }
+        list
+    }
+
+    // Writes the wallpaper as a manifest, with paths relative to its
+    // folder.
+    fn ToJson(self) String {
+        var writer = sjson.NewWriter(true)
+        writer.BeginObject()
+        writer.SetMemberName("version")
+        writer.AddIntValue(1)
+        if self.Name != "" {
+            writer.SetMemberName("name")
+            writer.AddStringValue(self.Name)
+        }
+        writer.SetMemberName("kind")
+        writer.AddStringValue(DynamicKindToken(self.Kind))
+        var folder = ""
+        if self.Path != "" {
+            folder = glib.PathGetDirname(self.Path)
+        }
+        writeRelative(&writer, "preview", folder, self.Preview)
+        writeRelative(&writer, "light", folder, self.Light)
+        writeRelative(&writer, "dark", folder, self.Dark)
+        if self.Frames.Len() > 0 {
+            writer.SetMemberName("transition")
+            writer.AddIntValue(i64.From(self.Transition))
+            writer.SetMemberName("frames")
+            writer.BeginArray()
+            var index = 0
+            while index < self.Frames.Len() {
+                writeFrame(&writer, folder, col.At(self.Frames, index))
+                index += 1
+            }
+            writer.EndArray()
+        }
+        writer.EndObject()
+        writer.Text() + "\n"
+    }
+
+    // Writes the manifest to a path and remembers it.
+    fn SaveTo(&self, manifestPath String) bool {
+        self.Path = manifestPath + ""
+        fs.WriteTextAtomic(manifestPath, self.ToJson(), 16777216) else {
+            return false
+        }
+        true
+    }
+
+    fn frameOffset(
+        self,
+        frame DynamicWallpaperFrame,
+        index i32,
+        count i32,
+        localNow i64,
+        midnight i64,
+        haveLocation bool,
+        latitude f64,
+        longitude f64
+    ) i64 {
+        var at i64 = -1
+        if dynamicKindSame(self.Kind, .Solar) && haveLocation &&
+            frame.HasElevation {
+            at = SunTimeForElevation(
+                localNow,
+                latitude,
+                longitude,
+                frame.Elevation,
+                frame.Rising
+            ) - midnight
+        }
+        if at < 0 {
+            at = i64.From(frame.TimeSeconds)
+        }
+        if at < 0 {
+            at = DynamicDay() * i64.From(index) /
+                i64.From(numeric.MaxInt(1, count))
+        }
+        wrapped(at, DynamicDay())
+    }
+
+    fn appendScheduleSegment(
+        self,
+        &segments col.Vec<DynamicWallpaperSegment>,
+        frames col.Vec<DynamicWallpaperFrame>,
+        times col.Vec<i64>,
+        index i32
+    ) void {
+        const total = frames.Len()
+        const next = (index + 1) % total
+        var gap = DynamicDay()
+        if total > 1 {
+            const span = int64At(times, next) - int64At(times, index)
+            gap = wrapped(span, DynamicDay())
+        }
+        if gap == 0 && total > 1 return
+        var blend i64 = 0
+        if total > 1 {
+            blend = gap / 2
+            if i64.From(self.Transition) < blend {
+                blend = i64.From(self.Transition)
+            }
+        }
+        const image = col.At(frames, index).Image + ""
+        const nextImage = col.At(frames, next).Image + ""
+        if image == nextImage {
+            blend = 0
+        }
+        const start = int64At(times, index)
+        if gap - blend > 0 {
+            segments.Push(newSegment(start, gap - blend, image, image))
+        }
+        if blend > 0 {
+            segments.Push(
+                newSegment(start + gap - blend, blend, image, nextImage)
+            )
+        }
+    }
+
+    // Lists the segments of the local day holding a moment.
+    fn DaySchedule(
+        self,
+        localNow i64,
+        haveLocation bool,
+        latitude f64,
+        longitude f64
+    ) col.Vec<DynamicWallpaperSegment> {
+        var frames = col.NewVec<DynamicWallpaperFrame>()
+        var times = col.NewVec<i64>()
+        const midnight = LocalMidnight(localNow)
+        const count = self.Frames.Len()
+        var index = 0
+        while index < count {
+            const frame = col.At(self.Frames, index)
+            const at = self.frameOffset(
+                frame,
+                index,
+                count,
+                localNow,
+                midnight,
+                haveLocation,
+                latitude,
+                longitude
+            )
+            var position = 0
+            while position < times.Len() && int64At(times, position) <= at {
+                position += 1
+            }
+            frames.Insert(position, $frame)
+            times.Insert(position, at)
+            index += 1
+        }
+        var segments = col.NewVec<DynamicWallpaperSegment>()
+        index = 0
+        while index < frames.Len() {
+            self.appendScheduleSegment(&segments, frames, times, index)
+            index += 1
+        }
+        segments
+    }
+
+    // Returns what the wallpaper shows at a moment.
+    fn Evaluate(
+        self,
+        localNow i64,
+        darkMode bool,
+        haveLocation bool,
+        latitude f64,
+        longitude f64
+    ) DynamicWallpaperState {
+        if dynamicKindSame(self.Kind, .Appearance) {
+            var image = self.Light + ""
+            if darkMode {
+                image = self.Dark + ""
+            }
+            if image == "" && darkMode {
+                image = self.Light + ""
+            }
+            if image == "" {
+                image = self.Dark + ""
+            }
+            return NewDynamicState(image, image, 0.0, -1)
+        }
+        if dynamicKindSame(self.Kind, .Cycle) {
+            var anchor = defaultCycleStart()
+            if self.HasCycleStart {
+                anchor = self.CycleStart
+            }
+            return EvaluateDynamicCycle(self.Cycle, localNow - anchor)
+        }
+        const segments = self.DaySchedule(
+            localNow,
+            haveLocation,
+            latitude,
+            longitude
+        )
+        EvaluateDynamicCycle(segments, localNow - LocalMidnight(localNow))
+    }
+}
+
+fn defaultCycleStart() i64 {
+    match glib.LocalTimeOf(2011, 1, 1, 0, 0, 0) {
+        Some(found): found.UnixSeconds
+        None: 1293840000
+    }
+}
+
+fn addUnique(&list texts.List, value String) void {
+    if list.Contains(value) return
+    list.Append(value + "")
+}
+
+fn writeRelative(
+    &writer sjson.Writer,
+    key String,
+    folder String,
+    file String
+) void {
+    if file == "" return
+    writer.SetMemberName(key)
+    writer.AddStringValue(relativePath(folder, file))
+}
+
+fn writeFrame(
+    &writer sjson.Writer,
+    folder String,
+    frame DynamicWallpaperFrame
+) void {
+    writer.BeginObject()
+    writer.SetMemberName("image")
+    writer.AddStringValue(relativePath(folder, frame.Image))
+    if frame.HasElevation {
+        writer.SetMemberName("elevation")
+        writer.AddDoubleValue(frame.Elevation)
+        writer.SetMemberName("phase")
+        var phase = "setting"
+        if frame.Rising {
+            phase = "rising"
+        }
+        writer.AddStringValue(phase)
+    }
+    if frame.TimeSeconds >= 0 {
+        writer.SetMemberName("time")
+        writer.AddStringValue(FormatDynamicClock(frame.TimeSeconds))
+    }
+    writer.EndObject()
+}
+
+fn relativePath(folder String, file String) String {
+    const prefix = folder + "/"
+    if folder != "" && text.StartsWith(file, prefix) {
+        return texts.Slice(file, text.ByteLen(prefix), text.ByteLen(file))
+    }
+    file + ""
+}
+
+// Tells whether a path names a dynamic wallpaper manifest.
+fn HasDynamicManifestName(path String) bool {
+    text.EndsWith(glib.Utf8Strdown(path, -1), DynamicManifestSuffix())
+}
+
+// Tells whether a path holds a dynamic wallpaper: a manifest, or a timed
+// background XML file.
+fn IsDynamicPath(path String) bool {
+    if HasDynamicManifestName(path) return true
+    if text.EndsWith(glib.Utf8Strdown(path, -1), ".xml") {
+        return SniffTimedXml(path)
+    }
+    false
+}
+
+// Tells whether the start of an XML file looks like a timed background
+// or a light and dark wallpaper list.
+fn SniffTimedXml(path String) bool {
+    const data = fs.ReadBytesSync(path, 4096) else {
+        return false
+    }
+    const head = texts.MadeValid(data)
+    const timed = text.Contains(head, "<background") &&
+        (text.Contains(head, "<static") || text.Contains(head, "<starttime"))
+    if timed return true
+    text.Contains(head, "<wallpapers") && text.Contains(head, "<filename-dark")
+}
+
+fn allAsciiDigits(part String) bool {
+    if part == "" return false
+    var offset u64 = 0
+    while offset < text.ByteLen(part) {
+        const code = texts.ByteAt(part, offset)
+        if code < 48 || code > 57 return false
+        offset += 1
+    }
+    true
+}
+
+// Reads a clock time such as 07:30 or 07:30:15 as seconds after midnight,
+// or -1 when it is not one.
+fn ParseDynamicClock(value String) i32 {
+    const parts = texts.Split(texts.Trim(value), 58)
+    if parts.Len() < 2 || parts.Len() > 3 return -1
+    var total = 0
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        if !allAsciiDigits(part) return -1
+        const number = numeric.ParseInt(part)
+        var limit = 60
+        var scale = 1
+        if index == 0 {
+            limit = 24
+            scale = 3600
+        }
+        if index == 1 {
+            scale = 60
+        }
+        if number >= limit return -1
+        total += number * scale
+        index += 1
+    }
+    total
+}
+
+fn int64At(list col.Vec<i64>, index i32) i64 {
+    var out i64 = 0
+    list.Visit(
+        index,
+        fn(value i64) void capture(&out) {
+            out = value
+        }
+    )
+    out
+}
+
+fn dynamicTwoDigits(value i64) String {
+    const unsigned = u64.From(value) else {
+        return "00"
+    }
+    const written = texts.FormatUnsigned(unsigned, 10)
+    if text.ByteLen(written) < 2 return "0" + written
+    written
+}
+
+// Writes seconds after midnight as HH:MM.
+fn FormatDynamicClock(seconds i32) String {
+    const kept = wrapped(i64.From(seconds), DynamicDay())
+    dynamicTwoDigits(kept / 3600) + ":" + dynamicTwoDigits((kept / 60) % 60)
+}
+
+fn resolveImage(folder String, file String) String {
+    const trimmed = texts.Trim(file)
+    if trimmed == "" return ""
+    if text.StartsWith(trimmed, "file://") {
+        return fileFromUri(trimmed)
+    }
+    if text.StartsWith(trimmed, "/") {
+        return glib.CanonicalizeFilename(trimmed, "")
+    }
+    glib.CanonicalizeFilename(trimmed, folder)
+}
+
+fn fileFromUri(uri String) String {
+    sinty.PathFromUri(uri)
+}
+
+fn emptyDynamicWallpaper(path String) DynamicWallpaper {
+    DynamicWallpaper {
+        Path = path + ""
+        Name = ""
+        Kind = .Time
+        Preview = ""
+        Light = ""
+        Dark = ""
+        Transition = DynamicDefaultTransition()
+        HasCycleStart = false
+        CycleStart = 0
+        Frames = col.NewVec<DynamicWallpaperFrame>()
+        Cycle = col.NewVec<DynamicWallpaperSegment>()
+    }
+}
+
+// Reads a dynamic wallpaper from a manifest or a timed background XML
+// file, or returns why it cannot.
+fn LoadDynamicWallpaper(path String) Result<DynamicWallpaper, String> {
+    if HasDynamicManifestName(path) return LoadDynamicManifest(path)
+    if text.EndsWith(glib.Utf8Strdown(path, -1), ".xml") {
+        return LoadTimedXml(path)
+    }
+    .Err("Not a dynamic wallpaper: " + path)
+}
+
+// Reads a dynamic wallpaper manifest.
+fn LoadDynamicManifest(path String) Result<DynamicWallpaper, String> {
+    const data = fs.ReadTextSync(path, 16777216) else {
+        return .Err("Cannot read " + path)
+    }
+    const parsed = tree.Parse(data) else error {
+        return .Err(sjson.ErrorText(data, error))
+    }
+    match parsed {
+        Object(members): DynamicFromJson($members, path)
+        _: .Err("Manifest root must be an object")
+    }
+}
+
+fn memberValue(&object tree.Object, key String) Option<tree.Value> {
+    object.Take(key)
+}
+
+fn manifestText(&object tree.Object, key String) String {
+    match object.Take(key) {
+        Some(value): match sjson.TextOf(value) {
+            Some(found): found
+            None: ""
+        }
+        None: ""
+    }
+}
+
+fn manifestNumber(value tree.Value) Option<f64> {
+    match value {
+        Number(written): numeric.TryParseDouble(written)
+        _: .None
+    }
+}
+
+// Builds a dynamic wallpaper from a manifest object.
+fn DynamicFromJson(
+    $object own tree.Object,
+    path String
+) Result<DynamicWallpaper, String> {
+    var members = object
+    var wallpaper = emptyDynamicWallpaper(path)
+    const folder = glib.PathGetDirname(path)
+    match memberValue(&members, "version") {
+        Some(value): {
+            if sjson.IntOf(value) > 1 {
+                return .Err("Unsupported manifest version")
+            }
+        }
+        None: {}
+    }
+    wallpaper.Name = manifestText(&members, "name")
+    wallpaper.Preview = resolveImage(folder, manifestText(&members, "preview"))
+    wallpaper.Light = resolveImage(folder, manifestText(&members, "light"))
+    wallpaper.Dark = resolveImage(folder, manifestText(&members, "dark"))
+    match memberValue(&members, "transition") {
+        Some(value): {
+            var seconds = sjson.IntOf(value)
+            if seconds < 0 {
+                seconds = 0
+            }
+            if seconds > DynamicDay() / 2 {
+                seconds = DynamicDay() / 2
+            }
+            const kept = i32.From(seconds) else {
+                return .Err("Invalid transition")
+            }
+            wallpaper.Transition = kept
+        }
+        None: {}
+    }
+    match memberValue(&members, "frames") {
+        Some(value): match value {
+            Array(list): readFrames(&wallpaper, $list, folder)
+            _: {}
+        }
+        None: {}
+    }
+    const token = manifestText(&members, "kind")
+    if token != "" {
+        wallpaper.Kind = DynamicKindFrom(token)
+    } else {
+        if wallpaper.Frames.Len() == 0 {
+            wallpaper.Kind = .Appearance
+        }
+    }
+    if dynamicKindSame(wallpaper.Kind, .Appearance) {
+        if wallpaper.Light == "" && wallpaper.Dark == "" {
+            return .Err("Appearance wallpaper needs light or dark")
+        }
+        return .Ok(wallpaper)
+    }
+    if wallpaper.Frames.Len() == 0 return .Err("Manifest has no frames")
+    .Ok(wallpaper)
+}
+
+fn readFrames(
+    &wallpaper DynamicWallpaper,
+    $list own tree.Array,
+    folder String
+) void {
+    var items = list
+    while true {
+        const next = items.PopFront()
+        match next {
+            Some(item): match item {
+                Object(members): readFrame(&wallpaper, $members, folder)
+                _: {}
+            }
+            None: { break }
+        }
+    }
+}
+
+fn readFrame(
+    &wallpaper DynamicWallpaper,
+    $object own tree.Object,
+    folder String
+) void {
+    var members = object
+    const image = resolveImage(folder, manifestText(&members, "image"))
+    if image == "" return
+    var frame = NewDynamicFrame(image)
+    match memberValue(&members, "elevation") {
+        Some(value): match manifestNumber(value) {
+            Some(number): {
+                frame.HasElevation = true
+                frame.Elevation = numeric.Clamp(number, -90.0, 90.0)
+            }
+            None: {}
+        }
+        None: {}
+    }
+    match memberValue(&members, "phase") {
+        Some(value): match sjson.TextOf(value) {
+            Some(phase): { frame.Rising = phase != "setting" }
+            None: {}
+        }
+        None: {}
+    }
+    const time = manifestText(&members, "time")
+    if time != "" {
+        frame.TimeSeconds = ParseDynamicClock(time)
+    }
+    wallpaper.Frames.Push($frame)
+}
+
+// Reads a timed background XML file.
+fn LoadTimedXml(path String) Result<DynamicWallpaper, String> {
+    const data = fs.ReadTextSync(path, 16777216) else {
+        return .Err("Cannot read " + path)
+    }
+    ParseTimedXml(data, path)
+}
+
+// What a timed background XML file holds, while it is read.
+struct timedReader {
+    folder String
+    segments col.Vec<DynamicWallpaperSegment>
+    hasStart bool
+    start i64
+    name String
+    light String
+    dark String
+    stack texts.List
+    content String
+    fields [6]i32
+    duration f64
+    fileBest String
+    fileBestSize i32
+    sizeAttribute i32
+    from String
+    to String
+    inWallpaper bool
+    wallpaperDone bool
+
+    fn parent(self) String {
+        const depth = self.stack.Len()
+        if depth < 2 return ""
+        self.stack.At(depth - 2)
+    }
+
+    fn resolve(self, value String) String {
+        resolveImage(self.folder, value)
+    }
+
+    fn opened(&self, element String, attributes texts.List) void {
+        self.stack.Append(element + "")
+        self.content = ""
+        if element == "size" {
+            self.sizeAttribute = 0
+            var index = 0
+            while index < attributes.Len() {
+                const pair = texts.Cut(attributes.At(index), texts.FromCode(30))
+                if pair.Before == "width" {
+                    self.sizeAttribute = numeric.ParseInt(pair.After)
+                }
+                index += 1
+            }
+            return
+        }
+        if element == "file" {
+            self.fileBest = ""
+            self.fileBestSize = -1
+            return
+        }
+        if element == "static" || element == "transition" {
+            self.duration = 0.0
+            self.from = ""
+            self.to = ""
+            self.fileBest = ""
+            self.fileBestSize = -1
+            return
+        }
+        if element == "wallpaper" && !self.wallpaperDone {
+            self.inWallpaper = true
+        }
+    }
+
+    fn closed(&self, element String) void {
+        const value = texts.Trim(self.content)
+        const parent = self.parent()
+        self.handleClose(element, value, parent)
+        const depth = self.stack.Len()
+        if depth > 0 {
+            var kept = texts.NewList()
+            var index = 0
+            while index < depth - 1 {
+                kept.Append(self.stack.At(index) + "")
+                index += 1
+            }
+            self.stack = kept
+        }
+        self.content = ""
+    }
+
+    fn closeStartTime(&self) void {
+        const moment = glib.LocalTimeOf(
+            self.fields[0],
+            numeric.ClampInt(self.fields[1], 1, 12),
+            numeric.ClampInt(self.fields[2], 1, 28),
+            numeric.ClampInt(self.fields[3], 0, 23),
+            numeric.ClampInt(self.fields[4], 0, 59),
+            numeric.ClampInt(self.fields[5], 0, 59)
+        )
+        match moment {
+            Some(found): {
+                self.hasStart = true
+                self.start = found.UnixSeconds
+            }
+            None: {}
+        }
+    }
+
+    fn closeSegment(&self, element String) bool {
+        const seconds = numeric.Int64(numeric.Round(self.duration))
+        if element == "static" {
+            if self.fileBest != "" && self.duration > 0.0 {
+                self.segments.Push(
+                    newSegment(0, seconds, self.fileBest, self.fileBest)
+                )
+            }
+            return true
+        }
+        if element == "transition" {
+            if self.from != "" && self.to != "" && self.duration > 0.0 {
+                self.segments.Push(newSegment(0, seconds, self.from, self.to))
+            }
+            return true
+        }
+        false
+    }
+
+    fn closeScalar(&self, element String, value String, parent String) bool {
+        if element == "duration" {
+            self.duration = match numeric.TryParseDouble(value) {
+                Some(found): found
+                None: 0.0
+            }
+            return true
+        }
+        if element == "size" {
+            if self.sizeAttribute > self.fileBestSize {
+                self.fileBestSize = self.sizeAttribute
+                self.fileBest = self.resolve(value)
+            }
+            return true
+        }
+        if element == "file" && parent == "static" {
+            if self.fileBest == "" && value != "" {
+                self.fileBest = self.resolve(value)
+            }
+            return true
+        }
+        if element == "from" {
+            self.from = self.resolve(value)
+            return true
+        }
+        if element == "to" {
+            self.to = self.resolve(value)
+            return true
+        }
+        false
+    }
+
+    fn closeStartField(&self, element String, value String) void {
+        const slot = startField(element)
+        if slot < 0 return
+        const at = usize.From(slot) else {
+            return
+        }
+        self.fields[at] = numeric.ParseInt(value)
+    }
+
+    fn closeWallpaper(&self) void {
+        self.inWallpaper = false
+        if self.dark != "" {
+            self.wallpaperDone = true
+            return
+        }
+        self.name = ""
+        self.light = ""
+    }
+
+    fn handleClose(&self, element String, value String, parent String) void {
+        if parent == "starttime" {
+            self.closeStartField(element, value)
+            return
+        }
+        if element == "starttime" {
+            self.closeStartTime()
+            return
+        }
+        if self.closeScalar(element, value, parent) return
+        if self.closeSegment(element) return
+        if self.inWallpaper && parent == "wallpaper" {
+            self.wallpaperField(element, value)
+            return
+        }
+        if element == "wallpaper" && self.inWallpaper {
+            self.closeWallpaper()
+        }
+    }
+
+    fn wallpaperField(&self, element String, value String) void {
+        if element == "name" && self.name == "" {
+            self.name = value + ""
+            return
+        }
+        if element == "filename" && self.light == "" {
+            self.light = self.resolve(value)
+            return
+        }
+        if element == "filename-dark" && self.dark == "" {
+            self.dark = self.resolve(value)
+        }
+    }
+}
+
+fn startField(element String) i32 {
+    if element == "year" return 0
+    if element == "month" return 1
+    if element == "day" return 2
+    if element == "hour" return 3
+    if element == "minute" return 4
+    if element == "second" return 5
+    - 1
+}
+
+fn newTimedReader(folder String) timedReader {
+    timedReader {
+        folder = folder + ""
+        segments = col.NewVec<DynamicWallpaperSegment>()
+        hasStart = false
+        start = 0
+        name = ""
+        light = ""
+        dark = ""
+        stack = texts.NewList()
+        content = ""
+        fields = [2011, 1, 1, 0, 0, 0]
+        duration = 0.0
+        fileBest = ""
+        fileBestSize = -1
+        sizeAttribute = 0
+        from = ""
+        to = ""
+        inWallpaper = false
+        wallpaperDone = false
+    }
+}
+
+fn replayEvent(&reader timedReader, event String) void {
+    if event == "" return
+    const kind = texts.Slice(event, 0, 1)
+    const body = texts.Slice(event, 1, text.ByteLen(event))
+    if kind == "T" {
+        reader.content = reader.content + body
+        return
+    }
+    if kind == "E" {
+        reader.closed(body)
+        return
+    }
+    const parts = texts.Split(body, 31)
+    var attributes = texts.NewList()
+    var index = 1
+    while index < parts.Len() {
+        attributes.Append(parts.At(index) + "")
+        index += 1
+    }
+    reader.opened(parts.At(0), attributes)
+}
+
+fn buildCycleWallpaper(
+    reader timedReader,
+    path String
+) Result<DynamicWallpaper, String> {
+    var wallpaper = emptyDynamicWallpaper(path)
+    wallpaper.Kind = .Cycle
+    wallpaper.HasCycleStart = true
+    wallpaper.CycleStart = defaultCycleStart()
+    if reader.hasStart {
+        wallpaper.CycleStart = reader.start
+    }
+    var offset i64 = 0
+    var at = 0
+    while at < reader.segments.Len() {
+        var segment = col.At(reader.segments, at)
+        segment.Start = offset
+        offset += segment.Duration
+        wallpaper.Cycle.Push($segment)
+        at += 1
+    }
+    if offset <= 0 return .Err("Background cycle has no duration")
+    .Ok(wallpaper)
+}
+
+fn buildAppearanceWallpaper(
+    reader timedReader,
+    path String
+) DynamicWallpaper {
+    var wallpaper = emptyDynamicWallpaper(path)
+    wallpaper.Kind = .Appearance
+    wallpaper.Name = reader.name + ""
+    wallpaper.Light = reader.light + ""
+    wallpaper.Dark = reader.dark + ""
+    if wallpaper.Dark == "" {
+        wallpaper.Dark = reader.light + ""
+    }
+    if wallpaper.Light == "" {
+        wallpaper.Light = wallpaper.Dark + ""
+    }
+    wallpaper
+}
+
+// Reads the text of a timed background XML file, as found at a path.
+fn ParseTimedXml(
+    contents String,
+    path String
+) Result<DynamicWallpaper, String> {
+    const events = match markupEvents(contents) {
+        Some(found): found
+        None: { return .Err("Malformed background XML") }
+    }
+    var reader = newTimedReader(glib.PathGetDirname(path))
+    const list = texts.Split(events, 28)
+    var index = 0
+    while index < list.Len() {
+        replayEvent(&reader, list.At(index))
+        index += 1
+    }
+    if reader.segments.Len() > 0 return buildCycleWallpaper(reader, path)
+    if reader.light != "" || reader.dark != "" {
+        return .Ok(buildAppearanceWallpaper(reader, path))
+    }
+    .Err("No timed background or light and dark wallpaper found")
+}
+
+// Returns what a list of segments shows at an offset into their cycle.
+fn EvaluateDynamicCycle(
+    segments col.Vec<DynamicWallpaperSegment>,
+    offset i64
+) DynamicWallpaperState {
+    if segments.Len() == 0 return NewDynamicState("", "", 0.0, -1)
+    const first = col.At(segments, 0)
+    var total i64 = 0
+    var index = 0
+    while index < segments.Len() {
+        total += col.At(segments, index).Duration
+        index += 1
+    }
+    if total <= 0 return NewDynamicState(first.From, first.From, 0.0, -1)
+    const position = wrapped(offset - first.Start, total)
+    var cursor i64 = 0
+    index = 0
+    while index < segments.Len() {
+        const segment = col.At(segments, index)
+        if position < cursor + segment.Duration {
+            const into = position - cursor
+            if !segment.IsTransition() {
+                return NewDynamicState(
+                    segment.From,
+                    segment.From,
+                    0.0,
+                    segment.Duration - into
+                )
+            }
+            const done = u64.From(into) else {
+                return NewDynamicState(segment.From, segment.From, 0.0, 1)
+            }
+            const length = u64.From(segment.Duration) else {
+                return NewDynamicState(segment.From, segment.From, 0.0, 1)
+            }
+            const part = numeric.RealOfUnsigned(done) /
+                numeric.RealOfUnsigned(length)
+            return NewDynamicState(segment.From, segment.To, part, 1)
+        }
+        cursor += segment.Duration
+        index += 1
+    }
+    const last = col.At(segments, segments.Len() - 1)
+    NewDynamicState(last.To, last.To, 0.0, -1)
+}

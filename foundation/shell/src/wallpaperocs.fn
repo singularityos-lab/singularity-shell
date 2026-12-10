@@ -1,0 +1,472 @@
+package shell
+
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+extern c fn ocsUuidValid(value *const u8) i32 as g_uuid_string_is_valid
+
+fn importedOcsId() String {
+    "imported-ocs"
+}
+
+// Tells whether a text is a decimal OCS identity.
+fn OcsNumericId(id String) bool {
+    if id == "" return false
+    var index u64 = 0
+    while index < text.ByteLen(id) {
+        const code = texts.ByteAt(id, index)
+        if code < 48 || code > 57 return false
+        index += 1
+    }
+    true
+}
+
+// Tells whether a provider name is one of the OCS networks.
+fn OcsProviderId(id String) bool {
+    id == "pling" || id == "opendesktop" || id == "kde-look" ||
+        id == "gnome-look"
+}
+
+fn ocsUuid(value String) bool {
+    const spelled = glib.NewCText(value)
+    // SAFETY: the text outlives the call.
+    unsafe {
+        return ocsUuidValid(spelled.Pointer()) != 0
+    }
+}
+
+fn unsplashId(value String) bool {
+    const length = text.ByteLen(value)
+    if length == 0 || length > 64 return false
+    var index u64 = 0
+    while index < length {
+        const code = texts.ByteAt(value, index)
+        const digit = code >= 48 && code <= 57
+        const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+        const allowed = digit || letter || code == 95 || code == 45
+        if !allowed return false
+        index += 1
+    }
+    true
+}
+
+// Reads untrusted JSON from the import helper as an object.
+fn ocsDocument(data String) Result<own tree.Object, String> {
+    const parsed = tree.Parse(data) else error {
+        return .Err(sjson.ErrorText(data, error))
+    }
+    match parsed {
+        Object(members): .Ok(members)
+        _: .Err("Expected a JSON object")
+    }
+}
+
+// Takes a text member; a required one must be a text that is not blank.
+fn ocsText(
+    &object tree.Object,
+    field String,
+    required bool
+) Result<String, String> {
+    const found = object.Take(field)
+    match found {
+        Some(value): {
+            match value {
+                Null: {
+                    if required return .Err("Missing OCS field: " + field)
+                    return .Ok("")
+                }
+                Text(written): {
+                    if required && texts.Trim(written) == "" {
+                        return .Err("Empty OCS field: " + field)
+                    }
+                    return .Ok(written)
+                }
+                _: { return .Err("Invalid OCS field: " + field) }
+            }
+        }
+        None: {
+            if required return .Err("Missing OCS field: " + field)
+            .Ok("")
+        }
+    }
+}
+
+fn ocsObject(
+    &object tree.Object,
+    field String
+) Result<own tree.Object, String> {
+    match object.Take(field) {
+        Some(value): match value {
+            Object(members): .Ok(members)
+            _: .Err("Expected a JSON object")
+        }
+        None: .Err("Expected a JSON object")
+    }
+}
+
+fn ocsArray(&object tree.Object, field String) Result<own tree.Array, String> {
+    match object.Take(field) {
+        Some(value): match value {
+            Array(list): .Ok(list)
+            _: .Err("Invalid OCS list: " + field)
+        }
+        None: .Err("Invalid OCS list: " + field)
+    }
+}
+
+fn ocsSourceId(&object tree.Object) Result<String, String> {
+    var source = match ocsObject(&object, "source") {
+        Ok(opened): opened
+        Err(error): {
+            return .Err(error)
+        }
+    }
+    ocsText(&source, "ocs_id", true)
+}
+
+fn sidecarKey(data String) String {
+    var document = match ocsDocument(data) {
+        Ok(opened): opened
+        Err(error): {
+            discard error
+            return ""
+        }
+    }
+    const provider = ocsText(&document, "provider", false) else {
+        return ""
+    }
+    if provider == "openverse" || provider == "unsplash" {
+        const identity = ocsText(&document, "id", true) else {
+            return ""
+        }
+        if provider == "openverse" && ocsUuid(identity) {
+            return "openverse:" + identity
+        }
+        if provider == "unsplash" && unsplashId(identity) {
+            return "unsplash:" + identity
+        }
+        return ""
+    }
+    const origin = ocsText(&document, "origin", true) else {
+        return ""
+    }
+    if origin != "ocs" return ""
+    if provider == "" return ""
+    const id = ocsSourceId(&document) else {
+        return ""
+    }
+    if !OcsProviderId(provider) || !OcsNumericId(id) return ""
+    provider + ":" + id
+}
+
+fn hasImageNamed(folder String, stem String) bool {
+    isCollectionFile(buildPath(folder, stem + ".jpg")) ||
+        isCollectionFile(buildPath(folder, stem + ".png")) ||
+        isCollectionFile(buildPath(folder, stem + ".webp"))
+}
+
+// Lists the provider:id keys of the images imported into a folder, one
+// per sidecar whose image is there too.
+fn OcsSidecarKeys(folder String) texts.List {
+    var result = texts.NewList()
+    if !isDirectory(folder) return result
+    const names = listFolder(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.EndsWith(name, ".json") continue
+        const path = buildPath(folder, name)
+        if !isCollectionFile(path) continue
+        const stem = texts.Slice(name, 0, text.ByteLen(name) - 5)
+        if !hasImageNamed(folder, stem) continue
+        const data = fs.ReadTextSync(path, 1048576) else {
+            continue
+        }
+        const key = sidecarKey(data)
+        if key != "" {
+            result.Append($key)
+        }
+    }
+    result
+}
+
+fn legacyImageListed(folder String, $images own tree.Array) bool {
+    var items = images
+    while true {
+        const next = items.PopFront()
+        match next {
+            Some(item): match item {
+                Object(members): {
+                    var image = members
+                    const name = ocsText(&image, "file", true) else {
+                        continue
+                    }
+                    const plain = name == glib.PathGetBasename(name) &&
+                        text.EndsWith(name, ".jpg")
+                    if plain && isCollectionFile(buildPath(folder, name)) {
+                        return true
+                    }
+                }
+                _: {}
+            }
+            None: { return false }
+        }
+    }
+    false
+}
+
+// Reads the key of an import made by older helpers, which kept one
+// folder per import with a pack.json.
+fn OcsLegacyPackKey(folder String) String {
+    const path = buildPath(folder, "pack.json")
+    if !isCollectionFile(path) return ""
+    const data = fs.ReadTextSync(path, 16777216) else {
+        return ""
+    }
+    var document = match ocsDocument(data) {
+        Ok(opened): opened
+        Err(error): {
+            discard error
+            return ""
+        }
+    }
+    const origin = ocsText(&document, "origin", true) else {
+        return ""
+    }
+    if origin != "ocs" return ""
+    const provider = ocsText(&document, "provider", true) else {
+        return ""
+    }
+    const id = ocsSourceId(&document) else {
+        return ""
+    }
+    if !OcsProviderId(provider) || !OcsNumericId(id) return ""
+    const images = ocsArray(&document, "images") else {
+        return ""
+    }
+    if !legacyImageListed(folder, $images) return ""
+    provider + ":" + id
+}
+
+// Tracks the wallpaper import running now and what is already imported,
+// checked against the files the import helper wrote.
+struct WallpaperOcsImports {
+    active String
+    added texts.List
+
+    // Tells whether an import is running.
+    fn Busy(self) bool {
+        self.active != ""
+    }
+
+    // Starts importing a key, unless another import runs or it is there.
+    fn Begin(&self, key String) bool {
+        if self.Busy() || self.added.Contains(key) return false
+        self.active = key + ""
+        true
+    }
+
+    // Forgets a failed import.
+    fn Fail(&self, key String) void {
+        if self.active == key {
+            self.active = ""
+        }
+    }
+
+    // Tells whether a key is imported.
+    fn IsAdded(self, key String) bool {
+        self.added.Contains(key)
+    }
+
+    // Reads which keys the collections on disk hold.
+    fn Discover(&self, collections col.Vec<WallpaperCollectionInfo>) void {
+        var found = texts.NewList()
+        var index = 0
+        while index < collections.Len() {
+            const folder = col.At(collections, index).Dir + ""
+            const keys = OcsSidecarKeys(folder)
+            var at = 0
+            while at < keys.Len() {
+                if !found.Contains(keys.At(at)) {
+                    found.Append(keys.At(at) + "")
+                }
+                at += 1
+            }
+            const legacy = OcsLegacyPackKey(folder)
+            if legacy != "" && !found.Contains(legacy) {
+                found.Append($legacy)
+            }
+            index += 1
+        }
+        self.added = found
+    }
+
+    fn hasRegisteredPack(
+        self,
+        roots texts.List,
+        id String,
+        folder String
+    ) bool {
+        discard self
+        const collections = ParseWallpaperCollections(roots)
+        var index = 0
+        while index < collections.Len() {
+            const collection = col.At(collections, index)
+            if collection.Id == id && collection.Dir == folder return true
+            index += 1
+        }
+        false
+    }
+
+    fn verifyPackProvenance(
+        &self,
+        &reply tree.Object,
+        key String,
+        id String,
+        folder String
+    ) Result<void, String> {
+        const provider = texts.Cut(key, ":").Before + ""
+        const shared = id == importedOcsId() || id == "ocs" || id == provider
+        if !shared {
+            if OcsLegacyPackKey(folder) != key {
+                return .Err(
+                    "Legacy imported pack provenance does not match the " +
+                    "active import key"
+                )
+            }
+            return .Ok
+        }
+        const images = ocsArray(&reply, "images") else error {
+            return .Err(error)
+        }
+        if images.Len() == 0 return .Err("Imported pack contains no images")
+        const found = checkImportedImages(folder, key, $images) else error {
+            return .Err(error)
+        }
+        if !found {
+            return .Err(
+                "No imported image sidecar matches the active import key"
+            )
+        }
+        .Ok
+    }
+
+    // Checks the reply of the import helper against the files on disk
+    // and marks the key imported only when its images really landed.
+    fn Complete(
+        &self,
+        key String,
+        data String,
+        roots texts.List
+    ) Result<void, String> {
+        if self.active != key return .Err("No matching import is active")
+        var reply = match ocsDocument(data) {
+            Ok(opened): opened
+            Err(error): { return .Err(error) }
+        }
+        const id = ocsText(&reply, "pack_id", true) else error {
+            return .Err(error)
+        }
+        const folder = ocsText(&reply, "destination", true) else error {
+            return .Err(error)
+        }
+        const registry = ocsText(&reply, "collection", true) else error {
+            return .Err(error)
+        }
+        const usable = text.StartsWith(folder, "/") && isDirectory(folder) &&
+            isCollectionFile(registry)
+        if !usable {
+            return .Err("Import did not produce registered collection files")
+        }
+        if !self.hasRegisteredPack(roots, id, folder) {
+            return .Err("Imported pack is missing from the collection registry")
+        }
+        self.verifyPackProvenance(&reply, key, id, folder) else error {
+            return .Err(error)
+        }
+        self.added.Append(key + "")
+        self.active = ""
+        .Ok
+    }
+}
+
+// Makes an empty import tracker.
+fn NewWallpaperOcsImports() WallpaperOcsImports {
+    WallpaperOcsImports { active = "" added = texts.NewList() }
+}
+
+fn checkImportedImages(
+    folder String,
+    key String,
+    $images own tree.Array
+) Result<bool, String> {
+    var items = images
+    var found = false
+    while true {
+        const next = items.PopFront()
+        const item = match next {
+            Some(present): present
+            None: { break }
+        }
+        var image = match item {
+            Object(members): members
+            _: { return .Err("Expected a JSON object") }
+        }
+        const name = ocsText(&image, "file", true) else error {
+            return .Err(error)
+        }
+        const sidecar = ocsText(&image, "sidecar", true) else error {
+            return .Err(error)
+        }
+        const kind = text.EndsWith(name, ".jpg") ||
+            text.EndsWith(name, ".png") || text.EndsWith(name, ".webp")
+        const present = name == glib.PathGetBasename(name) && kind &&
+            isCollectionFile(buildPath(folder, name))
+        if !present return .Err("Imported image is missing")
+        const plain = sidecar == glib.PathGetBasename(sidecar) &&
+            text.EndsWith(sidecar, ".json")
+        if !plain return .Err("Imported image sidecar path is malformed")
+        if sidecar != texts.Slice(name, 0, lastDot(name)) + ".json" {
+            return .Err("Imported image sidecar does not pair with image")
+        }
+        const path = buildPath(folder, sidecar)
+        if !isCollectionFile(path) {
+            return .Err("Imported image sidecar is missing")
+        }
+        const data = fs.ReadTextSync(path, 1048576) else {
+            return .Err("Imported image sidecar is missing")
+        }
+        var document = match ocsDocument(data) {
+            Ok(opened): opened
+            Err(error): {
+                return .Err(error)
+            }
+        }
+        const provider = ocsText(&document, "provider", true) else error {
+            return .Err(error)
+        }
+        const identity = sidecarIdentity(&document, provider) else error {
+            return .Err(error)
+        }
+        if provider + ":" + identity == key {
+            found = true
+        }
+    }
+    .Ok(found)
+}
+
+fn sidecarIdentity(
+    &document tree.Object,
+    provider String
+) Result<String, String> {
+    if provider == "openverse" || provider == "unsplash" {
+        return ocsText(&document, "id", true)
+    }
+    ocsSourceId(&document)
+}

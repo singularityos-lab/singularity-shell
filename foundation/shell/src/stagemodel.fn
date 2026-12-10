@@ -1,0 +1,676 @@
+package shell
+
+import sinty
+import sinty.collections as col
+
+export c var nextStageSetId u32 as singularity_shell_stage_next_id = 1
+
+fn takeStageSetId() u32 {
+    // SAFETY: the shell touches stage models only from its main thread.
+    unsafe {
+        const id = nextStageSetId
+        nextStageSetId = id + 1
+        return id
+    }
+}
+
+// Makes the next new set get an identifier above id.
+fn ReserveStageSetId(id u32) void {
+    // SAFETY: the shell touches stage models only from its main thread.
+    unsafe {
+        if id >= nextStageSetId {
+            nextStageSetId = id + 1
+        }
+    }
+}
+
+fn copyTexts(list col.Vec<String>) col.Vec<String> {
+    var copy = col.NewVec<String>()
+    var index = 0
+    while index < list.Len() {
+        copy.Push(col.TextAt(list, index))
+        index += 1
+    }
+    copy
+}
+
+fn stageTextIndex(list col.Vec<String>, value String) i32 {
+    var index = 0
+    while index < list.Len() {
+        if col.TextAt(list, index) == value return index
+        index += 1
+    }
+    - 1
+}
+
+fn stageHasText(list col.Vec<String>, value String) bool {
+    stageTextIndex(list, value) >= 0
+}
+
+fn addText(&list col.Vec<String>, value String) void {
+    if stageHasText(list, value) return
+    list.Push(value + "")
+}
+
+fn removeText(&list col.Vec<String>, value String) void {
+    const index = stageTextIndex(list, value)
+    if index < 0 return
+    discard list.RemoveAt(index)
+}
+
+fn hasId(list col.Vec<u32>, id u32) bool {
+    var found = false
+    list.Each(
+        fn(index i32, value u32) void capture(&found, id) {
+            discard index
+            if value == id {
+                found = true
+            }
+        }
+    )
+    found
+}
+
+// A group of windows shown together; only one set of a monitor is on screen.
+struct StageSet implements col.Cloner<StageSet> {
+    // The identifier, unique in the process.
+    Id u32
+    // The window keys, in the order they joined.
+    Windows col.Vec<String>
+
+    // Returns a copy of the set.
+    fn Clone(self) StageSet {
+        StageSet { Id = self.Id Windows = copyTexts(self.Windows) }
+    }
+}
+
+// Creates an empty set with the identifier id.
+fn NewStageSet(id u32) StageSet {
+    StageSet { Id = id Windows = col.NewVec<String>() }
+}
+
+// The windows to hide and to show after a stage change.
+struct StagePlan {
+    // The windows to hide.
+    Hide col.Vec<String>
+    // The windows to show.
+    Show col.Vec<String>
+
+    // Reports whether nothing has to change on screen.
+    fn IsEmpty(self) bool {
+        self.Hide.Len() == 0 && self.Show.Len() == 0
+    }
+}
+
+fn newStagePlan() StagePlan {
+    StagePlan { Hide = col.NewVec<String>() Show = col.NewVec<String>() }
+}
+
+// The stage sets of one monitor: the active set, the inactive sets in most
+// recently used order, and which windows the stage keeps hidden.
+struct StageModel {
+    active col.Vec<StageSet>
+    inactive col.Vec<StageSet>
+    owner col.Map<u32>
+    hidden col.Vec<String>
+    userMinimized col.Vec<String>
+    // Emitted after every change of the sets.
+    Changed sinty.Signal
+
+    // Returns a copy of the active set, if there is one.
+    fn Active(self) Option<StageSet> {
+        if self.active.Len() == 0 return .None
+        .Some(col.At(self.active, 0))
+    }
+
+    fn activeId(self) u32 {
+        if self.active.Len() == 0 return 0
+        col.At(self.active, 0).Id
+    }
+
+    // Returns copies of the inactive sets, most recently used first.
+    fn InactiveSets(self) col.Vec<StageSet> {
+        col.CloneVec(self.inactive)
+    }
+
+    // Counts the sets, the active one included.
+    fn SetCount(self) i32 {
+        self.inactive.Len() + self.active.Len()
+    }
+
+    // Returns a copy of the set with the identifier id.
+    fn FindSet(self, id u32) Option<StageSet> {
+        if self.active.Len() > 0 && self.activeId() == id {
+            return .Some(col.At(self.active, 0))
+        }
+        const index = self.InactiveIndex(id)
+        if index < 0 return .None
+        .Some(col.At(self.inactive, index))
+    }
+
+    fn ownerOf(self, key String) u32 {
+        var found u32 = 0
+        discard self.owner.Visit(
+            key,
+            fn(id u32) void capture(&found) {
+                found = id
+            }
+        )
+        found
+    }
+
+    // Returns a copy of the set that holds the window.
+    fn SetFor(self, key String) Option<StageSet> {
+        if !self.owner.Has(key) return .None
+        self.FindSet(self.ownerOf(key))
+    }
+
+    // Reports whether the window belongs to a set.
+    fn Contains(self, key String) bool {
+        self.owner.Has(key)
+    }
+
+    // Reports whether the stage hid the window.
+    fn IsHidden(self, key String) bool {
+        stageHasText(self.hidden, key)
+    }
+
+    // Reports whether the person minimized the window.
+    fn IsUserMinimized(self, key String) bool {
+        stageHasText(self.userMinimized, key)
+    }
+
+    // Returns the position of an inactive set, or -1.
+    fn InactiveIndex(self, id u32) i32 {
+        var index = 0
+        while index < self.inactive.Len() {
+            if col.At(self.inactive, index).Id == id return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the identifiers of the inactive sets, most recently used
+    // first.
+    fn SetOrder(self) col.Vec<u32> {
+        var order = col.NewVec<u32>()
+        var index = 0
+        while index < self.inactive.Len() {
+            order.Push(col.At(self.inactive, index).Id)
+            index += 1
+        }
+        order
+    }
+
+    // Returns every window, the active set first.
+    fn AllWindows(self) col.Vec<String> {
+        var keys = col.NewVec<String>()
+        if self.active.Len() > 0 {
+            appendTexts(&keys, col.At(self.active, 0).Windows)
+        }
+        var index = 0
+        while index < self.inactive.Len() {
+            appendTexts(&keys, col.At(self.inactive, index).Windows)
+            index += 1
+        }
+        keys
+    }
+
+    fn ensureActive(&self) void {
+        if self.active.Len() > 0 return
+        self.active.Push(NewStageSet(takeStageSetId()))
+    }
+
+    fn pushWindow(&self, id u32, key String) void {
+        if self.activeId() == id && self.active.Len() > 0 {
+            var set = self.active.Take(0)
+            set.Windows.Push(key + "")
+            self.active.Put(0, $set)
+            return
+        }
+        const index = self.InactiveIndex(id)
+        if index < 0 return
+        var set = self.inactive.Take(index)
+        set.Windows.Push(key + "")
+        self.inactive.Put(index, $set)
+    }
+
+    fn dropWindow(&self, id u32, key String) void {
+        if self.activeId() == id && self.active.Len() > 0 {
+            var set = self.active.Take(0)
+            removeText(&set.Windows, key)
+            self.active.Put(0, $set)
+            return
+        }
+        const index = self.InactiveIndex(id)
+        if index < 0 return
+        var set = self.inactive.Take(index)
+        removeText(&set.Windows, key)
+        self.inactive.Put(index, $set)
+    }
+
+    fn hasSet(self, id u32) bool {
+        if self.active.Len() > 0 && self.activeId() == id return true
+        self.InactiveIndex(id) >= 0
+    }
+
+    fn windowsOf(self, id u32) col.Vec<String> {
+        match self.FindSet(id) {
+            Some(found): copyTexts(found.Windows)
+            None: col.NewVec<String>()
+        }
+    }
+
+    fn markRestored(&self, key String, minimized bool, hidden bool) void {
+        if minimized && hidden {
+            addText(&self.hidden, key)
+            return
+        }
+        if minimized {
+            addText(&self.userMinimized, key)
+        }
+    }
+
+    // Puts a window back into the set it had in the saved session; set 0
+    // means the active set.
+    fn RestoreWindow(
+        &self,
+        key String,
+        setId u32,
+        minimized bool,
+        hidden bool
+    ) void {
+        if self.owner.Has(key) return
+        if setId == 0 {
+            discard self.AddWindow(key)
+            self.markRestored(key, minimized, hidden)
+            return
+        }
+        ReserveStageSetId(setId)
+        if !self.hasSet(setId) {
+            self.inactive.Push(NewStageSet(setId))
+        }
+        self.pushWindow(setId, key)
+        self.owner.Set(key, setId)
+        self.markRestored(key, minimized, hidden)
+        self.Changed.Emit()
+    }
+
+    fn firstVisibleSet(self) u32 {
+        var index = 0
+        while index < self.inactive.Len() {
+            const set = col.At(self.inactive, index)
+            var position = 0
+            while position < set.Windows.Len() {
+                const key = col.TextAt(set.Windows, position)
+                const shown = !stageHasText(self.hidden, key) &&
+                    !stageHasText(self.userMinimized, key)
+                if shown return set.Id
+                position += 1
+            }
+            index += 1
+        }
+        0
+    }
+
+    fn pickRestoreActive(&self, activeId u32) u32 {
+        if activeId != 0 {
+            match self.FindSet(activeId) {
+                Some(found): { return found.Id }
+                None: {}
+            }
+        }
+        if self.inactive.Len() == 0 return 0
+        const visible = self.firstVisibleSet()
+        if visible != 0 return visible
+        col.At(self.inactive, 0).Id
+    }
+
+    fn promoteRestoreActive(&self, wanted u32) void {
+        const changed = self.active.Len() == 0 || wanted != self.activeId()
+        if wanted == 0 || !changed return
+        const index = self.InactiveIndex(wanted)
+        var next = self.inactive.RemoveAt(index)
+        if self.active.Len() > 0 {
+            const previous = self.active.RemoveAt(0)
+            var position = 0
+            while position < previous.Windows.Len() {
+                const key = col.TextAt(previous.Windows, position)
+                next.Windows.Push(key + "")
+                self.owner.Set(key, next.Id)
+                position += 1
+            }
+        }
+        self.active.Push($next)
+    }
+
+    fn buildRestorePlan(&self) StagePlan {
+        var plan = newStagePlan()
+        const shown = self.windowsOf(self.activeId())
+        var position = 0
+        while position < shown.Len() {
+            const key = col.TextAt(shown, position)
+            if stageHasText(self.hidden, key) {
+                removeText(&self.hidden, key)
+                plan.Show.Push(key + "")
+            }
+            position += 1
+        }
+        var index = 0
+        while index < self.inactive.Len() {
+            const set = col.At(self.inactive, index)
+            var at = 0
+            while at < set.Windows.Len() {
+                const key = col.TextAt(set.Windows, at)
+                if !stageHasText(self.hidden, key) &&
+                    !stageHasText(self.userMinimized, key) {
+                    addText(&self.hidden, key)
+                    plan.Hide.Push(key + "")
+                }
+                at += 1
+            }
+            index += 1
+        }
+        plan
+    }
+
+    fn pruneEmptyInactive(&self) void {
+        var last = self.inactive.Len() - 1
+        while last >= 0 {
+            if col.At(self.inactive, last).Windows.Len() == 0 {
+                discard self.inactive.RemoveAt(last)
+            }
+            last -= 1
+        }
+    }
+
+    // Ends a session restore: makes activeId the active set, orders the
+    // inactive sets as order, and plans which windows to hide and show.
+    fn RestoreFinish(
+        &self,
+        activeId u32,
+        order Option<col.Vec<u32>>
+    ) StagePlan {
+        const wanted = self.pickRestoreActive(activeId)
+        self.promoteRestoreActive(wanted)
+        self.ensureActive()
+        match order {
+            Some(ids): {
+                if ids.Len() > 0 {
+                    self.sortInactive(ids)
+                }
+            }
+            None: {}
+        }
+        const plan = self.buildRestorePlan()
+        self.pruneEmptyInactive()
+        self.Changed.Emit()
+        plan
+    }
+
+    fn sortInactive(&self, ids col.Vec<u32>) void {
+        var sorted = col.NewVec<StageSet>()
+        var taken = col.NewVec<u32>()
+        var position = 0
+        while position < ids.Len() {
+            var wantedId u32 = 0
+            ids.Visit(
+                position,
+                fn(value u32) void capture(&wantedId) {
+                    wantedId = value
+                }
+            )
+            var index = 0
+            while index < self.inactive.Len() {
+                const set = col.At(self.inactive, index)
+                if set.Id == wantedId && !hasId(taken, set.Id) {
+                    taken.Push(set.Id)
+                    sorted.Push($set)
+                }
+                index += 1
+            }
+            position += 1
+        }
+        var index = 0
+        while index < self.inactive.Len() {
+            const set = col.At(self.inactive, index)
+            if !hasId(taken, set.Id) {
+                taken.Push(set.Id)
+                sorted.Push($set)
+            }
+            index += 1
+        }
+        self.inactive = sorted
+    }
+
+    fn adoptActive(&self, &other StageModel) void {
+        if other.active.Len() == 0 return
+        const gone = col.At(other.active, 0)
+        if gone.Windows.Len() == 0 return
+        self.ensureActive()
+        const target = self.activeId()
+        var position = 0
+        while position < gone.Windows.Len() {
+            const key = col.TextAt(gone.Windows, position)
+            self.pushWindow(target, key)
+            self.owner.Set(key, target)
+            if stageHasText(other.userMinimized, key) {
+                addText(&self.userMinimized, key)
+            }
+            position += 1
+        }
+    }
+
+    fn adoptInactiveWindows(
+        &self,
+        &other StageModel,
+        setId u32,
+        windows col.Vec<String>
+    ) void {
+        var position = 0
+        while position < windows.Len() {
+            const key = col.TextAt(windows, position)
+            self.owner.Set(key, setId)
+            if stageHasText(other.hidden, key) {
+                addText(&self.hidden, key)
+            }
+            if stageHasText(other.userMinimized, key) {
+                addText(&self.userMinimized, key)
+            }
+            position += 1
+        }
+    }
+
+    fn adoptInactive(&self, &other StageModel) void {
+        var index = 0
+        while index < other.inactive.Len() {
+            const set = col.At(other.inactive, index)
+            if set.Windows.Len() > 0 {
+                self.adoptInactiveWindows(&other, set.Id, set.Windows)
+                self.inactive.Push($set)
+            }
+            index += 1
+        }
+    }
+
+    // Takes over every window of other, such as a monitor that went away,
+    // and leaves other empty.
+    fn Adopt(&self, &other StageModel) void {
+        self.adoptActive(&other)
+        self.adoptInactive(&other)
+        other.owner.Clear()
+        other.hidden.Clear()
+        other.userMinimized.Clear()
+        other.inactive.Clear()
+        other.active.Clear()
+        self.Changed.Emit()
+    }
+
+    // Adds a window to the active set and returns a copy of the set that
+    // holds it.
+    fn AddWindow(&self, key String) StageSet {
+        if self.owner.Has(key) {
+            return match self.FindSet(self.ownerOf(key)) {
+                Some(known): known
+                None: NewStageSet(0)
+            }
+        }
+        self.ensureActive()
+        const id = self.activeId()
+        self.pushWindow(id, key)
+        self.owner.Set(key, id)
+        self.Changed.Emit()
+        col.At(self.active, 0)
+    }
+
+    // Forgets a window; an inactive set left empty goes away.
+    fn RemoveWindow(&self, key String) void {
+        if !self.owner.Has(key) return
+        const id = self.ownerOf(key)
+        self.dropWindow(id, key)
+        discard self.owner.Remove(key)
+        removeText(&self.hidden, key)
+        removeText(&self.userMinimized, key)
+        self.dropIfEmpty(id)
+        self.Changed.Emit()
+    }
+
+    fn dropIfEmpty(&self, id u32) void {
+        if self.active.Len() > 0 && id == self.activeId() return
+        const index = self.InactiveIndex(id)
+        if index < 0 return
+        if col.At(self.inactive, index).Windows.Len() == 0 {
+            discard self.inactive.RemoveAt(index)
+        }
+    }
+
+    // Records whether the person minimized a window of a set.
+    fn SetUserMinimized(&self, key String, minimized bool) void {
+        if !self.owner.Has(key) return
+        if minimized {
+            addText(&self.userMinimized, key)
+            return
+        }
+        removeText(&self.userMinimized, key)
+    }
+
+    // Makes the set with the identifier id active and plans the windows to
+    // hide and show.
+    fn Activate(&self, id u32) StagePlan {
+        var plan = newStagePlan()
+        const index = self.InactiveIndex(id)
+        if index < 0 return plan
+        var target = self.inactive.RemoveAt(index)
+        if self.active.Len() > 0 {
+            const previous = self.active.RemoveAt(0)
+            var position = 0
+            while position < previous.Windows.Len() {
+                const key = col.TextAt(previous.Windows, position)
+                if !stageHasText(self.userMinimized, key) &&
+                    !stageHasText(self.hidden, key) {
+                    addText(&self.hidden, key)
+                    plan.Hide.Push(key + "")
+                }
+                position += 1
+            }
+            if previous.Windows.Len() > 0 {
+                self.inactive.Insert(0, $previous)
+            }
+        }
+        var position = 0
+        while position < target.Windows.Len() {
+            const key = col.TextAt(target.Windows, position)
+            if stageHasText(self.hidden, key) {
+                removeText(&self.hidden, key)
+                plan.Show.Push(key + "")
+            }
+            position += 1
+        }
+        self.active.Push($target)
+        self.Changed.Emit()
+        plan
+    }
+
+    fn applyMoveVisibility(
+        &self,
+        &plan StagePlan,
+        key String,
+        sourceActive bool,
+        targetActive bool
+    ) void {
+        if targetActive && stageHasText(self.hidden, key) {
+            removeText(&self.hidden, key)
+            plan.Show.Push(key + "")
+            return
+        }
+        if !targetActive && sourceActive &&
+            !stageHasText(self.userMinimized, key) &&
+            !stageHasText(self.hidden, key) {
+            addText(&self.hidden, key)
+            plan.Hide.Push(key + "")
+        }
+    }
+
+    // Moves a window to the set targetId, or to a new set when targetId is
+    // 0, and plans the windows to hide and show.
+    fn MoveWindow(&self, key String, targetId u32) StagePlan {
+        var plan = newStagePlan()
+        if !self.owner.Has(key) return plan
+        const source = self.ownerOf(key)
+        var target = targetId
+        if targetId != 0 && !self.hasSet(targetId) return plan
+        if target == source return plan
+        if target == 0 {
+            target = takeStageSetId()
+            self.inactive.Insert(0, NewStageSet(target))
+        }
+        const sourceActive = self.active.Len() > 0 && source == self.activeId()
+        const targetActive = self.active.Len() > 0 && target == self.activeId()
+        self.dropWindow(source, key)
+        self.pushWindow(target, key)
+        self.owner.Set(key, target)
+        self.applyMoveVisibility(&plan, key, sourceActive, targetActive)
+        self.dropIfEmpty(source)
+        self.Changed.Emit()
+        plan
+    }
+
+    // Records that a window is on screen again.
+    fn MarkShown(&self, key String) void {
+        removeText(&self.hidden, key)
+        removeText(&self.userMinimized, key)
+    }
+
+    // Forgets every set and returns the windows the stage hid, so they can
+    // be shown again.
+    fn Clear(&self) col.Vec<String> {
+        const restore = copyTexts(self.hidden)
+        self.hidden.Clear()
+        self.userMinimized.Clear()
+        self.owner.Clear()
+        self.inactive.Clear()
+        self.active.Clear()
+        self.Changed.Emit()
+        restore
+    }
+}
+
+fn appendTexts(&keys col.Vec<String>, more col.Vec<String>) void {
+    var index = 0
+    while index < more.Len() {
+        keys.Push(col.TextAt(more, index))
+        index += 1
+    }
+}
+
+// Creates an empty stage model.
+fn NewStageModel() StageModel {
+    StageModel {
+        active = col.NewVec<StageSet>()
+        inactive = col.NewVec<StageSet>()
+        owner = col.NewMap<u32>()
+        hidden = col.NewVec<String>()
+        userMinimized = col.NewVec<String>()
+        Changed = sinty.NewSignal()
+    }
+}

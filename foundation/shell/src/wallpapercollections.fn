@@ -1,0 +1,758 @@
+package shell
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+// A wallpaper collection described by a .collection file.
+struct WallpaperCollectionInfo implements col.Cloner<WallpaperCollectionInfo> {
+    // Tells the collection apart from the others.
+    Id String
+    // The name to show.
+    Name String
+    // Who made the images.
+    Artist String
+    // The folder holding the images.
+    Dir String
+    // The kind of collection, such as static.
+    Type String
+    // Where an imported collection came from; empty for installed ones.
+    Origin String
+    // The .collection file describing it.
+    RegistryPath String
+    // Tells whether it came from an online catalog.
+    ThemePack bool
+    // Tells whether the user may delete it.
+    Deletable bool
+    deletionHome String
+
+    // Returns a copy.
+    fn Clone(self) WallpaperCollectionInfo {
+        WallpaperCollectionInfo {
+            Id = self.Id + ""
+            Name = self.Name + ""
+            Artist = self.Artist + ""
+            Dir = self.Dir + ""
+            Type = self.Type + ""
+            Origin = self.Origin + ""
+            RegistryPath = self.RegistryPath + ""
+            ThemePack = self.ThemePack
+            Deletable = self.Deletable
+            deletionHome = self.deletionHome + ""
+        }
+    }
+
+    // Tells whether a file URI points inside the collection folder.
+    fn ContainsUri(self, uri String) bool {
+        const path = fileFromUri(uri)
+        path != "" && pathIsWithin(path, self.Dir)
+    }
+
+    // Tells whether the collection was imported into the home folder and
+    // can be deleted.
+    fn CanDeleteNow(self) bool {
+        texts.Trim(self.Origin) != "" && self.RegistryPath != "" &&
+            pathIsWithin(self.Dir, self.deletionHome) &&
+            pathIsWithin(self.RegistryPath, self.deletionHome)
+    }
+}
+
+fn isThemePackId(id String) bool {
+    id == "pling" || id == "kde-look" || id == "gnome-look" || id == "bing" ||
+        id == "ocs" || id == "openverse" || id == "unsplash" ||
+        id == "imported-ocs" || text.StartsWith(id, "ocs-")
+}
+
+// Describes a collection; the user home decides what may be deleted.
+fn NewWallpaperCollectionInfo(
+    id String,
+    name String,
+    artist String,
+    folder String,
+    kind String,
+    origin String,
+    registryPath String,
+    userHome String
+) WallpaperCollectionInfo {
+    var home = userHome + ""
+    if home == "" {
+        home = glib.GetHomeDir()
+    }
+    var info = WallpaperCollectionInfo {
+        Id = id + ""
+        Name = name + ""
+        Artist = artist + ""
+        Dir = folder + ""
+        Type = kind + ""
+        Origin = origin + ""
+        RegistryPath = registryPath + ""
+        ThemePack = isThemePackId(id)
+        Deletable = false
+        deletionHome = home
+    }
+    info.Deletable = info.CanDeleteNow()
+    info
+}
+
+// Resolves a path with every link followed, or gives nothing when it
+// does not exist.
+fn RealPath(path String) Option<String> {
+    const resolved = fs.Canonicalize(path) else {
+        return .None
+    }
+    .Some(resolved)
+}
+
+fn pathIsWithin(path String, parent String) bool {
+    const realPath = match RealPath(path) {
+        Some(found): found
+        None: { return false }
+    }
+    const realParent = match RealPath(parent) {
+        Some(found): found
+        None: { return false }
+    }
+    realPath == realParent || text.StartsWith(realPath, realParent + "/")
+}
+
+fn buildPath(first String, second String) String {
+    if text.EndsWith(first, "/") return first + second
+    first + "/" + second
+}
+
+// The folders searched for .collection files: the system folders first,
+// so they win, then the user folder.
+fn DefaultCollectionRoots() texts.List {
+    var roots = texts.NewList()
+    const system = sinty.SystemDataDirs()
+    var index = 0
+    while index < system.Len() {
+        const shared = system.At(index)
+        roots.Append(buildPath(shared, "singularity/wallpaper-collections"))
+        index += 1
+    }
+    roots.Append(
+        buildPath(glib.GetUserDataDir(), "singularity/wallpaper-collections")
+    )
+    roots
+}
+
+fn isDirectory(path String) bool {
+    const kind = fs.Kind(path) else {
+        return false
+    }
+    match kind {
+        Directory: true
+        _: false
+    }
+}
+
+fn isCollectionFile(path String) bool {
+    const kind = fs.Kind(path) else {
+        return false
+    }
+    match kind {
+        File: true
+        _: false
+    }
+}
+
+fn builtinCollectionFolder() Option<String> {
+    var candidates = texts.NewList()
+    const system = sinty.SystemDataDirs()
+    var index = 0
+    while index < system.Len() {
+        const shared = system.At(index)
+        candidates.Append(buildPath(shared, "backgrounds/singularity"))
+        index += 1
+    }
+    const userData = glib.GetUserDataDir()
+    candidates.Append(buildPath(userData, "backgrounds/singularity"))
+    const current = glib.GetCurrentDir()
+    candidates.Append(buildPath(current, "subprojects/singularity-wallpapers"))
+    const bundled = "../subprojects/singularity-wallpapers"
+    candidates.Append(buildPath(current, bundled))
+    match glib.FileReadLink("/proc/self/exe") {
+        Ok(program): {
+            const folder = glib.PathGetDirname(program)
+            const installed = "../share/backgrounds/singularity"
+            candidates.Append(buildPath(folder, installed))
+            candidates.Append(
+                buildPath(folder, "../../subprojects/singularity-wallpapers")
+            )
+        }
+        Err(_): {}
+    }
+    index = 0
+    while index < candidates.Len() {
+        if isDirectory(candidates.At(index)) {
+            return .Some(candidates.At(index) + "")
+        }
+        index += 1
+    }
+    .None
+}
+
+fn listFolder(path String) texts.List {
+    var names = texts.NewList()
+    var reader = match fs.OpenDir(path) {
+        Ok(opened): opened
+        Err(error): {
+            discard error
+            return names
+        }
+    }
+    while true {
+        const next = reader.Next() else {
+            break
+        }
+        match next {
+            Some(name): names.Append($name)
+            None: { break }
+        }
+    }
+    match reader.Close() {
+        Ok(_): {}
+        Err(_): {}
+    }
+    names.Sorted()
+}
+
+fn collectionText(file keyfile.KeyFile, key String) String {
+    const value = file.String("Collection", key) else {
+        return ""
+    }
+    texts.Trim(value)
+}
+
+fn readCollection(
+    root String,
+    filename String
+) Option<WallpaperCollectionInfo> {
+    const path = buildPath(root, filename)
+    const file = keyfile.Open(path, keyfile.NoFlags()) else {
+        return .None
+    }
+    const folder = collectionText(file, "Dir")
+    if folder == "" return .None
+    var id = collectionText(file, "Id")
+    if id == "" {
+        id = texts.Slice(
+            filename,
+            0,
+            text.ByteLen(filename) - text.ByteLen(".collection")
+        )
+    }
+    var name = collectionText(file, "Name")
+    if name == "" {
+        name = id + ""
+    }
+    var kind = collectionText(file, "Type")
+    if kind == "" {
+        kind = "static"
+    }
+    .Some(
+        NewWallpaperCollectionInfo(
+            id,
+            name,
+            collectionText(file, "Artist"),
+            folder,
+            kind,
+            collectionText(file, "Origin"),
+            path,
+            ""
+        )
+    )
+}
+
+fn collectRootCollections(
+    root String,
+    &seen texts.List,
+    &results col.Vec<WallpaperCollectionInfo>
+) void {
+    if !isDirectory(root) return
+    const names = listFolder(root)
+    var at = 0
+    while at < names.Len() {
+        const filename = names.At(at)
+        at += 1
+        if !text.EndsWith(filename, ".collection") continue
+        match readCollection(root, filename) {
+            Some(info): {
+                if !seen.Contains(info.Id) {
+                    seen.Append(info.Id + "")
+                    results.Push($info)
+                }
+            }
+            None: {}
+        }
+    }
+}
+
+fn prependBuiltinCollection(
+    &results col.Vec<WallpaperCollectionInfo>
+) void {
+    const folder = match builtinCollectionFolder() {
+        Some(found): found
+        None: { return }
+    }
+    const builtin = NewWallpaperCollectionInfo(
+        "singularity",
+        "Singularity",
+        "Singularity",
+        folder,
+        "static",
+        "",
+        "",
+        ""
+    )
+    var index = 0
+    while index < results.Len() {
+        if col.At(results, index).Id == "singularity" {
+            results.Put(index, $builtin)
+            return
+        }
+        index += 1
+    }
+    results.Insert(0, $builtin)
+}
+
+// Reads the collections of a list of folders; an id seen in an earlier
+// folder wins. When a default folder is searched, the built-in
+// Singularity collection comes first.
+fn ParseWallpaperCollections(
+    roots texts.List
+) col.Vec<WallpaperCollectionInfo> {
+    var results = col.NewVec<WallpaperCollectionInfo>()
+    var seen = texts.NewList()
+    const defaults = DefaultCollectionRoots()
+    var builtinFallback = false
+    var index = 0
+    while index < roots.Len() {
+        const root = roots.At(index)
+        if defaults.Contains(root) {
+            builtinFallback = true
+        }
+        collectRootCollections(root, &seen, &results)
+        index += 1
+    }
+    if builtinFallback {
+        prependBuiltinCollection(&results)
+    }
+    results
+}
+
+fn isImageFile(path String) bool {
+    const head = fs.ReadBytesSync(path, 4096) else {
+        return false
+    }
+    const kind = gio.GuessContentType(path, head)
+    if kind == "" return false
+    gio.ContentTypeIsA(kind, "image/*")
+}
+
+fn imageCount(folder String) i32 {
+    const names = listFolder(folder)
+    var count = 0
+    var index = 0
+    while index < names.Len() {
+        const path = buildPath(folder, names.At(index))
+        if isCollectionFile(path) && isImageFile(path) {
+            count += 1
+        }
+        index += 1
+    }
+    count
+}
+
+fn removeTree(path String) bool {
+    fs.RemoveTree(path, 1000000, 64) else {
+        return false
+    }
+    true
+}
+
+fn removeFile(path String) bool {
+    fs.RemoveFile(path) else {
+        return false
+    }
+    true
+}
+
+fn updateLegacyManifest(folder String, basename String) void {
+    const path = buildPath(folder, "pack.json")
+    if !isCollectionFile(path) return
+    const data = fs.ReadTextSync(path, 16777216) else {
+        return
+    }
+    const parsed = tree.Parse(data) else {
+        return
+    }
+    var root = match parsed {
+        Object(members): members
+        _: { return }
+    }
+    const images = match root.Take("images") {
+        Some(value): match value {
+            Array(list): list
+            _: { return }
+        }
+        None: { return }
+    }
+    var kept = tree.NewArray()
+    var items = images
+    while true {
+        const next = items.PopFront()
+        match next {
+            Some(item): keepLegacyImage(&kept, $item, basename)
+            None: { break }
+        }
+    }
+    match root.Set("images", .Array($kept)) {
+        Ok: {}
+        Err(_): {}
+    }
+    const written = tree.Stringify(.Object($root)) else {
+        return
+    }
+    fs.WriteTextAtomic(path, written, 16777216) else {
+        return
+    }
+}
+
+fn keepLegacyImage(&kept tree.Array, $item tree.Value, basename String) void {
+    var members = match item {
+        Object(found): found
+        Null: {
+            kept.Add(.Null)
+            return
+        }
+        Bool(state): {
+            kept.Add(.Bool(state))
+            return
+        }
+        Number(value): {
+            kept.Add(.Number(value))
+            return
+        }
+        Text(value): {
+            kept.Add(.Text(value))
+            return
+        }
+        Array(list): {
+            kept.Add(.Array($list))
+            return
+        }
+    }
+    var rebuilt = tree.NewObject()
+    var named = false
+    while true {
+        const entry = members.PopFront()
+        match entry {
+            Some(pair): {
+                const tree.ObjectEntry { Key Value } = pair
+                if Key == "file" {
+                    match sjson.TextOf(Value) {
+                        Some(name): {
+                            named = name == basename
+                        }
+                        None: {}
+                    }
+                }
+                match rebuilt.Set($Key, $Value) {
+                    Ok: {}
+                    Err(_): {}
+                }
+            }
+            None: { break }
+        }
+    }
+    if !named {
+        kept.Add(.Object($rebuilt))
+    }
+}
+
+// Deletes an imported collection with its folder and .collection file.
+fn DeleteWallpaperPack(
+    collection WallpaperCollectionInfo
+) Result<void, String> {
+    if !collection.CanDeleteNow() return .Err("Protected wallpaper collection")
+    if !removeTree(collection.Dir) {
+        return .Err("Cannot remove " + collection.Dir)
+    }
+    if !removeFile(collection.RegistryPath) {
+        return .Err("Cannot remove " + collection.RegistryPath)
+    }
+    .Ok
+}
+
+// Tells whether deleting a collection takes away the wallpaper in use.
+fn NeedsBackgroundFallback(
+    collection WallpaperCollectionInfo,
+    activeUri String
+) bool {
+    activeUri != "" && collection.ContainsUri(activeUri)
+}
+
+// Tells whether a file URI points at a dynamic wallpaper.
+fn IsDynamicEntry(uri String) bool {
+    const path = fileFromUri(uri)
+    path != "" && IsDynamicPath(path)
+}
+
+fn realLocation(path String) Option<String> {
+    match RealPath(glib.PathGetDirname(path)) {
+        Some(parent): .Some(buildPath(parent, glib.PathGetBasename(path)))
+        None: .None
+    }
+}
+
+fn isRemovable(path String) bool {
+    const kind = fs.Kind(path) else {
+        return false
+    }
+    match kind {
+        File: true
+        SymbolicLink: true
+        _: false
+    }
+}
+
+fn findDynamicManifests(folder String, depth i32, &found texts.List) void {
+    const names = listFolder(folder)
+    var index = 0
+    while index < names.Len() {
+        const child = buildPath(folder, names.At(index))
+        index += 1
+        const kind = fs.Kind(child) else {
+            continue
+        }
+        match kind {
+            Directory: {
+                if depth < 2 {
+                    findDynamicManifests(child, depth + 1, &found)
+                }
+            }
+            File: {
+                if IsDynamicPath(child) {
+                    found.Append($child)
+                }
+            }
+            _: {}
+        }
+    }
+}
+
+fn treeHasFiles(folder String) bool {
+    var reader = match fs.OpenDir(folder) {
+        Ok(opened): opened
+        Err(error): {
+            discard error
+            return true
+        }
+    }
+    while true {
+        const next = reader.Next() else {
+            match reader.Close() {
+                Ok(_): {}
+                Err(_): {}
+            }
+            return true
+        }
+        match next {
+            Some(name): {
+                const child = buildPath(folder, name)
+                if !isDirectory(child) || treeHasFiles(child) {
+                    match reader.Close() {
+                        Ok(_): {}
+                        Err(_): {}
+                    }
+                    return true
+                }
+            }
+            None: { break }
+        }
+    }
+    match reader.Close() {
+        Ok(_): {}
+        Err(_): {}
+    }
+    false
+}
+
+fn dynamicImages(wallpaper DynamicWallpaper) texts.List {
+    var list = wallpaper.Images()
+    if wallpaper.Preview != "" {
+        list.Append(wallpaper.Preview + "")
+    }
+    list
+}
+
+fn collectSharedDynamicImages(
+    dir String,
+    realManifest String
+) texts.List {
+    var shared = texts.NewList()
+    var others = texts.NewList()
+    findDynamicManifests(dir, 0, &others)
+    var index = 0
+    while index < others.Len() {
+        const other = others.At(index)
+        index += 1
+        const realOther = match realLocation(other) {
+            Some(found): found
+            None: { continue }
+        }
+        if realOther == realManifest continue
+        const loaded = LoadDynamicWallpaper(other) else {
+            continue
+        }
+        const images = dynamicImages(loaded)
+        var at = 0
+        while at < images.Len() {
+            match realLocation(images.At(at)) {
+                Some(found): shared.Append($found)
+                None: {}
+            }
+            at += 1
+        }
+    }
+    shared
+}
+
+// Lists the image files that only one dynamic wallpaper of a collection
+// uses, which deleting it may remove.
+fn DynamicFilesToDelete(
+    collection WallpaperCollectionInfo,
+    manifest String
+) texts.List {
+    var result = texts.NewList()
+    const realManifest = match realLocation(manifest) {
+        Some(found): found
+        None: { return result }
+    }
+    const realRoot = match RealPath(collection.Dir) {
+        Some(found): found
+        None: { return result }
+    }
+    const realOwner = match RealPath(glib.PathGetDirname(manifest)) {
+        Some(found): found
+        None: { return result }
+    }
+    if realOwner != realRoot && !text.StartsWith(realOwner, realRoot + "/") {
+        return result
+    }
+    const wallpaper = LoadDynamicWallpaper(manifest) else {
+        return result
+    }
+    const shared = collectSharedDynamicImages(collection.Dir, realManifest)
+    const images = dynamicImages(wallpaper)
+    var index = 0
+    while index < images.Len() {
+        const image = images.At(index)
+        index += 1
+        if image == "" || !text.StartsWith(image, "/") continue
+        const realImage = match realLocation(image) {
+            Some(found): found
+            None: { continue }
+        }
+        if realImage == realManifest continue
+        if !text.StartsWith(realImage, realOwner + "/") continue
+        if shared.Contains(realImage) || result.Contains(realImage) continue
+        if !isRemovable(realImage) continue
+        result.Append($realImage)
+    }
+    result
+}
+
+fn lastDot(value String) u64 {
+    var found u64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        if texts.ByteAt(value, index) == 46 {
+            found = index
+        }
+        index += 1
+    }
+    found
+}
+
+fn deleteDynamic(
+    collection WallpaperCollectionInfo,
+    manifest String
+) Result<bool, String> {
+    const frames = DynamicFilesToDelete(collection, manifest)
+    var index = 0
+    while index < frames.Len() {
+        if !removeFile(frames.At(index)) {
+            return .Err("Cannot remove " + frames.At(index))
+        }
+        index += 1
+    }
+    if !removeFile(manifest) return .Err("Cannot remove " + manifest)
+    const realRoot = RealPath(collection.Dir)
+    const realOwner = RealPath(glib.PathGetDirname(manifest))
+    match realRoot {
+        Some(root): match realOwner {
+            Some(owner): {
+                const inside = owner != root &&
+                    text.StartsWith(owner, root + "/")
+                if inside && !treeHasFiles(owner) {
+                    discard removeTree(owner)
+                }
+            }
+            None: {}
+        }
+        None: {}
+    }
+    if !treeHasFiles(collection.Dir) {
+        DeleteWallpaperPack(collection) else error {
+            return .Err(error)
+        }
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+fn removeImageSidecar(dir String, basename String) void {
+    const dot = lastDot(basename)
+    if dot == 0 return
+    const sidecar = buildPath(dir, texts.Slice(basename, 0, dot) + ".json")
+    if isCollectionFile(sidecar) {
+        discard removeFile(sidecar)
+    }
+}
+
+// Deletes one image of an imported collection, with its sidecar. Returns
+// true when that removed the last image and so the whole collection.
+fn DeleteWallpaperImage(
+    collection WallpaperCollectionInfo,
+    uri String
+) Result<bool, String> {
+    if !collection.CanDeleteNow() || !collection.ContainsUri(uri) {
+        return .Err("Protected wallpaper image")
+    }
+    const path = fileFromUri(uri)
+    if path == "" || !isCollectionFile(path) {
+        return .Err("Wallpaper image is not a regular file")
+    }
+    if IsDynamicPath(path) return deleteDynamic(collection, path)
+    if !removeFile(path) return .Err("Cannot remove " + path)
+    const basename = glib.PathGetBasename(path)
+    removeImageSidecar(collection.Dir, basename)
+    updateLegacyManifest(collection.Dir, basename)
+    if imageCount(collection.Dir) == 0 {
+        DeleteWallpaperPack(collection) else error {
+            return .Err(error)
+        }
+        return .Ok(true)
+    }
+    .Ok(false)
+}

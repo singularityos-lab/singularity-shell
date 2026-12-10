@@ -1,0 +1,431 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib
+import sit.gobject as gobject
+import std.text
+import texts
+
+extern c fn actionParseDetailedName(
+    detailed *const u8,
+    name **u8,
+    target **void,
+    error **void
+) i32 as g_action_parse_detailed_name
+
+extern c fn variantIsObjectPath(
+    path *const u8
+) i32 as g_variant_is_object_path
+
+extern c fn variantUnref(value *void) void as g_variant_unref
+
+extern c fn errorFree(error *void) void as g_error_free
+
+// The interface apps export to list their keyboard shortcuts.
+fn AppAccelsInterface() String {
+    "dev.sinty.ActionAccels1"
+}
+
+fn appAccelsLimit() i32 {
+    500
+}
+
+fn accelsDoneKey() String {
+    "shell-app-accels"
+}
+
+// One action of an app with its keyboard shortcuts.
+struct AppAccel implements col.Cloner<AppAccel> {
+    // The detailed action name, such as app.quit.
+    Action String
+    // The shortcuts, such as <Control>q.
+    Accels texts.List
+    // What the action does, for people.
+    Label String
+    // The group the action is listed under.
+    Group String
+
+    // Returns a copy.
+    fn Clone(self) AppAccel {
+        AppAccel {
+            Action = self.Action + ""
+            Accels = self.Accels.Without("")
+            Label = self.Label + ""
+            Group = self.Group + ""
+        }
+    }
+}
+
+// Returns the object an app with this bus name exports its actions on.
+fn AppAccelsObjectPath(busName String) String {
+    "/" + texts.Replace(texts.Replace(busName, ".", "/"), "-", "_")
+}
+
+// Returns the action name of a detailed action, without its target.
+fn ActionBaseName(detailed String) Option<String> {
+    const spelled = glib.NewCText(detailed)
+    // SAFETY: the out pointers are locals; what GLib returns is freed here.
+    unsafe {
+        var name = null<*u8>()
+        var target = null<*void>()
+        var error = null<*void>()
+        const parsed = actionParseDetailedName(
+            spelled.Pointer(),
+            addressOf(name),
+            addressOf(target),
+            addressOf(error)
+        )
+        if !isNull(target) {
+            variantUnref(target)
+        }
+        if parsed == 0 {
+            if !isNull(error) {
+                errorFree(error)
+            }
+            return .None
+        }
+        return .Some(glib.TextFromFull(name))
+    }
+}
+
+// Reads the reply of ListAccels. With enabled actions, app actions are kept
+// only when enabled if filterApp is set, and window actions only when
+// enabled if filterWindow is set.
+fn ParseAppAccels(
+    list sinty.Variant,
+    enabled Option<texts.List>,
+    filterApp bool,
+    filterWindow bool
+) col.Vec<AppAccel> {
+    var result = col.NewVec<AppAccel>()
+    var index = 0
+    while index < list.Len() {
+        const entry = list.At(index)
+        const actionName = entry.LookupText("action", "")
+        const accels = match entry.Lookup("accels") {
+            Some(found): found
+            None: sinty.VariantStrings(texts.NewList())
+        }
+        const keep = actionName != "" && accels.Is("as") && accels.Len() > 0 &&
+            actionAllowed(actionName, enabled, filterApp, filterWindow)
+        if keep {
+            result.Push(AppAccel {
+                Action = actionName
+                Accels = accels.Strings()
+                Label = entry.LookupText("label", "")
+                Group = entry.LookupText("group", "")
+            })
+        }
+        index += 1
+    }
+    result
+}
+
+fn actionAllowed(
+    actionName String,
+    enabled Option<texts.List>,
+    filterApp bool,
+    filterWindow bool
+) bool {
+    match enabled {
+        Some(allowed): {
+            const name = match ActionBaseName(actionName) {
+                Some(found): found
+                None: { return false }
+            }
+            const checked = (filterApp && text.StartsWith(name, "app.")) ||
+                (filterWindow && text.StartsWith(name, "win."))
+            !checked || allowed.Contains(name)
+        }
+        None: true
+    }
+}
+
+// Describes a list of shortcuts in one text, to tell when it changed.
+fn AppAccelsSignature(list col.Vec<AppAccel>) String {
+    var out = ""
+    var index = 0
+    while index < list.Len() {
+        const entry = col.At(list, index)
+        out += entry.Action + "\t" + entry.Label + "\t" + entry.Group + "\t" +
+            texts.Join(entry.Accels, ",") + "\n"
+        index += 1
+    }
+    out
+}
+
+// Asks a running app for its shortcuts, kept to the actions it has
+// enabled. The handler gets them, or nothing when the app does not list
+// any.
+fn FetchAppAccels(
+    bus sinty.Bus,
+    busName String,
+    $done fn(Option<col.Vec<AppAccel>>) void
+) void {
+    const carrier = gobject.Own(gio.NewCancellable().Pointer(), false)
+    sinty.OnObjectText(
+        carrier,
+        accelsDoneKey(),
+        fn(payload String) void capture(carrier, $done) {
+            done(decodeAccels(payload))
+            discard glib.IdleAddFull(
+                200,
+                fn() bool capture(carrier) {
+                    gobject.Unref(carrier)
+                    false
+                }
+            )
+        }
+    )
+    const named = busName + ""
+    const path = AppAccelsObjectPath(busName)
+    const targetPath = path + ""
+    bus.CallWith(
+        busName,
+        path,
+        AppAccelsInterface(),
+        "ListAccels",
+        sinty.VariantTuple0(),
+        sinty.BusCallNoAutoStart(),
+        appAccelsLimit(),
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus,
+            carrier,
+            $named,
+            $targetPath
+        ) {
+            discard problem
+            match reply {
+                Some(listed): {
+                    if !listed.Is("(aa{sv})") {
+                        sinty.EmitObjectText(carrier, accelsDoneKey(), "")
+                        return
+                    }
+                    describeApp(bus, carrier, named, targetPath, listed.Print())
+                }
+                None: {
+                    sinty.EmitObjectText(carrier, accelsDoneKey(), "")
+                }
+            }
+        }
+    )
+}
+
+fn describeApp(
+    bus sinty.Bus,
+    carrier *void,
+    busName String,
+    path String,
+    listed String
+) void {
+    const named = busName + ""
+    const object = path + ""
+    const kept = listed + ""
+    describeAll(
+        bus,
+        busName,
+        path,
+        fn(described Option<sinty.Variant>) void capture(
+            bus,
+            carrier,
+            $named,
+            $object,
+            $kept
+        ) {
+            const enabled = enabledActions(described, "app")
+            var flags = "0"
+            match described {
+                Some(_): { flags = "1" }
+                None: {}
+            }
+            windowPath(bus, carrier, named, object, kept, flags, enabled)
+        }
+    )
+}
+
+fn windowPath(
+    bus sinty.Bus,
+    carrier *void,
+    busName String,
+    appPath String,
+    listed String,
+    flags String,
+    enabled String
+) void {
+    const named = busName + ""
+    const kept = listed + ""
+    const marks = flags + ""
+    const on = enabled + ""
+    bus.CallWith(
+        busName,
+        appPath,
+        "org.gtk.Actions",
+        "Describe",
+        sinty.VariantTuple1(sinty.VariantText("active-window-path")),
+        sinty.BusCallNoAutoStart(),
+        appAccelsLimit(),
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus,
+            carrier,
+            $named,
+            $kept,
+            $marks,
+            $on
+        ) {
+            discard problem
+            const window = activeWindowPath(reply)
+            if window == "" {
+                finishAccels(carrier, marks + "0", on, kept)
+                return
+            }
+            describeWindow(bus, carrier, named, window, kept, marks, on)
+        }
+    )
+}
+
+fn describeWindow(
+    bus sinty.Bus,
+    carrier *void,
+    busName String,
+    path String,
+    listed String,
+    flags String,
+    enabled String
+) void {
+    const kept = listed + ""
+    const marks = flags + ""
+    const on = enabled + ""
+    describeAll(
+        bus,
+        busName,
+        path,
+        fn(described Option<sinty.Variant>) void capture(
+            carrier,
+            $kept,
+            $marks,
+            $on
+        ) {
+            var both = on + enabledActions(described, "win")
+            var windowFlag = "0"
+            match described {
+                Some(_): { windowFlag = "1" }
+                None: {}
+            }
+            finishAccels(carrier, marks + windowFlag, both, kept)
+        }
+    )
+}
+
+fn describeAll(
+    bus sinty.Bus,
+    busName String,
+    path String,
+    $done fn(Option<sinty.Variant>) void
+) void {
+    bus.CallWith(
+        busName,
+        path,
+        "org.gtk.Actions",
+        "DescribeAll",
+        sinty.VariantTuple0(),
+        sinty.BusCallNoAutoStart(),
+        appAccelsLimit(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            discard problem
+            match reply {
+                Some(found): {
+                    if found.Is("(a{s(bgav)})") {
+                        done(.Some(found.At(0)))
+                        return
+                    }
+                    done(.None)
+                }
+                None: done(.None)
+            }
+        }
+    )
+}
+
+// Lists the enabled actions of a DescribeAll reply, one per line, with a
+// prefix such as app.
+fn enabledActions(described Option<sinty.Variant>, prefix String) String {
+    match described {
+        Some(actions): {
+            var out = ""
+            var index = 0
+            while index < actions.Len() {
+                const entry = actions.At(index)
+                if entry.At(1).At(0).Bool() {
+                    out += prefix + "." + entry.At(0).Text() + "\n"
+                }
+                index += 1
+            }
+            out
+        }
+        None: ""
+    }
+}
+
+fn activeWindowPath(reply Option<sinty.Variant>) String {
+    match reply {
+        Some(found): {
+            if !found.Is("((bgav))") return ""
+            const states = found.At(0).At(2)
+            if states.Len() == 0 return ""
+            const state = states.At(0).Unboxed()
+            if !state.Is("s") return ""
+            const path = state.Text()
+            if path == "" return ""
+            const spelled = glib.NewCText(path)
+            // SAFETY: the text outlives the call.
+            unsafe {
+                if variantIsObjectPath(spelled.Pointer()) == 0 return ""
+            }
+            path
+        }
+        None: ""
+    }
+}
+
+fn finishAccels(
+    carrier *void,
+    flags String,
+    enabled String,
+    listed String
+) void {
+    sinty.EmitObjectText(
+        carrier,
+        accelsDoneKey(),
+        flags + "\n" + texts.Replace(enabled, "\n", "\t") + "\n" + listed
+    )
+}
+
+fn decodeAccels(payload String) Option<col.Vec<AppAccel>> {
+    if payload == "" return .None
+    const first = texts.Cut(payload, "\n")
+    const flags = first.Before + ""
+    const second = texts.Cut(first.After, "\n")
+    const listed = match sinty.ParseVariant("(aa{sv})", second.After) {
+        Some(found): found
+        None: { return .None }
+    }
+    var enabled = texts.NewList()
+    const names = texts.Split(second.Before, 9)
+    var index = 0
+    while index < names.Len() {
+        if names.At(index) != "" {
+            enabled.Append(names.At(index) + "")
+        }
+        index += 1
+    }
+    .Some(
+        ParseAppAccels(
+            listed.At(0),
+            .Some(enabled),
+            text.StartsWith(flags, "1"),
+            text.EndsWith(flags, "1")
+        )
+    )
+}
