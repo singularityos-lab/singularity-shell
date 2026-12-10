@@ -27,7 +27,6 @@ core_deps = [
   dependency('sit-1', version: '>= 4.10'),
   dependency('gio-2.0'),
   dependency('gio-unix-2.0'),
-  dependency('vte-2.91-gtk4'),
 ]
 
 shell_deps = [

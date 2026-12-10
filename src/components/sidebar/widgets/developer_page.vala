@@ -1,5 +1,4 @@
 using Sit;
-using Vte;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -44,8 +43,12 @@ namespace Singularity {
         private Label _total_mem_val;
         private Gee.HashMap<string, ProcLabels> _proc_labels_map;
 
-        /* Vte log terminal */
-        private Vte.Terminal? _terminal = null;
+        private const int LOG_TAIL_BYTES = 65536;
+        private const int LOG_MAX_LINES = 2000;
+        private TextView? _log_view = null;
+        private ScrolledWindow? _log_scroll = null;
+        private FileMonitor? _log_monitor = null;
+        private int64 _log_offset = 0;
 
         /* Signal handler IDs that must be disconnected on dispose */
         private ulong _sig_dbg_mode   = 0;
@@ -526,8 +529,8 @@ namespace Singularity {
 
             // Feed DebugManager log() calls into the terminal
             _sig_log = DebugManager.get_default ().log_message.connect ((module, level, msg) => {
-                if (_terminal != null)
-                    _terminal.feed ("[%s][%s] %s\r\n".printf (level, module, msg).data);
+                if (_log_view != null)
+                    append_log ("[%s][%s] %s\n".printf (level, module, msg));
             });
 
             var log_btns = new Box (Orientation.HORIZONTAL, 6);
@@ -537,7 +540,7 @@ namespace Singularity {
             log_btns.margin_bottom = 4;
             var clear_btn = new Button.with_label (_("Clear"));
             clear_btn.add_css_class ("pill");
-            clear_btn.clicked.connect (() => ensure_terminal (log_expander).reset (true, true));
+            clear_btn.clicked.connect (() => ensure_log_view (log_expander).buffer.text = "");
             var restart_log_btn = new Button.with_label (_("Restart Tail"));
             restart_log_btn.add_css_class ("pill");
             restart_log_btn.clicked.connect (() => start_tail (log_expander));
@@ -560,7 +563,7 @@ namespace Singularity {
             _shell_state_page.add_group (log_group);
 
             log_expander.notify["expanded"].connect (() => {
-                if (log_expander.expanded && _terminal == null)
+                if (log_expander.expanded && _log_view == null)
                     start_tail (log_expander);
             });
             update_live_labels ();
@@ -938,38 +941,101 @@ namespace Singularity {
 
         // Log tail
 
-        private Vte.Terminal ensure_terminal (ExpanderRow log_expander) {
-            if (_terminal != null)
-                return _terminal;
+        private TextView ensure_log_view (ExpanderRow log_expander) {
+            if (_log_view != null)
+                return _log_view;
 
-            _terminal = new Vte.Terminal ();
-            _terminal.set_size (80, 16);
-            _terminal.height_request = 220;
-            _terminal.vexpand = false;
-            _terminal.hexpand = true;
-            var bg = Sit.RGBA (); bg.parse ("#1e1e1e");
-            var fg = Sit.RGBA (); fg.parse ("#ffffff");
-            _terminal.set_color_background (bg);
-            _terminal.set_color_foreground (fg);
-            log_expander.add_row (_terminal);
-            return _terminal;
+            _log_view = new TextView ();
+            _log_view.editable = false;
+            _log_view.cursor_visible = false;
+            _log_view.monospace = true;
+            _log_view.wrap_mode = WrapMode.WORD_CHAR;
+            _log_view.top_margin = 8;
+            _log_view.bottom_margin = 8;
+            _log_view.left_margin = 10;
+            _log_view.right_margin = 10;
+            _log_scroll = new ScrolledWindow ();
+            _log_scroll.min_content_height = 220;
+            _log_scroll.max_content_height = 220;
+            _log_scroll.hexpand = true;
+            _log_scroll.vexpand = false;
+            _log_scroll.child = _log_view;
+            log_expander.add_row (_log_scroll);
+            return _log_view;
+        }
+
+        private void append_log (string text) {
+            if (_log_view == null)
+                return;
+            var buffer = _log_view.buffer;
+            TextIter end;
+            buffer.get_end_iter (out end);
+            buffer.insert (ref end, text, -1);
+            int excess = buffer.get_line_count () - LOG_MAX_LINES;
+            if (excess > 0) {
+                TextIter start, cut;
+                buffer.get_start_iter (out start);
+                buffer.get_iter_at_line (out cut, excess);
+                buffer.delete (ref start, ref cut);
+            }
+            if (_log_scroll != null) {
+                var adjustment = _log_scroll.vadjustment;
+                Idle.add (() => {
+                    adjustment.value = adjustment.upper - adjustment.page_size;
+                    return Source.REMOVE;
+                });
+            }
+        }
+
+        private void read_log_from (File file, int64 from) {
+            try {
+                var info = file.query_info (FileAttribute.STANDARD_SIZE, FileQueryInfoFlags.NONE);
+                int64 size = info.get_size ();
+                if (size < from)
+                    from = 0;
+                if (size == from) {
+                    _log_offset = size;
+                    return;
+                }
+                var stream = file.read ();
+                stream.seek (from, SeekType.SET);
+                var data = new uint8[size - from + 1];
+                size_t read = 0;
+                stream.read_all (data[0:size - from], out read);
+                stream.close ();
+                data[read] = 0;
+                _log_offset = from + (int64) read;
+                append_log (((string) data).make_valid ());
+            } catch (Error e) {
+                append_log ("Cannot read %s: %s\n".printf (file.get_path (), e.message));
+            }
         }
 
         private void start_tail (ExpanderRow log_expander) {
+            ensure_log_view (log_expander).buffer.text = "";
+            if (_log_monitor != null) {
+                _log_monitor.cancel ();
+                _log_monitor = null;
+            }
+            var file = File.new_for_path (LOG_FILE);
+            int64 start = 0;
             try {
-                var terminal = ensure_terminal (log_expander);
-                terminal.reset (true, true);
-                string[] argv = { "/usr/bin/tail", "-f", LOG_FILE };
-                terminal.spawn_async (PtyFlags.DEFAULT, null, argv, null,
-                    SpawnFlags.SEARCH_PATH, null, -1, null,
-                    (term, pid, err) => {
-                        if (err != null)
-                            terminal.feed (
-                                "Failed to start log tail: %s\r\n"
-                                .printf (err.message).data);
-                    });
+                var info = file.query_info (FileAttribute.STANDARD_SIZE, FileQueryInfoFlags.NONE);
+                start = int64.max (0, info.get_size () - LOG_TAIL_BYTES);
             } catch (Error e) {
-                warning ("Error starting tail: %s", e.message);
+                start = 0;
+            }
+            read_log_from (file, start);
+            try {
+                _log_monitor = file.monitor_file (FileMonitorFlags.WATCH_MOVES, null);
+                _log_monitor.changed.connect ((changed, other, kind) => {
+                    if (kind == FileMonitorEvent.CHANGES_DONE_HINT || kind == FileMonitorEvent.CHANGED)
+                        read_log_from (changed, _log_offset);
+                    else if (kind == FileMonitorEvent.CREATED)
+                        read_log_from (changed, 0);
+                });
+            } catch (Error e) {
+                warning ("Error watching %s: %s", LOG_FILE, e.message);
             }
         }
 
@@ -978,6 +1044,10 @@ namespace Singularity {
         protected override void dispose () {
             stop_update_timer ();
             stop_sdb_timer ();
+            if (_log_monitor != null) {
+                _log_monitor.cancel ();
+                _log_monitor = null;
+            }
             var dbg = DebugManager.get_default ();
             if (_sig_dbg_mode != 0) {
                 GLib.SignalHandler.disconnect (dbg, _sig_dbg_mode);
