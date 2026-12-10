@@ -1,0 +1,511 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.plugins as plugins
+import sinty.system as system
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import sit.peas as peas
+import std.env
+import std.fs
+import texts
+import xdg
+
+// Module name of the retired clipboard history plugin.
+fn ClipboardLegacyModule() String {
+    "clipboard-history"
+}
+
+// Marker file written after checking for the retired clipboard plugin.
+fn ClipboardMigrationMarker() String {
+    "legacy-plugin-migrated"
+}
+
+// Module name of the retired Pomodoro plugin.
+fn PomodoroLegacyModule() String {
+    "pomodoro"
+}
+
+// Replacement plugin enabled when retiring the Pomodoro plugin.
+fn PomodoroReplacementModule() String {
+    "clock-timer-tile"
+}
+
+// Marker file written after checking for the retired Pomodoro plugin.
+fn PomodoroMigrationMarker() String {
+    "pomodoro-plugin-migrated"
+}
+
+// Returns the directory where plugin retirement markers are kept.
+fn PluginMigrationStateDir() String {
+    var parts = texts.NewList()
+    parts.Append(xdg.DataHome())
+    parts.Append("singularity")
+    parts.Append("migrations")
+    system.BuildFilename(parts)
+}
+
+// Returns list without module and records in found whether it was present.
+fn WithoutPluginModule(
+    list texts.List,
+    module String,
+    &found bool
+) texts.List {
+    found = false
+    var kept = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        const entry = list.At(index)
+        index += 1
+        if entry == module {
+            found = true
+            continue
+        }
+        kept.Append(entry + "")
+    }
+    kept
+}
+
+fn markerPath(stateDir String, marker String) String {
+    var parts = texts.NewList()
+    parts.Append(stateDir + "")
+    parts.Append(marker + "")
+    system.BuildFilename(parts)
+}
+
+// Tells whether the retired clipboard plugin migration still needs to run.
+fn ClipboardMigrationNeeded(stateDir String) bool {
+    const exists = fs.Exists(
+        markerPath(stateDir, ClipboardMigrationMarker())
+    ) else {
+        return true
+    }
+    !exists
+}
+
+// Retires the legacy clipboard-history plugin in favour of built-in history.
+fn RunClipboardPluginMigration(
+    desktop gio.Settings,
+    clipboard Option<gio.Settings>,
+    stateDir String
+) bool {
+    if !ClipboardMigrationNeeded(stateDir) return false
+    var found = false
+    const kept = WithoutPluginModule(
+        sinty.SettingsStrings(desktop, "enabled-plugins"),
+        ClipboardLegacyModule(),
+        &found
+    )
+    if found {
+        sinty.SetSettingsStrings(desktop, "enabled-plugins", kept)
+        match clipboard {
+            Some(target): {
+                discard target.SetBoolean("history-enabled", true)
+            }
+            None: {}
+        }
+    }
+    match fs.CreateDirectory(stateDir) {
+        Ok: {}
+        Err(_): {}
+    }
+    var label = "absent\n"
+    if found {
+        label = "retired\n"
+    }
+    match fs.WriteTextAtomic(
+        markerPath(stateDir, ClipboardMigrationMarker()),
+        label,
+        1024
+    ) {
+        Ok: {}
+        Err(_): warning("clipboard: could not record the plugin migration")
+    }
+    found
+}
+
+// Tells whether the retired Pomodoro plugin migration still needs to run.
+fn PomodoroMigrationNeeded(stateDir String) bool {
+    const exists = fs.Exists(
+        markerPath(stateDir, PomodoroMigrationMarker())
+    ) else {
+        return true
+    }
+    !exists
+}
+
+// Retires the legacy Pomodoro plugin in favour of the Clock timer tile.
+fn RunPomodoroPluginMigration(
+    desktop gio.Settings,
+    stateDir String
+) bool {
+    if !PomodoroMigrationNeeded(stateDir) return false
+    var found = false
+    const kept = WithoutPluginModule(
+        sinty.SettingsStrings(desktop, "enabled-plugins"),
+        PomodoroLegacyModule(),
+        &found
+    )
+    if found {
+        sinty.SetSettingsStrings(desktop, "enabled-plugins", kept)
+        if gio.SettingsHasKey(desktop, "disabled-plugins") {
+            var wasOff = false
+            const off = WithoutPluginModule(
+                sinty.SettingsStrings(desktop, "disabled-plugins"),
+                PomodoroReplacementModule(),
+                &wasOff
+            )
+            if wasOff {
+                sinty.SetSettingsStrings(desktop, "disabled-plugins", off)
+            }
+        }
+    }
+    match fs.CreateDirectory(stateDir) {
+        Ok: {}
+        Err(_): {}
+    }
+    var label = "absent\n"
+    if found {
+        label = "retired\n"
+    }
+    match fs.WriteTextAtomic(
+        markerPath(stateDir, PomodoroMigrationMarker()),
+        label,
+        1024
+    ) {
+        Ok: {}
+        Err(_): warning("plugins: could not record the Pomodoro migration")
+    }
+    found
+}
+
+fn appendPluginDir(&dirs texts.List, path String) void {
+    if path == "" || dirs.Contains(path) return
+    dirs.Append(path + "")
+}
+
+// Returns the ordered search paths scanned for shell libpeas plugins.
+fn PluginSearchPaths() texts.List {
+    var dirs = texts.NewList()
+    const envPath = env.Get("SINGULARITY_PLUGIN_PATH") else {
+        return defaultPluginSearchPaths($dirs)
+    }
+    match envPath {
+        Some(raw): {
+            const parts = texts.Split(raw, 58)
+            var index = 0
+            while index < parts.Len() {
+                appendPluginDir(&dirs, parts.At(index))
+                index += 1
+            }
+        }
+        None: {}
+    }
+    defaultPluginSearchPaths($dirs)
+}
+
+fn defaultPluginSearchPaths($initial texts.List) texts.List {
+    var dirs = initial
+    match glib.FileReadLink("/proc/self/exe") {
+        Ok(exe): {
+            const prefix = glib.PathGetDirname(glib.PathGetDirname(exe))
+            appendPluginDir(&dirs, prefix + "/share/singularity/plugins")
+            appendPluginDir(&dirs, prefix + "/lib/singularity/plugins")
+            appendPluginDir(&dirs, prefix + "/lib64/singularity/plugins")
+            appendPluginDir(
+                &dirs,
+                prefix + "/lib/x86_64-linux-gnu/singularity/plugins"
+            )
+            appendPluginDir(
+                &dirs,
+                prefix + "/lib/aarch64-linux-gnu/singularity/plugins"
+            )
+        }
+        Err(_): {}
+    }
+    appendPluginDir(&dirs, xdg.DataHome() + "/singularity/plugins")
+    const systemDirs = xdg.DataDirectories()
+    var index = 0
+    while index < systemDirs.Len() {
+        appendPluginDir(&dirs, systemDirs.At(index) + "/singularity/plugins")
+        index += 1
+    }
+    dirs
+}
+
+struct loadedPlugin implements col.Cloner<loadedPlugin> {
+    module String
+    instance *void
+
+    fn Clone(self) loadedPlugin {
+        loadedPlugin {
+            module = self.module + ""
+            instance = self.instance
+        }
+    }
+}
+
+// Manages discovery, activation and lifecycle of shell libpeas plugins.
+struct PluginManager {
+    engineReady bool
+    engine *void
+    context plugins.PluginContext
+    settings *void
+    safeMode SafeMode
+    loaded col.Vec<loadedPlugin>
+
+    fn drop(&self) void {
+        var index = 0
+        while index < self.loaded.Len() {
+            const item = col.At(self.loaded, index)
+            if !isNull(item.instance) {
+                plugins.PluginDeactivate(item.instance)
+                gobject.Unref(item.instance)
+            }
+            index += 1
+        }
+        if !isNull(self.engine) {
+            gobject.Unref(self.engine)
+        }
+        if !isNull(self.settings) {
+            gobject.Unref(self.settings)
+        }
+    }
+
+    fn openSettings(self) Option<gio.Settings> {
+        if isNull(self.settings) return .None
+        .Some(gio.SettingsFrom(self.settings, false))
+    }
+
+    fn openEngine(&self) peas.Engine {
+        if !self.engineReady {
+            const defaultEngine = peas.EngineGetDefault()
+            const dirs = PluginSearchPaths()
+            var index = 0
+            while index < dirs.Len() {
+                const path = dirs.At(index)
+                defaultEngine.AddSearchPath(path, path)
+                index += 1
+            }
+            self.engine = gobject.Own(defaultEngine.Pointer(), false)
+            self.engineReady = true
+        }
+        peas.EngineFrom(self.engine, false)
+    }
+
+    fn loadedIndex(self, moduleName String) i32 {
+        var index = 0
+        while index < self.loaded.Len() {
+            if col.At(self.loaded, index).module == moduleName return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the SingularityPluginContext pointer shared with plugins.
+    // SAFETY: borrowed for the lifetime of this PluginManager.
+    fn ContextPointer(self) *void {
+        self.context.Pointer()
+    }
+
+    // Scans and loads every configured shell plugin when safe mode allows.
+    fn LoadPlugins(&self) void {
+        if !self.safeMode.Allows(.Plugins) return
+        match self.openSettings() {
+            Some(desktop): {
+                const stateDir = PluginMigrationStateDir()
+                if PomodoroMigrationNeeded(stateDir) {
+                    discard RunPomodoroPluginMigration(desktop, stateDir)
+                }
+            }
+            None: {}
+        }
+        const engine = self.openEngine()
+        engine.RescanPlugins()
+        self.EnableConfiguredPlugins()
+    }
+
+    // Lists the module names of every non-app plugin discovered by libpeas.
+    fn AvailablePluginModules(&self) texts.List {
+        const engine = self.openEngine()
+        engine.RescanPlugins()
+        var modules = texts.NewList()
+        const count = engine.GetNItems()
+        var index u32 = 0
+        while index < count {
+            match engine.GetObject(index) {
+                Some(obj): {
+                    const info = peas.PluginInfoFrom(obj.Pointer(), false)
+                    if !plugins.IsAppPlugin(info) {
+                        modules.Append(info.GetModuleName())
+                    }
+                }
+                None: {}
+            }
+            index += 1
+        }
+        modules
+    }
+
+    // Tells whether moduleName is enabled in desktop settings.
+    fn IsPluginEnabled(&self, moduleName String) bool {
+        const desktop = match self.openSettings() {
+            Some(found): found
+            None: { return false }
+        }
+        const engine = self.openEngine()
+        const info = engine.GetPluginInfo(moduleName)
+        if info.IsNull() {
+            return sinty.SettingsStrings(desktop, "enabled-plugins").Contains(
+                moduleName
+            )
+        }
+        plugins.IsPluginEnabled(desktop, info)
+    }
+
+    // Persists and applies an enable/disable change for moduleName.
+    fn SetPluginEnabled(&self, moduleName String, enabled bool) void {
+        const desktop = match self.openSettings() {
+            Some(found): found
+            None: { return }
+        }
+        const engine = self.openEngine()
+        const info = engine.GetPluginInfo(moduleName)
+        if info.IsNull() return
+        if plugins.IsPluginEnabled(desktop, info) != enabled {
+            plugins.SetPluginEnabled(desktop, info, enabled)
+        }
+        self.updatePluginState(moduleName, enabled)
+    }
+
+    fn syncPluginObject(
+        &self,
+        engine peas.Engine,
+        obj gobject.Object
+    ) void {
+        const info = peas.PluginInfoFrom(obj.Pointer(), false)
+        if plugins.IsAppPlugin(info) return
+        const moduleName = info.GetModuleName()
+        const wanted = self.IsPluginEnabled(moduleName)
+        const loaded = info.IsLoaded()
+        if wanted && !loaded {
+            if engine.LoadPlugin(info) {
+                self.loadExtension(engine, info)
+            }
+            return
+        }
+        if wanted {
+            self.loadExtension(engine, info)
+            return
+        }
+        if loaded {
+            self.unloadExtension(moduleName)
+        }
+    }
+
+    // Synchronises loaded extensions against the current settings.
+    fn EnableConfiguredPlugins(&self) void {
+        if !self.safeMode.Allows(.Plugins) return
+        const engine = self.openEngine()
+        const count = engine.GetNItems()
+        var index u32 = 0
+        while index < count {
+            const found = engine.GetObject(index)
+            index += 1
+            match found {
+                Some(obj): self.syncPluginObject(engine, obj)
+                None: {}
+            }
+        }
+    }
+
+    fn updatePluginState(&self, moduleName String, enabled bool) void {
+        if !self.safeMode.Allows(.Plugins) return
+        const engine = self.openEngine()
+        const info = engine.GetPluginInfo(moduleName)
+        if info.IsNull() return
+        if enabled {
+            if !info.IsLoaded() {
+                if engine.LoadPlugin(info) {
+                    self.loadExtension(engine, info)
+                }
+            } else {
+                self.loadExtension(engine, info)
+            }
+            return
+        }
+        self.unloadExtension(moduleName)
+    }
+
+    fn loadExtension(&self, engine peas.Engine, info peas.PluginInfo) void {
+        const moduleName = info.GetModuleName()
+        if self.loadedIndex(moduleName) >= 0 return
+        if plugins.IsAppPlugin(info) return
+        if !self.IsPluginEnabled(moduleName) return
+        discard plugins.BindPluginTranslations(info)
+        const wanted = plugins.PluginType()
+        if !engine.ProvidesExtension(info, wanted) return
+        const names [0]String = []
+        const values [0]gobject.Value = []
+        const extension = engine.CreateExtensionWithProperties(
+            info,
+            wanted,
+            names,
+            values
+        )
+        if extension.IsNull() return
+        const raw = gobject.Own(extension.Pointer(), false)
+        plugins.PluginActivate(raw, self.context.Pointer())
+        self.loaded.Push(
+            loadedPlugin { module = moduleName + "" instance = raw }
+        )
+    }
+
+    fn unloadExtension(&self, moduleName String) void {
+        const index = self.loadedIndex(moduleName)
+        if index < 0 return
+        const entry = self.loaded.RemoveAt(index)
+        if !isNull(entry.instance) {
+            plugins.PluginDeactivate(entry.instance)
+            gobject.Unref(entry.instance)
+        }
+    }
+
+    // Returns the settings widget for an active plugin, or null.
+    // SAFETY: returned widget pointer is borrowed or null.
+    fn PluginSettingsWidget(self, moduleName String) *void {
+        const index = self.loadedIndex(moduleName)
+        if index >= 0 {
+            const entry = col.At(self.loaded, index)
+            if !isNull(entry.instance) {
+                return plugins.PluginSettingsWidget(entry.instance)
+            }
+        }
+        // SAFETY: null means the plugin is inactive or has no settings UI.
+        unsafe {
+            return null<*void>()
+        }
+    }
+}
+
+// Creates a shell PluginManager bound to safeMode and desktop settings.
+fn NewPluginManager($safeMode SafeMode) PluginManager {
+    // SAFETY: null pointers represent missing settings and lazy engine init.
+    unsafe {
+        var settingsPtr *void = null<*void>()
+        if gio.SchemaHasKey("dev.sinty.desktop", "enabled-plugins") {
+            const created = gio.NewSettings("dev.sinty.desktop")
+            settingsPtr = gobject.Own(created.Pointer(), false)
+        }
+        return PluginManager {
+            engineReady = false
+            engine = null<*void>()
+            context = plugins.NewPluginContext()
+            settings = settingsPtr
+            safeMode = $safeMode
+            loaded = col.NewVec<loadedPlugin>()
+        }
+    }
+}
