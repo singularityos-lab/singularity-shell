@@ -1,0 +1,309 @@
+package shell
+
+import sinty
+import sit.display
+import sit.glib as glib
+import sit.gio as gio
+import std.parse
+import texts
+
+extern c fn lowerWaylandWindow(window *void) void
+as singularity_wayland_minimize_window
+extern c fn raiseWaylandWindow(window *void) void
+as singularity_wayland_unminimize_window
+extern c fn maximizeWaylandWindow(window *void, state i32) void
+as singularity_wayland_set_maximized
+extern c fn pipWaylandWindow(window *void) i32
+as singularity_wayland_show_window_pip
+extern c fn moveWaylandWindow(window *void, index u32) void
+as singularity_wayland_move_to_workspace
+extern c fn waylandWorkspaceGroup(workspace *void) *void
+as singularity_wayland_get_workspace_group
+
+extern c fn screenshotWindowGeometry(
+    window *void,
+    x *i32,
+    y *i32,
+    width *i32,
+    height *i32,
+    maximized *i32,
+    fullscreen *i32,
+    connector **u8
+) i32 as singularity_wayland_get_window_geometry
+
+extern c fn positionWaylandToplevel(
+    window *void,
+    x i32,
+    y i32,
+    width i32,
+    height i32
+) void as singularity_wayland_set_geometry
+
+fn desktopMonitorByConnector(name String) Option<display.Monitor> {
+    const current = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return .None }
+    }
+    const count = display.DisplayMonitorCount(current)
+    var index u32 = 0
+    while index < count {
+        const monitor = display.DisplayMonitorAt(current, index)
+        index += 1
+        match $monitor {
+            Some(found): {
+                if found.GetConnector() == name return .Some($found)
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn workspaceGroup(key String) *void {
+    // SAFETY: this is called for a workspace from the current tracker.
+    unsafe { return waylandWorkspaceGroup(nativeWindowHandle(key)) }
+}
+
+fn appWindowTracker(data *void) AppWindows {
+    AppWindows { carrier = gio.CancellableFrom(data, false) }
+}
+
+fn adoptAppWindow(data *void, key String) void {
+    const tracker = appWindowTracker(data)
+    if tracker.Workspaces().Contains(tracker.WorkspaceFor(key)) return
+    const connector = tracker.Connector(key)
+    const saved = appWindowText(data, key, "workspace-index")
+    var target = ""
+    match parse.I32(saved) {
+        Ok(ordinal): { target = tracker.workspaceAt(connector, ordinal) }
+        Err(_): {}
+    }
+    if target == "" { target = tracker.ActiveWorkspace(connector) }
+    if target != "" {
+        appStoreWindowText(data, key, "workspace", target)
+        appStoreWindowText(data, key, "workspace-index", "")
+    }
+}
+
+fn adoptAllAppWindows(data *void) void {
+    const windows = appTrackList(data, "app-windows")
+    var index = 0
+    while index < windows.Len() {
+        adoptAppWindow(data, windows.At(index))
+        index += 1
+    }
+}
+
+fn followAppWindowOutput(data *void, key String) void {
+    const tracker = appWindowTracker(data)
+    if !tracker.Windows().Contains(key) return
+    const connector = tracker.Connector(key)
+    if connector == "" || !tracker.SeparateWorkspaces() return
+    if tracker.WorkspaceConnector(tracker.WorkspaceFor(key)) == connector return
+    const target = tracker.ActiveWorkspace(connector)
+    if target != "" {
+        appStoreWindowText(data, key, "workspace", target)
+        appEmitWindow(data, "app-workspaces-changed", target)
+    }
+}
+
+fn clampWindowOrigin(value i32, origin i32, size i32, windowSize i32) i32 {
+    if value <= origin || windowSize >= size return origin
+    const edge = origin + size - windowSize
+    if value > edge return edge
+    value
+}
+
+fn moveWindowToConnector(key String, connector String) void {
+    if connector == "" return
+    const destination = match desktopMonitorByConnector(connector) {
+        Some(monitor): monitor
+        None: { return }
+    }
+    const handle = nativeWindowHandle(key)
+    var x = 0
+    var y = 0
+    var width = 0
+    var height = 0
+    var maximized = 0
+    var fullscreen = 0
+    var current = ""
+    // SAFETY: the tracker owns the handle and the connector is returned owned.
+    unsafe {
+        var output = null<*u8>()
+        const found = screenshotWindowGeometry(handle,
+            addressOf(x), addressOf(y), addressOf(width), addressOf(height),
+            addressOf(maximized), addressOf(fullscreen), addressOf(output))
+        if !isNull(output) { current = glib.TextFromFull(output) }
+        if found == 0 return
+    }
+    if current == connector || maximized != 0 || fullscreen != 0 return
+    const source = match desktopMonitorByConnector(current) {
+        Some(monitor): monitor
+        None: { return }
+    }
+    const sourceBounds = source.GetGeometry()
+    const targetBounds = destination.GetGeometry()
+    const targetX = clampWindowOrigin(targetBounds.X + x - sourceBounds.X,
+        targetBounds.X, targetBounds.Width, width)
+    const targetY = clampWindowOrigin(targetBounds.Y + y - sourceBounds.Y,
+        targetBounds.Y, targetBounds.Height, height)
+    // SAFETY: the window is still tracked on the compositor event thread.
+    unsafe { positionWaylandToplevel(handle, targetX, targetY, width, height) }
+}
+
+methods AppWindows {
+    // Returns the compositor output name for the tracked window.
+    fn Connector(self, key String) String {
+        match self.Monitor(key) {
+            Some(monitor): monitor.GetConnector()
+            None: ""
+        }
+    }
+
+    // Reports whether outputs have distinct workspace groups.
+    fn SeparateWorkspaces(self) bool {
+        const spaces = self.Workspaces()
+        if spaces.Len() < 2 return false
+        const first = workspaceGroup(spaces.At(0))
+        var index = 1
+        while index < spaces.Len() {
+            const candidate = spaces.At(index)
+            if self.WorkspaceConnector(candidate) != "" &&
+                workspaceGroup(candidate) != first { return true }
+            index += 1
+        }
+        false
+    }
+
+    fn workspaceOutput(self, connector String) String {
+        if !self.SeparateWorkspaces() return ""
+        if connector != "" return connector + ""
+        match self.ActiveMonitor() {
+            Some(monitor): monitor.GetConnector()
+            None: ""
+        }
+    }
+
+    // Returns the active workspace on an output or the shared group.
+    fn ActiveWorkspace(self, connector String) String {
+        const output = self.workspaceOutput(connector)
+        const spaces = self.Workspaces()
+        var index = 0
+        while index < spaces.Len() {
+            const key = spaces.At(index)
+            index += 1
+            if output != "" && self.WorkspaceConnector(key) != output continue
+            if self.WorkspaceActive(key) return key + ""
+        }
+        ""
+    }
+
+    // Returns the workspace currently associated with the tracked window.
+    fn WorkspaceFor(self, key String) String {
+        appWindowText(self.carrier.Pointer(), key, "workspace")
+    }
+
+    // Returns tracked toplevels on active workspaces.
+    fn ActiveWindows(self) texts.List {
+        const windows = self.Windows()
+        var active = texts.NewList()
+        var index = 0
+        while index < windows.Len() {
+            const key = windows.At(index)
+            const workspace = self.WorkspaceFor(key)
+            if workspace != "" && self.WorkspaceActive(workspace) {
+                active.Append(key + "")
+            }
+            index += 1
+        }
+        active
+    }
+
+    fn workspaceOrdinal(self, workspace String) i32 {
+        const spaces = self.Workspaces()
+        if !spaces.Contains(workspace) return -1
+        const group = workspaceGroup(workspace)
+        var index = 0
+        var ordinal = 0
+        while index < spaces.Len() {
+            const candidate = spaces.At(index)
+            if candidate == workspace return ordinal
+            if workspaceGroup(candidate) == group { ordinal += 1 }
+            index += 1
+        }
+        - 1
+    }
+
+    fn workspaceAt(self, connector String, position i32) String {
+        if position < 0 return ""
+        const output = self.workspaceOutput(connector)
+        const spaces = self.Workspaces()
+        var index = 0
+        var ordinal = 0
+        while index < spaces.Len() {
+            const space = spaces.At(index)
+            index += 1
+            if output != "" && self.WorkspaceConnector(space) != output continue
+            if ordinal == position return space + ""
+            ordinal += 1
+        }
+        ""
+    }
+
+    // Moves a tracked window using the compositor's workspace protocol.
+    fn MoveToWorkspace(self, key String, workspace String) void {
+        if !self.Windows().Contains(key) return
+        const position = self.workspaceOrdinal(workspace)
+        const nativePosition = u32.From(position) else { return }
+        if self.SeparateWorkspaces() {
+            moveWindowToConnector(key, self.WorkspaceConnector(workspace))
+        }
+        // SAFETY: both objects are live in the tracker.
+        unsafe { moveWaylandWindow(nativeWindowHandle(key), nativePosition) }
+        const owner = self.carrier.Pointer()
+        appStoreWindowText(owner, key, "workspace", workspace)
+        appStoreWindowText(owner, key, "workspace-index", "")
+        appEmitWindow(owner, "app-workspaces-changed", workspace)
+    }
+
+    // Restores the saved output and workspace of a tracked window.
+    fn PlaceOn(self, key String, connector String, position i32) void {
+        if !self.Windows().Contains(key) return
+        moveWindowToConnector(key, connector)
+        if position < 0 return
+        const known = match desktopMonitorByConnector(connector) {
+            Some(monitor): monitor.GetConnector()
+            None: ""
+        }
+        const target = self.workspaceAt(known, position)
+        if target != "" { self.MoveToWorkspace(key, target) }
+    }
+
+    // Minimizes a tracked toplevel or shows it again.
+    fn SetMinimized(self, key String, value bool) void {
+        if !self.Windows().Contains(key) return
+        // SAFETY: the tracker owns the live handle.
+        unsafe {
+            const handle = nativeWindowHandle(key)
+            if value { lowerWaylandWindow(handle) }
+            else { raiseWaylandWindow(handle) }
+        }
+    }
+
+    // Maximizes a tracked toplevel or restores it.
+    fn SetMaximized(self, key String, value bool) void {
+        if !self.Windows().Contains(key) return
+        var state = 0
+        if value { state = 1 }
+        // SAFETY: the tracker owns the live handle.
+        unsafe { maximizeWaylandWindow(nativeWindowHandle(key), state) }
+    }
+
+    // Shows a live toplevel in the compositor's picture-in-picture surface.
+    fn PictureInPicture(self, key String) bool {
+        if !self.Windows().Contains(key) return false
+        // SAFETY: the tracker owns the live handle.
+        unsafe { return pipWaylandWindow(nativeWindowHandle(key)) != 0 }
+    }
+}
