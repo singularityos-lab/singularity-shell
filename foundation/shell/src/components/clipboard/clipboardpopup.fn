@@ -1,0 +1,463 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as numeric
+import sit
+import sit.glib as glib
+
+fn clipboardCardWidth() i32 {
+    360
+}
+
+// Layer-shell overlay popup for searching, pinning and pasting clipboard items.
+struct ClipboardPopup {
+    // Full-screen overlay layer-shell window.
+    Window sit.Window
+    // Root full-screen stage catching outside clicks.
+    Stage sit.Box
+    // Motion wrapper around the popup card.
+    CardBin sinty.MotionBin
+    // Visible popup card container.
+    Card sit.Box
+    // Search input filtering clipboard history.
+    Search sit.SearchEntry
+    // List of matching clipboard entries.
+    List sit.ListBox
+    // Stack switching between list and empty/disabled status page.
+    Body sit.Stack
+    // Container holding the current empty/disabled status page.
+    EmptyHost sit.Box
+    // Clear All button removing unpinned items.
+    ClearButton sit.Button
+    pointerX f64
+    pointerY f64
+    placeId u32
+    closing bool
+    rowIds col.Vec<u32>
+
+    // Records pointer coordinates in window space and repositions the card.
+    fn NotePointer(&self, x f64, y f64) void {
+        self.pointerX = x
+        self.pointerY = y
+        self.PlaceCard()
+    }
+
+    // Repositions the popup card inside the window bounds near the pointer.
+    fn PlaceCard(self) void {
+        const w = self.Window.GetWidth()
+        const h = self.Window.GetHeight()
+        if w <= 0 || h <= 0 return
+        const cardW = clipboardCardWidth()
+        const cardH = 420
+        var x = numeric.Real(w - cardW) / 2.0
+        if self.pointerX >= 0.0 {
+            x = self.pointerX
+        }
+        var y = numeric.Real(h - cardH) / 3.0
+        if self.pointerY >= 0.0 {
+            y = self.pointerY
+        }
+        const maxX = numeric.Real(w - cardW - 12)
+        const maxY = numeric.Real(h - cardH - 12)
+        if x > maxX {
+            x = maxX
+        }
+        if x < 12.0 {
+            x = 12.0
+        }
+        if y > maxY {
+            y = maxY
+        }
+        if y < 12.0 {
+            y = 12.0
+        }
+        self.CardBin.Widget.SetMarginStart(numeric.Int(x))
+        self.CardBin.Widget.SetMarginTop(numeric.Int(y))
+    }
+
+    // Moves the active list selection by delta rows.
+    fn MoveSelection(self, delta i32) void {
+        var index = 0
+        match self.List.GetSelectedRow() {
+            Some(row): {
+                index = row.GetIndex() + delta
+            }
+            None: {}
+        }
+        if index < 0 {
+            index = 0
+        }
+        match self.List.GetRowAtIndex(index) {
+            Some(next): {
+                self.List.SelectRow(next)
+                discard next.GrabFocus()
+            }
+            None: {}
+        }
+    }
+
+    // Rebuilds the list or empty/disabled status page from model.
+    fn Rebuild(
+        &self,
+        &model ClipboardModel,
+        enabled bool,
+        $onEnable fn() void,
+        onRow fn(ClipboardRowHandles) void
+    ) void {
+        clearClipboardList(self.List)
+        clearClipboardBox(self.EmptyHost)
+        self.rowIds.Clear()
+        self.ClearButton.SetSensitive(model.Entries.Len() > 0)
+        self.ClearButton.SetVisible(enabled)
+        if !enabled {
+            const page = sinty.NewStatusPage(
+                "clipboard",
+                i18n.Tr("Clipboard History Is Off"),
+                i18n.Tr(
+                    "Turn it on to keep what you copy and paste it again later."
+                )
+            )
+            page.SetCompact(true)
+            const turnOn = sit.NewButtonWithLabel(i18n.Tr("Turn On"))
+            turnOn.AddCssClass("pill")
+            turnOn.AddCssClass("suggested-action")
+            turnOn.SetHalign(.Center)
+            discard turnOn.ConnectClicked($onEnable)
+            page.Add(turnOn)
+            self.EmptyHost.Append(page.Root)
+            self.Body.SetVisibleChildName("empty")
+            return
+        }
+        const query = self.Search.GetText()
+        const items = model.Ordered(query)
+        if items.Len() == 0 {
+            var title = i18n.Tr("Nothing Copied Yet")
+            var desc = i18n.Tr(
+                "Text and images you copy show up here. Passwords are never " +
+                "kept."
+            )
+            if query != "" {
+                title = i18n.Tr("No Matches")
+                desc = i18n.Tr("Try other words.")
+            }
+            const page = sinty.NewStatusPage("clipboard", title, desc)
+            page.SetCompact(true)
+            self.EmptyHost.Append(page.Root)
+            self.Body.SetVisibleChildName("empty")
+            return
+        }
+        self.Body.SetVisibleChildName("list")
+        var i = 0
+        while i < items.Len() {
+            const entry = col.At(items, i)
+            self.rowIds.Push(entry.Id)
+            const handles = BuildClipboardRow(entry)
+            self.List.Append(handles.Row)
+            onRow(handles)
+            i += 1
+        }
+        match self.List.GetRowAtIndex(0) {
+            Some(first): self.List.SelectRow(first)
+            None: {}
+        }
+    }
+
+    // Returns the ClipboardEntry id associated with rowIndex, or 0.
+    fn EntryIdAt(self, rowIndex i32) u32 {
+        if rowIndex < 0 || rowIndex >= self.rowIds.Len() return 0
+        var out u32 = 0
+        self.rowIds.Visit(
+            rowIndex,
+            fn(value u32) void capture(&out) {
+                out = value
+            }
+        )
+        out
+    }
+
+    // Copies and optionally pastes the entry at rowIndex, then closes.
+    fn PickRowIndex(
+        &self,
+        rowIndex i32,
+        model ClipboardModel,
+        pasteOnSelect bool,
+        $copyEntry fn(ClipboardEntry) void,
+        $pasteIntoFocused fn() void,
+        $closeLayerWindow fn(sit.Window) void
+    ) void {
+        const entryId = self.EntryIdAt(rowIndex)
+        if entryId == 0 return
+        const entry = match model.Find(entryId) {
+            Some(found): found
+            None: { return }
+        }
+        copyEntry(entry)
+        self.ClosePopup($closeLayerWindow)
+        if pasteOnSelect {
+            discard glib.TimeoutAddFull(
+                0,
+                180,
+                fn() bool capture($pasteIntoFocused) {
+                    pasteIntoFocused()
+                    false
+                }
+            )
+        }
+    }
+
+    // Toggles popup visibility with reveal/conceal motion.
+    fn Toggle(
+        &self,
+        &model ClipboardModel,
+        enabled bool,
+        $onEnable fn() void,
+        onRow fn(ClipboardRowHandles) void,
+        $requestCursor fn() void,
+        $closeLayerWindow fn(sit.Window) void
+    ) void {
+        if self.Window.GetVisible() && !self.closing {
+            self.ClosePopup($closeLayerWindow)
+            return
+        }
+        self.closing = false
+        self.pointerX = -1.0
+        self.pointerY = -1.0
+        self.Search.SetText("")
+        self.Rebuild(&model, enabled, $onEnable, onRow)
+        self.Window.Present()
+        requestCursor()
+        discard self.Search.GrabFocus()
+        discard sinty.Reveal(self.Card, .ScaleFade, 0)
+        if self.placeId != 0 {
+            discard glib.SourceRemove(self.placeId)
+            self.placeId = 0
+        }
+        const win = sit.WindowFrom(self.Window.Pointer(), false)
+        const bin = sit.WidgetFrom(self.CardBin.Widget.Pointer(), false)
+        self.placeId = glib.TimeoutAddFull(
+            0,
+            60,
+            fn() bool capture($win, $bin) {
+                const w = win.GetWidth()
+                const h = win.GetHeight()
+                if w > 0 && h > 0 {
+                    const x = numeric.MaxInt(
+                        12,
+                        (w - clipboardCardWidth()) / 2
+                    )
+                    const y = numeric.MaxInt(12, (h - 420) / 3)
+                    bin.SetMarginStart(x)
+                    bin.SetMarginTop(y)
+                }
+                false
+            }
+        )
+    }
+
+    // Closes the popup with a scale-fade conceal animation.
+    fn ClosePopup(&self, $closeLayerWindow fn(sit.Window) void) void {
+        if !self.Window.GetVisible() || self.closing return
+        self.closing = true
+        const win = sit.WindowFrom(self.Window.Pointer(), false)
+        const anim = sinty.Conceal(self.Card, .ScaleFade, 0)
+        anim.OnDone(
+            fn() void capture($win, $closeLayerWindow) {
+                closeLayerWindow(win)
+            }
+        )
+    }
+}
+
+fn clearClipboardList(list sit.ListBox) void {
+    while true {
+        const child = match list.GetFirstChild() {
+            Some(found): found
+            None: { break }
+        }
+        list.Remove(child)
+    }
+}
+
+fn clearClipboardBox(box sit.Box) void {
+    while true {
+        const child = match box.GetFirstChild() {
+            Some(found): found
+            None: { break }
+        }
+        box.Remove(child)
+    }
+}
+
+// Widgets created for one ClipboardPopup row so the caller can bind actions.
+struct ClipboardRowHandles {
+    // Row widget appended to the clipboard ListBox.
+    Row sit.ListBoxRow
+    // Identifier of the represented ClipboardEntry.
+    EntryId u32
+    // Toggle button controlling pinned state.
+    Pin sit.ToggleButton
+    // Button removing the entry from history.
+    Remove sit.Button
+}
+
+// Builds one ClipboardPopup list row for entry.
+fn BuildClipboardRow(entry ClipboardEntry) ClipboardRowHandles {
+    const row = sit.NewListBoxRow()
+    row.AddCssClass("clipboard-row")
+    const box = sit.NewBox(.Horizontal, 8)
+    box.SetMarginTop(6)
+    box.SetMarginBottom(6)
+    box.SetMarginStart(8)
+    box.SetMarginEnd(4)
+
+    if entry.IsImage() {
+        const lbl = sit.NewLabel(i18n.Tr("Image") + " (" + entry.Mime + ")")
+        lbl.SetHexpand(true)
+        lbl.SetHalign(.Start)
+        box.Append(lbl)
+    } else {
+        const lbl = sit.NewLabel(entry.Preview(160))
+        lbl.SetHexpand(true)
+        lbl.SetHalign(.Start)
+        lbl.SetXalign(0.0)
+        lbl.SetWrap(true)
+        lbl.SetWrapMode(.WordChar)
+        lbl.SetLines(3)
+        lbl.SetEllipsize(.End)
+        lbl.SetMaxWidthChars(34)
+        lbl.SetWidthChars(26)
+        box.Append(lbl)
+    }
+
+    const pin = sit.NewToggleButton()
+    pin.SetIconName("view-pin-symbolic")
+    pin.AddCssClass("flat")
+    pin.AddCssClass("circular")
+    pin.SetValign(.Center)
+    pin.SetActive(entry.Pinned)
+    if entry.Pinned {
+        pin.SetTooltipText(i18n.Tr("Unpin"))
+    } else {
+        pin.SetTooltipText(i18n.Tr("Pin"))
+    }
+    box.Append(pin)
+
+    const del = sit.NewButtonFromIconName("user-trash-symbolic")
+    del.AddCssClass("flat")
+    del.AddCssClass("circular")
+    del.SetValign(.Center)
+    del.SetTooltipText(i18n.Tr("Remove"))
+    box.Append(del)
+
+    row.SetChild(box)
+    ClipboardRowHandles {
+        Row = row
+        EntryId = entry.Id
+        Pin = pin
+        Remove = del
+    }
+}
+
+// Creates a ClipboardPopup layer-shell window wired to UI callbacks.
+fn NewClipboardPopup(
+    app sit.Application,
+    $onClear fn() void,
+    $onSearchChanged fn() void,
+    $onRowActivated fn(i32) void
+) ClipboardPopup {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-clipboard")
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .Exclusive)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("clipboard-popup-window")
+
+    const stage = sit.NewBox(.Vertical, 0)
+    stage.SetHexpand(true)
+    stage.SetVexpand(true)
+    win.SetChild(stage)
+
+    const card = sit.NewBox(.Vertical, 8)
+    card.AddCssClass("clipboard-popup")
+    card.SetSizeRequest(clipboardCardWidth(), -1)
+
+    const header = sit.NewBox(.Horizontal, 8)
+    const title = sit.NewLabel(i18n.Tr("Clipboard"))
+    title.AddCssClass("clipboard-popup-title")
+    title.SetHexpand(true)
+    title.SetHalign(.Start)
+    header.Append(title)
+
+    const clearBtn = sit.NewButtonWithLabel(i18n.Tr("Clear All"))
+    clearBtn.SetTooltipText(i18n.Tr("Remove everything except pinned items"))
+    discard clearBtn.ConnectClicked($onClear)
+    header.Append(clearBtn)
+    card.Append(header)
+
+    const search = sit.NewSearchEntry()
+    search.SetPlaceholderText(i18n.Tr("Search Clipboard"))
+    discard search.ConnectSearchChanged($onSearchChanged)
+    card.Append(search)
+
+    const list = sit.NewListBox()
+    list.SetSelectionMode(.Single)
+    list.AddCssClass("clipboard-list")
+    discard list.ConnectRowActivated(
+        fn(row sit.ListBoxRow) void capture($onRowActivated) {
+            onRowActivated(row.GetIndex())
+        }
+    )
+    const scroller = sit.NewScrolledWindow()
+    scroller.SetPolicy(.Never, .Automatic)
+    scroller.SetPropagateNaturalHeight(true)
+    scroller.SetMaxContentHeight(420)
+    scroller.SetChild(list)
+
+    const emptyHost = sit.NewBox(.Vertical, 0)
+    const body = sit.NewStack()
+    body.SetVhomogeneous(false)
+    discard body.AddNamed(scroller, "list")
+    discard body.AddNamed(emptyHost, "empty")
+    card.Append(body)
+
+    const hint = sit.NewLabel(
+        i18n.Tr("Enter pastes, Delete removes, Esc closes")
+    )
+    hint.AddCssClass("dim-label")
+    hint.AddCssClass("caption")
+    card.Append(hint)
+
+    const cardBin = sinty.NewMotionBin(card)
+    cardBin.Widget.SetHalign(.Start)
+    cardBin.Widget.SetValign(.Start)
+    stage.Append(cardBin.Widget)
+
+    const boundWin = sit.WindowFrom(win.Pointer(), false)
+    boundWin.SetVisible(false)
+
+    ClipboardPopup {
+        Window = boundWin
+        Stage = stage
+        CardBin = cardBin
+        Card = card
+        Search = search
+        List = list
+        Body = body
+        EmptyHost = emptyHost
+        ClearButton = clearBtn
+        pointerX = -1.0
+        pointerY = -1.0
+        placeId = 0
+        closing = false
+        rowIds = col.NewVec<u32>()
+    }
+}

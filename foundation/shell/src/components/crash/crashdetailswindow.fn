@@ -1,0 +1,355 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.display as display
+import sit.gio as gio
+import sit.glib as glib
+import std.format
+
+// Dialog displaying crash summary, backtrace, system metadata and actions.
+struct CrashDetailsWindow {
+    // Backing Singularity AppDialog window.
+    Dialog sinty.AppDialog
+    // Crash report displayed by this window.
+    Report CrashReport
+    // Read-only monospace view showing the formatted backtrace.
+    BacktraceView sit.TextView
+    // Spinner active while symbols are being loaded.
+    Spinner sit.Spinner
+    // Status label above the backtrace view.
+    BacktraceStatus sit.Label
+    // Button copying the plain-text crash report to the clipboard.
+    CopyButton sit.Button
+    // Scrolled container holding BacktraceView.
+    TraceScroll sit.ScrolledWindow
+
+    // Presents the crash details dialog.
+    fn Present(self) void {
+        self.Dialog.Window.Present()
+    }
+
+    // Starts the loading spinner while the backtrace is being collected.
+    fn BeginBacktraceLoad(self) void {
+        self.Spinner.SetSpinning(true)
+        self.Spinner.SetVisible(true)
+        self.BacktraceStatus.SetLabel(i18n.Tr("Reading the crash data..."))
+    }
+
+    // Updates the UI once backtrace loading finishes.
+    fn FinishBacktraceLoad(
+        &self,
+        backtrace String,
+        tool String,
+        hasDebugger bool
+    ) void {
+        self.Report.Backtrace = backtrace + ""
+        self.Report.BacktraceTool = tool + ""
+        self.Spinner.SetSpinning(false)
+        self.Spinner.SetVisible(false)
+        if backtrace != "" {
+            self.BacktraceView.GetBuffer().SetText(backtrace, -1)
+            self.BacktraceStatus.SetLabel(i18n.Tr("Made with ") + tool + ".")
+            return
+        }
+        self.TraceScroll.SetVisible(false)
+        if crashSourceIsLauncher(self.Report.Source) {
+            self.BacktraceStatus.SetLabel(
+                i18n.Tr(
+                    "No crash data was saved. Your distribution can turn on " +
+                    "the Singularity crash handler or systemd-coredump to " +
+                    "get backtraces."
+                )
+            )
+            return
+        }
+        if !hasDebugger {
+            self.BacktraceStatus.SetLabel(
+                i18n.Tr("Install gdb or elfutils to read the crash data.")
+            )
+            return
+        }
+        self.BacktraceStatus.SetLabel(
+            i18n.Tr("The crash data could not be read.")
+        )
+    }
+}
+
+fn crashSourceIsLauncher(kind CrashSourceKind) bool {
+    match kind {
+        Launcher: true
+        Handler: false
+        Coredumpctl: false
+    }
+}
+
+fn crashSourceTitle(kind CrashSourceKind) String {
+    match kind {
+        Handler: i18n.Tr("Singularity crash handler")
+        Coredumpctl: i18n.Tr("systemd-coredump")
+        Launcher: i18n.Tr("App launcher")
+    }
+}
+
+fn addCrashInfoRow(
+    group sinty.PreferencesGroup,
+    title String,
+    value String
+) void {
+    if value == "" return
+    const row = sinty.NewActionRow(title, "")
+    row.Row.SetActivatable(false)
+    const label = sit.NewLabel(value)
+    label.SetSelectable(true)
+    label.SetWrap(true)
+    label.SetWrapMode(.WordChar)
+    label.SetXalign(1.0)
+    label.SetMaxWidthChars(40)
+    label.AddCssClass("dim-label")
+    row.AddSuffix(label)
+    group.AddRow(row.Row)
+}
+
+fn buildCrashHeader(
+    report CrashReport,
+    appIcon Option<gio.Icon>
+) sit.Box {
+    const header = sit.NewBox(.Horizontal, 16)
+    const icon = sit.NewImage()
+    icon.SetPixelSize(64)
+    match appIcon {
+        Some(found): icon.SetFromGicon(found)
+        None: icon.SetFromIconName("dialog-warning")
+    }
+    icon.SetValign(.Center)
+    header.Append(icon)
+
+    const titles = sit.NewBox(.Vertical, 4)
+    titles.SetValign(.Center)
+    titles.SetHexpand(true)
+    const title = sit.NewLabel(
+        report.DisplayName() + " " + i18n.Tr("quit unexpectedly")
+    )
+    title.AddCssClass("title-2")
+    title.SetXalign(0.0)
+    title.SetWrap(true)
+    titles.Append(title)
+
+    const when = report.FormatTime()
+    const signalText = CrashSignalLabel(report.SignalNumber)
+    var sub = signalText + ""
+    if when != "" {
+        sub = signalText + ", " + when
+    }
+    const subtitle = sit.NewLabel(sub)
+    subtitle.AddCssClass("dim-label")
+    subtitle.SetXalign(0.0)
+    subtitle.SetWrap(true)
+    titles.Append(subtitle)
+    header.Append(titles)
+    header
+}
+
+fn buildCrashAboutGroup(report CrashReport) sinty.PreferencesGroup {
+    const about = sinty.NewPreferencesGroup(i18n.Tr("App and System"))
+    var version = report.AppVersion + ""
+    if version == "" {
+        version = i18n.Tr("Unknown")
+    }
+    addCrashInfoRow(about, i18n.Tr("Version"), version)
+    addCrashInfoRow(about, i18n.Tr("Program"), report.Executable)
+    addCrashInfoRow(about, i18n.Tr("Process"), format.I32(report.Pid))
+    addCrashInfoRow(
+        about,
+        i18n.Tr("Collected By"),
+        crashSourceTitle(report.Source)
+    )
+    addCrashInfoRow(about, i18n.Tr("Operating System"), report.OsName)
+    addCrashInfoRow(about, i18n.Tr("Kernel"), report.Kernel)
+    about
+}
+
+fn buildCrashFooter(
+    dialog sinty.AppDialog,
+    report CrashReport,
+    canReopen bool,
+    copyBtn sit.Button,
+    $onOpenBugTracker fn(String) void,
+    $onReopen fn(CrashReport) void
+) sit.Box {
+    const footer = sit.NewBox(.Horizontal, 12)
+    footer.SetMarginTop(12)
+    footer.SetMarginBottom(16)
+    footer.SetMarginStart(16)
+    footer.SetMarginEnd(16)
+
+    const closeBtn = sit.NewButtonWithLabel(i18n.Tr("Close"))
+    closeBtn.AddCssClass("pill")
+    const closeWin = sit.WindowFrom(dialog.Window.Pointer(), false)
+    discard closeBtn.ConnectClicked(
+        fn() void capture($closeWin) {
+            closeWin.Close()
+        }
+    )
+    footer.Append(closeBtn)
+
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(true)
+    footer.Append(spacer)
+
+    if report.BugUrl != "" {
+        const issue = sit.NewButtonWithLabel(i18n.Tr("Report Issue"))
+        issue.AddCssClass("pill")
+        issue.SetTooltipText(report.BugUrl)
+        const bugUrl = report.BugUrl + ""
+        discard issue.ConnectClicked(
+            fn() void capture($bugUrl, $onOpenBugTracker) {
+                onOpenBugTracker(bugUrl)
+            }
+        )
+        footer.Append(issue)
+    }
+
+    const reportText = report.ToText()
+    const copyWin = sit.WindowFrom(dialog.Window.Pointer(), false)
+    const copyBtnRef = sit.ButtonFrom(copyBtn.Pointer(), false)
+    discard copyBtn.ConnectClicked(
+        fn() void capture($copyWin, $copyBtnRef, $reportText) {
+            display.ClipboardSetText(copyWin.GetClipboard(), reportText)
+            copyBtnRef.SetLabel(i18n.Tr("Copied"))
+            const resetBtn = sit.ButtonFrom(copyBtnRef.Pointer(), false)
+            discard glib.TimeoutAddFull(
+                0,
+                1500,
+                fn() bool capture($resetBtn) {
+                    resetBtn.SetLabel(i18n.Tr("Copy Report"))
+                    false
+                }
+            )
+        }
+    )
+    footer.Append(copyBtn)
+
+    if canReopen {
+        const reopen = sit.NewButtonWithLabel(i18n.Tr("Reopen"))
+        reopen.AddCssClass("pill")
+        reopen.AddCssClass("suggested-action")
+        const reopenWin = sit.WindowFrom(dialog.Window.Pointer(), false)
+        const reportCopy = report.Clone()
+        discard reopen.ConnectClicked(
+            fn() void capture($reopenWin, $reportCopy, $onReopen) {
+                onReopen(reportCopy.Clone())
+                reopenWin.Close()
+            }
+        )
+        footer.Append(reopen)
+    }
+    footer
+}
+
+// Creates a CrashDetailsWindow for report with optional app icon and callbacks.
+fn NewCrashDetailsWindow(
+    parent sit.IsWindow,
+    $report CrashReport,
+    appIcon Option<gio.Icon>,
+    canReopen bool,
+    $onOpenBugTracker fn(String) void,
+    $onReopen fn(CrashReport) void
+) CrashDetailsWindow {
+    const dialog = sinty.NewAppDialog(
+        parent,
+        i18n.Tr("Problem Details"),
+        620,
+        false
+    )
+    dialog.Window.AddCssClass("crash-details")
+    dialog.Window.SetDefaultSize(620, 640)
+
+    const body = sit.NewBox(.Vertical, 18)
+    body.SetMarginStart(24)
+    body.SetMarginEnd(24)
+    body.SetMarginTop(8)
+    body.SetMarginBottom(8)
+    body.Append(buildCrashHeader(report, appIcon))
+
+    const trace = sinty.NewPreferencesGroup(i18n.Tr("Backtrace"))
+    const traceBox = sit.NewBox(.Vertical, 8)
+    const statusRow = sit.NewBox(.Horizontal, 8)
+    statusRow.SetMarginStart(12)
+    statusRow.SetMarginEnd(12)
+    statusRow.SetMarginTop(4)
+    statusRow.SetMarginBottom(4)
+    const spinner = sit.NewSpinner()
+    statusRow.Append(spinner)
+    const backtraceStatus = sit.NewLabel("")
+    backtraceStatus.AddCssClass("dim-label")
+    backtraceStatus.SetXalign(0.0)
+    backtraceStatus.SetWrap(true)
+    backtraceStatus.SetHexpand(true)
+    statusRow.Append(backtraceStatus)
+    traceBox.Append(statusRow)
+
+    const backtraceView = sit.NewTextView()
+    backtraceView.SetEditable(false)
+    backtraceView.SetCursorVisible(false)
+    backtraceView.SetMonospace(true)
+    backtraceView.SetWrapMode(.None)
+    backtraceView.SetTopMargin(10)
+    backtraceView.SetBottomMargin(10)
+    backtraceView.SetLeftMargin(12)
+    backtraceView.SetRightMargin(12)
+    backtraceView.AddCssClass("card")
+
+    const traceScroll = sit.NewScrolledWindow()
+    traceScroll.SetMinContentHeight(260)
+    traceScroll.SetVexpand(true)
+    traceScroll.SetChild(backtraceView)
+    traceBox.Append(traceScroll)
+    trace.AddRow(traceBox)
+    body.Append(trace.Root)
+
+    const about = buildCrashAboutGroup(report)
+    body.Append(about.Root)
+
+    const note = sit.NewLabel(
+        i18n.Tr(
+            "Nothing is sent automatically. Report Issue opens the page of " +
+            "the app's developers, where you can paste the copied report."
+        )
+    )
+    note.AddCssClass("dim-label")
+    note.AddCssClass("caption")
+    note.SetWrap(true)
+    note.SetXalign(0.0)
+    body.Append(note)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(body)
+    dialog.Content.Append(scroll)
+
+    const copyBtn = sit.NewButtonWithLabel(i18n.Tr("Copy Report"))
+    copyBtn.AddCssClass("pill")
+    dialog.Content.Append(
+        buildCrashFooter(
+            dialog,
+            report,
+            canReopen,
+            copyBtn,
+            $onOpenBugTracker,
+            $onReopen
+        )
+    )
+
+    CrashDetailsWindow {
+        Dialog = dialog
+        Report = $report
+        BacktraceView = backtraceView
+        Spinner = spinner
+        BacktraceStatus = backtraceStatus
+        CopyButton = copyBtn
+        TraceScroll = traceScroll
+    }
+}
