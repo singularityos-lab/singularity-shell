@@ -1,0 +1,210 @@
+package shell
+
+import sinty.collections as col
+import sit
+import sit.gobject
+
+extern c fn layerRunDispose(object *void) void as g_object_run_dispose
+
+extern c fn layerHandlerConnected(
+    instance *void,
+    handler u64
+) i32 as g_signal_handler_is_connected
+
+// Tells whether destroy has already been called on a window.
+//
+// Destroying a window only hides it and drops it from the toplevel list;
+// it is disposed when the last reference goes, and shell surfaces are kept
+// alive by the signal closures that capture them, so a destroyed surface
+// keeps receiving signals and can be shown again. Membership of the
+// toplevel list is the one reliable marker.
+fn WindowWasDestroyed(window sit.IsWindow) bool {
+    const toplevels = sit.WindowGetToplevels()
+    const count = toplevels.GetNItems()
+    var index u32 = 0
+    while index < count {
+        const item = toplevels.GetObject(index)
+        index += 1
+        match item {
+            Some(found): {
+                if found.Pointer() == window.Pointer() return false
+            }
+            None: {}
+        }
+    }
+    true
+}
+
+struct signalEntry {
+    emitter *void
+    id u64
+}
+
+// Holds the signal handlers a shell surface connected on objects that
+// outlive it.
+//
+// A handler that uses the surface holds a strong reference to it, so every
+// one of them has to be disconnected before the surface can be released.
+// Collect them here as they are connected and drop them all in the
+// surface's teardown.
+struct SignalBag {
+    entries col.Vec<signalEntry>
+
+    // Records a handler connected on an emitter; an id of 0 is ignored.
+    //
+    // SAFETY: the emitter must be a live GObject.
+    fn Add(&self, emitter *void, id u64) void {
+        if id == 0 return
+        self.entries.Push(
+            signalEntry { emitter = gobject.Ref(emitter) id = id }
+        )
+    }
+
+    // Disconnects every recorded handler that is still connected.
+    fn Clear(&self) void {
+        while self.entries.Len() > 0 {
+            const entry = self.entries.RemoveAt(0)
+            // SAFETY: the bag holds a reference on the emitter.
+            unsafe {
+                if layerHandlerConnected(entry.emitter, entry.id) != 0 {
+                    gobject.Disconnect(entry.emitter, entry.id)
+                }
+            }
+            gobject.Unref(entry.emitter)
+        }
+    }
+}
+
+// Returns an empty signal bag.
+fn NewSignalBag() SignalBag {
+    SignalBag { entries = col.NewVec<signalEntry>() }
+}
+
+fn scrolledChild(widget sit.Widget) Option<sit.Widget> {
+    if !gobject.InstanceIsA(widget.Pointer(), sit.ScrolledWindowType()) {
+        return .None
+    }
+    const scrolled = sit.ScrolledWindowFrom(widget.Pointer(), false)
+    scrolled.GetChild()
+}
+
+fn isScrolled(widget sit.Widget) bool {
+    gobject.InstanceIsA(widget.Pointer(), sit.ScrolledWindowType())
+}
+
+fn collectTree(
+    widget sit.Widget,
+    &widgets col.Vec<sit.Widget>,
+    &controllers col.Vec<usize>
+) void {
+    const list = widget.ObserveControllers()
+    const count = list.GetNItems()
+    var index u32 = 0
+    while index < count {
+        const item = list.GetObject(index)
+        index += 1
+        match item {
+            Some(found): {
+                controllers.Push(pointerAddress(gobject.Ref(found.Pointer())))
+            }
+            None: {}
+        }
+    }
+    if isScrolled(widget) {
+        match scrolledChild(widget) {
+            Some(child): {
+                collectTree(child, &widgets, &controllers)
+                widgets.Push($child)
+            }
+            None: {}
+        }
+        return
+    }
+    var next = widget.GetFirstChild()
+    while true {
+        const child = match next {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        next = child.GetNextSibling()
+        collectTree(child, &widgets, &controllers)
+        widgets.Push($child)
+    }
+}
+
+// Disposes a destroyed shell surface and everything inside it.
+//
+// Destroy leaves the window alive (see WindowWasDestroyed). Its own
+// widgets and event controllers carry closures that reference the window,
+// and the window references them through its fields, so the loop never
+// breaks on its own. Disposing each object drops its handlers, which
+// releases the window once nothing outside still holds it.
+//
+// Parents go before their children, and a child a custom parent left
+// attached is detached first: a widget must have no parent by the time it
+// is disposed.
+fn ReleaseWindowTree(window sit.IsWindow) void {
+    var widgets = col.NewVec<sit.Widget>()
+    var controllers = col.NewVec<usize>()
+    const root = sit.WidgetFrom(window.Pointer(), false)
+    collectTree(root, &widgets, &controllers)
+    // SAFETY: the window is a live GObject the caller passes.
+    unsafe {
+        layerRunDispose(window.Pointer())
+    }
+    while widgets.Len() > 0 {
+        const widget = widgets.RemoveAt(0)
+        if isScrolled(widget) {
+            sit.ScrolledWindowFrom(widget.Pointer(), false).SetChild(
+                sit.WidgetFromNullable(nullAddress())
+            )
+            continue
+        }
+        match widget.GetParent() {
+            Some(parent): {
+                discard parent
+                widget.Unparent()
+            }
+            None: {}
+        }
+        // SAFETY: the vector holds a reference on the widget.
+        unsafe {
+            layerRunDispose(widget.Pointer())
+        }
+    }
+    while controllers.Len() > 0 {
+        const address = controllers.RemoveAt(0)
+        // SAFETY: the vector held a reference on the controller.
+        unsafe {
+            const controller = pointerFromAddress<*void>(address)
+            layerRunDispose(controller)
+            gobject.Unref(controller)
+        }
+    }
+}
+
+fn nullAddress() *void {
+    // SAFETY: a null pointer is only passed where null is allowed.
+    unsafe {
+        return pointerFromAddress<*void>(0)
+    }
+}
+
+// Hides a layer-shell window and drops its native surface.
+//
+// The toolkit keeps one wl_surface alive across hide and show, while the
+// layer-shell integration destroys the layer surface at unmap and creates
+// a new one over that same wl_surface on the next open. A frame that lands
+// after the unmap leaves a buffer attached, and creating a layer surface
+// over a surface that still holds a buffer is a protocol error the
+// compositor answers by closing the connection. Dropping the native
+// surface means the next open allocates a fresh wl_surface that cannot
+// carry a stale buffer. Unrealizing a widget that was never realized does
+// nothing, so this is safe to call from a constructor-time hide.
+fn CloseLayerWindow(window sit.IsWindow) void {
+    const widget = sit.WidgetFrom(window.Pointer(), false)
+    widget.SetVisible(false)
+    widget.Unrealize()
+}
