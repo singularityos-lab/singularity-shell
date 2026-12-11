@@ -14,7 +14,7 @@
 #include <stdlib.h>
 
 #include <xcb/xcb.h>
-#include <sit/sit.h>
+#include <gdk/gdk.h>
 
 #include "xwl_icon.h"
 
@@ -88,13 +88,13 @@ static gboolean window_matches(xcb_window_t w, const char *app_id, const char *t
 }
 
 /* Read _NET_WM_ICON and build a texture from the largest image it contains. */
-static SitTexture *icon_texture(xcb_window_t w) {
+static GdkTexture *icon_texture(xcb_window_t w) {
     /* 1 MiB of 32-bit words is plenty for any embedded icon set. */
     xcb_get_property_reply_t *r = get_prop(w, A_WM_ICON, XCB_ATOM_CARDINAL, 256 * 1024);
     if (!r) return NULL;
     int words = xcb_get_property_value_length(r) / 4;
     const uint32_t *data = xcb_get_property_value(r);
-    SitTexture *tex = NULL;
+    GdkTexture *tex = NULL;
 
     int best_w = 0, best_h = 0, best_off = -1;
     int i = 0;
@@ -111,9 +111,9 @@ static SitTexture *icon_texture(xcb_window_t w) {
     if (best_off >= 0) {
         size_t npx = (size_t)best_w * best_h;
         /* _NET_WM_ICON pixels are 0xAARRGGBB CARDINALs; on little-endian that
-         * is B,G,R,A in memory, matching SIT_MEMORY_B8G8R8A8 (straight alpha). */
+         * is B,G,R,A in memory, matching GDK_MEMORY_B8G8R8A8 (straight alpha). */
         GBytes *bytes = g_bytes_new(data + best_off, npx * 4);
-        tex = sit_memory_texture_new(best_w, best_h, SIT_MEMORY_B8G8R8A8,
+        tex = gdk_memory_texture_new(best_w, best_h, GDK_MEMORY_B8G8R8A8,
                                      bytes, (size_t)best_w * 4);
         g_bytes_unref(bytes);
     }
@@ -135,14 +135,14 @@ uint32_t singularity_xwayland_active_window(void) {
     return xid;
 }
 
-SitTexture *singularity_xwayland_icon(const char *app_id, const char *title) {
+GdkTexture *singularity_xwayland_icon(const char *app_id, const char *title) {
     if (!ensure_conn()) return NULL;
 
     xcb_get_property_reply_t *r = get_prop(root, A_CLIENT_LIST, XCB_ATOM_WINDOW, 1024);
     if (!r) return NULL;
     int n = xcb_get_property_value_length(r) / 4;
     const xcb_window_t *wins = xcb_get_property_value(r);
-    SitTexture *tex = NULL;
+    GdkTexture *tex = NULL;
     for (int i = 0; i < n; i++) {
         if (window_matches(wins[i], app_id, title)) {
             tex = icon_texture(wins[i]);
