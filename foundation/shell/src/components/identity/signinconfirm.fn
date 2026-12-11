@@ -1,0 +1,446 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import std.text
+import texts
+
+// Pending identity sign-in or device trust confirmation request.
+struct SignInRequest implements col.Cloner<SignInRequest> {
+    // Unique request identifier from dev.sinty.IdentityAgent1.
+    Id String
+    // Request kind ("login" or device trust).
+    Kind String
+    // Display name of the requesting app or device.
+    Name String
+    // Optional remote address string.
+    Address String
+
+    // Tells whether this request requires a 2-digit sign-in number.
+    fn IsLogin(self) bool {
+        self.Kind == "login"
+    }
+
+    // Returns a copy.
+    fn Clone(self) SignInRequest {
+        SignInRequest {
+            Id = self.Id + ""
+            Kind = self.Kind + ""
+            Name = self.Name + ""
+            Address = self.Address + ""
+        }
+    }
+}
+
+// Extracts only ASCII digits from value.
+fn SignInDigits(value String) String {
+    var out = ""
+    var i u64 = 0
+    const n = text.ByteLen(value)
+    while i < n {
+        const b = texts.ByteAt(value, i)
+        if b >= 48 && b <= 57 {
+            out = out + texts.FromCode(b)
+        }
+        i += 1
+    }
+    out
+}
+
+// Maps an IdentityAgent1 D-Bus error suffix to a localized message and
+// whether the error is final (cannot be retried on the same request).
+struct SignInErrorOutcome {
+    // Localized error text for the user.
+    Message String
+    // True when the request is permanently finished.
+    Final bool
+}
+
+// Translates a remote D-Bus error name from dev.sinty.IdentityAgent1.
+fn SignInErrorMessage(remoteName String) SignInErrorOutcome {
+    const prefix = "dev.sinty.IdentityAgent1.Error."
+    var kind = ""
+    if text.StartsWith(remoteName, prefix) {
+        kind = texts.Slice(
+            remoteName,
+            text.ByteLen(prefix),
+            text.ByteLen(remoteName)
+        )
+    }
+    if kind == "NotConfirmed" {
+        return SignInErrorOutcome {
+            Message = i18n.Tr(
+                "Your PIN was not confirmed. Choose Allow to try again."
+            )
+            Final = false
+        }
+    }
+    if kind == "WrongNumber" {
+        return SignInErrorOutcome {
+            Message = i18n.Tr(
+                "That is not the number on the sign-in page, so the sign-in " +
+                "was refused. Start it again there."
+            )
+            Final = true
+        }
+    }
+    if kind == "Gone" {
+        return SignInErrorOutcome {
+            Message = i18n.Tr("This request is no longer waiting.")
+            Final = true
+        }
+    }
+    if kind == "LockedOut" {
+        return SignInErrorOutcome {
+            Message = i18n.Tr(
+                "Too many wrong PINs. Wait a moment and try again."
+            )
+            Final = false
+        }
+    }
+    SignInErrorOutcome {
+        Message = i18n.Tr(
+            "The sign-in could not be answered. Check your connection and " +
+            "try again."
+        )
+        Final = false
+    }
+}
+
+// Confirmation overlay dialog for Sinty Identity sign-in and device trust.
+struct SignInDialog {
+    // Full-screen overlay layer-shell window.
+    Window sit.Window
+    // Heading label inside the confirmation card.
+    Heading sit.Label
+    // Explanatory body label.
+    Body sit.Label
+    // Preferences group holding the 2-digit sign-in number entry.
+    NumberGroup sinty.PreferencesGroup
+    // Entry row for the 2-digit sign-in number.
+    NumberEntry sinty.EntryRow
+    // Inline error label shown on failed confirmation attempts.
+    ErrorLabel sit.Label
+    // Deny / Not Now / Close button.
+    DenyButton sit.Button
+    // Allow / Sign In Again button.
+    AllowButton sit.Button
+    // True when a sign-in request is active.
+    HasRequest bool
+    // Identifier of the active sign-in request, or empty.
+    RequestId String
+    // True when the active request requires a 2-digit sign-in number.
+    RequestIsLogin bool
+    // True once the dialog reached a terminal state.
+    Finished bool
+
+    // Updates AllowButton sensitivity based on request kind and entered digits.
+    fn UpdateAllow(self) void {
+        if !self.HasRequest || !self.RequestIsLogin {
+            self.AllowButton.SetSensitive(true)
+            return
+        }
+        const entered = SignInDigits(self.NumberEntry.Entry.GetText())
+        self.AllowButton.SetSensitive(text.ByteLen(entered) == 2)
+    }
+
+    // Toggles busy sensitivity while an Answer D-Bus call is in flight.
+    fn SetBusy(self, busy bool) void {
+        self.DenyButton.SetSensitive(!busy)
+        self.NumberEntry.Entry.SetSensitive(!busy)
+        if busy {
+            self.AllowButton.SetSensitive(false)
+            return
+        }
+        self.UpdateAllow()
+    }
+
+    // Displays a login or new-device trust request.
+    fn ShowRequest(
+        &self,
+        $req SignInRequest,
+        organization String
+    ) void {
+        const isLogin = req.IsLogin()
+        if isLogin {
+            self.Heading.SetLabel(
+                i18n.Tr("Sign In to ") + req.Name + "?"
+            )
+            if req.Address != "" {
+                self.Body.SetLabel(
+                    i18n.Tr("Someone is signing in as you at ") +
+                    organization + ", from " + req.Address + ". " +
+                    i18n.Tr(
+                        "If it is you, type the number shown on the sign-in " +
+                        "page."
+                    )
+                )
+            } else {
+                self.Body.SetLabel(
+                    i18n.Tr("Someone is signing in as you at ") +
+                    organization + ". " +
+                    i18n.Tr(
+                        "If it is you, type the number shown on the sign-in " +
+                        "page."
+                    )
+                )
+            }
+        } else {
+            self.Heading.SetLabel(i18n.Tr("Trust ") + req.Name + "?")
+            self.Body.SetLabel(
+                i18n.Tr(
+                    "A new device wants to confirm your sign-ins at "
+                ) + organization + ". " +
+                i18n.Tr("Allow it only if you are setting it up now.")
+            )
+        }
+        self.HasRequest = true
+        self.RequestId = req.Id + ""
+        self.RequestIsLogin = isLogin
+        self.Finished = false
+        self.NumberGroup.Root.SetVisible(isLogin)
+        self.NumberEntry.Entry.SetText("")
+        self.ErrorLabel.SetVisible(false)
+        self.AllowButton.SetLabel(i18n.Tr("Allow"))
+        self.AllowButton.SetVisible(true)
+        self.DenyButton.SetLabel(i18n.Tr("Deny"))
+        self.SetBusy(false)
+        self.OpenDialog()
+    }
+
+    // Displays the waiting-for-approval prompt for this device.
+    fn ShowDeviceWaiting(&self, device String, organization String) void {
+        self.HasRequest = false
+        self.RequestId = ""
+        self.RequestIsLogin = false
+        self.Finished = true
+        self.Heading.SetLabel(i18n.Tr("Confirm This Device"))
+        self.Body.SetLabel(
+            i18n.Tr("Approve ") + device +
+            i18n.Tr(" from a device you already use to sign in at ") +
+            organization + ". " +
+            i18n.Tr(
+                "If this is your first device, sign in again to confirm it."
+            )
+        )
+        self.NumberGroup.Root.SetVisible(false)
+        self.ErrorLabel.SetVisible(false)
+        self.AllowButton.SetLabel(i18n.Tr("Sign In Again"))
+        self.AllowButton.SetVisible(true)
+        self.AllowButton.SetSensitive(true)
+        self.DenyButton.SetLabel(i18n.Tr("Not Now"))
+        self.DenyButton.SetSensitive(true)
+        self.OpenDialog()
+    }
+
+    // Displays an inline error message and optionally locks the dialog.
+    fn ShowError(&self, message String, finalError bool) void {
+        self.ErrorLabel.SetLabel(message)
+        self.ErrorLabel.SetVisible(true)
+        self.Finished = finalError
+        if finalError {
+            self.AllowButton.SetVisible(false)
+            self.DenyButton.SetLabel(i18n.Tr("Close"))
+            self.DenyButton.SetSensitive(true)
+            self.NumberEntry.Entry.SetSensitive(false)
+        } else {
+            self.SetBusy(false)
+        }
+        self.OpenDialog()
+    }
+
+    // Presents the dialog and focuses the sign-in number entry when visible.
+    fn OpenDialog(self) void {
+        self.Window.Present()
+        if self.NumberGroup.Root.GetVisible() &&
+            self.NumberEntry.Entry.GetSensitive() {
+            discard self.NumberEntry.Entry.GrabFocus()
+        }
+    }
+
+    // Hides the dialog and returns the dismissed request id, or empty.
+    fn CloseDialog(&self) String {
+        if !self.Finished && !self.DenyButton.GetSensitive() return ""
+        const previous = self.RequestId + ""
+        self.HasRequest = false
+        self.RequestId = ""
+        self.RequestIsLogin = false
+        self.Window.SetVisible(false)
+        previous
+    }
+}
+
+// Queue state manager for dev.sinty.IdentityAgent1 confirmation requests.
+struct SignInQueue {
+    // Pending requests not yet presented.
+    Pending col.Vec<SignInRequest>
+    // Request IDs already answered or dismissed.
+    Handled texts.List
+    // Display host of the organization.
+    Organization String
+    // Whether the device-waiting prompt was already shown once.
+    AskedWaiting bool
+
+    // Synchronises the pending queue against active waiting requests.
+    fn SyncWaiting(
+        &self,
+        incoming col.Vec<SignInRequest>,
+        activeId String
+    ) void {
+        var waitingIds = texts.NewList()
+        var i = 0
+        while i < incoming.Len() {
+            const req = col.At(incoming, i)
+            waitingIds.Append(req.Id + "")
+            if !self.Handled.Contains(req.Id) &&
+                !self.IsQueued(req.Id, activeId) {
+                self.Pending.Push($req)
+            }
+            i += 1
+        }
+        var still = col.NewVec<SignInRequest>()
+        i = 0
+        while i < self.Pending.Len() {
+            const req = col.At(self.Pending, i)
+            if waitingIds.Contains(req.Id) {
+                still.Push($req)
+            }
+            i += 1
+        }
+        self.Pending = $still
+    }
+
+    // Tells whether id is already queued or currently shown.
+    fn IsQueued(self, id String, activeId String) bool {
+        if activeId != "" && activeId == id return true
+        var i = 0
+        while i < self.Pending.Len() {
+            if col.At(self.Pending, i).Id == id return true
+            i += 1
+        }
+        false
+    }
+
+    // Pops the next pending request from the front of the queue.
+    fn PopNext(&self) Option<SignInRequest> {
+        if self.Pending.Len() == 0 return .None
+        .Some(self.Pending.RemoveAt(0))
+    }
+
+    // Marks id as handled so it is not presented again.
+    fn MarkHandled(&self, id String) void {
+        if id == "" || self.Handled.Contains(id) return
+        self.Handled.Append(id + "")
+    }
+}
+
+// Creates an empty SignInQueue.
+fn NewSignInQueue() SignInQueue {
+    SignInQueue {
+        Pending = col.NewVec<SignInRequest>()
+        Handled = texts.NewList()
+        Organization = ""
+        AskedWaiting = false
+    }
+}
+
+// Creates a SignInDialog layer-shell confirmation overlay.
+fn NewSignInDialog(
+    app sit.Application,
+    $onEntryChanged fn() void,
+    $onAllow fn() void,
+    $onDeny fn() void
+) SignInDialog {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-auth-dialog")
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .Exclusive)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("auth-dialog")
+
+    const card = sit.NewBox(.Vertical, 12)
+    card.SetHalign(.Center)
+    card.SetValign(.Center)
+    card.SetMarginTop(24)
+    card.SetMarginBottom(24)
+    card.SetMarginStart(28)
+    card.SetMarginEnd(28)
+    win.SetChild(card)
+
+    const icon = sit.NewImageFromIconName("dialog-password-symbolic")
+    icon.SetPixelSize(48)
+    card.Append(icon)
+
+    const heading = sit.NewLabel("")
+    heading.AddCssClass("title-2")
+    heading.SetWrap(true)
+    heading.SetJustify(.Center)
+    card.Append(heading)
+
+    const body = sit.NewLabel("")
+    body.AddCssClass("dim-label")
+    body.SetWrap(true)
+    body.SetMaxWidthChars(44)
+    body.SetJustify(.Center)
+    card.Append(body)
+
+    const numberGroup = sinty.NewPreferencesGroup("")
+    const numberEntry = sinty.NewEntryRow(
+        i18n.Tr("Number on the Sign-in Page"),
+        ""
+    )
+    numberEntry.Entry.SetInputPurpose(.Digits)
+    numberEntry.Entry.SetMaxLength(2)
+    discard numberEntry.Entry.ConnectChanged($onEntryChanged)
+    numberGroup.AddRow(numberEntry.Row)
+    card.Append(numberGroup.Root)
+
+    const errorLabel = sit.NewLabel("")
+    errorLabel.AddCssClass("error")
+    errorLabel.SetWrap(true)
+    errorLabel.SetMaxWidthChars(40)
+    errorLabel.SetXalign(0.0)
+    errorLabel.SetVisible(false)
+    card.Append(errorLabel)
+
+    const actions = sit.NewBox(.Horizontal, 12)
+    actions.SetHalign(.Center)
+    const denyBtn = sit.NewButtonWithLabel(i18n.Tr("Deny"))
+    denyBtn.AddCssClass("pill")
+    discard denyBtn.ConnectClicked($onDeny)
+    actions.Append(denyBtn)
+
+    const allowBtn = sit.NewButtonWithLabel(i18n.Tr("Allow"))
+    allowBtn.AddCssClass("pill")
+    allowBtn.AddCssClass("suggested-action")
+    discard allowBtn.ConnectClicked($onAllow)
+    actions.Append(allowBtn)
+    card.Append(actions)
+
+    const boundWin = sit.WindowFrom(win.Pointer(), false)
+    boundWin.SetVisible(false)
+
+    SignInDialog {
+        Window = boundWin
+        Heading = heading
+        Body = body
+        NumberGroup = numberGroup
+        NumberEntry = numberEntry
+        ErrorLabel = errorLabel
+        DenyButton = denyBtn
+        AllowButton = allowBtn
+        HasRequest = false
+        RequestId = ""
+        RequestIsLogin = false
+        Finished = false
+    }
+}
