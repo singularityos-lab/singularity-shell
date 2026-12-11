@@ -1,0 +1,328 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.text
+import texts
+
+fn systemHotspotProfileName() String { "Singularity Hotspot" }
+
+fn systemSavedConnection(objectPath String) services.Remote {
+    systemNetworkRemote(
+        objectPath,
+        "org.freedesktop.NetworkManager.Settings.Connection"
+    )
+}
+
+fn readSystemSavedConnection(
+    bus sinty.Bus,
+    objectPath String,
+    $read fn(Option<sinty.Variant>) void
+) void {
+    const remote = systemSavedConnection(objectPath)
+    bus.Call(
+        remote.Name,
+        remote.Path,
+        remote.Interface,
+        "GetSettings",
+        sinty.VariantTuple0(),
+        2000, fn(
+            reply Option<sinty.Variant>,
+            problem String
+        ) void capture($read) {
+            discard problem
+            match reply {
+                Some(found): read(.Some(found.At(0)))
+                None: read(.None)
+            }
+        })
+}
+
+fn checkSystemHotspot(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    configuration String,
+    active String,
+    paths sinty.Variant,
+    index i32
+) void {
+    const owner = sit.BoxFrom(root, false)
+    const link = text.Copy(active)
+    const list = paths.Copy()
+    readSystemSavedConnection(
+        bus,
+        configuration,
+        fn(reply Option<sinty.Variant>) void
+        capture($owner, bus, generation, $link, $list, index) {
+            const root = owner.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            match reply {
+                Some(connection): {
+                    match connection.Lookup("802-11-wireless") {
+                        Some(wireless): {
+                            if wireless.LookupText("mode", "") == "ap" {
+                                sinty.SetObjectText(
+                                    root,
+                                    "qs-network-next-hotspot-active",
+                                    link
+                                )
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            inspectSystemActiveNetworks(root, bus, generation, list, index + 1)
+        })
+}
+
+fn addSystemHotspotSection(
+    &builder sinty.VariantBuilder,
+    name String,
+    settings sinty.Variant
+) void {
+    var item = sinty.NewVariantBuilder("{sa{sv}}")
+    item.Add(sinty.VariantText(name))
+    item.Add(settings)
+    builder.Add(item.End())
+}
+
+fn makeSystemHotspotPayload(
+    ssid String,
+    password String,
+    wpa3 bool
+) sinty.Variant {
+    var settings = sinty.NewVariantBuilder("a{sa{sv}}")
+    var connection = sinty.NewVariantBuilder("a{sv}")
+    connection.AddEntry("id", sinty.VariantText(systemHotspotProfileName()))
+    connection.AddEntry("type", sinty.VariantText("802-11-wireless"))
+    connection.AddEntry("autoconnect", sinty.VariantBool(false))
+    addSystemHotspotSection(&settings, "connection", connection.End())
+
+    var bytes = sinty.NewVariantBuilder("ay")
+    var index u64 = 0
+    while index < text.ByteLen(ssid) {
+        const encoded = format.U64(texts.ByteAt(ssid, index))
+        match sinty.ParseVariant("y", encoded) {
+            Some(found): bytes.Add(found)
+            None: {}
+        }
+        index += 1
+    }
+    var wireless = sinty.NewVariantBuilder("a{sv}")
+    wireless.AddEntry("ssid", bytes.End())
+    wireless.AddEntry("mode", sinty.VariantText("ap"))
+    wireless.AddEntry("band", sinty.VariantText("bg"))
+    addSystemHotspotSection(&settings, "802-11-wireless", wireless.End())
+    var security = sinty.NewVariantBuilder("a{sv}")
+    security.AddEntry(
+        "key-mgmt",
+        sinty.VariantText(if wpa3 { "sae" } else { "wpa-psk" })
+    )
+    security.AddEntry("psk", sinty.VariantText(password))
+    addSystemHotspotSection(
+        &settings,
+        "802-11-wireless-security",
+        security.End()
+    )
+    var ipv4 = sinty.NewVariantBuilder("a{sv}")
+    ipv4.AddEntry("method", sinty.VariantText("shared"))
+    addSystemHotspotSection(&settings, "ipv4", ipv4.End())
+    var ipv6 = sinty.NewVariantBuilder("a{sv}")
+    ipv6.AddEntry("method", sinty.VariantText("ignore"))
+    addSystemHotspotSection(&settings, "ipv6", ipv6.End())
+    settings.End()
+}
+
+fn systemHotspotPassword() String {
+    const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+    var password = ""
+    var index = 0
+    while index < 8 {
+        const position = u64.From(glib.RandomIntRange(0, 32)) else { return "" }
+        password += texts.Slice(alphabet, position, position + 1)
+        index += 1
+    }
+    password
+}
+
+fn finishSystemHotspotCleanup(bus sinty.Bus, start sinty.Variant) void {
+    if !start.Is("(a{sa{sv}}oo)") return
+    bus.Call(
+        profileNetworkManager(), profileNetworkRoot(), profileNetworkManager(),
+        "AddAndActivateConnection", start, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            networkTileError(problem)
+        }
+    )
+}
+
+fn deleteSystemHotspotProfiles(
+    bus sinty.Bus,
+    paths sinty.Variant,
+    index i32,
+    start sinty.Variant
+) void {
+    if index >= paths.Len() {
+        finishSystemHotspotCleanup(bus, start)
+        return
+    }
+    const objectPath = text.Copy(paths.At(index).Text())
+    const savedPath = text.Copy(objectPath)
+    const remaining = paths.Copy()
+    const arguments = start.Copy()
+    readSystemSavedConnection(
+        bus,
+        objectPath,
+        fn(reply Option<sinty.Variant>) void
+        capture(bus, $remaining, index, $savedPath, $arguments) {
+            match reply {
+                Some(found): {
+                    match found.Lookup("connection") {
+                        Some(values): {
+                            const id = values.LookupText("id", "")
+                            if id == systemHotspotProfileName() {
+                                const remote = systemSavedConnection(savedPath)
+                                const rest = remaining.Copy()
+                                const next = arguments.Copy()
+                                bus.Call(
+                                    remote.Name,
+                                    remote.Path,
+                                    remote.Interface,
+                                    "Delete", sinty.VariantTuple0(), 2000,
+                                    fn(
+                                        response Option<sinty.Variant>,
+                                        problem String
+                                    ) void
+                                    capture(bus, $rest, index, $next) {
+                                        discard response
+                                        networkTileError(problem)
+                                        deleteSystemHotspotProfiles(
+                                            bus,
+                                            rest,
+                                            index + 1,
+                                            next
+                                        )
+                                    }
+                                )
+                                return
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            deleteSystemHotspotProfiles(bus, remaining, index + 1, arguments)
+        }
+    )
+}
+
+fn clearSystemHotspotProfiles(bus sinty.Bus, start sinty.Variant) void {
+    const arguments = start.Copy()
+    bus.Call(profileNetworkManager(), profileNetworkSettingsPath(),
+        profileNetworkSettings(), "ListConnections", sinty.VariantTuple0(),
+        2000, fn(reply Option<sinty.Variant>, problem String) void
+        capture(bus, $arguments) {
+            networkTileError(problem)
+            match reply {
+                Some(found): deleteSystemHotspotProfiles(
+                    bus,
+                    found.At(0),
+                    0,
+                    arguments
+                )
+                None: finishSystemHotspotCleanup(bus, arguments)
+            }
+        }
+    )
+}
+
+fn startSystemHotspot(
+    bus sinty.Bus,
+    device String,
+    preferences gio.Settings
+) void {
+    var ssid = preferences.GetString("hotspot-ssid")
+    if ssid == "" {
+        ssid = glib.GetHostName()
+        discard preferences.SetString("hotspot-ssid", ssid)
+    }
+    var password = preferences.GetString("hotspot-password")
+    if text.ByteLen(password) < 8 {
+        password = systemHotspotPassword()
+        discard preferences.SetString("hotspot-password", password)
+    }
+    const payload = makeSystemHotspotPayload(
+        ssid,
+        password,
+        preferences.GetBoolean("hotspot-wpa3")
+    )
+    const arguments = sinty.VariantTuple3(
+        payload,
+        sinty.VariantObjectPath(device),
+        sinty.VariantObjectPath("/")
+    )
+    clearSystemHotspotProfiles(bus, arguments)
+}
+
+fn stopSystemHotspot(bus sinty.Bus, connection String) void {
+    bus.Call(
+        profileNetworkManager(),
+        profileNetworkRoot(),
+        profileNetworkManager(),
+        "DeactivateConnection",
+        sinty.VariantTuple1(sinty.VariantObjectPath(connection)), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(bus) {
+            discard reply
+            networkTileError(problem)
+            clearSystemHotspotProfiles(bus, sinty.VariantTuple0())
+        })
+}
+
+fn toggleSystemHotspot(root *void, bus sinty.Bus) void {
+    const active = sinty.ObjectText(root, "qs-network-hotspot-active")
+    if active != "" { stopSystemHotspot(bus, active) return }
+    const spare = sinty.ObjectText(root, "qs-network-free-wifi")
+    const device = if spare != "" { text.Copy(spare) }
+    else { sinty.ObjectText(root, "qs-network-first-wifi") }
+    if device == "" return
+    const settings = match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(found): found
+        None: { return }
+    }
+    if spare != "" || !sinty.ObjectHas(root, "qs-network-wifi-upstream") {
+        startSystemHotspot(bus, device, settings)
+        return
+    }
+    const app = desktopApplicationPointer()
+    const application Option<sit.Application> = if isNull(app) {.None }
+    else {.Some(sit.ApplicationFrom(app, false)) }
+    const dialog = sinty.NewShellConfirmDialog(
+        application,
+        i18n.Tr("Start Wi-Fi Hotspot?"),
+        "network-wireless-hotspot-symbolic",
+        i18n.Tr(
+            "Your current Wi-Fi connection will be disconnected, " +
+            "because the adapter can only join a network or host " +
+            "a hotspot, not both."),
+        i18n.Tr("Start Hotspot"), .Suggested)
+    dialog.OnResponse(
+        fn(
+            response sinty.ConfirmResponse
+        ) void capture(bus, $device, $settings) {
+            match response {
+                Primary: startSystemHotspot(bus, device, settings)
+                _: {}
+            }
+        })
+    dialog.Present()
+}

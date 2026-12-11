@@ -1,0 +1,361 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.glib
+import sit.gobject as gobject
+import std.text
+import texts
+
+fn systemFocusManualMode() String {
+    match NotificationSettings() {
+        Some(settings): settings.GetString("focus-mode")
+        None: FocusDoNotDisturb()
+    }
+}
+
+fn systemFocusSelectedMode() Option<FocusMode> {
+    const modes = loadShellFocusModes()
+    match modes.Find(systemFocusManualMode()) {
+        Some(found): .Some(found)
+        None: modes.Find(FocusDoNotDisturb())
+    }
+}
+
+fn systemFocusUntil(until i64) String {
+    if until <= 0 return i18n.Tr("On")
+    const time = glib.FormatLocalTime(glib.LocalTimeAt(until), "%H:%M")
+    texts.Replace(i18n.Tr("Until %s"), "%s", time)
+}
+
+fn syncSystemFocusTitle(tile *void, title String) void {
+    const labels = sinty.ObjectPointer(tile, "qs-tile-labels")
+    match sit.BoxFrom(labels, false).GetFirstChild() {
+        Some(found): sit.LabelFrom(found.Pointer(), false).SetText(title)
+        None: {}
+    }
+    sinty.SetObjectText(tile, "qs-tile-title", title)
+}
+
+fn syncSystemFocusTile(tile *void, status sinty.Variant) void {
+    const active = status.LookupBool("active", false)
+    if active {
+        const reason = status.LookupText("reason", "")
+        const end = match status.Lookup("until") {
+            Some(found): found.Int64()
+            None: 0
+        }
+        const id = status.LookupText("mode-id", "")
+        const name = match loadShellFocusModes().Find(id) {
+            Some(found): notificationFocusDisplayName(found)
+            None: status.LookupText("mode-name", i18n.Tr("Focus"))
+        }
+        const subtitle = if reason == "manual" { systemFocusUntil(end) }
+        else { notificationFocusReasonLabel(reason) }
+        syncSystemFocusTitle(tile, name)
+        syncSystemTile(sit.ButtonFrom(tile, false), subtitle,
+            status.LookupText(
+                "icon-name",
+                "notifications-disabled-symbolic"
+            ), 1, 2)
+        return
+    }
+    var icon = "notifications-disabled-symbolic"
+    var title = i18n.Tr("Focus")
+    match systemFocusSelectedMode() {
+        Some(found): {
+            icon = text.Copy(found.IconName)
+            title = notificationFocusDisplayName(found)
+        }
+        None: {}
+    }
+    const app = desktopApplicationPointer()
+    const profileName = if isNull(app) { "" }
+    else { sinty.ObjectText(app, "notification-profile-name") }
+    const subtitle = if profileName == "" { i18n.Tr("Off") }
+    else { text.Copy(profileName) }
+    syncSystemFocusTitle(tile, title)
+    syncSystemTile(sit.ButtonFrom(tile, false), subtitle, icon, 0, 2)
+}
+
+fn focusQuickCheck(row sinty.ActionRow) void {
+    const check = sit.NewImageFromIconName("object-select-symbolic")
+    check.SetValign(.Center)
+    row.AddSuffix(check)
+}
+
+fn fillSystemFocusChoices(owner *void, status sinty.Variant) void {
+    const group = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(owner, "focus-tile-choices")
+    )
+    group.Clear()
+    const id = FocusDoNotDisturb()
+    const mode = match loadShellFocusModes().Find(id) {
+        Some(found): found
+        None: { return }
+    }
+    const active = status.LookupText("mode-id", "") == id
+    const subtitle = if active { notificationFocusReasonLabel(
+            status.LookupText("reason", "")
+        ) }
+    else { i18n.Tr("Off") }
+    const row = sinty.NewActionRow(notificationFocusDisplayName(mode), subtitle)
+    row.SetIconName(mode.IconName)
+    row.Row.SetActivatable(true)
+    if active { focusQuickCheck(row) }
+    row.OnActivated(fn() void capture(owner, active) {
+        if active { setNotificationFocus("", 0) return }
+        const minutes = u32.From(
+            sinty.ObjectNumber(owner, "focus-tile-duration", 0.0)
+        ) else { return }
+        setNotificationFocus(FocusDoNotDisturb(), minutes)
+    })
+    group.AddRow(row.Row)
+}
+
+fn profileTileChoice(
+    name String,
+    icon String,
+    id String,
+    active bool,
+    detail String
+) sinty.ActionRow {
+    const subtitle = if !active { i18n.Tr("Off") }
+    else {
+        if detail == "" { i18n.Tr("On") } else { text.Copy(detail) }
+    }
+    const row = sinty.NewActionRow(name, subtitle)
+    row.SetIconName(icon)
+    row.Row.SetActivatable(true)
+    if active { focusQuickCheck(row) }
+    const key = text.Copy(id)
+    row.OnActivated(fn() void capture($key, active) {
+        const client = sinty.ProfilesClientDefault()
+        if active { client.Deactivate(networkTileError) return }
+        client.Activate(key, "menu", networkTileError)
+    })
+    row
+}
+
+fn syncSystemFocusProfiles(group *void) void {
+    const widget = sit.BoxFrom(group, false)
+    const client = sinty.ProfilesClientDefault()
+    client.Load(
+        fn(
+            reply Option<sinty.ProfileSet>,
+            problem String
+        ) void capture($widget, client) {
+            const group = sinty.PreferencesGroupFrom(widget.Pointer())
+            group.Clear()
+            match reply {
+                Some(profiles): {
+                    var index = 0
+                    while index < profiles.Profiles.Len() {
+                        const profile = col.At(profiles.Profiles, index)
+                        index += 1
+                        const row = profileTileChoice(
+                            sinty.ProfileDisplayName(profile), profile.IconName,
+                            profile.Id, client.ActiveProfile() == profile.Id,
+                            client.Detail()
+                        )
+                        group.AddRow(row.Row)
+                    }
+                }
+                None: {
+                    const row = sinty.NewActionRow(
+                        i18n.Tr("Profiles Are Not Running"), problem
+                    )
+                    row.SetIconName("dialog-warning-symbolic")
+                    group.AddRow(row.Row)
+                }
+            }
+        })
+}
+
+fn systemFocusDuration(id String) u32 {
+    if id == "1" return 60
+    if id != "2" return 0
+    const now = glib.LocalNow()
+    const today = match glib.LocalTimeOf(
+        now.Year,
+        now.Month,
+        now.Day,
+        7,
+        0,
+        0
+    ) {
+        Some(found): found
+        None: { return 0 }
+    }
+    var morning = today.UnixSeconds
+    if morning <= now.UnixSeconds {
+        const tomorrow = glib.LocalTimeAt(today.UnixSeconds + 86400)
+        match glib.LocalTimeOf(
+            tomorrow.Year,
+            tomorrow.Month,
+            tomorrow.Day,
+            7,
+            0,
+            0
+        ) {
+            Some(found): { morning = found.UnixSeconds }
+            None: { return 0 }
+        }
+    }
+    const minutes = u32.From((morning - now.UnixSeconds) / 60) else { return 0 }
+    minutes
+}
+
+fn systemFocusDetail(root *void) sit.Box {
+    const box = sit.NewBox(.Vertical, 0)
+    const owner = box.Pointer()
+    const modes = sinty.NewDescribedPreferencesGroup(i18n.Tr("Focus"),
+        i18n.Tr("Only the people and apps you allow can reach you."))
+    const duration = sinty.NewPreferencesGroup(i18n.Tr("Duration"))
+    const profiles = sinty.NewDescribedPreferencesGroup(i18n.Tr("Profiles"),
+        i18n.Tr("A profile changes the settings you chose for it."))
+    box.Append(modes.Root)
+    box.Append(duration.Root)
+    box.Append(profiles.Root)
+    profiles.Root.SetMarginTop(12)
+    duration.Root.SetMarginTop(12)
+    sinty.SetObjectPointer(owner, "focus-tile-choices", modes.Root.Pointer())
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(notificationChoiceOption("0", "Until Turned Off", ""))
+    options.Push(notificationChoiceOption("1", "For 1 Hour", ""))
+    options.Push(notificationChoiceOption("2", "Until Tomorrow Morning", ""))
+    const keep = sinty.NewOptionsSelectionRow(i18n.Tr("Keep On"), options, "0")
+    keep.OnSelected(fn(id String) void capture(owner) {
+        sinty.SetObjectNumber(
+            owner,
+            "focus-tile-duration",
+            f64.From(systemFocusDuration(id))
+        )
+    })
+    duration.AddRow(keep.Row())
+    fillSystemFocusChoices(owner, sinty.VariantTuple0())
+    watchNotificationFocus(box, fn(status sinty.Variant) void capture(owner) {
+        fillSystemFocusChoices(owner, status)
+    })
+
+    const pointer = profiles.Root.Pointer()
+    const client = sinty.ProfilesClientDefault()
+    const statusScope = systemServiceTileScope(box)
+    client.OnStatusChanged(fn() void capture(pointer, $statusScope) {
+        if !sinty.ObjectHas(statusScope.Pointer(), "destroyed") {
+            syncSystemFocusProfiles(pointer)
+        }
+    })
+    const listScope = systemServiceTileScope(box)
+    client.OnProfilesChanged(fn() void capture(pointer, $listScope) {
+        if !sinty.ObjectHas(listScope.Pointer(), "destroyed") {
+            syncSystemFocusProfiles(pointer)
+        }
+    })
+    syncSystemFocusProfiles(pointer)
+    const preferences = sit.NewButtonWithLabel(
+        i18n.Tr("Profiles and Focus Settings")
+    )
+    preferences.SetHalign(.Center)
+    preferences.SetMarginTop(16)
+    preferences.SetMarginBottom(8)
+    preferences.AddCssClass("pill")
+    discard preferences.ConnectClicked(fn() void capture(root) {
+        sinty.SetObjectText(root, "qs-page-target", "profiles")
+        sinty.EmitObjectEvent(root, "qs-open-page")
+    })
+    box.Append(preferences)
+    box
+}
+
+fn addSystemFocusTile(root *void, $showFocusDetail fn(sit.Box) void) void {
+    const tile = newSystemTileBody(
+        i18n.Tr("Focus"),
+        "notifications-disabled-symbolic"
+    )
+    const wrapper = systemTileWrap(root, tile, "")
+    const button = tile.Pointer()
+    const nav = sit.NewButton()
+    nav.SetHasFrame(false)
+    nav.AddCssClass("quick-setting-nav-btn")
+    nav.SetValign(.Fill)
+    nav.SetTooltipText(i18n.Tr("Choose Focus or a profile"))
+    const arrow = sit.NewImageFromIconName("go-next-symbolic")
+    arrow.SetPixelSize(12)
+    nav.SetChild(arrow)
+    wrapper.Append(nav)
+    sinty.SetObjectPointer(wrapper.Pointer(), "qs-tile-nav", nav.Pointer())
+    sinty.OnObjectEvent(
+        button,
+        "focus-tile-detail",
+        fn() void capture(root, $showFocusDetail) {
+            showFocusDetail(systemFocusDetail(root))
+        })
+    discard nav.ConnectClicked(fn() void capture(button) {
+        sinty.EmitObjectEvent(button, "focus-tile-detail")
+    })
+    const longPress = sit.NewGestureLongPress()
+    longPress.SetPropagationPhase(.None)
+    const gesture = longPress.Pointer()
+    discard longPress.ConnectPressed(
+        fn(x f64, y f64) void capture(button, gesture) {
+            discard x
+            discard y
+            discard sit.GestureLongPressFrom(gesture, false).SetState(.Claimed)
+            sinty.EmitObjectEvent(button, "focus-tile-detail")
+        })
+    const navPointer = nav.Pointer()
+    const group = wrapper.Pointer()
+    discard gobject.ConnectNotice(navPointer, "notify::visible", fn() void
+        capture(root, navPointer, group, gesture) {
+            const visible = sit.WidgetFrom(navPointer, false).GetVisible()
+            const press = sit.GestureLongPressFrom(gesture, false)
+            press.SetPropagationPhase(if visible {.None } else {.Capture })
+            const wrap = sit.WidgetFrom(group, false)
+            if !visible && sinty.ObjectHas(root, "system-shade-form") &&
+                wrap.GetHexpand()
+            {
+                wrap.AddCssClass("detail-on-hold")
+            } else {
+                wrap.RemoveCssClass("detail-on-hold")
+            }
+        }
+    )
+    tile.AddController(longPress)
+    sinty.SetObjectPointer(button, "quick-setting-long-press", gesture)
+    discard tile.ConnectClicked(fn() void capture(button) {
+        if notificationFocusStatus(button).LookupBool("active", false) {
+            setNotificationFocus("", 0)
+            return
+        }
+        match systemFocusSelectedMode() {
+            Some(mode): setNotificationFocus(mode.Id, 0)
+            None: {}
+        }
+    })
+    syncSystemFocusTile(button, sinty.VariantTuple0())
+    watchNotificationFocus(tile, fn(status sinty.Variant) void capture(button) {
+        syncSystemFocusTile(button, status)
+    })
+    registerSystemTile(root, "do-not-disturb", wrapper, tile)
+}
+
+fn registerSystemServiceTiles(
+    root *void,
+    $showFocusDetail fn(sit.Box) void
+) void {
+    addSystemNetworkTiles(root)
+    addSystemBluetoothTile(root)
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(settings): {
+            addSystemNightLightTile(root, settings)
+            addSystemAutoRotateTile(root, settings)
+            addSystemPowerProfileTile(root, settings)
+        }
+        None: {}
+    }
+    addSystemFocusTile(root, $showFocusDetail)
+    addSystemGameModeTile(root)
+}
