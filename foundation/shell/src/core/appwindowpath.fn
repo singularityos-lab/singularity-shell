@@ -1,0 +1,230 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject as gobject
+import std.format
+import std.parse
+
+extern c fn gtkDbusIsName(value *const u8) i32 as g_dbus_is_name
+
+extern c fn gtkWindowMarkupNew(
+    callbacks *void,
+    flags u32,
+    data *void,
+    destroy *void
+) *void as g_markup_parse_context_new
+
+extern c fn gtkWindowMarkupParse(
+    context *void,
+    source *const u8,
+    size isize,
+    error **void
+) i32 as g_markup_parse_context_parse
+
+extern c fn gtkWindowMarkupEnd(
+    context *void,
+    error **void
+) i32 as g_markup_parse_context_end_parse
+
+extern c fn gtkWindowMarkupFree(
+    context *void
+) void as g_markup_parse_context_free
+
+fn validGtkBusName(name String) bool {
+    const value = glib.NewCText(name)
+    // SAFETY: the C string outlives the call.
+    unsafe {
+        return gtkDbusIsName(value.Pointer()) != 0
+    }
+}
+
+fn validGtkObjectPath(path String) bool {
+    const value = glib.NewCText(path)
+    // SAFETY: the C string outlives the call.
+    unsafe {
+        return variantIsObjectPath(value.Pointer()) != 0
+    }
+}
+
+extern c fn gtkWindowMarkupStart(
+    context *void,
+    element *const u8,
+    names **const u8,
+    values **const u8,
+    data *void,
+    error **void
+) void as shell_gtk_window_markup_start {
+    discard context
+    discard error
+    // SAFETY: GLib passes live strings and the parser's local state.
+    unsafe {
+        const state = pointerCast<*u64>(data)
+        const depth = *state
+        *state = depth + 1
+        const tag = glib.TextFromPointer(element)
+        if depth == 0 {
+            *(state + 2) = 0
+            if tag == "node" {
+                *(state + 2) = 1
+            }
+        }
+        if depth != 1 || *(state + 2) == 0 || tag != "node" return
+        var position usize = 0
+        while !isNull(*(names + position)) {
+            if glib.TextFromPointer(*(names + position)) == "name" {
+                const best = state + 1
+                const label = glib.TextFromPointer(*(values + position))
+                *best = keepFirstGtkWindow(label, *best)
+                return
+            }
+            position += 1
+        }
+    }
+}
+
+extern c fn gtkWindowMarkupClose(
+    context *void,
+    element *const u8,
+    data *void,
+    error **void
+) void as shell_gtk_window_markup_close {
+    discard context
+    discard element
+    discard error
+    // SAFETY: GLib passes the active parser's local state.
+    unsafe {
+        const depth = pointerCast<*u64>(data)
+        *depth = *depth - 1
+    }
+}
+
+fn firstGtkWindowNode(xml String) u64 {
+    const source = glib.NewCText(xml)
+    // SAFETY: state and callbacks outlive the GLib parser context.
+    unsafe {
+        const start extern c fn(
+            *void, *const u8, **const u8, **const u8, *void, **void
+        ) void = gtkWindowMarkupStart
+        const close extern c fn(
+            *void, *const u8, *void, **void
+        ) void = gtkWindowMarkupClose
+        const callbacks [5]usize = [
+            pointerAddress(start), pointerAddress(close), 0, 0, 0
+        ]
+        var state [3]u64 = [0, 0, 0]
+        const context = gtkWindowMarkupNew(
+            pointerCast<*void>(addressOf(callbacks[0])),
+            0,
+            pointerCast<*void>(addressOf(state[0])),
+            null<*void>()
+        )
+        const parsed = gtkWindowMarkupParse(
+            context, source.Pointer(), -1, null<**void>()
+        )
+        const completed = parsed != 0 &&
+            gtkWindowMarkupEnd(context, null<**void>()) != 0
+        gtkWindowMarkupFree(context)
+        if !completed return 0
+        return state[1]
+    }
+}
+
+fn keepFirstGtkWindow(value String, best u64) u64 {
+    const id = parse.U64(value) else { return best }
+    if id > 0 && (best == 0 || id < best) return id
+    best
+}
+
+fn gtkWindowPathFromXml(parent String, xml String) String {
+    const id = firstGtkWindowNode(xml)
+    if id == 0 return parent + "/1"
+    parent + "/" + format.U64(id)
+}
+
+// Resolves an app's active window, or its first published window.
+fn ResolveGtkWindowPath(
+    bus sinty.Bus,
+    busName String,
+    appPath String,
+    $done fn(String) void
+) void {
+    const parent = appPath + "/window"
+    if !validGtkBusName(busName) || !validGtkObjectPath(appPath) ||
+        !validGtkObjectPath(parent)
+    {
+        done(appPath)
+        return
+    }
+    const carrier = gobject.Own(gio.NewCancellable().Pointer(), false)
+    sinty.OnObjectText(
+        carrier,
+        "shell-gtk-window-path",
+        fn(path String) void capture(carrier, $done) {
+            done(path)
+            discard glib.IdleAddFull(
+                200,
+                fn() bool capture(carrier) {
+                    gobject.Unref(carrier)
+                    false
+                }
+            )
+        }
+    )
+    const owner = busName + ""
+    bus.CallWith(
+        busName,
+        appPath,
+        "org.gtk.Actions",
+        "Describe",
+        sinty.VariantTuple1(sinty.VariantText("active-window-path")),
+        0,
+        250,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus, $owner, $parent, carrier
+        ) {
+            discard problem
+            const active = activeWindowPath(reply)
+            if active != "" {
+                finishGtkWindowPath(carrier, active)
+                return
+            }
+            introspectGtkWindows(bus, owner, parent, carrier)
+        }
+    )
+}
+
+fn introspectGtkWindows(
+    bus sinty.Bus,
+    busName String,
+    parent String,
+    carrier *void
+) void {
+    const window = parent + ""
+    bus.CallWith(
+        busName,
+        parent,
+        "org.freedesktop.DBus.Introspectable",
+        "Introspect",
+        sinty.VariantTuple0(),
+        0,
+        250,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            $window, carrier
+        ) {
+            discard problem
+            const xml = match reply {
+                Some(found): {
+                    if found.Is("(s)") { found.At(0).Text() } else { "" }
+                }
+                None: ""
+            }
+            finishGtkWindowPath(carrier, gtkWindowPathFromXml(window, xml))
+        }
+    )
+}
+
+fn finishGtkWindowPath(carrier *void, path String) void {
+    sinty.EmitObjectText(carrier, "shell-gtk-window-path", path)
+}
