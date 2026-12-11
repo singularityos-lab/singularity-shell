@@ -373,6 +373,17 @@ namespace Singularity.SidebarPages {
                             row.current_value = settings.get_string(item.key);
                         });
                         group.add_row(row);
+                    } else if (item.widget == "monospace-font-selector") {
+                        var current = settings.get_string(item.key);
+                        var row = new MonospaceFontRow(item.label, current);
+                        if (item.subtitle != null) row.subtitle = item.subtitle;
+                        row.selected.connect((family) => {
+                            settings.set_string(item.key, family);
+                        });
+                        settings.changed[item.key].connect(() => {
+                            row.current_value = settings.get_string(item.key);
+                        });
+                        group.add_row(row);
                     } else if (item.widget == "entry") {
                         var row = new EntryRow(item.label);
                         if (item.subtitle != null) row.subtitle = item.subtitle;
