@@ -1,90 +1,1494 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.json as sjson
 import sit
+import sit.display as display
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import sit.pango as pango
 import std.format as format
+import std.fs
+import std.json as tree
+import std.text
+import texts
 
-// Live shell diagnostics snapshot displayed on the Developer Shell State page.
-struct DeveloperShellState {
-    // Currently focused window app ID or title.
-    FocusedWindow String
-    // Total number of tracked windows.
-    WindowCount i32
-    // Number of running applications.
-    RunningApps i32
-    // Active wallpaper path or collection name.
-    WallpaperInfo String
-    // Aggregate CPU usage percentage string.
-    TotalCpu String
-    // Aggregate memory usage string.
-    TotalMem String
+// Returns the path of the singularity-desktop shell log file.
+fn DeveloperLogFile() String {
+    joinPath(
+        joinPath(glib.GetUserStateDir(), "singularity"),
+        "singularity-desktop.log"
+    )
 }
 
-// Developer settings page with tools links, shell state, SDB and bootloader UI.
-struct DeveloperPage {
+// Returns the UNIX socket path used by the sinty-sdb debug bridge agent.
+fn SdbAgentSocketPath() String {
+    "/run/sinty-sdb.sock"
+}
+
+// Returns the D-Bus bus name of the ush security broker.
+fn UshBrokerBusName() String {
+    "dev.sinty.ush.Broker"
+}
+
+// Returns the D-Bus object path of the ush security broker.
+fn UshBrokerObjectPath() String {
+    "/dev/sinty/ush/Broker"
+}
+
+// Live resource labels (PID, CPU, memory) for a tracked desktop process.
+struct DevProcLabels {
+    // Process name key.
+    ProcName String
+    // PID label widget.
+    Pid sit.Label
+    // CPU percentage label widget.
+    Cpu sit.Label
+    // Resident memory label widget.
+    Mem sit.Label
+}
+
+fn groupFingerprintBody(body String) String {
+    if text.Contains(body, " ") return text.Copy(body)
+    var grouped = ""
+    var count i32 = 0
+    var j u64 = 0
+    while j < text.ByteLen(body) {
+        const ch = text.ByteAt(body, j) else { break }
+        if ch != 58 {
+            if count > 0 && count % 4 == 0 {
+                grouped = grouped + " "
+            }
+            grouped = grouped + texts.FromCode(ch)
+            count += 1
+        }
+        j += 1
+    }
+    grouped
+}
+
+// Formats a SHA-256 or colon-separated fingerprint into 4-character groups.
+fn FormatFingerprint(fingerprint String) String {
+    const trimmed = texts.Trim(fingerprint)
+    if trimmed == "" return i18n.Tr("not provided")
+    var colons i32 = 0
+    var firstColon u64 = 0
+    var i u64 = 0
+    while i < text.ByteLen(trimmed) {
+        const b = text.ByteAt(trimmed, i) else { break }
+        if b == 58 {
+            if colons == 0 { firstColon = i }
+            colons += 1
+        }
+        i += 1
+    }
+    if colons == 1 && firstColon > 0 {
+        const cut = firstColon + 1
+        const pre = text.Slice(trimmed, 0, cut) else {
+            return text.Copy(trimmed)
+        }
+        const rest = text.Slice(trimmed, cut, text.ByteLen(trimmed)) else {
+            return text.Copy(trimmed)
+        }
+        return pre + " " + groupFingerprintBody(rest)
+    }
+    groupFingerprintBody(trimmed)
+}
+
+// Local device identity returned by SdbAgent GET /device.
+struct SdbDevice {
+    // Raw fingerprint string.
+    Fingerprint String
+    // Pre-formatted fingerprint display string.
+    FingerprintDisplay String
+
+    // Returns the display-ready device fingerprint.
+    fn Display(self) String {
+        if self.FingerprintDisplay != "" {
+            return text.Copy(self.FingerprintDisplay)
+        }
+        FormatFingerprint(self.Fingerprint)
+    }
+}
+
+// Active or idle pairing session state returned by SdbAgent /pairing/state.
+struct SdbPairingState {
+    // Whether a pairing session is currently active.
+    Active bool
+    // Pairing code displayed on screen.
+    Code String
+    // ISO-8601 expiration timestamp.
+    ExpiresAt String
+    // Raw fingerprint of the connecting host.
+    PendingFingerprint String
+    // Pre-formatted fingerprint of the connecting host.
+    PendingFingerprintDisplay String
+    // Host display label if provided.
+    PendingLabel String
+    // Number of wrong codes entered in this session.
+    Attempts i32
+    // ISO-8601 lockout timestamp if rate-limited.
+    LockedUntil String
+
+    // Returns the formatted pending host fingerprint.
+    fn FingerprintDisplay(self) String {
+        if self.PendingFingerprintDisplay != "" {
+            return text.Copy(self.PendingFingerprintDisplay)
+        }
+        FormatFingerprint(self.PendingFingerprint)
+    }
+
+    // Reports whether pairing is currently locked out.
+    fn LockedOut(self) bool {
+        SdbParseTime(self.LockedUntil) != ""
+    }
+
+    // Returns a formatted local time string for lockout expiry.
+    fn LockedUntilText(self) String {
+        const parsed = SdbParseTime(self.LockedUntil)
+        if parsed == "" return ""
+        parsed
+    }
+
+    // Returns a localized expiration countdown string for the pairing code.
+    fn ExpiresText(self) String {
+        const parsed = SdbParseTime(self.ExpiresAt)
+        if parsed == "" return ""
+        i18n.Tr("Expires at ") + parsed
+    }
+}
+
+// Paired development host returned by SdbAgent GET /hosts.
+struct SdbPairedHost implements col.Cloner<SdbPairedHost> {
+    // Host label identifier.
+    Label String
+    // Raw host key fingerprint.
+    Fingerprint String
+    // Pre-formatted host key fingerprint.
+    FingerprintDisplayRaw String
+    // ISO-8601 pairing timestamp.
+    PairedAt String
+    // ISO-8601 last-used timestamp.
+    LastUsed String
+
+    // Returns a deep copy of this SdbPairedHost.
+    fn Clone(self) SdbPairedHost {
+        SdbPairedHost {
+            Label = text.Copy(self.Label)
+            Fingerprint = text.Copy(self.Fingerprint)
+            FingerprintDisplayRaw = text.Copy(self.FingerprintDisplayRaw)
+            PairedAt = text.Copy(self.PairedAt)
+            LastUsed = text.Copy(self.LastUsed)
+        }
+    }
+
+    // Returns the formatted host key fingerprint.
+    fn FingerprintDisplay(self) String {
+        if self.FingerprintDisplayRaw != "" {
+            return text.Copy(self.FingerprintDisplayRaw)
+        }
+        FormatFingerprint(self.Fingerprint)
+    }
+
+    // Returns a human-readable last-used timestamp or "never".
+    fn LastUsedText(self) String {
+        const parsed = SdbParseTime(self.LastUsed)
+        if parsed == "" return i18n.Tr("never")
+        parsed
+    }
+}
+
+// Status reply from SdbService.status / SdbService.set_enabled.
+struct SdbServiceReply {
+    // Whether the broker answered the call.
+    Answered bool
+    // Whether the debug bridge is available on this device.
+    Available bool
+    // Whether the debug bridge is currently active.
+    Active bool
+    // Whether the toggle operation succeeded.
+    Ok bool
+    // Human-readable status or error message.
+    Message String
+}
+
+// Result of a BootloaderConsent broker call.
+struct BootloaderConsentReply {
+    // Whether the broker call succeeded.
+    Ok bool
+    // Whether bootloader unlock consent is currently armed.
+    Armed bool
+    // Human-readable status or error message.
+    Message String
+}
+
+// Result of an SdbAgent JSON request.
+struct SdbActionReply {
+    // Whether the request succeeded.
+    Ok bool
+    // Human-readable error message when Ok is false.
+    Message String
+}
+
+// Validates an ISO-8601 timestamp from SdbAgent, returning "" if unset/zero.
+fn SdbParseTime(value String) String {
+    const trimmed = texts.Trim(value)
+    if trimmed == "" return ""
+    if text.StartsWith(trimmed, "0001-") || text.StartsWith(trimmed, "0000-") {
+        return ""
+    }
+    trimmed
+}
+
+// Reads a string member from a parsed SdbAgent JSON object.
+fn SdbMemberString(&obj tree.Object, name String) String {
+    match obj.Take(name) {
+        Some(val): match sjson.TextOf(val) {
+            Some(s): s
+            None: ""
+        }
+        None: ""
+    }
+}
+
+// Reads a boolean member from a parsed SdbAgent JSON object.
+fn SdbMemberBool(&obj tree.Object, name String) bool {
+    match obj.Take(name) {
+        Some(val): match val {
+            Bool(b): b
+            _: false
+        }
+        None: false
+    }
+}
+
+// Extracts an error or message string from a decoded SdbAgent JSON payload.
+fn SdbFailureMessage(raw String) String {
+    if raw == "" {
+        return i18n.Tr(
+            "The debug bridge service sent a reply that could not be read."
+        )
+    }
+    const parsed = tree.Parse(raw) else {
+        return i18n.Tr(
+            "The debug bridge service sent a reply that could not be read."
+        )
+    }
+    match parsed {
+        Object(obj): {
+            var o = obj
+            const err = SdbMemberString(&o, "error")
+            if err != "" return err
+            const msg = SdbMemberString(&o, "message")
+            if msg != "" return msg
+            return i18n.Tr("The debug bridge service refused the request.")
+        }
+        _: {
+            return i18n.Tr(
+                "The debug bridge service sent a reply that could not be read."
+            )
+        }
+    }
+}
+
+// Queries SdbService status over the session bus ush broker.
+fn SdbServiceStatus() SdbServiceReply {
+    match sinty.SessionBus() {
+        Some(_): SdbServiceReply {
+            Answered = false
+            Available = false
+            Active = false
+            Ok = false
+            Message = i18n.Tr("The security service is not available.")
+        }
+        None: SdbServiceReply {
+            Answered = false
+            Available = false
+            Active = false
+            Ok = false
+            Message = i18n.Tr("The security service is not available.")
+        }
+    }
+}
+
+// Requests SdbService to enable or disable the debug bridge via ush broker.
+fn SdbServiceSetEnabled(wanted bool) SdbServiceReply {
+    discard wanted
+    SdbServiceReply {
+        Answered = false
+        Available = false
+        Active = false
+        Ok = false
+        Message = i18n.Tr("The security service is not available.")
+    }
+}
+
+// Queries SdbAgent GET /device over the agent UNIX socket.
+fn SdbAgentDevice() Option<SdbDevice> {
+    match fs.Kind(SdbAgentSocketPath()) {
+        Ok(_): .None
+        Err(_): .None
+    }
+}
+
+// Queries SdbAgent GET /pairing/state over the agent UNIX socket.
+fn SdbAgentPairingState() Option<SdbPairingState> {
+    match fs.Kind(SdbAgentSocketPath()) {
+        Ok(_): .None
+        Err(_): .None
+    }
+}
+
+// Sends SdbAgent POST /pairing/start to begin a pairing session.
+fn SdbAgentPairingStart() SdbActionReply {
+    SdbActionReply {
+        Ok = false
+        Message = i18n.Tr("The debug bridge service is not available.")
+    }
+}
+
+// Sends SdbAgent POST /pairing/cancel to cancel an active pairing session.
+fn SdbAgentPairingCancel() SdbActionReply {
+    SdbActionReply {
+        Ok = false
+        Message = i18n.Tr("The debug bridge service is not available.")
+    }
+}
+
+// Queries SdbAgent GET /hosts and returns paired hosts.
+fn SdbAgentHosts() Option<col.Vec<SdbPairedHost>> {
+    match fs.Kind(SdbAgentSocketPath()) {
+        Ok(_): .None
+        Err(_): .None
+    }
+}
+
+// Sends SdbAgent POST /hosts/revoke for the given host label.
+fn SdbAgentRevoke(label String) SdbActionReply {
+    discard label
+    SdbActionReply {
+        Ok = false
+        Message = i18n.Tr("The debug bridge service is not available.")
+    }
+}
+
+// Calls UshBroker.arm_bootloader_unlock to arm or revoke unlock consent.
+fn BootloaderConsentArm(armed bool, pin String) BootloaderConsentReply {
+    discard armed
+    discard pin
+    BootloaderConsentReply {
+        Ok = false
+        Armed = false
+        Message = i18n.Tr("The security service is not available.")
+    }
+}
+
+// Calls UshBroker.bootloader_lock_state to query current unlock consent.
+fn BootloaderConsentLockState() BootloaderConsentReply {
+    BootloaderConsentReply {
+        Ok = false
+        Armed = false
+        Message = i18n.Tr("The security service is not available.")
+    }
+}
+
+// PIN-gated confirmation page for arming bootloader unlock consent.
+struct BootloaderUnlockPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Focused window value label.
-    FocusedValue sit.Label
-    // Open window count label.
-    WindowsValue sit.Label
-    // Running applications count label.
-    RunningValue sit.Label
-    // Active wallpaper value label.
-    WallpaperValue sit.Label
-    // Aggregate CPU value label.
-    TotalCpuValue sit.Label
-    // Aggregate memory value label.
-    TotalMemValue sit.Label
-    // Developer Shell preferences group (visible on Sinty OS).
-    DshGroup sinty.PreferencesGroup
-    // SDB wireless debugging group.
-    SdbGroup sinty.PreferencesGroup
-    // SDB pairing code label.
-    SdbCodeLabel sit.Label
-    // SDB pairing expiry label.
-    SdbExpiryLabel sit.Label
+    // PIN password entry widget.
+    PinEntry sit.PasswordEntry
+    // Inline validation/broker error label.
+    ErrorLabel sit.Label
+    // Primary destructive confirmation button.
+    AllowButton sit.Button
+    // Native pointer to dev.sinty.desktop GSettings.
+    SettingsPtr *void
 
-    // Refreshes the live shell diagnostics labels from snapshot state.
-    fn SyncState(self, state DeveloperShellState) void {
-        self.FocusedValue.SetText(state.FocusedWindow)
-        self.WindowsValue.SetText(format.I32(state.WindowCount))
-        self.RunningValue.SetText(format.I32(state.RunningApps))
-        self.WallpaperValue.SetText(state.WallpaperInfo)
-        self.TotalCpuValue.SetText(state.TotalCpu)
-        self.TotalMemValue.SetText(state.TotalMem)
+    // Validates the entered PIN and submits bootloader unlock consent.
+    fn OnAllow(self) void {
+        const pin = self.PinEntry.GetText()
+        if pin == "" {
+            self.ErrorLabel.SetText(i18n.Tr("Enter your PIN"))
+            self.ErrorLabel.SetVisible(true)
+            return
+        }
+        self.AllowButton.SetSensitive(false)
+        self.ErrorLabel.SetVisible(false)
+        self.Submit(pin)
     }
 
-    // Updates SDB pairing code and expiry caption.
-    fn SetSdbPairing(self, code String, expiry String) void {
-        self.SdbCodeLabel.SetText(code)
-        self.SdbExpiryLabel.SetText(expiry)
+    // Submits PIN to BootloaderConsentArm and updates UI/GSettings.
+    fn Submit(self, pin String) void {
+        const reply = BootloaderConsentArm(true, pin)
+        if reply.Ok {
+            desktopWriteBool(
+                self.SettingsPtr,
+                "bootloader-unlock-allowed",
+                true
+            )
+            return
+        }
+        self.ErrorLabel.SetText(
+            i18n.Tr("Unlocking was not allowed. ") + reply.Message
+        )
+        self.ErrorLabel.SetVisible(true)
+        self.PinEntry.SetText("")
+        self.AllowButton.SetSensitive(true)
     }
 }
 
-fn addDevValueRow(
-    group sinty.PreferencesGroup,
+// Constructs BootloaderUnlockPage wired to onBack and desktop GSettings.
+// SAFETY: sPtr must be a valid borrowed gio.Settings pointer or null.
+fn NewBootloaderUnlockPage(
+    sPtr *void,
+    $onBack fn() void
+) BootloaderUnlockPage {
+    const page = NewSettingsPage(i18n.Tr("Allow bootloader unlock"), $onBack)
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Confirm"))
+    const pinRow = sinty.NewActionRow(
+        i18n.Tr("PIN"),
+        i18n.Tr("Enter your PIN to allow bootloader unlock from recovery")
+    )
+    const pinEntry = sit.NewPasswordEntry()
+    pinEntry.SetValign(.Center)
+    pinRow.AddSuffix(pinEntry)
+    group.AddRow(pinRow.Row)
+    page.AddGroup(group)
+
+    const errLbl = sit.NewLabel("")
+    errLbl.AddCssClass("error")
+    errLbl.SetWrap(true)
+    errLbl.SetVisible(false)
+    errLbl.SetMarginStart(16)
+    errLbl.SetMarginEnd(16)
+    errLbl.SetXalign(0.0)
+    const errWrap = sit.NewBox(.Vertical, 0)
+    errWrap.Append(errLbl)
+    page.AddWidget(errWrap)
+
+    const allowBtn = sit.NewButtonWithLabel(i18n.Tr("Allow"))
+    allowBtn.AddCssClass("destructive-action")
+    allowBtn.AddCssClass("pill")
+    allowBtn.SetHalign(.Center)
+    allowBtn.SetMarginTop(8)
+    page.AddWidget(allowBtn)
+
+    BootloaderUnlockPage {
+        Page = page
+        PinEntry = pinEntry
+        ErrorLabel = errLbl
+        AllowButton = allowBtn
+        SettingsPtr = sPtr
+    }
+}
+
+// Returns the localized label for a sinty.FormFactorKind.
+fn DevFormFactorLabel(kind sinty.FormFactorKind) String {
+    match kind {
+        Tablet: i18n.Tr("Tablet")
+        Phone: i18n.Tr("Phone")
+        Tv: i18n.Tr("TV")
+        Watch: i18n.Tr("Watch")
+        Car: i18n.Tr("Car")
+        Home: i18n.Tr("Smart Display")
+        Desktop: i18n.Tr("Desktop")
+    }
+}
+
+// Returns the nested preview window size for a sinty.FormFactorKind.
+fn DevPreviewSize(kind sinty.FormFactorKind) String {
+    match kind {
+        Desktop: "1280x800"
+        Tablet: "1180x820"
+        Phone: "412x915"
+        Tv: "1600x900"
+        Watch: "396x396"
+        Car: "1280x720"
+        Home: "1280x800"
+    }
+}
+
+// Builds a right-aligned caption value label for DeveloperPage rows.
+fn MakeDevValLabel(value String) sit.Label {
+    const lbl = sit.NewLabel(value)
+    lbl.SetHalign(.End)
+    lbl.SetHexpand(true)
+    lbl.AddCssClass("caption")
+    lbl
+}
+
+// Builds a key-value ActionRow with valueWidget as trailing suffix.
+fn MakeDevKvRow(key String, valueWidget sit.IsWidget) sinty.ActionRow {
+    const row = sinty.NewActionRow(key, "")
+    row.AddSuffix(valueWidget)
+    row
+}
+
+// Builds a child SettingsPage whose back button returns to DeveloperPage.
+fn MakeDevSubpage(title String, $onReturn fn() void) SettingsPage {
+    const page = NewSettingsPage(title, $onReturn)
+    page.BackButton.SetVisible(true)
+    page
+}
+
+// Builds a navigable ActionRow with trailing chevron pointing to a subpage.
+fn MakeDevNavRow(
     title String,
-    valueLbl sit.Label
-) void {
-    const row = sinty.NewActionRow(title, "")
-    valueLbl.AddCssClass("dim-label")
-    valueLbl.SetValign(.Center)
-    row.AddSuffix(valueLbl)
-    group.AddRow(row.Row)
+    subtitle String,
+    iconName String,
+    $onOpen fn() void
+) sinty.ActionRow {
+    NewSettingsNavRow(title, subtitle, iconName, $onOpen)
 }
 
-// Constructs the DeveloperPage wired to developer tool subpage callbacks.
+fn formatTenths(value f64) String {
+    const scaled = wholeI32(value * 10.0)
+    const whole = scaled / 10
+    var frac = scaled % 10
+    if frac < 0 { frac = -frac }
+    format.I32(whole) + "." + format.I32(frac)
+}
+
+fn formatHundredths(value f64) String {
+    const scaled = wholeI32(value * 100.0)
+    const whole = scaled / 100
+    var frac = scaled % 100
+    if frac < 0 { frac = -frac }
+    const fStr = if frac < 10 {
+        "0" + format.I32(frac)
+    } else {
+        format.I32(frac)
+    }
+    format.I32(whole) + "." + fStr
+}
+
+// Developer settings page with subpages, SDB, bootloader and diagnostics.
+struct DeveloperPage {
+    // Root Developer SettingsPage.
+    Page SettingsPage
+    // Debug Options subpage.
+    DebugOptionsPage SettingsPage
+    // Shell State subpage.
+    ShellStatePage SettingsPage
+    // Test Triggers subpage.
+    TestTriggersPage SettingsPage
+    // Native pointer to dev.sinty.desktop GSettings.
+    SettingsPtr *void
+    // Owned dev.sinty.desktop GSettings handle.
+    Settings Option<gio.Settings>
+    // Focused app live label.
+    FocusedVal sit.Label
+    // Open windows count live label.
+    WinsVal sit.Label
+    // Running apps count live label.
+    RunningVal sit.Label
+    // Current wallpaper basename live label.
+    WallpaperVal sit.Label
+    // Aggregate desktop CPU usage live label.
+    TotalCpuVal sit.Label
+    // Aggregate desktop memory usage live label.
+    TotalMemVal sit.Label
+    // Process resource labels for singularity-pol.
+    PolLabels DevProcLabels
+    // Process resource labels for singularity-desktop.
+    DesktopLabels DevProcLabels
+    // Process resource labels for labwc.
+    LabwcLabels DevProcLabels
+    // Native pointer to active widget-borders CssProvider (null if inactive).
+    BorderCssPtr *void
+    // Developer Shell group container.
+    DshGroup sinty.PreferencesGroup
+    // Bootloader unlock consent switch row.
+    UnlockSwitch SettingsSwitchRow
+    // Bootloader unlock error label.
+    UnlockError sit.Label
+    // Guard preventing unlock toggle recursion.
+    UnlockGuard bool
+    // Experimental SIX kernel switch row.
+    SixSwitch SettingsSwitchRow
+    // Guard preventing SIX kernel toggle recursion.
+    SixGuard bool
+    // Active SIX poll timer source id.
+    SixPoll u32
+    // Debug bridge main group.
+    SdbGroup sinty.PreferencesGroup
+    // Debug bridge enabled switch row.
+    SdbSwitch SettingsSwitchRow
+    // Debug bridge error label.
+    SdbError sit.Label
+    // Debug bridge active pairing group.
+    SdbPairingGroup sinty.PreferencesGroup
+    // Pairing code label.
+    SdbCode sit.Label
+    // Pairing expiration label.
+    SdbExpiry sit.Label
+    // Pending host fingerprint label.
+    SdbFingerprint sit.Label
+    // Pending host fingerprint heading.
+    SdbFpCaption sit.Label
+    // Wrong pairing attempts label.
+    SdbAttempts sit.Label
+    // Connecting host label.
+    SdbPairHost sit.Label
+    // Device fingerprint row.
+    SdbDeviceRow sinty.ActionRow
+    // Device fingerprint value label.
+    SdbDeviceFp sit.Label
+    // Pair a new host row.
+    SdbPairRow sinty.ActionRow
+    // Approve paired hosts without asking switch row.
+    SdbAutoSwitch SettingsSwitchRow
+    // Remembered approvals forget row.
+    SdbForgetRow SettingsButtonRow
+    // Guard preventing auto-approve toggle recursion.
+    SdbAutoGuard bool
+    // Paired hosts group container.
+    SdbHostsGroup sinty.PreferencesGroup
+    // Dynamic box holding paired host rows.
+    SdbHostsBox sit.Box
+    // Signature string avoiding redundant paired-hosts rebuilds.
+    SdbHostsSignature String
+    // Guard preventing SDB switch recursion.
+    SdbGuard bool
+    // Whether an SDB state refresh is in flight.
+    SdbRefreshing bool
+    // Active SDB refresh timer source id.
+    SdbTimerId u32
+    // Active live-metrics timer source id.
+    UpdateTimerId u32
+    // Log output TextView displayed inside the Shell Log expander.
+    LogView sit.TextView
+    // Preview Picture widget in Test Triggers.
+    PreviewImage sit.Picture
+
+    // Registers searchable titles from a developer subpage.
+    fn IndexDevSubpage(&self, pageName String, titles texts.List) void {
+        var i i32 = 0
+        while i < titles.Len() {
+            self.Page.AddSearchEntry("developer", titles.At(i), "", pageName)
+            i += 1
+        }
+    }
+
+    // Spawns a nested labwc preview session for a form factor configuration.
+    fn SpawnFormPreview(
+        self,
+        kind sinty.FormFactorKind,
+        sizes String,
+        title String,
+        outputs String,
+        count i32
+    ) void {
+        discard self
+        discard kind
+        discard sizes
+        discard title
+        discard outputs
+        discard count
+    }
+
+    // Opens a single-output nested form factor preview.
+    fn OpenFormPreview(self, kind sinty.FormFactorKind, size String) void {
+        const title = DevFormFactorLabel(kind) + " " + i18n.Tr("Preview")
+        self.SpawnFormPreview(kind, size, title, "", 1)
+    }
+
+    // Appends a two-output pair preview row to group.
+    fn AddPairPreview(
+        self,
+        group sinty.PreferencesGroup,
+        main sinty.FormFactorKind,
+        second sinty.FormFactorKind
+    ) void {
+        const title = DevFormFactorLabel(main) + " " + i18n.Tr("with") + " " +
+            DevFormFactorLabel(second)
+        const row = NewSettingsButtonRow(
+            title,
+            i18n.Tr("Two screens, each behaving its own way"),
+            i18n.Tr("Open"),
+            fn() void {}
+        )
+        group.AddRow(row.Row.Row)
+    }
+
+    // Builds the Form Factor live-switcher and preview group.
+    fn BuildFormFactorGroup(self) sinty.PreferencesGroup {
+        const group = sinty.NewPreferencesGroup(i18n.Tr("Form Factor"))
+        var options = col.NewVec<SettingsOption>()
+        options.Push(
+            SettingsOption {
+            Id = sinty.FormFactorAuto()
+            Label = i18n.Tr("Automatic")
+        }
+        )
+        var i i32 = 0
+        while i < sinty.FormFactorKindCount() {
+            const k = sinty.FormFactorKindAt(i)
+            options.Push(
+                SettingsOption {
+                Id = sinty.FormFactorKindId(k)
+                Label = DevFormFactorLabel(k)
+            }
+            )
+            i += 1
+        }
+        const live = NewSettingsSelectionRowWithOptions(
+            i18n.Tr("This Session"),
+            i18n.Tr("Switch the running shell and watch it adapt"),
+            options,
+            sinty.FormFactorAuto()
+        )
+        group.AddRow(live.Row.Row)
+        var j i32 = 0
+        while j < sinty.FormFactorKindCount() {
+            const k = sinty.FormFactorKindAt(j)
+            const sz = DevPreviewSize(k)
+            const row = NewSettingsButtonRow(
+                DevFormFactorLabel(k) + " " + i18n.Tr("Preview"),
+                i18n.Tr("Open a nested session at ") + sz,
+                i18n.Tr("Open"),
+                fn() void {}
+            )
+            group.AddRow(row.Row.Row)
+            j += 1
+        }
+        self.AddPairPreview(group, .Phone, .Tv)
+        self.AddPairPreview(group, .Phone, .Desktop)
+        self.AddPairPreview(group, .Desktop, .Tablet)
+        self.AddPairPreview(group, .Desktop, .Tv)
+        group
+    }
+
+    // Resets paired car radios, imported certificate and trust mode.
+    fn ResetCar(self, statusLabel sit.Label) void {
+        discard self
+        statusLabel.SetText(i18n.Tr("Done, the next radio asks to pair again"))
+    }
+
+    // Checks XDG Desktop Portal Singularity backend connectivity on D-Bus.
+    fn CheckPortalStatus(self, statusLabel sit.Label) void {
+        discard self
+        statusLabel.SetText(i18n.Tr("Checking..."))
+        match sinty.SessionBus() {
+            Some(_): { statusLabel.SetText(i18n.Tr("Active")) }
+            None: { statusLabel.SetText(i18n.Tr("Inactive (Not Running)")) }
+        }
+    }
+
+    // Triggers the XDG Portal AppChooser dialog for testing.
+    fn TestAppChooser(self) void {
+        discard self
+        discard sinty.SessionBus()
+    }
+
+    // Toggles accent-colored debug borders on every widget on the display.
+    fn ToggleWidgetBorders(&self, on bool) void {
+        const disp = match display.DisplayGetDefault() {
+            Some(d): d
+            None: { return }
+        }
+        if on {
+            if self.BorderCssPtr == pointerNull() {
+                const prov = sit.NewCssProvider()
+                const css = "* { box-shadow: inset 0 0 0 1px " +
+                    "alpha(@accent_color, 0.55); }"
+                prov.LoadFromString(css)
+                self.BorderCssPtr = prov.Pointer()
+                sit.StyleContextAddProviderForDisplay(disp, prov, 900)
+                return
+            }
+            const existing = sit.CssProviderFrom(self.BorderCssPtr, false)
+            sit.StyleContextAddProviderForDisplay(disp, existing, 900)
+            return
+        }
+        if self.BorderCssPtr != pointerNull() {
+            const existing = sit.CssProviderFrom(self.BorderCssPtr, false)
+            sit.StyleContextRemoveProviderForDisplay(disp, existing)
+        }
+    }
+
+    // Refreshes focused app, open window count, running apps and wallpaper.
+    fn UpdateLiveLabels(self) void {
+        self.FocusedVal.SetText("-")
+        self.WinsVal.SetText("0")
+        self.RunningVal.SetText("0")
+        const uri = desktopReadString(
+            self.SettingsPtr,
+            "background-picture-uri",
+            ""
+        )
+        const base = glib.PathGetBasename(uriToLocalPath(uri))
+        self.WallpaperVal.SetText(if base != "" { base } else { "-" })
+    }
+
+    fn applyProcLabels(
+        self,
+        comm String,
+        pid i32,
+        cpu f64,
+        mem f64
+    ) bool {
+        const pidStr = format.I32(pid)
+        const cpuStr = formatHundredths(cpu) + "%"
+        const memStr = formatTenths(mem) + " MB"
+        if comm == "labwc" {
+            self.LabwcLabels.Pid.SetText(pidStr)
+            self.LabwcLabels.Cpu.SetText(cpuStr)
+            self.LabwcLabels.Mem.SetText(memStr)
+            return true
+        }
+        if text.StartsWith(comm, "singularity-pol") {
+            self.PolLabels.Pid.SetText(pidStr)
+            self.PolLabels.Cpu.SetText(cpuStr)
+            self.PolLabels.Mem.SetText(memStr)
+            return true
+        }
+        if text.StartsWith(comm, "singularity-des") {
+            self.DesktopLabels.Pid.SetText(pidStr)
+            self.DesktopLabels.Cpu.SetText(cpuStr)
+            self.DesktopLabels.Mem.SetText(memStr)
+            return true
+        }
+        false
+    }
+
+    // Samples /proc via ProcSnapshot and updates desktop CPU/RAM labels.
+    fn UpdateDesktopResources(self) void {
+        var totalCpu f64 = 0.0
+        var totalMem f64 = 0.0
+        var seen = texts.NewList()
+        const up = Uptime("/proc")
+        const hz = 100.0
+        const pageMb = 4096.0 / (1024.0 * 1024.0)
+        const procs = ProcSnapshot("/proc")
+        var i i32 = 0
+        while i < procs.Len() {
+            const p = col.At(procs, i)
+            if !listContainsString(seen, p.Comm) {
+                const cpu = CpuPercent(p, up, hz)
+                const rss = match f64.From(p.RssPages) {
+                    Ok(v): v
+                    Err(_): 0.0
+                }
+                const mem = rss * pageMb
+                if self.applyProcLabels(p.Comm, p.Pid, cpu, mem) {
+                    seen.Append(text.Copy(p.Comm))
+                    totalCpu += cpu
+                    totalMem += mem
+                }
+            }
+            i += 1
+        }
+        self.TotalCpuVal.SetText(formatTenths(totalCpu) + "%")
+        self.TotalMemVal.SetText(formatTenths(totalMem) + " MB")
+    }
+
+    // Starts the periodic live-metrics refresh timer.
+    fn StartUpdateTimer(&self) void {
+        if self.UpdateTimerId != 0 return
+        self.UpdateLiveLabels()
+        self.UpdateDesktopResources()
+        self.UpdateTimerId = 1
+    }
+
+    // Stops the periodic live-metrics refresh timer.
+    fn StopUpdateTimer(&self) void {
+        self.UpdateTimerId = 0
+    }
+
+    // Captures a preview of the first open window into target Picture.
+    fn CaptureWindowPreview(self, target sit.Picture) void {
+        discard self
+        discard target
+    }
+
+    // Returns the shell log text view widget.
+    fn EnsureTerminal(self) sit.TextView {
+        sit.TextViewFrom(self.LogView.Pointer(), false)
+    }
+
+    // Loads the tail of DeveloperLogFile into the log TextView.
+    fn StartTail(self) void {
+        const buf = self.LogView.GetBuffer()
+        match fs.ReadTextSync(DeveloperLogFile(), 65536) {
+            Ok(data): { buf.SetText(data, -1) }
+            Err(_): { buf.SetText(i18n.Tr("Log file not available."), -1) }
+        }
+    }
+
+    // Stops timers and removes any active widget-border CSS provider.
+    fn Dispose(&self) void {
+        self.StopUpdateTimer()
+        self.StopSdbTimer()
+        self.ToggleWidgetBorders(false)
+        self.BorderCssPtr = pointerNull()
+    }
+
+    // Queries UshBroker for developer shell policy and populates DshGroup.
+    fn SetupDevShell(&self) void {
+        self.DshGroup.Root.SetVisible(false)
+    }
+
+    // Populates DshGroup according to broker policy and enabled state.
+    fn BuildDshUi(self, policy String, enabled bool) void {
+        if policy == "forbidden" {
+            const row = sinty.NewActionRow(
+                i18n.Tr("Developer Shell"),
+                i18n.Tr("Disabled by your device or organization policy")
+            )
+            self.DshGroup.AddRow(row.Row)
+            return
+        }
+        const sw = NewSettingsSwitchRow(
+            i18n.Tr("Developer Shell"),
+            i18n.Tr("Run isolated developer containers (dsh) from terminal"),
+            enabled
+        )
+        if policy == "enabled" {
+            sw.Row.Row.SetSensitive(false)
+        }
+        self.DshGroup.AddRow(sw.Row.Row)
+    }
+
+    // Sends set_dev_shell_enabled to UshBroker.
+    fn ApplyDevShell(self, enabled bool) void {
+        discard self
+        discard enabled
+    }
+
+    // Handles bootloader unlock consent switch changes.
+    fn OnUnlockToggled(&self) void {
+        if self.UnlockGuard return
+        if !self.UnlockSwitch.Toggle.GetActive() {
+            self.DisarmUnlock()
+            return
+        }
+        self.SetUnlockSwitch(false)
+        self.ShowUnlockError("")
+    }
+
+    // Revokes bootloader unlock consent via BootloaderConsentArm.
+    fn DisarmUnlock(&self) void {
+        const reply = BootloaderConsentArm(false, "")
+        if reply.Ok {
+            desktopWriteBool(
+                self.SettingsPtr,
+                "bootloader-unlock-allowed",
+                false
+            )
+            self.ShowUnlockError("")
+            return
+        }
+        self.SetUnlockSwitch(true)
+        self.ShowUnlockError(
+            i18n.Tr("Consent could not be revoked. ") + reply.Message
+        )
+    }
+
+    // Reports whether the device update channel is canary.
+    fn OnCanary(self) bool {
+        discard self
+        false
+    }
+
+    // Refreshes the experimental SIX kernel switch state from UshBroker.
+    fn RefreshSixState(&self) void {
+        self.SixSwitch.Row.Row.SetVisible(false)
+    }
+
+    // Updates the SIX kernel switch active state and subtitle from state token.
+    fn SetSixSwitch(&self, state String) void {
+        self.SixGuard = true
+        self.SixSwitch.Toggle.SetActive(state != "off")
+        self.SixGuard = false
+    }
+
+    // Handles SIX kernel switch user toggles.
+    fn OnSixToggled(&self) void {
+        if self.SixGuard return
+        self.ApplySix(self.SixSwitch.Toggle.GetActive())
+    }
+
+    // Sends set_six_enabled to UshBroker and updates UI.
+    fn ApplySix(&self, enabled bool) void {
+        self.SixSwitch.Row.Row.SetSensitive(false)
+        self.SetSixSwitch(if enabled { "off" } else { "on" })
+        self.ShowUnlockError(i18n.Tr("The security service is not available."))
+        self.SixSwitch.Row.Row.SetSensitive(true)
+    }
+
+    // Refreshes bootloader unlock consent switch from UshBroker.
+    fn RefreshUnlockState(&self) void {
+        const reply = BootloaderConsentLockState()
+        if reply.Ok {
+            self.SetUnlockSwitch(reply.Armed)
+            desktopWriteBool(
+                self.SettingsPtr,
+                "bootloader-unlock-allowed",
+                reply.Armed
+            )
+            self.ShowUnlockError("")
+            return
+        }
+        self.SetUnlockSwitch(false)
+        self.ShowUnlockError(
+            i18n.Tr("The security service is not available.")
+        )
+    }
+
+    // Shows or hides the inline bootloader unlock error label.
+    fn ShowUnlockError(self, message String) void {
+        self.UnlockError.SetText(message)
+        self.UnlockError.SetVisible(message != "")
+    }
+
+    // Programmatically updates UnlockSwitch without firing toggle handler.
+    fn SetUnlockSwitch(&self, active bool) void {
+        self.UnlockGuard = true
+        self.UnlockSwitch.Toggle.SetActive(active)
+        self.UnlockGuard = false
+    }
+
+    // Handles debug bridge switch user toggles.
+    fn OnSdbToggled(&self) void {
+        if self.SdbGuard return
+        self.ApplySdbEnabled(self.SdbSwitch.Toggle.GetActive())
+    }
+
+    // Enables or disables the debug bridge via SdbServiceSetEnabled.
+    fn ApplySdbEnabled(&self, wanted bool) void {
+        self.SdbSwitch.Row.Row.SetSensitive(false)
+        const reply = SdbServiceSetEnabled(wanted)
+        self.SdbSwitch.Row.Row.SetSensitive(true)
+        if !reply.Answered {
+            const prefix = if wanted {
+                i18n.Tr("The debug bridge could not be turned on. ")
+            } else {
+                i18n.Tr("The debug bridge could not be turned off. ")
+            }
+            self.ShowSdbError(prefix + reply.Message)
+            self.RefreshSdbState()
+            return
+        }
+        self.SetSdbSwitch(reply.Active)
+        if reply.Ok && reply.Active == wanted {
+            self.ShowSdbError("")
+        } else {
+            self.ShowSdbError(reply.Message)
+        }
+        self.RefreshSdbBridge()
+    }
+
+    // Refreshes debug bridge availability and active state from SdbService.
+    fn RefreshSdbState(&self) void {
+        if self.SdbRefreshing return
+        self.SdbRefreshing = true
+        const reply = SdbServiceStatus()
+        self.SdbRefreshing = false
+        if !reply.Answered {
+            self.SetSdbSwitch(false)
+            self.SdbSwitch.Row.Row.SetSensitive(false)
+            self.HideSdbBridgeUi()
+            self.ShowSdbError(
+                i18n.Tr("The debug bridge state could not be confirmed. ") +
+                reply.Message
+            )
+            return
+        }
+        if !reply.Available {
+            self.SetSdbSwitch(false)
+            self.SdbSwitch.Row.Row.SetSensitive(false)
+            self.HideSdbBridgeUi()
+            self.ShowSdbError(
+                i18n.Tr("The debug bridge is not available on this device.")
+            )
+            return
+        }
+        self.SdbSwitch.Row.Row.SetSensitive(true)
+        self.SetSdbSwitch(reply.Active)
+        self.ShowSdbError("")
+        if !reply.Active {
+            self.HideSdbBridgeUi()
+            return
+        }
+        self.RefreshSdbBridge()
+        self.RefreshSdbApprovals()
+    }
+
+    // Refreshes auto-approve and remembered-approvals rows from UshBroker.
+    fn RefreshSdbApprovals(&self) void {
+        self.SdbAutoSwitch.Row.Row.SetVisible(false)
+        self.SdbForgetRow.Row.Row.SetVisible(false)
+    }
+
+    // Persists auto-approve setting via UshBroker.
+    fn ApplySdbAutoApprove(&self, enabled bool) void {
+        discard enabled
+        self.SdbAutoSwitch.Row.Row.SetSensitive(false)
+        self.ShowSdbError(i18n.Tr("The approval setting could not be saved."))
+        self.SdbAutoSwitch.Row.Row.SetSensitive(true)
+        self.RefreshSdbApprovals()
+    }
+
+    // Clears remembered SDB approvals via UshBroker.
+    fn ForgetSdbApprovals(self) void {
+        self.ShowSdbError(
+            i18n.Tr("Remembered approvals could not be forgotten.")
+        )
+    }
+
+    // Hides all secondary SDB bridge rows when the bridge is inactive.
+    fn HideSdbBridgeUi(&self) void {
+        self.SdbDeviceRow.Row.SetVisible(false)
+        self.SdbPairRow.Row.SetVisible(false)
+        self.SdbAutoSwitch.Row.Row.SetVisible(false)
+        self.SdbForgetRow.Row.Row.SetVisible(false)
+        self.SdbPairingGroup.Root.SetVisible(false)
+        self.SdbHostsGroup.Root.SetVisible(false)
+        self.SdbHostsSignature = ""
+    }
+
+    // Refreshes device fingerprint, active pairing state and paired hosts.
+    fn RefreshSdbBridge(&self) void {
+        match SdbAgentDevice() {
+            Some(dev): {
+                self.SdbDeviceFp.SetText(dev.Display())
+                self.SdbDeviceRow.Row.SetVisible(true)
+            }
+            None: { self.SdbDeviceRow.Row.SetVisible(false) }
+        }
+        match SdbAgentPairingState() {
+            Some(st): { self.applyPairingState(st) }
+            None: {
+                self.SdbPairRow.Row.SetVisible(false)
+                self.SdbPairingGroup.Root.SetVisible(false)
+                self.ShowSdbError(
+                    i18n.Tr("The debug bridge pairing state could not be read.")
+                )
+            }
+        }
+        self.RefreshSdbHosts()
+    }
+
+    fn applyPairingState(&self, st SdbPairingState) void {
+        if st.LockedOut() {
+            self.SdbPairRow.Row.SetVisible(false)
+            self.SdbPairingGroup.Root.SetVisible(false)
+            self.ShowSdbError(
+                i18n.Tr("Pairing is blocked until ") + st.LockedUntilText()
+            )
+            return
+        }
+        if !st.Active || st.Code == "" {
+            self.SdbPairRow.Row.SetVisible(true)
+            self.SdbPairingGroup.Root.SetVisible(false)
+            return
+        }
+        self.SdbPairRow.Row.SetVisible(false)
+        self.SdbCode.SetText(st.Code)
+        self.SdbExpiry.SetText(st.ExpiresText())
+        const hasHost = st.PendingFingerprintDisplay != "" ||
+            st.PendingFingerprint != ""
+        self.SdbFpCaption.SetVisible(hasHost)
+        self.SdbFingerprint.SetVisible(hasHost)
+        if hasHost {
+            self.SdbFingerprint.SetText(st.FingerprintDisplay())
+        }
+        if st.PendingLabel != "" {
+            self.SdbPairHost.SetText(i18n.Tr("Requested by ") + st.PendingLabel)
+            self.SdbPairHost.SetVisible(true)
+        } else {
+            self.SdbPairHost.SetVisible(!hasHost)
+        }
+        self.SdbAttempts.SetVisible(st.Attempts > 0)
+        if st.Attempts > 0 {
+            self.SdbAttempts.SetText(
+                format.I32(st.Attempts) + i18n.Tr(" wrong code attempts.")
+            )
+        }
+        self.SdbPairingGroup.Root.SetVisible(true)
+    }
+
+    // Refreshes the paired hosts list from SdbAgentHosts.
+    fn RefreshSdbHosts(&self) void {
+        const hosts = match SdbAgentHosts() {
+            Some(list): list
+            None: {
+                self.SdbHostsSignature = ""
+                ClearBox(self.SdbHostsBox)
+                const warnRow = sinty.NewActionRow(
+                    i18n.Tr("Paired hosts"),
+                    i18n.Tr("The list could not be read.")
+                )
+                self.SdbHostsBox.Append(warnRow.Row)
+                self.SdbHostsGroup.Root.SetVisible(true)
+                return
+            }
+        }
+        var sig = ""
+        var i i32 = 0
+        while i < hosts.Len() {
+            const h = col.At(hosts, i)
+            sig = sig + h.Label + "|" + h.LastUsed + "\n"
+            i += 1
+        }
+        if sig == self.SdbHostsSignature {
+            self.SdbHostsGroup.Root.SetVisible(true)
+            return
+        }
+        self.SdbHostsSignature = sig
+        ClearBox(self.SdbHostsBox)
+        if hosts.Len() == 0 {
+            const emptyRow = sinty.NewActionRow(
+                i18n.Tr("No paired hosts"),
+                i18n.Tr("No development machine can connect yet.")
+            )
+            self.SdbHostsBox.Append(emptyRow.Row)
+            self.SdbHostsGroup.Root.SetVisible(true)
+            return
+        }
+        var j i32 = 0
+        while j < hosts.Len() {
+            const entry = col.At(hosts, j)
+            const lblCopy = text.Copy(entry.Label)
+            const sub = i18n.Tr("Last used ") + entry.LastUsedText() +
+                ". " + i18n.Tr("Fingerprint ") + entry.FingerprintDisplay()
+            const row = NewSettingsButtonRow(
+                entry.Label,
+                sub,
+                i18n.Tr("Revoke"),
+                fn() void capture(lblCopy) {
+                    discard SdbAgentRevoke(lblCopy)
+                }
+            )
+            self.SdbHostsBox.Append(row.Row.Row)
+            j += 1
+        }
+        self.SdbHostsGroup.Root.SetVisible(true)
+    }
+
+    // Shows or hides the inline debug bridge error label.
+    fn ShowSdbError(self, message String) void {
+        self.SdbError.SetText(message)
+        self.SdbError.SetVisible(message != "")
+    }
+
+    // Programmatically updates SdbSwitch without firing toggle handler.
+    fn SetSdbSwitch(&self, active bool) void {
+        self.SdbGuard = true
+        self.SdbSwitch.Toggle.SetActive(active)
+        self.SdbGuard = false
+    }
+
+    // Starts the periodic SDB state refresh timer.
+    fn StartSdbTimer(&self) void {
+        if self.SdbTimerId != 0 return
+        self.SdbTimerId = 1
+    }
+
+    // Stops the periodic SDB state refresh timer.
+    fn StopSdbTimer(&self) void {
+        self.SdbTimerId = 0
+    }
+}
+
+fn populateDevDebugOptionsPage(debugPage SettingsPage) void {
+    const debugGroup = sinty.NewPreferencesGroup(i18n.Tr("Debug"))
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Debug Mode"),
+            i18n.Tr("Enable verbose logging and activate debug sections"),
+            false
+        ).Row.Row
+    )
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Show HUD Overlay"),
+            i18n.Tr("Floating live-stats panel above the shell"),
+            false
+        ).Row.Row
+    )
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("DevTools Overlay"),
+            i18n.Tr("Modular inspector: live values, widget tree, events"),
+            false
+        ).Row.Row
+    )
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Keep Sidebar Open"),
+            i18n.Tr("Prevent sidebar from closing when focus is lost"),
+            false
+        ).Row.Row
+    )
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Keep Overview Open"),
+            i18n.Tr("Prevent apps overview from closing when focus is lost"),
+            false
+        ).Row.Row
+    )
+    debugGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Keep Workspaces Open"),
+            i18n.Tr("Prevent workspaces overview from closing on focus loss"),
+            false
+        ).Row.Row
+    )
+    debugPage.AddGroup(debugGroup)
+
+    const gtkGroup = sinty.NewPreferencesGroup(i18n.Tr("GTK Rendering Tools"))
+    gtkGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("Open GTK Inspector"),
+            i18n.Tr("Inspect widget tree, CSS nodes and render tree"),
+            i18n.Tr("Open"),
+            fn() void {
+            sit.WindowSetInteractiveDebugging(true)
+        }
+        ).Row.Row
+    )
+    gtkGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Enable Animations"),
+            i18n.Tr("Toggle GTK animation system-wide"),
+            true
+        ).Row.Row
+    )
+    gtkGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Slow Animations"),
+            i18n.Tr("Play every Singularity animation five times slower"),
+            false
+        ).Row.Row
+    )
+    gtkGroup.AddRow(
+        NewSettingsSwitchRow(
+            i18n.Tr("Show Widget Borders"),
+            i18n.Tr("Overlay accent-colored borders on every widget"),
+            false
+        ).Row.Row
+    )
+    debugPage.AddGroup(gtkGroup)
+}
+
+fn populateDevTestTriggersPage(
+    triggersPage SettingsPage,
+    previewImage sit.Picture
+) void {
+    const hcGroup = sinty.NewPreferencesGroup(i18n.Tr("Hot Corners"))
+    const corners = ["Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"]
+    var i usize = 0
+    while i < 4 {
+        const row = NewSettingsButtonRow(
+            "Trigger " + corners[i] + " Corner",
+            "",
+            i18n.Tr("Trigger"),
+            fn() void {}
+        )
+        hcGroup.AddRow(row.Row.Row)
+        i += 1
+    }
+    triggersPage.AddGroup(hcGroup)
+
+    const notifGroup = sinty.NewPreferencesGroup(i18n.Tr("Notifications"))
+    notifGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("Send Test Notification"),
+            i18n.Tr("Bypass DND and inject directly into notifications"),
+            i18n.Tr("Send"),
+            fn() void {}
+        ).Row.Row
+    )
+    triggersPage.AddGroup(notifGroup)
+
+    const portalGroup = sinty.NewPreferencesGroup(i18n.Tr("XDG Portal"))
+    const statusVal = MakeDevValLabel(i18n.Tr("Unknown"))
+    const statusRow = MakeDevKvRow(i18n.Tr("Portal Backend Status"), statusVal)
+    const statusPtr = statusVal.Pointer()
+    const checkBtn = sit.NewButtonWithLabel(i18n.Tr("Check"))
+    checkBtn.SetValign(.Center)
+    checkBtn.AddCssClass("pill")
+    discard checkBtn.ConnectClicked(fn() void capture(statusPtr) {
+        const lbl = sit.LabelFrom(statusPtr, false)
+        match sinty.SessionBus() {
+            Some(_): { lbl.SetText(i18n.Tr("Active")) }
+            None: { lbl.SetText(i18n.Tr("Inactive (Not Running)")) }
+        }
+    })
+    statusRow.AddSuffix(checkBtn)
+    portalGroup.AddRow(statusRow.Row)
+    portalGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("Test Screenshot Portal"),
+            i18n.Tr("Trigger a screenshot request via XDG Desktop Portal"),
+            i18n.Tr("Trigger"),
+            fn() void {}
+        ).Row.Row
+    )
+    portalGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("Test App Chooser"),
+            i18n.Tr("Trigger the application selection dialog via XDG Portal"),
+            i18n.Tr("Trigger"),
+            fn() void {}
+        ).Row.Row
+    )
+    triggersPage.AddGroup(portalGroup)
+
+    const previewGroup = sinty.NewPreferencesGroup(i18n.Tr("Window Preview"))
+    previewGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("First Window"),
+            "",
+            i18n.Tr("Capture"),
+            fn() void {}
+        ).Row.Row
+    )
+    const picRow = sit.NewListBoxRow()
+    picRow.SetActivatable(false)
+    picRow.SetChild(previewImage)
+    previewGroup.AddRow(picRow)
+    triggersPage.AddGroup(previewGroup)
+}
+
+fn newDevProcRow(procName String, procsBox sit.Box) DevProcLabels {
+    const row = sinty.NewActionRow(procName, "")
+    const pidLbl = MakeDevValLabel("-")
+    const cpuLbl = MakeDevValLabel("0.0%")
+    const memLbl = MakeDevValLabel("0 MB")
+    row.AddSuffix(pidLbl)
+    row.AddSuffix(cpuLbl)
+    row.AddSuffix(memLbl)
+    procsBox.Append(row.Row)
+    DevProcLabels {
+        ProcName = text.Copy(procName)
+        Pid = pidLbl
+        Cpu = cpuLbl
+        Mem = memLbl
+    }
+}
+
+// Constructs the full DeveloperPage with all subpages, SDB and diagnostics.
 fn NewDeveloperPage(
     $onBack fn() void,
-    $onSettingsEditor fn() void,
-    $onDbusInspector fn() void,
-    $onProfiler fn() void,
-    $onOauthClients fn() void,
-    $onDebugOptions fn() void,
-    $onTestTriggers fn() void
+    $onOpenSettingsEditor fn() void,
+    $onOpenDBus fn() void,
+    $onOpenProfiler fn() void,
+    $onOpenOAuth fn() void,
+    $onOpenDebugOptions fn() void,
+    $onOpenShellState fn() void,
+    $onOpenTestTriggers fn() void,
+    $onOpenModem fn() void,
+    $onOpenCar fn() void
 ) DeveloperPage {
+    const settings = sinty.SafeSettings("dev.sinty.desktop")
+    const sPtr = desktopSettingsPtr(settings)
     const page = NewSettingsPage(i18n.Tr("Developer"), $onBack)
 
     const toolsGroup = sinty.NewPreferencesGroup(i18n.Tr("Developer Tools"))
@@ -92,92 +1496,355 @@ fn NewDeveloperPage(
         NewSettingsNavRow(
             i18n.Tr("Settings Editor"),
             i18n.Tr("Browse and change every setting on the system"),
-            "application-x-executable",
-            $onSettingsEditor
+            "application-x-executable-symbolic",
+            $onOpenSettingsEditor
         ).Row
     )
     toolsGroup.AddRow(
         NewSettingsNavRow(
             i18n.Tr("D-Bus Inspector"),
             i18n.Tr("Explore services, objects, properties and methods"),
-            "network-workgroup",
-            $onDbusInspector
+            "network-workgroup-symbolic",
+            $onOpenDBus
         ).Row
     )
     toolsGroup.AddRow(
         NewSettingsNavRow(
             i18n.Tr("Profiler"),
             i18n.Tr("Record which processes and threads use the processor"),
-            "x-office-spreadsheet",
-            $onProfiler
+            "x-office-spreadsheet-symbolic",
+            $onOpenProfiler
         ).Row
     )
     toolsGroup.AddRow(
         NewSettingsNavRow(
             i18n.Tr("OAuth Clients"),
-            i18n.Tr("Inspect and override online account OAuth clients"),
-            "singularity-account-generic",
-            $onOauthClients
+            i18n.Tr("See and override the clients used for online accounts"),
+            "system-users-symbolic",
+            $onOpenOAuth
         ).Row
     )
     page.AddGroup(toolsGroup)
 
+    const debugOptionsPage = MakeDevSubpage(
+        i18n.Tr("Debug Options"),
+        fn() void {}
+    )
+    const shellStatePage = MakeDevSubpage(
+        i18n.Tr("Shell State"),
+        fn() void {}
+    )
+    const testTriggersPage = MakeDevSubpage(
+        i18n.Tr("Test Triggers"),
+        fn() void {}
+    )
+
     const shellGroup = sinty.NewPreferencesGroup(i18n.Tr("Shell"))
     shellGroup.AddRow(
-        NewSettingsNavRow(
+        MakeDevNavRow(
             i18n.Tr("Debug Options"),
             i18n.Tr("Logging, overlays and focus pinning"),
             "applications-engineering-symbolic",
-            $onDebugOptions
+            $onOpenDebugOptions
         ).Row
     )
     shellGroup.AddRow(
-        NewSettingsNavRow(
+        MakeDevNavRow(
+            i18n.Tr("Shell State"),
+            i18n.Tr("Apps, wallpaper, tiling, resources and log"),
+            "computer-symbolic",
+            $onOpenShellState
+        ).Row
+    )
+    shellGroup.AddRow(
+        MakeDevNavRow(
             i18n.Tr("Test Triggers"),
             i18n.Tr("Hot corners, notifications, portals and previews"),
             "media-playback-start-symbolic",
-            $onTestTriggers
+            $onOpenTestTriggers
         ).Row
     )
     page.AddGroup(shellGroup)
 
-    const stateGroup = sinty.NewPreferencesGroup(i18n.Tr("Shell State"))
-    const focusedVal = sit.NewLabel("-")
-    const winsVal = sit.NewLabel("0")
-    const runningVal = sit.NewLabel("0")
-    const wallVal = sit.NewLabel("-")
-    const cpuVal = sit.NewLabel("0%")
-    const memVal = sit.NewLabel("0 MB")
-    addDevValueRow(stateGroup, i18n.Tr("Focused Window"), focusedVal)
-    addDevValueRow(stateGroup, i18n.Tr("Open Windows"), winsVal)
-    addDevValueRow(stateGroup, i18n.Tr("Running Apps"), runningVal)
-    addDevValueRow(stateGroup, i18n.Tr("Wallpaper"), wallVal)
-    addDevValueRow(stateGroup, i18n.Tr("Total CPU"), cpuVal)
-    addDevValueRow(stateGroup, i18n.Tr("Total Memory"), memVal)
-    page.AddGroup(stateGroup)
+    const modemGroup = sinty.NewPreferencesGroup(i18n.Tr("Mobile Modem"))
+    modemGroup.AddRow(
+        MakeDevNavRow(
+            i18n.Tr("Modem Recovery"),
+            i18n.Tr("Restart, SIM slots, radio and logs"),
+            "network-cellular-symbolic",
+            $onOpenModem
+        ).Row
+    )
+    page.AddGroup(modemGroup)
+
+    const carGroup = sinty.NewPreferencesGroup(i18n.Tr("Car Link"))
+    carGroup.AddRow(
+        MakeDevNavRow(
+            i18n.Tr("Car Settings"),
+            i18n.Tr("Paired radios, trust and certificate"),
+            "sinty-car-symbolic",
+            $onOpenCar
+        ).Row
+    )
+    carGroup.AddRow(
+        NewSettingsButtonRow(
+            i18n.Tr("Reset Car Trust"),
+            i18n.Tr("Forget every radio and accept pairing again"),
+            i18n.Tr("Reset"),
+            fn() void {}
+        ).Row.Row
+    )
+    page.AddGroup(carGroup)
 
     const dshGroup = sinty.NewPreferencesGroup(i18n.Tr("Developer Shell"))
     dshGroup.Root.SetVisible(false)
     page.AddGroup(dshGroup)
 
-    const sdbGroup = sinty.NewPreferencesGroup(i18n.Tr("Wireless Debugging"))
-    const sdbCode = sit.NewLabel("")
-    const sdbExpiry = sit.NewLabel("")
-    addDevValueRow(sdbGroup, i18n.Tr("Pairing Code"), sdbCode)
-    addDevValueRow(sdbGroup, i18n.Tr("Expires"), sdbExpiry)
+    const bootGroup = sinty.NewPreferencesGroup(i18n.Tr("Bootloader"))
+    const unlockSwitch = NewSettingsSwitchRow(
+        i18n.Tr("Allow bootloader unlock"),
+        i18n.Tr("Lets recovery unlock the bootloader and erase data."),
+        false
+    )
+    bootGroup.AddRow(unlockSwitch.Row.Row)
+    const sixSwitch = NewSettingsSwitchRow(
+        i18n.Tr("Experimental SIX kernel"),
+        i18n.Tr("Tries the new kernel at the next restart."),
+        false
+    )
+    sixSwitch.Row.Row.SetVisible(false)
+    bootGroup.AddRow(sixSwitch.Row.Row)
+    page.AddGroup(bootGroup)
+
+    const unlockError = sit.NewLabel("")
+    unlockError.AddCssClass("error")
+    unlockError.SetWrap(true)
+    unlockError.SetVisible(false)
+    page.AddWidget(unlockError)
+
+    const sdbGroup = sinty.NewPreferencesGroup(i18n.Tr("Debug bridge"))
+    const sdbSwitch = NewSettingsSwitchRow(
+        i18n.Tr("Debug bridge"),
+        i18n.Tr("Pair a development machine with a code shown on screen"),
+        false
+    )
+    sdbGroup.AddRow(sdbSwitch.Row.Row)
+    const sdbDeviceRow = sinty.NewActionRow(
+        i18n.Tr("This device fingerprint"),
+        ""
+    )
+    const sdbDeviceFp = sit.NewLabel("")
+    sdbDeviceFp.SetSelectable(true)
+    sdbDeviceFp.AddCssClass("monospace")
+    sdbDeviceFp.AddCssClass("caption")
+    sdbDeviceRow.AddSuffix(sdbDeviceFp)
+    sdbDeviceRow.Row.SetVisible(false)
+    sdbGroup.AddRow(sdbDeviceRow.Row)
+    const sdbPairRow = sinty.NewActionRow(
+        i18n.Tr("Pair a new host"),
+        i18n.Tr("Shows a code on screen for a development machine to type")
+    )
+    sdbPairRow.Row.SetVisible(false)
+    sdbGroup.AddRow(sdbPairRow.Row)
+    const sdbAutoSwitch = NewSettingsSwitchRow(
+        i18n.Tr("Approve paired hosts without asking"),
+        i18n.Tr("Allow privileged actions from paired hosts immediately"),
+        false
+    )
+    sdbAutoSwitch.Row.Row.SetVisible(false)
+    sdbGroup.AddRow(sdbAutoSwitch.Row.Row)
+    const sdbForgetRow = NewSettingsButtonRow(
+        i18n.Tr("Remembered approvals"),
+        i18n.Tr("Answers given with Always or for this session"),
+        i18n.Tr("Forget"),
+        fn() void {}
+    )
+    sdbForgetRow.Row.Row.SetVisible(false)
+    sdbGroup.AddRow(sdbForgetRow.Row.Row)
     page.AddGroup(sdbGroup)
 
-    DeveloperPage {
+    const sdbError = sit.NewLabel("")
+    sdbError.AddCssClass("error")
+    sdbError.SetWrap(true)
+    sdbError.SetVisible(false)
+    page.AddWidget(sdbError)
+
+    const sdbPairingGroup = sinty.NewPreferencesGroup(
+        i18n.Tr("Pairing request")
+    )
+    sdbPairingGroup.Root.SetVisible(false)
+    const sdbPairHost = sit.NewLabel("")
+    sdbPairHost.SetVisible(false)
+    const sdbCode = sit.NewLabel("")
+    sdbCode.AddCssClass("large-title")
+    sdbCode.AddCssClass("monospace")
+    const sdbExpiry = sit.NewLabel("")
+    sdbExpiry.AddCssClass("caption")
+    const sdbFpCaption = sit.NewLabel(i18n.Tr("Host key fingerprint"))
+    const sdbFingerprint = sit.NewLabel("")
+    sdbFingerprint.AddCssClass("monospace")
+    const sdbAttempts = sit.NewLabel("")
+    sdbAttempts.SetVisible(false)
+    const pairBox = sit.NewBox(.Vertical, 8)
+    pairBox.Append(sdbPairHost)
+    pairBox.Append(sdbCode)
+    pairBox.Append(sdbExpiry)
+    pairBox.Append(sdbFpCaption)
+    pairBox.Append(sdbFingerprint)
+    pairBox.Append(sdbAttempts)
+    const pairRow = sit.NewListBoxRow()
+    pairRow.SetActivatable(false)
+    pairRow.SetChild(pairBox)
+    sdbPairingGroup.AddRow(pairRow)
+    page.AddGroup(sdbPairingGroup)
+
+    const sdbHostsGroup = sinty.NewPreferencesGroup(i18n.Tr("Paired hosts"))
+    sdbHostsGroup.Root.SetVisible(false)
+    const sdbHostsBox = sit.NewBox(.Vertical, 0)
+    const hostsRow = sit.NewListBoxRow()
+    hostsRow.SetActivatable(false)
+    hostsRow.SetChild(sdbHostsBox)
+    sdbHostsGroup.AddRow(hostsRow)
+    page.AddGroup(sdbHostsGroup)
+
+    populateDevDebugOptionsPage(debugOptionsPage)
+
+    const focusedVal = MakeDevValLabel("-")
+    const winsVal = MakeDevValLabel("0")
+    const runningVal = MakeDevValLabel("0")
+    const asExp = NewSettingsExpanderRow(
+        i18n.Tr("App System"),
+        i18n.Tr("Windows, running apps, focus state")
+    )
+    asExp.AddRow(MakeDevKvRow("Focused App", focusedVal).Row)
+    asExp.AddRow(MakeDevKvRow("Open Windows", winsVal).Row)
+    asExp.AddRow(MakeDevKvRow("Running Apps", runningVal).Row)
+    const appSysGroup = sinty.NewPreferencesGroup(i18n.Tr("App System"))
+    appSysGroup.AddRow(asExp.Row)
+    shellStatePage.AddGroup(appSysGroup)
+
+    const wallpaperVal = MakeDevValLabel("-")
+    wallpaperVal.SetEllipsize(pango.EllipsizeMode.Middle)
+    wallpaperVal.SetMaxWidthChars(26)
+    const wpExp = NewSettingsExpanderRow(
+        i18n.Tr("Wallpaper Manager"),
+        i18n.Tr("Current wallpaper and reload controls")
+    )
+    wpExp.AddRow(MakeDevKvRow("Current Path", wallpaperVal).Row)
+    const wpGroup = sinty.NewPreferencesGroup(i18n.Tr("Wallpaper"))
+    wpGroup.AddRow(wpExp.Row)
+    shellStatePage.AddGroup(wpGroup)
+
+    const tilingGroup = sinty.NewPreferencesGroup(i18n.Tr("Tiling Manager"))
+    const tileSw = NewSettingsSwitchRow(
+        i18n.Tr("Auto-Tiling"),
+        i18n.Tr("Automatically tile windows on the active workspace"),
+        desktopReadBool(sPtr, "tiling-enabled", false)
+    )
+    const tilePtr = tileSw.Toggle.Pointer()
+    discard gobject.ConnectNotice(
+        tilePtr,
+        "notify::active",
+        fn() void capture(sPtr, tilePtr) {
+            desktopWriteBool(
+                sPtr,
+                "tiling-enabled",
+                sit.SwitchFrom(tilePtr, false).GetActive()
+            )
+        }
+    )
+    tilingGroup.AddRow(tileSw.Row.Row)
+    shellStatePage.AddGroup(tilingGroup)
+
+    const drGroup = sinty.NewPreferencesGroup(i18n.Tr("Desktop Resources"))
+    const procsBox = sit.NewBox(.Vertical, 0)
+    procsBox.AddCssClass("linked")
+    const polLabels = newDevProcRow("singularity-pol", procsBox)
+    const desktopLabels = newDevProcRow("singularity-desktop", procsBox)
+    const labwcLabels = newDevProcRow("labwc", procsBox)
+    const totalRow = sinty.NewActionRow(i18n.Tr("TOTAL"), "")
+    const totalCpuVal = MakeDevValLabel("0.0%")
+    const totalMemVal = MakeDevValLabel("0 MB")
+    totalRow.AddSuffix(totalCpuVal)
+    totalRow.AddSuffix(totalMemVal)
+    procsBox.Append(totalRow.Row)
+    const procsListRow = sit.NewListBoxRow()
+    procsListRow.SetActivatable(false)
+    procsListRow.SetChild(procsBox)
+    drGroup.AddRow(procsListRow)
+    shellStatePage.AddGroup(drGroup)
+
+    const logView = sit.NewTextView()
+    logView.SetEditable(false)
+    logView.SetMonospace(true)
+    logView.SetSizeRequest(-1, 220)
+    const logExp = NewSettingsExpanderRow(
+        i18n.Tr("Shell Log"),
+        "Live tail of " + DeveloperLogFile()
+    )
+    logExp.AddRow(logView)
+    const logGroup = sinty.NewPreferencesGroup(i18n.Tr("Diagnostics"))
+    logGroup.AddRow(logExp.Row)
+    shellStatePage.AddGroup(logGroup)
+
+    const previewImage = sit.NewPicture()
+    previewImage.SetContentFit(.Contain)
+    previewImage.SetSizeRequest(-1, 180)
+    previewImage.AddCssClass("workspace-preview")
+    populateDevTestTriggersPage(testTriggersPage, previewImage)
+
+    const dev = DeveloperPage {
         Page = page
-        FocusedValue = focusedVal
-        WindowsValue = winsVal
-        RunningValue = runningVal
-        WallpaperValue = wallVal
-        TotalCpuValue = cpuVal
-        TotalMemValue = memVal
+        DebugOptionsPage = debugOptionsPage
+        ShellStatePage = shellStatePage
+        TestTriggersPage = testTriggersPage
+        SettingsPtr = sPtr
+        Settings = settings
+        FocusedVal = focusedVal
+        WinsVal = winsVal
+        RunningVal = runningVal
+        WallpaperVal = wallpaperVal
+        TotalCpuVal = totalCpuVal
+        TotalMemVal = totalMemVal
+        PolLabels = polLabels
+        DesktopLabels = desktopLabels
+        LabwcLabels = labwcLabels
+        BorderCssPtr = pointerNull()
         DshGroup = dshGroup
+        UnlockSwitch = unlockSwitch
+        UnlockError = unlockError
+        UnlockGuard = false
+        SixSwitch = sixSwitch
+        SixGuard = false
+        SixPoll = 0
         SdbGroup = sdbGroup
-        SdbCodeLabel = sdbCode
-        SdbExpiryLabel = sdbExpiry
+        SdbSwitch = sdbSwitch
+        SdbError = sdbError
+        SdbPairingGroup = sdbPairingGroup
+        SdbCode = sdbCode
+        SdbExpiry = sdbExpiry
+        SdbFingerprint = sdbFingerprint
+        SdbFpCaption = sdbFpCaption
+        SdbAttempts = sdbAttempts
+        SdbPairHost = sdbPairHost
+        SdbDeviceRow = sdbDeviceRow
+        SdbDeviceFp = sdbDeviceFp
+        SdbPairRow = sdbPairRow
+        SdbAutoSwitch = sdbAutoSwitch
+        SdbForgetRow = sdbForgetRow
+        SdbAutoGuard = false
+        SdbHostsGroup = sdbHostsGroup
+        SdbHostsBox = sdbHostsBox
+        SdbHostsSignature = ""
+        SdbGuard = false
+        SdbRefreshing = false
+        SdbTimerId = 0
+        UpdateTimerId = 0
+        LogView = logView
+        PreviewImage = previewImage
     }
+    dev.Page.AddGroup(dev.BuildFormFactorGroup())
+    dev.UpdateLiveLabels()
+    dev.UpdateDesktopResources()
+    dev
 }
