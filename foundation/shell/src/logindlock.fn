@@ -1,0 +1,565 @@
+package shell
+
+import sinty
+import sinty.services
+import sit.glib
+import std.format
+import std.text
+
+extern c fn processId() i32 as getpid
+
+extern c fn userId() u32 as getuid
+
+extern c fn closeHandle(handle i32) i32 as close
+
+export c var logindLockState usize as singularity_shell_logind_lock = 0
+
+fn loginBus() String {
+    "org.freedesktop.login1"
+}
+
+fn loginManagerPath() String {
+    "/org/freedesktop/login1"
+}
+
+fn loginManagerInterface() String {
+    "org.freedesktop.login1.Manager"
+}
+
+fn loginSessionInterface() String {
+    "org.freedesktop.login1.Session"
+}
+
+// Returns how long a second lock request is ignored, in microseconds.
+fn LockRepeatGuard() i64 {
+    2000000
+}
+
+fn lockPollMs() u32 {
+    100
+}
+
+fn lockSettleMs() i64 {
+    500
+}
+
+fn sleepWaitMaxMs() i64 {
+    3000
+}
+
+// Locks the session when logind asks, and holds a sleep delay inhibitor
+// so the lock screen is up before the system suspends.
+struct LogindLock {
+    pointer *void
+    bus sinty.Bus
+    session services.Session
+
+    // Returns the logind session followed, or an empty text.
+    fn SessionPath(self) String {
+        sinty.ObjectText(self.pointer, "session-path")
+    }
+
+    // Tells whether the sleep delay inhibitor is held.
+    fn InhibitorHeld(self) bool {
+        self.inhibitHandle() >= 0
+    }
+
+    // Returns how many locks were requested.
+    fn LockRequests(self) i32 {
+        self.count("lock-requests")
+    }
+
+    // Returns how many lock requests were skipped.
+    fn LocksSkipped(self) i32 {
+        self.count("locks-skipped")
+    }
+
+    fn handle(self) LogindLock {
+        LogindLock {
+            pointer = self.pointer
+            bus = self.bus
+            session = self.session
+        }
+    }
+
+    fn setTime(self, key String, value i64) void {
+        const number = f64.From(value) else {
+            return
+        }
+        sinty.SetObjectNumber(self.pointer, key, number)
+    }
+
+    fn count(self, key String) i32 {
+        const value = sinty.ObjectNumber(self.pointer, key, 0.0)
+        const whole = i32.From(value) else {
+            return 0
+        }
+        whole
+    }
+
+    fn bump(self, key String) void {
+        const value = sinty.ObjectNumber(self.pointer, key, 0.0)
+        sinty.SetObjectNumber(self.pointer, key, value + 1.0)
+    }
+
+    fn flag(self, key String) bool {
+        sinty.ObjectNumber(self.pointer, key, 0.0) != 0.0
+    }
+
+    fn setFlag(self, key String, value bool) void {
+        sinty.SetObjectNumber(self.pointer, key, 1.0 if value else 0.0)
+    }
+
+    fn inhibitHandle(self) i32 {
+        const value = sinty.ObjectNumber(self.pointer, "inhibit-fd", -1.0)
+        const handle = i32.From(value) else {
+            return -1
+        }
+        handle
+    }
+
+    fn setInhibitHandle(self, handle i32) void {
+        sinty.SetObjectNumber(self.pointer, "inhibit-fd", f64.From(handle))
+    }
+
+    fn sleepWait(self) u32 {
+        const value = sinty.ObjectNumber(self.pointer, "sleep-wait", 0.0)
+        const id = u32.From(value) else {
+            return 0
+        }
+        id
+    }
+
+    fn setSleepWait(self, id u32) void {
+        sinty.SetObjectNumber(self.pointer, "sleep-wait", f64.From(id))
+    }
+
+    fn clearSleepWait(self) void {
+        const id = self.sleepWait()
+        if id == 0 return
+        // FCS4001: a finished source is already gone.
+        discard glib.SourceRemove(id)
+        self.setSleepWait(0)
+    }
+
+    // Follows the session and takes the inhibitor.
+    fn Start(self) void {
+        self.setFlag("stopped", false)
+        const lock = self.handle()
+        sinty.OnObjectText(
+            self.pointer,
+            "session-resolved",
+            fn(path String) void capture(lock) {
+                if lock.flag("stopped") return
+                lock.follow(path)
+            }
+        )
+        resolveSession(lock)
+    }
+
+    fn resolved(self, path String) void {
+        sinty.EmitObjectText(self.pointer, "session-resolved", path)
+    }
+
+    fn follow(self, path String) void {
+        sinty.SetObjectText(self.pointer, "session-path", path)
+        const lock = self.handle()
+        if path == "" {
+            warning(
+                "LogindLock: no logind session for this shell; " +
+                "loginctl lock-session will not lock"
+            )
+        }
+        if path != "" {
+            const lockSub = self.bus.Subscribe(
+                loginBus(),
+                loginSessionInterface(),
+                "Lock",
+                path,
+                "",
+                fn(sender String, parameters sinty.Variant) void capture(
+                    lock
+                ) {
+                    discard sender
+                    discard parameters
+                    discard lock.RequestLock("logind Lock")
+                }
+            )
+            sinty.SetObjectNumber(self.pointer, "lock-sub", f64.From(lockSub))
+            const unlockSub = self.bus.Subscribe(
+                loginBus(),
+                loginSessionInterface(),
+                "Unlock",
+                path,
+                "",
+                fn(sender String, parameters sinty.Variant) void {
+                    discard sender
+                    discard parameters
+                    glib.Message(
+                        "",
+                        "LogindLock: logind asked to unlock; the lock " +
+                        "screen stays until the user authenticates"
+                    )
+                }
+            )
+            sinty.SetObjectNumber(
+                self.pointer,
+                "unlock-sub",
+                f64.From(unlockSub)
+            )
+            glib.Message("", "LogindLock: following " + path)
+        }
+        const managerSub = self.bus.Subscribe(
+            loginBus(),
+            loginManagerInterface(),
+            "PrepareForSleep",
+            loginManagerPath(),
+            "",
+            fn(sender String, parameters sinty.Variant) void capture(lock) {
+                discard sender
+                if !parameters.Is("(b)") return
+                if parameters.At(0).Bool() {
+                    lock.beforeSleep()
+                    return
+                }
+                lock.afterSleep()
+            }
+        )
+        sinty.SetObjectNumber(
+            self.pointer,
+            "manager-sub",
+            f64.From(managerSub)
+        )
+        self.takeInhibitor()
+    }
+
+    // Stops following logind and drops the inhibitor.
+    fn Stop(self) void {
+        self.setFlag("stopped", true)
+        const keys = ["lock-sub", "unlock-sub", "manager-sub"]
+        for key in keys {
+            const value = sinty.ObjectNumber(self.pointer, key, 0.0)
+            const id = u32.From(value) else {
+                continue
+            }
+            if id == 0 continue
+            self.bus.Unsubscribe(id)
+            sinty.SetObjectNumber(self.pointer, key, 0.0)
+        }
+        self.clearSleepWait()
+        self.closeInhibitor()
+    }
+
+    // Locks the session unless it is locked or a lock was just requested;
+    // tells whether it asked for the lock.
+    fn RequestLock(self, reason String) bool {
+        if self.session.Locked() {
+            self.bump("locks-skipped")
+            glib.Message("", "LogindLock: " + reason + ": already locked")
+            return false
+        }
+        const now = glib.GetMonotonicTime()
+        const last = sinty.ObjectNumber(self.pointer, "last-request", 0.0)
+        const previous = i64.From(last) else {
+            return false
+        }
+        if previous != 0 && now - previous < LockRepeatGuard() {
+            self.bump("locks-skipped")
+            glib.Message(
+                "",
+                "LogindLock: " + reason + ": a lock was requested " +
+                format.I64((now - previous) / 1000) + " ms ago"
+            )
+            return false
+        }
+        self.setTime("last-request", now)
+        self.bump("lock-requests")
+        glib.Message("", "LogindLock: " + reason + ": locking the session")
+        discard self.session.LockScreen()
+        true
+    }
+
+    fn beforeSleep(self) void {
+        self.setFlag("sleeping", true)
+        if !services.LockOnSuspend() {
+            glib.Message(
+                "",
+                "LogindLock: system is going to sleep; lock-on-suspend is off"
+            )
+            self.releaseInhibitor()
+            return
+        }
+        if self.session.Locked() {
+            self.bump("locks-skipped")
+            glib.Message(
+                "",
+                "LogindLock: system is going to sleep; already locked"
+            )
+            self.releaseInhibitor()
+            return
+        }
+        discard self.RequestLock("system is going to sleep")
+        self.clearSleepWait()
+        const deadline = glib.GetMonotonicTime() + sleepWaitMaxMs() * 1000
+        sinty.SetObjectNumber(self.pointer, "locked-at", 0.0)
+        const lock = self.handle()
+        const id = glib.TimeoutAddFull(
+            0,
+            lockPollMs(),
+            fn() bool capture(lock, deadline) {
+                return lock.pollSleep(deadline)
+            }
+        )
+        self.setSleepWait(id)
+    }
+
+    fn pollSleep(self, deadline i64) bool {
+        const now = glib.GetMonotonicTime()
+        const stamp = sinty.ObjectNumber(self.pointer, "locked-at", 0.0)
+        const recorded = i64.From(stamp) else {
+            return false
+        }
+        var lockedAt = recorded
+        if lockedAt == 0 && self.session.Locked() {
+            lockedAt = now
+            self.setTime("locked-at", now)
+        }
+        const settled = lockedAt != 0 &&
+            now - lockedAt >= lockSettleMs() * 1000
+        if !settled && now < deadline return true
+        if !settled {
+            warning(
+                "LogindLock: lock screen not up after " +
+                format.I64(sleepWaitMaxMs()) +
+                " ms; letting the system sleep"
+            )
+        }
+        self.setSleepWait(0)
+        self.releaseInhibitor()
+        false
+    }
+
+    fn afterSleep(self) void {
+        self.setFlag("sleeping", false)
+        if self.flag("stopped") return
+        self.clearSleepWait()
+        self.takeInhibitor()
+    }
+
+    fn takeInhibitor(self) void {
+        if self.InhibitorHeld() || self.flag("sleeping") return
+        if self.flag("stopped") return
+        const lock = self.handle()
+        self.bus.CallTakingFile(
+            loginBus(),
+            loginManagerPath(),
+            loginManagerInterface(),
+            "Inhibit",
+            inhibitArguments(),
+            5000,
+            fn(
+                reply Option<sinty.Variant>,
+                handle i32,
+                problem String
+            ) void capture(lock) {
+                discard reply
+                if handle < 0 {
+                    warning("LogindLock: no sleep delay inhibitor: " + problem)
+                    return
+                }
+                const busy = lock.InhibitorHeld() || lock.flag("sleeping")
+                if busy || lock.flag("stopped") {
+                    // FCS4001: the duplicate handle is only closed.
+                    discard closeHandle(handle)
+                    return
+                }
+                lock.setInhibitHandle(handle)
+                sinty.EmitObjectEvent(lock.pointer, "inhibitor-taken")
+            }
+        )
+    }
+
+    fn closeInhibitor(self) void {
+        const handle = self.inhibitHandle()
+        if handle < 0 return
+        // FCS4001: closing a handle the process owns cannot be retried.
+        discard closeHandle(handle)
+        self.setInhibitHandle(-1)
+    }
+
+    fn releaseInhibitor(self) void {
+        if !self.InhibitorHeld() return
+        self.closeInhibitor()
+        sinty.EmitObjectEvent(self.pointer, "inhibitor-released")
+    }
+}
+
+fn inhibitArguments() sinty.Variant {
+    var builder = sinty.NewVariantBuilder("(ssss)")
+    builder.Add(sinty.VariantText("sleep"))
+    builder.Add(sinty.VariantText("Singularity"))
+    builder.Add(sinty.VariantText("Lock the screen before the system sleeps"))
+    builder.Add(sinty.VariantText("delay"))
+    builder.End()
+}
+
+fn resolveSession(lock LogindLock) void {
+    const id = glib.Getenv("XDG_SESSION_ID")
+    if id == "" {
+        sessionByProcess(lock)
+        return
+    }
+    callForPath(
+        lock,
+        "GetSession",
+        sinty.VariantTuple1(sinty.VariantText(id)),
+        fn(path String) void capture(lock) {
+            if path != "" {
+                lock.resolved(path)
+                return
+            }
+            sessionByProcess(lock)
+        }
+    )
+}
+
+fn sessionByProcess(lock LogindLock) void {
+    const pid = u32.From(processId()) else {
+        lock.resolved("")
+        return
+    }
+    callForPath(
+        lock,
+        "GetSessionByPID",
+        sinty.VariantTuple1(sinty.VariantUint32(pid)),
+        fn(path String) void capture(lock) {
+            if path != "" {
+                lock.resolved(path)
+                return
+            }
+            sessionOfUser(lock)
+        }
+    )
+}
+
+fn sessionOfUser(lock LogindLock) void {
+    callForPath(
+        lock,
+        "GetUser",
+        sinty.VariantTuple1(sinty.VariantUint32(userId())),
+        fn(user String) void capture(lock) {
+            if user == "" {
+                lock.resolved("")
+                return
+            }
+            lock.bus.Call(
+                loginBus(),
+                user,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                sinty.VariantTuple2(
+                    sinty.VariantText("org.freedesktop.login1.User"),
+                    sinty.VariantText("Display")
+                ),
+                5000,
+                fn(reply Option<sinty.Variant>, problem String) void capture(
+                    lock
+                ) {
+                    lock.resolved(displaySession(reply, problem))
+                }
+            )
+        }
+    )
+}
+
+fn displaySession(reply Option<sinty.Variant>, problem String) String {
+    match reply {
+        Some(value): displayPath(value)
+        None: {
+            glib.Debug(
+                "",
+                "LogindLock: user display session unavailable: " + problem
+            )
+            ""
+        }
+    }
+}
+
+fn displayPath(found sinty.Variant) String {
+    const display = found.At(0).Unboxed()
+    if !display.Is("(so)") return ""
+    const id = display.At(0).Text()
+    const path = display.At(1).Text()
+    if id == "" || path == "/" return ""
+    path
+}
+
+fn callForPath(
+    lock LogindLock,
+    method String,
+    parameters sinty.Variant,
+    $done fn(String) void
+) void {
+    const name = text.Copy(method)
+    lock.bus.Call(
+        loginBus(),
+        loginManagerPath(),
+        loginManagerInterface(),
+        method,
+        parameters,
+        5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            name,
+            $done
+        ) {
+            match reply {
+                Some(value): {
+                    done(value.At(0).Text())
+                }
+                None: {
+                    glib.Debug(
+                        "",
+                        "LogindLock: " + name + " failed: " + problem
+                    )
+                    done("")
+                }
+            }
+        }
+    )
+}
+
+fn logindLockObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(logindLockState))
+    }
+}
+
+// Starts following logind for the shell, once per process.
+fn StartLogindLock() void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        if logindLockState != 0 return
+    }
+    const systemBus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            warning("LogindLock: system bus unavailable")
+            return
+        }
+    }
+    const sessionBus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            warning("LogindLock: session bus unavailable")
+            return
+        }
+    }
+    const lock = LogindLock {
+        pointer = logindLockObject()
+        bus = systemBus
+        session = services.NewSession(sessionBus, systemBus)
+    }
+    lock.setInhibitHandle(-1)
+    lock.Start()
+}
