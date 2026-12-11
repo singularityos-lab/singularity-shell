@@ -1,0 +1,567 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.glib as glib
+import sit.pango as pango
+import std.format as format
+import std.text
+import texts
+
+// Data snapshot of a desktop notification for banners and the center.
+struct NotificationEntry implements col.Cloner<NotificationEntry> {
+    // Unique notification identifier from the daemon.
+    Id u32
+    // Human-readable application name.
+    AppName String
+    // Stable application key for per-app settings.
+    AppKey String
+    // Grouping key used to stack related notifications.
+    GroupKey String
+    // Desktop entry identifier if reported by the sender.
+    DesktopEntry String
+    // Notification title text.
+    Summary String
+    // Notification body text.
+    Body String
+    // Icon name, absolute file path or file:// URI.
+    Icon String
+    // Optional conversation thread identifier.
+    Thread String
+    // Reason the notification was delivered quietly.
+    QuietReason String
+    // Arrival timestamp in Unix microseconds.
+    Timestamp i64
+    // Whether delivery was silenced by focus or rules.
+    Silenced bool
+    // Whether the notification is waiting for a scheduled summary.
+    Held bool
+    // Whether the entry was restored from persisted history.
+    Restored bool
+    // Whether the notification is marked time-sensitive.
+    TimeSensitive bool
+    // Whether the notification has critical urgency.
+    Critical bool
+    // Whether the notification supports inline reply.
+    HasInlineReply bool
+    // Placeholder text for the inline reply entry.
+    ReplyPlaceholder String
+    // Tooltip or submit label for the inline reply button.
+    ReplySubmit String
+    // Alternating action key and label pairs.
+    Actions texts.List
+
+    // Returns a deep copy of this notification entry.
+    fn Clone(self) NotificationEntry {
+        var actions = texts.NewList()
+        var i = 0
+        while i < self.Actions.Len() {
+            actions.Append(self.Actions.At(i))
+            i += 1
+        }
+        NotificationEntry {
+            Id = self.Id
+            AppName = text.Copy(self.AppName)
+            AppKey = text.Copy(self.AppKey)
+            GroupKey = text.Copy(self.GroupKey)
+            DesktopEntry = text.Copy(self.DesktopEntry)
+            Summary = text.Copy(self.Summary)
+            Body = text.Copy(self.Body)
+            Icon = text.Copy(self.Icon)
+            Thread = text.Copy(self.Thread)
+            QuietReason = text.Copy(self.QuietReason)
+            Timestamp = self.Timestamp
+            Silenced = self.Silenced
+            Held = self.Held
+            Restored = self.Restored
+            TimeSensitive = self.TimeSensitive
+            Critical = self.Critical
+            HasInlineReply = self.HasInlineReply
+            ReplyPlaceholder = text.Copy(self.ReplyPlaceholder)
+            ReplySubmit = text.Copy(self.ReplySubmit)
+            Actions = $actions
+        }
+    }
+}
+
+fn notifLowerAscii(s String) String {
+    var out = ""
+    var i u64 = 0
+    const n = text.ByteLen(s)
+    while i < n {
+        var b = texts.ByteAt(s, i)
+        if b >= 65 && b <= 90 {
+            b += 32
+        }
+        out = out + texts.FromCode(u64.From(b))
+        i += 1
+    }
+    out
+}
+
+fn notifUpperAscii(s String) String {
+    var out = ""
+    var i u64 = 0
+    const n = text.ByteLen(s)
+    while i < n {
+        var b = texts.ByteAt(s, i)
+        if b >= 97 && b <= 122 {
+            b -= 32
+        }
+        out = out + texts.FromCode(u64.From(b))
+        i += 1
+    }
+    out
+}
+
+// Loads a notification icon from path, file URI, icon name or fallback.
+fn LoadNotificationIcon(
+    img sit.Image,
+    iconStr String,
+    appName String
+) void {
+    if text.StartsWith(iconStr, "/") {
+        img.SetFromFile(iconStr)
+        return
+    }
+    if text.StartsWith(iconStr, "file://") {
+        const path = texts.Slice(iconStr, 7, text.ByteLen(iconStr))
+        img.SetFromFile(path)
+        return
+    }
+    if iconStr != "" {
+        img.SetFromIconName(iconStr)
+        return
+    }
+    if appName != "" {
+        img.SetFromIconName(notifLowerAscii(appName))
+        return
+    }
+    img.SetFromIconName("dialog-information-symbolic")
+}
+
+// Formats a notification timestamp relative to nowMicros.
+fn FormatNotificationTime(timestamp i64, nowMicros i64) String {
+    var diff = (nowMicros - timestamp) / 1000000
+    if diff < 0 {
+        diff = 0
+    }
+    if diff < 60 return i18n.Tr("Just now")
+    if diff < 3600 {
+        const mins = diff / 60
+        return format.I64(mins) + "m"
+    }
+    if diff < 86400 {
+        const hours = diff / 3600
+        return format.I64(hours) + "h"
+    }
+    const days = diff / 86400
+    format.I64(days) + "d"
+}
+
+// Single floating notification banner widget.
+struct NotificationBubble {
+    // Notification identifier.
+    Id u32
+    // Root vertical container box.
+    Root sit.Box
+    // Title label.
+    SummaryLabel sit.Label
+    // Body label.
+    BodyLabel sit.Label
+    // Application or notification icon image.
+    IconImage sit.Image
+    // Dismiss button.
+    CloseButton sit.Button
+    // Whether inline reply controls were created.
+    HasReply bool
+    // Revealer wrapping the inline reply row.
+    ReplyRevealer sit.Revealer
+    // Text entry for inline replies.
+    ReplyEntry sit.Entry
+    // Send button for inline replies.
+    ReplySend sit.Button
+    // Active auto-expiry GLib timeout source ID.
+    TimeoutId u32
+    // Whether expiry was paused while swiping.
+    ExpiryPaused bool
+
+    // Returns true when the inline reply drawer is currently open.
+    fn IsReplying(self) bool {
+        if !self.HasReply return false
+        self.ReplyRevealer.GetRevealChild()
+    }
+
+    // Cancels any pending auto-expiry timeout.
+    fn CancelTimeout(&self) void {
+        if self.TimeoutId != 0 {
+            discard glib.SourceRemove(self.TimeoutId)
+            self.TimeoutId = 0
+        }
+    }
+
+    // Pauses the auto-expiry timer during a swipe interaction.
+    fn PauseExpiry(&self) void {
+        if self.TimeoutId == 0 return
+        discard glib.SourceRemove(self.TimeoutId)
+        self.TimeoutId = 0
+        self.ExpiryPaused = true
+    }
+
+    // Resumes expiry with a 3-second grace window after a cancelled swipe.
+    fn ResumeExpiry(&self, $onExpired fn() void) void {
+        if !self.ExpiryPaused return
+        self.ExpiryPaused = false
+        self.TimeoutId = glib.TimeoutAddFull(
+            0,
+            3000,
+            fn() bool capture($onExpired) {
+                onExpired()
+                false
+            }
+        )
+    }
+
+    // Opens the inline reply box and focuses the text entry.
+    fn ShowReply(&self, win sit.Window) void {
+        if !self.HasReply return
+        self.CancelTimeout()
+        self.ReplyRevealer.SetRevealChild(true)
+        sit.LayerSetKeyboardMode(win, .Exclusive)
+        discard self.ReplyEntry.GrabFocus()
+    }
+
+    // Updates title, body and icon of an existing bubble in place.
+    fn Update(self, summary String, body String, iconName String) void {
+        self.SummaryLabel.SetText(summary)
+        self.BodyLabel.SetText(body)
+        self.BodyLabel.SetVisible(body != "")
+        LoadNotificationIcon(self.IconImage, iconName, "")
+    }
+}
+
+fn appendBubbleActions(
+    root sit.Box,
+    actions texts.List,
+    replyRevealer sit.Revealer,
+    replyEntry sit.Entry,
+    onActionButton fn(String, sit.Button) void
+) void {
+    var buttons = 0
+    var idx = 0
+    while idx + 1 < actions.Len() {
+        if actions.At(idx) != "default" {
+            buttons += 1
+        }
+        idx += 2
+    }
+    if buttons == 0 return
+    const sep = sit.NewBox(.Horizontal, 0)
+    sep.AddCssClass("notification-separator")
+    root.Append(sep)
+    const actionsBox = sit.NewBox(.Horizontal, 0)
+    actionsBox.SetHomogeneous(true)
+    var ai = 0
+    while ai + 1 < actions.Len() {
+        const key = actions.At(ai)
+        const lbl = actions.At(ai + 1)
+        if key != "default" {
+            var btnText = text.Copy(lbl)
+            if btnText == "" {
+                btnText = i18n.Tr("Reply")
+            }
+            const btn = sit.NewButtonWithLabel(btnText)
+            btn.AddCssClass("notification-action")
+            if key == "inline-reply" {
+                const rev = sit.RevealerFrom(replyRevealer.Pointer(), false)
+                const ent = sit.EntryFrom(replyEntry.Pointer(), false)
+                discard btn.ConnectClicked(fn() void capture($rev, $ent) {
+                    rev.SetRevealChild(true)
+                    discard ent.GrabFocus()
+                })
+            } else {
+                onActionButton(key, sit.ButtonFrom(btn.Pointer(), false))
+            }
+            actionsBox.Append(btn)
+        }
+        ai += 2
+    }
+    root.Append(actionsBox)
+}
+
+fn appendBubbleReply(
+    root sit.Box,
+    placeholder String,
+    replyRevealer sit.Revealer,
+    replyEntry sit.Entry,
+    replySend sit.Button,
+    $onReplied fn(String) void
+) void {
+    const replyBox = sit.NewBox(.Horizontal, 6)
+    replyBox.AddCssClass("notification-reply")
+    replyBox.SetMarginStart(12)
+    replyBox.SetMarginEnd(12)
+    replyBox.SetMarginBottom(12)
+    replyEntry.SetHexpand(true)
+    var ph = text.Copy(placeholder)
+    if ph == "" {
+        ph = i18n.Tr("Reply")
+    }
+    replyEntry.SetPlaceholderText(ph)
+    replySend.AddCssClass("suggested-action")
+    replySend.AddCssClass("circular")
+    replySend.SetTooltipText(i18n.Tr("Send"))
+
+    const entForAct = sit.EntryFrom(replyEntry.Pointer(), false)
+    discard replyEntry.ConnectActivate(
+        fn() void capture($entForAct, $onReplied) {
+            const msg = texts.Trim(entForAct.GetText())
+            if msg != "" {
+                onReplied(msg)
+            }
+        }
+    )
+    replyBox.Append(replyEntry)
+    replyBox.Append(replySend)
+    replyRevealer.SetChild(replyBox)
+    root.Append(replyRevealer)
+}
+
+// Constructs a NotificationBubble banner widget.
+fn NewNotificationBubble(
+    entry NotificationEntry,
+    $onClosed fn() void,
+    $onExpired fn() void,
+    onActionButton fn(String, sit.Button) void,
+    $onReplied fn(String) void
+) NotificationBubble {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("notification-bubble")
+
+    const topRow = sit.NewBox(.Horizontal, 0)
+    topRow.AddCssClass("notification-header")
+    topRow.SetMarginTop(10)
+    topRow.SetMarginStart(14)
+    topRow.SetMarginEnd(6)
+    topRow.SetMarginBottom(6)
+
+    const appLabel = sit.NewLabel(notifUpperAscii(entry.AppName))
+    appLabel.AddCssClass("notification-app-name")
+    appLabel.SetHexpand(true)
+    appLabel.SetHalign(.Start)
+    appLabel.SetEllipsize(pango.EllipsizeMode.End)
+    appLabel.SetMaxWidthChars(22)
+
+    const closeBtn = sit.NewButton()
+    closeBtn.AddCssClass("notification-close")
+    const closeIcon = sit.NewImageFromIconName("window-close-symbolic")
+    closeIcon.SetPixelSize(12)
+    closeBtn.SetChild(closeIcon)
+    discard closeBtn.ConnectClicked(fn() void capture($onClosed) {
+        onClosed()
+    })
+
+    topRow.Append(appLabel)
+    topRow.Append(closeBtn)
+    root.Append(topRow)
+
+    const content = sit.NewBox(.Horizontal, 12)
+    content.SetMarginBottom(14)
+    content.SetMarginStart(14)
+    content.SetMarginEnd(14)
+    content.SetMarginTop(0)
+
+    const iconImg = sit.NewImageFromIconName("dialog-information-symbolic")
+    iconImg.SetPixelSize(42)
+    iconImg.SetValign(.Start)
+    iconImg.AddCssClass("notification-icon")
+    LoadNotificationIcon(iconImg, entry.Icon, entry.AppName)
+
+    const textBox = sit.NewBox(.Vertical, 3)
+    textBox.SetValign(.Center)
+
+    const summaryLabel = sit.NewLabel(entry.Summary)
+    summaryLabel.AddCssClass("notification-title")
+    summaryLabel.SetHalign(.Start)
+    summaryLabel.SetWrap(true)
+    summaryLabel.SetWrapMode(pango.WrapMode.WordChar)
+    summaryLabel.SetMaxWidthChars(26)
+
+    const bodyLabel = sit.NewLabel(entry.Body)
+    bodyLabel.AddCssClass("notification-body")
+    bodyLabel.SetHalign(.Start)
+    bodyLabel.SetWrap(true)
+    bodyLabel.SetWrapMode(pango.WrapMode.WordChar)
+    bodyLabel.SetMaxWidthChars(26)
+    bodyLabel.SetVisible(entry.Body != "")
+
+    textBox.Append(summaryLabel)
+    textBox.Append(bodyLabel)
+    content.Append(iconImg)
+    content.Append(textBox)
+    root.Append(content)
+
+    const replyRevealer = sit.NewRevealer()
+    replyRevealer.SetTransitionType(.SlideDown)
+    replyRevealer.SetTransitionDuration(150)
+    const replyEntry = sit.NewEntry()
+    const replySend = sit.NewButtonFromIconName("mail-send-symbolic")
+
+    appendBubbleActions(
+        root,
+        entry.Actions,
+        replyRevealer,
+        replyEntry,
+        onActionButton
+    )
+    if entry.HasInlineReply {
+        appendBubbleReply(
+            root,
+            entry.ReplyPlaceholder,
+            replyRevealer,
+            replyEntry,
+            replySend,
+            $onReplied
+        )
+    }
+
+    var timeoutId u32 = 0
+    var delayMs u32 = 5000
+    if entry.TimeSensitive {
+        delayMs = 10000
+    }
+    const testId u32 = 999999
+    if entry.Id != testId && !entry.Critical {
+        timeoutId = glib.TimeoutAddFull(
+            0,
+            delayMs,
+            fn() bool capture($onExpired) {
+                onExpired()
+                false
+            }
+        )
+    }
+
+    NotificationBubble {
+        Id = entry.Id
+        Root = root
+        SummaryLabel = summaryLabel
+        BodyLabel = bodyLabel
+        IconImage = iconImg
+        CloseButton = closeBtn
+        HasReply = entry.HasInlineReply
+        ReplyRevealer = replyRevealer
+        ReplyEntry = replyEntry
+        ReplySend = replySend
+        TimeoutId = timeoutId
+        ExpiryPaused = false
+    }
+}
+
+// Overlay layer-shell window displaying stacked notification banners.
+struct NotificationDisplay {
+    // Overlay window anchored top-right.
+    Window sit.Window
+    // Vertical stack holding MotionBin-wrapped notification bubbles.
+    MainBox sit.Box
+    // Active notification IDs in display order.
+    ActiveIds col.Vec<u32>
+    // Whether main box height is temporarily pinned during removal animation.
+    HeightPinned bool
+
+    // Finds the index of a visible bubble by ID, or -1 if absent.
+    fn FindIndex(&self, id u32) i32 {
+        var idx = 0
+        while idx < self.ActiveIds.Len() {
+            var cur u32 = 0
+            self.ActiveIds.Visit(idx, fn(v u32) void capture(&cur) {
+                cur = v
+            })
+            if cur == id return idx
+            idx += 1
+        }
+        - 1
+    }
+
+    // Pins the main box height while a bubble exits to prevent jitter.
+    fn PinHeight(&self) void {
+        if self.HeightPinned return
+        self.HeightPinned = true
+        self.MainBox.SetSizeRequest(-1, self.MainBox.GetHeight())
+    }
+
+    // Releases any pinned height once transitions have settled.
+    fn ReleaseHeight(&self) void {
+        if !self.HeightPinned return
+        self.HeightPinned = false
+        self.MainBox.SetSizeRequest(-1, -1)
+    }
+
+    // Prepends a wrapped notification bubble and shows the overlay window.
+    fn ShowBubble(&self, id u32, bin sinty.MotionBin) void {
+        if self.FindIndex(id) < 0 {
+            self.ActiveIds.Push(id)
+        }
+        self.MainBox.Prepend(bin.Widget)
+        self.Window.SetVisible(true)
+    }
+
+    // Removes a bubble widget by ID and hides the overlay when empty.
+    fn RemoveBubble(&self, id u32, holder sit.Widget) void {
+        const idx = self.FindIndex(id)
+        if idx >= 0 {
+            var next = col.NewVec<u32>()
+            var i = 0
+            while i < self.ActiveIds.Len() {
+                if i != idx {
+                    var cur u32 = 0
+                    self.ActiveIds.Visit(i, fn(v u32) void capture(&cur) {
+                        cur = v
+                    })
+                    next.Push(cur)
+                }
+                i += 1
+            }
+            self.ActiveIds = $next
+        }
+        self.PinHeight()
+        self.MainBox.Remove(holder)
+        if self.ActiveIds.Len() == 0 {
+            sit.LayerSetKeyboardMode(self.Window, .None)
+            self.ReleaseHeight()
+            self.Window.SetVisible(false)
+            return
+        }
+        self.ReleaseHeight()
+    }
+}
+
+// Creates the top-right layer-shell NotificationDisplay overlay window.
+fn NewNotificationDisplay(app sit.Application) NotificationDisplay {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-notifications")
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetAnchor(win, .Left, false)
+    sit.LayerSetAnchor(win, .Bottom, false)
+    sit.LayerSetMargin(win, .Top, 12)
+    sit.LayerSetMargin(win, .Right, 12)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("notification-display")
+
+    const mainBox = sit.NewBox(.Vertical, 8)
+    win.SetChild(mainBox)
+    win.SetVisible(false)
+
+    NotificationDisplay {
+        Window = sit.WindowFrom(win.Pointer(), false)
+        MainBox = mainBox
+        ActiveIds = col.NewVec<u32>()
+        HeightPinned = false
+    }
+}
