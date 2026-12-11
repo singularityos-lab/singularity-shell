@@ -1,48 +1,860 @@
 package shell
 
+import reals
 import sinty
+import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.glib as glib
+import std.format as format
+import std.text as text
+import texts
 
 // Spoken Voice (TTS) voice picker and speech rate settings subpage.
 struct SpokenVoicePage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Selected voice name value row.
-    VoiceRow SettingsValueRow
-    // Dynamic list of downloadable natural voices.
-    NaturalVoicesBox sit.Box
+
+    // Connects a handler invoked with the selected voice summary label.
+    fn OnSummaryChanged(self, $handler fn(String) void) void {
+        sinty.OnObjectText(
+            self.Page.Root.Pointer(),
+            "sv-summary-changed",
+            $handler
+        )
+    }
 }
 
-// Constructs the SpokenVoicePage wired to sample playback callback.
-fn NewSpokenVoicePage(
-    voiceName String,
-    $onBack fn() void,
-    $onTryVoice fn() void
-) SpokenVoicePage {
-    const page = NewSettingsPage(i18n.Tr("Spoken Voice"), $onBack)
+fn svBusName() String { "dev.sinty.Speech1" }
+fn svObjPath() String { "/dev/sinty/Speech1" }
+fn svInterface() String { "dev.sinty.Speech1" }
 
-    const group = sinty.NewPreferencesGroup(i18n.Tr("Reading Aloud"))
-    const vRow = NewSettingsValueRow(i18n.Tr("Voice"), "", voiceName)
-    group.AddRow(vRow.Row.Row)
-    group.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Try the Voice"),
-            i18n.Tr("Hear a short sentence"),
-            i18n.Tr("Play"),
-            $onTryVoice
-        ).Row.Row
-    )
-    page.AddGroup(group)
-
-    const nat = sinty.NewPreferencesGroup(i18n.Tr("Natural Voices"))
-    const natBox = sit.NewBox(.Vertical, 4)
-    nat.AddRow(natBox)
-    page.AddGroup(nat)
-
-    SpokenVoicePage {
-        Page = page
-        VoiceRow = vRow
-        NaturalVoicesBox = natBox
+fn svSetProperty(root *void, name String, val sinty.Variant) void {
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Call(
+                svBusName(),
+                svObjPath(),
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                sinty.VariantTuple3(
+                    sinty.VariantText(svInterface()),
+                    sinty.VariantText(name),
+                    sinty.VariantBoxed(val)
+                ),
+                -1,
+                fn(reply Option<sinty.Variant>, err String) void {
+                    discard reply
+                    discard err
+                }
+            )
+        }
+        None: {}
     }
+    if name == "Voice" {
+        sinty.SetObjectText(root, "sv-cached-voice", val.Text())
+    }
+    svUpdateSummary(root)
+}
+
+fn svStoredDouble(dict sinty.Variant, name String, fallback f64) f64 {
+    const value = dict.Lookup(name)
+    match value {
+        Some(setting): {
+            if setting.Is("d") {
+                return setting.Double()
+            }
+        }
+        None: {}
+    }
+    fallback
+}
+
+fn svApplyProperties(root *void, reply Option<sinty.Variant>) void {
+    const rate = sit.ScaleFrom(sinty.ObjectPointer(root, "sv-rate"), false)
+    const pitch = sit.ScaleFrom(sinty.ObjectPointer(root, "sv-pitch"), false)
+    const vol = sit.ScaleFrom(sinty.ObjectPointer(root, "sv-vol"), false)
+    match reply {
+        Some(tuple): {
+            const dict = tuple.At(0)
+            rate.SetValue(svStoredDouble(dict, "Rate", 1.0))
+            pitch.SetValue(svStoredDouble(dict, "Pitch", 1.0))
+            vol.SetValue(svStoredDouble(dict, "Volume", 1.0))
+            const voiceId = dict.LookupText("Voice", "")
+            sinty.SetObjectText(root, "sv-cached-voice", voiceId)
+            sinty.SetObjectText(
+                root,
+                "sv-neural",
+                if dict.LookupBool("NeuralVoices", false) { "1" } else { "" }
+            )
+            const rowPtr = sinty.ObjectPointer(root, "sv-voice-row")
+            sinty.SelectionRowFrom(rowPtr).SetCurrentValue(voiceId)
+        }
+        None: {
+            rate.SetValue(1.0)
+            pitch.SetValue(1.0)
+            vol.SetValue(1.0)
+            sinty.SetObjectText(root, "sv-neural", "")
+            sinty.SetObjectText(root, "sv-cached-voice", "")
+        }
+    }
+    svUpdateSummary(root)
+}
+
+fn svSyncValues(root *void) void {
+    if sinty.ObjectText(root, "sv-write-armed") == "1" return
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Call(
+                svBusName(),
+                svObjPath(),
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                sinty.VariantTuple1(sinty.VariantText(svInterface())),
+                -1,
+                fn(reply Option<sinty.Variant>, err String) void capture(root) {
+                    discard err
+                    sinty.SetObjectText(root, "sv-syncing", "1")
+                    svApplyProperties(root, reply)
+                    sinty.SetObjectText(root, "sv-syncing", "")
+                }
+            )
+        }
+        None: {
+            sinty.SetObjectText(root, "sv-syncing", "1")
+            svApplyProperties(root, .None)
+            sinty.SetObjectText(root, "sv-syncing", "")
+        }
+    }
+}
+
+fn svFormatValue(digits i32, factor f64, suffix String, value f64) String {
+    const places = u32.From(digits) else { return "" }
+    reals.Fixed(value * factor, places) + suffix
+}
+
+fn svAddSlider(
+    root *void,
+    group sinty.PreferencesGroup,
+    title String,
+    subtitle String,
+    min f64,
+    max f64,
+    step f64,
+    digits i32,
+    factor f64,
+    suffix String,
+    key String
+) sit.Scale {
+    const row = sinty.NewActionRow(title, subtitle)
+    row.Row.SetActivatable(false)
+    const scale = sit.NewScaleWithRange(.Horizontal, min, max, step)
+    scale.SetSizeRequest(160, -1)
+    scale.SetDrawValue(false)
+    row.AddSuffix(scale)
+    const shown = sit.NewLabel(
+        svFormatValue(digits, factor, suffix, scale.GetValue())
+    )
+    row.AddSuffix(shown)
+    const scalePtr = scale.Pointer()
+    const shownPtr = shown.Pointer()
+    const suffixCopy = text.Copy(suffix)
+    discard scale.ConnectValueChanged(fn() void capture(
+            root,
+            scalePtr,
+            digits,
+            factor,
+            suffixCopy,
+            shownPtr
+        ) {
+            const value = sit.ScaleFrom(scalePtr, false).GetValue()
+            sit.LabelFrom(shownPtr, false).SetLabel(
+                svFormatValue(digits, factor, suffixCopy, value)
+            )
+            svScheduleWrite(root)
+        })
+    group.AddRow(row.Row)
+    sinty.SetObjectPointer(root, key, scalePtr)
+    scale
+}
+
+fn svScheduleWrite(root *void) void {
+    if sinty.ObjectText(root, "sv-syncing") == "1" return
+    const prev = match u32.From(sinty.ObjectNumber(root, "sv-write-id", 0.0)) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    if prev != 0 {
+        discard glib.SourceRemove(prev)
+    }
+    sinty.SetObjectText(root, "sv-write-armed", "1")
+    const id = glib.TimeoutAddFull(0, 250, fn() bool capture(root) {
+        sinty.SetObjectNumber(root, "sv-write-id", 0.0)
+        sinty.SetObjectText(root, "sv-write-armed", "")
+        const rate = sit.ScaleFrom(
+            sinty.ObjectPointer(root, "sv-rate"),
+            false
+        ).GetValue()
+        const pitch = sit.ScaleFrom(
+            sinty.ObjectPointer(root, "sv-pitch"),
+            false
+        ).GetValue()
+        const vol = sit.ScaleFrom(
+            sinty.ObjectPointer(root, "sv-vol"),
+            false
+        ).GetValue()
+        svSetProperty(
+            root,
+            "Rate",
+            sinty.VariantDouble(reals.Rounded(rate * 100.0) / 100.0)
+        )
+        svSetProperty(
+            root,
+            "Pitch",
+            sinty.VariantDouble(reals.Rounded(pitch * 100.0) / 100.0)
+        )
+        svSetProperty(
+            root,
+            "Volume",
+            sinty.VariantDouble(reals.Rounded(vol * 100.0) / 100.0)
+        )
+        false
+    })
+    sinty.SetObjectNumber(root, "sv-write-id", f64.From(id))
+}
+
+fn svSystemLanguage() String {
+    const raw = glib.Getenv("LANG")
+    const cut = texts.Cut(raw, ".")
+    texts.Lower(texts.Replace(cut.Before, "_", "-"))
+}
+
+fn svSameLanguage(a String, b String) bool {
+    texts.Lower(texts.Cut(a, "-").Before) == texts.Cut(b, "-").Before
+}
+
+fn svUnsigned(value i64) u64 {
+    match u64.From(value) {
+        Ok(found): {
+            return found
+        }
+        Err(err): {
+            discard err
+        }
+    }
+    0
+}
+
+fn svCapitalize(value String) String {
+    if value == "" return ""
+    const length = text.ByteLen(value)
+    glib.AsciiStrup(texts.Slice(value, 0, 1), -1) +
+        texts.Slice(value, 1, length)
+}
+
+fn svQualityLabel(quality String) String {
+    if quality == "x_low" return i18n.Tr("very compact")
+    if quality == "low" return i18n.Tr("compact")
+    if quality == "medium" return i18n.Tr("good quality")
+    if quality == "high" return i18n.Tr("best quality")
+    text.Copy(quality)
+}
+
+fn svOption(id String, label String, subtitle String) sinty.AppSettingOption {
+    sinty.AppSettingOption {
+        Id = text.Copy(id)
+        Label = text.Copy(label)
+        Subtitle = text.Copy(subtitle)
+    }
+}
+
+fn svSelectionItem(
+    id String,
+    label String,
+    subtitle String
+) sinty.SelectionItem {
+    sinty.SelectionItem {
+        Id = text.Copy(id)
+        Label = text.Copy(label)
+        Subtitle = text.Copy(subtitle)
+        Icon = .None
+    }
+}
+
+fn svSerializeOptions(options col.Vec<sinty.AppSettingOption>) String {
+    var out = ""
+    var index = 0
+    while index < options.Len() {
+        const option = col.At(options, index)
+        out = out + option.Id + "\n" + option.Label + "\n"
+        index += 1
+    }
+    out
+}
+
+fn svUpdateSummary(root *void) void {
+    const id = sinty.ObjectText(root, "sv-cached-voice")
+    var label = i18n.Tr("Automatic")
+    if id != "" {
+        const parts = texts.Split(
+            sinty.ObjectText(root, "sv-option-labels"),
+            10
+        )
+        var index = 0
+        while index + 1 < parts.Len() {
+            if parts.At(index) == id {
+                label = text.Copy(parts.At(index + 1))
+                break
+            }
+            index += 2
+        }
+    }
+    sinty.EmitObjectText(root, "sv-summary-changed", label)
+}
+
+fn svNaturalOptionDetail(engine String, language String) String {
+    if engine == "piper" {
+        return i18n.Fill1(i18n.Tr("Natural voice, %s"), language)
+    }
+    text.Copy(language)
+}
+
+fn svPushAll(
+    &into col.Vec<sinty.AppSettingOption>,
+    from col.Vec<sinty.AppSettingOption>
+) void {
+    var index = 0
+    while index < from.Len() {
+        into.Push(col.At(from, index))
+        index += 1
+    }
+}
+
+fn svBuildVoiceOptions(root *void, reply Option<sinty.Variant>) void {
+    const lang = svSystemLanguage()
+    match reply {
+        Some(tuple): {
+            svCollectVoices(root, tuple.At(0), lang)
+        }
+        None: {}
+    }
+}
+
+fn svCollectVoices(root *void, list sinty.Variant, lang String) void {
+    var natural = col.NewVec<sinty.AppSettingOption>()
+    var local = col.NewVec<sinty.AppSettingOption>()
+    var others = col.NewVec<sinty.AppSettingOption>()
+    var index = 0
+    const count = list.Len()
+    while index < count {
+        const row = list.At(index)
+        index += 1
+        if row.Len() < 4 continue
+        const id = row.At(0).Text()
+        const name = row.At(1).Text()
+        const language = row.At(2).Text()
+        const engine = row.At(3).Text()
+        const label = if engine == "piper" {
+            svCapitalize(name)
+        } else {
+            text.Copy(name)
+        }
+        const option = svOption(
+            id,
+            label,
+            svNaturalOptionDetail(engine, language)
+        )
+        if engine == "piper" {
+            if svSameLanguage(language, lang) {
+                natural.Push($option)
+                continue
+            }
+        } else {
+            if svSameLanguage(language, lang) {
+                local.Push($option)
+                continue
+            }
+        }
+        others.Push($option)
+    }
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(
+        svOption(
+            "",
+            i18n.Tr("Automatic"),
+            i18n.Tr("A voice for the language of the system")
+        )
+    )
+    svPushAll(&options, natural)
+    svPushAll(&options, local)
+    svPushAll(&options, others)
+    var items = col.NewVec<sinty.SelectionItem>()
+    index = 0
+    while index < options.Len() {
+        const option = col.At(options, index)
+        items.Push(svSelectionItem(option.Id, option.Label, option.Subtitle))
+        index += 1
+    }
+    sinty.SetObjectText(root, "sv-option-labels", svSerializeOptions(options))
+    const rowPtr = sinty.ObjectPointer(root, "sv-voice-row")
+    sinty.SetObjectText(root, "sv-syncing", "1")
+    sinty.SelectionRowFrom(rowPtr).SetDetailedItems(items)
+    sinty.SetObjectText(root, "sv-syncing", "")
+}
+
+fn svSetGroupsVisible(root *void, available bool) void {
+    sit.WidgetFrom(
+        sinty.ObjectPointer(root, "sv-missing"),
+        false
+    ).SetVisible(!available)
+    sit.WidgetFrom(
+        sinty.ObjectPointer(root, "sv-voice-grp"),
+        false
+    ).SetVisible(available)
+    sit.WidgetFrom(
+        sinty.ObjectPointer(root, "sv-speech-grp"),
+        false
+    ).SetVisible(available)
+    if !available {
+        sit.WidgetFrom(
+            sinty.ObjectPointer(root, "sv-nat-grp"),
+            false
+        ).SetVisible(false)
+    }
+}
+
+fn svRefresh(root *void) void {
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Call(
+                svBusName(),
+                svObjPath(),
+                svInterface(),
+                "ListVoices",
+                sinty.VariantTuple0(),
+                -1,
+                fn(reply Option<sinty.Variant>, err String) void capture(root) {
+                    discard err
+                    const available = match reply {
+                        Some(_): true
+                        None: false
+                    }
+                    svSetGroupsVisible(root, available)
+                    if !available return
+                    svBuildVoiceOptions(root, reply)
+                    svSyncValues(root)
+                    svFillNatural(root)
+                }
+            )
+        }
+        None: {
+            svSetGroupsVisible(root, false)
+        }
+    }
+}
+
+fn svClearBox(box sit.Box) void {
+    while true {
+        const child = match box.GetFirstChild() {
+            Some(c): c
+            None: { break }
+        }
+        box.Remove(child)
+    }
+}
+
+fn svFindNaturalRow(natBox sit.Box, key String) Option<sit.Box> {
+    var child = natBox.GetFirstChild()
+    while true {
+        const current = match child {
+            Some(c): c
+            None: { break }
+        }
+        child = current.GetNextSibling()
+        if sinty.ObjectText(current.Pointer(), "nat-key") == key {
+            return .Some(sit.BoxFrom(current.Pointer(), false))
+        }
+    }
+    .None
+}
+
+fn svFillNaturalRows(root *void, reply Option<sinty.Variant>) void {
+    const natBox = sit.BoxFrom(sinty.ObjectPointer(root, "sv-nat-box"), false)
+    svClearBox(natBox)
+    match reply {
+        Some(tuple): {
+            svAppendNaturalRows(root, natBox, tuple.At(0))
+        }
+        None: {
+            const row = sinty.NewActionRow(
+                i18n.Tr("The list of voices cannot be downloaded right now"),
+                i18n.Tr("Check the connection and open this page again.")
+            )
+            row.Row.SetActivatable(false)
+            natBox.Append(row.Row)
+        }
+    }
+}
+
+fn svAppendNaturalRows(root *void, natBox sit.Box, list sinty.Variant) void {
+    if list.Len() == 0 {
+        const row = sinty.NewActionRow(
+            i18n.Tr("No natural voice speaks the language of the system yet"),
+            ""
+        )
+        row.Row.SetActivatable(false)
+        natBox.Append(row.Row)
+        return
+    }
+    var index = 0
+    while index < list.Len() {
+        const entry = list.At(index)
+        index += 1
+        if entry.Len() < 6 continue
+        const key = entry.At(0).Text()
+        const name = entry.At(1).Text()
+        const language = entry.At(2).Text()
+        const quality = entry.At(3).Text()
+        const size = entry.At(4).Int64()
+        const installed = entry.At(5).Bool()
+        const row = sinty.NewActionRow(
+            svCapitalize(name),
+            language + ", " + svQualityLabel(quality) + ", " +
+            glib.FormatSize(svUnsigned(size))
+        )
+        row.Row.SetActivatable(false)
+        const progress = sit.NewLabel("")
+        progress.AddCssClass("dim-label")
+        progress.SetVisible(false)
+        progress.SetValign(.Center)
+        row.AddSuffix(progress)
+        const btn = sit.NewButtonWithLabel(
+            if installed { i18n.Tr("Remove") } else { i18n.Tr("Download") }
+        )
+        btn.SetValign(.Center)
+        if installed {
+            btn.AddCssClass("destructive-action")
+        }
+        const btnPtr = btn.Pointer()
+        const progressPtr = progress.Pointer()
+        const keyCopy = text.Copy(key)
+        sinty.SetObjectPointer(row.Row.Pointer(), "nat-progress", progressPtr)
+        sinty.SetObjectPointer(row.Row.Pointer(), "nat-button", btnPtr)
+        sinty.SetObjectText(row.Row.Pointer(), "nat-key", keyCopy)
+        discard btn.ConnectClicked(fn() void capture(
+                root,
+                keyCopy,
+                installed,
+                btnPtr,
+                progressPtr
+            ) {
+                if installed {
+                    svRemoveVoice(root, keyCopy)
+                    return
+                }
+                sit.WidgetFrom(btnPtr, false).SetSensitive(false)
+                sit.LabelFrom(progressPtr, false).SetLabel(i18n.Tr("Starting"))
+                sit.WidgetFrom(progressPtr, false).SetVisible(true)
+                match sinty.SessionBus() {
+                    Some(bus): {
+                        bus.Call(
+                            svBusName(),
+                            svObjPath(),
+                            svInterface(),
+                            "InstallVoice",
+                            sinty.VariantTuple1(sinty.VariantText(keyCopy)),
+                            -1,
+                            fn(r Option<sinty.Variant>, e String) void {
+                                discard r
+                                discard e
+                            }
+                        )
+                    }
+                    None: {}
+                }
+            })
+        row.AddSuffix(btn)
+        natBox.Append(row.Row)
+    }
+}
+
+fn svRemoveVoice(root *void, key String) void {
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Call(
+                svBusName(),
+                svObjPath(),
+                svInterface(),
+                "RemoveVoice",
+                sinty.VariantTuple1(sinty.VariantText(key)),
+                -1,
+                fn(r Option<sinty.Variant>, e String) void capture(root) {
+                    discard r
+                    discard e
+                    svRefresh(root)
+                }
+            )
+        }
+        None: {}
+    }
+}
+
+fn svFillNatural(root *void) void {
+    if sinty.ObjectText(root, "sv-neural") != "1" {
+        sit.WidgetFrom(
+            sinty.ObjectPointer(root, "sv-nat-grp"),
+            false
+        ).SetVisible(false)
+        return
+    }
+    sit.WidgetFrom(
+        sinty.ObjectPointer(root, "sv-nat-grp"),
+        false
+    ).SetVisible(true)
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Call(
+                svBusName(),
+                svObjPath(),
+                svInterface(),
+                "AvailableVoices",
+                sinty.VariantTuple1(sinty.VariantText("")),
+                -1,
+                fn(reply Option<sinty.Variant>, err String) void capture(root) {
+                    discard err
+                    svFillNaturalRows(root, reply)
+                }
+            )
+        }
+        None: {
+            svFillNaturalRows(root, .None)
+        }
+    }
+}
+
+fn svNaturalProgress(root *void, args sinty.Variant) void {
+    const key = args.At(0).Text()
+    const done = args.At(1).Int64()
+    const total = args.At(2).Int64()
+    if total <= 0 return
+    const natBox = sit.BoxFrom(sinty.ObjectPointer(root, "sv-nat-box"), false)
+    const row = match svFindNaturalRow(natBox, key) {
+        Some(r): r
+        None: { return }
+    }
+    const progressPtr = sinty.ObjectPointer(row.Pointer(), "nat-progress")
+    if isNull(progressPtr) return
+    sit.LabelFrom(progressPtr, false).SetLabel(
+        format.I64(done * 100 / total) + "%"
+    )
+    sit.WidgetFrom(progressPtr, false).SetVisible(true)
+}
+
+fn svNaturalInstalled(root *void, args sinty.Variant) void {
+    const key = args.At(0).Text()
+    const ok = args.At(1).Bool()
+    const failure = args.At(2).Text()
+    if ok {
+        svSetProperty(root, "Voice", sinty.VariantText("piper:" + key))
+        svRefresh(root)
+        return
+    }
+    const natBox = sit.BoxFrom(sinty.ObjectPointer(root, "sv-nat-box"), false)
+    const row = match svFindNaturalRow(natBox, key) {
+        Some(r): r
+        None: { return }
+    }
+    const progressPtr = sinty.ObjectPointer(row.Pointer(), "nat-progress")
+    if !isNull(progressPtr) {
+        sit.LabelFrom(progressPtr, false).SetLabel(i18n.Tr("Download failed"))
+        sit.WidgetFrom(progressPtr, false).SetTooltipText(failure)
+        sit.WidgetFrom(progressPtr, false).SetVisible(true)
+    }
+    const btnPtr = sinty.ObjectPointer(row.Pointer(), "nat-button")
+    if !isNull(btnPtr) {
+        sit.WidgetFrom(btnPtr, false).SetSensitive(true)
+    }
+}
+
+fn svConnect(root *void) void {
+    const bus = match sinty.SessionBus() {
+        Some(b): b
+        None: { return }
+    }
+    discard bus.Subscribe(
+        svBusName(),
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        svObjPath(),
+        svInterface(),
+        fn(sender String, args sinty.Variant) void capture(root) {
+            discard sender
+            discard args
+            svSyncValues(root)
+        }
+    )
+    discard bus.Subscribe(
+        svBusName(),
+        svInterface(),
+        "VoiceProgress",
+        svObjPath(),
+        "",
+        fn(sender String, args sinty.Variant) void capture(root) {
+            discard sender
+            svNaturalProgress(root, args)
+        }
+    )
+    discard bus.Subscribe(
+        svBusName(),
+        svInterface(),
+        "VoiceInstalled",
+        svObjPath(),
+        "",
+        fn(sender String, args sinty.Variant) void capture(root) {
+            discard sender
+            svNaturalInstalled(root, args)
+        }
+    )
+}
+
+// Constructs the SpokenVoicePage wired to SettingsView.
+fn NewSpokenVoicePage(settingsView SettingsView) SpokenVoicePage {
+    var page = NewSettingsPage(i18n.Tr("Spoken Voice"), fn() void {})
+    page.BackButton.SetVisible(true)
+    const root = page.Root.Pointer()
+
+    const missing = sinty.NewStatusPage(
+        "audio-speakers",
+        i18n.Tr("Speech Not Available"),
+        i18n.Tr(
+            "The speech service of the system is not running, so text " +
+            "cannot be read aloud."
+        )
+    )
+    missing.SetCompact(true)
+    missing.Root.SetVisible(false)
+    page.AddWidget(missing.Root)
+
+    const voiceGroup = sinty.NewPreferencesGroup(i18n.Tr("Reading Aloud"))
+    voiceGroup.SetDescription(
+        i18n.Tr(
+            "The voice apps use to read text aloud. Automatic picks a " +
+            "voice for the language of the system."
+        )
+    )
+    var emptyOpts = col.NewVec<sinty.AppSettingOption>()
+    const voiceRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Voice"),
+        emptyOpts,
+        ""
+    )
+    sinty.SetObjectPointer(root, "sv-voice-row", voiceRow.Row().Pointer())
+    voiceRow.OnSelected(fn(id String) void capture(root) {
+        if sinty.ObjectText(root, "sv-syncing") == "1" return
+        svSetProperty(root, "Voice", sinty.VariantText(id))
+    })
+    voiceGroup.AddRow(voiceRow.Row())
+
+    const tryRow = sinty.NewActionRow(
+        i18n.Tr("Try the Voice"),
+        i18n.Tr("Hear a short sentence")
+    )
+    tryRow.Row.SetActivatable(false)
+    const tryBtn = sit.NewButtonWithLabel(i18n.Tr("Play"))
+    tryBtn.SetValign(.Center)
+    discard tryBtn.ConnectClicked(fn() void capture(root) {
+        const rowPtr = sinty.ObjectPointer(root, "sv-voice-row")
+        const cur = sinty.SelectionRowFrom(rowPtr).CurrentValue()
+        match sinty.SessionBus() {
+            Some(bus): {
+                bus.Call(
+                    svBusName(),
+                    svObjPath(),
+                    svInterface(),
+                    "Preview",
+                    sinty.VariantTuple1(sinty.VariantText(cur)),
+                    -1,
+                    fn(r Option<sinty.Variant>, e String) void {
+                        discard r
+                        discard e
+                    }
+                )
+            }
+            None: {}
+        }
+    })
+    tryRow.AddSuffix(tryBtn)
+    voiceGroup.AddRow(tryRow.Row)
+    page.AddGroup(voiceGroup)
+
+    const speechGroup = sinty.NewPreferencesGroup(i18n.Tr("Speech"))
+    discard svAddSlider(
+        root,
+        speechGroup,
+        i18n.Tr("Speed"),
+        i18n.Tr("How fast the voice speaks"),
+        0.5,
+        2.5,
+        0.05,
+        2,
+        1.0,
+        "×",
+        "sv-rate"
+    )
+    discard svAddSlider(
+        root,
+        speechGroup,
+        i18n.Tr("Pitch"),
+        i18n.Tr("How high the voice sounds"),
+        0.5,
+        2.0,
+        0.05,
+        2,
+        1.0,
+        "×",
+        "sv-pitch"
+    )
+    discard svAddSlider(
+        root,
+        speechGroup,
+        i18n.Tr("Volume"),
+        i18n.Tr("How loud the voice is, next to the other sounds"),
+        0.0,
+        1.5,
+        0.05,
+        0,
+        100.0,
+        "%",
+        "sv-vol"
+    )
+    page.AddGroup(speechGroup)
+
+    const naturalGroup = sinty.NewPreferencesGroup(i18n.Tr("Natural Voices"))
+    naturalGroup.SetDescription(
+        i18n.Tr(
+            "Voices that sound like a person. Each one is a download of " +
+            "tens of megabytes, checked before it is installed, and " +
+            "then works without a connection."
+        )
+    )
+    const naturalBox = sit.NewBox(.Vertical, 0)
+    naturalGroup.AddRow(naturalBox)
+    naturalGroup.Root.SetVisible(false)
+    page.AddGroup(naturalGroup)
+
+    sinty.SetObjectPointer(root, "sv-missing", missing.Root.Pointer())
+    sinty.SetObjectPointer(root, "sv-voice-grp", voiceGroup.Root.Pointer())
+    sinty.SetObjectPointer(root, "sv-speech-grp", speechGroup.Root.Pointer())
+    sinty.SetObjectPointer(root, "sv-nat-grp", naturalGroup.Root.Pointer())
+    sinty.SetObjectPointer(root, "sv-nat-box", naturalBox.Pointer())
+
+    svConnect(root)
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        svRefresh(root)
+    })
+    svRefresh(root)
+    SpokenVoicePage { Page = page }
 }
