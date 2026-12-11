@@ -1,0 +1,171 @@
+package shell
+
+import sinty.json as sjson
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn localCalendarFile(id String) String {
+    const root = calendarDirectory()
+    if id == "local-provider" return path.Join(root, "local.json")
+    if !text.StartsWith(id, "local-") return ""
+    const name = text.Slice(id, 6, text.ByteLen(id)) else { return "" }
+    if name == "" || name == "." || name == ".." ||
+        text.Contains(name, "/") { return "" }
+    const file = path.Join(root, name + ".json")
+    if !glib.FileTest(file, glib.FileTestExists()) return ""
+    file
+}
+
+fn defaultCalendarFile() String {
+    const schema = "dev.sinty.calendar"
+    if gio.SchemaHasKey(schema, "default-calendar") {
+        const settings = gio.NewSettings(schema)
+        const file = localCalendarFile(settings.GetString("default-calendar"))
+        if file != "" return file
+    }
+    localCalendarFile("local-provider")
+}
+
+fn readCalendarEntries(file String) Option<own json.Array> {
+    const data = match fs.ReadTextSync(file, 8388608) {
+        Ok(contents): contents
+        Err(problem): {
+            discard problem
+            if glib.FileTest(file, glib.FileTestExists()) return .None
+            return .Some(json.NewArray())
+        }
+    }
+    const root = json.Parse(data) else { return .None }
+    match root {
+        Array(entries): .Some($entries)
+        _: .None
+    }
+}
+
+fn storeCalendarEntries(file String, $entries own json.Array) void {
+    const data = json.Stringify(.Array($entries)) else { return }
+    match fs.WriteTextAtomic(file, data, 8388608) {
+        Ok: {}
+        Err(problem): { warning("Could not save calendar: " + file) discard problem }
+    }
+}
+
+fn setCalendarField(&fields json.Object, key String, $value json.Value) void {
+    discard fields.Take(key)
+    discard fields.Set(text.Copy(key), $value)
+}
+
+fn setCalendarEventFields(&fields json.Object, event CalendarEventItem) bool {
+    const title = texts.TrimSpace(event.Title)
+    if title == "" return false
+    var hour = event.StartHour
+    var minute = event.StartMinute
+    if event.AllDay { hour = 0 minute = 0 }
+    const start = match glib.LocalTimeOf(event.Year, event.Month, event.Day,
+        hour, minute, 0) {
+        Some(found): found
+        None: { return false }
+    }
+    var end = match glib.LocalTimeOf(event.Year, event.Month, event.Day,
+        event.EndHour, event.EndMinute, 0) {
+        Some(when): when
+        None: glib.LocalTimeAt(start.UnixSeconds + 3600)
+    }
+    if end.UnixSeconds <= start.UnixSeconds {
+        end = glib.LocalTimeAt(start.UnixSeconds + 3600)
+    }
+    if event.AllDay { end = glib.LocalTimeAt(start.UnixSeconds + 86400) }
+    setCalendarField(&fields, "title", .Text(title))
+    setCalendarField(&fields, "description", .Text(texts.TrimSpace(event.Description)))
+    setCalendarField(&fields, "all_day", .Bool(event.AllDay))
+    const pattern = "%Y-%m-%dT%H:%M:%S%:z"
+    setCalendarField(&fields, "start_time", .Text(glib.FormatLocalTime(start, pattern)))
+    setCalendarField(&fields, "end_time", .Text(glib.FormatLocalTime(end, pattern)))
+    true
+}
+
+fn keepCalendarOccurrence(&fields json.Object, event CalendarEventItem) bool {
+    const recurrence = match fields.Take("recurrence") {
+        Some(found): found
+        None: { return false }
+    }
+    const repeats = match sjson.TextOf(recurrence) {
+        Some(raw): raw != ""
+        None: false
+    }
+    discard fields.Set("recurrence", $recurrence)
+    if !repeats return false
+    const when = match glib.LocalTimeOf(event.Year, event.Month, event.Day,
+        event.StartHour, event.StartMinute, 0) {
+        Some(found): found
+        None: { return true }
+    }
+    var skips = match sjson.TakeArray(&fields, "exdates") {
+        Some(values): values
+        _: json.NewArray()
+    }
+    const stamp = glib.FormatLocalTime(when, "%Y-%m-%dT%H:%M:%S%:z")
+    skips.Add(.Text(stamp))
+    discard fields.Set("exdates", .Array($skips))
+    true
+}
+
+fn changeLocalCalendarEvent(event CalendarEventItem, remove bool) void {
+    if event.Id == "" || !event.Writable return
+    const file = localCalendarFile(event.CalendarId)
+    if file == "" return
+    const inputValue = match readCalendarEntries(file) {
+        Some(found): found
+        None: { return }
+    }
+    var input = $inputValue
+    var output = json.NewArray()
+    var changed = false
+    while true {
+        const next = match input.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match $next {
+            Object(found): {
+                var fields = $found
+                var id = ""
+                match fields.Take("id") {
+                    Some(value): {
+                        match sjson.TextOf(value) {
+                            Some(foundId): { id = foundId }
+                            None: {}
+                        }
+                        discard fields.Set("id", $value)
+                    }
+                    None: {}
+                }
+                if id != event.Id {
+                    output.Add(.Object($fields))
+                    continue
+                }
+                if remove {
+                    changed = true
+                    if keepCalendarOccurrence(&fields, event) {
+                        output.Add(.Object($fields))
+                    }
+                    continue
+                }
+                if !setCalendarEventFields(&fields, event) return
+                output.Add(.Object($fields))
+                changed = true
+            }
+            Null: output.Add(.Null)
+            Bool(value): output.Add(.Bool(value))
+            Number(value): output.Add(.Number($value))
+            Text(value): output.Add(.Text($value))
+            Array(values): output.Add(.Array($values))
+        }
+    }
+    if changed { storeCalendarEntries(file, $output) }
+}

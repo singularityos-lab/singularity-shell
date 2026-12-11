@@ -1,0 +1,172 @@
+package shell
+
+import sinty
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.path
+import std.text
+import texts
+
+fn desktopRemoteSearchCode() u64 { 153 }
+fn remoteSearchInterface() String { "dev.sinty.SearchProvider1" }
+
+struct RemoteLauncherProvider {
+    name String
+    objectPath String
+    icon String
+}
+
+fn launcherSearchProvider(file String, overrides sinty.Variant
+) Option<RemoteLauncherProvider> {
+    const config = glib.NewKeyFile()
+    const loaded = config.LoadFromFile(file, 0) else { return .None }
+    discard loaded
+    const group = "Search Provider"
+    const bus = config.GetString(group, "BusName") else { return .None }
+    const object = config.GetString(group, "ObjectPath") else { return .None }
+    const desktop = config.GetString(group, "DesktopId") else { return .None }
+    if !validGtkBusName(bus) || !validLauncherSearchPath(object) return .None
+    const application = gio.DesktopAppInfoNew(desktop) else { return .None }
+    match config.GetString(group, "Version") {
+        Ok(version): {
+            if version != "1" return .None
+        }
+        Err(problem): { discard problem }
+    }
+    var enabled = true
+    match config.GetString(group, "DefaultDisabled") {
+        Ok(disabled): { enabled = texts.Lower(disabled) != "true" }
+        Err(problem): { discard problem }
+    }
+    const stem = glib.PathGetBasename(file)
+    const id = texts.Slice(stem, 0, text.ByteLen(stem) - 4)
+    enabled = overrides.LookupBool(id, enabled)
+    if !enabled return .None
+    .Some(RemoteLauncherProvider { name = bus objectPath = object icon = formAppIcon(application) })
+}
+
+fn validLauncherSearchPath(value String) bool {
+    const text = glib.NewCText(value)
+    // SAFETY: the validator reads the complete NUL-terminated path.
+    unsafe { return variantIsObjectPath(text.Pointer()) != 0 }
+}
+
+fn launcherRemoteResults(bus sinty.Bus, provider RemoteLauncherProvider,
+    terms texts.List, tag String, emitter sinty.Emitter) void {
+    const words = sinty.VariantStrings(terms)
+    bus.Call(provider.name, provider.objectPath, remoteSearchInterface(),
+        "GetInitialResultSet", sinty.VariantTuple1(words), 2500,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture(bus, provider, words, tag, emitter) {
+            discard problem
+            const result = reply else { return }
+            if !result.Is("(as)") return
+            const ids = result.At(0).Strings()
+            var selected = texts.NewList()
+            var at = 0
+            while at < ids.Len() && selected.Len() < 5 {
+                const id = ids.At(at)
+                at += 1
+                if id != "" { selected.Append(id) }
+            }
+            if selected.Len() == 0 return
+            bus.Call(provider.name, provider.objectPath, remoteSearchInterface(),
+                "GetResultMetas", sinty.VariantTuple1(sinty.VariantStrings(selected)),
+                2500, fn(reply Option<sinty.Variant>, failure String) void
+                capture(provider, words, tag, emitter) {
+                    discard failure
+                    const result = reply else { return }
+                    if !result.Is("(aa{sv})") return
+                    const offer = result.At(0)
+                    var items = sinty.NewVariantBuilder("a(ssss)")
+                    var index = 0
+                    while index < offer.Len() && index < 5 {
+                        const row = offer.At(index)
+                        index += 1
+                        const name = row.LookupText("name", "")
+                        const id = row.LookupText("id", "")
+                        if name == "" || id == "" continue
+                        var activation = sinty.NewVariantBuilder("(sssasb)")
+                        activation.Add(sinty.VariantText(provider.name))
+                        activation.Add(sinty.VariantText(provider.objectPath))
+                        activation.Add(sinty.VariantText(id))
+                        activation.Add(words)
+                        activation.Add(sinty.VariantBool(row.LookupBool("keeps-open", false)))
+                        var entry = sinty.NewVariantBuilder("(ssss)")
+                        entry.Add(sinty.VariantText(name))
+                        entry.Add(sinty.VariantText(row.LookupText("description", "")))
+                        entry.Add(sinty.VariantText(provider.icon))
+                        entry.Add(sinty.VariantText(activation.End().Print()))
+                        items.Add(entry.End())
+                    }
+                    const payload = sinty.VariantTuple2(sinty.VariantText(tag), items.End())
+                    desktopTextEvent(emitter, desktopRemoteSearchCode(), payload.Print())
+                })
+        })
+}
+
+fn searchLauncherProviders(query String, tag String, emitter sinty.Emitter) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const terms = texts.Fields(query)
+    if terms.Len() == 0 return
+    const prefs = gio.NewSettings(desktopIdentifier())
+    const overrides = GuardedSettingsValue(prefs, "search-provider-overrides", "a{sb}")
+    const dirs = sinty.SystemDataDirs().WithAt(0, glib.GetUserDataDir())
+    var visited = texts.NewList()
+    var directory = 0
+    var requests = 0
+    while directory < dirs.Len() && requests < 24 {
+        const dir = path.Join(dirs.At(directory), "singularity/search-providers")
+        directory += 1
+        const files = system.DirectoryNames(dir).Sorted()
+        var index = 0
+        while index < files.Len() && requests < 24 {
+            const file = files.At(index)
+            index += 1
+            if !text.EndsWith(file, ".ini") || visited.Contains(file) continue
+            visited.Append(file + "")
+            const provider = launcherSearchProvider(path.Join(dir, file), overrides)
+            else { continue }
+            launcherRemoteResults(bus, provider, terms, tag, emitter)
+            requests += 1
+        }
+    }
+}
+
+fn activateLauncherRemote(encoded String) bool {
+    const values = match sinty.ParseVariant("(sssasb)", encoded) {
+        Some(found): found
+        None: { return false }
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return false }
+    }
+    const name = values.At(0).Text()
+    const path = values.At(1).Text()
+    if !validGtkBusName(name) || !validLauncherSearchPath(path) return false
+    const ticks = glib.GetMonotonicTime() / 1000
+    const timestamp = u32.From(ticks % 4294967296) else { return false }
+    const payload = sinty.VariantTuple3(values.At(2), values.At(3),
+        sinty.VariantUint32(timestamp))
+    bus.Call(name, path, remoteSearchInterface(), "ActivateResult", payload,
+        10000, fn(reply Option<sinty.Variant>, message String) void {
+            discard message
+            const result = reply else { return }
+            if !result.Is("(a{sv})") return
+            const copy = result.At(0)
+            const value = copy.LookupText("copy-text", "")
+            if value == "" || text.ByteLen(value) > 1048576 return
+            var clear u32 = 0
+            match copy.Lookup("copy-clear-after") {
+                Some(limit): { if limit.Is("u") { clear = limit.Uint32() } }
+                None: {}
+            }
+            discard copyShellClipboard(value, copy.LookupBool("copy-sensitive", false), clear)
+        })
+    !values.At(4).Bool()
+}

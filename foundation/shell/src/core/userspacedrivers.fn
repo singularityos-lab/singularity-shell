@@ -1,0 +1,339 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.glib
+import std.fs
+import std.parse
+import std.path
+import std.text
+import texts
+import xdg
+
+extern c fn validDriverBusName(name *const u8) i32 as g_dbus_is_name
+
+fn driverProviderGroup() String { "Driver Provider" }
+
+struct UserspaceDriverProvider implements col.Cloner<UserspaceDriverProvider> {
+    Id String
+    Name String
+    Icon String
+    Service String
+    Detect String
+    SetupPage String
+    Vendors texts.List
+    Keywords texts.List
+
+    fn Clone(self) UserspaceDriverProvider {
+        UserspaceDriverProvider {
+            Id = text.Copy(self.Id) Name = text.Copy(self.Name) Icon = text.Copy(self.Icon)
+            Service = text.Copy(self.Service) Detect = text.Copy(self.Detect)
+            SetupPage = text.Copy(self.SetupPage) Vendors = self.Vendors.Without("")
+            Keywords = self.Keywords.Without("")
+        }
+    }
+
+    fn Address(self) String {
+        "/" + texts.Replace(self.Service, ".", "/")
+    }
+
+    fn Available(self) bool { SystemServiceAvailable(self.Service) }
+
+    fn DetectDevices(self, $ready fn(texts.List) void) void {
+        if self.Detect == "fingerprint" {
+            var ids = texts.NewList()
+            const sensor = unsupportedFingerprintSensor()
+            if sensor != "" { ids.Append(sensor) }
+            ready(ids)
+            return
+        }
+        if self.Detect == "usb" { ready(detectDriverUsb(self.Vendors, self.Keywords)) return }
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { ready(texts.NewList()) return }
+        }
+        if !self.Available() { ready(texts.NewList()) return }
+        bus.CallWith(self.Service, self.Address(), self.Service, "Detect",
+            sinty.VariantTuple0(), 0, 10000,
+            fn(reply Option<sinty.Variant>, problem String) void capture($ready) {
+                discard problem
+                match reply {
+                    Some(result): {
+                        if result.Is("(as)") {
+                            ready(result.At(0).Strings().Without(""))
+                            return
+                        }
+                    }
+                    None: {}
+                }
+                ready(texts.NewList())
+            })
+    }
+
+    fn Drivers(self, $ready fn(col.Vec<UserspaceDriver>) void) void {
+        const provider = self.Clone()
+        self.DetectDevices(fn(devices texts.List) void capture(provider, $ready) {
+            collectDrivers(provider, devices, 0, col.NewVec<UserspaceDriver>(), $ready)
+        })
+    }
+
+    fn Info(self, device String, $ready fn(Option<UserspaceDriver>) void) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { ready(.None) return }
+        }
+        if !self.Available() || device == "" { ready(.None) return }
+        const provider = self.Clone()
+        bus.CallWith(self.Service, self.Address(), self.Service, "Info",
+            sinty.VariantTuple1(sinty.VariantText(device)), 0, 10000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(provider, $ready) {
+                discard problem
+                const data = reply else { ready(.None) return }
+                if !data.Is("(a{ss})") { ready(.None) return }
+                ready(decodeDriverInfo(provider, data.At(0)))
+            })
+    }
+}
+
+struct UserspaceDriver implements col.Cloner<UserspaceDriver> {
+    Provider UserspaceDriverProvider
+    Id String
+    Vendor String
+    Name String
+    Version String
+    License String
+    Source String
+    Url String
+    Size i64
+    Installed bool
+
+    fn Clone(self) UserspaceDriver {
+        UserspaceDriver {
+            Provider = self.Provider.Clone() Id = text.Copy(self.Id)
+            Vendor = text.Copy(self.Vendor) Name = text.Copy(self.Name)
+            Version = text.Copy(self.Version) License = text.Copy(self.License)
+            Source = text.Copy(self.Source) Url = text.Copy(self.Url)
+            Size = self.Size Installed = self.Installed
+        }
+    }
+
+    fn Host(self) String {
+        const uri = glib.UriParse(self.Url, glib.UriFlagsNone()) else { return text.Copy(self.Url) }
+        const host = uri.Host()
+        if host == "" return text.Copy(self.Url)
+        host
+    }
+
+    fn Change(self, install bool, $finished fn(String, bool) void) void {
+        if shellPromptLocked() {
+            finished(i18n.Tr("Unlock the desktop to change a driver."), false)
+            return
+        }
+        const missing = i18n.Tr("The driver installer is unavailable")
+        if !self.Provider.Available() { finished(missing, false) return }
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { finished(missing, false) return }
+        }
+        var method = "Uninstall"
+        if install { method = "Install" }
+        bus.CallWith(self.Provider.Service, self.Provider.Address(), self.Provider.Service,
+            method, sinty.VariantTuple1(sinty.VariantText(self.Id)), 2, -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture($finished, missing) {
+                match reply {
+                    Some(result): { discard result finished("", false) }
+                    None: {
+                        if driverOperationCancelled(problem) { finished("", true) }
+                        else { finished(systemServiceProblem(problem, missing), false) }
+                    }
+                }
+            })
+    }
+}
+
+fn driverOperationCancelled(problem String) bool {
+    text.Contains(problem, "org.freedesktop.DBus.Error.AccessDenied") ||
+        text.Contains(problem, "org.freedesktop.PolicyKit1.Error.NotAuthorized") ||
+        text.Contains(problem, "PermissionDenied") ||
+        text.Contains(problem, ".Cancelled") || text.Contains(problem, ".Canceled")
+}
+
+fn collectDrivers(provider UserspaceDriverProvider, devices texts.List, index i32,
+    $drivers col.Vec<UserspaceDriver>, $ready fn(col.Vec<UserspaceDriver>) void) void {
+    if index >= devices.Len() { ready($drivers) return }
+    provider.Info(devices.At(index),
+        fn(reply Option<UserspaceDriver>) void capture(provider, devices, index, $drivers, $ready) {
+            var next = drivers
+            match reply {
+                Some(driver): next.Push(driver)
+                None: {}
+            }
+            collectDrivers(provider, devices, index + 1, $next, $ready)
+        })
+}
+
+fn driverField(values sinty.Variant, key String) String {
+    var index = 0
+    while index < values.Len() {
+        const item = values.At(index)
+        index += 1
+        if item.At(0).Text() == key return item.At(1).Text()
+    }
+    ""
+}
+
+fn decodeDriverInfo(provider UserspaceDriverProvider, values sinty.Variant)
+Option<UserspaceDriver> {
+    const id = driverField(values, "id")
+    const name = driverField(values, "name")
+    if id == "" || name == "" return .None
+    var size i64 = 0
+    match parse.I64(driverField(values, "size")) {
+        Ok(value): { size = value }
+        Err(problem): { discard problem }
+    }
+    .Some(UserspaceDriver {
+        Provider = provider.Clone() Id = id Vendor = driverField(values, "vendor")
+        Name = name Version = driverField(values, "version")
+        License = driverField(values, "license") Source = driverField(values, "source")
+        Url = driverField(values, "url") Size = size
+        Installed = driverField(values, "installed") == "true"
+    })
+}
+
+fn detectDriverUsb(vendors texts.List, keywords texts.List) texts.List {
+    const root = "/sys/bus/usb/devices"
+    const devices = system.DirectoryNames(root).Sorted()
+    var ids = texts.NewList()
+    var at = 0
+    while at < devices.Len() {
+        const base = path.Join(root, devices.At(at))
+        at += 1
+        const rawVendor = fs.ReadTextSync(path.Join(base, "idVendor"), 128) else { continue }
+        const rawProduct = fs.ReadTextSync(path.Join(base, "idProduct"), 128) else { continue }
+        const vendor = texts.Trim(rawVendor)
+        if vendors.Len() != 0 && !vendors.Contains(vendor) continue
+        if keywords.Len() != 0 {
+            const label = fs.ReadTextSync(path.Join(base, "product"), 512) else { continue }
+            const lower = glib.Utf8Strdown(label, -1)
+            var found = false
+            var index = 0
+            while index < keywords.Len() {
+                const need = glib.Utf8Strdown(keywords.At(index), -1)
+                index += 1
+                if need != "" && text.Contains(lower, need) { found = true break }
+            }
+            if !found continue
+        }
+        const id = vendor + ":" + texts.Trim(rawProduct)
+        if !ids.Contains(id) { ids.Append(id) }
+    }
+    ids
+}
+
+fn readDriverProvider(file glib.KeyFile, id String) Option<UserspaceDriverProvider> {
+    const group = driverProviderGroup()
+    const name = texts.Trim(calendarKey(file, group, "Name", ""))
+    const serviceHandle = texts.Trim(calendarKey(file, group, "Service", ""))
+    if id == "" || name == "" || serviceHandle == "" || text.StartsWith(serviceHandle, ":") return .None
+    const native = glib.NewCText(serviceHandle)
+    // SAFETY: name validation reads the live C string.
+    unsafe {
+        if validDriverBusName(native.Pointer()) == 0 return .None
+    }
+    var vendors = texts.NewList()
+    var keywords = texts.NewList()
+    match file.GetStringList(group, "USBVendors") {
+        Ok(values): {
+            var items = values
+            while !items.IsEmpty() {
+                const value = items.PopFront() else { break }
+                vendors.Append(texts.Trim(value))
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    match file.GetStringList(group, "ProductKeywords") {
+        Ok(values): {
+            var items = values
+            while !items.IsEmpty() {
+                const value = items.PopFront() else { break }
+                keywords.Append(texts.Trim(value))
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    .Some(UserspaceDriverProvider {
+        Id = text.Copy(id) Name = name Service = serviceHandle
+        Icon = calendarKey(file, group, "Icon", "application-x-firmware-symbolic")
+        Detect = glib.Utf8Strdown(calendarKey(file, group, "Detect", "service"), -1)
+        SetupPage = calendarKey(file, group, "SetupPage", "")
+        Vendors = vendors Keywords = keywords
+    })
+}
+
+fn UserspaceDriverProviders() col.Vec<UserspaceDriverProvider> {
+    var directories = xdg.ConfigDirectories()
+    directories.Append("/etc")
+    const shares = xdg.DataDirectories()
+    var index = 0
+    while index < shares.Len() {
+        directories.Append(shares.At(index))
+        index += 1
+    }
+    directories.Append("/opt/local/share")
+    var seen = texts.NewList()
+    var hidden = texts.NewList()
+    var order = texts.NewList()
+    var providers = col.NewMap<UserspaceDriverProvider>()
+    index = 0
+    while index < directories.Len() {
+        const folder = path.Join(directories.At(index), "singularity/drivers.d")
+        index += 1
+        const names = system.DirectoryNames(folder).Sorted()
+        var at = 0
+        while at < names.Len() {
+            const name = names.At(at)
+            at += 1
+            if !text.EndsWith(name, ".conf") || seen.Contains(name) continue
+            seen.Append(text.Copy(name))
+            const config = glib.NewKeyFile()
+            const loaded = config.LoadFromFile(path.Join(folder, name), 0) else { continue }
+            discard loaded
+            const fallback = texts.Slice(name, 0, text.ByteLen(name) - 5)
+            const id = calendarKey(config, driverProviderGroup(), "Id", fallback)
+            if calendarKey(config, driverProviderGroup(), "Hidden", "false") == "true" {
+                hidden.Append(id)
+                continue
+            }
+            if order.Contains(id) continue
+            const provider = readDriverProvider(config, id) else { continue }
+            providers.Set(id, provider)
+            order.Append(text.Copy(id))
+        }
+    }
+    if !order.Contains("fingerprint") {
+        order = order.WithAt(0, "fingerprint")
+        providers.Set("fingerprint", UserspaceDriverProvider {
+            Id = "fingerprint" Name = i18n.Tr("Fingerprint Reader")
+            Icon = "auth-fingerprint-symbolic" Service = "dev.sinty.FingerprintDriver1"
+            Detect = "fingerprint" SetupPage = "users"
+            Vendors = texts.NewList() Keywords = texts.NewList()
+        })
+    }
+    var available = col.NewVec<UserspaceDriverProvider>()
+    index = 0
+    while index < order.Len() {
+        const id = order.At(index)
+        index += 1
+        if hidden.Contains(id) continue
+        const provider = match col.Get(providers, id) {
+            Some(found): found
+            None: { continue }
+        }
+        available.Push(provider)
+    }
+    available
+}

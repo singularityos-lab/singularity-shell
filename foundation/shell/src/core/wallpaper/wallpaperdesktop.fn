@@ -1,0 +1,357 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.path
+import std.parse
+import std.text
+import texts
+
+fn desktopMonitorsCode() u64 { 70 }
+fn desktopWallpaperSettingsCode() u64 { 71 }
+
+fn ConnectDesktopWallpaperChanged($handler fn() void) i32 {
+    const app = desktopApplicationPointer()
+    if isNull(app) return 0
+    sinty.ConnectObjectEvent(app, "desktop-wallpaper-changed", $handler)
+}
+
+fn DisconnectDesktopWallpaperChanged(id i32) void {
+    const app = desktopApplicationPointer()
+    if !isNull(app) {
+        sinty.DisconnectObjectEvent(app, "desktop-wallpaper-changed", id)
+    }
+}
+
+fn fallbackDesktopWallpaper() String {
+    const dirs = sinty.SystemDataDirs()
+    const sources = [
+        "backgrounds/singularity/singularity-cosmos.svg",
+        "backgrounds/singularity/default.png", "backgrounds/default.png",
+        "backgrounds/gnome/adwaita-l.jpg"
+    ]
+    for source in sources {
+        var index = 0
+        while index < dirs.Len() {
+            const candidate = path.Join(dirs.At(index), source)
+            index += 1
+            if glib.FileTest(candidate, glib.FileTestIsRegular()) return candidate
+        }
+    }
+    ""
+}
+
+fn wallpaperDesktopFile(value String) String {
+    if text.StartsWith(value, "file:") return sinty.PathFromUri(value)
+    if text.StartsWith(value, "/") return text.Copy(value)
+    ""
+}
+
+fn wallpaperDesktopLocation(settings gio.Settings) DynamicCoordinates {
+    const value = dockSettingsString(settings, "dynamic-wallpaper-coordinates",
+        "")
+    const normalized = texts.Split(value, 44)
+    if normalized.Len() == 2 {
+        const lat = parse.F64(texts.Trim(normalized.At(0)))
+        const lon = parse.F64(texts.Trim(normalized.At(1)))
+        match lat {
+            Ok(latitude): {
+                match lon {
+                    Ok(longitude): {
+                        if latitude >= -90.0 && latitude <= 90.0 &&
+                            longitude >= -180.0 && longitude <= 180.0 {
+                            return DynamicCoordinates {
+                                present = true latitude = latitude
+                                longitude = longitude
+                            }
+                        }
+                    }
+                    Err(problem): { discard problem }
+                }
+            }
+            Err(problem): { discard problem }
+        }
+    }
+    DynamicCoordinates { present = false latitude = 0.0 longitude = 0.0 }
+}
+
+struct DynamicCoordinates {
+    present bool
+    latitude f64
+    longitude f64
+}
+
+struct DesktopWallpaper {
+    Window sit.Window
+    background sit.Picture
+    blend sit.Picture
+    attribution sit.Label
+    connector String
+    from String
+    to String
+
+    fn Set(&self, value DynamicWallpaperState, credit String) void {
+        if self.from != value.From {
+            self.background.SetFilename(value.From)
+            self.from = text.Copy(value.From)
+        }
+        if value.IsBlend() {
+            if self.to != value.To {
+                self.blend.SetFilename(value.To)
+                self.to = text.Copy(value.To)
+            }
+            self.blend.SetOpacity(value.Progress)
+            self.blend.SetVisible(true)
+        } else {
+            self.blend.SetVisible(false)
+        }
+        self.attribution.SetText(credit)
+        self.attribution.SetVisible(credit != "")
+    }
+}
+
+fn buildDesktopWallpaper(
+    app sit.Application, monitor display.Monitor
+) DesktopWallpaper {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-background")
+    sit.LayerSetLayer(window, .Background)
+    sit.LayerSetMonitor(window, monitor)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    styleDesktopWindow(window, "background-window")
+
+    const root = sit.NewOverlay()
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Cover)
+    picture.SetCanShrink(true)
+    root.SetChild(picture)
+    const blend = sit.NewPicture()
+    blend.SetContentFit(.Cover)
+    blend.SetCanShrink(true)
+    blend.SetHalign(.Fill)
+    blend.SetValign(.Fill)
+    blend.SetVisible(false)
+    root.AddOverlay(blend)
+
+    const credit = sit.NewLabel("")
+    credit.AddCssClass("wallpaper-attribution")
+    credit.SetHalign(.End)
+    credit.SetValign(.End)
+    credit.SetMarginEnd(18)
+    credit.SetMarginBottom(18)
+    root.AddOverlay(credit)
+    window.SetChild(root)
+    window.Present()
+    DesktopWallpaper {
+        Window = window background = picture blend = blend
+        attribution = credit connector = monitor.GetConnector() from = "" to = ""
+    }
+}
+
+struct DesktopWallpapers {
+    surfaces col.Vec<DesktopWallpaper>
+    watched Option<display.Display>
+    handler u64
+    loaded Option<DynamicWallpaper>
+    manifest String
+    shown String
+    lastTick i64
+    tickSeconds i64
+    current DynamicWallpaperState
+    credit String
+
+    fn MainSurface(self) *void {
+        if self.surfaces.Len() == 0 return null<*void>()
+        var pointer = null<*void>()
+        self.surfaces.Visit(0, fn(surface DesktopWallpaper) void
+            capture(&pointer) {
+                pointer = surface.Window.Pointer()
+            }
+        )
+        pointer
+    }
+
+    fn Stop(&self) void {
+        self.closeSurfaces()
+        match self.watched {
+            Some(current): {
+                display.DisconnectMonitorsChanged(current, self.handler)
+            }
+            None: {}
+        }
+    }
+
+    fn closeSurfaces(&self) void {
+        while self.surfaces.Len() > 0 {
+            match self.surfaces.Pop() {
+                Some(surface): surface.Window.Destroy()
+                None: { break }
+            }
+        }
+    }
+
+    fn WatchMonitors(&self, app sit.Application) void {
+        self.closeSurfaces()
+        match self.watched {
+            Some(current): {
+                const count = display.DisplayMonitorCount(current)
+                var index u32 = 0
+                while index < count {
+                    match display.DisplayMonitorAt(current, index) {
+                        Some(output): {
+                            var surface = buildDesktopWallpaper(app, output)
+                            surface.Set(self.current, self.credit)
+                            self.surfaces.Push($surface)
+                        }
+                        None: {}
+                    }
+                    index += 1
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn Invalidate(&self) void { self.lastTick = -1 }
+
+    fn Refresh(&self, settings gio.Settings) void {
+        const tick = glib.GetMonotonicTime() / 1000000 / self.tickSeconds
+        if tick == self.lastTick return
+        self.lastTick = tick
+        rememberDynamicPicture(settings, desktopApplicationPointer())
+        const picture = wallpaperDesktopFile(settings.GetString(
+                "background-picture-uri"))
+        var path = wallpaperDesktopFile(dockSettingsString(settings,
+                "background-dynamic-uri", ""))
+        if path == "" && IsDynamicPath(picture) { path = text.Copy(picture) }
+        if path != self.manifest {
+            self.manifest = text.Copy(path)
+            self.loaded = .None
+            if path != "" {
+                match LoadDynamicWallpaper(path) {
+                    Ok(manifest): { self.loaded = .Some(manifest) }
+                    Err(problem): { warning("Wallpaper: " + problem) }
+                }
+            }
+        }
+        const next = self.evaluate(settings, picture, dynamicWallpaperNow())
+        const surface = self.MainSurface()
+        if !isNull(surface) {
+            match self.loaded {
+                Some(manifest): {
+                    discard manifest
+                    publishDynamicWallFrame(sit.WidgetFrom(surface, false),
+                        settings, next)
+                }
+                None: {
+                    const app = desktopApplicationPointer()
+                    if !isNull(app) {
+                        sinty.ForgetObjectData(app, "dynamic-wallpaper-render")
+                    }
+                }
+            }
+        }
+        const credit = wallpaperCredit(next.SingleImage(), settings)
+        if next.Key() == self.shown && credit == self.credit return
+        self.shown = next.Key()
+        self.current = next
+        self.credit = credit
+        var index = 0
+        while index < self.surfaces.Len() {
+            var surface = self.surfaces.Take(index)
+            surface.Set(self.current, self.credit)
+            self.surfaces.Put(index, $surface)
+            index += 1
+        }
+        const app = desktopApplicationPointer()
+        if !isNull(app) { sinty.EmitObjectEvent(app, "desktop-wallpaper-changed") }
+    }
+
+    fn evaluate(
+        self, settings gio.Settings, picture String, now i64
+    ) DynamicWallpaperState {
+        match self.loaded {
+            Some(manifest): {
+                const location = dynamicLocation(settings)
+                const dark = desktopEffectiveTheme(settings) != "light"
+                const forecast = manifest.Evaluate(now, dark, true,
+                    location.latitude, location.longitude).Quantized(12)
+                if forecast.From != "" { return forecast }
+                const preview = manifest.PreviewImage(dark)
+                if preview != "" { return NewDynamicState(preview, preview, 0.0, -1) }
+            }
+            None: {}
+        }
+        if picture != "" && !IsDynamicPath(picture) &&
+            glib.FileTest(picture, glib.FileTestIsRegular()) {
+            return NewDynamicState(picture, picture, 0.0, -1)
+        }
+        const fallback = fallbackDesktopWallpaper()
+        NewDynamicState(fallback, fallback, 0.0, -1)
+    }
+}
+
+fn wallpaperCredit(file String, settings gio.Settings) String {
+    const sidecar = ReadWallpaperAttribution(file)
+    var title = dockSettingsString(settings, "background-attribution-title", "")
+    var author = dockSettingsString(settings, "background-attribution-author", "")
+    if sidecar.Valid {
+        title = text.Copy(sidecar.Title)
+        author = text.Copy(sidecar.Author)
+    }
+    if title == "" { return author }
+    if author == "" { return title }
+    title + " / " + author
+}
+
+fn StartDesktopWallpapers(
+    app sit.Application, settings gio.Settings, emitter sinty.Emitter
+) DesktopWallpapers {
+    const current = display.DisplayGetDefault()
+    var handler u64 = 0
+    match current {
+        Some(found): {
+            handler = display.ConnectMonitorsChanged(found,
+                fn(position u32, removed u32, added u32) void capture(emitter) {
+                    discard position
+                    discard removed
+                    discard added
+                    emitter.Emit(desktopMonitorsCode())
+                }
+            )
+        }
+        None: {}
+    }
+    const keys = ["background-picture-uri", "background-dynamic-uri",
+        "dynamic-wallpaper-coordinates", "theme-mode", "theme-adaptive",
+        "background-attribution-title", "background-attribution-author"]
+    for key in keys {
+        if gio.SettingsHasKey(settings, key) {
+            discard gobject.ConnectNotice(
+                settings.Pointer(), "changed::" + key,
+                emitter.Handler(desktopWallpaperSettingsCode())
+            )
+        }
+    }
+    var wallpapers = DesktopWallpapers {
+        surfaces = col.NewVec<DesktopWallpaper>()
+        watched = current handler = handler loaded = .None manifest = ""
+        shown = "" lastTick = -1 tickSeconds = dynamicWallpaperTickSeconds()
+        current = NewDynamicState("", "", 0.0, -1)
+        credit = ""
+    }
+    wallpapers.WatchMonitors(app)
+    wallpapers.Refresh(settings)
+    wallpapers
+}

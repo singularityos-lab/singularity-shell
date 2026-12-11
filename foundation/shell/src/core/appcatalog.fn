@@ -1,0 +1,261 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.path
+import std.text
+import texts
+
+extern c fn installedNativeApps() *void as g_app_info_get_all
+
+extern c fn unlinkNativeApp(
+    list *void,
+    entry *void
+) *void as g_list_delete_link
+
+extern c fn nativeDesktopAppType() usize as g_desktop_app_info_get_type
+
+struct appCatalogIndex implements col.Cloner<appCatalogIndex> {
+    index i32
+
+    // Returns the same catalog position.
+    fn Clone(self) appCatalogIndex {
+        appCatalogIndex { index = self.index }
+    }
+}
+
+struct appCatalogEntry implements col.Cloner<appCatalogEntry> {
+    info gio.AppInfo
+    name String
+    windowClass String
+    steam String
+
+    // Returns a retained application and a copy of its catalog keys.
+    fn Clone(self) appCatalogEntry {
+        appCatalogEntry {
+            info = gio.AppInfoFrom(self.info.Pointer(), false)
+            name = text.Copy(self.name)
+            windowClass = text.Copy(self.windowClass)
+            steam = text.Copy(self.steam)
+        }
+    }
+}
+
+fn appInfoIsDesktop(info gio.AppInfo) bool {
+    // SAFETY: the app wrapper holds a live GObject.
+    unsafe {
+        return gobject.InstanceIsA(info.Pointer(), nativeDesktopAppType())
+    }
+}
+
+fn desktopSteamNumber(info gio.AppInfo, windowClass String) String {
+    const fromClass = SteamGameNumber(windowClass)
+    if fromClass != "" return text.Copy(fromClass)
+    const fromExec = SteamGameNumber(gio.DesktopAppInfoGetString(info, "Exec"))
+    if fromExec != "" return text.Copy(fromExec)
+    const fromId = SteamGameNumber(info.GetId())
+    if fromId != "" return text.Copy(fromId)
+    SteamGameNumber(gio.DesktopAppInfoGetFilename(info))
+}
+
+fn catalogEntry($info gio.AppInfo, $name String) appCatalogEntry {
+    var windowClass = ""
+    var steam = ""
+    if appInfoIsDesktop(info) {
+        windowClass = gio.DesktopAppInfoGetString(info, "StartupWMClass")
+        const game = desktopSteamNumber(info, windowClass)
+        if game != "" {
+            steam = "steam_app_" + game
+        }
+    }
+    appCatalogEntry {
+        info = $info
+        name = $name
+        windowClass = windowClass
+        steam = steam
+    }
+}
+
+fn desktopIdFallback(id String, wanted String) bool {
+    const filename = wanted + ".desktop"
+    if id == wanted || id == filename || text.EndsWith(id, "." + filename) {
+        return true
+    }
+    if text.Contains(wanted, "-") {
+        const dotted = texts.Replace(wanted, "-", ".") + ".desktop"
+        if id == dotted || text.EndsWith(id, "." + dotted) return true
+    }
+    text.ByteLen(wanted) > 2 &&
+        (text.StartsWith(id, wanted + ".") ||
+        text.Contains(id, "." + wanted + "."))
+}
+
+fn desktopAppStem(id String) String {
+    const parts = texts.Split(normalizedDesktopId(id), 46)
+    if parts.Len() == 0 return ""
+    parts.At(parts.Len() - 1)
+}
+
+// The installed applications and their window identity aliases.
+struct DesktopAppCatalog {
+    entries col.Vec<appCatalogEntry>
+    byId col.Map<appCatalogIndex>
+    bySteam col.Map<appCatalogIndex>
+
+    // Counts the applications in scan order.
+    fn Len(self) i32 {
+        self.entries.Len()
+    }
+
+    // Returns an application by scan position.
+    fn At(self, position i32) Option<gio.AppInfo> {
+        if position < 0 || position >= self.entries.Len() return .None
+        const entry = col.At(self.entries, position)
+        .Some(gio.AppInfoFrom(entry.info.Pointer(), false))
+    }
+
+    fn exact(self, id String) Option<gio.AppInfo> {
+        match col.Get(self.byId, id) {
+            Some(position): self.At(position.index)
+            None: .None
+        }
+    }
+
+    // Finds a desktop entry, including spelling and desktop-file aliases.
+    fn Lookup(self, id String) Option<gio.AppInfo> {
+        if texts.Trim(id) == "" return .None
+        match self.exact(id) {
+            Some(found): { return .Some($found) }
+            None: {}
+        }
+        if !text.EndsWith(id, ".desktop") {
+            match self.exact(id + ".desktop") {
+                Some(found): { return .Some($found) }
+                None: {}
+            }
+        }
+        const wanted = texts.Lower(id)
+        var index = 0
+        while index < self.Len() {
+            const entry = col.At(self.entries, index)
+            if desktopIdFallback(texts.Lower(entry.name), wanted) {
+                return .Some(gio.AppInfoFrom(entry.info.Pointer(), false))
+            }
+            index += 1
+        }
+        .None
+    }
+
+    // Resolves a compositor application ID to its installed launcher.
+    fn Resolve(self, id String) Option<gio.AppInfo> {
+        match self.Lookup(id) {
+            Some(found): { return .Some($found) }
+            None: {}
+        }
+        match self.Lookup(id + ".desktop") {
+            Some(found): { return .Some($found) }
+            None: {}
+        }
+        const lower = texts.Lower(id)
+        var index = 0
+        while index < self.Len() {
+            const entry = col.At(self.entries, index)
+            if entry.windowClass != "" &&
+                texts.Lower(entry.windowClass) == lower
+            {
+                return .Some(gio.AppInfoFrom(entry.info.Pointer(), false))
+            }
+            index += 1
+        }
+        const game = SteamWindowId(id)
+        if game != "" {
+            match col.Get(self.bySteam, game) {
+                Some(position): { return self.At(position.index) }
+                None: { return .None }
+            }
+        }
+        self.fuzzy(lower)
+    }
+
+    fn fuzzy(self, id String) Option<gio.AppInfo> {
+        var index = 0
+        var position = -1
+        var length u64 = 0
+        while index < self.Len() {
+            const entry = col.At(self.entries, index)
+            const lower = texts.Lower(entry.name)
+            if text.Contains(lower, id) || text.Contains(id, lower) {
+                return .Some(gio.AppInfoFrom(entry.info.Pointer(), false))
+            }
+            const stem = desktopAppStem(lower)
+            const size = text.ByteLen(stem)
+            if size >= 4 && size > length && text.StartsWith(id, stem) {
+                position = index
+                length = size
+            }
+            index += 1
+        }
+        self.At(position)
+    }
+
+    fn add(&self, $info gio.AppInfo, hidden fn(String) bool) void {
+        const name = info.GetId()
+        if name == "" || hidden(name) || self.byId.Has(name) return
+        const entry = catalogEntry($info, $name)
+        const position = appCatalogIndex { index = self.Len() }
+        self.byId.Set(entry.name, position)
+        if entry.steam != "" && !self.bySteam.Has(entry.steam) {
+            self.bySteam.Set(entry.steam, position)
+        }
+        self.entries.Push($entry)
+    }
+
+    fn scanDirectory(&self, base String, hidden fn(String) bool) void {
+        const root = path.Join(base, "applications")
+        const names = system.DirectoryNames(root)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if !text.EndsWith(name, ".desktop") || self.byId.Has(name) {
+                continue
+            }
+            const file = path.Join(root, name)
+            if !glib.FileTest(file, glib.FileTestIsRegular()) continue
+            match gio.DesktopAppInfoNewFromFilename(file) {
+                Some(info): self.add($info, hidden)
+                None: {}
+            }
+        }
+    }
+}
+
+// Scans GIO and the configured XDG paths, excluding entries hidden by policy.
+fn ScanDesktopApplications(hidden fn(String) bool) DesktopAppCatalog {
+    var apps = DesktopAppCatalog {
+        entries = col.NewVec<appCatalogEntry>()
+        byId = col.NewMap<appCatalogIndex>()
+        bySteam = col.NewMap<appCatalogIndex>()
+    }
+    // SAFETY: GList starts with data; GIO transfers full ownership.
+    unsafe {
+        var entry = installedNativeApps()
+        while !isNull(entry) {
+            const info = *pointerCast<**void>(entry)
+            entry = unlinkNativeApp(entry, entry)
+            apps.add(gio.AppInfoFrom(info, true), hidden)
+        }
+    }
+    apps.scanDirectory(glib.GetUserDataDir(), hidden)
+    const dirs = sinty.SystemDataDirs()
+    var index = 0
+    while index < dirs.Len() {
+        apps.scanDirectory(dirs.At(index), hidden)
+        index += 1
+    }
+    apps
+}

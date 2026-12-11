@@ -1,0 +1,326 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.fs
+import std.json as json
+import std.path
+import std.parse
+import std.text
+import texts
+
+fn desktopDisplayRestoreCode() u64 { 200 }
+
+fn savedDisplayFile() String {
+    path.Join(glib.GetUserConfigDir(), "singularity/displays.json")
+}
+
+fn displayXmlBool(value bool) String { if value { "yes" } else { "no" } }
+
+fn displayTransformName(value i32) String {
+    match Option.Some(value) {
+        Some(1): "90"
+        Some(2): "180"
+        Some(3): "270"
+        Some(4): "flipped"
+        Some(5): "flipped-90"
+        Some(6): "flipped-180"
+        Some(7): "flipped-270"
+        _: "normal"
+    }
+}
+
+struct SavedShellDisplay implements col.Cloner<SavedShellDisplay> {
+    name String
+    x i32
+    y i32
+    scale f64
+    transform i32
+    enabled bool
+    adaptive i32
+    mode ShellDisplayMode
+
+    fn Clone(self) SavedShellDisplay {
+        SavedShellDisplay { name = text.Copy(self.name) x = self.x y = self.y
+            scale = self.scale transform = self.transform enabled = self.enabled
+            adaptive = self.adaptive mode = self.mode }
+    }
+}
+
+fn displayCurrentLayout(manager DisplayManager, head String) SavedShellDisplay {
+    const owner = manager.carrier.Pointer()
+    var vrr = 2
+    const saved = sinty.ObjectText(owner, "display-adaptive-sync." + head)
+    if saved == "0" { vrr = 0 }
+    if saved == "1" { vrr = 1 }
+    const mode = match manager.CurrentMode(head) {
+        Some(found): found
+        None: {
+            match manager.PreferredMode(head) {
+                Some(found): found
+                None: ShellDisplayMode { Width = 0 Height = 0 Refresh = 0 }
+            }
+        }
+    }
+    SavedShellDisplay { name = manager.Connector(head)
+        x = shellHeadInteger(owner, "display-x", head)
+        y = shellHeadInteger(owner, "display-y", head)
+        scale = shellHeadScale(owner, head) transform = manager.Transform(head)
+        enabled = manager.Enabled(head) adaptive = vrr mode = mode }
+}
+
+fn displayWriteInt(&out sjson.Writer, name String, value i32) void {
+    out.SetMemberName(name)
+    out.AddIntValue(i64.From(value))
+}
+
+fn displayWriteJson(&out sjson.Writer, config SavedShellDisplay) void {
+    out.BeginObject()
+    out.SetMemberName("name")
+    out.AddStringValue(config.name)
+    displayWriteInt(&out, "x", config.x)
+    displayWriteInt(&out, "y", config.y)
+    out.SetMemberName("scale")
+    out.AddDoubleValue(config.scale)
+    displayWriteInt(&out, "transform", config.transform)
+    out.SetMemberName("enabled")
+    out.AddBooleanValue(config.enabled)
+    if config.adaptive != 2 {
+        out.SetMemberName("vrr_enabled")
+        out.AddBooleanValue(config.adaptive == 1)
+    }
+    if config.mode.Width != 0 && config.mode.Height != 0 {
+        displayWriteInt(&out, "mode_w", config.mode.Width)
+        displayWriteInt(&out, "mode_h", config.mode.Height)
+        displayWriteInt(&out, "mode_r", config.mode.Refresh)
+    }
+    out.EndObject()
+}
+
+fn shellDisplayXml(config SavedShellDisplay, color String) String {
+    var profile = "  <output name=\"" + glib.MarkupEscapeText(config.name, -1) + "\">\n"
+    if config.mode.Width != 0 && config.mode.Height != 0 {
+        profile += "    <mode width=\"" + format.I32(config.mode.Width) +
+            "\" height=\"" + format.I32(config.mode.Height) +
+            "\" refresh=\"" + format.I32(config.mode.Refresh) + "\"/>\n"
+    }
+    profile += "    <position x=\"" + format.I32(config.x) + "\" y=\"" +
+        format.I32(config.y) + "\"/>\n    <scale>" + format.F64(config.scale) + "</scale>\n"
+    profile += "    <transform>" + displayTransformName(config.transform) + "</transform>\n"
+    profile += "    <enabled>" + displayXmlBool(config.enabled) + "</enabled>\n"
+    if config.adaptive != 2 {
+        profile += "    <adaptiveSync>" + displayXmlBool(config.adaptive == 1) + "</adaptiveSync>\n"
+    }
+    profile + color + "  </output>\n"
+}
+
+fn writeShellDisplayOutput(manager DisplayManager, settings gio.Settings) bool {
+    const heads = manager.Heads()
+    if heads.Len() == 0 return false
+    var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<outputs>\n"
+    var index = 0
+    while index < heads.Len() {
+        const id = heads.At(index)
+        index += 1
+        const appearance = shellColorXml(settings, manager.ColorKey(id))
+        const config = displayCurrentLayout(manager, id)
+        if config.name != "" { xml += shellDisplayXml(config, appearance) }
+    }
+    LabwcBackend.New().WriteConfig("output.xml", xml + "</outputs>\n")
+}
+
+fn loadDisplayBool(&fields json.Object, key String, fallback bool) bool {
+    const raw = match fields.Take(key) {
+        Some(found): found
+        None: { return fallback }
+    }
+    sjson.BoolOf(raw)
+}
+
+fn loadDisplayFloat(&fields json.Object, key String, fallback f64) f64 {
+    const raw = match fields.Take(key) {
+        Some(found): found
+        None: { return fallback }
+    }
+    match raw {
+        Number(value): {
+            const found = parse.F64(value) else { return fallback }
+            found
+        }
+        _: fallback
+    }
+}
+
+fn loadDisplayInt(&fields json.Object, key String, fallback i32) i32 {
+    const value = match historyMemberInt(&fields, key) {
+        Some(found): found
+        None: { return fallback }
+    }
+    const narrowed = i32.From(value) else { return fallback }
+    narrowed
+}
+
+fn restoreShellDisplayRow(&fields json.Object, &config SavedShellDisplay, liveModes texts.List) void {
+    config.x = loadDisplayInt(&fields, "x", config.x)
+    config.y = loadDisplayInt(&fields, "y", config.y)
+    config.scale = numeric.Clamp(loadDisplayFloat(&fields, "scale", config.scale), 0.5, 4.0)
+    config.transform = numeric.ClampInt(loadDisplayInt(&fields, "transform", config.transform), 0, 7)
+    config.enabled = loadDisplayBool(&fields, "enabled", config.enabled)
+    match fields.Take("vrr_enabled") {
+        Some(value): {
+            config.adaptive = 0
+            if sjson.BoolOf(value) { config.adaptive = 1 }
+        }
+        None: {}
+    }
+    const width = loadDisplayInt(&fields, "mode_w", config.mode.Width)
+    const height = loadDisplayInt(&fields, "mode_h", config.mode.Height)
+    const rate = loadDisplayInt(&fields, "mode_r", config.mode.Refresh)
+    if liveModes.Contains(displayModeId(width, height, rate)) {
+        config.mode = ShellDisplayMode { Width = width Height = height Refresh = rate }
+    }
+}
+
+fn restoreMonitorRows($data json.Value) Option<own json.Array> {
+    match data {
+        Array(rows): .Some($rows)
+        Object(fields): {
+            var object = fields
+            match object.Take("monitors") {
+                Some(Array(rows)): .Some($rows)
+                _: .None
+            }
+        }
+        _: .None
+    }
+}
+
+fn submitSavedDisplay(serial u32, heads texts.List, configs col.Vec<SavedShellDisplay>) void {
+    if heads.Len() != configs.Len() || heads.Len() == 0 return
+    var index = 0
+    var any = false
+    while index < configs.Len() {
+        if col.At(configs, index).enabled { any = true break }
+        index += 1
+    }
+    if !any return
+    // SAFETY: the serial and handles belong to the same compositor snapshot.
+    unsafe { beginShellOutputConfig(serial) }
+    index = 0
+    while index < heads.Len() {
+        const head = heads.At(index)
+        const state = col.At(configs, index)
+        index += 1
+        var enabled = 0
+        if state.enabled { enabled = 1 }
+        // SAFETY: each head is borrowed for this transaction only.
+        unsafe {
+            setShellOutputConfig(nativeWindowHandle(head), enabled, state.x, state.y,
+                state.scale, state.transform, state.mode.Width, state.mode.Height,
+                state.mode.Refresh, state.adaptive)
+        }
+    }
+    // SAFETY: submits the complete transaction.
+    unsafe { finishShellOutputConfig() }
+}
+
+methods DisplayManager {
+    fn SaveConfiguration(self, settings gio.Settings) void {
+        const heads = self.Heads()
+        if heads.Len() == 0 return
+        var out = sjson.NewWriter(true)
+        out.BeginObject()
+        out.SetMemberName("shell_monitor")
+        out.AddStringValue(dockSettingsString(settings, "shell-monitor", ""))
+        out.SetMemberName("monitors")
+        out.BeginArray()
+        var at = 0
+        while at < heads.Len() {
+            const row = displayCurrentLayout(self, heads.At(at))
+            at += 1
+            if row.name != "" { displayWriteJson(&out, row) }
+        }
+        out.EndArray()
+        out.EndObject()
+        const file = savedDisplayFile()
+        if glib.MkdirWithParents(path.Parent(file), 448) != 0 return
+        fs.WriteTextAtomic(file, out.Text() + "\n", 1048576) else { return }
+        discard writeShellDisplayOutput(self, settings)
+    }
+
+    fn RestoreConfiguration(self) void {
+        const heads = self.Heads()
+        const owner = self.carrier.Pointer()
+        var names = texts.NewList()
+        var index = 0
+        while index < heads.Len() {
+            const name = self.Connector(heads.At(index))
+            index += 1
+            if name == "" return
+            names.Append(name)
+        }
+        const topology = texts.Join(names.Sorted(), "\n")
+        if topology == "" {
+            sinty.SetObjectText(owner, "display-topology-loaded", "")
+            return
+        }
+        if topology == sinty.ObjectText(owner, "display-topology-loaded") return
+        sinty.SetObjectText(owner, "display-topology-loaded", topology)
+        const content = fs.ReadTextSync(savedDisplayFile(), 1048576) else { return }
+        const root = json.Parse(content) else { return }
+        const rowsValue = match restoreMonitorRows($root) {
+            Some(found): found
+            None: { return }
+        }
+        var rows = $rowsValue
+        var configs = col.NewVec<SavedShellDisplay>()
+        var positions = col.NewMap<SavedShellDisplay>()
+        index = 0
+        while index < heads.Len() {
+            const id = heads.At(index)
+            index += 1
+            const current = displayCurrentLayout(self, id)
+            positions.Set(current.name, current)
+        }
+        while true {
+            const next = rows.PopFront() else { break }
+            match next {
+                Object(values): {
+                    var item = values
+                    const name = historyMemberText(&item, "name", "")
+                    const currentValue = match col.Get(positions, name) {
+                        Some(found): found
+                        None: { continue }
+                    }
+                    var current = $currentValue
+                    var head = ""
+                    var at = 0
+                    while at < heads.Len() {
+                        const id = heads.At(at)
+                        at += 1
+                        if self.Connector(id) == name { head = id break }
+                    }
+                    restoreShellDisplayRow(&item, &current, self.Modes(head))
+                    positions.Set(name, current)
+                }
+                _: {}
+            }
+        }
+        index = 0
+        while index < heads.Len() {
+            const id = heads.At(index)
+            index += 1
+            const config = match col.Get(positions, self.Connector(id)) {
+                Some(found): found
+                None: { return }
+            }
+            configs.Push(config)
+        }
+        submitSavedDisplay(self.Serial(), heads, configs)
+    }
+}

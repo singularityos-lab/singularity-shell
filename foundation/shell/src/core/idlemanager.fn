@@ -1,0 +1,457 @@
+package shell
+
+import sinty
+import sinty.numeric as numeric
+import sit
+import sit.cairo
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import std.parse
+import texts
+
+fn desktopIdleEventCode() u64 { 57 }
+fn desktopIdleSettingsCode() u64 { 58 }
+fn desktopBatteryCode() u64 { 59 }
+fn desktopIdleProbeCode() u64 { 60 }
+
+fn queryDesktopBattery(bus sinty.Bus, emitter sinty.Emitter) void {
+    bus.CallWith(
+        "org.freedesktop.UPower", "/org/freedesktop/UPower",
+        "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText("org.freedesktop.UPower"),
+            sinty.VariantText("OnBattery")),
+        1, 1500, fn(reply Option<sinty.Variant>, problem String) void
+        capture(emitter) {
+            discard problem
+            match reply {
+                Some(found): {
+                    if !found.Is("(v)") return
+                    const mode = found.At(0).Unboxed()
+                    if !mode.Is("b") return
+                    var power = "ac"
+                    if mode.Bool() { power = "battery" }
+                    desktopTextEvent(emitter, desktopBatteryCode(), power)
+                }
+                None: {}
+            }
+        }
+    )
+}
+
+fn desktopIdleHint(idle bool) void {
+    // SAFETY: logind stores its carrier on the desktop thread.
+    unsafe { if logindLockState == 0 return }
+    const path = sinty.ObjectText(logindLockObject(), "session-path")
+    if path == "" return
+    match sinty.SystemBus() {
+        Some(bus): bus.CallWith(
+            loginBus(), path, loginSessionInterface(), "SetIdleHint",
+            sinty.VariantTuple1(sinty.VariantBool(idle)), 0, 2000,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            }
+        )
+        None: {}
+    }
+}
+
+fn desktopIdleSuspend() void {
+    match sinty.SystemBus() {
+        Some(bus): bus.CallWith(
+            loginBus(), loginManagerPath(), loginManagerInterface(), "Suspend",
+            sinty.VariantTuple1(sinty.VariantBool(false)), 1, 10000,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                if problem != "" { warning("Idle suspend: " + problem) }
+            }
+        )
+        None: {}
+    }
+}
+
+fn desktopDimWindow(app sit.Application, monitor display.Monitor) sit.Window {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-idle-dim")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetMonitor(window, monitor)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    window.AddCssClass("idle-dim")
+    window.SetCanTarget(false)
+    window.SetOpacity(0.55)
+    const pointer = window.Pointer()
+    discard gobject.ConnectBareAfter(pointer, "map",
+        fn() void capture(pointer) {
+            const native = sit.NativeFrom(pointer, false)
+            match native.GetSurface() {
+                Some(surface): surface.SetInputRegion(cairo.NewRegion())
+                None: {}
+            }
+        }
+    )
+    window.Present()
+    window
+}
+
+fn desktopPrivacyLockDelay() i32 {
+    const schema = "dev.sinty.lockscreen"
+    var requested = 0
+    if gio.SchemaHasKey(schema, "lock-enabled") &&
+        gio.SchemaHasKey(schema, "idle-delay") {
+        const settings = gio.NewSettings(schema)
+        if settings.GetBoolean("lock-enabled") {
+            requested = settings.GetInt("idle-delay")
+        }
+    }
+    var path = "/var/lib/sinty-it/policy.json"
+    match environmentValue("SINTY_POLICY_FILE") {
+        Some(value): {
+            if value != "" { path = value }
+        }
+        None: {}
+    }
+    const enforced = parse.I32(desktopPolicyField(path, "screen.lock-after"))
+    else { return requested }
+    if enforced <= 0 return requested
+    if requested <= 0 return enforced
+    numeric.MinInt(requested, enforced)
+}
+
+struct DesktopIdle {
+    inhibitors Option<IdleInhibitors>
+    system Option<sinty.Bus>
+    powerChange u32
+    settings gio.Settings
+    lockSettings Option<gio.Settings>
+    handler IdleHandler
+    windows own collections.List<sit.Window>
+    consumed texts.List
+    probe i32
+    probeTimer u32
+    idleStart i64
+    activityIdle bool
+    breakIdle bool
+    power bool
+    available bool
+    blanked bool
+    dimmed bool
+    inhibited bool
+
+    fn ShouldBlock(self, flags u32) bool {
+        match self.inhibitors {
+            Some(active): active.Inhibited(flags)
+            None: false
+        }
+    }
+
+    fn setIdleStart(&self, stamp i64) void {
+        self.idleStart = stamp
+        match self.inhibitors {
+            Some(active): sinty.SetObjectNumber(active.state.Pointer(),
+                "idle-time", f64.From(stamp))
+            None: {}
+        }
+    }
+
+    fn Blank(&self, value bool) void {
+        if self.blanked == value || !OutputPowerSupported() return
+        OutputPowerSetOn(!value)
+        self.blanked = value
+        if !value { self.Undim() }
+        desktopIdleHint(value)
+        match self.inhibitors {
+            Some(active): active.ScreenChanged(value)
+            None: {}
+        }
+    }
+
+    fn Dim(&self, app sit.Application) void {
+        if self.dimmed return
+        match display.DisplayGetDefault() {
+            Some(current): {
+                const count = display.DisplayMonitorCount(current)
+                var index u32 = 0
+                while index < count {
+                    match display.DisplayMonitorAt(current, index) {
+                        Some(monitor): {
+                            self.windows.PushFront(desktopDimWindow(app, monitor))
+                        }
+                        None: {}
+                    }
+                    index += 1
+                }
+                self.dimmed = true
+            }
+            None: {}
+        }
+    }
+
+    fn Undim(&self) void {
+        while !self.windows.IsEmpty() {
+            match self.windows.PopFront() {
+                Some(window): window.Destroy()
+                None: { break }
+            }
+        }
+        self.dimmed = false
+    }
+
+    fn Rearm(&self) void {
+        if !self.available return
+        self.Wake()
+        const power = if self.power { "battery" } else { "ac" }
+        const blank = tilingSetting(self.settings, "screen-blank-" + power, 0)
+        const suspend = tilingSetting(self.settings, "suspend-idle-" + power, 0)
+        var dim = 0
+        if blank > 0 && notificationSettingBool(self.settings, "idle-dim-screen",
+            false) { dim = numeric.MaxInt(1, blank - numeric.MinInt(30, blank / 2)) }
+        const timeouts = [dim, blank, desktopPrivacyLockDelay(), suspend]
+        var shortest = 0
+        self.probe = 0
+        var id = 1
+        while id <= 7 {
+            IdleUnwatch(id)
+            id += 1
+        }
+        id = 1
+        for seconds in timeouts {
+            if seconds > 0 {
+                match u32.From(i64.From(seconds) * 1000) {
+                    Ok(interval): { IdleWatch(id, interval, false, self.handler) }
+                    Err(problem): { discard problem }
+                }
+                if shortest == 0 || seconds < shortest {
+                    shortest = seconds
+                    self.probe = id
+                }
+            }
+            id += 1
+        }
+        const input = IdleInputOnlySupported()
+        IdleWatch(6, 60000, input, self.handler)
+        IdleWatch(7, 300000, input, self.handler)
+        if shortest > 0 && input {
+            const interval = u32.From(i64.From(shortest) * 1000)
+            else { return }
+            IdleWatch(5, interval, true, self.handler)
+        }
+    }
+
+    fn Wake(&self) void {
+        if self.probeTimer != 0 {
+            discard glib.SourceRemove(self.probeTimer)
+            self.probeTimer = 0
+        }
+        self.consumed = texts.NewList()
+        self.setIdleStart(0)
+        self.WindowInhibit(false)
+        self.Blank(false)
+        self.Undim()
+    }
+
+    fn WindowInhibit(self, active bool) void {
+        match self.inhibitors {
+            Some(found): {
+                const pointer = found.state.Pointer()
+                const previous = sinty.ObjectNumber(pointer,
+                    "window-inhibit", 0.0) != 0.0
+                if previous == active return
+                var bit = 0.0
+                if active { bit = 1.0 }
+                sinty.SetObjectNumber(pointer, "window-inhibit", bit)
+                found.bus.Emit(screenSaverPath(), idleInhibitorsInterface(),
+                    "Changed", sinty.VariantTuple0())
+            }
+            None: {}
+        }
+    }
+
+    fn EvaluateInhibitors(&self) void {
+        const next = self.ShouldBlock(8)
+        const previous = self.inhibited
+        self.inhibited = next
+        if !previous && next { self.Wake() }
+        if previous && !next { self.Rearm() }
+    }
+
+    fn Handle(
+        &self, code u64, event *void, app sit.Application, runtime sinty.Runtime
+    ) void {
+        if code == idleInhibitorsCode() {
+            self.EvaluateInhibitors()
+            return
+        }
+        if code == desktopIdleSettingsCode() {
+            self.Rearm()
+            return
+        }
+        if code == desktopIdleProbeCode() {
+            self.probeTimer = 0
+            self.WindowInhibit(!self.consumed.Contains(format.I32(self.probe)))
+            return
+        }
+        if isNull(event) return
+        const data = sinty.ObjectText(event, "value")
+        if code == desktopBatteryCode() {
+            const battery = data == "battery"
+            if self.power != battery {
+                self.power = battery
+                self.Rearm()
+            }
+            return
+        }
+        if code == idleControlCode() {
+            if data == "wake" { self.Wake() }
+            if data == "blank" { self.Blank(true) }
+            if data == "lock" { shortcutLockScreen() }
+            return
+        }
+        const fields = texts.Split(data, 32)
+        const index = parse.I32(fields.At(0)) else { return }
+        const idle = fields.At(1) == "1"
+        if index == 6 {
+            self.activityIdle = idle
+            return
+        }
+        if index == 7 {
+            self.breakIdle = idle
+            return
+        }
+        if !idle {
+            self.Wake()
+            return
+        }
+        if self.idleStart == 0 { self.setIdleStart(glib.GetMonotonicTime()) }
+        if index == 5 {
+            if self.probeTimer != 0 { discard glib.SourceRemove(self.probeTimer) }
+            self.probeTimer = runtime.After(1000, desktopIdleProbeCode())
+            return
+        }
+        const key = format.I32(index)
+        if self.consumed.Contains(key) return
+        self.consumed.Append(key)
+        self.WindowInhibit(false)
+        var flags u32 = 8
+        if index == 4 { flags = 12 }
+        if self.ShouldBlock(flags) return
+        if index == 1 { self.Dim(app) }
+        if index == 2 { self.Blank(true) }
+        if index == 3 { shortcutLockScreen() }
+        if index == 4 { desktopIdleSuspend() }
+    }
+
+    fn Stop(&self) void {
+        self.Wake()
+        var id = 1
+        while id <= 7 {
+            IdleUnwatch(id)
+            id += 1
+        }
+        match self.system {
+            Some(bus): { bus.Unsubscribe(self.powerChange) }
+            None: {}
+        }
+        match self.inhibitors {
+            Some(found): found.Stop()
+            None: {}
+        }
+    }
+}
+
+fn idleInhibitors(emitter sinty.Emitter) Option<IdleInhibitors> {
+    match sinty.SessionBus() {
+        Some(bus): {
+            const found = NewIdleInhibitors(bus, emitter) else problem {
+                warning("Idle inhibitors: " + problem)
+                return .None
+            }
+            return .Some($found)
+        }
+        None: { return .None }
+    }
+}
+
+fn ConnectDesktopIdleSettings(settings gio.Settings, emitter sinty.Emitter) void {
+    const keys = ["screen-blank-battery", "screen-blank-ac", "idle-dim-screen",
+        "suspend-idle-battery", "suspend-idle-ac"]
+    for key in keys {
+        if gio.SettingsHasKey(settings, key) {
+            discard gobject.ConnectNotice(
+                settings.Pointer(), "changed::" + key,
+                emitter.Handler(desktopIdleSettingsCode())
+            )
+        }
+    }
+}
+
+fn desktopIdleLockSettings(emitter sinty.Emitter) Option<gio.Settings> {
+    const id = "dev.sinty.lockscreen"
+    if !gio.SchemaHasKey(id, "idle-delay") return .None
+    const settings = gio.NewSettings(id)
+    discard gobject.ConnectNotice(
+        settings.Pointer(), "changed",
+        emitter.Handler(desktopIdleSettingsCode())
+    )
+    .Some(settings)
+}
+
+fn StartDesktopIdle(
+    settings gio.Settings, emitter sinty.Emitter
+) DesktopIdle {
+    const handler = NewIdleHandler(fn(id i32, idle bool) void capture(emitter) {
+        var state = "0"
+        if idle { state = "1" }
+        desktopTextEvent(emitter, desktopIdleEventCode(), format.I32(id) + " " + state)
+    })
+    const system = sinty.SystemBus()
+    var subscription u32 = 0
+    match system {
+        Some(bus): {
+            subscription = bus.Subscribe(
+                "org.freedesktop.UPower", "org.freedesktop.DBus.Properties",
+                "PropertiesChanged", "/org/freedesktop/UPower",
+                "org.freedesktop.UPower",
+                fn(sender String, args sinty.Variant) void capture(bus, emitter) {
+                    discard sender
+                    discard args
+                    queryDesktopBattery(bus, emitter)
+                }
+            )
+            queryDesktopBattery(bus, emitter)
+        }
+        None: {}
+    }
+    match display.DisplayGetDefault() {
+        Some(current): {
+            const css = sit.NewCssProvider()
+            css.LoadFromString("window.idle-dim { background-color: black; }")
+            sit.StyleContextAddProviderForDisplay(current, css, 610)
+        }
+        None: {}
+    }
+    ConnectDesktopIdleSettings(settings, emitter)
+    var idle = DesktopIdle {
+        inhibitors = idleInhibitors(emitter)
+        system = system powerChange = subscription handler = handler
+        lockSettings = desktopIdleLockSettings(emitter)
+        settings = gio.SettingsFrom(settings.Pointer(), false)
+        windows = collections.NewList<sit.Window>()
+        consumed = texts.NewList() probe = 0 probeTimer = 0 idleStart = 0
+        activityIdle = false breakIdle = false
+        power = false available = IdleNotifyInit()
+        blanked = false dimmed = false inhibited = false
+    }
+    idle.Rearm()
+    idle
+}

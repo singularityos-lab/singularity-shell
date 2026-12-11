@@ -1,0 +1,340 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.path
+import std.text
+import texts
+
+fn fingerprintBusName() String { "net.reactivated.Fprint" }
+fn fingerprintManagerName() String { "net.reactivated.Fprint.Manager" }
+fn fingerprintDeviceName() String { "net.reactivated.Fprint.Device" }
+
+fn unsupportedFingerprintSensor() String {
+    const vendors = texts.Split("10a5 27c6 06cb 138a 04f3 1c7a 2808 298d 147e 08ff", 32)
+    const devices = system.DirectoryNames("/sys/bus/usb/devices").Sorted()
+    var index = 0
+    while index < devices.Len() {
+        const name = devices.At(index)
+        index += 1
+        const base = path.Join("/sys/bus/usb/devices", name)
+        const vendor = fs.ReadTextSync(path.Join(base, "idVendor"), 128) else { continue }
+        const code = texts.Trim(vendor)
+        if !vendors.Contains(code) continue
+        const product = fs.ReadTextSync(path.Join(base, "idProduct"), 128) else { continue }
+        const label = fs.ReadTextSync(path.Join(base, "product"), 512) else { continue }
+        const lower = glib.Utf8Strdown(label, -1)
+        if text.Contains(lower, "finger") || text.Contains(lower, "fpc") ||
+            text.Contains(lower, "sensor") || text.Contains(lower, "match") {
+            return code + ":" + texts.Trim(product)
+        }
+    }
+    ""
+}
+
+fn fingerprintProblem(problem String) String {
+    if text.Contains(problem, "PermissionDenied") {
+        return i18n.Tr("Adding a fingerprint requires authentication")
+    }
+    if text.Contains(problem, "NoSuchDevice") {
+        return i18n.Tr("The fingerprint reader was disconnected")
+    }
+    if text.Contains(problem, "AlreadyInUse") {
+        return i18n.Tr("Another app is using the fingerprint reader")
+    }
+    if problem != "" return text.Copy(problem)
+    i18n.Tr("Could not access the fingerprint reader")
+}
+
+fn fingerprintCall(state gio.Cancellable, method String, args sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { done(.None, fingerprintProblem("")) return }
+    }
+    const route = sinty.ObjectText(state.Pointer(), "fingerprint-path")
+    const owner = sinty.ObjectText(state.Pointer(), "fingerprint-owner")
+    if route == "" || owner == "" {
+        done(.None, fingerprintProblem(""))
+        return
+    }
+    bus.CallWith(owner, route, fingerprintDeviceName(), method, args, 2, 30000,
+        $done)
+}
+
+fn sendFingerprint(state gio.Cancellable, method String) void {
+    fingerprintCall(state, method, sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, error String) void {
+            discard reply
+            discard error
+        })
+}
+
+fn releaseFingerprint(state gio.Cancellable, stop bool) void {
+    const owner = state.Pointer()
+    sinty.SetObjectText(owner, "fingerprint-step", "")
+    if !sinty.ObjectHas(owner, "fingerprint-claimed") return
+    sinty.ForgetObjectData(owner, "fingerprint-claimed")
+    if stop { sendFingerprint(state, "EnrollStop") }
+    sendFingerprint(state, "Release")
+}
+
+fn finishFingerprint(state gio.Cancellable, success bool, message String) void {
+    releaseFingerprint(state, true)
+    var outcome = "error"
+    if success { outcome = "complete" }
+    sinty.SetObjectText(state.Pointer(), "fingerprint-result", outcome)
+    sinty.EmitObjectText(state.Pointer(), "fingerprint-finished", message)
+}
+
+fn fingerprintReport(state gio.Cancellable, event sinty.Variant) void {
+    const owner = state.Pointer()
+    if sinty.ObjectText(owner, "fingerprint-step") != "enroll" || !event.Is("(sb)") return
+    match Option.Some((event.At(0).Text()) + "") {
+        Some("enroll-stage-passed"): {
+            const stage = sinty.ObjectNumber(owner, "fingerprint-stage", 0.0) + 1.0
+            sinty.SetObjectNumber(owner, "fingerprint-stage", stage)
+            sinty.EmitObjectEvent(owner, "fingerprint-progress")
+        }
+        Some("enroll-retry-scan"): sinty.EmitObjectText(owner, "fingerprint-hint",
+            i18n.Tr("Unclear scan. Touch again."))
+        Some("enroll-swipe-too-short"): sinty.EmitObjectText(owner, "fingerprint-hint",
+            i18n.Tr("Swipe too short. Swipe again."))
+        Some("enroll-finger-not-centered"): sinty.EmitObjectText(owner, "fingerprint-hint",
+            i18n.Tr("Finger off center. Touch again."))
+        Some("enroll-remove-and-retry"): sinty.EmitObjectText(owner, "fingerprint-hint",
+            i18n.Tr("Lift and touch again."))
+        Some("enroll-completed"): finishFingerprint(state, true, i18n.Tr("Fingerprint added"))
+        Some("enroll-data-full"): finishFingerprint(state, false,
+            i18n.Tr("The sensor has no room for more fingerprints"))
+        Some("enroll-duplicate"): finishFingerprint(state, false,
+            i18n.Tr("This finger is already enrolled"))
+        Some("enroll-disconnected"): finishFingerprint(state, false,
+            i18n.Tr("The fingerprint reader was disconnected"))
+        _: {
+            if event.At(1).Bool() { finishFingerprint(state, false,
+                    i18n.Tr("Could not add the fingerprint")) }
+        }
+    }
+}
+
+fn fingerprintEnrollFinger(taken texts.List) String {
+    for name in ["right-index-finger", "left-index-finger", "right-thumb", "left-thumb",
+        "right-middle-finger", "left-middle-finger", "right-ring-finger",
+        "left-ring-finger", "right-little-finger", "left-little-finger"] {
+        if !taken.Contains(name) return text.Copy(name)
+    }
+    ""
+}
+
+fn fingerprintStartEnroll(state gio.Cancellable, finger String) void {
+    const owner = state.Pointer()
+    if sinty.ObjectText(owner, "fingerprint-step") != "claim" {
+        releaseFingerprint(state, false)
+        return
+    }
+    sinty.SetObjectText(owner, "fingerprint-step", "enroll")
+    sinty.SetObjectNumber(owner, "fingerprint-stage", 0.0)
+    sinty.EmitObjectEvent(owner, "fingerprint-started")
+    fingerprintCall(state, "EnrollStart", sinty.VariantTuple1(sinty.VariantText(finger)),
+        fn(reply Option<sinty.Variant>, problem String) void capture(state) {
+            if sinty.ObjectText(state.Pointer(), "fingerprint-step") != "enroll" return
+            match reply {
+                Some(result): {
+                    discard result
+                    sinty.EmitObjectText(state.Pointer(), "fingerprint-hint",
+                        i18n.Tr("Touch the fingerprint reader"))
+                }
+                None: finishFingerprint(state, false, fingerprintProblem(problem))
+            }
+        })
+}
+
+struct DesktopFingerprint {
+    state gio.Cancellable
+
+    fn Pointer(self) *void { self.state.Pointer() }
+
+    fn Probe(self, $ready fn(bool) void) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { ready(false) return }
+        }
+        const state = self.state
+        const owner = bus.NameOwner(fingerprintBusName())
+        var serviceHandle = fingerprintBusName()
+        if owner != "" { serviceHandle = owner }
+        bus.CallWith(serviceHandle, "/net/reactivated/Fprint/Manager",
+            fingerprintManagerName(), "GetDefaultDevice", sinty.VariantTuple0(), 0, 5000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(state, bus, $ready) {
+                discard problem
+                const row = reply else { ready(false) return }
+                if !row.Is("(o)") { ready(false) return }
+                const route = row.At(0).Text()
+                const current = bus.NameOwner(fingerprintBusName())
+                if route == "" || current == "" { ready(false) return }
+                const pointer = state.Pointer()
+                sinty.SetObjectText(pointer, "fingerprint-path", route)
+                sinty.SetObjectText(pointer, "fingerprint-owner", current)
+                ready(true)
+            })
+    }
+
+    fn Enrolled(self, $reply fn(texts.List) void) void {
+        fingerprintCall(self.state, "ListEnrolledFingers",
+            sinty.VariantTuple1(sinty.VariantText(glib.GetUserName())),
+            fn(response Option<sinty.Variant>, problem String) void capture($reply) {
+                discard problem
+                match response {
+                    Some(value): {
+                        if value.Is("(as)") { reply(value.At(0).Strings()) return }
+                    }
+                    None: {}
+                }
+                reply(texts.NewList())
+            })
+    }
+
+    fn Enroll(self) void {
+        const owner = self.state.Pointer()
+        if sinty.ObjectText(owner, "fingerprint-step") != "" || shellPromptLocked() return
+        sinty.SetObjectText(owner, "fingerprint-step", "list")
+        const state = self.state
+        self.Enrolled(fn(taken texts.List) void capture(state) {
+            const pointer = state.Pointer()
+            if sinty.ObjectText(pointer, "fingerprint-step") != "list" return
+            const finger = fingerprintEnrollFinger(taken)
+            if finger == "" {
+                finishFingerprint(state, false, i18n.Tr("All fingers are already enrolled"))
+                return
+            }
+            sinty.SetObjectText(pointer, "fingerprint-step", "claim")
+            fingerprintCall(state, "Claim",
+                sinty.VariantTuple1(sinty.VariantText(glib.GetUserName())),
+                fn(reply Option<sinty.Variant>, problem String) void capture(state, finger) {
+                    const pointer = state.Pointer()
+                    const operation = sinty.ObjectText(pointer, "fingerprint-step")
+                    const claimed = reply else {
+                        if operation == "claim" { finishFingerprint(state, false,
+                                fingerprintProblem(problem)) }
+                        else { sinty.SetObjectText(pointer, "fingerprint-step", "") }
+                        return
+                    }
+                    discard claimed
+                    sinty.SetObjectText(pointer, "fingerprint-claimed", "1")
+                    if operation != "claim" {
+                        releaseFingerprint(state, false)
+                        return
+                    }
+                    const bus = match sinty.SystemBus() {
+                        Some(found): found
+                        None: {
+                            finishFingerprint(state, false, fingerprintProblem(""))
+                            return
+                        }
+                    }
+                    bus.CallWith(sinty.ObjectText(pointer, "fingerprint-owner"),
+                        sinty.ObjectText(pointer, "fingerprint-path"),
+                        "org.freedesktop.DBus.Properties", "Get",
+                        sinty.VariantTuple2(sinty.VariantText(fingerprintDeviceName()),
+                            sinty.VariantText("num-enroll-stages")), 0, 3000,
+                        fn(reply Option<sinty.Variant>, error String) void capture(state, finger) {
+                            discard error
+                            var count = 0
+                            match reply {
+                                Some(result): {
+                                    if result.Is("(v)") { count = result.At(0).Unboxed().Int32() }
+                                }
+                                None: {}
+                            }
+                            sinty.SetObjectNumber(state.Pointer(), "fingerprint-stages", f64.From(count))
+                            fingerprintStartEnroll(state, finger)
+                        })
+                })
+        })
+    }
+
+    fn RemoveAll(self, $ready fn(bool) void) void {
+        const owner = self.state.Pointer()
+        if sinty.ObjectText(owner, "fingerprint-step") != "" || shellPromptLocked() {
+            ready(false)
+            return
+        }
+        sinty.SetObjectText(owner, "fingerprint-step", "remove")
+        const state = self.state
+        fingerprintCall(state, "Claim", sinty.VariantTuple1(sinty.VariantText(glib.GetUserName())),
+            fn(reply Option<sinty.Variant>, problem String) void capture(state, $ready) {
+                discard problem
+                const pointer = state.Pointer()
+                const claimed = reply else {
+                    sinty.SetObjectText(pointer, "fingerprint-step", "")
+                    ready(false)
+                    return
+                }
+                discard claimed
+                sinty.SetObjectText(pointer, "fingerprint-claimed", "1")
+                if sinty.ObjectText(pointer, "fingerprint-step") != "remove" || shellPromptLocked() {
+                    releaseFingerprint(state, false)
+                    ready(false)
+                    return
+                }
+                fingerprintCall(state, "DeleteEnrolledFingers2", sinty.VariantTuple0(),
+                    fn(result Option<sinty.Variant>, error String) void capture(state, $ready) {
+                        discard error
+                        releaseFingerprint(state, false)
+                        match result {
+                            Some(done): { discard done ready(true) }
+                            None: ready(false)
+                        }
+                    })
+            })
+    }
+
+    fn Cancel(self) void {
+        const owner = self.state.Pointer()
+        const step = sinty.ObjectText(owner, "fingerprint-step")
+        if (step == "claim" || step == "remove") &&
+            !sinty.ObjectHas(owner, "fingerprint-claimed") {
+            sinty.SetObjectText(owner, "fingerprint-step", "cancelled")
+            return
+        }
+        releaseFingerprint(self.state, true)
+    }
+}
+
+fn DesktopFingerprintFrom(owner *void) DesktopFingerprint {
+    DesktopFingerprint { state = gio.CancellableFrom(owner, false) }
+}
+
+fn StartDesktopFingerprint() DesktopFingerprint {
+    const state = gio.NewCancellable()
+    match sinty.SystemBus() {
+        Some(bus): {
+            const pointer = state.Pointer()
+            const subscription = bus.Subscribe(fingerprintBusName(),
+                fingerprintDeviceName(), "EnrollStatus", "", "",
+                fn(sender String, parameters sinty.Variant) void capture(pointer) {
+                    if sender != sinty.ObjectText(pointer, "fingerprint-owner") return
+                    fingerprintReport(gio.CancellableFrom(pointer, false), parameters)
+                })
+            sinty.SetObjectNumber(pointer, "fingerprint-subscription", f64.From(subscription))
+        }
+        None: {}
+    }
+    DesktopFingerprint { state = state }
+}
+
+fn StopDesktopFingerprint(serviceHandle DesktopFingerprint) void {
+    serviceHandle.Cancel()
+    const token = u32.From(sinty.ObjectNumber(serviceHandle.Pointer(), "fingerprint-subscription", 0.0))
+    else { return }
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    if token != 0 { bus.Unsubscribe(token) }
+}

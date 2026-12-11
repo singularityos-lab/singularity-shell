@@ -1,0 +1,266 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.fs
+import std.path
+import texts
+
+fn calendarReminderFile() String {
+    path.Join(glib.GetUserStateDir(), "singularity/calendar-reminders")
+}
+
+fn calendarReminderKey(event CalendarEventItem, start glib.LocalTime,
+    offset String) String {
+    const id = texts.Replace(texts.Replace(event.Id, "\n", ""), "\t", "")
+    event.CalendarId + ":" + id + ":" + format.I64(start.UnixSeconds) +
+        "#" + offset
+}
+
+fn reminderTitle(value String) String {
+    if value == "" return i18n.Tr("Event")
+    value + ""
+}
+
+fn notifyCalendarReminder(state gio.Cancellable, details sinty.Variant) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const title = details.At(0).Text()
+    const location = details.At(1).Text()
+    const allDay = details.At(2).Bool()
+    const when = glib.LocalTimeAt(details.At(3).Int64())
+    const now = glib.LocalNow()
+    var body = i18n.Tr("At") + " " + glib.FormatLocalTime(when, "%a %H:%M")
+    if when.UnixSeconds - now.UnixSeconds <= 60 { body = i18n.Tr("Starting now") }
+    if allDay { body = i18n.Tr("All day") }
+    if location != "" { body = body + "\n" + location }
+    var fields = sinty.NewVariantBuilder("(susssasa{sv}i)")
+    var actions = texts.NewList()
+    actions.Append("default")
+    actions.Append(i18n.Tr("Open"))
+    actions.Append("snooze")
+    actions.Append(i18n.Tr("Snooze 5 Minutes"))
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    hints.AddEntry("desktop-entry", sinty.VariantText("dev.sinty.calendar"))
+    hints.AddEntry("category", sinty.VariantText("x-singularity.calendar"))
+    fields.Add(sinty.VariantText(i18n.Tr("Calendar")))
+    fields.Add(sinty.VariantUint32(0))
+    fields.Add(sinty.VariantText("x-office-calendar"))
+    fields.Add(sinty.VariantText(reminderTitle(title)))
+    fields.Add(sinty.VariantText(body))
+    fields.Add(sinty.VariantStrings(actions))
+    fields.Add(hints.End())
+    fields.Add(sinty.VariantInt32(-1))
+    const remembered = details.Print()
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    bus.Call("org.freedesktop.Notifications", notificationsPath(),
+        notificationsInterface(), "Notify", fields.End(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture($retained, $remembered) {
+            discard problem
+            const result = match reply {
+                Some(found): found.Copy()
+                None: { return }
+            }
+            const id = format.U32(result.At(0).Uint32())
+            sinty.SetObjectText(retained.Pointer(), "calendar-alert-" + id, remembered)
+        })
+}
+
+fn scheduleCalendarReminder(state gio.Cancellable, event CalendarEventItem,
+    when glib.LocalTime, location String) void {
+    var details = sinty.NewVariantBuilder("(ssbx)")
+    details.Add(sinty.VariantText(event.Title))
+    details.Add(sinty.VariantText(location))
+    details.Add(sinty.VariantBool(event.AllDay))
+    details.Add(sinty.VariantInt64(when.UnixSeconds))
+    notifyCalendarReminder(state, details.End())
+}
+
+fn recentCalendarReminders(file String, now i64) texts.List {
+    const data = fs.ReadTextSync(file, 1048576) else { return texts.NewList() }
+    var known = texts.NewList()
+    const lines = texts.Lines(data)
+    var index = 0
+    while index < lines.Len() {
+        const row = texts.Cut(lines.At(index), "\t")
+        index += 1
+        if row.Found && signedOfWide(row.After) > now - 259200 {
+            known.Append(row.Before + "\t" + row.After)
+        }
+    }
+    known
+}
+
+fn reminderAlreadyFired(known texts.List, key String) bool {
+    var at = 0
+    while at < known.Len() {
+        if texts.Cut(known.At(at), "\t").Before == key return true
+        at += 1
+    }
+    false
+}
+
+fn calendarReminderOccurrences(row sinty.Variant, item CalendarEventItem,
+    now i64) col.Vec<CalendarEventItem> {
+    var found = col.NewVec<CalendarEventItem>()
+    const from = now - 3600
+    const to = now + 691201
+    const recurrence = row.At(17).Text()
+    const starts = row.At(15).Int64()
+    if recurrence != "" {
+        expandCalendarRepeat(&found, item, recurrence, row.At(18).Strings(),
+            starts, row.At(16).Int64(), from, to)
+        return found
+    }
+    if starts >= from && starts < to { found.Push(item.Clone()) }
+    found
+}
+
+fn checkCalendarReminders(state gio.Cancellable, calendar CalendarReadView) void {
+    if !sinty.ObjectHas(state.Pointer(), "calendar-reminders") return
+    const rows = match calendar.snapshot() {
+        Some(found): found
+        None: { return }
+    }
+    const now = glib.LocalNow().UnixSeconds
+    const file = calendarReminderFile()
+    var known = recentCalendarReminders(file, now)
+    const count = known.Len()
+    var rowIndex = 0
+    while rowIndex < rows.Len() {
+        const row = rows.At(rowIndex)
+        rowIndex += 1
+        const offsets = row.At(19).Strings()
+        if offsets.Len() == 0 continue
+        const series = calendarItemOfRow(row)
+        const occurrences = calendarReminderOccurrences(row, series, now)
+        const location = row.At(20).Text()
+        var index = 0
+        while index < occurrences.Len() {
+            const item = col.At(occurrences, index)
+            index += 1
+            const when = match glib.LocalTimeOf(item.Year, item.Month, item.Day,
+                item.StartHour, item.StartMinute, 0) {
+                Some(found): found
+                None: { continue }
+            }
+            var alarm = 0
+            while alarm < offsets.Len() {
+                const offset = offsets.At(alarm)
+                alarm += 1
+                const late = now - (when.UnixSeconds - signedOfWide(offset) * 60)
+                if late < 0 || late > 600 continue
+                const key = calendarReminderKey(item, when, offset)
+                if reminderAlreadyFired(known, key) continue
+                known.Append(key + "\t" + format.I64(now))
+                scheduleCalendarReminder(state, item, when, location)
+            }
+        }
+    }
+    if known.Len() == count return
+    if glib.MkdirWithParents(path.Parent(file), 448) != 0 return
+    discard fs.WriteTextAtomic(file, texts.Join(known, "\n") + "\n", 1048576)
+}
+
+fn calendarReminderAction(
+    state gio.Cancellable,
+    values sinty.Variant,
+    emitter sinty.Emitter
+) void {
+    const key = "calendar-alert-" + format.U32(values.At(0).Uint32())
+    const saved = sinty.ObjectText(state.Pointer(), key)
+    if saved == "" return
+    sinty.ForgetObjectData(state.Pointer(), key)
+    if values.At(1).Text() == "snooze" {
+        const retained = gio.CancellableFrom(state.Pointer(), false)
+        discard glib.TimeoutAddSecondsFull(0, 300,
+            fn() bool capture($retained, $saved) {
+                if !sinty.ObjectHas(retained.Pointer(), "calendar-reminders") return false
+                match sinty.ParseVariant("(ssbx)", saved) {
+                    Some(details): notifyCalendarReminder(retained, details)
+                    None: {}
+                }
+                false
+            })
+        return
+    }
+    desktopTextEvent(emitter, desktopOpenAppCode(), "dev.sinty.calendar.desktop")
+}
+
+struct EventReminders {
+    state gio.Cancellable
+    calendar CalendarReadView
+    clock u32
+    changed i32
+    bus Option<sinty.Bus>
+    actionName u32
+    close u32
+
+    fn Stop(self) void {
+        sinty.ForgetObjectData(self.state.Pointer(), "calendar-reminders")
+        self.calendar.Disconnect(self.changed)
+        discard glib.SourceRemove(self.clock)
+        match self.bus {
+            Some(bus): {
+                bus.Unsubscribe(self.actionName)
+                bus.Unsubscribe(self.close)
+            }
+            None: {}
+        }
+    }
+}
+
+fn StartCalendarReminders(
+    $calendar CalendarReadView,
+    emitter sinty.Emitter
+) EventReminders {
+    const state = gio.NewCancellable()
+    sinty.SetObjectText(state.Pointer(), "calendar-reminders", "1")
+    const periodicView = CalendarReadViewFrom(calendar.Pointer())
+    const clock = glib.TimeoutAddSecondsFull(0, 30,
+        fn() bool capture(state, $periodicView) {
+            checkCalendarReminders(state, periodicView)
+            true
+        })
+    const calendarOwner = calendar.Pointer()
+    const changed = calendar.OnChanged(fn() void capture(state, calendarOwner) {
+        const current = CalendarReadViewFrom(calendarOwner)
+        checkCalendarReminders(state, current)
+    })
+    const initial = CalendarReadViewFrom(calendar.Pointer())
+    var reminders = EventReminders { state = state calendar = $calendar clock = clock
+        changed = changed bus = sinty.SessionBus() actionName = 0 close = 0 }
+    match reminders.bus {
+        Some(bus): {
+            reminders.actionName = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "ActionInvoked", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state, emitter) {
+                    discard sender
+                    calendarReminderAction(state, values, emitter)
+                })
+            reminders.close = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "NotificationClosed", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state) {
+                    discard sender
+                    sinty.ForgetObjectData(state.Pointer(),
+                        "calendar-alert-" + format.U32(values.At(0).Uint32()))
+                })
+        }
+        None: {}
+    }
+    discard glib.TimeoutAddSecondsFull(0, 5,
+        fn() bool capture(state, $initial) {
+            if sinty.ObjectHas(state.Pointer(), "calendar-reminders") {
+                checkCalendarReminders(state, initial)
+            }
+            false
+        })
+    reminders
+}

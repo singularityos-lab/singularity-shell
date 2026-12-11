@@ -1,82 +1,1070 @@
 package shell
 
+import reals
 import sinty
+import sinty.collections as collections
+import sinty.i18n
 import sinty.numeric as numeric
+import sinty.system
 import sit
+import sit.cairo as cairo
+import sit.display as display
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.format as format
 import std.text
+import texts
+
+fn sidebarEdgeGap() i32 { 40 }
+fn sidebarSlideDistance() f64 { 96.0 }
+fn sidebarShadeMargin() i32 { 8 }
+fn sidebarShadeInset() i32 { 26 }
+fn sidebarShadeDrop() f64 { 48.0 }
+fn sidebarPullSlop() f64 { 6.0 }
+fn sidebarPullCommit() f64 { 0.3 }
+fn sidebarShadeGrabZone() f64 { 64.0 }
+fn sidebarFlickVelocity() f64 { 700.0 }
 
 // Right-edge overlay Control Center, Settings, Calendar and Notifications.
 struct Sidebar {
     // Overlay layer-shell window anchored top-right.
     Window sit.Window
-    // Motion wrapper sliding the sidebar card in and out.
-    ContentBin sinty.MotionBin
-    // Main card box carrying the .sidebar CSS surface.
-    MainBox sit.Box
-    // Vertical scroller bounding dynamic card height.
-    Scroller sit.ScrolledWindow
-    // Main stack switching between "system", "settings", "calendar", "notifs".
-    MainStack sit.Stack
-    // Inline portal wait banner at the top of the card.
-    WaitBar SidebarWaitBar
-    // Embedded Control Center SystemView.
-    System SystemView
-    // Embedded SettingsView (when settings-in-window is false).
-    Settings SettingsView
-    // Phone shade bottom drag pill handle.
-    ShadeHandle sit.Box
-    // True when closing on focus loss is currently allowed.
-    CanCloseOnFocusLoss bool
-    // True while polkit authentication agent holds focus.
-    PolkitBusy bool
-    // Currently active top-level stack page name.
-    ActiveMainPage String
+
+    // Returns the underlying GObject window pointer.
+    //
+    // SAFETY: the pointer stays valid while the Sidebar window is alive.
+    fn Pointer(self) *void {
+        self.Window.Pointer()
+    }
+
+    // Returns the embedded ScrolledWindow.
+    fn Scroller(self) sit.ScrolledWindow {
+        sit.ScrolledWindowFrom(
+            sinty.ObjectPointer(self.Pointer(), "sb-scroller"),
+            false
+        )
+    }
+
+    // Returns the main stack switching between system, settings, calendar,
+    // and notifications.
+    fn MainStack(self) sit.Stack {
+        sit.StackFrom(
+            sinty.ObjectPointer(self.Pointer(), "sb-stack"),
+            false
+        )
+    }
+
+    // Returns the inner card box.
+    fn MainBox(self) sit.Box {
+        sit.BoxFrom(
+            sinty.ObjectPointer(self.Pointer(), "sb-main-box"),
+            false
+        )
+    }
+
+    // Returns the MotionBin sliding the card.
+    fn ContentBin(self) sinty.MotionBin {
+        match sinty.MotionBinFor(
+            sit.WidgetFrom(
+                sinty.ObjectPointer(self.Pointer(), "sb-content-bin"),
+                false
+            )
+        ) {
+            Some(b): b
+            None: sinty.NewMotionBin(self.MainBox())
+        }
+    }
+
+    // Returns the embedded SettingsView, creating it on demand.
+    fn Settings(self) SettingsView {
+        sidebarEnsureSettingsView(self.Pointer())
+        SettingsViewFrom(
+            sinty.ObjectPointer(self.Pointer(), "sb-settings")
+        )
+    }
+
+    // Registers a handler called when settings-in-window requests opening
+    // a standalone settings page.
+    fn OnOpenSettingsWindow(self, $handler fn(String) void) void {
+        const root = self.Pointer()
+        sinty.OnObjectEvent(root, "sb-open-win", fn() void capture(
+                root,
+                $handler
+            ) {
+                handler(sinty.ObjectText(root, "sb-open-win-page"))
+            })
+    }
 
     // Updates dynamic maximum scroller height based on monitor height.
     fn UpdateMaxHeight(self, monitorHeight i32) void {
         const maxH = numeric.MaxInt(400, monitorHeight - 180)
-        self.Scroller.SetMaxContentHeight(maxH)
+        sinty.SetObjectNumber(self.Pointer(), "sb-base-max-h", f64.From(maxH))
+        sidebarApplyMaxHeight(self.Pointer())
+    }
+
+    // Updates dynamic maximum scroller height reserving panel and dock heights.
+    fn UpdateMaxHeightWithBars(
+        self,
+        panelHeight i32,
+        dockHeight i32
+    ) void {
+        match display.DisplayGetDefault() {
+            Some(disp): {
+                if display.DisplayMonitorCount(disp) > 0 {
+                    match display.DisplayMonitorAt(disp, 0) {
+                        Some(mon): {
+                            const geom = mon.GetGeometry()
+                            const reserved = 10 + panelHeight + 10 +
+                                dockHeight + 20
+                            const maxH = numeric.MaxInt(
+                                400,
+                                geom.Height - reserved
+                            )
+                            sinty.SetObjectNumber(
+                                self.Pointer(),
+                                "sb-base-max-h",
+                                f64.From(maxH)
+                            )
+                            sidebarApplyMaxHeight(self.Pointer())
+                        }
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+    }
+
+    // Sets the target monitor for form-factor and layer placement.
+    fn SetTargetMonitor(self, monitor Option<display.Monitor>) void {
+        const root = self.Pointer()
+        const monPtr = match monitor {
+            Some(m): m.Pointer()
+            None: sinty.ObjectPointer(root, "sb-missing")
+        }
+        if sinty.ObjectPointer(root, "sb-target-mon") == monPtr return
+        match monitor {
+            Some(m): {
+                sinty.SetObjectReference(root, "sb-target-mon", monPtr)
+                sit.LayerSetMonitor(self.Window, m)
+            }
+            None: { sinty.ForgetObjectData(root, "sb-target-mon") }
+        }
+        sidebarApplyForm(root)
+    }
+
+    // Toggles visibility of the sidebar on the system page.
+    fn Toggle(self) void {
+        if self.Window.GetVisible() && !sbFlag(self.Pointer(), "sb-closing") {
+            sidebarAnimatedClose(self.Pointer())
+        } else {
+            sidebarAnimatedOpen(self.Pointer(), "system")
+        }
+    }
+
+    // Dismisses the sidebar with close animation when visible.
+    fn Dismiss(self) void {
+        if self.Window.GetVisible() && !sbFlag(self.Pointer(), "sb-closing") {
+            sidebarAnimatedClose(self.Pointer())
+        }
+    }
+
+    // Toggles the system Control Center page.
+    fn ToggleSystem(self) void {
+        if self.Window.GetVisible() && !sbFlag(self.Pointer(), "sb-closing") &&
+            self.MainStack().GetVisibleChildName() == "system" {
+            sidebarAnimatedClose(self.Pointer())
+        } else {
+            sidebarAnimatedOpen(self.Pointer(), "system")
+        }
+    }
+
+    fn OpenSystem(self) void {
+        sidebarAnimatedOpen(self.Pointer(), "system")
+    }
+
+    fn SetPinned(self, pinned bool) void {
+        sbSetFlag(self.Pointer(), "sb-pinned", pinned)
+    }
+
+    fn SetBarHeights(self, panel i32, dock i32) void {
+        const root = self.Pointer()
+        if panel == sbInt(root, "sb-panel-height", 0) &&
+            dock == sbInt(root, "sb-dock-height", 0) { return }
+        sbSetInt(root, "sb-panel-height", panel)
+        sbSetInt(root, "sb-dock-height", dock)
+        self.UpdateMaxHeightWithBars(panel, dock)
+        sidebarApplyForm(root)
+    }
+
+    fn RefreshForm(self) void {
+        sidebarApplyForm(self.Pointer())
+    }
+
+    fn SetCalendarEvents(self, events CalendarReadView) void {
+        sinty.SetObjectReference(self.Pointer(), "sb-calendar-source",
+            events.Pointer())
+    }
+
+    fn SetNotifications(self, content sit.Widget, $clear fn() void) void {
+        const root = self.Pointer()
+        sinty.SetObjectReference(root, "sb-notifs-content", content.Pointer())
+        sinty.OnObjectEvent(root, "sb-notifs-clear", $clear)
+    }
+
+    fn SetShadeNotifications(self, content sit.Widget) void {
+        const panel = sinty.ObjectPointer(self.Pointer(), "sb-system-content")
+        if isNull(panel) return
+        const shade = sinty.ObjectPointer(panel, "system-shade")
+        if isNull(shade) return
+        sit.BoxFrom(shade, false).Append(content)
+    }
+
+    fn SetNotificationCount(self, count i32) void {
+        const root = self.Pointer()
+        sbSetInt(root, "sb-notifs-count", count)
+        const button = sinty.ObjectPointer(root, "sb-notifs-clear-button")
+        if !isNull(button) {
+            sit.ButtonFrom(button, false).SetVisible(count > 0)
+        }
+        const panel = sinty.ObjectPointer(root, "sb-system-content")
+        if isNull(panel) return
+        const clear = sinty.ObjectPointer(panel, "system-shade-clear")
+        if !isNull(clear) {
+            sit.ButtonFrom(clear, false).SetSensitive(count > 0)
+        }
+    }
+
+    // Toggles the Calendar page.
+    fn ToggleCalendar(self) void {
+        if !sidebarEnsureCalendarView(self.Pointer()) return
+        if self.Window.GetVisible() && !sbFlag(self.Pointer(), "sb-closing") &&
+            self.MainStack().GetVisibleChildName() == "calendar" {
+            sidebarAnimatedClose(self.Pointer())
+        } else {
+            sidebarAnimatedOpen(self.Pointer(), "calendar")
+        }
+    }
+
+    // Toggles the Notifications page.
+    fn ToggleNotifications(self) void {
+        if !sidebarEnsureNotificationsView(self.Pointer()) return
+        if self.Window.GetVisible() && !sbFlag(self.Pointer(), "sb-closing") &&
+            self.MainStack().GetVisibleChildName() == "notifications" {
+            sidebarAnimatedClose(self.Pointer())
+        } else {
+            sidebarAnimatedOpen(self.Pointer(), "notifications")
+        }
     }
 
     // Opens the sidebar switched to the requested top-level stack page.
-    fn OpenSection(&self, section String) void {
-        self.ActiveMainPage = text.Copy(section)
-        self.MainStack.SetVisibleChildName(section)
+    fn OpenSection(self, section String) void {
+        sinty.SetObjectText(self.Pointer(), "sb-active-page", section)
+        self.MainStack().SetVisibleChildName(section)
         self.Window.Present()
     }
 
     // Toggles between Control Center ("system") and Settings ("settings").
-    fn ToggleSettings(&self) void {
-        if self.ActiveMainPage == "settings" {
-            self.OpenSection("system")
-            return
+    fn ToggleSettings(self) void {
+        const root = self.Pointer()
+        match sinty.SafeSettings("dev.sinty.desktop") {
+            Some(cfg): {
+                if cfg.GetBoolean("settings-in-window") {
+                    sinty.SetObjectText(root, "sb-open-win-page", "desktop")
+                    sinty.EmitObjectEvent(root, "sb-open-win")
+                    self.MainStack().SetVisibleChildName("system")
+                    self.Window.Present()
+                    return
+                }
+            }
+            None: {}
         }
-        self.OpenSection("settings")
+        sidebarEnsureSettingsView(root)
+        if self.Window.GetVisible() &&
+            self.MainStack().GetVisibleChildName() == "settings" {
+            self.MainStack().SetVisibleChildName("system")
+        } else {
+            self.MainStack().SetVisibleChildName("settings")
+            self.Window.Present()
+        }
     }
 
     // Opens a specific Settings subpage inside the Sidebar.
-    fn OpenSettingsPage(&self, pageName String) void {
-        self.Settings.NavigateTo(pageName)
-        self.OpenSection("settings")
+    fn OpenSettingsPage(self, pageName String) void {
+        self.OpenPage(pageName)
+    }
+
+    // Navigates to a settings page (or standalone window if windowed).
+    fn OpenPage(self, pageName String) void {
+        const root = self.Pointer()
+        match sinty.SafeSettings("dev.sinty.desktop") {
+            Some(cfg): {
+                if cfg.GetBoolean("settings-in-window") {
+                    sinty.SetObjectText(root, "sb-open-win-page", pageName)
+                    sinty.EmitObjectEvent(root, "sb-open-win")
+                    sidebarAnimatedOpen(root, "system")
+                    return
+                }
+            }
+            None: {}
+        }
+        sidebarEnsureSettingsView(root)
+        var setView = self.Settings()
+        setView.NavigateTo(pageName)
+        sidebarAnimatedOpen(root, "settings")
+    }
+
+    // Opens a settings page and reveals a setting by title.
+    fn RevealSettingTitle(self, pageName String, title String) void {
+        var settings = self.Settings()
+        settings.RevealTitle(pageName, title)
+        sidebarAnimatedOpen(self.Pointer(), "settings")
+    }
+
+    fn OpenAppDetails(self, info gio.AppInfo) void {
+        var settings = self.Settings()
+        settings.OpenAppDetails(info, "apps")
+        sidebarAnimatedOpen(self.Pointer(), "settings")
+    }
+
+    // Opens a transient tile detail page in the sidebar stack.
+    fn OpenTileDetail(self, title String, content sit.IsWidget) void {
+        const root = self.Pointer()
+        const stack = self.MainStack()
+        match stack.GetChildByName("tile-detail") {
+            Some(prev): stack.Remove(prev)
+            None: {}
+        }
+        const page = NewSettingsPage(title, fn() void capture(root) {
+            SidebarFrom(root).MainStack().SetVisibleChildName("system")
+        })
+        page.BackButton.SetVisible(true)
+        page.AddWidget(content)
+        discard stack.AddNamed(page.Root, "tile-detail")
+        sidebarAnimatedOpen(root, "tile-detail")
+    }
+
+    // Opens a file picker via XDG Desktop Portal under SidebarWait.
+    fn OpenFilePicker(
+        self,
+        filterName String,
+        patterns texts.List,
+        $callback fn(gio.File) void
+    ) void {
+        sidebarOpenFilePicker(self.Pointer(), filterName, patterns, $callback)
+    }
+
+    // Captures current sidebar page and scroll position into a wait ticket.
+    fn CaptureWaitState(self, ticket SidebarWaitTicket) void {
+        const mainPage = self.MainStack().GetVisibleChildName()
+        ticket.SetMainPage(if mainPage != "" { mainPage } else { "system" })
+        ticket.SetScroll(self.Scroller().GetVadjustment().GetValue())
+    }
+
+    // Restores sidebar page and scroll position from a SidebarWaitTicket.
+    fn RestoreWaitState(self, ticket SidebarWaitTicket) void {
+        const root = self.Pointer()
+        const targetPage = ticket.MainPage()
+        if !self.Window.GetVisible() || sbFlag(root, "sb-closing") ||
+            self.MainStack().GetVisibleChildName() != targetPage {
+            sidebarAnimatedOpen(
+                root,
+                if targetPage != "" { targetPage } else { "system" }
+            )
+        } else {
+            self.Window.Present()
+        }
+        const scrollVal = ticket.Scroll()
+        discard glib.TimeoutAddFull(200, 0, fn() bool capture(root, scrollVal) {
+            SidebarFrom(root).Scroller().GetVadjustment().SetValue(scrollVal)
+            false
+        })
+    }
+
+    // Begins a touch-first shade pull-down gesture.
+    fn PullBegin(self) bool {
+        const root = self.Pointer()
+        if !sbFlag(root, "sb-pull") return false
+        if self.Window.GetVisible() && !sbFlag(root, "sb-closing") {
+            return false
+        }
+        const bin = self.ContentBin()
+        sinty.CancelMotion(bin, "translate-y")
+        sinty.CancelMotion(bin, "opacity")
+        sbSetFlag(root, "sb-closing", false)
+        sbSetFlag(root, "sb-pulling", true)
+        self.MainStack().SetVisibleChildName("system")
+        sbSetFlag(root, "sb-focus-close", false)
+        bin.Widget.SetOpacity(1.0)
+        bin.SetTranslateY(-sidebarShadeHeight(root))
+        self.Window.Present()
+        true
+    }
+
+    // Updates the shade vertical position during a pull-down gesture.
+    fn PullUpdate(self, dy f64) void {
+        const root = self.Pointer()
+        if !sbFlag(root, "sb-pulling") return
+        const h = sidebarShadeHeight(root)
+        const val = numeric.Clamp(dy - h, -h, 0.0)
+        self.ContentBin().SetTranslateY(val)
+    }
+
+    // Completes a shade pull-down gesture, snapping open or closing.
+    fn PullEnd(self, dy f64) void {
+        const root = self.Pointer()
+        if !sbFlag(root, "sb-pulling") return
+        sbSetFlag(root, "sb-pulling", false)
+        if dy > sidebarShadeHeight(root) * sidebarPullCommit() {
+            var bin = self.ContentBin()
+            discard sinty.SpringTo(
+                $bin,
+                "translate-y",
+                0.0,
+                .Snappy,
+                .None
+            )
+            discard glib.TimeoutAddFull(0, 400, fn() bool capture(root) {
+                sbSetFlag(root, "sb-focus-close", true)
+                false
+            })
+        } else {
+            sidebarGestureClose(root)
+        }
     }
 
     // Closes the sidebar overlay window.
     fn Close(self) void {
-        self.Window.SetVisible(false)
+        CloseLayerWindow(self.Window)
     }
 }
 
+fn sidebarMonitorForSurface(surface sit.Window) Option<display.Monitor> {
+    match sit.LayerGetMonitor(surface) {
+        Some(found): .Some(found)
+        None: sinty.FormFactorMainMonitor()
+    }
+}
+
+fn sidebarFromPanelEvent(sidebar Sidebar, pointer *void) bool {
+    if isNull(pointer) return false
+    const surface = sit.WindowFrom(pointer, false)
+    const monitor = sidebarMonitorForSurface(surface)
+    const kind = sinty.FormFactorAt(monitor)
+    sidebar.SetTargetMonitor(monitor)
+    kind == .Phone || kind == .Watch
+}
+
+fn panelSidebarHandler(
+    surface sit.Window,
+    code u64,
+    emitter sinty.Emitter
+) fn() void {
+    const pointer = surface.Pointer()
+    fn() void capture(pointer, code, emitter) {
+        emitter.EmitWith(code, sit.WindowFrom(pointer, false))
+    }
+}
+
+fn activeSidebarPointer() *void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return app
+    sinty.ObjectPointer(app, "desktop-sidebar")
+}
+
+fn wireSidebarPull(
+    widget sit.IsWidget,
+    surface sit.Window,
+    slop f64
+) void {
+    const pull = sit.NewGestureDrag()
+    const gesture = pull.Pointer()
+    const source = surface.Pointer()
+    discard pull.ConnectDragBegin(fn(x f64, y f64) void capture(gesture) {
+        discard x
+        discard y
+        sinty.ForgetObjectData(gesture, "sidebar-pulling")
+    })
+    discard pull.ConnectDragUpdate(fn(x f64, y f64) void
+        capture(source, gesture, slop) {
+            const pointer = activeSidebarPointer()
+            if isNull(pointer) return
+            const sidebar = SidebarFrom(pointer)
+            if !sinty.ObjectHas(gesture, "sidebar-pulling") {
+                if y < slop || numeric.Abs(x) > y return
+                const window = sit.WindowFrom(source, false)
+                const monitor = sidebarMonitorForSurface(window)
+                const kind = sinty.FormFactorAt(monitor)
+                if !sinty.FormFactorKindIsTouchFirst(kind) return
+                sidebar.SetTargetMonitor(monitor)
+                if !sidebar.PullBegin() return
+                sinty.SetObjectText(gesture, "sidebar-pulling", "1")
+                discard sit.GestureFrom(gesture, false).SetState(.Claimed)
+            }
+            sidebar.PullUpdate(y)
+        })
+    discard pull.ConnectDragEnd(fn(x f64, y f64) void capture(gesture) {
+        discard x
+        if !sinty.ObjectHas(gesture, "sidebar-pulling") return
+        sinty.ForgetObjectData(gesture, "sidebar-pulling")
+        const pointer = activeSidebarPointer()
+        if !isNull(pointer) { SidebarFrom(pointer).PullEnd(y) }
+    })
+    widget.AddController(pull)
+}
+
+// Reconstructs a Sidebar handle from its window pointer.
+//
+// SAFETY: pointer must be a GtkWindow created by NewSidebar.
+fn SidebarFrom(pointer *void) Sidebar {
+    Sidebar { Window = sit.WindowFrom(pointer, false) }
+}
+
+fn sbFlag(root *void, key String) bool {
+    sinty.ObjectText(root, key) == "1"
+}
+
+fn sbSetFlag(root *void, key String, value bool) void {
+    sinty.SetObjectText(root, key, if value { "1" } else { "" })
+}
+
+fn sbInt(root *void, key String, fallback i32) i32 {
+    match i32.From(sinty.ObjectNumber(root, key, f64.From(fallback))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            fallback
+        }
+    }
+}
+
+fn sbSetInt(root *void, key String, value i32) void {
+    sinty.SetObjectNumber(root, key, f64.From(value))
+}
+
+fn sidebarSlideProp(root *void) String {
+    if sbFlag(root, "sb-pull") { "translate-y" } else { "translate-x" }
+}
+
+fn sidebarSlideDist(root *void) f64 {
+    if sbFlag(root, "sb-pull") {
+        -sidebarShadeDrop()
+    } else {
+        sidebarSlideDistance()
+    }
+}
+
+fn sidebarShadeHeight(root *void) f64 {
+    const h = SidebarFrom(root).MainBox().GetHeight()
+    if h > 0 { f64.From(h + sidebarShadeMargin()) } else { 640.0 }
+}
+
+fn sidebarApplyMaxHeight(root *void) void {
+    const sb = SidebarFrom(root)
+    const scroller = sb.Scroller()
+    var base = sbInt(root, "sb-base-max-h", 0)
+    if base <= 0 {
+        base = scroller.GetMaxContentHeight()
+        sbSetInt(root, "sb-base-max-h", base)
+    }
+    const barPtr = sinty.ObjectPointer(root, "sb-wait-bar")
+    const barH = if !isNull(barPtr) &&
+        sit.WidgetFrom(barPtr, false).GetVisible() {
+        56
+    } else {
+        0
+    }
+    scroller.SetMaxContentHeight(numeric.MaxInt(300, base - barH))
+}
+
+fn sidebarUpdateBackgroundEffect(root *void) void {
+    const sb = SidebarFrom(root)
+    const mode = sinty.ReadBackgroundEffect(
+        sinty.SafeSettings("dev.sinty.desktop")
+    )
+    sinty.UpdateBackgroundEffectClasses(sb.Window, mode)
+    const mainBox = sb.MainBox()
+    if sb.Window.GetMapped() {
+        const bin = sb.ContentBin()
+        const shift = match i32.From(reals.Rounded(bin.TranslateX())) {
+            Ok(v): v
+            Err(err): {
+                discard err
+                0
+            }
+        }
+        sbSetInt(root, "sb-blur-shift", shift)
+        match sb.Window.GetSurface() {
+            Some(surface): {
+                const w = mainBox.GetWidth()
+                const h = mainBox.GetHeight()
+                if w > 0 && h > 0 {
+                    const region = cairo.NewRegion()
+                    discard cairo.RegionUnionRectangle(
+                        region,
+                        cairo.RectangleInt {
+                        X = 0
+                        Y = 0
+                        Width = w
+                        Height = h
+                    }
+                    )
+                    surface.SetInputRegion(region)
+                }
+            }
+            None: {}
+        }
+        discard mode
+    }
+}
+
+fn sidebarUpdateVerticalAnchor(root *void) void {
+    const sb = SidebarFrom(root)
+    const win = sit.WindowFrom(sb.Window.Pointer(), false)
+    if sbFlag(root, "sb-phone") {
+        sit.LayerSetAnchor(win, .Top, true)
+        sit.LayerSetAnchor(win, .Bottom, true)
+        sit.LayerSetMargin(win, .Top, sbInt(root, "sb-panel-height", 0))
+        sit.LayerSetMargin(win, .Bottom, 0)
+        return
+    }
+    var inWindow = false
+    var dockBottom = false
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(cfg): {
+            inWindow = cfg.GetBoolean("settings-in-window")
+            dockBottom = cfg.GetBoolean("panel-fusion") &&
+                cfg.GetString("dock-position") == "bottom"
+        }
+        None: {}
+    }
+    const stack = sb.MainStack()
+    const child = stack.GetVisibleChildName()
+    var needsFull = child == "file_picker"
+    if inWindow && child == "system" {
+        needsFull = false
+    }
+    if dockBottom && !needsFull {
+        sit.LayerSetAnchor(win, .Top, false)
+        sit.LayerSetAnchor(win, .Bottom, true)
+        sit.LayerSetMargin(win, .Bottom, 10)
+        sit.LayerSetMargin(win, .Top, 0)
+    } else {
+        sit.LayerSetAnchor(win, .Top, true)
+        sit.LayerSetAnchor(win, .Bottom, needsFull)
+        sit.LayerSetMargin(win, .Top, 0)
+        sit.LayerSetMargin(win, .Bottom, 10)
+    }
+    if inWindow && child == "settings" {
+        stack.SetVisibleChildName("system")
+    }
+}
+
+fn sidebarApplyForm(root *void) void {
+    const sb = SidebarFrom(root)
+    const win = sit.WindowFrom(sb.Window.Pointer(), false)
+    const mainBox = sb.MainBox()
+    const scroller = sb.Scroller()
+    const target = sinty.ObjectPointer(root, "sb-target-mon")
+    const monitor = if isNull(target) { sinty.FormFactorMainMonitor() }
+    else {.Some(display.MonitorFrom(target, false)) }
+    const kind = sinty.FormFactorAt(monitor)
+    const phone = kind == .Phone || kind == .Watch
+    const pull = sinty.FormFactorKindIsTouchFirst(kind)
+    var width = SidebarCardWidth()
+    var height = 0
+    if phone {
+        match monitor {
+            Some(found): {
+                const geometry = found.GetGeometry()
+                width = geometry.Width
+                const top = sbInt(root, "sb-panel-height", 0)
+                height = numeric.MaxInt(1, geometry.Height - top - sidebarShadeMargin())
+            }
+            None: {}
+        }
+    }
+    const layout = sinty.FormFactorKindId(kind) + ":" + format.I32(width) + ":" +
+        format.I32(height)
+    if layout == sinty.ObjectText(root, "sb-form-layout") {
+        sidebarUpdateVerticalAnchor(root)
+        return
+    }
+    sinty.SetObjectText(root, "sb-form-layout", layout)
+    sbSetFlag(root, "sb-phone", phone)
+    sbSetFlag(root, "sb-pull", pull)
+    const panel = sinty.ObjectPointer(root, "sb-system-content")
+    if !isNull(panel) {
+        setSystemShadeForm(panel, phone)
+        if kind == .Watch {
+            sinty.SetObjectText(panel, "qs-watch", "1")
+        } else {
+            sinty.ForgetObjectData(panel, "qs-watch")
+        }
+        rebuildSystemTileGrid(panel)
+    }
+    if height > 0 { scroller.SetMaxContentHeight(height) }
+    sit.LayerSetAnchor(win, .Left, phone)
+    sit.LayerSetExclusiveZone(win, if phone { -1 } else { 0 })
+    const margin = if phone { 0 } else { 20 }
+    mainBox.SetMarginTop(if phone { sidebarShadeMargin() } else { 20 })
+    mainBox.SetMarginBottom(margin)
+    mainBox.SetMarginStart(margin)
+    mainBox.SetMarginEnd(if phone { 0 } else { 20 + sidebarEdgeGap() })
+    mainBox.SetVexpand(phone)
+    scroller.SetVexpand(phone)
+    const shadePtr = sinty.ObjectPointer(root, "sb-shade-handle")
+    if !isNull(shadePtr) {
+        sit.WidgetFrom(shadePtr, false).SetVisible(pull)
+    }
+    if phone {
+        mainBox.AddCssClass("phone-shade")
+    } else {
+        mainBox.RemoveCssClass("phone-shade")
+    }
+    mainBox.SetSizeRequest(width, -1)
+    win.SetDefaultSize(width, -1)
+    sidebarUpdateVerticalAnchor(root)
+    mainBox.QueueResize()
+}
+
+fn sidebarFinishClose(root *void) void {
+    const sb = SidebarFrom(root)
+    const bin = sb.ContentBin()
+    sinty.CancelMotion(bin, "translate-x")
+    sinty.CancelMotion(bin, "translate-y")
+    sinty.CancelMotion(bin, "opacity")
+    sbSetFlag(root, "sb-closing", false)
+    sbSetFlag(root, "sb-focus-close", false)
+    bin.ResetTransform()
+    bin.Widget.SetOpacity(1.0)
+    CloseLayerWindow(sb.Window)
+}
+
+fn sidebarAnimatedClose(root *void) void {
+    const sb = SidebarFrom(root)
+    if !sb.Window.GetVisible() return
+    sbSetFlag(root, "sb-closing", true)
+    if !sinty.MotionReduced() {
+        var binSlide = sb.ContentBin()
+        discard sinty.SpringTo(
+            $binSlide,
+            sidebarSlideProp(root),
+            sidebarSlideDist(root),
+            .Gentle,
+            .None
+        )
+    }
+    var binFade = sb.ContentBin()
+    const fade = sinty.Tween(
+        $binFade,
+        "opacity",
+        0.0,
+        sinty.DurationExitMs(.Small),
+        .Exit
+    )
+    fade.OnDone(fn() void capture(root) {
+        if sbFlag(root, "sb-closing") {
+            sidebarFinishClose(root)
+        }
+    })
+}
+
+fn sidebarAnimatedOpen(root *void, pageName String) void {
+    const sb = SidebarFrom(root)
+    const vis = sb.Window.GetVisible()
+    const entering = !vis || sbFlag(root, "sb-closing")
+    sbSetFlag(root, "sb-closing", false)
+    sb.MainStack().SetVisibleChildName(pageName)
+    sinty.SetObjectText(root, "sb-active-page", pageName)
+    sbSetFlag(root, "sb-focus-close", false)
+    const bin = sb.ContentBin()
+    if !vis {
+        bin.Widget.SetOpacity(0.0)
+        const start = if sinty.MotionReduced() {
+            0.0
+        } else {
+            sidebarSlideDist(root)
+        }
+        if sbFlag(root, "sb-pull") {
+            bin.SetTranslateY(start)
+        } else {
+            bin.SetTranslateX(start)
+        }
+    }
+    sb.Window.Present()
+    if entering {
+        if sinty.MotionReduced() {
+            sinty.CancelMotion(bin, sidebarSlideProp(root))
+            bin.SetTranslateX(0.0)
+            bin.SetTranslateY(0.0)
+        } else {
+            const spring = if sbFlag(root, "sb-pull") {
+                sinty.Spring.Snappy
+            } else {
+                sinty.Spring.Gentle
+            }
+            var binSlide = sb.ContentBin()
+            discard sinty.SpringTo(
+                $binSlide,
+                sidebarSlideProp(root),
+                0.0,
+                spring,
+                .None
+            )
+        }
+        var binFade = sb.ContentBin()
+        discard sinty.Tween(
+            $binFade,
+            "opacity",
+            1.0,
+            sinty.DurationMs(.Small),
+            .Enter
+        )
+    }
+    discard glib.TimeoutAddFull(0, 400, fn() bool capture(root) {
+        sbSetFlag(root, "sb-focus-close", true)
+        false
+    })
+}
+
+fn sidebarGestureClose(root *void) void {
+    sbSetFlag(root, "sb-closing", true)
+    var bin = SidebarFrom(root).ContentBin()
+    const slide = sinty.Tween(
+        $bin,
+        "translate-y",
+        -sidebarShadeHeight(root),
+        sinty.DurationExitMs(.Small),
+        .Exit
+    )
+    slide.OnDone(fn() void capture(root) {
+        if sbFlag(root, "sb-closing") {
+            sidebarFinishClose(root)
+        }
+    })
+}
+
+fn sidebarEnsureSettingsView(root *void) void {
+    if !isNull(sinty.ObjectPointer(root, "sb-settings")) return
+    const setView = NewSettingsView(false, fn() void capture(root) {
+        SidebarFrom(root).MainStack().SetVisibleChildName("system")
+    })
+    sinty.SetObjectPointer(root, "sb-settings", setView.Root.Pointer())
+    discard SidebarFrom(root).MainStack().AddNamed(setView.Root, "settings")
+}
+
+fn sidebarEnsureCalendarView(root *void) bool {
+    if !isNull(sinty.ObjectPointer(root, "sb-calendar")) return true
+    const source = sinty.ObjectPointer(root, "sb-calendar-source")
+    if isNull(source) return false
+    const calendar = NewCalendarPage(CalendarReadViewFrom(source))
+    calendar.OnBackClicked(fn() void capture(root) {
+        SidebarFrom(root).ToggleCalendar()
+    })
+    sinty.SetObjectPointer(root, "sb-calendar", calendar.Root.Pointer())
+    discard SidebarFrom(root).MainStack().AddNamed(calendar.Root, "calendar")
+    true
+}
+
+fn sidebarEnsureNotificationsView(root *void) bool {
+    if !isNull(sinty.ObjectPointer(root, "sb-notifs")) return true
+    const content = sinty.ObjectPointer(root, "sb-notifs-content")
+    if isNull(content) return false
+    const notifications = NewNotificationsPage(sit.WidgetFrom(content, false),
+        fn() void capture(root) { SidebarFrom(root).ToggleNotifications() },
+        fn() void capture(root) {
+            sinty.EmitObjectEvent(root, "sb-notifs-clear")
+        })
+    const button = notifications.ClearAllButton
+    button.SetVisible(sbInt(root, "sb-notifs-count", 0) > 0)
+    sinty.SetObjectPointer(root, "sb-notifs-clear-button", button.Pointer())
+    const page = notifications.Page.Root
+    sinty.SetObjectPointer(root, "sb-notifs", page.Pointer())
+    discard SidebarFrom(root).MainStack().AddNamed(page, "notifications")
+    true
+}
+
+fn sidebarHoldForDialog(root *void) bool {
+    if sbFlag(root, "sb-polkit-busy") {
+        sbSetFlag(root, "sb-focus-held", true)
+        return true
+    }
+    const app = match gio.ApplicationGetDefault() {
+        Some(a): sit.ApplicationFrom(a.Pointer(), false)
+        None: { return false }
+    }
+    const windows = sinty.ApplicationWindows(app)
+    var foundPtr = sinty.ObjectPointer(root, "sb-missing")
+    var i = 0
+    while i < windows.Len() && isNull(foundPtr) {
+        windows.Visit(i, fn(w sit.Window) void capture(&foundPtr, root) {
+            if w.Pointer() == root || !w.GetVisible() return
+            if !w.HasCssClass("dialog") return
+            const isExcl = match sit.LayerGetKeyboardMode(w) {
+                Exclusive: true
+                _: false
+            }
+            if sit.LayerIsLayerWindow(w) && isExcl {
+                return
+            }
+            foundPtr = w.Pointer()
+        })
+        i += 1
+    }
+    if isNull(foundPtr) return false
+    sbSetFlag(root, "sb-focus-held", true)
+    discard gobject.ConnectBare(foundPtr, "notify::visible", fn() void capture(
+            root,
+            foundPtr
+        ) {
+            if sit.WindowFrom(foundPtr, false).GetVisible() return
+            sidebarRegainFocus(root)
+        })
+    true
+}
+
+fn sidebarRegainFocus(root *void) void {
+    if !sbFlag(root, "sb-focus-held") return
+    sbSetFlag(root, "sb-focus-held", false)
+    const sb = SidebarFrom(root)
+    if !sb.Window.GetVisible() || sb.Window.IsActive() ||
+        sbFlag(root, "sb-polkit-busy") {
+        sbSetFlag(
+            root,
+            "sb-focus-held",
+            sb.Window.GetVisible() && sbFlag(root, "sb-polkit-busy")
+        )
+        return
+    }
+    sbSetFlag(root, "sb-focus-close", false)
+    CloseLayerWindow(sb.Window)
+    sb.Window.Present()
+    discard glib.TimeoutAddFull(0, 400, fn() bool capture(root) {
+        sbSetFlag(root, "sb-focus-close", true)
+        false
+    })
+}
+
+fn sidebarWatchPolkit(root *void) void {
+    const bus = match sinty.SessionBus() {
+        Some(b): b
+        None: { return }
+    }
+    discard bus.Subscribe(
+        "dev.sinty.PolkitAgent",
+        "dev.sinty.PolkitAgent.Authentication",
+        "AuthenticatingChanged",
+        "/dev/sinty/PolkitAgent/Authentication",
+        "",
+        fn(sender String, params sinty.Variant) void capture(root) {
+            discard sender
+            const busy = params.At(0).Bool()
+            sbSetFlag(root, "sb-polkit-busy", busy)
+            if busy || !sbFlag(root, "sb-focus-held") return
+            discard glib.TimeoutAddFull(250, 0, fn() bool capture(root) {
+                    sidebarRegainFocus(root)
+                    false
+                })
+        }
+    )
+}
+
+fn sidebarOpenFilePicker(
+    root *void,
+    filterName String,
+    patterns texts.List,
+    $callback fn(gio.File) void
+) void {
+    const sb = SidebarFrom(root)
+    const portal = sinty.NewPortalRequest()
+    const ticket = SidebarWaitDefault().Begin(
+        sb.Window,
+        i18n.Tr("Waiting for Files"),
+        "folder-symbolic",
+        fn() void capture(portal) {
+            portal.Close()
+        },
+        false
+    )
+    portal.OpenFile(
+        i18n.Tr("Select File"),
+        filterName,
+        patterns,
+        fn(uri String) void capture($ticket, $callback) {
+            if uri != "" {
+                ticket.End("")
+                callback(gio.FileNewForUri(uri))
+            } else {
+                ticket.EndQuietly()
+            }
+        }
+    )
+}
+
+fn confirmSidebarSession(
+    title String,
+    icon String,
+    description String,
+    $confirmed fn() void
+) void {
+    const pointer = desktopApplicationPointer()
+    if isNull(pointer) return
+    const app = sit.ApplicationFrom(pointer, false)
+    const dialog = NewPowerConfirmDialog(
+        app, title, icon, description, title, true, $confirmed
+    )
+    dialog.Open()
+}
+
+fn showSidebarSessionMenu(
+    anchor sit.Button, root *void, emitter sinty.Emitter
+) void {
+    const menu = sinty.NewContextMenu(anchor)
+    menu.AddItem(i18n.Tr("Lock"), "system-lock-screen-symbolic",
+        fn() void capture(root, emitter) {
+            emitter.Emit(desktopLockCode())
+            SidebarFrom(root).Dismiss()
+        })
+    if system.QuickUnlockKindNow() != .None {
+        menu.AddItem(i18n.Tr("Lockdown"), "security-high-symbolic",
+            fn() void capture(root, emitter) {
+                if !system.QuickUnlockLockdown() {
+                    warning("SessionManager: quick unlock was not disarmed")
+                }
+                emitter.Emit(desktopLockCode())
+                SidebarFrom(root).Dismiss()
+            })
+    }
+    menu.AddItem(i18n.Tr("Suspend"), "weather-clear-night-symbolic",
+        fn() void capture(root, emitter) {
+            emitter.Emit(desktopSleepCode())
+            SidebarFrom(root).Dismiss()
+        })
+    menu.AddSeparator()
+    menu.AddItem(i18n.Tr("Log Out"), "system-log-out-symbolic", fn() void {
+        confirmSidebarSession(i18n.Tr("Log Out"), "system-log-out-symbolic",
+            i18n.Tr("All running applications will be closed."),
+            fn() void { desktopLogout() })
+    })
+    menu.AddItem(i18n.Tr("Restart"), "system-reboot-symbolic", fn() void {
+        confirmSidebarSession(i18n.Tr("Restart"), "system-reboot-symbolic",
+            i18n.Tr("Your device will restart."),
+            fn() void { desktopPowerAction("Reboot") })
+    })
+    menu.AddItem(i18n.Tr("Power Off"), "system-shutdown-symbolic", fn() void {
+        confirmSidebarSession(i18n.Tr("Power Off"), "system-shutdown-symbolic",
+            i18n.Tr("Your device will shut down."),
+            fn() void { desktopPowerAction("PowerOff") })
+    })
+    menu.Popup()
+}
+
 // Constructs the right-edge Sidebar overlay window.
-fn NewSidebar(
-    app sit.Application,
-    $onCancelWait fn() void,
-    $onScreenshot fn() void,
-    $onEditTiles fn() void,
-    $onOpenSettings fn() void,
-    $onPowerMenu fn() void,
-    $onBackToSystem fn() void
-) Sidebar {
+fn NewSidebar(app sit.Application, emitter sinty.Emitter) Sidebar {
     const win = sit.NewApplicationWindow(app)
+    const root = win.Pointer()
     sit.LayerInitForWindow(win)
     sit.LayerSetNamespace(win, "singularity-sidebar")
     sit.LayerSetLayer(win, .Overlay)
@@ -98,7 +1086,7 @@ fn NewSidebar(
     mainBox.SetMarginTop(20)
     mainBox.SetMarginBottom(20)
     mainBox.SetMarginStart(20)
-    mainBox.SetMarginEnd(28)
+    mainBox.SetMarginEnd(20 + sidebarEdgeGap())
 
     const mainStack = sit.NewStack()
     mainStack.SetVhomogeneous(false)
@@ -106,15 +1094,21 @@ fn NewSidebar(
     mainStack.SetTransitionType(.SlideLeftRight)
 
     const sysView = NewSystemView(
-        $onScreenshot,
-        $onEditTiles,
-        $onOpenSettings,
-        $onPowerMenu
+        fn() void capture(root, emitter) {
+            sidebarFinishClose(root)
+            emitter.Emit(screenshotCode())
+        },
+        fn() void capture(root) { SidebarFrom(root).ToggleSettings() },
+        fn(anchor sit.Button) void capture(root, emitter) {
+            showSidebarSessionMenu(anchor, root, emitter)
+        },
+        emitter.Handler(clearNotificationsCode()),
+        fn(page String) void capture(root) { SidebarFrom(root).OpenPage(page) }
     )
-    const setView = NewSettingsView(false, $onBackToSystem)
     discard mainStack.AddNamed(sysView.Root, "system")
-    discard mainStack.AddNamed(setView.Root, "settings")
+    sinty.SetObjectPointer(root, "sb-system-content", sysView.Root.Pointer())
     mainStack.SetVisibleChildName("system")
+    watchSystemViewLevels()
 
     const scroller = sit.NewScrolledWindow()
     scroller.SetPolicy(.Never, .Automatic)
@@ -122,7 +1116,7 @@ fn NewSidebar(
     scroller.SetMaxContentHeight(600)
     scroller.SetChild(mainStack)
 
-    const waitBar = NewSidebarWaitBar($onCancelWait)
+    const waitBar = NewSidebarWaitBar()
 
     const shadeHandle = sit.NewBox(.Horizontal, 0)
     shadeHandle.AddCssClass("phone-shade-handle")
@@ -145,20 +1139,124 @@ fn NewSidebar(
 
     const contentBin = sinty.NewMotionBin(mainBox)
     win.SetChild(contentBin.Widget)
-    win.SetVisible(false)
 
-    Sidebar {
-        Window = sit.WindowFrom(win.Pointer(), false)
-        ContentBin = contentBin
-        MainBox = mainBox
-        Scroller = scroller
-        MainStack = mainStack
-        WaitBar = waitBar
-        System = sysView
-        Settings = setView
-        ShadeHandle = shadeHandle
-        CanCloseOnFocusLoss = true
-        PolkitBusy = false
-        ActiveMainPage = "system"
-    }
+    sinty.SetObjectPointer(root, "sb-scroller", scroller.Pointer())
+    sinty.SetObjectPointer(root, "sb-stack", mainStack.Pointer())
+    sinty.SetObjectPointer(root, "sb-main-box", mainBox.Pointer())
+    sinty.SetObjectPointer(root, "sb-content-bin", contentBin.Widget.Pointer())
+    sinty.SetObjectPointer(root, "sb-wait-bar", waitBar.Root.Pointer())
+    sinty.SetObjectPointer(root, "sb-shade-handle", shadeHandle.Pointer())
+    sbSetFlag(root, "sb-focus-close", false)
+    sbSetFlag(root, "sb-closing", false)
+    sbSetFlag(root, "sb-polkit-busy", false)
+
+    sinty.SetObjectText(root, "sidebar-wait-connected", "1")
+    sinty.OnObjectEvent(root, "sidebar-capture-wait", fn() void capture(root) {
+        const tPtr = sinty.ObjectPointer(root, "wait-capture-ticket")
+        if !isNull(tPtr) {
+            SidebarFrom(root).CaptureWaitState(SidebarWaitTicketFrom(tPtr))
+        }
+    })
+    sinty.OnObjectEvent(root, "sidebar-restore-wait", fn() void capture(root) {
+        const tPtr = sinty.ObjectPointer(root, "wait-restore-ticket")
+        if !isNull(tPtr) {
+            SidebarFrom(root).RestoreWaitState(SidebarWaitTicketFrom(tPtr))
+        }
+    })
+
+    discard gobject.ConnectBare(waitBar.Root.Pointer(), "notify::visible",
+        fn() void capture(root) {
+            sidebarApplyMaxHeight(root)
+        }
+    )
+    discard gobject.ConnectBareAfter(root, "map", fn() void capture(root) {
+        sidebarUpdateBackgroundEffect(root)
+    })
+    discard gobject.ConnectBare(root, "notify::is-active",
+        fn() void capture(root) {
+            const sb = SidebarFrom(root)
+            if !sb.Window.IsActive() && sb.Window.GetVisible() &&
+                sbFlag(root, "sb-focus-close") && !sbFlag(root, "sb-pinned") {
+                discard glib.IdleAddFull(200, fn() bool capture(root) {
+                        const s = SidebarFrom(root)
+                        if !s.Window.IsActive() && s.Window.GetVisible() &&
+                            sbFlag(root, "sb-focus-close") &&
+                            !sbFlag(root, "sb-pinned") &&
+                            !sidebarHoldForDialog(root) {
+                            sidebarAnimatedClose(root)
+                        }
+                        false
+                    })
+            }
+        }
+    )
+
+    const keyCtrl = sit.NewEventControllerKey()
+    discard keyCtrl.ConnectKeyPressed(
+        fn(keyval u32, keycode u32, state u32) bool
+        capture(root) {
+            discard keycode
+            discard state
+            if keyval == 65307 {
+                match sinty.SafeSettings("dev.sinty.desktop") {
+                    Some(cfg): {
+                        discard cfg.SetBoolean("bar-layout-edit-mode", false)
+                    }
+                    None: {}
+                }
+                CloseLayerWindow(SidebarFrom(root).Window)
+                return true
+            }
+            false
+        }
+    )
+    win.AddController(keyCtrl)
+
+    const shadeDrag = sit.NewGestureDrag()
+    shadeDrag.SetPropagationPhase(.Capture)
+    const travel = sinty.AttachAnchoredDrag(shadeDrag)
+    discard shadeDrag.ConnectDragBegin(
+        fn(x f64, y f64) void capture(root, shadeDrag) {
+            if !sbFlag(root, "sb-pull") || sbFlag(root, "sb-closing") {
+                shadeDrag.SetState(.Denied)
+                return
+            }
+            const h = SidebarFrom(root).MainBox().GetHeight()
+            if y < f64.From(h) - sidebarShadeGrabZone() {
+                shadeDrag.SetState(.Denied)
+                return
+            }
+            discard x
+            sbSetFlag(root, "sb-shade-armed", true)
+        }
+    )
+    discard shadeDrag.ConnectDragEnd(
+        fn(ox f64, oy f64) void capture(root, travel) {
+            discard ox
+            discard oy
+            if !sbFlag(root, "sb-shade-armed") return
+            sbSetFlag(root, "sb-shade-armed", false)
+            const dy = travel.TravelY()
+            if -dy > sidebarShadeHeight(root) * sidebarPullCommit() {
+                sidebarGestureClose(root)
+            } else {
+                var bin = SidebarFrom(root).ContentBin()
+                discard sinty.SpringTo(
+                    $bin,
+                    "translate-y",
+                    0.0,
+                    .Snappy,
+                    .None
+                )
+            }
+        }
+    )
+    contentBin.Widget.AddController(shadeDrag)
+
+    sidebarUpdateVerticalAnchor(root)
+    sidebarApplyForm(root)
+    sidebarWatchPolkit(root)
+    CloseLayerWindow(sit.WindowFrom(root, false))
+
+    Sidebar { Window = sit.WindowFrom(root, false) }
 }

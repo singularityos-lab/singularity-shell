@@ -1,0 +1,225 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.glib
+import std.text
+import texts
+
+fn desktopSignInRefreshCode() u64 { 186 }
+fn desktopSignInSnapshotCode() u64 { 187 }
+fn desktopSignInEntryCode() u64 { 188 }
+fn desktopSignInAllowCode() u64 { 189 }
+fn desktopSignInDenyCode() u64 { 190 }
+fn desktopSignInResultCode() u64 { 191 }
+
+fn signInAgent() String { "dev.sinty.IdentityAgent1" }
+fn signInPath() String { "/dev/sinty/IdentityAgent1" }
+
+fn signInTrouble(problem String) SignInErrorOutcome {
+    for kind in ["NotConfirmed", "WrongNumber", "Gone", "LockedOut"] {
+        const name = signInAgent() + ".Error." + kind
+        if text.Contains(problem, name) { return SignInErrorMessage(name) }
+    }
+    SignInErrorMessage("")
+}
+
+struct DesktopSignIn {
+    bus Option<sinty.Bus>
+    queue SignInQueue
+    dialog SignInDialog
+    reconfirm gio.Cancellable
+    owner String
+    changed u32
+    watched u32
+    busy bool
+    locked bool
+    serial i32
+
+    fn Reset(&self, owner String) void {
+        self.owner = text.Copy(owner)
+        self.serial += 1
+        self.queue = NewSignInQueue()
+        self.Hide()
+    }
+
+    fn Hide(&self) void {
+        self.busy = false
+        self.dialog.Finished = true
+        discard self.dialog.CloseDialog()
+    }
+
+    fn Refresh(&self, emitter sinty.Emitter) void {
+        const bus = self.bus else { return }
+        const owner = bus.NameOwner(signInAgent())
+        if self.owner != owner { self.Reset(owner) }
+        self.serial += 1
+        if owner == "" return
+        const serial = self.serial
+        bus.CallWith(owner, signInPath(), "org.freedesktop.DBus.Properties",
+            "GetAll", sinty.VariantTuple1(sinty.VariantText(signInAgent())), 0, 3000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(owner, serial, emitter) {
+                discard problem
+                const values = reply else { return }
+                if !values.Is("(a{sv})") return
+                const payload = sinty.VariantTuple3(sinty.VariantText(owner),
+                    sinty.VariantInt32(serial), values.At(0))
+                desktopTextEvent(emitter, desktopSignInSnapshotCode(), payload.Print())
+            })
+    }
+
+    fn Sync(&self, encoded String) void {
+        const reply = match sinty.ParseVariant("(sia{sv})", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        if reply.At(0).Text() != self.owner || reply.At(1).Int32() != self.serial return
+        const values = reply.At(2)
+        const rows = values.Lookup("Requests") else { return }
+        if !rows.Is("a(ssssx)") return
+        const organization = values.LookupText("Organization", "")
+        self.queue.Organization = organization
+        var waiting = col.NewVec<SignInRequest>()
+        var seen = texts.NewList()
+        var index = 0
+        while index < rows.Len() {
+            const row = rows.At(index)
+            index += 1
+            const id = row.At(0).Text()
+            const kind = row.At(1).Text()
+            if id == "" || seen.Contains(id) continue
+            seen.Append(text.Copy(id))
+            waiting.Push(SignInRequest { Id = id Kind = kind Name = row.At(2).Text()
+                Address = row.At(3).Text() })
+        }
+        if self.dialog.HasRequest && !seen.Contains(self.dialog.RequestId) &&
+            !self.busy && !self.dialog.Finished { self.Hide() }
+        self.queue.SyncWaiting(waiting, self.dialog.RequestId)
+        if self.locked || self.dialog.Window.GetVisible() return
+        match self.queue.PopNext() {
+            Some(request): self.dialog.ShowRequest(request, organization)
+            None: {
+                if values.LookupText("State", "") == "waiting" && !self.queue.AskedWaiting {
+                    self.queue.AskedWaiting = true
+                    self.dialog.ShowDeviceWaiting(glib.GetHostName(), organization)
+                }
+            }
+        }
+    }
+
+    fn Answer(&self, allow bool, emitter sinty.Emitter) void {
+        if self.busy || !self.dialog.Window.GetVisible() return
+        if shellPromptLocked() { self.Hide() return }
+        if !self.dialog.HasRequest || self.dialog.Finished {
+            const waiting = !self.dialog.HasRequest
+            self.Hide()
+            if waiting && allow {
+                match self.bus {
+                    Some(bus): startSignInReconfirm(
+                        bus, self.owner, self.reconfirm, emitter)
+                    None: {}
+                }
+            }
+            self.Refresh(emitter)
+            return
+        }
+        var number = ""
+        if self.dialog.RequestIsLogin && allow {
+            number = SignInDigits(self.dialog.NumberEntry.Entry.GetText())
+            if text.ByteLen(number) != 2 return
+        }
+        const bus = self.bus else { return }
+        const owner = self.owner
+        if owner == "" || bus.NameOwner(signInAgent()) != owner { self.Refresh(emitter) return }
+        const request = self.dialog.RequestId
+        self.busy = true
+        self.dialog.SetBusy(true)
+        bus.CallWith(owner, signInPath(), signInAgent(), "Answer",
+            sinty.VariantTuple3(sinty.VariantText(request), sinty.VariantText(number),
+                sinty.VariantBool(allow)), 0, 240000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(owner, request, emitter) {
+                discard reply
+                const message = sinty.VariantTuple3(sinty.VariantText(owner),
+                    sinty.VariantText(request), sinty.VariantText(problem))
+                desktopTextEvent(emitter, desktopSignInResultCode(), message.Print())
+            })
+    }
+
+    fn Result(&self, encoded String, emitter sinty.Emitter) void {
+        const reply = match sinty.ParseVariant("(sss)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const id = reply.At(1).Text()
+        if reply.At(0).Text() != self.owner || self.dialog.RequestId != id || !self.busy return
+        self.busy = false
+        const problem = reply.At(2).Text()
+        if problem == "" {
+            self.queue.MarkHandled(id)
+            self.Hide()
+            self.Refresh(emitter)
+            return
+        }
+        const outcome = signInTrouble(problem)
+        if outcome.Final { self.queue.MarkHandled(id) }
+        if !shellPromptLocked() { self.dialog.ShowError(outcome.Message, outcome.Final) }
+        else { self.Hide() }
+    }
+
+    fn Locked(&self, locked bool, emitter sinty.Emitter) void {
+        if self.locked == locked return
+        self.locked = locked
+        if locked {
+            self.dialog.NumberEntry.Entry.SetText("")
+            self.Hide()
+        } else { self.Refresh(emitter) }
+    }
+
+    fn Stop(&self) void {
+        match sinty.SystemBus() {
+            Some(system): clearSignInReconfirm(system, self.reconfirm, true)
+            None: {}
+        }
+        match self.bus {
+            Some(bus): {
+                bus.Unsubscribe(self.changed)
+                bus.Unsubscribe(self.watched)
+            }
+            None: {}
+        }
+        self.dialog.Window.Destroy()
+    }
+}
+
+fn StartDesktopSignIn(app sit.Application, emitter sinty.Emitter) DesktopSignIn {
+    const dialog = NewSignInDialog(app, emitter.Handler(desktopSignInEntryCode()),
+        emitter.Handler(desktopSignInAllowCode()), emitter.Handler(desktopSignInDenyCode()))
+    discard dialog.NumberEntry.Entry.ConnectActivate(emitter.Handler(desktopSignInAllowCode()))
+    discard dialog.Window.ConnectCloseRequest(fn() bool capture(emitter) {
+        emitter.Emit(desktopSignInDenyCode())
+        true
+    })
+    var serviceHandle = DesktopSignIn { bus = sinty.SessionBus() queue = NewSignInQueue()
+        dialog = dialog reconfirm = gio.NewCancellable()
+        owner = "" changed = 0 watched = 0 busy = false
+        locked = shellPromptLocked() serial = 0 }
+    match serviceHandle.bus {
+        Some(bus): {
+            serviceHandle.changed = bus.Subscribe(signInAgent(), "org.freedesktop.DBus.Properties",
+                "PropertiesChanged", signInPath(), signInAgent(),
+                fn(sender String, values sinty.Variant) void capture(emitter) {
+                    discard sender
+                    discard values
+                    emitter.Emit(desktopSignInRefreshCode())
+                })
+            serviceHandle.watched = bus.WatchName(signInAgent(), fn(up bool) void capture(emitter) {
+                discard up
+                emitter.Emit(desktopSignInRefreshCode())
+            })
+            serviceHandle.Refresh(emitter)
+        }
+        None: {}
+    }
+    serviceHandle
+}

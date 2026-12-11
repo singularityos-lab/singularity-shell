@@ -1,0 +1,87 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+
+extern c fn launchWatchedDesktopApp(
+    app *void, uris *void, context *void, flags u32, setup *void, setupData *void,
+    spawned extern c fn(*void, i32, *void) void, data *void, error **void
+) i32 as g_desktop_app_info_launch_uris_as_manager
+
+extern c fn watchDesktopChild(priority i32, child i32,
+    result extern c fn(i32, i32, *void) void, data *void,
+    destroy extern c fn(*void) void) u32 as g_child_watch_add_full
+
+extern c fn closeDesktopChildId(child i32) void as g_spawn_close_pid
+
+fn desktopCrashLaunchCode() u64 { 203 }
+
+fn desktopCrashLaunchEnabled() bool {
+    const application = desktopApplicationPointer()
+    if isNull(application) return false
+    sinty.ObjectHas(application, "shell-crash-watch-launches")
+}
+
+fn observeDesktopAppExit(pid i32, status i32, appId String, executable String) void {
+    // SAFETY: GLib invokes the callback once per child that was not auto-reaped.
+    unsafe { closeDesktopChildId(pid) }
+    const signal = status & 127
+    if signal == 127 || !IsCrashSignal(signal) return
+    const shell = desktopApplicationPointer()
+    if isNull(shell) || !sinty.ObjectHas(shell, "shell-crash-watch-launches") return
+    var row = sinty.NewVariantBuilder("(issix)")
+    row.Add(sinty.VariantInt32(pid))
+    row.Add(sinty.VariantText(appId))
+    row.Add(sinty.VariantText(executable))
+    row.Add(sinty.VariantInt32(signal))
+    row.Add(sinty.VariantInt64(glib.GetRealTime() / 1000000))
+    sinty.EmitObjectText(shell, "desktop-app-crashed", row.End().Print())
+}
+
+fn watchDesktopAppChild(pid i32, appId String, executable String) void {
+    const callback = cCallback<extern c fn(i32, i32, *void) void>(
+        fn(child i32, status i32) void capture(appId, executable) {
+            observeDesktopAppExit(child, status, appId, executable)
+        }, userData = 3)
+    const native = $callback.IntoNative()
+    // SAFETY: this PID was created with DO_NOT_REAP_CHILD; GLib owns the watcher.
+    unsafe { discard watchDesktopChild(0, pid, native.Function, native.Data, native.Destroy) }
+}
+
+fn launchObservedDesktopEntry(app gio.AppInfo, context *void) bool {
+    const id = app.GetId()
+    const executable = app.GetExecutable()
+    const callback = cCallback<extern c fn(*void, i32, *void) void>(
+        fn(ignored *void, child i32) void capture(id, executable) {
+            discard ignored
+            if child > 0 { watchDesktopAppChild(child, id, executable) }
+        }, userData = 3)
+    const native = $callback.IntoNative()
+    var error = null<*void>()
+    var launched = false
+    // SAFETY: the launch callback is borrowed only for this synchronous call.
+    unsafe {
+        launched = launchWatchedDesktopApp(app.Pointer(), null<*void>(), context,
+            6, null<*void>(), null<*void>(), native.Function, native.Data,
+            addressOf(error)) != 0
+        native.Destroy(native.Data)
+    }
+    if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
+    launched
+}
+
+fn readLauncherCrash(encoded String) Option<CrashReport> {
+    const item = match sinty.ParseVariant("(issix)", encoded) {
+        Some(found): found
+        None: { return .None }
+    }
+    var report = NewCrashReport()
+    report.Pid = item.At(0).Int32()
+    report.AppId = item.At(1).Text()
+    report.Executable = item.At(2).Text()
+    report.SignalNumber = item.At(3).Int32()
+    report.Timestamp = item.At(4).Int64()
+    report.Uid = crashCurrentUid()
+    .Some(report)
+}

@@ -1,0 +1,271 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+import std.parse
+import std.text
+import texts
+
+fn desktopShortcutPath() String { "/dev/sinty/desktop/Shortcuts" }
+fn desktopShortcutInterface() String { "dev.sinty.desktop.Shortcuts" }
+
+fn ExportDesktopShortcuts(emitter sinty.Emitter) Option<own sinty.Export> {
+    match sinty.SessionBus() {
+        Some(bus): {
+            const document = "<node><interface name='dev.sinty.desktop.Shortcuts'>" +
+                "<method name='ExecuteAction'><arg type='s' direction='in'/>" +
+                "</method></interface></node>"
+            const registration = bus.Export(
+                desktopShortcutPath(), document, desktopShortcutInterface(),
+                fn(call sinty.Invocation, args sinty.Variant) void capture(emitter) {
+                    if call.Method != "ExecuteAction" || !args.Is("(s)") {
+                        call.Fail("org.freedesktop.DBus.Error.UnknownMethod",
+                            call.Method)
+                        return
+                    }
+                    desktopTextEvent(emitter, desktopShortcutCode(),
+                        args.At(0).Text())
+                    call.ReturnEmpty()
+                }
+            ) else problem {
+                warning("Shortcuts: " + problem)
+                return .None
+            }
+            return .Some($registration)
+        }
+        None: { return .None }
+    }
+}
+
+fn launchCustomShortcut(id String, settings gio.Settings) void {
+    const list = GuardedSettingsValue(settings, "custom-keybindings",
+        "a(ssssss)")
+    var index = 0
+    while index < list.Len() {
+        const item = list.At(index)
+        index += 1
+        if item.At(0).Text() != id continue
+        const appId = item.At(4).Text()
+        const actionName = item.At(5).Text()
+        if appId != "" && actionName != "" {
+            discard launchDesktopId(loadDesktopAppCatalog(), appId, actionName)
+        } else {
+            discard launchDesktopCommand(item.At(3).Text())
+        }
+        return
+    }
+}
+
+fn runPortalShortcut(target String) void {
+    const colon = match text.Find(target, ":") {
+        Some(found): found
+        None: { return }
+    }
+    const app = text.Slice(target, 0, colon) else { return }
+    const id = shortcutSuffix(target, colon + 1)
+    if !validGtkBusName(app) || id == "" return
+    match sinty.SessionBus() {
+        Some(bus): bus.CallWith(
+            "org.freedesktop.impl.portal.desktop.singularity",
+            "/org/freedesktop/portal/desktop",
+            "dev.sinty.portal.GlobalShortcuts", "Activate",
+            sinty.VariantTuple2(sinty.VariantText(app), sinty.VariantText(id)),
+            1, 2000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                if problem != "" { warning("Shortcuts: " + problem) }
+            }
+        )
+        None: {}
+    }
+}
+
+fn desktopShortcutToggleSetting(schema String, key String) void {
+    if !gio.SchemaHasKey(schema, key) return
+    const settings = gio.NewSettings(schema)
+    discard settings.SetBoolean(key, !settings.GetBoolean(key))
+}
+
+fn shortcutLockScreen() void {
+    match sinty.SessionBus() {
+        Some(session): {
+            match sinty.SystemBus() {
+                Some(system): {
+                    discard services.NewSession(session, system).LockScreen()
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+}
+
+fn shortcutSelectWorkspace(windows AppWindows, value String) void {
+    const index = parse.I32(value) else { return }
+    if index < 1 || index > 4 return
+    const key = windows.Focused()
+    if key == "" return
+    const connector = windows.Connector(key)
+    const separate = windows.SeparateWorkspaces()
+    const spaces = windows.Workspaces()
+    var at = 0
+    var ordinal = 0
+    while at < spaces.Len() {
+        const target = spaces.At(at)
+        at += 1
+        if separate && windows.WorkspaceConnector(target) != connector continue
+        ordinal += 1
+        if ordinal != index continue
+        windows.MoveToWorkspace(key, target)
+        windows.ActivateWorkspace(target)
+        windows.Activate(key)
+        return
+    }
+}
+
+fn shortcutCycleWindow(windows AppWindows, direction i32) void {
+    const recent = windows.Recent()
+    if recent.Len() < 2 return
+    const active = windows.ActiveWindows()
+    const focused = windows.Focused()
+    var choices = texts.NewList()
+    var index = 0
+    while index < recent.Len() {
+        const key = recent.At(index)
+        if active.Contains(key) { choices.Append(key + "") }
+        index += 1
+    }
+    const count = choices.Len()
+    if count < 2 return
+    index = 0
+    while index < count && choices.At(index) != focused { index += 1 }
+    const next = choices.At((index + direction + count) % count)
+    if windows.Minimized(next) { windows.SetMinimized(next, false) }
+    windows.Activate(next)
+}
+
+struct DesktopShortcuts {
+    lastWindow String
+    lastSnap u32
+
+    fn snap(&self, windows AppWindows, &tiling TilingManager, slot u32) void {
+        if slot == 1 && tiling.FocusAdjacent(windows, -1) return
+        if slot == 2 && tiling.FocusAdjacent(windows, 1) return
+        const key = windows.Focused()
+        if !windows.Windows().Contains(key) return
+        var position = slot
+        if slot == 3 && self.lastWindow == key && self.lastSnap == 3 {
+            position = 9
+        }
+        // SAFETY: the focused key is a live compositor toplevel.
+        unsafe { snapWaylandToplevel(nativeWindowHandle(key), position) }
+        self.lastWindow = text.Copy(key)
+        self.lastSnap = position
+    }
+
+    fn Execute(
+        &self, name String, settings gio.Settings, windows AppWindows,
+        &tiling TilingManager, &launcher DesktopLauncher,
+        runtime sinty.Runtime
+    ) bool {
+        if text.StartsWith(name, "custom:") {
+            launchCustomShortcut(shortcutSuffix(name, 7), settings)
+            return true
+        }
+        if text.StartsWith(name, "portal:") {
+            runPortalShortcut(shortcutSuffix(name, 7))
+            return true
+        }
+        if text.StartsWith(name, "send_to_workspace_") {
+            shortcutSelectWorkspace(windows, shortcutSuffix(name, 18))
+            return true
+        }
+        if name == "toggle_launcher" || name == "run_command" {
+            launcher.Toggle(name == "run_command", runtime.Emitter())
+            return true
+        }
+        if name == "hide_launcher" {
+            launcher.Hide()
+            return true
+        }
+        if name == "spawn_terminal" {
+            launchDesktopTerminal()
+            return true
+        }
+        if name == "toggle_desktop_reveal" {
+            shortcutRevealDesktop()
+            return true
+        }
+        if name == "switch_windows_next" {
+            shortcutCycleWindow(windows, 1)
+            return true
+        }
+        if name == "switch_windows_prev" {
+            shortcutCycleWindow(windows, -1)
+            return true
+        }
+        if name == "retile_windows" {
+            tiling.Schedule(runtime)
+            return true
+        }
+        if name == "snap_left" {
+            self.snap(windows, &tiling, 1)
+            return true
+        }
+        if name == "snap_right" {
+            self.snap(windows, &tiling, 2)
+            return true
+        }
+        if name == "snap_up" {
+            self.snap(windows, &tiling, 3)
+            return true
+        }
+        if name == "snap_down" {
+            self.snap(windows, &tiling, 4)
+            return true
+        }
+        if name == "pip_window" {
+            discard windows.PictureInPicture(windows.Focused())
+            return true
+        }
+        if name == "lock_screen" {
+            shortcutLockScreen()
+            return true
+        }
+        if name == "toggle_screen_keyboard" {
+            desktopShortcutToggleSetting(desktopIdentifier(),
+                "screen-keyboard-enabled")
+            return true
+        }
+        if name == "toggle_screen_reader" {
+            desktopShortcutToggleSetting("org.gnome.desktop.a11y.applications",
+                "screen-reader-enabled")
+            return true
+        }
+        if name == "toggle_zoom" {
+            desktopShortcutToggleSetting("org.gnome.desktop.a11y.applications",
+                "screen-magnifier-enabled")
+            return true
+        }
+        false
+    }
+}
+
+extern c fn revealShortcutDesktop() void
+as singularity_wayland_toggle_desktop_reveal
+
+fn shortcutRevealDesktop() void {
+    // SAFETY: compositor requests are made on the desktop thread.
+    unsafe { revealShortcutDesktop() }
+}
+
+fn shortcutSuffix(value String, start u64) String {
+    const suffix = text.Slice(value, start, text.ByteLen(value)) else { return "" }
+    suffix
+}
+
+fn NewDesktopShortcuts() DesktopShortcuts {
+    DesktopShortcuts { lastWindow = "" lastSnap = 0 }
+}

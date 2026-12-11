@@ -1,0 +1,1320 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as numeric
+import sinty.json as sjson
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import sit.pango
+import std.format
+import std.fs
+import std.json as tree
+import std.parse
+import std.text
+import texts
+
+fn desktopStageSettingsCode() u64 { 78 }
+fn desktopStageActivateCode() u64 { 79 }
+fn desktopStageMoveCode() u64 { 80 }
+fn desktopStageRefreshCode() u64 { 81 }
+fn desktopStageThumbnailsCode() u64 { 227 }
+fn desktopStageSetting() String { "stage-manager" }
+fn stageShellPath() String { "/dev/sinty/Shell/Stage" }
+fn stageShellInterface() String { "dev.sinty.Shell.Stage" }
+
+extern c fn waylandStageAvailable() i32 as singularity_stage_available
+extern c fn waylandStageHidden(
+    window *void,
+    hidden i32,
+    x i32,
+    y i32,
+    width i32,
+    height i32
+) void as singularity_stage_set_hidden
+extern c fn waylandStageSetGroup(window *void, group u32) void
+as singularity_stage_set_group
+extern c fn waylandStageGetGroup(window *void, group *u32, hidden *i32) i32
+as singularity_stage_get_group
+
+// Holds the stacked preview and placeholder for one window.
+struct StageThumbnail {
+    key String
+    frame sit.Box
+    icon sit.Image
+    picture sit.Picture
+
+    // Requests a new preview for this thumbnail.
+    fn Refresh(self) void {
+        const frame = sit.BoxFrom(self.frame.Pointer(), false)
+        const icon = sit.ImageFrom(self.icon.Pointer(), false)
+        const picture = sit.PictureFrom(self.picture.Pointer(), false)
+        RequestShellPreview(self.key, 240, 160,
+            fn(texture display.Texture) void capture($frame, $icon, $picture) {
+                picture.SetPaintable(texture)
+                picture.SetVisible(true)
+                icon.SetVisible(false)
+                frame.RemoveCssClass("stage-thumb-empty")
+            })
+    }
+}
+
+// Holds the stage model and strip for one output.
+struct StageConnector {
+    name String
+    model StageModel
+    monitor display.Monitor
+    strip sit.Window
+    entries sit.Box
+    thumbnails col.Vec<StageThumbnail>
+
+    // Returns the compositor animation rectangle for an inactive set.
+    fn SlotRect(self, index i32) Option<display.Rectangle> {
+        if index < 0 return .None
+        const geometry = self.monitor.GetGeometry()
+        const origin = stageWorkareaTop(geometry)
+        const offset = stageSlotOffset(self.entries, self.strip, index)
+        .Some(display.Rectangle {
+            X = geometry.X + 14
+            Y = origin + offset
+            Width = 168
+            Height = 88
+        })
+    }
+
+    // Rebuilds the strip while retaining the last available previews.
+    fn Layout(
+        &self,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        clearRecentsBox(sit.BoxFrom(self.entries.Pointer(), false))
+        var thumbnails = col.NewVec<StageThumbnail>()
+        const add = stageNewSetTarget()
+        stageDropTarget(add, windows, emitter, self.name, 0)
+        const row = stageCurrentRow(self.model.Active(), windows, catalog, add)
+        const activeId = self.model.activeId()
+        if activeId != 0 {
+            stageDropTarget(row, windows, emitter, self.name, activeId)
+        }
+        self.entries.Append(row)
+        const inactive = self.model.InactiveSets()
+        var at = 0
+        while at < inactive.Len() {
+            const set = col.At(inactive, at)
+            self.entries.Append(stageSetWidget(set, windows, catalog, emitter,
+                    self.name, add, self.thumbnails, &thumbnails
+                ))
+            at += 1
+        }
+        self.entries.Append(add)
+        self.thumbnails = $thumbnails
+        self.strip.Present()
+    }
+}
+
+fn stageSlotOffset(entries sit.Box, strip sit.Window, index i32) i32 {
+    const defaultOffset = 76 + 132 * index
+    const current = match entries.GetFirstChild() {
+        Some(found): found
+        None: { return defaultOffset }
+    }
+    const first = match current.GetNextSibling() {
+        Some(found): found
+        None: { return defaultOffset }
+    }
+    if !first.HasCssClass("stage-tile") return defaultOffset
+    const top = match stageWidgetTop(first, strip) {
+        Some(found): found
+        None: { return defaultOffset }
+    }
+    const base = sinty.RoundToInt(top) + 132 * index
+    const second = match first.GetNextSibling() {
+        Some(found): found
+        None: { return base }
+    }
+    if !second.HasCssClass("stage-tile") return base
+    match stageWidgetTop(second, strip) {
+        Some(next): sinty.RoundToInt(top + f64.From(index) * (next - top))
+        None: base
+    }
+}
+
+fn stageWidgetTop(widget sit.Widget, strip sit.Window) Option<f64> {
+    var bounds [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    // SAFETY: both widgets are live and the output has four floats.
+    unsafe {
+        if !sit.ComputeBounds(widget.Pointer(), strip.Pointer(),
+            addressOf(bounds[0])) { return .None }
+    }
+    .Some(f64.From(bounds[1]))
+}
+
+fn stageWorkareaTop(geometry display.Rectangle) i32 {
+    // SAFETY: the desktop thread owns the Wayland output list.
+    unsafe {
+        const count = waylandAvailableOutputCount()
+        var index = 0
+        while index < count {
+            var x = 0
+            var y = 0
+            var width = 0
+            var height = 0
+            if waylandOutputBounds(index, addressOf(x), addressOf(y),
+                addressOf(width), addressOf(height)) != 0 &&
+                x >= geometry.X && x < geometry.X + geometry.Width {
+                return y
+            }
+            index += 1
+        }
+    }
+    geometry.Y
+}
+
+fn stageMoveEvent(
+    emitter sinty.Emitter,
+    window String,
+    id u32,
+    connector String
+) void {
+    var payload = sinty.NewVariantBuilder("(sus)")
+    payload.Add(sinty.VariantText(window))
+    payload.Add(sinty.VariantUint32(id))
+    payload.Add(sinty.VariantText(connector))
+    desktopTextEvent(emitter, desktopStageMoveCode(), payload.End().Print())
+}
+
+fn stageNewSetTarget() sit.Box {
+    const target = sit.NewBox(.Vertical, 4)
+    target.AddCssClass("stage-new-set")
+    target.SetSizeRequest(-1, 64)
+    target.SetValign(.Start)
+    target.SetVisible(false)
+    const icon = sit.NewImageFromIconName("list-add-symbolic")
+    icon.SetPixelSize(20)
+    icon.SetVexpand(true)
+    icon.SetValign(.End)
+    target.Append(icon)
+    const label = sit.NewLabel(i18n.Tr("New Set"))
+    label.SetVexpand(true)
+    label.SetValign(.Start)
+    target.Append(label)
+    target
+}
+
+fn stageDropTarget(
+    target sit.IsWidget,
+    windows AppWindows,
+    emitter sinty.Emitter,
+    connector String,
+    id u32
+) void {
+    const pointer = target.Pointer()
+    const output = text.Copy(connector)
+    const tracker = appWindowTracker(windows.carrier.Pointer())
+    discard sinty.AttachDropTarget(target, "shell-stage-window",
+        fn(x f64, y f64) void capture(pointer) {
+            discard x
+            discard y
+            sit.WidgetFrom(pointer, false).AddCssClass("stage-drop-hover")
+        },
+        fn() void capture(pointer) {
+            sit.WidgetFrom(pointer, false).RemoveCssClass("stage-drop-hover")
+        },
+        fn(window String, x f64, y f64) bool
+        capture(pointer, $tracker, emitter, $output, id) {
+            discard x
+            discard y
+            sit.WidgetFrom(pointer, false).RemoveCssClass("stage-drop-hover")
+            const source = tracker.Connector(window)
+            if source != "" && source != output return false
+            stageMoveEvent(emitter, window, id, output)
+            true
+        })
+}
+
+fn stageAppInfo(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String
+) Option<gio.AppInfo> {
+    const id = windows.AppId(key)
+    if id == "" return .None
+    catalog.Resolve(id)
+}
+
+fn stageAppName(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String
+) String {
+    match stageAppInfo(windows, catalog, key) {
+        Some(info): info.GetDisplayName()
+        None: windows.Title(key)
+    }
+}
+
+fn stageAppImage(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String,
+    size i32
+) sit.Image {
+    match stageAppInfo(windows, catalog, key) {
+        Some(info): {
+            match info.GetIcon() {
+                Some(icon): {
+                    const image = sit.NewImageFromGicon(icon)
+                    image.SetPixelSize(size)
+                    return image
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const image = sit.NewImageFromIconName("application-x-executable")
+    image.SetPixelSize(size)
+    image
+}
+
+fn stageWindowIcon(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String,
+    size i32,
+    newSet sit.Box
+) sit.Image {
+    const image = stageAppImage(windows, catalog, key, size)
+    image.AddCssClass("stage-icon")
+    image.SetTooltipText(windows.Title(key))
+    const drag = sinty.AttachDragSource(image, "shell-stage-window", key,
+        "stage-window-dragged")
+    const add = sit.BoxFrom(newSet.Pointer(), false)
+    discard drag.ConnectDragBegin(fn(operation display.DragOperation) void
+        capture(add) {
+            discard operation
+            add.SetVisible(true)
+        })
+    discard drag.ConnectDragEnd(
+        fn(operation display.DragOperation, deleted bool) void capture(add) {
+            discard operation
+            discard deleted
+            add.SetVisible(false)
+        })
+    discard drag.ConnectDragCancel(
+        fn(operation display.DragOperation, reason display.DragCancelReason)
+        bool capture(add) {
+            discard operation
+            discard reason
+            add.SetVisible(false)
+            false
+        })
+    image
+}
+
+fn stageSetNames(
+    set StageSet,
+    windows AppWindows,
+    catalog DesktopAppCatalog
+) texts.List {
+    var names = texts.NewList()
+    const live = windows.Windows()
+    var index = 0
+    while index < set.Windows.Len() {
+        const key = col.TextAt(set.Windows, index)
+        index += 1
+        if !live.Contains(key) continue
+        const name = stageAppName(windows, catalog, key)
+        if !names.Contains(name) { names.Append(text.Copy(name)) }
+    }
+    names
+}
+
+fn stageAppendIcons(
+    row sit.Box,
+    set StageSet,
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    size i32,
+    newSet sit.Box
+) i32 {
+    const live = windows.Windows()
+    var shown = 0
+    var index = 0
+    while index < set.Windows.Len() && shown < 5 {
+        const key = col.TextAt(set.Windows, index)
+        index += 1
+        if !live.Contains(key) continue
+        row.Append(stageWindowIcon(windows, catalog, key, size, newSet))
+        shown += 1
+    }
+    shown
+}
+
+fn stageCurrentRow(
+    active Option<StageSet>,
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    newSet sit.Box
+) sit.Box {
+    const row = sit.NewBox(.Horizontal, 6)
+    row.AddCssClass("stage-current")
+    row.SetSizeRequest(-1, 48)
+    row.SetTooltipText(i18n.Tr("Drop a window here to add it to the stage"))
+    match active {
+        Some(set): {
+            const shown = stageAppendIcons(
+                row, set, windows, catalog, 24, newSet
+            )
+            if shown > 0 {
+                if shown <= 2 {
+                    const label = sit.NewLabel(
+                        texts.Join(stageSetNames(set, windows, catalog), ", ")
+                    )
+                    label.AddCssClass("stage-current-label")
+                    label.SetEllipsize(pango.EllipsizeMode.End)
+                    label.SetXalign(0.0)
+                    label.SetHexpand(true)
+                    row.Append(label)
+                }
+                return row
+            }
+        }
+        None: {}
+    }
+    const empty = sit.NewImageFromIconName("view-stage-symbolic")
+    empty.SetPixelSize(16)
+    empty.AddCssClass("dim-label")
+    row.Append(empty)
+    row
+}
+
+fn stageThumbnail(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String,
+    depth i32
+) StageThumbnail {
+    const frame = sit.NewBox(.Vertical, 0)
+    frame.AddCssClass("stage-thumb")
+    frame.AddCssClass("stage-thumb-empty")
+    frame.SetMarginStart(8 + depth * 12)
+    frame.SetMarginEnd(8 + depth * 12)
+    frame.SetMarginTop(18 - depth * 9)
+    frame.SetMarginBottom(depth * 9)
+    frame.SetOverflow(.Hidden)
+    const icon = stageAppImage(windows, catalog, key, 48)
+    icon.SetVexpand(true)
+    icon.SetValign(.Center)
+    frame.Append(icon)
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Cover)
+    picture.SetCanShrink(true)
+    picture.SetVisible(false)
+    picture.SetVexpand(true)
+    frame.Append(picture)
+    StageThumbnail {
+        key = text.Copy(key)
+        frame = frame
+        icon = icon
+        picture = picture
+    }
+}
+
+fn restoreStageThumbnail(
+    thumbnail StageThumbnail,
+    previous col.Vec<StageThumbnail>
+) bool {
+    const key = text.Copy(thumbnail.key)
+    const frame = thumbnail.frame.Pointer()
+    const picture = thumbnail.picture.Pointer()
+    const icon = thumbnail.icon.Pointer()
+    var restored = false
+    var index = 0
+    while index < previous.Len() && !restored {
+        previous.Visit(index, fn(prior StageThumbnail) void
+            capture(key, frame, picture, icon, &restored) {
+                if prior.key != key return
+                match prior.picture.GetPaintable() {
+                    Some(paintable): {
+                        const target = sit.PictureFrom(picture, false)
+                        target.SetPaintable(paintable)
+                        target.SetVisible(true)
+                        sit.ImageFrom(icon, false).SetVisible(false)
+                        const layer = sit.BoxFrom(frame, false)
+                        layer.RemoveCssClass("stage-thumb-empty")
+                        restored = true
+                    }
+                    None: {}
+                }
+            })
+        index += 1
+    }
+    restored
+}
+
+fn stageSetWidget(
+    set StageSet,
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    emitter sinty.Emitter,
+    connector String,
+    newSet sit.Box,
+    previous col.Vec<StageThumbnail>,
+    &thumbnails col.Vec<StageThumbnail>
+) sit.Widget {
+    const tile = sit.NewBox(.Vertical, 6)
+    tile.AddCssClass("stage-tile")
+    tile.SetSizeRequest(168, 118)
+    const preview = sit.NewOverlay()
+    preview.AddCssClass("stage-tile-preview")
+    preview.SetSizeRequest(168, 88)
+    const background = sit.NewBox(.Vertical, 0)
+    background.SetSizeRequest(-1, 88)
+    preview.SetChild(background)
+    const count = set.Windows.Len()
+    var depth = if count < 3 { count } else { 3 }
+    const live = windows.Windows()
+    while depth > 0 {
+        depth -= 1
+        const key = col.TextAt(set.Windows, count - 1 - depth)
+        if !live.Contains(key) continue
+        const thumbnail = stageThumbnail(windows, catalog, key, depth)
+        preview.AddOverlay(thumbnail.frame)
+        if !restoreStageThumbnail(thumbnail, previous) { thumbnail.Refresh() }
+        thumbnails.Push($thumbnail)
+    }
+    const names = stageSetNames(set, windows, catalog)
+    preview.SetTooltipText(texts.Join(names, ", "))
+    preview.SetCursorFromName("pointer")
+    const id = set.Id
+    const click = sit.NewGestureClick()
+    discard click.ConnectReleased(fn(presses i32, x f64, y f64) void
+        capture(emitter, id) {
+            discard presses
+            discard x
+            discard y
+            const value = format.U32(id)
+            desktopTextEvent(emitter, desktopStageActivateCode(), value)
+        })
+    preview.AddController(click)
+    tile.Append(preview)
+    const icons = sit.NewBox(.Horizontal, 4)
+    icons.SetHalign(.Center)
+    icons.SetSizeRequest(-1, 24)
+    discard stageAppendIcons(icons, set, windows, catalog, 20, newSet)
+    tile.Append(icons)
+    stageDropTarget(tile, windows, emitter, connector, id)
+    sit.WidgetFrom(tile.Pointer(), false)
+}
+
+fn stageConnector(app sit.Application, monitor display.Monitor) StageConnector {
+    const top = sit.NewApplicationWindow(app)
+    const strip = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(strip)
+    sit.LayerSetNamespace(strip, "singularity-stage")
+    sit.LayerSetLayer(strip, .Top)
+    sit.LayerSetMonitor(strip, monitor)
+    sit.LayerSetAnchor(strip, .Left, true)
+    sit.LayerSetAnchor(strip, .Top, true)
+    sit.LayerSetAnchor(strip, .Bottom, true)
+    sit.LayerSetKeyboardMode(strip, .None)
+    sit.LayerSetExclusiveZone(strip, 196)
+    styleDesktopWindow(strip, "stage-strip-window")
+    strip.SetDefaultSize(196, -1)
+    const entries = sit.NewBox(.Vertical, 14)
+    entries.AddCssClass("stage-strip")
+    entries.SetMarginTop(14)
+    entries.SetMarginBottom(14)
+    entries.SetMarginStart(14)
+    entries.SetMarginEnd(14)
+    entries.SetSizeRequest(168, -1)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .External)
+    scroll.SetChild(entries)
+    strip.SetChild(scroll)
+    StageConnector {
+        name = monitor.GetConnector()
+        model = NewStageModel()
+        monitor = display.MonitorFrom(monitor.Pointer(), false)
+        strip = strip
+        entries = entries
+        thumbnails = col.NewVec<StageThumbnail>()
+    }
+}
+
+fn stageConnectorIndex(outputs col.Vec<StageConnector>, name String) i32 {
+    const connector = text.Copy(name)
+    var index = 0
+    while index < outputs.Len() {
+        var matches = false
+        outputs.Visit(index, fn(slot StageConnector) void
+            capture(connector, &matches) {
+                matches = slot.name == connector
+            })
+        if matches return index
+        index += 1
+    }
+    - 1
+}
+
+fn stageWindowConnector(
+    windows AppWindows,
+    key String,
+    connectors texts.List
+) String {
+    const name = windows.Connector(key)
+    if connectors.Len() == 0 || connectors.Contains(name) return name
+    connectors.At(0)
+}
+
+fn shellStageDocument() String {
+    "<node><interface name='dev.sinty.Shell.Stage'>" +
+        "<property name='Enabled' type='b' access='read'/>" +
+        "<property name='LastSwitchMs' type='d' access='read'/>" +
+        "<method name='ListSets'><arg type='s' direction='out'/></method>" +
+        "<method name='SetEnabled'><arg type='b'/></method>" +
+        "<method name='Activate'><arg type='u'/></method>" +
+        "<method name='MoveWindow'><arg type='s'/><arg type='u'/></method>" +
+        "</interface></node>"
+}
+
+fn stageServiceProperty(owner *void, name String) Option<sinty.Variant> {
+    if name == "Enabled" {
+        const value = sinty.ObjectNumber(owner, "stage-enabled", 0.0) != 0.0
+        return sinty.ParseVariant("v", if value { "<true>" } else { "<false>" })
+    }
+    if name != "LastSwitchMs" return .None
+    const elapsed = sinty.ObjectNumber(owner, "stage-switch-ms", 0.0)
+    sinty.ParseVariant("v", "<" + numeric.Fixed(elapsed, 3) + ">")
+}
+
+fn stageMethod(
+    owner *void,
+    settings gio.Settings,
+    emitter sinty.Emitter,
+    call sinty.Invocation,
+    args sinty.Variant
+) void {
+    if call.Method == "ListSets" {
+        var entries = sinty.ObjectText(owner, "stage-sets")
+        if entries == "" { entries = "[]" }
+        call.Return(sinty.VariantTuple1(sinty.VariantText(entries)))
+        return
+    }
+    if call.Method == "Get" && args.At(0).Text() == stageShellInterface() {
+        match stageServiceProperty(owner, args.At(1).Text()) {
+            Some(property): {
+                call.Return(sinty.VariantTuple1(property))
+                return
+            }
+            None: {}
+        }
+    }
+    if call.Method == "SetEnabled" && gio.SettingsHasKey(settings,
+        desktopStageSetting()) {
+        discard settings.SetBoolean(desktopStageSetting(), args.At(0).Bool())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Activate" {
+        desktopTextEvent(emitter, desktopStageActivateCode(),
+            format.U32(args.At(0).Uint32()))
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "MoveWindow" {
+        stageMoveEvent(emitter, args.At(0).Text(), args.At(1).Uint32(), "")
+        call.ReturnEmpty()
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+fn stageRegistration(
+    state gio.Cancellable,
+    settings gio.Settings,
+    emitter sinty.Emitter
+) Option<own sinty.Export> {
+    match sinty.SessionBus() {
+        Some(bus): {
+            const pointer = state.Pointer()
+            const prefs = gio.SettingsFrom(settings.Pointer(), false)
+            const registration = bus.Export(
+                stageShellPath(), shellStageDocument(), stageShellInterface(),
+                fn(call sinty.Invocation, args sinty.Variant)
+                void capture(pointer, $prefs, emitter) {
+                    stageMethod(pointer, prefs, emitter, call, args)
+                }
+            ) else problem {
+                warning("Stage: " + problem)
+                return .None
+            }
+            return .Some($registration)
+        }
+        None: { return .None }
+    }
+}
+
+fn stageModelCommand(
+    window String,
+    visible bool,
+    windows AppWindows,
+    rect Option<display.Rectangle>
+) void {
+    if !windows.Windows().Contains(window) return
+    const hide = if visible { 0 } else { 1 }
+    const bounds = match rect {
+        Some(found): found
+        None: display.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 }
+    }
+    // SAFETY: this command uses a live handle from the window tracker.
+    unsafe {
+        waylandStageHidden(nativeWindowHandle(window), hide,
+            bounds.X, bounds.Y, bounds.Width, bounds.Height)
+    }
+}
+
+fn stageShowOrder(keys col.Vec<String>, windows AppWindows) texts.List {
+    const recent = windows.Recent()
+    var ordered = texts.NewList()
+    var index = recent.Len()
+    while index > 0 {
+        index -= 1
+        const key = recent.At(index)
+        if stageHasText(keys, key) { ordered.Append(text.Copy(key)) }
+    }
+    index = 0
+    while index < keys.Len() {
+        const key = col.TextAt(keys, index)
+        index += 1
+        if !ordered.Contains(key) { ordered.Append(text.Copy(key)) }
+    }
+    ordered
+}
+
+fn stageApply(
+    plan StagePlan,
+    windows AppWindows,
+    hide Option<display.Rectangle>,
+    show Option<display.Rectangle>,
+    ordered bool
+) void {
+    var index = 0
+    while index < plan.Hide.Len() {
+        stageModelCommand(col.TextAt(plan.Hide, index), false, windows, hide)
+        index += 1
+    }
+    index = 0
+    if ordered {
+        const keys = stageShowOrder(plan.Show, windows)
+        while index < keys.Len() {
+            stageModelCommand(keys.At(index), true, windows, show)
+            index += 1
+        }
+        return
+    }
+    while index < plan.Show.Len() {
+        stageModelCommand(col.TextAt(plan.Show, index), true, windows, show)
+        index += 1
+    }
+}
+
+fn stageWindowSlot(output StageConnector, key String) i32 {
+    match output.model.SetFor(key) {
+        Some(set): output.model.InactiveIndex(set.Id)
+        None: -1
+    }
+}
+
+fn appendStageServiceSet(
+    &writer sjson.Writer,
+    connector String,
+    set StageSet,
+    active bool,
+    windows AppWindows
+) void {
+    writer.BeginObject()
+    writeText(&writer, "monitor", connector)
+    writer.SetMemberName("id")
+    writer.AddIntValue(i64.From(set.Id))
+    writeFlag(&writer, "active", active)
+    writer.SetMemberName("windows")
+    writer.BeginArray()
+    var index = 0
+    while index < set.Windows.Len() {
+        const key = col.TextAt(set.Windows, index)
+        index += 1
+        writer.BeginObject()
+        writeText(&writer, "key", key)
+        writeText(&writer, "app_id", windows.AppId(key))
+        writeText(&writer, "title", windows.Title(key))
+        writeFlag(&writer, "minimized", windows.Minimized(key))
+        writer.EndObject()
+    }
+    writer.EndArray()
+    writer.EndObject()
+}
+
+fn stageStateDirectory() String {
+    glib.GetUserStateDir() + "/singularity"
+}
+
+fn stageStatePath() String {
+    stageStateDirectory() + "/stage-groups.json"
+}
+
+fn stageSavedConnector(data String, connector String) Option<own tree.Object> {
+    const root = tree.Parse(data) else { return .None }
+    var object = match root {
+        Object(fields): fields
+        _: { return .None }
+    }
+    const member = match object.Take("monitors") {
+        Some(value): value
+        None: { return .None }
+    }
+    var monitors = match member {
+        Object(fields): fields
+        _: { return .None }
+    }
+    const saved = match monitors.Take(connector) {
+        Some(value): value
+        None: { return .None }
+    }
+    match saved {
+        Object(fields): .Some(fields)
+        _: .None
+    }
+}
+
+fn stageRestore(&model StageModel, data String, connector String) StagePlan {
+    var saved = match stageSavedConnector(data, connector) {
+        Some(fields): fields
+        None: { return model.RestoreFinish(0, .None) }
+    }
+    var active u32 = 0
+    match saved.Take("active") {
+        Some(value): { active = historyWord(sjson.IntOf(value)) }
+        None: {}
+    }
+    var order = col.NewVec<u32>()
+    match saved.Take("order") {
+        Some(value): { stageReadOrder($value, &order) }
+        None: {}
+    }
+    model.RestoreFinish(active, .Some(order))
+}
+
+fn stageReadOrder($value tree.Value, &order col.Vec<u32>) void {
+    var items = match value {
+        Array(values): values
+        _: { return }
+    }
+    while true {
+        match items.PopFront() {
+            Some(item): { order.Push(historyWord(sjson.IntOf(item))) }
+            None: { break }
+        }
+    }
+}
+
+fn writeStageState(data String) void {
+    discard glib.MkdirWithParents(stageStateDirectory(), 448)
+    match fs.WriteTextAtomic(stageStatePath(), data, 1048576) {
+        Ok: {}
+        Err(problem): {
+            discard problem
+            warning("[Stage] could not save groups")
+        }
+    }
+}
+
+fn stageRemoveStale(
+    &output StageConnector,
+    live texts.List,
+    connectors texts.List,
+    windows AppWindows
+) void {
+    const previous = output.model.AllWindows()
+    var at = 0
+    while at < previous.Len() {
+        const key = col.TextAt(previous, at)
+        at += 1
+        const connector = stageWindowConnector(windows, key, connectors)
+        if !live.Contains(key) || connector != output.name {
+            if live.Contains(key) && output.model.IsHidden(key) {
+                stageModelCommand(key, true, windows, .None)
+            }
+            output.model.RemoveWindow(key)
+        }
+    }
+}
+
+fn stageSeeLiveWindows(
+    &output StageConnector,
+    live texts.List,
+    connectors texts.List,
+    windows AppWindows
+) bool {
+    var at = 0
+    var restored = false
+    while at < live.Len() {
+        const key = live.At(at)
+        at += 1
+        const connector = stageWindowConnector(windows, key, connectors)
+        if connector != output.name || !tilingEligible(windows, key) {
+            continue
+        }
+        if output.model.Contains(key) {
+            if !output.model.IsHidden(key) {
+                const minimized = windows.Minimized(key)
+                output.model.SetUserMinimized(key, minimized)
+            }
+            continue
+        }
+        var group u32 = 0
+        var hidden = 0
+        // SAFETY: the live toplevel can supply a group and hide flag.
+        unsafe {
+            discard waylandStageGetGroup(nativeWindowHandle(key),
+                addressOf(group), addressOf(hidden))
+        }
+        if group == 0 { discard output.model.AddWindow(key) }
+        if group != 0 {
+            const minimized = windows.Minimized(key)
+            output.model.RestoreWindow(
+                key, group, minimized, hidden != 0
+            )
+            restored = true
+        }
+    }
+    restored
+}
+
+fn stageRestoreOutput(
+    &output StageConnector,
+    savedState String,
+    windows AppWindows
+) void {
+    const connector = text.Copy(output.name)
+    const plan = stageRestore(
+        &output.model, savedState, connector
+    )
+    var pending = 0
+    while pending < plan.Hide.Len() {
+        const key = col.TextAt(plan.Hide, pending)
+        const slot = output.SlotRect(stageWindowSlot(output, key))
+        stageModelCommand(key, false, windows, slot)
+        pending += 1
+    }
+    pending = 0
+    while pending < plan.Show.Len() {
+        const key = col.TextAt(plan.Show, pending)
+        stageModelCommand(key, true, windows, .None)
+        pending += 1
+    }
+}
+
+fn stageDeleteSavedState() void {
+    match fs.RemoveFile(stageStatePath()) {
+        Ok: {}
+        Err(problem): {
+            match problem {
+                NotFound: {}
+                _: warning("Stage: " + hostErrorText(problem))
+            }
+        }
+    }
+}
+
+// Owns per-output stage groups, the service and its polling timer.
+struct StageManager {
+    state gio.Cancellable
+    registration Option<own sinty.Export>
+    outputs col.Vec<StageConnector>
+    enabled bool
+    savedState String
+    thumbnailTimer u32
+
+    // Refreshes previews in mapped stage strips.
+    fn RefreshThumbnails(self) void {
+        if !self.enabled return
+        self.outputs.Each(fn(position i32, output StageConnector) void {
+            discard position
+            if !output.strip.GetMapped() return
+            output.thumbnails.Each(
+                fn(index i32, thumbnail StageThumbnail) void {
+                    discard index
+                    thumbnail.Refresh()
+                })
+        })
+    }
+
+    // Returns stage windows to the desktop and destroys the strips.
+    fn Invalidate(&self, windows AppWindows) void {
+        if self.thumbnailTimer != 0 {
+            discard glib.SourceRemove(self.thumbnailTimer)
+            self.thumbnailTimer = 0
+        }
+        while self.outputs.Len() > 0 {
+            match self.outputs.Pop() {
+                Some(found): {
+                    var output = $found
+                    const shown = output.model.Clear()
+                    var index = 0
+                    while index < shown.Len() {
+                        const key = col.TextAt(shown, index)
+                        stageModelCommand(key, true, windows, .None)
+                        index += 1
+                    }
+                    output.strip.Destroy()
+                }
+                None: { break }
+            }
+        }
+    }
+
+    // Enables or disables Stage according to settings and safe mode.
+    fn ApplySetting(
+        &self,
+        app sit.Application,
+        windows AppWindows,
+        settings gio.Settings,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !gio.SettingsHasKey(settings, desktopStageSetting()) return
+        var available = false
+        // SAFETY: the desktop thread owns the Wayland stage binding.
+        unsafe { available = waylandStageAvailable() != 0 }
+        const requested = settings.GetBoolean(desktopStageSetting())
+        const safe = DefaultSafeMode().Allows(.Tiling)
+        const desired = available && requested && safe
+        if desired == self.enabled return
+        self.enabled = desired
+        if !desired {
+            self.clearTags(windows)
+            self.Invalidate(windows)
+            self.Publish(windows)
+            self.savedState = ""
+            stageDeleteSavedState()
+            return
+        }
+        match fs.ReadTextSync(stageStatePath(), 1048576) {
+            Ok(data): { self.savedState = data }
+            Err(error): { discard error }
+        }
+        self.Monitors(app, windows, catalog, emitter)
+        self.thumbnailTimer = glib.TimeoutAddSecondsFull(0, 5,
+            fn() bool capture(emitter) {
+                emitter.Emit(desktopStageThumbnailsCode())
+                true
+            })
+    }
+
+    // Updates stage outputs and rehomes groups from removed monitors.
+    fn Monitors(
+        &self,
+        app sit.Application,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !self.enabled return
+        const current = match display.DisplayGetDefault() {
+            Some(found): found
+            None: { return }
+        }
+        const count = display.DisplayMonitorCount(current)
+        var next = col.NewVec<StageConnector>()
+        var index u32 = 0
+        while index < count {
+            match display.DisplayMonitorAt(current, index) {
+                Some(monitor): {
+                    const name = monitor.GetConnector()
+                    const old = stageConnectorIndex(self.outputs, name)
+                    if old < 0 {
+                        next.Push(stageConnector(app, monitor))
+                    } else {
+                        next.Push(self.outputs.RemoveAt(old))
+                    }
+                }
+                None: {}
+            }
+            index += 1
+        }
+        if next.Len() == 0 return
+        var primary = next.Take(0)
+        while self.outputs.Len() > 0 {
+            var removed = self.outputs.RemoveAt(self.outputs.Len() - 1)
+            primary.model.Adopt(&removed.model)
+            removed.strip.Destroy()
+        }
+        next.Put(0, $primary)
+        self.outputs = $next
+        self.Sync(windows, catalog, emitter)
+    }
+
+    // Synchronizes stage groups with the live window tracker.
+    fn Sync(
+        &self,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !self.enabled return
+        const live = windows.Windows()
+        var connectors = texts.NewList()
+        self.outputs.Each(fn(position i32, output StageConnector) void
+            capture(&connectors) {
+                discard position
+                connectors.Append(output.name + "")
+            })
+        var index = 0
+        while index < self.outputs.Len() {
+            var output = self.outputs.Take(index)
+            stageRemoveStale(&output, live, connectors, windows)
+            if stageSeeLiveWindows(&output, live, connectors, windows) {
+                stageRestoreOutput(&output, self.savedState, windows)
+            }
+            self.tagOutput(output, windows)
+            output.Layout(windows, catalog, emitter)
+            self.outputs.Put(index, $output)
+            index += 1
+        }
+        self.Publish(windows)
+    }
+
+    fn tagOutput(self, output StageConnector, windows AppWindows) void {
+        discard self
+        const all = output.model.AllWindows()
+        const live = windows.Windows()
+        var index = 0
+        while index < all.Len() {
+            const key = col.TextAt(all, index)
+            index += 1
+            if !live.Contains(key) continue
+            match output.model.SetFor(key) {
+                Some(set): {
+                    // SAFETY: both key and stage association are live.
+                    unsafe {
+                        waylandStageSetGroup(nativeWindowHandle(key), set.Id)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn clearTags(self, windows AppWindows) void {
+        const live = windows.Windows()
+        self.outputs.Each(fn(index i32, output StageConnector) void
+            capture(live) {
+                discard index
+                const keys = output.model.AllWindows()
+                var at = 0
+                while at < keys.Len() {
+                    const key = col.TextAt(keys, at)
+                    at += 1
+                    if !live.Contains(key) continue
+                    // SAFETY: the tracker still owns this toplevel.
+                    unsafe { waylandStageSetGroup(nativeWindowHandle(key), 0) }
+                }
+            })
+    }
+
+    fn scheduleSave(self) void {
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("monitors")
+        writer.BeginObject()
+        self.outputs.Each(fn(index i32, output StageConnector) void
+            capture(&writer) {
+                discard index
+                writer.SetMemberName(output.name)
+                writer.BeginObject()
+                writer.SetMemberName("active")
+                writer.AddIntValue(i64.From(output.model.activeId()))
+                writer.SetMemberName("order")
+                writer.BeginArray()
+                const order = output.model.SetOrder()
+                var at = 0
+                while at < order.Len() {
+                    order.Visit(at, fn(id u32) void capture(&writer) {
+                            writer.AddIntValue(i64.From(id))
+                        })
+                    at += 1
+                }
+                writer.EndArray()
+                writer.EndObject()
+            })
+        writer.EndObject()
+        writer.EndObject()
+        const owner = self.state.Pointer()
+        sinty.SetObjectText(owner, "stage-save-data", writer.Text())
+        if sinty.ObjectHas(owner, "stage-save-pending") return
+        sinty.SetObjectNumber(owner, "stage-save-pending", 1.0)
+        const state = gobject.ObjectFrom(owner, false)
+        discard glib.TimeoutAddFull(0, 300, fn() bool capture(state) {
+            const pointer = state.Pointer()
+            sinty.ForgetObjectData(pointer, "stage-save-pending")
+            if sinty.ObjectNumber(pointer, "stage-enabled", 0.0) != 0.0 {
+                writeStageState(sinty.ObjectText(pointer, "stage-save-data"))
+            }
+            false
+        })
+    }
+
+    // Publishes the current groups to the session service.
+    fn Publish(self, windows AppWindows) void {
+        const tracker = appWindowTracker(windows.carrier.Pointer())
+        var writer = sjson.NewWriter(false)
+        writer.BeginArray()
+        self.outputs.Each(fn(index i32, output StageConnector) void
+            capture($tracker, &writer) {
+                discard index
+                match output.model.Active() {
+                    Some(set): appendStageServiceSet(
+                        &writer, output.name, set, true, tracker
+                    )
+                    None: {}
+                }
+                const inactive = output.model.InactiveSets()
+                var at = 0
+                while at < inactive.Len() {
+                    const set = col.At(inactive, at)
+                    appendStageServiceSet(
+                        &writer, output.name, set, false, tracker
+                    )
+                    at += 1
+                }
+            }
+        )
+        writer.EndArray()
+        var bit = 0.0
+        if self.enabled { bit = 1.0 }
+        sinty.SetObjectNumber(self.state.Pointer(), "stage-enabled", bit)
+        sinty.SetObjectText(self.state.Pointer(), "stage-sets", writer.Text())
+        if self.enabled { self.scheduleSave() }
+    }
+
+    // Activates the group containing a newly focused window.
+    fn Focus(
+        &self,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !self.enabled return
+        const key = windows.Focused()
+        if key == "" || windows.Minimized(key) return
+        var target u32 = 0
+        self.outputs.Each(fn(index i32, output StageConnector) void
+            capture(key, &target) {
+                discard index
+                if output.model.IsHidden(key) return
+                match output.model.SetFor(key) {
+                    Some(set): {
+                        if set.Id != output.model.activeId() { target = set.Id }
+                    }
+                    None: {}
+                }
+            })
+        if target != 0 { self.Activate(target, windows, catalog, emitter) }
+    }
+
+    // Activates an inactive group and restores its windows in order.
+    fn Activate(
+        &self,
+        id u32,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !self.enabled return
+        const started = glib.GetMonotonicTime()
+        var index = 0
+        while index < self.outputs.Len() {
+            var output = self.outputs.Take(index)
+            const from = output.SlotRect(output.model.InactiveIndex(id))
+            const plan = output.model.Activate(id)
+            const changed = !plan.IsEmpty()
+            if changed {
+                stageApply(plan, windows, output.SlotRect(0), from, true)
+                output.Layout(windows, catalog, emitter)
+            }
+            self.outputs.Put(index, $output)
+            if changed { break }
+            index += 1
+        }
+        const duration = match f64.From(glib.GetMonotonicTime() - started) {
+            Ok(value): value / 1000.0
+            Err(problem): { discard problem 0.0 }
+        }
+        sinty.SetObjectNumber(self.state.Pointer(), "stage-switch-ms", duration)
+        self.Publish(windows)
+    }
+
+    // Moves a window within its output to an existing or new group.
+    fn Move(
+        &self,
+        command sinty.Variant,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
+        if !self.enabled return
+        const window = command.At(0).Text()
+        const id = command.At(1).Uint32()
+        const monitor = command.At(2).Text()
+        var index = 0
+        while index < self.outputs.Len() {
+            var output = self.outputs.Take(index)
+            if !output.model.Contains(window) {
+                self.outputs.Put(index, $output)
+                index += 1
+                continue
+            }
+            if monitor != "" && monitor != output.name {
+                self.outputs.Put(index, $output)
+                return
+            }
+            const from = output.SlotRect(stageWindowSlot(output, window))
+            const plan = output.model.MoveWindow(window, id)
+            const to = output.SlotRect(stageWindowSlot(output, window))
+            stageApply(plan, windows, to, from, false)
+            self.tagOutput(output, windows)
+            output.Layout(windows, catalog, emitter)
+            self.outputs.Put(index, $output)
+            break
+        }
+        self.Publish(windows)
+    }
+}
+
+// Starts monitoring the Stage setting and exports its session service.
+fn NewStageManager(settings gio.Settings, emitter sinty.Emitter) StageManager {
+    const state = gio.NewCancellable()
+    const registration = stageRegistration(state, settings, emitter)
+    if gio.SettingsHasKey(settings, desktopStageSetting()) {
+        const handler = emitter.Handler(desktopStageSettingsCode())
+        discard gobject.ConnectNotice(
+            settings.Pointer(), "changed::stage-manager", $handler
+        )
+    }
+    StageManager {
+        state = state
+        registration = registration
+        outputs = col.NewVec<StageConnector>()
+        enabled = false
+        savedState = ""
+        thumbnailTimer = 0
+    }
+}

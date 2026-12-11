@@ -1,0 +1,315 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+extern c fn speechHttpSession() *void as soup_session_new
+extern c fn speechHttpAgent(session *void, name *const u8) void
+as soup_session_set_user_agent
+extern c fn speechHttpMessage(method *const u8, uri *const u8) *void
+as soup_message_new
+extern c fn sendSpeechHttp(session *void, request *void, stop *void,
+    problem **void) *void as soup_session_send
+extern c fn speechHttpStatus(request *void) u32 as soup_message_get_status
+extern c fn speechHttpHeaders(request *void) *void
+as soup_message_get_response_headers
+extern c fn speechContentLength(headers *void) i64
+as soup_message_headers_get_content_length
+extern c fn speechStreamRead(stream *void, buffer *void, size usize,
+    stop *void, problem **void) isize as g_input_stream_read
+extern c fn speechOpenOutput(file *void, etag *const u8, backup i32,
+    flags u32, stop *void, problem **void) *void as g_file_replace
+extern c fn speechWriteOutput(stream *void, buffer *void, size usize,
+    written *usize, stop *void, problem **void) i32
+as g_output_stream_write_all
+extern c fn speechCloseOutput(stream *void, stop *void, problem **void) i32
+as g_output_stream_close
+extern c fn speechHashCreate(kind i32) *void as g_checksum_new
+extern c fn speechHashUpdate(hash *void, data *void, size isize) void
+as g_checksum_update
+extern c fn speechHashString(hash *void) *const u8 as g_checksum_get_string
+extern c fn speechHashFree(hash *void) void as g_checksum_free
+extern c fn speechFree(buffer *void) void as g_free
+extern c fn speechProgressSet(progress *void, percent i32) void
+as g_atomic_int_set
+extern c fn speechProgressGet(progress *void) i32 as g_atomic_int_get
+extern c fn speechWaitForChild(child *void, stop *void, problem **void) i32
+as g_subprocess_wait_check
+fn speechTransferError(problem *void, fallback String) String {
+    if isNull(problem) return text.Copy(fallback)
+    glib.ErrorFrom(problem).Message
+}
+
+fn copySpeechResponse(
+    input *void, output *void, buffer *void, hash *void, stop *void,
+    progress *void, total i64
+) Result<void, String> {
+    // SAFETY: the streams, buffer and checksum are live for the transfer.
+    unsafe {
+        var received i64 = 0
+        while true {
+            var problem = null<*void>()
+            const count = speechStreamRead(
+                input, buffer, 131072, stop, addressOf(problem))
+            if count == 0 return .Ok
+            if count < 0 {
+                return .Err(speechTransferError(problem,
+                        i18n.Tr("Could not read the speech model")))
+            }
+            const length = u64.From(count) else {
+                return .Err(i18n.Tr("Invalid speech model download"))
+            }
+            const size = usize.From(length) else {
+                return .Err(i18n.Tr("Invalid speech model download"))
+            }
+            if speechWriteOutput(output, buffer, size, null<*usize>(),
+                stop, addressOf(problem)) == 0 {
+                return .Err(speechTransferError(problem,
+                        i18n.Tr("Could not save the speech model")))
+            }
+            speechHashUpdate(hash, buffer, count)
+            received += i64.From(count)
+            if total > 0 {
+                var fraction = f64.From(received) / f64.From(total)
+                if fraction > 1.0 { fraction = 1.0 }
+                const percent = sinty.TruncateToInt(100.0 * fraction)
+                speechProgressSet(progress, percent)
+            }
+        }
+    }
+}
+
+fn storeSpeechResponse(
+    input *void, destination String, expected String, stop *void,
+    progress *void, total i64
+) Result<void, String> {
+    const file = gio.FileNewForPath(destination)
+    var problem = null<*void>()
+    // SAFETY: GIO returns owned streams; the checksum and buffer are local.
+    unsafe {
+        const output = speechOpenOutput(file.Pointer(), null<*const u8>(),
+            0, 1, stop, addressOf(problem))
+        if isNull(output) {
+            return .Err(speechTransferError(problem,
+                    i18n.Tr("Could not save the speech model")))
+        }
+        const hash = speechHashCreate(2)
+        const buffer = allocateDictationBytes(131072)
+        const copied = copySpeechResponse(
+            input, output, buffer, hash, stop, progress, total)
+        const actual = glib.TextFromPointer(speechHashString(hash))
+        speechHashFree(hash)
+        speechFree(buffer)
+        const closed = speechCloseOutput(output, stop, addressOf(problem))
+        gobject.Unref(output)
+        const closing = speechTransferError(problem,
+            i18n.Tr("Could not save the speech model"))
+        match copied {
+            Err(error): { return .Err(error) }
+            Ok: {}
+        }
+        if closed == 0 return .Err(closing)
+        if actual != expected {
+            return .Err(i18n.Tr("The download failed checksum verification"))
+        }
+        return .Ok
+    }
+}
+
+fn fetchSpeechModel(
+    offer SpeechModelOffer, destination String, stop *void, progress *void
+) Result<void, String> {
+    const uri = glib.NewCText(offer.Url)
+    const method = glib.NewCText("GET")
+    const agent = glib.NewCText("Singularity-Desktop")
+    // SAFETY: the session and message are owned for this blocking job.
+    unsafe {
+        const request = speechHttpMessage(method.Pointer(), uri.Pointer())
+        if isNull(request) return .Err(i18n.Tr("Invalid speech model address"))
+        const session = speechHttpSession()
+        speechHttpAgent(session, agent.Pointer())
+        var problem = null<*void>()
+        const input = sendSpeechHttp(session, request, stop, addressOf(problem))
+        const status = speechHttpStatus(request)
+        var result Result<void, String> = .Err(speechTransferError(problem,
+                i18n.Tr("Could not download the speech model")))
+        if !isNull(input) {
+            if status == 200 {
+                var total = speechContentLength(speechHttpHeaders(request))
+                if total <= 0 { total = offer.Size }
+                result = storeSpeechResponse(input, destination, offer.Sha256,
+                    stop, progress, total)
+            } else {
+                result = .Err(i18n.Fill1(i18n.Tr("The server answered %u"),
+                        format.U64(u64.From(status))))
+            }
+            gobject.Unref(input)
+        }
+        gobject.Unref(request)
+        gobject.Unref(session)
+        return result
+    }
+}
+
+fn removeSpeechModelTree(filename String) bool {
+    if glib.FileTest(filename, glib.FileTestIsSymlink()) ||
+        !glib.FileTest(filename, glib.FileTestIsDir()) {
+        return glib.Unlink(filename) == 0
+    }
+    const children = galleryNames(filename)
+    var index = 0
+    while index < children.Len() {
+        const child = path.Join(filename, children.At(index))
+        if !removeSpeechModelTree(child) return false
+        index += 1
+    }
+    glib.Rmdir(filename) == 0
+}
+
+fn RemoveSpeechModel(model InstalledSpeechModel) Result<void, String> {
+    if !model.Removable return .Ok
+    const folder = speechModelsDirectory()
+    if glib.PathGetDirname(model.Path) != folder ||
+        !removeSpeechModelTree(model.Path) {
+        return .Err(i18n.Tr("Could not remove the speech model"))
+    }
+    .Ok
+}
+
+fn extractSpeechModel(archive String, directory String, stop *void) bool {
+    const program = screenshotCompanion("singularity-dictation-vosk")
+    if program == "" return false
+    var args = texts.NewList()
+    args.Append(program)
+    args.Append("--extract")
+    args.Append(text.Copy(archive))
+    args.Append(text.Copy(directory))
+    const argv = glib.NewCTextListOf(args)
+    // SAFETY: GIO copies argv; the job owns the subprocess until wait ends.
+    unsafe {
+        const child = spawnNotificationSound(argv.Pointer(), 32, null<**void>())
+        if isNull(child) return false
+        const ok = speechWaitForChild(child, stop, null<**void>()) != 0
+        if !ok && desktopCancellableState(stop) != 0 {
+            recorderForceExit(child)
+            discard speechWaitForChild(child, null<*void>(), null<**void>())
+        }
+        gobject.Unref(child)
+        return ok
+    }
+}
+
+fn installSpeechModel(
+    offer SpeechModelOffer, part String, stop *void, progress *void
+) Result<void, String> {
+    fetchSpeechModel(offer, part, stop, progress)
+    else problem { return .Err(problem) }
+    // SAFETY: the caller holds the cancellable through the completed job.
+    unsafe {
+        if desktopCancellableState(stop) != 0 {
+            return .Err(i18n.Tr("Speech model download cancelled"))
+        }
+    }
+    const installed = offer.InstallPath()
+    if !offer.Archive {
+        fs.Replace(part, installed) else {
+            return .Err(i18n.Tr("Could not install the speech model"))
+        }
+        return .Ok
+    }
+    const staging = part + ".extract"
+    if glib.MkdirWithParents(staging, 448) != 0 {
+        return .Err(i18n.Tr("Could not install the speech model"))
+    }
+    const unpacked = path.Join(staging, offer.File)
+    var installedModel = false
+    if extractSpeechModel(part, staging, stop) && isVoskSpeechModel(unpacked) {
+        match fs.Replace(unpacked, installed) {
+            Ok: { installedModel = true }
+            Err(problem): { discard problem }
+        }
+    }
+    discard removeSpeechModelTree(staging)
+    if !installedModel return .Err(i18n.Tr("Couldn't unpack the model archive"))
+    .Ok
+}
+
+struct SpeechModelDownload {
+    stop gio.Cancellable
+
+    fn Cancel(self) void { self.stop.Cancel() }
+
+    fn Start(
+        self, offer SpeechModelOffer, $progress fn(f64) void,
+        $done fn(Result<void, String>) void
+    ) bool {
+        const state = self.stop
+        if sinty.ObjectHas(state.Pointer(), "speech-download-active") {
+            return false
+        }
+        if !text.StartsWith(offer.Url, "https://") || offer.File == "" ||
+            text.Contains(offer.File, "/") ||
+            text.StartsWith(offer.File, ".") ||
+            !speechModelSha256(offer.Sha256) { return false }
+        const directory = speechModelsDirectory()
+        if glib.MkdirWithParents(directory, 493) != 0 return false
+        const part = path.Join(directory,
+            "." + offer.File + "." + glib.UuidStringRandom() + ".part")
+        var counter = null<*void>()
+        // SAFETY: the completion or queue failure frees the atomic counter.
+        unsafe {
+            counter = allocateDictationBytes(4)
+            speechProgressSet(counter, -1)
+        }
+        const timer = glib.TimeoutAddFull(0, 150,
+            fn() bool capture(counter, $progress) {
+                var percent = -1
+                // SAFETY: the counter is alive until the timer is removed.
+                unsafe { percent = speechProgressGet(counter) }
+                if percent >= 0 { progress(f64.From(percent) / 100.0) }
+                true
+            })
+        const stopAddress = pointerAddress(state.Pointer())
+        const progressAddress = pointerAddress(counter)
+        const request = offer.Clone()
+        const accepted = sinty.RunWithResult<Result<void, String>>(
+            fn() Result<void, String>
+            capture($request, $part, stopAddress, progressAddress) {
+                const stop = pointerFromAddress<*void>(stopAddress)
+                const status = pointerFromAddress<*void>(progressAddress)
+                const result = installSpeechModel(
+                    request, part, stop, status)
+                discard glib.Unlink(part)
+                return result
+            },
+            fn(result Result<void, String>) void
+            capture(state, timer, counter, $done) {
+                discard glib.SourceRemove(timer)
+                // SAFETY: the worker and timer have finished.
+                unsafe { speechFree(counter) }
+                sinty.ForgetObjectData(state.Pointer(),
+                    "speech-download-active")
+                done(result)
+            })
+        if !accepted {
+            discard glib.SourceRemove(timer)
+            // SAFETY: the worker was never queued and the timer is gone.
+            unsafe { speechFree(counter) }
+            return false
+        }
+        sinty.SetObjectText(state.Pointer(), "speech-download-active", "1")
+        true
+    }
+}
+
+fn NewSpeechModelDownload() SpeechModelDownload {
+    SpeechModelDownload { stop = gio.NewCancellable() }
+}

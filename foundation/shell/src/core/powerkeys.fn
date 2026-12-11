@@ -1,0 +1,143 @@
+package shell
+
+import linux
+import sinty
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+
+fn desktopPowerKeyTimeoutCode() u64 { 99 }
+
+struct DesktopPowerKeys {
+    token gio.Cancellable
+    volumeDownAt i64
+    volumeBefore f64
+    pending u32
+    powerDeadline i64
+
+    fn Cancel(&self) void {
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.pending = 0
+        self.powerDeadline = 0
+    }
+
+    fn Press(
+        &self, &idle DesktopIdle, &screenshots DesktopScreenshots,
+        runtime sinty.Runtime, settings gio.Settings, app sit.Application
+    ) void {
+        if idle.blanked {
+            self.Cancel()
+            idle.Wake()
+            return
+        }
+        if !sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) {
+            self.RunAction(&idle, settings, app)
+            return
+        }
+        const now = glib.GetMonotonicTime()
+        if self.volumeDownAt != 0 && now - self.volumeDownAt < 400000 {
+            self.volumeDownAt = 0
+            self.Cancel()
+            services.AudioManagerDefault().UpdateVolume(self.volumeBefore)
+            screenshots.Request(true, runtime.Emitter())
+            return
+        }
+        self.Cancel()
+        self.powerDeadline = now + 400000
+        self.pending = runtime.After(400, desktopPowerKeyTimeoutCode())
+    }
+
+    fn VolumeDown(
+        &self, &screenshots DesktopScreenshots, emitter sinty.Emitter
+    ) bool {
+        if !sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) return false
+        if self.pending != 0 {
+            self.Cancel()
+            self.volumeDownAt = 0
+            screenshots.Request(true, emitter)
+            return true
+        }
+        self.volumeDownAt = glib.GetMonotonicTime()
+        self.volumeBefore = services.AudioManagerDefault().Volume()
+        false
+    }
+
+    fn Timeout(&self, &idle DesktopIdle, settings gio.Settings,
+        app sit.Application) void {
+        if self.pending == 0 return
+        if glib.GetMonotonicTime() < self.powerDeadline return
+        self.pending = 0
+        self.powerDeadline = 0
+        self.RunAction(&idle, settings, app)
+    }
+
+    fn RunAction(self, &idle DesktopIdle, settings gio.Settings,
+        app sit.Application) void {
+        var actionName = settings.GetString("power-button-action")
+        if actionName == "auto" &&
+            sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) {
+            actionName = "screen-off"
+        }
+        if actionName == "nothing" return
+        if actionName == "lock" || actionName == "screen-off" {
+            shortcutLockScreen()
+            if actionName == "screen-off" { idle.Blank(true) }
+            return
+        }
+        if actionName == "suspend" {
+            desktopPowerAction("Suspend")
+            return
+        }
+        if actionName == "power-off" {
+            desktopPowerAction("PowerOff")
+            return
+        }
+        runDesktopSystemAction(app, desktopShutdownCode())
+    }
+
+    fn Stop(&self) void {
+        self.Cancel()
+        const pointer = self.token.Pointer()
+        sinty.SetObjectText(pointer, "logind-key-stopped", "1")
+        const saved = sinty.ObjectNumber(pointer, "logind-key-inhibitor", -1.0)
+        const descriptor = i32.From(saved) else { return }
+        if descriptor >= 0 { linux.CloseDescriptor(descriptor) }
+    }
+}
+
+fn StartDesktopPowerKeys() DesktopPowerKeys {
+    const token = gio.NewCancellable()
+    match sinty.SystemBus() {
+        Some(bus): {
+            var args = sinty.NewVariantBuilder("(ssss)")
+            args.Add(sinty.VariantText("handle-power-key:handle-suspend-key"))
+            args.Add(sinty.VariantText("Singularity"))
+            args.Add(sinty.VariantText("Set by the desktop"))
+            args.Add(sinty.VariantText("block"))
+            const guard = gio.CancellableFrom(token.Pointer(), false)
+            bus.CallTakingFile(loginBus(), loginManagerPath(),
+                loginManagerInterface(), "Inhibit", args.End(), 3000,
+                fn(reply Option<sinty.Variant>, fd i32, problem String) void
+                capture($guard) {
+                    discard reply
+                    if fd < 0 {
+                        if problem != "" { warning("Power keys: " + problem) }
+                        return
+                    }
+                    if sinty.ObjectHas(guard.Pointer(), "logind-key-stopped") {
+                        linux.CloseDescriptor(fd)
+                        return
+                    }
+                    sinty.SetObjectNumber(guard.Pointer(),
+                        "logind-key-inhibitor", f64.From(fd))
+                }
+            )
+        }
+        None: {}
+    }
+    DesktopPowerKeys {
+        token = $token volumeDownAt = 0 volumeBefore = 0.0
+        pending = 0 powerDeadline = 0
+    }
+}

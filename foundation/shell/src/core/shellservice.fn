@@ -1,0 +1,400 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import sit.render
+import std.format
+import std.path
+import std.parse
+import std.text
+import texts
+
+extern c fn releaseNativeShellBusName(id u32) void as g_bus_unown_name
+
+fn releaseShellBusName(id u32) void {
+    if id == 0 return
+    // SAFETY: the caller passes the ID of the name it owns.
+    unsafe { releaseNativeShellBusName(id) }
+}
+
+fn shellServicePath() String { "/dev/sinty/Shell" }
+fn shellServiceName() String { "dev.sinty.Shell" }
+fn shellChoicePath() String { "/dev/sinty/Shell/Choice" }
+fn shellChoiceName() String { "dev.sinty.Shell.Choice" }
+
+fn shellOpenSettingsCode() u64 { 73 }
+fn shellOpenAppSettingsCode() u64 { 74 }
+fn shellAddFavoriteCode() u64 { 75 }
+fn shellRemoveFavoriteCode() u64 { 76 }
+fn shellMoveFavoriteCode() u64 { 77 }
+
+fn shellServiceDocument() String {
+    "<node><interface name='dev.sinty.Shell'>" +
+        "<method name='OpenSettings'><arg type='s'/></method>" +
+        "<method name='OpenAppSettings'><arg type='s'/></method>" +
+        "<method name='AddFavorite'><arg type='s'/></method>" +
+        "<method name='RemoveFavorite'><arg type='s'/></method>" +
+        "<method name='MoveFavorite'><arg type='s'/><arg type='i'/></method>" +
+        "<method name='SwitchWindowsNext'/><method name='SwitchWindowsPrev'/>" +
+        "<method name='SnapshotComponent'><arg type='s'/>" +
+        "<arg type='s' direction='out'/></method>" +
+        "<method name='ShowPermission'><arg type='s'/><arg type='s'/>" +
+        "<arg type='s'/><arg type='s' direction='out'/></method>" +
+        "<method name='ShowConfirm'><arg type='s'/><arg type='s'/>" +
+        "<arg type='b' direction='out'/></method></interface></node>"
+}
+
+fn shellChoiceDocument() String {
+    "<node><interface name='dev.sinty.Shell.Choice'>" +
+        "<method name='ShowChoice'><arg type='s'/><arg type='s'/>" +
+        "<arg type='s'/><arg type='s'/><arg type='b' direction='out'/>" +
+        "</method></interface></node>"
+}
+
+fn shellComponentSnapshot(owner *void, name String) String {
+    if name != "panel" && name != "dock" && name != "background" return ""
+    const pointer = sinty.ObjectPointer(owner, name)
+    if isNull(pointer) return ""
+    const window = sit.WindowFrom(pointer, false)
+    const width = window.GetWidth()
+    const height = window.GetHeight()
+    if !window.GetMapped() || width <= 0 || height <= 0 return ""
+    const renderer = window.GetRenderer()
+    match renderer {
+        Some(found): {
+            const paintable = sit.NewWidgetPaintable(window)
+            const snapshot = render.NewSnapshot()
+            paintable.Snapshot(snapshot, f64.From(width), f64.From(height))
+            match snapshot.ToNode() {
+                Some(node): {
+                    const wide = f32.From(width) else { return "" }
+                    const tall = f32.From(height) else { return "" }
+                    const texture = render.RendererRenderTexture(found, node,
+                        render.Viewport { X = 0.0 Y = 0.0 Width = wide Height = tall })
+                    const directory = glib.GetUserRuntimeDir()
+                    if directory == "" return ""
+                    const file = path.Join(directory,
+                        "singularity-" + name + "-snapshot.png")
+                    if texture.SaveToPng(file) { return file }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    ""
+}
+
+fn shellPromptLocked() bool {
+    match sinty.SessionBus() {
+        Some(session): {
+            match sinty.SystemBus() {
+                Some(system): { return services.NewSession(session, system).Locked() }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    true
+}
+
+fn resultShellPrompt(window *void, value String) void {
+    if sinty.ObjectNumber(window, "shell-prompt-complete", 0.0) != 0.0 return
+    sinty.SetObjectNumber(window, "shell-prompt-complete", 1.0)
+    const encoded = sinty.ObjectText(window, "shell-prompt-timer")
+    match parse.U32(encoded) {
+        Ok(timer): {
+            if timer != 0 { discard glib.SourceRemove(timer) }
+        }
+        Err(problem): { discard problem }
+    }
+    sinty.EmitObjectText(window, "shell-prompt-result", value)
+}
+
+fn shellPromptButton(
+    list sit.Box, window *void, label String, value String, destructive bool
+) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    if destructive { button.AddCssClass("destructive-action") }
+    const option = text.Copy(value)
+    discard button.ConnectClicked(fn() void capture(window, $option) {
+        resultShellPrompt(window, option)
+    })
+    list.Append(button)
+    button
+}
+
+fn shellPromptTitle(category String) String {
+    if category == "cap.camera" return i18n.Tr("Camera")
+    if category == "cap.microphone" return i18n.Tr("Microphone")
+    if category == "cap.gpu" return i18n.Tr("Graphics acceleration")
+    if category == "cap.input" return i18n.Tr("Input devices")
+    if category == "cap.usb" return i18n.Tr("USB devices")
+    i18n.Tr("Permission Request")
+}
+
+fn openShellPrompt(
+    app sit.Application, title String, body String, first String, second String,
+    permission bool, $answer fn(String) void
+) void {
+    if shellPromptLocked() {
+        answer("deny")
+        return
+    }
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    const pointer = window.Pointer()
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-shell-permission")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    styleDesktopWindow(window, "permission-dialog")
+    window.AddCssClass("auth-dialog")
+
+    const card = sit.NewBox(.Vertical, 12)
+    card.SetHalign(.Center)
+    card.SetValign(.Center)
+    const heading = sit.NewLabel(title)
+    heading.SetWrap(true)
+    heading.AddCssClass("title-2")
+    card.Append(heading)
+    const description = sit.NewLabel(body)
+    description.SetWrap(true)
+    description.SetMaxWidthChars(58)
+    card.Append(description)
+
+    const actions = sit.NewBox(.Horizontal, 10)
+    actions.SetHalign(.Center)
+    const deny = shellPromptButton(actions, pointer, first, "deny", false)
+    discard shellPromptButton(actions, pointer, second, "allow", false)
+    if permission {
+        discard shellPromptButton(actions, pointer, i18n.Tr("This Session"),
+            "allow_session", false)
+        discard shellPromptButton(actions, pointer, i18n.Tr("Always"),
+            "allow_always", false)
+    }
+    card.Append(actions)
+    window.SetChild(card)
+    sinty.OnObjectText(pointer, "shell-prompt-result",
+        fn(value String) void capture(pointer, $answer) {
+            answer(value)
+            const target = sit.WindowFrom(pointer, false)
+            discard glib.IdleAddFull(200, fn() bool capture($target) {
+                    target.Destroy()
+                    false
+                })
+        }
+    )
+    discard gobject.ConnectBare(pointer, "destroy",
+        fn() void capture(pointer) { resultShellPrompt(pointer, "deny") })
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(.Capture)
+    discard keys.ConnectKeyPressed(
+        fn(value u32, physical u32, modifiers u32) bool capture(pointer) {
+            discard physical
+            discard modifiers
+            if value != 65307 return false
+            resultShellPrompt(pointer, "deny")
+            true
+        }
+    )
+    window.AddController(keys)
+    const reference = sit.WindowFrom(pointer, false)
+    const timer = glib.TimeoutAddSecondsFull(0, 290,
+        fn() bool capture($reference) {
+            sinty.SetObjectText(reference.Pointer(), "shell-prompt-timer", "")
+            resultShellPrompt(reference.Pointer(), "deny")
+            false
+        }
+    )
+    sinty.SetObjectText(pointer, "shell-prompt-timer", format.U32(timer))
+    window.Present()
+    discard deny.GrabFocus()
+}
+
+fn shellConfirm(
+    app sit.Application, $call sinty.Invocation, args sinty.Variant,
+    choice bool
+) void {
+    var deny = i18n.Tr("Cancel")
+    var allow = i18n.Tr("Confirm")
+    if choice {
+        deny = args.At(3).Text()
+        allow = args.At(2).Text()
+    }
+    openShellPrompt(app, args.At(0).Text(), args.At(1).Text(), deny, allow, false,
+        fn(value String) void capture($call) {
+            call.Return(sinty.VariantTuple1(sinty.VariantBool(value == "allow")))
+        }
+    )
+}
+
+fn shellPermission(
+    app sit.Application, $call sinty.Invocation, args sinty.Variant
+) void {
+    const category = args.At(0).Text()
+    var body = args.At(2).Text()
+    if !text.StartsWith(category, "cap.") {
+        body = body + "\n" + category + ": " + args.At(1).Text()
+    }
+    openShellPrompt(app, shellPromptTitle(category), body, i18n.Tr("Deny"),
+        i18n.Tr("Allow Once"), true, fn(value String) void capture($call) {
+            call.Return(sinty.VariantTuple1(sinty.VariantText(value)))
+        }
+    )
+}
+
+fn retainedShellInvocation(call sinty.Invocation) sinty.Invocation {
+    sinty.Invocation {
+        pointer = call.pointer Sender = text.Copy(call.Sender)
+        Path = text.Copy(call.Path) Interface = text.Copy(call.Interface)
+        Method = text.Copy(call.Method)
+    }
+}
+
+fn shellServiceMethod(
+    app sit.Application, owner *void, emitter sinty.Emitter,
+    call sinty.Invocation, args sinty.Variant
+) void {
+    if call.Method == "ShowConfirm" || call.Method == "ShowChoice" {
+        const choice = call.Method == "ShowChoice"
+        shellConfirm(app, retainedShellInvocation(call), args, choice)
+        return
+    }
+    if call.Method == "ShowPermission" {
+        shellPermission(app, retainedShellInvocation(call), args)
+        return
+    }
+    if call.Method == "SnapshotComponent" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(
+                    shellComponentSnapshot(owner, args.At(0).Text()))))
+        return
+    }
+    if call.Method == "OpenSettings" {
+        desktopTextEvent(emitter, shellOpenSettingsCode(), args.At(0).Text())
+    }
+    if call.Method == "OpenAppSettings" {
+        desktopTextEvent(emitter, shellOpenAppSettingsCode(), args.At(0).Text())
+    }
+    if call.Method == "AddFavorite" {
+        desktopTextEvent(emitter, shellAddFavoriteCode(), args.At(0).Text())
+    }
+    if call.Method == "RemoveFavorite" {
+        desktopTextEvent(emitter, shellRemoveFavoriteCode(), args.At(0).Text())
+    }
+    if call.Method == "MoveFavorite" {
+        desktopTextEvent(emitter, shellMoveFavoriteCode(), args.Print())
+    }
+    if call.Method == "SwitchWindowsNext" {
+        desktopTextEvent(emitter, desktopShortcutCode(), "switch_windows_next")
+    }
+    if call.Method == "SwitchWindowsPrev" {
+        desktopTextEvent(emitter, desktopShortcutCode(), "switch_windows_prev")
+    }
+    call.ReturnEmpty()
+}
+
+struct ShellService {
+    owner gio.Cancellable
+    shell own sinty.Export
+    choice own sinty.Export
+
+    fn SetComponent(self, name String, instance *void) void {
+        if isNull(instance) {
+            sinty.ForgetObjectData(self.owner.Pointer(), name)
+            return
+        }
+        sinty.SetObjectReference(self.owner.Pointer(), name, instance)
+    }
+}
+
+fn NewShellService(
+    app sit.Application, emitter sinty.Emitter
+) Result<ShellService, String> {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .Err("Session bus not available") }
+    }
+    const owner = gio.NewCancellable()
+    const source = owner.Pointer()
+    const native = app.Pointer()
+    const shell = bus.Export(shellServicePath(), shellServiceDocument(),
+        shellServiceName(), fn(call sinty.Invocation, args sinty.Variant) void
+        capture(source, native, emitter) {
+            const application = sit.ApplicationFrom(native, false)
+            shellServiceMethod(application, source, emitter, call, args)
+        }
+    ) else problem { return .Err(problem) }
+    const choice = bus.Export(shellChoicePath(), shellChoiceDocument(),
+        shellChoiceName(), fn(call sinty.Invocation, args sinty.Variant) void
+        capture(source, native, emitter) {
+            const application = sit.ApplicationFrom(native, false)
+            shellServiceMethod(application, source, emitter, call, args)
+        }
+    ) else problem { return .Err(problem) }
+    .Ok(ShellService { owner = owner shell = $shell choice = $choice })
+}
+
+fn openDesktopShellService(
+    app sit.Application, emitter sinty.Emitter
+) Option<ShellService> {
+    const serviceHandle = NewShellService(app, emitter) else problem {
+        warning("Shell service: " + problem)
+        return .None
+    }
+    .Some($serviceHandle)
+}
+
+fn openShellSettings(
+    &sidebar Sidebar, &window SettingsWindow, settings gio.Settings, page String
+) void {
+    var target = text.Copy(page)
+    var title = ""
+    match text.Find(target, "#") {
+        Some(index): {
+            const name = text.Slice(page, 0, index) else { return }
+            target = name
+            title = texts.Slice(page, index + 1, text.ByteLen(page))
+        }
+        None: {}
+    }
+    if target == "" { target = "desktop" }
+    if notificationSettingBool(settings, "settings-in-window", false) {
+        window.OpenPage(target)
+        if title != "" { window.View.RevealTitle(target, title) }
+        return
+    }
+    if title != "" {
+        sidebar.RevealSettingTitle(target, title)
+        return
+    }
+    sidebar.OpenPage(target)
+}
+
+fn openShellApplicationDetails(
+    &sidebar Sidebar, &window SettingsWindow, settings gio.Settings,
+    catalog DesktopAppCatalog, id String
+) void {
+    match catalog.Resolve(id) {
+        Some(info): {
+            if notificationSettingBool(settings, "settings-in-window", false) {
+                window.View.OpenAppDetails(info, "apps")
+                window.Window.Present()
+                return
+            }
+            sidebar.OpenAppDetails(info)
+        }
+        None: { openShellSettings(&sidebar, &window, settings, "apps") }
+    }
+}

@@ -1,0 +1,178 @@
+package shell
+
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn desktopPolicyField(file String, name String) String {
+    const data = fs.ReadTextSync(file, 1048576) else { return "" }
+    const root = json.Parse(data) else { return "" }
+    match root {
+        Object(fields): {
+            var object = fields
+            return memberText(&object, name, "")
+        }
+        _: {}
+    }
+    ""
+}
+
+fn desktopKioskApp() String {
+    var policy = "/var/lib/sinty-it/policy.json"
+    match environmentValue("SINTY_POLICY_FILE") {
+        Some(configured): {
+            if configured != "" { policy = text.Copy(configured) }
+        }
+        None: {}
+    }
+    texts.Trim(desktopPolicyField(policy, "kiosk.app"))
+}
+
+fn parentalPolicyDirectory() String {
+    const defaultPath = "/var/lib/singularity/parental"
+    var configDirs = "/etc/xdg"
+    match environmentValue("XDG_CONFIG_DIRS") {
+        Some(configured): {
+            if configured != "" { configDirs = text.Copy(configured) }
+        }
+        None: {}
+    }
+    var dirs = texts.Split(configDirs, 58).Without("")
+    dirs.Append("/etc")
+    const config = glib.NewKeyFile()
+    var index = 0
+    while index < dirs.Len() {
+        const name = path.Join(dirs.At(index),
+            "singularity/parental-controls.conf")
+        index += 1
+        match config.LoadFromFile(name, 0) {
+            Ok: {
+                const value = config.GetString("Policy", "Directory") else {
+                    return defaultPath
+                }
+                const directory = texts.Trim(value)
+                if text.StartsWith(directory, "/") { return directory }
+                return defaultPath
+            }
+            Err(problem): { discard problem }
+        }
+    }
+    defaultPath
+}
+
+fn desktopPolicyAppId(value String) String {
+    const id = texts.Lower(texts.Trim(value))
+    if !text.EndsWith(id, ".desktop") return text.Copy(id)
+    const stem = text.Slice(id, 0, text.ByteLen(id) - 8) else { return "" }
+    stem
+}
+
+fn desktopPolicyUserName(value String) bool {
+    if value == "" || value == "." || value == ".." ||
+        text.ByteLen(value) > 64 || text.StartsWith(value, "-") { return false }
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const byte = texts.ByteAt(value, index)
+        index += 1
+        if byte >= 48 && byte <= 57 continue
+        if byte >= 65 && byte <= 90 continue
+        if byte >= 97 && byte <= 122 continue
+        if byte == 45 || byte == 46 || byte == 95 continue
+        return false
+    }
+    true
+}
+
+fn desktopProgramName(value String) String {
+    const parts = texts.Split(value, 47).Without("")
+    if parts.Len() == 0 return ""
+    parts.At(parts.Len() - 1)
+}
+
+// Holds this session's kiosk and parental launch rules.
+struct DesktopLaunchPolicy {
+    kiosk String
+    kioskClass String
+    blocked texts.List
+
+    // Reports whether the desktop application is permitted.
+    fn Visible(self, id String) bool {
+        const normalized = desktopPolicyAppId(id)
+        if self.kiosk != "" && normalized != self.kiosk &&
+            normalized != self.kioskClass { return false }
+        !self.blocked.Contains(normalized)
+    }
+
+    // Applies the session policy to a command-line executable.
+    fn PermitsProgram(self, program String) bool {
+        if self.kiosk != "" return false
+        const base = desktopProgramName(program)
+        var index = 0
+        while index < self.blocked.Len() {
+            const id = self.blocked.At(index)
+            index += 1
+            match gio.DesktopAppInfoNew(id + ".desktop") {
+                Some(app): {
+                    const executable = desktopProgramName(app.GetExecutable())
+                    if executable == base return false
+                }
+                None: {}
+            }
+        }
+        true
+    }
+}
+
+// Loads the current kiosk and parental launch restrictions.
+fn ReadDesktopLaunchPolicy() DesktopLaunchPolicy {
+    const configured = desktopKioskApp()
+    var kiosk = ""
+    var kioskClass = ""
+    if configured != "" {
+        const candidate = desktopPolicyAppId(configured)
+        match gio.DesktopAppInfoNew(candidate + ".desktop") {
+            Some(info): {
+                kiosk = text.Copy(candidate)
+                kioskClass = texts.Lower(
+                    gio.DesktopAppInfoGetString(info, "StartupWMClass")
+                )
+            }
+            None: {}
+        }
+    }
+    var blocked = texts.NewList()
+    const user = glib.GetUserName()
+    if desktopPolicyUserName(user) {
+        const file = path.Join(parentalPolicyDirectory(), user + ".conf")
+        const policy = glib.NewKeyFile()
+        match policy.LoadFromFile(file, 0) {
+            Ok: {
+                match policy.GetStringList("Apps", "Blocked") {
+                    Ok(values): {
+                        var pending = values
+                        while !pending.IsEmpty() {
+                            match pending.PopFront() {
+                                Some(value): {
+                                    const id = desktopPolicyAppId(value)
+                                    if id != "" { blocked.Append($id) }
+                                }
+                                None: { break }
+                            }
+                        }
+                    }
+                    Err(problem): { discard problem }
+                }
+            }
+            Err(problem): { discard problem }
+        }
+    }
+    DesktopLaunchPolicy {
+        kiosk = kiosk
+        kioskClass = kioskClass
+        blocked = $blocked
+    }
+}

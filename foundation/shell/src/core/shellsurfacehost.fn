@@ -1,0 +1,679 @@
+package shell
+
+import sinty.collections as col
+import sit
+import sit.display as display
+import sit.glib as glib
+import sit.gobject as gobject
+
+// Applies ShellSurfaceAnchor layer-shell edges and exclusive zone to window.
+fn ApplyShellSurfaceAnchor(
+    window sit.IsWindow,
+    anchor ShellSurfaceAnchor
+) void {
+    match anchor {
+        Bottom: {
+            sit.LayerSetAnchor(window, .Bottom, true)
+            sit.LayerSetExclusiveZone(window, 0)
+        }
+        Top: {
+            sit.LayerSetAnchor(window, .Top, true)
+            sit.LayerSetAnchor(window, .Left, true)
+            sit.LayerSetAnchor(window, .Right, true)
+            sit.LayerAutoExclusiveZoneEnable(window)
+        }
+        Left: {
+            sit.LayerSetAnchor(window, .Left, true)
+            sit.LayerSetAnchor(window, .Top, true)
+            sit.LayerSetAnchor(window, .Bottom, true)
+            sit.LayerSetExclusiveZone(window, 0)
+        }
+        Right: {
+            sit.LayerSetAnchor(window, .Right, true)
+            sit.LayerSetAnchor(window, .Top, true)
+            sit.LayerSetAnchor(window, .Bottom, true)
+            sit.LayerSetExclusiveZone(window, 0)
+        }
+        Fullscreen: {
+            sit.LayerSetAnchor(window, .Top, true)
+            sit.LayerSetAnchor(window, .Bottom, true)
+            sit.LayerSetAnchor(window, .Left, true)
+            sit.LayerSetAnchor(window, .Right, true)
+            sit.LayerSetExclusiveZone(window, -1)
+        }
+    }
+}
+
+// Shell-owned layer-shell window hosting a ContentInjection plugin widget.
+struct ShellSurfaceHost {
+    // Underlying layer-shell application window.
+    Window sit.Window
+    // Role currently hosted by this window.
+    Role ShellRole
+    // Monitor pointer this host window is bound to.
+    MonitorPtr *void
+    // Provider id that created the hosted content widget.
+    ProviderId u64
+    // True once Destroy has torn down the host window.
+    Destroyed bool
+
+    // Tears down the host window safely without leaving stale layer buffers.
+    fn Destroy(&self) void {
+        if self.Destroyed return
+        self.Destroyed = true
+        self.Window.SetSensitive(false)
+        CloseLayerWindow(self.Window)
+        ReleaseWindowTree(self.Window)
+        self.Window.Destroy()
+    }
+}
+
+// Creates a ShellSurfaceHost for provider on monitor, or None if declined.
+// When provider.CreateContent(monitor) returns null, no window is created so
+// the caller can fall back to the next provider or the built-in surface.
+fn NewShellSurfaceHost(
+    app sit.IsApplication,
+    provider ShellSurfaceProviderHandle,
+    monitor display.IsMonitor
+) Option<ShellSurfaceHost> {
+    const contentPtr = provider.CreateContent(monitor.Pointer())
+    if isNull(contentPtr) return .None
+    const content = sit.WidgetFrom(contentPtr, true)
+    match content.GetParent() {
+        Some(parent): { discard parent return .None }
+        None: {}
+    }
+    const win = sit.NewApplicationWindow(app)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    sit.LayerInitForWindow(win)
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetLayer(win, .Overlay)
+    ApplyShellSurfaceAnchor(win, provider.Anchor)
+    win.SetChild(content)
+    win.Present()
+    .Some(
+        ShellSurfaceHost {
+        Window = sit.WindowFrom(win.Pointer(), false)
+        Role = provider.Role
+        MonitorPtr = monitor.Pointer()
+        ProviderId = provider.Id
+        Destroyed = false
+    }
+    )
+}
+
+// Desired surface placement for one (role, monitor) pair.
+struct ShellSurfaceTarget implements col.Cloner<ShellSurfaceTarget> {
+    // Surface role requested for this monitor (e.g. Panel or Dock).
+    Role ShellRole
+    // Live GdkMonitor pointer.
+    MonitorPtr *void
+
+    // Returns a copy of this target.
+    fn Clone(self) ShellSurfaceTarget {
+        ShellSurfaceTarget {
+            Role = self.Role
+            MonitorPtr = self.MonitorPtr
+        }
+    }
+}
+
+// Active per-(role, monitor) surface binding tracked by ShellSurfaceManager.
+struct activeSurfaceBinding implements col.Cloner<activeSurfaceBinding> {
+    Role ShellRole
+    MonitorPtr *void
+    KeepsMonitor bool
+    Provider ShellSurfaceProviderHandle
+    RegistryRevision u64
+    HasHost bool
+    HostWindowPtr *void
+
+    fn Clone(self) activeSurfaceBinding {
+        activeSurfaceBinding {
+            Role = self.Role
+            MonitorPtr = self.MonitorPtr
+            KeepsMonitor = self.KeepsMonitor
+            Provider = self.Provider.Clone()
+            RegistryRevision = self.RegistryRevision
+            HasHost = self.HasHost
+            HostWindowPtr = self.HostWindowPtr
+        }
+    }
+}
+
+// Result of reconciling desired (role, monitor) targets against the registry.
+struct ShellSurfaceSyncResult {
+    // Targets that should use the shell's built-in surface (unclaimed or
+    // declined by every ContentInjection candidate).
+    BuiltinTargets col.Vec<ShellSurfaceTarget>
+    // Targets actively served by a plugin provider (hosted or provider-owned).
+    PluginTargets col.Vec<ShellSurfaceTarget>
+
+    // Reports whether (role, monitorPtr) should render the built-in surface.
+    fn NeedsBuiltin(self, role ShellRole, monitorPtr *void) bool {
+        var i i32 = 0
+        while i < self.BuiltinTargets.Len() {
+            const cur = col.At(self.BuiltinTargets, i)
+            if ShellRolesEqual(cur.Role, role) &&
+                cur.MonitorPtr == monitorPtr {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    // Reports whether (role, monitorPtr) is served by a plugin surface.
+    fn IsPluginServed(self, role ShellRole, monitorPtr *void) bool {
+        var i i32 = 0
+        while i < self.PluginTargets.Len() {
+            const cur = col.At(self.PluginTargets, i)
+            if ShellRolesEqual(cur.Role, role) &&
+                cur.MonitorPtr == monitorPtr {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+}
+
+// Collects all currently valid monitors from the default display.
+fn CollectActiveMonitors() col.Vec<*void> {
+    var out = col.NewVec<*void>()
+    const disp = match display.DisplayGetDefault() {
+        Some(d): d
+        None: { return out }
+    }
+    const count = display.DisplayMonitorCount(disp)
+    var i u32 = 0
+    while i < count {
+        match display.DisplayMonitorAt(disp, i) {
+            Some(mon): {
+                if mon.IsValid() {
+                    out.Push(mon.Pointer())
+                }
+            }
+            None: {}
+        }
+        i += 1
+    }
+    out
+}
+
+// Resolves the primary monitor matching a connector name, or the first valid.
+fn ResolvePrimaryMonitor(preferredConnector String) Option<*void> {
+    const disp = match display.DisplayGetDefault() {
+        Some(d): d
+        None: { return .None }
+    }
+    const count = display.DisplayMonitorCount(disp)
+    var first *void = nullSurfacePointer()
+    var i u32 = 0
+    while i < count {
+        match display.DisplayMonitorAt(disp, i) {
+            Some(mon): {
+                if mon.IsValid() {
+                    if isNull(first) {
+                        first = mon.Pointer()
+                    }
+                    if preferredConnector != "" &&
+                        mon.GetConnector() == preferredConnector {
+                        return .Some(mon.Pointer())
+                    }
+                }
+            }
+            None: {}
+        }
+        i += 1
+    }
+    if isNull(first) return .None
+    .Some(first)
+}
+
+fn targetListContains(
+    targets col.Vec<ShellSurfaceTarget>,
+    role ShellRole,
+    monitorPtr *void
+) bool {
+    var i i32 = 0
+    while i < targets.Len() {
+        const cur = col.At(targets, i)
+        if ShellRolesEqual(cur.Role, role) && cur.MonitorPtr == monitorPtr {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn monitorPointerValid(monitorPtr *void) bool {
+    if isNull(monitorPtr) return false
+    display.MonitorFrom(monitorPtr, false).IsValid()
+}
+
+fn teardownBinding(binding activeSurfaceBinding) void {
+    destroyBindingSurface(binding)
+    if binding.Provider.IsObject {
+        gobject.Unref(binding.Provider.ObjectPtr)
+    }
+    if binding.KeepsMonitor { gobject.Unref(binding.MonitorPtr) }
+}
+
+fn destroyBindingSurface(binding activeSurfaceBinding) void {
+    if binding.HasHost && !isNull(binding.HostWindowPtr) {
+        const win = sit.WindowFrom(binding.HostWindowPtr, false)
+        win.SetSensitive(false)
+        CloseLayerWindow(win)
+        ReleaseWindowTree(win)
+        win.Destroy()
+        gobject.Unref(binding.HostWindowPtr)
+        return
+    }
+    if ShellSurfaceModesEqual(binding.Provider.Mode, .SurfaceOwnership) {
+        if !isNull(binding.MonitorPtr) {
+            binding.Provider.SurfaceDeactivate(binding.MonitorPtr)
+        }
+    }
+}
+
+// Coordinates plugin-owned and shell-hosted surfaces across monitors,
+// hotplug events and live provider reassignment.
+struct ShellSurfaceManager {
+    // Underlying provider registry.
+    Registry ShellSurfaceRegistry
+    // Active per-(role, monitor) bindings.
+    bindings col.Vec<activeSurfaceBinding>
+    // Connected PluginContext and display signal handlers.
+    signals SignalBag
+    // Connected display pointer for monitor hotplug cleanup.
+    displayPtr *void
+    // Connected items-changed handler id on the display monitor list.
+    monitorsHandler u64
+    // Pending idle source id for coalesced reconcile notifications.
+    idleSource u32
+    // Guard preventing re-entrant reconcile loops.
+    reconciling bool
+    // Callback triggered (debounced on idle) when desktop should reconcile.
+    hasReconcileCallback bool
+    onReconcileRequested fn() void
+
+    fn drop(&self) void {
+        self.Dispose()
+    }
+
+    // Disconnects all external signals, cancels pending idle and tears down
+    // every active plugin surface binding.
+    fn Dispose(&self) void {
+        if self.idleSource != 0 {
+            discard glib.SourceRemove(self.idleSource)
+            self.idleSource = 0
+        }
+        self.signals.Clear()
+        if !isNull(self.displayPtr) && self.monitorsHandler != 0 {
+            const disp = display.DisplayFrom(self.displayPtr, false)
+            display.DisconnectMonitorsChanged(disp, self.monitorsHandler)
+            self.monitorsHandler = 0
+        }
+        if !isNull(self.displayPtr) {
+            gobject.Unref(self.displayPtr)
+            self.displayPtr = nullSurfacePointer()
+        }
+        self.TeardownAll()
+        self.Registry.Clear()
+    }
+
+    // Registers the desktop callback invoked on idle when registry or monitors
+    // change so the shell can re-run Reconcile and sync built-in surfaces.
+    fn SetOnReconcileRequested(&self, $handler fn() void) void {
+        self.hasReconcileCallback = true
+        self.onReconcileRequested = $handler
+    }
+
+    // Schedules a single idle callback to trigger live reassignment or hotplug.
+    fn ScheduleReconcile(&self) void {
+        if self.idleSource != 0 || !self.hasReconcileCallback return
+        const cb = self.onReconcileRequested
+        self.idleSource = glib.IdleAddFull(
+            200,
+            fn() bool capture(cb) {
+                cb()
+                false
+            }
+        )
+    }
+
+    // Clears the pending idle source marker at the start of a reconcile pass.
+    fn ClearPendingIdle(&self) void {
+        self.idleSource = 0
+    }
+
+    // Connects monitor hotplug notifications on disp to onMonitorsChanged.
+    fn AttachDisplay(
+        &self,
+        disp display.IsDisplay,
+        $onMonitorsChanged fn() void
+    ) void {
+        if !isNull(self.displayPtr) && self.monitorsHandler != 0 {
+            const prev = display.DisplayFrom(self.displayPtr, false)
+            display.DisconnectMonitorsChanged(prev, self.monitorsHandler)
+            self.monitorsHandler = 0
+            gobject.Unref(self.displayPtr)
+        }
+        self.displayPtr = gobject.Ref(disp.Pointer())
+        self.monitorsHandler = display.ConnectMonitorsChanged(
+            disp,
+            fn(position u32, removed u32, added u32) void
+            capture($onMonitorsChanged) {
+                discard position
+                discard removed
+                discard added
+                onMonitorsChanged()
+            }
+        )
+    }
+
+    // Connects SingularityPluginContext provider-added and provider-removed
+    // signals to callbacks that update this manager's registry.
+    fn AttachPluginContext(
+        &self,
+        contextPtr *void,
+        $onAdded fn(*void) void,
+        $onRemoved fn(*void) void
+    ) void {
+        if isNull(contextPtr) return
+        const addedId = ConnectPluginSurfaceSignal(
+            contextPtr,
+            "shell-surface-provider-added",
+            $onAdded
+        )
+        self.signals.Add(contextPtr, addedId)
+        const removedId = ConnectPluginSurfaceSignal(
+            contextPtr,
+            "shell-surface-provider-removed",
+            $onRemoved
+        )
+        self.signals.Add(contextPtr, removedId)
+    }
+
+    // Handles a provider added from PluginContext and schedules reconciliation.
+    fn OnProviderObjectAdded(&self, providerPtr *void) void {
+        match self.Registry.AddObject(providerPtr) {
+            Some(_): self.ScheduleReconcile()
+            None: {}
+        }
+    }
+
+    // Handles a provider removed from PluginContext and schedules reconcile.
+    fn OnProviderObjectRemoved(&self, providerPtr *void) void {
+        if self.Registry.RemoveObject(providerPtr) {
+            self.ScheduleReconcile()
+        }
+    }
+
+    // Returns the number of currently active (role, monitor) plugin bindings.
+    fn ActiveBindingCount(self) i32 {
+        self.bindings.Len()
+    }
+
+    fn HostedWindow(self, role ShellRole, monitorPtr *void) *void {
+        const index = self.findBindingIndex(role, monitorPtr)
+        if index < 0 return nullSurfacePointer()
+        const binding = col.At(self.bindings, index)
+        binding.HostWindowPtr
+    }
+
+    // Tears down every active binding for role (hosted and provider-owned).
+    fn TeardownRole(&self, role ShellRole) void {
+        var i i32 = 0
+        while i < self.bindings.Len() {
+            const cur = col.At(self.bindings, i)
+            if ShellRolesEqual(cur.Role, role) {
+                const removed = self.bindings.RemoveAt(i)
+                teardownBinding(removed)
+                continue
+            }
+            i += 1
+        }
+    }
+
+    // Tears down every active plugin binding across all roles and monitors.
+    fn TeardownAll(&self) void {
+        while self.bindings.Len() > 0 {
+            const removed = self.bindings.RemoveAt(0)
+            teardownBinding(removed)
+        }
+    }
+
+    fn findBindingIndex(self, role ShellRole, monitorPtr *void) i32 {
+        var i i32 = 0
+        while i < self.bindings.Len() {
+            const cur = col.At(self.bindings, i)
+            if ShellRolesEqual(cur.Role, role) &&
+                cur.MonitorPtr == monitorPtr {
+                return i
+            }
+            i += 1
+        }
+        - 1
+    }
+
+    fn pruneStaleBindings(
+        &self,
+        targets col.Vec<ShellSurfaceTarget>,
+        checkMonitorValidity bool
+    ) void {
+        const rev = self.Registry.Revision()
+        var i i32 = 0
+        while i < self.bindings.Len() {
+            const cur = col.At(self.bindings, i)
+            const wanted = targetListContains(targets, cur.Role, cur.MonitorPtr)
+            const validMon = if checkMonitorValidity {
+                monitorPointerValid(cur.MonitorPtr)
+            } else {
+                !isNull(cur.MonitorPtr)
+            }
+            const registered = self.Registry.HasProvider(cur.Provider.Id)
+            const needsReassign = if cur.RegistryRevision == rev {
+                false
+            } else {
+                match self.Registry.Claimant(cur.Role) {
+                    Some(best): best.Id != cur.Provider.Id ||
+                        !ShellSurfaceModesEqual(best.Mode, cur.Provider.Mode)
+                    None: true
+                }
+            }
+            if !wanted || !validMon || !registered || needsReassign {
+                const removed = self.bindings.RemoveAt(i)
+                teardownBinding(removed)
+                continue
+            }
+            i += 1
+        }
+    }
+
+    fn activateForTarget(
+        &self,
+        app sit.IsApplication,
+        target ShellSurfaceTarget
+    ) bool {
+        const rev = self.Registry.Revision()
+        const candidates = self.Registry.CandidatesForRole(target.Role)
+        var i i32 = 0
+        while i < candidates.Len() {
+            const prov = col.At(candidates, i)
+            if prov.IsObject { discard gobject.Ref(prov.ObjectPtr) }
+            if ShellSurfaceModesEqual(prov.Mode, .SurfaceOwnership) {
+                prov.SurfaceActivate(target.MonitorPtr)
+                self.bindings.Push(
+                    activeSurfaceBinding {
+                    Role = target.Role
+                    MonitorPtr = gobject.Ref(target.MonitorPtr)
+                    KeepsMonitor = true
+                    Provider = prov.Clone()
+                    RegistryRevision = rev
+                    HasHost = false
+                    HostWindowPtr = nullSurfacePointer()
+                }
+                )
+                return true
+            }
+            const mon = display.MonitorFrom(target.MonitorPtr, false)
+            match NewShellSurfaceHost(app, prov, mon) {
+                Some(host): {
+                    const winRef = gobject.Ref(host.Window.Pointer())
+                    self.bindings.Push(
+                        activeSurfaceBinding {
+                        Role = target.Role
+                        MonitorPtr = gobject.Ref(target.MonitorPtr)
+                        KeepsMonitor = true
+                        Provider = prov.Clone()
+                        RegistryRevision = rev
+                        HasHost = true
+                        HostWindowPtr = winRef
+                    }
+                    )
+                    return true
+                }
+                None: {}
+            }
+            if prov.IsObject { gobject.Unref(prov.ObjectPtr) }
+            i += 1
+        }
+        false
+    }
+
+    // Reconciles active plugin surfaces with desired (role, monitor) targets.
+    // Returns which targets are served by plugins and which need built-in UI.
+    fn Reconcile(
+        &self,
+        app sit.IsApplication,
+        targets col.Vec<ShellSurfaceTarget>
+    ) ShellSurfaceSyncResult {
+        var result = ShellSurfaceSyncResult {
+            BuiltinTargets = col.NewVec<ShellSurfaceTarget>()
+            PluginTargets = col.NewVec<ShellSurfaceTarget>()
+        }
+        if self.reconciling return result
+        self.reconciling = true
+        self.ClearPendingIdle()
+        self.pruneStaleBindings(targets, true)
+
+        var i i32 = 0
+        while i < targets.Len() {
+            const target = col.At(targets, i)
+            if !monitorPointerValid(target.MonitorPtr) {
+                i += 1
+                continue
+            }
+            if self.findBindingIndex(target.Role, target.MonitorPtr) >= 0 {
+                result.PluginTargets.Push(target.Clone())
+                i += 1
+                continue
+            }
+            if self.activateForTarget(app, target) {
+                result.PluginTargets.Push(target.Clone())
+            } else {
+                result.BuiltinTargets.Push(target.Clone())
+            }
+            i += 1
+        }
+
+        self.reconciling = false
+        result
+    }
+
+    // Reconciles active bindings without requiring a GTK Application, for
+    // SurfaceOwnership providers and headless/pure-state orchestration.
+    fn ReconcileOwnedOnly(
+        &self,
+        targets col.Vec<ShellSurfaceTarget>
+    ) ShellSurfaceSyncResult {
+        var result = ShellSurfaceSyncResult {
+            BuiltinTargets = col.NewVec<ShellSurfaceTarget>()
+            PluginTargets = col.NewVec<ShellSurfaceTarget>()
+        }
+        if self.reconciling return result
+        self.reconciling = true
+        self.ClearPendingIdle()
+        self.pruneStaleBindings(targets, false)
+
+        const rev = self.Registry.Revision()
+        var i i32 = 0
+        while i < targets.Len() {
+            const target = col.At(targets, i)
+            if self.findBindingIndex(target.Role, target.MonitorPtr) >= 0 {
+                result.PluginTargets.Push(target.Clone())
+                i += 1
+                continue
+            }
+            match self.Registry.Claimant(target.Role) {
+                Some(prov): {
+                    if ShellSurfaceModesEqual(prov.Mode, .SurfaceOwnership) {
+                        if prov.IsObject { discard gobject.Ref(prov.ObjectPtr) }
+                        prov.SurfaceActivate(target.MonitorPtr)
+                        self.bindings.Push(
+                            activeSurfaceBinding {
+                            Role = target.Role
+                            MonitorPtr = target.MonitorPtr
+                            KeepsMonitor = false
+                            Provider = prov.Clone()
+                            RegistryRevision = rev
+                            HasHost = false
+                            HostWindowPtr = nullSurfacePointer()
+                        }
+                        )
+                        result.PluginTargets.Push(target.Clone())
+                    } else {
+                        result.BuiltinTargets.Push(target.Clone())
+                    }
+                }
+                None: result.BuiltinTargets.Push(target.Clone())
+            }
+            i += 1
+        }
+
+        self.reconciling = false
+        result
+    }
+
+    // Routes a toggle request to the active claimant for role.
+    // Returns true if a plugin handled the toggle, false for built-in fallback.
+    fn ToggleRole(self, role ShellRole) bool {
+        match self.Registry.Claimant(role) {
+            Some(prov): {
+                prov.Toggle()
+                true
+            }
+            None: false
+        }
+    }
+
+    // Routes Overview toggle matching main.vala (Overview, else Launcher).
+    fn ToggleOverviewOrLauncher(self) bool {
+        if self.ToggleRole(.Overview) return true
+        self.ToggleRole(.Launcher)
+    }
+
+    // Reports whether either Overview or Launcher is currently claimed.
+    fn IsOverviewClaimed(self) bool {
+        self.Registry.IsClaimed(.Overview) ||
+            self.Registry.IsClaimed(.Launcher)
+    }
+}
+
+// Creates a ShellSurfaceManager with an empty ShellSurfaceRegistry.
+fn NewShellSurfaceManager() ShellSurfaceManager {
+    ShellSurfaceManager {
+        Registry = NewShellSurfaceRegistry()
+        bindings = col.NewVec<activeSurfaceBinding>()
+        signals = NewSignalBag()
+        displayPtr = nullSurfacePointer()
+        monitorsHandler = 0
+        idleSource = 0
+        reconciling = false
+        hasReconcileCallback = false
+        onReconcileRequested = fn() void {}
+    }
+}

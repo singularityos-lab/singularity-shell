@@ -4,7 +4,13 @@ import sinty
 import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.collections
 import std.format
+import std.text
+import texts
 
 // Calendar event record displayed and edited in CalendarView.
 struct CalendarEventItem implements col.Cloner<CalendarEventItem> {
@@ -18,7 +24,7 @@ struct CalendarEventItem implements col.Cloner<CalendarEventItem> {
     Description String
     // CSS colour string for the event indicator bar.
     Color String
-    // Start year, month (1..=12), day (1..=31), hour, minute.
+    // Start year.
     Year i32
     // Start month in 1..=12.
     Month i32
@@ -109,23 +115,13 @@ fn CalendarMonthName(month i32) String {
     i18n.Tr(names[idx])
 }
 
-fn padTwo(value i32) String {
+fn calPadTwo(value i32) String {
     const s = format.I32(value)
     if value < 10 return "0" + s
     s
 }
 
-// Row widget handles for one event in CalendarView so callers can bind clicks.
-struct CalendarEventRowHandles {
-    // Event identifier.
-    EventId String
-    // Edit button (sensitive when writable).
-    EditButton sit.Button
-    // Delete button (sensitive when writable).
-    DeleteButton sit.Button
-}
-
-// Month grid and day-event list widget for the shell sidebar/calendar panel.
+// Month grid and day-event list widget backed by CalendarReadView.
 struct CalendarView {
     // Root vertical container widget.
     Root sit.Box
@@ -133,19 +129,36 @@ struct CalendarView {
     MonthLabel sit.Label
     // 7-column calendar day grid.
     Grid sit.Grid
-    // Container holding the current day's events PreferencesGroup.
-    EventsHost sit.Box
-    // Currently displayed year.
-    Year i32
-    // Currently displayed month (1..=12).
-    Month i32
-    // Selected day in the current month (0 when none selected).
-    SelectedDay i32
+    // Events PreferencesGroup for the selected day.
+    EventsGroup sinty.PreferencesGroup
 
-    // Moves the displayed month by delta (-1 or +1) and updates the header.
-    fn StepMonth(&self, delta i32) void {
-        var m = self.Month + delta
-        var y = self.Year
+    // Refreshes the month grid and events list from CalendarReadView.
+    fn Refresh(self) void {
+        calRefresh(self.Root.Pointer())
+    }
+
+    // Selects a day of the currently displayed month and refreshes events.
+    fn SelectDay(self, day i32) void {
+        const root = self.Root.Pointer()
+        sinty.SetObjectNumber(
+            root,
+            "cal-sel-y",
+            sinty.ObjectNumber(root, "cal-y", 2026.0)
+        )
+        sinty.SetObjectNumber(
+            root,
+            "cal-sel-m",
+            sinty.ObjectNumber(root, "cal-m", 1.0)
+        )
+        sinty.SetObjectNumber(root, "cal-sel-d", f64.From(day))
+        calUpdateEvents(root)
+    }
+
+    // Moves the displayed month by delta (-1 or +1) and refreshes.
+    fn StepMonth(self, delta i32) void {
+        const root = self.Root.Pointer()
+        var y = calInt(root, "cal-y", 2026)
+        var m = calInt(root, "cal-m", 1) + delta
         while m < 1 {
             m += 12
             y -= 1
@@ -154,238 +167,467 @@ struct CalendarView {
             m -= 12
             y += 1
         }
-        self.Year = y
-        self.Month = m
-        self.MonthLabel.SetLabel(CalendarMonthName(m) + " " + format.I32(y))
+        sinty.SetObjectNumber(root, "cal-y", f64.From(y))
+        sinty.SetObjectNumber(root, "cal-m", f64.From(m))
+        calRefresh(root)
+    }
+}
+
+fn calInt(root *void, key String, fallback i32) i32 {
+    match i32.From(sinty.ObjectNumber(root, key, f64.From(fallback))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            fallback
+        }
+    }
+}
+
+fn calViewFromRoot(root *void) CalendarView {
+    CalendarView {
+        Root = sit.BoxFrom(root, false)
+        MonthLabel = sit.LabelFrom(
+            sinty.ObjectPointer(root, "cal-month-lbl"),
+            false
+        )
+        Grid = sit.GridFrom(sinty.ObjectPointer(root, "cal-grid"), false)
+        EventsGroup = sinty.PreferencesGroupFrom(
+            sinty.ObjectPointer(root, "cal-events-grp")
+        )
+    }
+}
+
+fn calOpenApp() void {
+    const exe = glib.FindProgramInPath("singularity-calendar")
+    if exe == "" {
+        glib.Warning("Singularity", "calendar: Calendar app not installed")
+        return
+    }
+    var argv = collections.NewQueue<String>()
+    argv.Enqueue($exe)
+    // Spawn result is ignored because the external calendar opens detached.
+    discard glib.SpawnWatched($argv, fn(status i32) void { discard status })
+}
+
+fn calPopulateGrid(
+    root *void,
+    grid sit.Grid,
+    year i32,
+    month i32,
+    events col.Vec<CalendarEventItem>
+) void {
+    const days [7]String = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    var dIdx usize = 0
+    var colIdx i32 = 0
+    while dIdx < 7 {
+        const lbl = sit.NewLabel(days[dIdx])
+        lbl.AddCssClass("dim-label")
+        grid.Attach(lbl, colIdx, 0, 1, 1)
+        dIdx += 1
+        colIdx += 1
     }
 
-    // Rebuilds the 7-column day grid for (Year, Month) highlighting today and
-    // marking days that have events in monthEvents.
-    fn PopulateGrid(
-        self,
-        todayYear i32,
-        todayMonth i32,
-        todayDay i32,
-        monthEvents col.Vec<CalendarEventItem>,
-        onDayButton fn(i32, sit.Button) void
-    ) void {
-        clearCalendarGrid(self.Grid)
-        self.MonthLabel.SetLabel(
-            CalendarMonthName(self.Month) + " " + format.I32(self.Year)
-        )
-        const weekdays [7]String = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
-        var c i32 = 0
-        while c < 7 {
-            const idx = usize.From(c) else {
+    const now = glib.LocalNow()
+    const isCurMonth = now.Year == year && now.Month == month
+    var row i32 = 1
+    var colPos i32 = CalendarWeekday(year, month, 1)
+    var day i32 = 1
+    const daysCount = CalendarDaysInMonth(year, month)
+    while day <= daysCount {
+        const btn = sit.NewButton()
+        btn.AddCssClass("calendar-day-btn")
+        btn.AddCssClass("flat")
+        if isCurMonth && day == now.Day {
+            btn.AddCssClass("today")
+        }
+        var hasEvent = false
+        var eIdx = 0
+        while eIdx < events.Len() {
+            const evt = col.At(events, eIdx)
+            if evt.Year == year && evt.Month == month && evt.Day == day {
+                hasEvent = true
                 break
             }
-            const lbl = sit.NewLabel(weekdays[idx])
-            lbl.AddCssClass("dim-label")
-            self.Grid.Attach(lbl, c, 0, 1, 1)
-            c += 1
+            eIdx += 1
         }
-        const startOffset = CalendarWeekday(self.Year, self.Month, 1)
-        const daysCount = CalendarDaysInMonth(self.Year, self.Month)
-        const isCurrentMonth = todayYear == self.Year &&
-            todayMonth == self.Month
-        var row i32 = 1
-        var colPos = startOffset
-        var day i32 = 1
-        while day <= daysCount {
-            const btn = buildCalendarDayButton(
-                day,
-                isCurrentMonth && day == todayDay,
-                dayHasEvent(monthEvents, self.Year, self.Month, day)
-            )
-            onDayButton(day, btn)
-            self.Grid.Attach(btn, colPos, row, 1, 1)
-            colPos += 1
-            if colPos > 6 {
-                colPos = 0
-                row += 1
-            }
-            day += 1
+        const overlay = sit.NewOverlay()
+        overlay.SetChild(sit.NewLabel(format.I32(day)))
+        if hasEvent {
+            const dot = sit.NewBox(.Horizontal, 0)
+            dot.SetSizeRequest(4, 4)
+            dot.AddCssClass("event-dot")
+            dot.SetHalign(.Center)
+            dot.SetValign(.End)
+            dot.SetMarginBottom(1)
+            overlay.AddOverlay(dot)
         }
-    }
-
-    // Rebuilds the day events list under EventsHost for SelectedDay.
-    fn PopulateEvents(
-        self,
-        dayEvents col.Vec<CalendarEventItem>,
-        hasCalendarApp bool,
-        $onOpenCalendar fn() void,
-        $onAddEvent fn() void,
-        onEventRow fn(CalendarEventRowHandles) void
-    ) void {
-        clearCalendarBox(self.EventsHost)
-        var title = i18n.Tr("Events")
-        if self.SelectedDay > 0 {
-            title = i18n.Tr("Events") + " - " +
-                CalendarMonthName(self.Month) + " " +
-                format.I32(self.SelectedDay) + ", " + format.I32(self.Year)
+        btn.SetChild(overlay)
+        const clickedDay = day
+        discard btn.ConnectClicked(fn() void capture(root, clickedDay) {
+            calViewFromRoot(root).SelectDay(clickedDay)
+        })
+        grid.Attach(btn, colPos, row, 1, 1)
+        colPos += 1
+        if colPos > 6 {
+            colPos = 0
+            row += 1
         }
-        const group = sinty.NewPreferencesGroup(title)
-        if dayEvents.Len() == 0 {
-            const empty = sinty.NewStatusPage(
-                "x-office-calendar-symbolic",
-                i18n.Tr("No Events"),
-                i18n.Tr("Nothing is planned for this day.")
-            )
-            empty.SetCompact(true)
-            if hasCalendarApp {
-                const openBtn = sit.NewButtonWithLabel(
-                    i18n.Tr("Open Calendar")
-                )
-                openBtn.AddCssClass("pill")
-                discard openBtn.ConnectClicked($onOpenCalendar)
-                empty.Add(openBtn)
-            }
-            group.AddRow(empty.Root)
-        } else {
-            var i = 0
-            while i < dayEvents.Len() {
-                const evt = col.At(dayEvents, i)
-                const handles = appendCalendarEventRow(group, evt)
-                onEventRow(handles)
-                i += 1
-            }
-        }
-        const addBtn = sit.NewButtonWithLabel(i18n.Tr("Add Event"))
-        addBtn.AddCssClass("flat")
-        addBtn.SetMarginTop(8)
-        addBtn.SetMarginBottom(8)
-        addBtn.SetMarginStart(12)
-        addBtn.SetMarginEnd(12)
-        discard addBtn.ConnectClicked($onAddEvent)
-        group.AddRow(addBtn)
-        self.EventsHost.Append(group.Root)
+        day += 1
     }
 }
 
-fn dayHasEvent(
-    events col.Vec<CalendarEventItem>,
-    year i32,
-    month i32,
-    day i32
-) bool {
+fn calRefresh(root *void) void {
+    const calView = calViewFromRoot(root)
+    const year = calInt(root, "cal-y", 2026)
+    const month = calInt(root, "cal-m", 1)
+    calView.MonthLabel.SetText(
+        CalendarMonthName(month) + " " + format.I32(year)
+    )
+
+    var more = true
+    while more {
+        match calView.Grid.GetFirstChild() {
+            Some(c): calView.Grid.Remove(c)
+            None: { more = false }
+        }
+    }
+
+    const mgrPtr = sinty.ObjectPointer(root, "cal-mgr")
+    if isNull(mgrPtr) return
+    const mgr = CalendarReadViewFrom(mgrPtr)
+    const events = mgr.Month(year, month)
+    calPopulateGrid(root, calView.Grid, year, month, events)
+
+    const now = glib.LocalNow()
+    const isCurMonth = now.Year == year && now.Month == month
+    if calInt(root, "cal-sel-d", 0) == 0 && isCurMonth {
+        sinty.SetObjectNumber(root, "cal-sel-y", f64.From(now.Year))
+        sinty.SetObjectNumber(root, "cal-sel-m", f64.From(now.Month))
+        sinty.SetObjectNumber(root, "cal-sel-d", f64.From(now.Day))
+    }
+    calUpdateEvents(root)
+}
+
+fn calUpdateEvents(root *void) void {
+    const calView = calViewFromRoot(root)
+    calView.EventsGroup.Clear()
+    const selY = calInt(root, "cal-sel-y", 0)
+    const selM = calInt(root, "cal-sel-m", 0)
+    const selD = calInt(root, "cal-sel-d", 0)
+    if selY == 0 || selM == 0 || selD == 0 {
+        calView.EventsGroup.SetTitle(i18n.Tr("Events"))
+        return
+    }
+    calView.EventsGroup.SetTitle(
+        i18n.Fill1(
+            i18n.Tr("Events - %s"),
+            CalendarMonthName(selM) + " " + format.I32(selD) + ", " +
+            format.I32(selY)
+        )
+    )
+
+    const mgrPtr = sinty.ObjectPointer(root, "cal-mgr")
+    if isNull(mgrPtr) return
+    const mgr = CalendarReadViewFrom(mgrPtr)
+    const monthEvents = mgr.Month(selY, selM)
+    var dayEvents = col.NewVec<CalendarEventItem>()
     var i = 0
-    while i < events.Len() {
-        const evt = col.At(events, i)
-        if evt.Year == year && evt.Month == month && evt.Day == day return true
+    while i < monthEvents.Len() {
+        const evt = col.At(monthEvents, i)
+        if evt.Year == selY && evt.Month == selM && evt.Day == selD {
+            dayEvents.Push($evt)
+        }
         i += 1
     }
-    false
-}
 
-fn buildCalendarDayButton(
-    day i32,
-    isToday bool,
-    hasEvent bool
-) sit.Button {
-    const btn = sit.NewButton()
-    btn.AddCssClass("calendar-day-btn")
-    btn.AddCssClass("flat")
-    if isToday {
-        btn.AddCssClass("today")
-    }
-    const overlay = sit.NewOverlay()
-    overlay.SetChild(sit.NewLabel(format.I32(day)))
-    if hasEvent {
-        const dot = sit.NewBox(.Horizontal, 0)
-        dot.SetSizeRequest(4, 4)
-        dot.AddCssClass("event-dot")
-        dot.SetHalign(.Center)
-        dot.SetValign(.End)
-        dot.SetMarginBottom(1)
-        overlay.AddOverlay(dot)
-    }
-    btn.SetChild(overlay)
-    btn
-}
+    if dayEvents.Len() == 0 {
+        const noEventsRow = sinty.NewPreferencesRow()
+        noEventsRow.Row.SetActivatable(false)
+        const empty = sinty.NewStatusPage(
+            "x-office-calendar-symbolic",
+            i18n.Tr("No Events"),
+            i18n.Tr("Nothing is planned for this day.")
+        )
+        const openBtn = sit.NewButtonWithLabel(i18n.Tr("Open Calendar"))
+        openBtn.AddCssClass("pill")
+        openBtn.SetHalign(.Center)
+        discard openBtn.ConnectClicked(fn() void {
+            calOpenApp()
+        })
+        empty.Root.Append(openBtn)
+        noEventsRow.Row.SetChild(empty.Root)
+        calView.EventsGroup.AddRow(noEventsRow.Row)
+    } else {
+        var idx = 0
+        while idx < dayEvents.Len() {
+            const evt = col.At(dayEvents, idx)
+            idx += 1
+            const timeStr = if evt.AllDay {
+                i18n.Tr("All day")
+            } else {
+                calPadTwo(evt.StartHour) + ":" + calPadTwo(evt.StartMinute)
+            }
+            const row = sinty.NewPreferencesRow()
+            const hbox = sit.NewBox(.Horizontal, 8)
+            hbox.SetMarginTop(8)
+            hbox.SetMarginBottom(8)
+            hbox.SetMarginStart(12)
+            hbox.SetMarginEnd(12)
 
-fn appendCalendarEventRow(
-    group sinty.PreferencesGroup,
-    evt CalendarEventItem
-) CalendarEventRowHandles {
-    const hbox = sit.NewBox(.Horizontal, 8)
-    hbox.SetMarginTop(8)
-    hbox.SetMarginBottom(8)
-    hbox.SetMarginStart(12)
-    hbox.SetMarginEnd(12)
+            const colorBox = sit.NewBox(.Horizontal, 0)
+            colorBox.SetSizeRequest(4, 24)
+            colorBox.AddCssClass("event-color-indicator")
+            hbox.Append(colorBox)
 
-    const colorBox = sit.NewBox(.Horizontal, 0)
-    colorBox.SetSizeRequest(4, 24)
-    colorBox.AddCssClass("event-color-indicator")
-    hbox.Append(colorBox)
+            const textBox = sit.NewBox(.Vertical, 2)
+            textBox.SetHexpand(true)
+            const titleLbl = sit.NewLabel(evt.Title)
+            titleLbl.SetHalign(.Start)
+            titleLbl.AddCssClass("title")
+            const timeLbl = sit.NewLabel(timeStr)
+            timeLbl.SetHalign(.Start)
+            timeLbl.AddCssClass("dim-label")
+            timeLbl.AddCssClass("caption")
+            textBox.Append(titleLbl)
+            textBox.Append(timeLbl)
+            hbox.Append(textBox)
 
-    const textBox = sit.NewBox(.Vertical, 2)
-    textBox.SetHexpand(true)
-    const titleLbl = sit.NewLabel(evt.Title)
-    titleLbl.SetHalign(.Start)
-    titleLbl.AddCssClass("title")
-    textBox.Append(titleLbl)
+            const editBtn = sit.NewButtonFromIconName("edit-symbolic")
+            editBtn.AddCssClass("flat")
+            editBtn.SetTooltipText(i18n.Tr("Edit event"))
+            editBtn.SetSensitive(evt.Writable)
+            const editEvt = evt.Clone()
+            discard editBtn.ConnectClicked(fn() void capture(root, $editEvt) {
+                if editEvt.NeedsCalendarApp {
+                    calOpenApp()
+                } else {
+                    calShowEventDialog(root, .Some(editEvt.Clone()))
+                }
+            })
+            hbox.Append(editBtn)
 
-    var timeStr = padTwo(evt.StartHour) + ":" + padTwo(evt.StartMinute)
-    if evt.AllDay {
-        timeStr = i18n.Tr("All day")
-    }
-    const timeLbl = sit.NewLabel(timeStr)
-    timeLbl.SetHalign(.Start)
-    timeLbl.AddCssClass("dim-label")
-    timeLbl.AddCssClass("caption")
-    textBox.Append(timeLbl)
-    hbox.Append(textBox)
+            const delBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+            delBtn.AddCssClass("flat")
+            delBtn.SetTooltipText(i18n.Tr("Delete event"))
+            delBtn.SetSensitive(evt.Writable)
+            const delEvt = evt.Clone()
+            discard delBtn.ConnectClicked(fn() void capture(root, delEvt) {
+                const mPtr = sinty.ObjectPointer(root, "cal-mgr")
+                if !isNull(mPtr) {
+                    CalendarReadViewFrom(mPtr).Remove(delEvt)
+                }
+            })
+            hbox.Append(delBtn)
 
-    const editBtn = sit.NewButtonFromIconName("edit-symbolic")
-    editBtn.AddCssClass("flat")
-    editBtn.SetTooltipText(i18n.Tr("Edit event"))
-    editBtn.SetSensitive(evt.Writable)
-    hbox.Append(editBtn)
-
-    const delBtn = sit.NewButtonFromIconName("user-trash-symbolic")
-    delBtn.AddCssClass("flat")
-    delBtn.SetTooltipText(i18n.Tr("Delete event"))
-    delBtn.SetSensitive(evt.Writable)
-    hbox.Append(delBtn)
-
-    group.AddRow(hbox)
-    CalendarEventRowHandles {
-        EventId = evt.Id + ""
-        EditButton = editBtn
-        DeleteButton = delBtn
-    }
-}
-
-fn clearCalendarGrid(grid sit.Grid) void {
-    while true {
-        const child = match grid.GetFirstChild() {
-            Some(found): found
-            None: { break }
+            row.Row.SetChild(hbox)
+            calView.EventsGroup.AddRow(row.Row)
         }
-        grid.Remove(child)
     }
+
+    const addRow = sinty.NewPreferencesRow()
+    const addBtn = sit.NewButtonWithLabel(i18n.Tr("Add Event"))
+    addBtn.AddCssClass("flat")
+    addBtn.SetMarginTop(8)
+    addBtn.SetMarginBottom(8)
+    addBtn.SetMarginStart(12)
+    addBtn.SetMarginEnd(12)
+    discard addBtn.ConnectClicked(fn() void capture(root) {
+        calShowEventDialog(root, .None)
+    })
+    addRow.Row.SetChild(addBtn)
+    calView.EventsGroup.AddRow(addRow.Row)
 }
 
-fn clearCalendarBox(box sit.Box) void {
-    while true {
-        const child = match box.GetFirstChild() {
-            Some(found): found
-            None: { break }
+fn calShowEventDialog(
+    root *void,
+    existing Option<CalendarEventItem>
+) void {
+    const app = match gio.ApplicationGetDefault() {
+        Some(a): Option<sit.Application>.Some(
+            sit.ApplicationFrom(a.Pointer(), false)
+        )
+        None: .None
+    }
+    const dlg = sinty.NewShellDialog(app)
+    dlg.Window.SetDefaultSize(360, -1)
+
+    const box = sit.NewBox(.Vertical, 16)
+    box.SetMarginTop(24)
+    box.SetMarginBottom(24)
+    box.SetMarginStart(24)
+    box.SetMarginEnd(24)
+
+    var initTitle = ""
+    var initDesc = ""
+    var initAllDay = false
+    var initSH = 9
+    var initSM = 0
+    var initEH = 10
+    var initEM = 0
+    var isEdit = false
+    var baseEvt = CalendarEventItem {
+        Id = glib.UuidStringRandom()
+        CalendarId = "local-provider"
+        Title = ""
+        Description = ""
+        Color = ""
+        Year = calInt(root, "cal-sel-y", calInt(root, "cal-y", 2026))
+        Month = calInt(root, "cal-sel-m", calInt(root, "cal-m", 1))
+        Day = calInt(root, "cal-sel-d", 1)
+        StartHour = 9
+        StartMinute = 0
+        EndHour = 10
+        EndMinute = 0
+        AllDay = false
+        NeedsCalendarApp = false
+        Writable = true
+    }
+    match existing {
+        Some(ex): {
+            isEdit = true
+            initTitle = text.Copy(ex.Title)
+            initDesc = text.Copy(ex.Description)
+            initAllDay = ex.AllDay
+            initSH = ex.StartHour
+            initSM = ex.StartMinute
+            initEH = ex.EndHour
+            initEM = ex.EndMinute
+            baseEvt = ex.Clone()
         }
-        box.Remove(child)
+        None: {}
     }
+
+    const titleEntry = sit.NewEntry()
+    titleEntry.SetPlaceholderText(i18n.Tr("Event title"))
+    titleEntry.SetText(initTitle)
+    box.Append(titleEntry)
+
+    const descEntry = sit.NewEntry()
+    descEntry.SetPlaceholderText(i18n.Tr("Description (optional)"))
+    descEntry.SetText(initDesc)
+    box.Append(descEntry)
+
+    const allDayBox = sit.NewBox(.Horizontal, 12)
+    const allDayLbl = sit.NewLabel(i18n.Tr("All Day"))
+    allDayLbl.SetHexpand(true)
+    allDayLbl.SetHalign(.Start)
+    const allDaySw = sit.NewSwitch()
+    allDaySw.SetActive(initAllDay)
+    allDayBox.Append(allDayLbl)
+    allDayBox.Append(allDaySw)
+    box.Append(allDayBox)
+
+    const timeBox = sit.NewBox(.Horizontal, 8)
+    const startH = sit.NewSpinButtonWithRange(0.0, 23.0, 1.0)
+    startH.SetValue(f64.From(initSH))
+    const startM = sit.NewSpinButtonWithRange(0.0, 59.0, 5.0)
+    startM.SetValue(f64.From(initSM))
+    const endH = sit.NewSpinButtonWithRange(0.0, 23.0, 1.0)
+    endH.SetValue(f64.From(initEH))
+    const endM = sit.NewSpinButtonWithRange(0.0, 59.0, 5.0)
+    endM.SetValue(f64.From(initEM))
+    timeBox.Append(sit.NewLabel(i18n.Tr("From")))
+    timeBox.Append(startH)
+    timeBox.Append(startM)
+    timeBox.Append(sit.NewLabel(i18n.Tr("To")))
+    timeBox.Append(endH)
+    timeBox.Append(endM)
+    timeBox.SetVisible(!initAllDay)
+    const timeBoxPtr = timeBox.Pointer()
+    const swPtr = allDaySw.Pointer()
+    discard gobject.ConnectBare(swPtr, "notify::active", fn() void capture(
+            swPtr,
+            timeBoxPtr
+        ) {
+            const active = sit.SwitchFrom(swPtr, false).GetActive()
+            sit.WidgetFrom(timeBoxPtr, false).SetVisible(!active)
+        })
+    box.Append(timeBox)
+
+    const btnBox = sit.NewBox(.Horizontal, 8)
+    btnBox.SetHalign(.End)
+    const cancelBtn = sit.NewButtonWithLabel(i18n.Tr("Cancel"))
+    const dlgPtr = dlg.Window.Pointer()
+    discard cancelBtn.ConnectClicked(fn() void capture(dlgPtr) {
+        sinty.ShellDialogFrom(dlgPtr).CloseDialog()
+    })
+    const saveBtn = sit.NewButtonWithLabel(
+        if isEdit { i18n.Tr("Update") } else { i18n.Tr("Add") }
+    )
+    saveBtn.AddCssClass("suggested-action")
+
+    const titlePtr = titleEntry.Pointer()
+    const descPtr = descEntry.Pointer()
+    const shPtr = startH.Pointer()
+    const smPtr = startM.Pointer()
+    const ehPtr = endH.Pointer()
+    const emPtr = endM.Pointer()
+    discard saveBtn.ConnectClicked(fn() void capture(
+            root,
+            dlgPtr,
+            titlePtr,
+            descPtr,
+            swPtr,
+            shPtr,
+            smPtr,
+            ehPtr,
+            emPtr,
+            isEdit,
+            baseEvt
+        ) {
+            const ttl = texts.Trim(sit.EntryFrom(titlePtr, false).GetText())
+            if ttl == "" return
+            var evt = baseEvt.Clone()
+            evt.Title = ttl
+            const descEntry = sit.EntryFrom(descPtr, false)
+            evt.Description = texts.Trim(descEntry.GetText())
+            evt.AllDay = sit.SwitchFrom(swPtr, false).GetActive()
+            if evt.AllDay {
+                evt.StartHour = 0
+                evt.StartMinute = 0
+                evt.EndHour = 23
+                evt.EndMinute = 59
+            } else {
+                const shSpin = sit.SpinButtonFrom(shPtr, false)
+                const smSpin = sit.SpinButtonFrom(smPtr, false)
+                const ehSpin = sit.SpinButtonFrom(ehPtr, false)
+                const emSpin = sit.SpinButtonFrom(emPtr, false)
+                evt.StartHour = shSpin.GetValueAsInt()
+                evt.StartMinute = smSpin.GetValueAsInt()
+                evt.EndHour = ehSpin.GetValueAsInt()
+                evt.EndMinute = emSpin.GetValueAsInt()
+                if evt.EndHour < evt.StartHour ||
+                    (evt.EndHour == evt.StartHour &&
+                    evt.EndMinute <= evt.StartMinute) {
+                    evt.EndHour = (evt.StartHour + 1) % 24
+                    evt.EndMinute = evt.StartMinute
+                }
+            }
+            const mPtr = sinty.ObjectPointer(root, "cal-mgr")
+            if !isNull(mPtr) {
+                const mgr = CalendarReadViewFrom(mPtr)
+                if isEdit {
+                    mgr.Update(evt)
+                } else {
+                    mgr.Add(evt)
+                }
+            }
+            sinty.ShellDialogFrom(dlgPtr).CloseDialog()
+        })
+    btnBox.Append(cancelBtn)
+    btnBox.Append(saveBtn)
+    box.Append(btnBox)
+
+    dlg.ContentBox().Append(box)
+    dlg.Window.Present()
+    discard titleEntry.GrabFocus()
 }
 
-// Creates a CalendarView initialized at (year, month, selectedDay).
-fn NewCalendarView(
-    year i32,
-    month i32,
-    selectedDay i32,
-    $onPrevMonth fn() void,
-    $onNextMonth fn() void
-) CalendarView {
-    const root = sit.NewBox(.Vertical, 12)
-    root.AddCssClass("singularity-calendar")
+// Constructs the interactive CalendarView backed by CalendarReadView.
+fn NewCalendarView(manager CalendarReadView) CalendarView {
+    const rootBox = sit.NewBox(.Vertical, 12)
+    rootBox.AddCssClass("singularity-calendar")
+    const root = rootBox.Pointer()
 
     const header = sit.NewBox(.Horizontal, 12)
     header.SetHalign(.Center)
@@ -394,42 +636,58 @@ fn NewCalendarView(
     const prevBtn = sit.NewButtonFromIconName("go-previous-symbolic")
     prevBtn.AddCssClass("flat")
     prevBtn.AddCssClass("circular")
-    discard prevBtn.ConnectClicked($onPrevMonth)
+    discard prevBtn.ConnectClicked(fn() void capture(root) {
+        calViewFromRoot(root).StepMonth(-1)
+    })
 
-    const monthLabel = sit.NewLabel(
-        CalendarMonthName(month) + " " + format.I32(year)
-    )
-    monthLabel.AddCssClass("title-4")
-    monthLabel.SetWidthChars(15)
-    monthLabel.SetJustify(.Center)
+    const monthLbl = sit.NewLabel("")
+    monthLbl.AddCssClass("title-4")
+    monthLbl.SetWidthChars(15)
+    monthLbl.SetJustify(.Center)
 
     const nextBtn = sit.NewButtonFromIconName("go-next-symbolic")
     nextBtn.AddCssClass("flat")
     nextBtn.AddCssClass("circular")
-    discard nextBtn.ConnectClicked($onNextMonth)
+    discard nextBtn.ConnectClicked(fn() void capture(root) {
+        calViewFromRoot(root).StepMonth(1)
+    })
 
     header.Append(prevBtn)
-    header.Append(monthLabel)
+    header.Append(monthLbl)
     header.Append(nextBtn)
-    root.Append(header)
+    rootBox.Append(header)
 
     const grid = sit.NewGrid()
     grid.SetColumnSpacing(4)
     grid.SetRowSpacing(4)
     grid.SetHalign(.Center)
-    root.Append(grid)
+    rootBox.Append(grid)
 
-    const eventsHost = sit.NewBox(.Vertical, 0)
-    eventsHost.SetMarginTop(16)
-    root.Append(eventsHost)
+    const eventsGroup = sinty.NewPreferencesGroup(i18n.Tr("Events"))
+    eventsGroup.Root.SetMarginTop(16)
+    rootBox.Append(eventsGroup.Root)
 
+    const now = glib.LocalNow()
+    sinty.SetObjectNumber(root, "cal-y", f64.From(now.Year))
+    sinty.SetObjectNumber(root, "cal-m", f64.From(now.Month))
+    sinty.SetObjectNumber(root, "cal-sel-d", 0.0)
+    sinty.SetObjectPointer(root, "cal-month-lbl", monthLbl.Pointer())
+    sinty.SetObjectPointer(root, "cal-grid", grid.Pointer())
+    sinty.SetObjectPointer(root, "cal-events-grp", eventsGroup.Root.Pointer())
+    const calendar = manager.Pointer()
+    sinty.SetObjectReference(root, "cal-mgr", calendar)
+    const changed = manager.OnChanged(fn() void capture(root) {
+        calRefresh(root)
+    })
+    discard rootBox.ConnectDestroy(fn() void capture(calendar, changed) {
+        CalendarReadViewFrom(calendar).Disconnect(changed)
+    })
+
+    calRefresh(root)
     CalendarView {
-        Root = root
-        MonthLabel = monthLabel
+        Root = rootBox
+        MonthLabel = monthLbl
         Grid = grid
-        EventsHost = eventsHost
-        Year = year
-        Month = month
-        SelectedDay = selectedDay
+        EventsGroup = eventsGroup
     }
 }

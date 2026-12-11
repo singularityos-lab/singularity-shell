@@ -1,0 +1,562 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.numeric as numeric
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.cairo
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+fn desktopOsdCode() u64 { 82 }
+fn desktopOsdHideCode() u64 { 83 }
+
+fn desktopOsdEvent(
+    emitter sinty.Emitter,
+    icon String,
+    title String,
+    level f64
+) void {
+    var payload = sinty.NewVariantBuilder("(ssd)")
+    payload.Add(sinty.VariantText(icon))
+    payload.Add(sinty.VariantText(title))
+    payload.Add(sinty.VariantDouble(level))
+    desktopTextEvent(emitter, desktopOsdCode(), payload.End().Print())
+}
+
+fn sendBrightness(
+    device String,
+    subsystem String,
+    raw i32,
+    percent f64,
+    icon String,
+    title String,
+    emitter sinty.Emitter
+) void {
+    const level = u32.From(raw) else { return }
+    match sinty.SystemBus() {
+        Some(bus): {
+            const symbol = icon + ""
+            const label = title + ""
+            services.SetSessionBrightness(bus, subsystem, device, level,
+                fn(problem String) void capture(
+                    emitter, $symbol, $label, percent
+                ) {
+                    if problem != "" {
+                        warning("Brightness: " + problem)
+                        return
+                    }
+                    desktopOsdEvent(emitter, symbol, label, percent / 100.0)
+                }
+            )
+        }
+        None: {}
+    }
+}
+
+fn readBacklightValue(path String) i32 {
+    const line = fs.ReadTextSync(path, 64) else { return -1 }
+    const value = parse.I32(texts.Trim(line)) else { return -1 }
+    value
+}
+
+fn stepScreenBrightness(up bool, emitter sinty.Emitter) void {
+    const root = "/sys/class/backlight"
+    const names = system.DirectoryNames(root)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const base = root + "/" + name
+        const maximum = readBacklightValue(base + "/max_brightness")
+        const current = readBacklightValue(base + "/brightness")
+        if maximum < 1 || current < 0 return
+        const step = numeric.MaxInt(1, maximum / 20)
+        var next = numeric.MaxInt(1, current - step)
+        var icon = "display-brightness-low"
+        if up {
+            next = numeric.MinInt(maximum, current + step)
+            icon = "display-brightness-high"
+        }
+        sendBrightness(name, "backlight", next,
+            f64.From(next) * 100.0 / f64.From(maximum),
+            icon, i18n.Tr("Brightness"), emitter)
+        return
+    }
+}
+
+fn showKeyboardBrightnessOsd(percent f64, emitter sinty.Emitter) void {
+    const root = activeSystemView()
+    if !isNull(root) { showSystemKeyboardLight(root, percent) }
+    const icon = if percent > 0.0 { "keyboard-brightness-high" }
+    else { "keyboard-brightness-low" }
+    desktopOsdEvent(emitter, icon, i18n.Tr("Keyboard Light"), percent / 100.0)
+}
+
+fn sendKeyboardBrightness(
+    led system.KeyboardBacklight,
+    percent f64,
+    emitter sinty.Emitter
+) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const raw = u32.From(led.RawFor(percent)) else { return }
+    const actual = f64.From(raw) * 100.0 / f64.From(led.MaxBrightness)
+    services.SetSessionBrightness(bus, "leds", led.Name, raw,
+        fn(problem String) void capture(actual, emitter) {
+            if problem != "" {
+                warning("Brightness: " + problem)
+                return
+            }
+            showKeyboardBrightnessOsd(actual, emitter)
+        }
+    )
+}
+
+fn stepKeyboardBrightness(actionName String, emitter sinty.Emitter) void {
+    const led = match system.FindKeyboardBacklight("/sys/class/leds") {
+        Some(found): found
+        None: { return }
+    }
+    if actionName != "kbd_brightness_toggle" {
+        sendKeyboardBrightness(led, led.Step(actionName == "kbd_brightness_up"),
+            emitter)
+        return
+    }
+    const before = led.RawLevel
+    discard glib.TimeoutAddFull(0, 150, fn() bool capture(before, emitter) {
+        match system.FindKeyboardBacklight("/sys/class/leds") {
+            Some(found): {
+                if found.RawLevel != before {
+                    showKeyboardBrightnessOsd(found.Percent(), emitter)
+                } else {
+                    sendKeyboardBrightness(found, found.NextLevel(), emitter)
+                }
+            }
+            None: {}
+        }
+        false
+    })
+}
+
+fn desktopMediaAction(actionName String, emitter sinty.Emitter) bool {
+    if actionName == "volume_up" || actionName == "volume_down" ||
+        actionName == "volume_mute" || actionName == "mic_mute" {
+        desktopAudioAction(actionName, emitter)
+        return true
+    }
+    if actionName == "brightness_up" || actionName == "brightness_down" {
+        stepScreenBrightness(actionName == "brightness_up", emitter)
+        return true
+    }
+    if actionName == "kbd_brightness_up" ||
+        actionName == "kbd_brightness_down" ||
+        actionName == "kbd_brightness_toggle" {
+        stepKeyboardBrightness(actionName, emitter)
+        return true
+    }
+    if actionName == "media_play_pause" {
+        MediaOsdPlayPause(
+            mediaStatusEmitter(emitter), mediaTrackEmitter(emitter)
+        )
+        return true
+    }
+    if actionName == "media_next" {
+        MediaOsdNext(
+            mediaStatusEmitter(emitter), mediaTrackEmitter(emitter)
+        )
+        return true
+    }
+    if actionName == "media_previous" {
+        MediaOsdPrevious(
+            mediaStatusEmitter(emitter), mediaTrackEmitter(emitter)
+        )
+        return true
+    }
+    false
+}
+
+fn mediaStatusEmitter(emitter sinty.Emitter) fn(String, f64, String) void {
+    fn(icon String, level f64, title String) void capture(emitter) {
+        desktopOsdEvent(emitter, icon, title, level)
+    }
+}
+
+fn desktopMediaOsdCode() u64 { 220 }
+
+fn mediaTrackEmitter(
+    emitter sinty.Emitter
+) fn(MediaOsdUpdate, *void) void {
+    fn(track MediaOsdUpdate, cover *void) void capture(emitter) {
+        const item = gio.NewCancellable()
+        const data = item.Pointer()
+        sinty.SetObjectText(data, "title", track.Title)
+        sinty.SetObjectText(data, "artist", track.Artist)
+        sinty.SetObjectText(data, "app", track.AppId)
+        var icon = "media-playback-pause-symbolic"
+        if track.Playing { icon = "media-playback-start-symbolic" }
+        sinty.SetObjectText(data, "icon", icon)
+        if !isNull(cover) { sinty.SetObjectReference(data, "cover", cover) }
+        emitter.EmitWith(desktopMediaOsdCode(), item)
+    }
+}
+
+fn desktopLevelOsdCode() u64 { 221 }
+
+// Owns the desktop message, volume and media overlay surfaces.
+struct DesktopOsd {
+    window sit.Window
+    motion sinty.MotionBin
+    pill sit.Box
+    message sit.Box
+    messageIcon sit.Image
+    messageTitle sit.Label
+    messageBar sit.ProgressBar
+    level sit.Box
+    levelIcon sit.Image
+    levelTitle sit.Label
+    levelValue sit.Label
+    levelBar sit.ProgressBar
+    levelNote sit.Label
+    media sit.Box
+    artwork sit.Image
+    mediaTitle sit.Label
+    mediaArtist sit.Label
+    mediaState sit.Image
+    timer u32
+
+    // Selects the visible overlay layout.
+    fn Select(self, page String) void {
+        self.message.SetVisible(page == "message")
+        self.level.SetVisible(page == "level")
+        self.media.SetVisible(page == "media")
+        self.pill.RemoveCssClass("osd-message-pill")
+        self.pill.RemoveCssClass("osd-level-pill")
+        self.pill.RemoveCssClass("osd-media-pill")
+        self.pill.AddCssClass("osd-" + page + "-pill")
+    }
+
+    // Shows a desktop message with an optional progress bar.
+    fn Show(&self, encoded String, runtime sinty.Runtime) void {
+        match sinty.ParseVariant("(ssd)", encoded) {
+            Some(data): {
+                self.Select("message")
+                self.messageIcon.SetFromIconName(data.At(0).Text())
+                const title = data.At(1).Text()
+                self.messageTitle.SetText(title)
+                self.messageTitle.SetVisible(title != "")
+                const fraction = data.At(2).Double()
+                self.messageBar.SetVisible(fraction >= 0.0)
+                if fraction >= 0.0 {
+                    const value = numeric.Clamp(fraction, 0.0, 1.0)
+                    self.messageBar.SetFraction(value)
+                }
+                self.Present(runtime, 1500)
+            }
+            None: {}
+        }
+    }
+
+    // Shows the audio level and its current status.
+    fn ShowLevel(&self, encoded String, runtime sinty.Runtime) void {
+        match sinty.ParseVariant("(sssbdd)", encoded) {
+            Some(data): {
+                self.ApplyLevel(data)
+                self.Present(runtime, 1500)
+            }
+            None: {}
+        }
+    }
+
+    // Updates the volume layout with the current audio state.
+    fn ApplyLevel(self, data sinty.Variant) void {
+        self.Select("level")
+        const icon = data.At(0).Text()
+        self.levelIcon.SetFromIconName(icon)
+        self.levelTitle.SetLabel(data.At(1).Text())
+        const note = data.At(2).Text()
+        self.levelNote.SetLabel(note)
+        self.levelNote.SetVisible(note != "")
+        if data.At(3).Bool() {
+            self.level.AddCssClass("muted")
+            self.levelValue.SetLabel(i18n.Tr("Muted"))
+            self.levelBar.SetFraction(0.0)
+            return
+        }
+        self.level.RemoveCssClass("muted")
+        const volume = data.At(4).Double()
+        const maximum = data.At(5).Double()
+        self.levelValue.SetLabel(format.I32(numeric.RoundInt(volume)) + "%")
+        var fraction = 0.0
+        if maximum > 0.0 { fraction = volume / maximum }
+        self.levelBar.SetFraction(numeric.Clamp(fraction, 0.0, 1.0))
+    }
+
+    // Shows track metadata, artwork and playback state.
+    // SAFETY: data is the live event object supplied by mediaTrackEmitter.
+    fn ShowMedia(&self, data *void, runtime sinty.Runtime) void {
+        self.Select("media")
+        var title = sinty.ObjectText(data, "title")
+        if title == "" { title = i18n.Tr("Unknown Title") }
+        self.mediaTitle.SetLabel(title)
+        const artist = sinty.ObjectText(data, "artist")
+        self.mediaArtist.SetLabel(artist)
+        self.mediaArtist.SetVisible(artist != "")
+        self.mediaState.SetFromIconName(sinty.ObjectText(data, "icon"))
+        const cover = sinty.ObjectPointer(data, "cover")
+        if isNull(cover) {
+            setDesktopOsdAppIcon(self.artwork, sinty.ObjectText(data, "app"))
+        } else {
+            self.artwork.SetFromPaintable(display.PaintableFrom(cover, false))
+        }
+        self.Present(runtime, 2500)
+    }
+
+    // Shows the overlay and schedules its dismissal.
+    fn Present(&self, runtime sinty.Runtime, duration u32) void {
+        const appearing = !self.window.GetVisible() ||
+            sinty.ObjectHas(self.window.Pointer(), "osd-leaving")
+        sinty.ForgetObjectData(self.window.Pointer(), "osd-leaving")
+        self.window.Present()
+        if appearing { discard sinty.Reveal(self.motion.Widget, .FadeSlide, 0) }
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        self.timer = runtime.After(duration, desktopOsdHideCode())
+    }
+
+    // Dismisses the overlay after the exit animation.
+    fn Hide(&self) void {
+        self.timer = 0
+        const pointer = self.window.Pointer()
+        sinty.SetObjectText(pointer, "osd-leaving", "1")
+        const group = sinty.Conceal(self.motion.Widget, .Fade, 0)
+        const window = sit.WindowFrom(pointer, false)
+        group.OnDone(fn() void capture($window) {
+            if !sinty.ObjectHas(window.Pointer(), "osd-leaving") return
+            sinty.ForgetObjectData(window.Pointer(), "osd-leaving")
+            window.SetVisible(false)
+        })
+    }
+
+    // Cancels dismissal and destroys the overlay window.
+    fn Stop(&self) void {
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        self.window.Destroy()
+    }
+}
+
+fn setDesktopOsdAppIcon(image sit.Image, appId String) void {
+    image.SetFromIconName("multimedia-player-symbolic")
+    if appId == "" return
+    var desktopId = text.Copy(appId)
+    if !text.EndsWith(appId, ".desktop") { desktopId += ".desktop" }
+    match gio.DesktopAppInfoNew(desktopId) {
+        Some(found): {
+            const info = gio.AppInfoFrom(found.Pointer(), false)
+            match info.GetIcon() {
+                Some(icon): image.SetFromGicon(icon)
+                None: {}
+            }
+        }
+        None: {}
+    }
+}
+
+fn newOsdLevelText(
+    title sit.Label,
+    value sit.Label,
+    bar sit.ProgressBar,
+    note sit.Label
+) sit.Box {
+    const body = sit.NewBox(.Vertical, 6)
+    body.SetValign(.Center)
+    body.SetHexpand(true)
+    const head = sit.NewBox(.Horizontal, 12)
+    title.AddCssClass("osd-title")
+    title.SetXalign(0.0)
+    title.SetHexpand(true)
+    title.SetEllipsize(.End)
+    value.AddCssClass("osd-value")
+    value.AddCssClass("numeric")
+    head.Append(title)
+    head.Append(value)
+    body.Append(head)
+    bar.AddCssClass("osd-level-bar")
+    bar.SetHexpand(true)
+    body.Append(bar)
+    note.AddCssClass("caption")
+    note.AddCssClass("dim-label")
+    note.SetXalign(0.0)
+    note.SetWrap(true)
+    note.SetMaxWidthChars(32)
+    body.Append(note)
+    body
+}
+
+fn newOsdMediaText(title sit.Label, artist sit.Label) sit.Box {
+    const body = sit.NewBox(.Vertical, 2)
+    body.SetValign(.Center)
+    body.SetHexpand(true)
+    title.AddCssClass("osd-title")
+    artist.AddCssClass("dim-label")
+    title.SetXalign(0.0)
+    artist.SetXalign(0.0)
+    title.SetEllipsize(.End)
+    artist.SetEllipsize(.End)
+    title.SetMaxWidthChars(26)
+    artist.SetMaxWidthChars(26)
+    body.Append(title)
+    body.Append(artist)
+    body
+}
+
+// Builds the top-anchored desktop overlay.
+fn NewDesktopOsd(app sit.Application) DesktopOsd {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    window.SetDecorated(false)
+    window.SetResizable(false)
+    window.SetDeletable(false)
+    window.SetFocusable(false)
+    window.SetFocusOnClick(false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-level-osd")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetMargin(window, .Top, 16)
+    sit.LayerSetKeyboardMode(window, .None)
+    styleDesktopWindow(window, "panel-window")
+    const pill = sit.NewBox(.Horizontal, 0)
+    pill.AddCssClass("osd-pill")
+    pill.SetHalign(.Center)
+    pill.SetValign(.Start)
+
+    const message = sit.NewBox(.Horizontal, 12)
+    const messageIcon = sit.NewImage()
+    messageIcon.SetPixelSize(24)
+    messageIcon.SetValign(.Center)
+    message.Append(messageIcon)
+    const messageText = sit.NewBox(.Vertical, 4)
+    messageText.SetValign(.Center)
+    messageText.SetHexpand(true)
+    const messageTitle = sit.NewLabel("")
+    messageTitle.SetHalign(.Start)
+    messageTitle.AddCssClass("caption")
+    messageText.Append(messageTitle)
+    const messageBar = sit.NewProgressBar()
+    messageBar.SetHexpand(true)
+    messageText.Append(messageBar)
+    message.Append(messageText)
+    pill.Append(message)
+
+    const level = sit.NewBox(.Horizontal, 14)
+    level.AddCssClass("osd-level")
+    const levelIcon = sit.NewImage()
+    levelIcon.SetPixelSize(40)
+    levelIcon.SetValign(.Center)
+    level.Append(levelIcon)
+    const levelTitle = sit.NewLabel("")
+    const levelValue = sit.NewLabel("")
+    const levelBar = sit.NewProgressBar()
+    const levelNote = sit.NewLabel("")
+    level.Append(newOsdLevelText(levelTitle, levelValue, levelBar, levelNote))
+    pill.Append(level)
+
+    const media = sit.NewBox(.Horizontal, 14)
+    media.AddCssClass("osd-media")
+    const artwork = sit.NewImage()
+    artwork.SetPixelSize(48)
+    artwork.SetValign(.Center)
+    media.Append(artwork)
+    const mediaTitle = sit.NewLabel("")
+    const mediaArtist = sit.NewLabel("")
+    media.Append(newOsdMediaText(mediaTitle, mediaArtist))
+    const mediaState = sit.NewImage()
+    mediaState.AddCssClass("osd-media-state")
+    mediaState.SetValign(.Center)
+    mediaState.SetPixelSize(20)
+    media.Append(mediaState)
+    pill.Append(media)
+
+    const motion = sinty.NewMotionBin(pill)
+    motion.Widget.SetValign(.Start)
+    const margin = numeric.RoundInt(sinty.SlideDistance())
+    motion.Widget.SetMarginBottom(margin)
+    window.SetChild(motion.Widget)
+    const pointer = window.Pointer()
+    discard gobject.ConnectBareAfter(pointer, "map",
+        fn() void capture(pointer) {
+            match sit.NativeFrom(pointer, false).GetSurface() {
+                Some(surface): surface.SetInputRegion(cairo.NewRegion())
+                None: {}
+            }
+        }
+    )
+    window.SetVisible(false)
+    DesktopOsd {
+        window = window
+        motion = motion
+        pill = pill
+        message = message
+        messageIcon = messageIcon
+        messageTitle = messageTitle
+        messageBar = messageBar
+        level = level
+        levelIcon = levelIcon
+        levelTitle = levelTitle
+        levelValue = levelValue
+        levelBar = levelBar
+        levelNote = levelNote
+        media = media
+        artwork = artwork
+        mediaTitle = mediaTitle
+        mediaArtist = mediaArtist
+        mediaState = mediaState
+        timer = 0
+    }
+}
+
+fn desktopAudioAction(actionName String, emitter sinty.Emitter) void {
+    const audio = services.AudioManagerDefault()
+    if actionName == "mic_mute" {
+        if audio.DefaultSourceIndex() == services.AudioInvalidIndex() return
+        audio.ToggleInputMute()
+        var icon = "microphone-sensitivity-high-symbolic"
+        var volume = audio.InputVolume() / 100.0
+        if audio.InputMuted() {
+            icon = "microphone-sensitivity-muted-symbolic"
+            volume = 0.0
+        }
+        desktopOsdEvent(emitter, icon, i18n.Tr("Microphone"), volume)
+        return
+    }
+    if audio.DefaultSinkIndex() == services.AudioInvalidIndex() return
+    match Option.Some((actionName) + "") {
+        Some("volume_up"): audio.UpdateVolume(audio.Volume() + 5.0)
+        Some("volume_down"): audio.UpdateVolume(
+            numeric.Clamp(audio.Volume() - 5.0, 0.0, 100.0)
+        )
+        Some("volume_mute"): audio.ToggleMute()
+        _: { return }
+    }
+    VolumeOsdShow(audio, fn(status VolumeOsdLevel) void capture(emitter) {
+        var payload = sinty.NewVariantBuilder("(sssbdd)")
+        payload.Add(sinty.VariantText(status.Icon))
+        payload.Add(sinty.VariantText(status.Device))
+        payload.Add(sinty.VariantText(status.Warning))
+        payload.Add(sinty.VariantBool(status.Muted))
+        payload.Add(sinty.VariantDouble(status.Volume))
+        payload.Add(sinty.VariantDouble(status.MaxVolume))
+        desktopTextEvent(emitter, desktopLevelOsdCode(), payload.End().Print())
+    })
+}

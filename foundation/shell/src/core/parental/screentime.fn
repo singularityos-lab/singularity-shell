@@ -1,0 +1,291 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.fs
+import std.json as json
+import std.parse
+import std.path
+import std.text
+import texts
+
+fn desktopScreenTimeCode() u64 { 117 }
+fn desktopScreenTimeFocusCode() u64 { 118 }
+
+fn localShellNotice(app String, icon String, title String, body String) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    var args = sinty.NewVariantBuilder("(susssasa{sv}i)")
+    args.Add(sinty.VariantText(app))
+    args.Add(sinty.VariantUint32(0))
+    args.Add(sinty.VariantText(icon))
+    args.Add(sinty.VariantText(title))
+    args.Add(sinty.VariantText(body))
+    args.Add(sinty.VariantStrings(texts.NewList()))
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    args.Add(hints.End())
+    args.Add(sinty.VariantInt32(-1))
+    bus.CallWith(notificationsInterface(), notificationsPath(),
+        notificationsInterface(), "Notify", args.End(), 0, 1000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn screenTimeConfig() glib.KeyFile {
+    const config = glib.NewKeyFile()
+    var folders = texts.Split(glib.Getenv("XDG_CONFIG_DIRS"), 58).Without("")
+    if folders.Len() == 0 { folders.Append("/etc/xdg") }
+    folders.Append("/etc")
+    var index = 0
+    while index < folders.Len() {
+        const file = path.Join(folders.At(index),
+            "singularity/parental-controls.conf")
+        index += 1
+        match config.LoadFromFile(file, 0) {
+            Ok: { break }
+            Err(problem): { discard problem }
+        }
+    }
+    config
+}
+
+fn screenTimeUsagePath(config glib.KeyFile) String {
+    var folder = "%h/.local/share/singularity/screen-time"
+    match config.GetString("Usage", "Directory") {
+        Ok(value): {
+            if texts.Trim(value) != "" { folder = texts.Trim(value) }
+        }
+        Err(problem): { discard problem }
+    }
+    folder = texts.Replace(folder, "%h", glib.GetHomeDir())
+    folder = texts.Replace(folder, "%u", glib.GetUserName())
+    path.Join(folder, "usage.json")
+}
+
+struct shellDayUsage implements col.Cloner<shellDayUsage> {
+    apps col.Map<shellAppSeconds>
+
+    fn Clone(self) shellDayUsage {
+        var next = col.NewMap<shellAppSeconds>()
+        self.apps.Each(fn(app String, seconds shellAppSeconds) void capture(&next) {
+            next.Set(app, seconds)
+        })
+        shellDayUsage { apps = next }
+    }
+}
+
+struct shellAppSeconds implements col.Cloner<shellAppSeconds> {
+    value i64
+
+    fn Clone(self) shellAppSeconds { shellAppSeconds { value = self.value } }
+}
+
+fn readScreenTimeApps($value json.Value) shellDayUsage {
+    var apps = col.NewMap<shellAppSeconds>()
+    match value {
+        Object(fields): {
+            var object = fields
+            while true {
+                match object.PopFront() {
+                    Some(entry): {
+                        const json.ObjectEntry { Key as app Value as amount } = entry
+                        match amount {
+                            Number(decimal): {
+                                const time = parse.I64(decimal) else { continue }
+                                if time > 0 {
+                                    apps.Set(app, shellAppSeconds { value = time })
+                                }
+                            }
+                            _: {}
+                        }
+                    }
+                    None: { break }
+                }
+            }
+        }
+        _: {}
+    }
+    shellDayUsage { apps = apps }
+}
+
+fn readScreenTimeUsage(file String) col.Map<shellDayUsage> {
+    var days = col.NewMap<shellDayUsage>()
+    const content = fs.ReadTextSync(file, 4194304) else { return days }
+    const root = json.Parse(content) else { return days }
+    match root {
+        Object(fields): {
+            var object = fields
+            match object.Take("days") {
+                Some(Object(stored)): {
+                    var records = stored
+                    while true {
+                        match records.PopFront() {
+                            Some(entry): {
+                                const json.ObjectEntry { Key as day Value as value } = entry
+                                days.Set(day, readScreenTimeApps($value))
+                            }
+                            None: { break }
+                        }
+                    }
+                }
+                _: {}
+            }
+        }
+        _: {}
+    }
+    days
+}
+
+struct DesktopScreenTime {
+    days col.Map<shellDayUsage>
+    file String
+    retention i32
+    last i64
+    app String
+    breakSeconds i64
+    breakMinutes i32
+    wasActive bool
+    saves i32
+    timer u32
+    dirty bool
+
+    fn Today(self) i64 {
+        const day = glib.FormatLocalTime(glib.LocalNow(), "%Y-%m-%d")
+        const used = match col.Get(self.days, day) {
+            Some(found): found
+            None: { return 0 }
+        }
+        var total i64 = 0
+        used.apps.Each(fn(app String, amount shellAppSeconds) void capture(&total) {
+            discard app
+            total += amount.value
+        })
+        total
+    }
+
+    fn Add(&self, app String, elapsed i64) void {
+        const day = glib.FormatLocalTime(glib.LocalNow(), "%Y-%m-%d")
+        var used = match col.Get(self.days, day) {
+            Some(found): found
+            None: shellDayUsage { apps = col.NewMap<shellAppSeconds>() }
+        }
+        var time = elapsed
+        match col.Get(used.apps, app) {
+            Some(previous): { time += previous.value }
+            None: {}
+        }
+        used.apps.Set(app, shellAppSeconds { value = time })
+        self.days.Set(day, $used)
+        self.dirty = true
+    }
+
+    fn Account(&self, settings gio.Settings, idle bool, breakIdle bool,
+        locked bool) void {
+        const now = glib.GetMonotonicTime()
+        var elapsed = (now - self.last) / 1000000
+        self.last = now
+        const active = !breakIdle && !locked
+        var minutes = 0
+        if notificationSettingBool(settings, "break-reminder-enabled", false) {
+            minutes = tilingSetting(settings, "break-reminder-minutes", 0)
+        }
+        if minutes == 0 || minutes != self.breakMinutes ||
+            !active || !self.wasActive || elapsed < 0 || elapsed > 60 {
+            self.breakSeconds = 0
+        } else {
+            self.breakSeconds += elapsed
+        }
+        self.breakMinutes = minutes
+        self.wasActive = active
+        if minutes > 0 && active && self.breakSeconds >= i64.From(minutes) * 60 {
+            self.breakSeconds = 0
+            localShellNotice(i18n.Tr("Wellbeing"), "singularity-screen-time",
+                i18n.Tr("Time for a Break"),
+                format.I32(minutes) + " " + i18n.Tr("minutes of continuous use."))
+        }
+        if elapsed <= 0 || idle || locked || self.app == "" ||
+            !settings.GetBoolean("screen-time-enabled") { return }
+        if elapsed > 60 { elapsed = 60 }
+        const id = text.Copy(self.app)
+        self.Add(id, elapsed)
+    }
+
+    fn Save(&self) void {
+        if !self.dirty return
+        const root = glib.PathGetDirname(self.file)
+        if glib.MkdirWithParents(root, 448) != 0 return
+        const earlier = glib.GetRealTime() / 1000000 - i64.From(self.retention) * 86400
+        const cutoff = glib.FormatLocalTime(glib.LocalTimeAt(earlier), "%Y-%m-%d")
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("version")
+        writer.AddIntValue(1)
+        writer.SetMemberName("days")
+        writer.BeginObject()
+        self.days.Each(fn(day String, values shellDayUsage) void
+            capture(cutoff, &writer) {
+                if text.Compare(day, cutoff) < 0 return
+                writer.SetMemberName(day)
+                writer.BeginObject()
+                values.apps.Each(fn(app String, value shellAppSeconds) void
+                    capture(&writer) {
+                        writer.SetMemberName(app)
+                        writer.AddIntValue(value.value)
+                    })
+                writer.EndObject()
+            })
+        writer.EndObject()
+        writer.EndObject()
+        if writeLabwcConfig(self.file, writer.Text(),
+            glib.FileSetContentsFlagsConsistent(), 384) {
+            self.dirty = false
+        }
+    }
+
+    fn Tick(&self, settings gio.Settings, idle bool, breakIdle bool,
+        locked bool) void {
+        self.Account(settings, idle, breakIdle, locked)
+        self.saves += 1
+        if self.saves % 4 == 0 { self.Save() }
+    }
+
+    fn Stop(&self) void {
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        self.Save()
+    }
+}
+
+fn StartDesktopScreenTime(emitter sinty.Emitter) DesktopScreenTime {
+    const config = screenTimeConfig()
+    const file = screenTimeUsagePath(config)
+    var retention = 35
+    match config.GetString("Usage", "RetentionDays") {
+        Ok(days): {
+            match parse.I32(texts.Trim(days)) {
+                Ok(value): { retention = numeric.ClampInt(value, 7, 3650) }
+                Err(problem): { discard problem }
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    const timer = glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(emitter) {
+        emitter.Emit(desktopScreenTimeCode())
+        true
+    })
+    DesktopScreenTime {
+        days = readScreenTimeUsage(file) file = text.Copy(file)
+        retention = retention last = glib.GetMonotonicTime() app = ""
+        breakSeconds = 0 breakMinutes = 0 wasActive = false
+        saves = 0 timer = timer dirty = false
+    }
+}

@@ -1,0 +1,211 @@
+package shell
+
+import sinty
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn desktopLocalSearchCode() u64 { 154 }
+
+extern c fn launcherPathFromUri(
+    uri *const u8, host **u8, error **void
+) *u8 as g_filename_from_uri
+
+fn launchSearchProcess($words own collections.List<String>,
+    $done fn(String) void) void {
+    captureDesktopText($words, 2500, 524288, $done)
+}
+
+fn captureDesktopText($words own collections.List<String>, limit u32, cap u64,
+    $done fn(String) void) void {
+    captureDesktopTextResult($words, limit, cap,
+        fn(success bool, value String) void capture($done) {
+            if success { done(value) }
+        })
+}
+
+fn spawnDesktopTextProcess(
+    $words own collections.List<String>
+) Option<gobject.Object> {
+    const vector = glib.NewCTextListOf($words)
+    // SAFETY: the command vector stays live until the process has copied it.
+    unsafe {
+        var error = null<*void>()
+        const child = spawnNotificationSound(vector.Pointer(), 36,
+            addressOf(error))
+        if !isNull(error) { discard glib.ErrorFrom(error) }
+        if isNull(child) return .None
+        return .Some(gobject.ObjectFrom(child, true))
+    }
+}
+
+fn captureDesktopTextResult(
+    $words own collections.List<String>,
+    limit u32,
+    cap u64,
+    $done fn(bool, String) void
+) void {
+    const job = match spawnDesktopTextProcess($words) {
+        Some(child): child
+        None: {
+            done(false, "")
+            return
+        }
+    }
+    const keep = gobject.ObjectFrom(job.Pointer(), false)
+    const state = gio.NewCancellable()
+    const waitLimit = glib.TimeoutAddFull(0, limit, fn() bool capture(keep, state) {
+        sinty.ForgetObjectData(state.Pointer(), "search-timeout")
+        // SAFETY: the timeout owns the live subprocess reference.
+        unsafe { recorderForceExit(keep.Pointer()) }
+        false
+    })
+    sinty.SetObjectText(state.Pointer(), "search-timeout", "1")
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, result *void) void capture(
+            $retained, waitLimit, cap, $done
+        ) {
+            if sinty.ObjectHas(retained.Pointer(), "search-timeout") {
+                discard glib.SourceRemove(waitLimit)
+            }
+            var output = ""
+            var success = false
+            // SAFETY: this callback owns the result and receives the output.
+            unsafe {
+                var message = null<*u8>()
+                var error = null<*void>()
+                success = regionResult(process, result, addressOf(message),
+                    null<**u8>(), addressOf(error)) != 0 &&
+                    recorderSuccessful(process) != 0
+                if !isNull(error) { discard glib.ErrorFrom(error) }
+                output = glib.TextFromFull(message)
+            }
+            if success && text.ByteLen(output) <= cap { done(true, output) }
+            else { done(false, "") }
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GLib retains the subprocess and owns the completion record.
+    unsafe { communicateRegion(job.Pointer(), null<*const u8>(), null<*void>(),
+            native.Function, native.Data) }
+}
+
+fn localLauncherHit(&items sinty.VariantBuilder, title String, detail String,
+    icon String, target String) void {
+    var item = sinty.NewVariantBuilder("(ssss)")
+    for value in [text.Copy(title), text.Copy(detail), text.Copy(icon), text.Copy(target)] {
+        item.Add(sinty.VariantText(value))
+    }
+    items.Add(item.End())
+}
+
+fn sendLauncherLocalHits(items sinty.Variant, tag String, emitter sinty.Emitter) void {
+    if items.Len() == 0 return
+    const update = sinty.VariantTuple2(sinty.VariantText(tag), items)
+    desktopTextEvent(emitter, desktopLocalSearchCode(), update.Print())
+}
+
+fn launchFileSearch(query String, tag String, emitter sinty.Emitter) void {
+    if text.ByteLen(query) < 3 || text.Contains(query, "\n") return
+    const tracker = glib.FindProgramInPath("tracker3")
+    if tracker == "" return
+    const sparql = "SELECT DISTINCT ?file WHERE { ?file a nfo:FileDataObject; " +
+        "nfo:fileName ?name; nfo:fileLastModified ?modified. " +
+        "FILTER (fn:contains(fn:lower-case(?name), fn:lower-case(~needle))) } " +
+        "ORDER BY DESC(?modified) LIMIT 15"
+    var words = collections.NewList<String>()
+    words.PushFront("--arg=needle:s:" + query)
+    words.PushFront("--query=" + sparql)
+    words.PushFront("--dbus-service=org.freedesktop.Tracker3.Miner.Files")
+    words.PushFront("sparql")
+    words.PushFront(tracker)
+    launchSearchProcess($words, fn(output String) void capture(tag, emitter) {
+        const lines = texts.Lines(output)
+        var index = 0
+        var items = sinty.NewVariantBuilder("a(ssss)")
+        var seen = texts.NewList()
+        while index < lines.Len() && seen.Len() < 15 {
+            const line = texts.Trim(lines.At(index))
+            index += 1
+            if !text.StartsWith(line, "file://") || seen.Contains(line) continue
+            const uri = glib.NewCText(line)
+            var name = ""
+            // SAFETY: the URI is live; GLib transfers the decoded file name.
+            unsafe { name = glib.TextFromFull(launcherPathFromUri(
+                        uri.Pointer(), null<**u8>(), null<**void>())) }
+            if name == "" continue
+            seen.Append(line + "")
+            localLauncherHit(&items, glib.PathGetBasename(name), name,
+                "text-x-generic-symbolic", "file:" + line)
+        }
+        sendLauncherLocalHits(items.End(), tag, emitter)
+    })
+}
+
+fn readLauncherScript(output String, tag String, emitter sinty.Emitter) void {
+    const parsed = json.Parse(output) else { return }
+    var hits = sinty.NewVariantBuilder("a(ssss)")
+    match parsed {
+        Array(list): {
+            var rows = list
+            var count = 0
+            while count < 10 {
+                const next = rows.PopFront() else { break }
+                match next {
+                    Object(fields): {
+                        var row = fields
+                        const title = historyMemberText(&row, "title", "")
+                        const detail = historyMemberText(&row, "description", "")
+                        const icon = historyMemberText(&row, "icon", "system-search-symbolic")
+                        const command = historyMemberText(&row, "action", "")
+                        if title == "" continue
+                        localLauncherHit(&hits, title, detail, icon, "script:" + command)
+                        count += 1
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+    sendLauncherLocalHits(hits.End(), tag, emitter)
+}
+
+fn searchLauncherScripts(query String, tag String, emitter sinty.Emitter) void {
+    const dir = path.Join(glib.GetUserConfigDir(), "singularity/search-providers")
+    const names = system.DirectoryNames(dir).Sorted()
+    var index = 0
+    var started = 0
+    while index < names.Len() && started < 24 {
+        const file = path.Join(dir, names.At(index))
+        index += 1
+        if !glib.FileTest(file, glib.FileTestIsRegular()) ||
+            !glib.FileTest(file, glib.FileTestIsExecutable()) { continue }
+        var words = collections.NewList<String>()
+        words.PushFront(text.Copy(query))
+        words.PushFront(file)
+        launchSearchProcess($words, fn(output String) void capture(tag, emitter) {
+            readLauncherScript(output, tag, emitter)
+        })
+        started += 1
+    }
+}
+
+fn openLauncherFile(uri String) bool {
+    if !text.StartsWith(uri, "file://") return false
+    const value = glib.NewCText(uri)
+    var error = null<*void>()
+    var result = false
+    // SAFETY: GLib reads the live local URI and transfers any GError.
+    unsafe {
+        result = launchDesktopIconUri(value.Pointer(), null<*void>(), addressOf(error)) != 0
+    }
+    if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
+    result
+}

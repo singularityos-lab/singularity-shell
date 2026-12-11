@@ -1,64 +1,1607 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.print as print
 import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import sit.pango as pango
+import std.bytes
+import std.format as format
+import std.fs
+import std.path
 import std.text
+import texts
 
-// Printer detail page showing default options, supply levels and job queue.
+// Printer detail page showing hero, supplies, active queue, history, actions,
+// name/location, default options, sharing and removal.
 struct PrinterDetailPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Dynamic list of supply/ink level rows.
-    SuppliesBox sit.Box
-    // Dynamic list of active print jobs.
-    QueueBox sit.Box
     // Printer queue name.
     PrinterName String
+
+    // Refreshes printer attributes, supplies, jobs and capabilities.
+    fn Refresh(self) void {
+        pdRefresh(self.Page.Root.Pointer())
+    }
 }
 
-// Constructs a PrinterDetailPage wired to test-page and remove callbacks.
-fn NewPrinterDetailPage(
-    printerName String,
-    $onBack fn() void,
-    $onTestPage fn() void,
-    $onRemove fn() void
-) PrinterDetailPage {
-    const page = NewSettingsPage(printerName, $onBack)
-
-    const opts = sinty.NewPreferencesGroup(i18n.Tr("Default Options"))
-    opts.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Print Test Page"),
-            "",
-            i18n.Tr("Print"),
-            $onTestPage
-        ).Row.Row
-    )
-    opts.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Remove Printer"),
-            "",
-            i18n.Tr("Remove"),
-            $onRemove
-        ).Row.Row
-    )
-    page.AddGroup(opts)
-
-    const supplies = sinty.NewPreferencesGroup(i18n.Tr("Supplies"))
-    const supBox = sit.NewBox(.Vertical, 4)
-    supplies.AddRow(supBox)
-    page.AddGroup(supplies)
-
-    const queue = sinty.NewPreferencesGroup(i18n.Tr("Print Queue"))
-    const qBox = sit.NewBox(.Vertical, 4)
-    queue.AddRow(qBox)
-    page.AddGroup(queue)
-
-    PrinterDetailPage {
-        Page = page
-        SuppliesBox = supBox
-        QueueBox = qBox
-        PrinterName = text.Copy(printerName)
+fn pdStopRefresh(root *void) void {
+    const id = match u32.From(
+        sinty.ObjectNumber(root, "pd-refresh-id", 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
     }
+    if id != 0 {
+        discard glib.SourceRemove(id)
+        sinty.SetObjectNumber(root, "pd-refresh-id", 0.0)
+    }
+}
+
+fn pdShowError(root *void, err print.PrintError) void {
+    const banner = sinty.BannerFrom(sinty.ObjectPointer(root, "pd-err-banner"))
+    banner.SetTitle(
+        PrintersUiErrorTitle(err) + ". " + PrintersUiErrorText(err)
+    )
+    banner.Root.SetVisible(true)
+}
+
+fn pdCloneMsg(msg print.IppMessage) print.IppMessage {
+    print.IppMessage {
+        Code = msg.Code
+        RequestId = msg.RequestId
+        Groups = col.CloneVec(msg.Groups)
+        Pool = col.CloneVec(msg.Pool)
+    }
+}
+
+fn pdRunAdmin(
+    root *void,
+    $req print.PrintRequest,
+    $after fn(Result<print.IppMessage, print.PrintError>) void
+) void {
+    const print.PrintRequest { Resource as res Message as msg } = req
+    discard sinty.RunWithResult<Result<print.IppMessage, print.PrintError>>(
+        fn() Result<print.IppMessage, print.PrintError> capture($res, $msg) {
+            const socket = print.PrintServerSocket()
+            const r = text.Copy(res)
+            const m = pdCloneMsg(msg)
+            const ans = spawn print.ExchangeIpp($socket, $r, $m, .None)
+            const reply = $ans.wait() else error { return .Err(error) }
+            match print.CheckIpp(reply) {
+                Ok: {}
+                Err(err): { return .Err(err) }
+            }
+            .Ok(reply)
+        },
+        fn(outcome Result<print.IppMessage, print.PrintError>) void
+        capture(root, $after) {
+            discard root
+            after(outcome)
+        }
+    )
+}
+
+fn pdRunPrinterChange(
+    root *void,
+    $run fn() Result<void, print.PrintError>,
+    $after fn(*void, Result<void, print.PrintError>) void
+) void {
+    const hold = sit.WidgetFrom(root, false)
+    discard sinty.RunWithResult<Result<void, print.PrintError>>(
+        $run,
+        fn(result Result<void, print.PrintError>) void capture($hold, $after) {
+            after(hold.Pointer(), result)
+        }
+    )
+}
+
+fn pdSetPaused(root *void, paused bool, button bool) void {
+    const name = sinty.ObjectText(root, "pd-name")
+    pdRunPrinterChange(
+        root,
+        fn() Result<void, print.PrintError> capture($name, paused) {
+            const target = text.Copy(name)
+            const changing = spawn print.SetPaused($target, paused)
+            $changing.wait()
+        },
+        fn(owner *void, outcome Result<void, print.PrintError>) void
+        capture(button) {
+            match outcome {
+                Ok: {}
+                Err(err): { pdShowError(owner, err) }
+            }
+            if button {
+                const pointer = sinty.ObjectPointer(owner, "pd-pause-btn")
+                sit.ButtonFrom(pointer, false).SetSensitive(true)
+            }
+            pdRefresh(owner)
+        }
+    )
+}
+
+fn pdSaveInfo(root *void) void {
+    const pointer = sinty.ObjectPointer(root, "pd-save-btn")
+    const button = sit.ButtonFrom(pointer, false)
+    if !button.GetSensitive() return
+    button.SetSensitive(false)
+    const name = sinty.ObjectText(root, "pd-name")
+    const nr = sinty.EntryRowFrom(sinty.ObjectPointer(root, "pd-name-row"))
+    const lr = sinty.EntryRowFrom(sinty.ObjectPointer(root, "pd-loc-row"))
+    const info = texts.Trim(nr.Entry.GetText())
+    const location = texts.Trim(lr.Entry.GetText())
+    pdRunPrinterChange(
+        root,
+        fn() Result<void, print.PrintError> capture($name, $info, $location) {
+            const target = text.Copy(name)
+            const title = text.Copy(info)
+            const place = text.Copy(location)
+            const changing = spawn print.SetInfo($target, $title, $place)
+            $changing.wait()
+        },
+        fn(owner *void, outcome Result<void, print.PrintError>) void {
+            match outcome {
+                Ok: {
+                    sinty.SetObjectText(owner, "pd-has-printer", "")
+                    pdRefresh(owner)
+                }
+                Err(err): {
+                    const save = sinty.ObjectPointer(owner, "pd-save-btn")
+                    sit.ButtonFrom(save, false).SetSensitive(true)
+                    pdShowError(owner, err)
+                }
+            }
+        }
+    )
+}
+
+fn pdRefresh(root *void) void {
+    if sinty.ObjectText(root, "pd-loading") == "1" return
+    sinty.SetObjectText(root, "pd-loading", "1")
+    const printerName = sinty.ObjectText(root, "pd-name")
+    const pCopy = text.Copy(printerName)
+    discard sinty.RunWithResult<Result<print.Printer, print.PrintError>>(
+        fn() Result<print.Printer, print.PrintError> capture($pCopy) {
+            const defSocket = print.PrintServerSocket()
+            const defReq = print.DefaultRequest()
+            const print.PrintRequest {
+                Resource as defRes
+                Message as defMsg
+            } = defReq
+            const defAns = spawn print.ExchangeIpp(
+                $defSocket,
+                $defRes,
+                $defMsg,
+                .None
+            )
+            var defName = ""
+            match $defAns.wait() {
+                Ok(msg): { defName = print.DefaultFrom(msg) }
+                Err(err): { discard err }
+            }
+            const socket = print.PrintServerSocket()
+            const req = print.PrinterRequest(pCopy)
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp($socket, $res, $msg, .None)
+            const reply = $ans.wait() else error { return .Err(error) }
+            match print.CheckIpp(reply) {
+                Ok: {}
+                Err(err): { return .Err(err) }
+            }
+            match reply.First(print.PrinterGroup()) {
+                Some(group): {
+                    var p = print.PrinterFrom(group)
+                    p.Default = p.Name == defName
+                    print.FillMarkers(&p)
+                    PrintersUiMarkReachability(&p)
+                    return .Ok(p)
+                }
+                None: {
+                    return .Err(
+                        print.PrintError {
+                        Kind = .NotFound
+                        Message = i18n.Tr("Printer not found")
+                    }
+                    )
+                }
+            }
+        },
+        fn(outcome Result<print.Printer, print.PrintError>) void
+        capture(root) {
+            match outcome {
+                Ok(p): {
+                    const hasPr = sinty.ObjectText(root, "pd-has-printer")
+                    const first = hasPr != "1"
+                    sinty.SetObjectText(root, "pd-has-printer", "1")
+                    sinty.SetObjectText(
+                        root,
+                        "pd-disp-name",
+                        p.DisplayName()
+                    )
+                    sinty.SetObjectText(root, "pd-loc", p.Location)
+                    sinty.SetObjectText(root, "pd-uri", p.DeviceUri)
+                    sinty.SetObjectText(root, "pd-icon", p.Icon())
+                    sinty.SetObjectText(
+                        root,
+                        "pd-offline",
+                        if p.Offline() { "1" } else { "" }
+                    )
+                    const isPaused = match p.Status() {
+                        Paused: true
+                        _: false
+                    }
+                    sinty.SetObjectText(
+                        root,
+                        "pd-paused",
+                        if isPaused { "1" } else { "" }
+                    )
+                    sinty.SetObjectText(
+                        root,
+                        "pd-shared",
+                        if p.Shared { "1" } else { "" }
+                    )
+                    sinty.SetObjectText(root, "pd-attn", p.AttentionReason())
+                    pdUpdatePrinter(root, p, first)
+                    pdUpdateJobs(root, p)
+                    if sinty.ObjectText(root, "pd-opts-built") != "1" &&
+                        !isNull(sinty.ObjectPointer(root, "pd-opts-grp")) {
+                        pdBuildOptions(root)
+                    }
+                    const spin = sit.SpinnerFrom(
+                        sinty.ObjectPointer(root, "pd-spin"),
+                        false
+                    )
+                    spin.SetSpinning(false)
+                    spin.SetVisible(false)
+                    sit.BoxFrom(
+                        sinty.ObjectPointer(root, "pd-groups"),
+                        false
+                    ).SetVisible(true)
+                    sinty.SetObjectText(root, "pd-loading", "")
+                }
+                Err(problem): {
+                    sinty.SetObjectText(root, "pd-loading", "")
+                    const notFound = match problem.Kind {
+                        NotFound: true
+                        _: text.Contains(problem.Message, "not-found") ||
+                            text.Contains(problem.Message, "does not exist")
+                    }
+                    if notFound {
+                        pdStopRefresh(root)
+                        const sv = SettingsViewFrom(
+                            sinty.ObjectPointer(root, "pd-view")
+                        )
+                        sv.NavigateTo("printers")
+                        return
+                    }
+                    const sb = sinty.BannerFrom(
+                        sinty.ObjectPointer(root, "pd-state-banner")
+                    )
+                    sb.SetStyle(.Error)
+                    sb.SetIconName("dialog-warning-symbolic")
+                    sb.SetTitle(PrintersUiErrorText(problem))
+                    sb.SetButtonLabel(i18n.Tr("Try Again"))
+                    sb.Root.SetVisible(true)
+                }
+            }
+        }
+    )
+}
+
+fn pdUpdatePrinter(root *void, p print.Printer, first bool) void {
+    const ttlLbl = sit.LabelFrom(sinty.ObjectPointer(root, "pd-ttl"), false)
+    ttlLbl.SetText(p.DisplayName())
+    const heroIcon = sit.ImageFrom(
+        sinty.ObjectPointer(root, "pd-hero-icon"),
+        false
+    )
+    heroIcon.SetFromIconName(p.Icon())
+    const heroName = sit.LabelFrom(
+        sinty.ObjectPointer(root, "pd-hero-name"),
+        false
+    )
+    heroName.SetText(p.DisplayName())
+    const heroStar = sit.ImageFrom(
+        sinty.ObjectPointer(root, "pd-hero-star"),
+        false
+    )
+    heroStar.SetVisible(p.Default)
+    const heroStatus = sit.LabelFrom(
+        sinty.ObjectPointer(root, "pd-hero-status"),
+        false
+    )
+    heroStatus.SetText(p.StatusText())
+
+    const dot = sit.BoxFrom(sinty.ObjectPointer(root, "pd-hero-dot"), false)
+    dot.RemoveCssClass("ready")
+    dot.RemoveCssClass("printing")
+    dot.RemoveCssClass("paused")
+    dot.RemoveCssClass("offline")
+    dot.RemoveCssClass("attention")
+    dot.RemoveCssClass("low")
+    const isReadyLow = match p.Status() {
+        Ready: p.LowSupplies()
+        _: false
+    }
+    const dotClass = if isReadyLow {
+        "low"
+    } else {
+        print.StatusClass(p.Status())
+    }
+    dot.AddCssClass(dotClass)
+
+    const mk = sit.LabelFrom(sinty.ObjectPointer(root, "pd-hero-make"), false)
+    mk.SetText(p.MakeModel)
+    mk.SetVisible(p.MakeModel != "")
+    const loc = sit.LabelFrom(sinty.ObjectPointer(root, "pd-hero-loc"), false)
+    loc.SetText(p.Location)
+    loc.SetVisible(p.Location != "")
+    const uri = sit.LabelFrom(sinty.ObjectPointer(root, "pd-hero-uri"), false)
+    uri.SetText(p.DeviceUri)
+    uri.SetVisible(p.DeviceUri != "")
+
+    pdUpdateStateBanner(root, p)
+    pdUpdateSupplies(root, p)
+    pdUpdateAdminRows(root, p, first)
+}
+
+fn pdUpdateSupplies(root *void, p print.Printer) void {
+    var known = false
+    var i = 0
+    while i < p.Markers.Len() {
+        if col.At(p.Markers, i).Known() {
+            known = true
+            break
+        }
+        i += 1
+    }
+    const inks = print.InkLevelsFrom(sinty.ObjectPointer(root, "pd-inks"))
+    inks.SetMarkers(p.Markers)
+    inks.Root.SetVisible(p.Markers.Len() > 0)
+    const inksRowPtr = sinty.ObjectPointer(root, "pd-inks-row")
+    if !isNull(inksRowPtr) {
+        sit.ListBoxRowFrom(inksRowPtr, false).SetVisible(p.Markers.Len() > 0)
+    }
+    const noLevels = sinty.ActionRowFrom(
+        sinty.ObjectPointer(root, "pd-no-levels")
+    )
+    noLevels.Row.SetVisible(!known)
+    const low = if p.LowSupplies() { print.LowSupplyText(p) } else { "" }
+    const lowRow = sinty.ActionRowFrom(sinty.ObjectPointer(root, "pd-low-row"))
+    lowRow.SetTitle(low)
+    lowRow.Row.SetVisible(low != "")
+}
+
+fn pdUpdateAdminRows(root *void, p print.Printer, first bool) void {
+    const defRowPtr = sinty.ObjectPointer(root, "pd-def-row")
+    if !isNull(defRowPtr) {
+        const defRow = sinty.ActionRowFrom(defRowPtr)
+        defRow.SetSubtitle(
+            if p.Default {
+            i18n.Tr("Apps choose this printer first")
+        } else {
+            i18n.Tr("Make apps choose this printer first")
+        }
+        )
+        const defBtn = sit.ButtonFrom(
+            sinty.ObjectPointer(root, "pd-def-btn"),
+            false
+        )
+        defBtn.SetVisible(!p.Default)
+        const defBadge = sit.BoxFrom(
+            sinty.ObjectPointer(root, "pd-def-badge"),
+            false
+        )
+        defBadge.SetVisible(p.Default)
+    }
+
+    const pauseRowPtr = sinty.ObjectPointer(root, "pd-pause-row")
+    if !isNull(pauseRowPtr) {
+        pdUpdatePauseRow(pauseRowPtr, root, p)
+    }
+
+    const sharePtr = sinty.ObjectPointer(root, "pd-share-row")
+    if !isNull(sharePtr) {
+        sinty.SetObjectText(root, "pd-syncing", "1")
+        sinty.SwitchRowFrom(sharePtr).SetActive(p.Shared)
+        sinty.SetObjectText(root, "pd-syncing", "")
+    }
+
+    pdUpdateInfoRows(root, p, first)
+}
+
+fn pdUpdatePauseRow(pauseRowPtr *void, root *void, p print.Printer) void {
+    const pauseRow = sinty.ActionRowFrom(pauseRowPtr)
+    const paused = match p.Status() {
+        Paused: true
+        _: false
+    }
+    pauseRow.SetTitle(
+        if paused {
+        i18n.Tr("Printing Is Paused")
+    } else {
+        i18n.Tr("Pause Printing")
+    }
+    )
+    pauseRow.SetSubtitle(
+        if paused {
+        i18n.Tr("Documents wait in the queue until you resume")
+    } else {
+        i18n.Tr("Stop sending documents to the printer for now")
+    }
+    )
+    pauseRow.SetIconName(
+        if paused {
+        "media-playback-start-symbolic"
+    } else {
+        "media-playback-pause-symbolic"
+    }
+    )
+    const pBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "pd-pause-btn"),
+        false
+    )
+    pBtn.SetLabel(if paused { i18n.Tr("Resume") } else { i18n.Tr("Pause") })
+    if paused {
+        pBtn.AddCssClass("suggested-action")
+    } else {
+        pBtn.RemoveCssClass("suggested-action")
+    }
+}
+
+fn pdUpdateInfoRows(root *void, p print.Printer, first bool) void {
+    const nameRowPtr = sinty.ObjectPointer(root, "pd-name-row")
+    const savePtr = sinty.ObjectPointer(root, "pd-save-btn")
+    if isNull(nameRowPtr) || isNull(savePtr) return
+    const saveBtn = sit.ButtonFrom(savePtr, false)
+    if !first && saveBtn.GetSensitive() return
+    const nRow = sinty.EntryRowFrom(nameRowPtr)
+    const lRow = sinty.EntryRowFrom(
+        sinty.ObjectPointer(root, "pd-loc-row")
+    )
+    const curDisp = p.DisplayName()
+    if !nRow.Entry.HasFocus() && nRow.Entry.GetText() != curDisp {
+        nRow.SetText(curDisp)
+    }
+    if !lRow.Entry.HasFocus() && lRow.Entry.GetText() != p.Location {
+        lRow.SetText(p.Location)
+    }
+    saveBtn.SetSensitive(false)
+}
+
+fn pdUpdateStateBanner(root *void, p print.Printer) void {
+    const sb = sinty.BannerFrom(sinty.ObjectPointer(root, "pd-state-banner"))
+    sb.SetButtonLabel("")
+    if p.Offline() {
+        sb.SetStyle(.Warning)
+        sb.SetIconName("network-offline-symbolic")
+        sb.SetTitle(
+            i18n.Fill1(
+                i18n.Tr(
+                    "Printer offline. Nothing answers at %s. Check that it " +
+                    "is turned on and connected; waiting documents print " +
+                    "when it is back."
+                ),
+                p.DeviceUri
+            )
+        )
+        sb.SetButtonLabel(i18n.Tr("Check Again"))
+        sb.Root.SetVisible(true)
+        return
+    }
+    const isPaused = match p.Status() {
+        Paused: true
+        _: false
+    }
+    if isPaused {
+        sb.SetStyle(.Info)
+        sb.SetIconName("media-playback-pause-symbolic")
+        sb.SetTitle(
+            i18n.Tr(
+                "Printing is paused. Documents wait in the queue until you " +
+                "resume."
+            )
+        )
+        if print.DefaultPrinterBackend().Can(.Pause) {
+            sb.SetButtonLabel(i18n.Tr("Resume"))
+        }
+        sb.Root.SetVisible(true)
+        return
+    }
+    const attn = p.AttentionReason()
+    if attn != "" {
+        sb.SetStyle(.Error)
+        sb.SetIconName("dialog-warning-symbolic")
+        sb.SetTitle(
+            i18n.Fill1(
+                i18n.Tr(
+                    "%s. Fix it on the printer and printing continues by " +
+                    "itself."
+                ),
+                attn
+            )
+        )
+        sb.Root.SetVisible(true)
+        return
+    }
+    const isRejecting = match p.Status() {
+        Rejecting: true
+        _: false
+    }
+    if isRejecting {
+        sb.SetStyle(.Warning)
+        sb.SetIconName("dialog-warning-symbolic")
+        sb.SetTitle(
+            i18n.Tr("The printer does not accept new documents right now.")
+        )
+        sb.Root.SetVisible(true)
+        return
+    }
+    sb.Root.SetVisible(false)
+}
+
+fn pdBlockedReason(root *void) String {
+    if sinty.ObjectText(root, "pd-offline") == "1" {
+        return i18n.Tr("Printer offline")
+    }
+    sinty.ObjectText(root, "pd-attn")
+}
+
+fn pdJobRow(root *void, job print.JobInfo, active bool) sit.ListBoxRow {
+    const blocked = if active { pdBlockedReason(root) } else { "" }
+    const row = sinty.NewActionRow(
+        job.Title,
+        PrintersUiJobSummary(job, blocked)
+    )
+    row.SetIconName(PrintersUiJobIcon(job))
+    row.Row.SetActivatable(false)
+    const rowPtr = row.Row.Pointer()
+    if !active return sit.ListBoxRowFrom(rowPtr, false)
+    const jobId = job.Id
+    if print.DefaultPrinterBackend().Can(.HoldJobs) {
+        const held = match job.State {
+            Held: true
+            _: false
+        }
+        const holdBtn = PrintersUiRoundButton(
+            if held {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        },
+            if held {
+            i18n.Tr("Resume Document")
+        } else {
+            i18n.Tr("Hold Document")
+        }
+        )
+        const kind = if held { 2 } else { 1 }
+        discard holdBtn.ConnectClicked(fn() void capture(root, jobId, kind) {
+            pdJobAction(root, jobId, kind)
+        })
+        row.AddSuffix(holdBtn)
+    }
+    const cancelBtn = PrintersUiRoundButton(
+        "process-stop-symbolic",
+        i18n.Tr("Cancel Printing")
+    )
+    discard cancelBtn.ConnectClicked(fn() void capture(root, jobId) {
+        pdJobAction(root, jobId, 0)
+    })
+    row.AddSuffix(cancelBtn)
+    sit.ListBoxRowFrom(rowPtr, false)
+}
+
+fn pdJobAction(root *void, id i32, kind i32) void {
+    const req = if kind == 0 {
+        print.JobRequest(print.CancelJobOperation(), id)
+    } else {
+        if kind == 1 {
+            print.JobRequest(print.HoldJobOperation(), id)
+        } else {
+            print.JobRequest(print.ReleaseJobOperation(), id)
+        }
+    }
+    pdRunAdmin(
+        root,
+        $req,
+        fn(outcome Result<print.IppMessage, print.PrintError>) void
+        capture(root) {
+            match outcome {
+                Ok(_): {}
+                Err(err): { pdShowError(root, err) }
+            }
+            sinty.SetObjectText(root, "pd-q-sig", "")
+            sinty.SetObjectText(root, "pd-h-sig", "")
+            pdRefresh(root)
+        }
+    )
+}
+
+fn pdUpdateJobs(root *void, p print.Printer) void {
+    discard p
+    const name = sinty.ObjectText(root, "pd-name")
+    const nameCopy = text.Copy(name)
+    discard sinty.RunWithResult<col.Vec<print.JobInfo>>(
+        fn() col.Vec<print.JobInfo> capture($nameCopy) {
+            const socket = print.PrintServerSocket()
+            const req = print.JobsRequest(nameCopy, false)
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp($socket, $res, $msg, .None)
+            const reply = $ans.wait() else {
+                return col.NewVec<print.JobInfo>()
+            }
+            print.JobsFrom(reply, nameCopy)
+        },
+        fn(jobs col.Vec<print.JobInfo>) void capture(root) {
+            var active = col.NewVec<print.JobInfo>()
+            var i = 0
+            while i < jobs.Len() {
+                const j = col.At(jobs, i)
+                i += 1
+                if !print.JobFinished(j.State) {
+                    active.Push($j)
+                }
+            }
+            var sig = "n" + format.I32(active.Len()) + ";" +
+                pdBlockedReason(root) + ";"
+            var k = 0
+            while k < active.Len() {
+                const j = col.At(active, k)
+                k += 1
+                sig += format.I32(j.Id) + ":" +
+                    format.I32(j.PagesDone) + ":" +
+                    format.I32(j.PagesTotal) + ";"
+            }
+            const qGrp = sinty.PreferencesGroupFrom(
+                sinty.ObjectPointer(root, "pd-q-grp")
+            )
+            if sig != sinty.ObjectText(root, "pd-q-sig") ||
+                qGrp.RowCount() == 0 {
+                sinty.SetObjectText(root, "pd-q-sig", sig)
+                qGrp.Clear()
+                if active.Len() == 0 {
+                    const empty = sinty.NewActionRow(
+                        i18n.Tr("Nothing Waiting"),
+                        i18n.Tr(
+                            "Documents you print appear here until they are " +
+                            "done"
+                        )
+                    )
+                    empty.SetIconName("document-print-symbolic")
+                    empty.Row.SetActivatable(false)
+                    qGrp.AddRow(empty.Row)
+                } else {
+                    var idx = 0
+                    while idx < active.Len() {
+                        qGrp.AddRow(pdJobRow(root, col.At(active, idx), true))
+                        idx += 1
+                    }
+                }
+            }
+        }
+    )
+
+    const hGrpPtr = sinty.ObjectPointer(root, "pd-h-grp")
+    if isNull(hGrpPtr) return
+    const hName = text.Copy(name)
+    discard sinty.RunWithResult<col.Vec<print.JobInfo>>(
+        fn() col.Vec<print.JobInfo> capture($hName) {
+            const socket = print.PrintServerSocket()
+            const req = print.JobsRequest(hName, true)
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp($socket, $res, $msg, .None)
+            const reply = $ans.wait() else {
+                return col.NewVec<print.JobInfo>()
+            }
+            print.JobsFrom(reply, hName)
+        },
+        fn(doneJobs col.Vec<print.JobInfo>) void capture(root) {
+            var hsig = "n" + format.I32(doneJobs.Len()) + ";"
+            var k = 0
+            while k < doneJobs.Len() && k < 5 {
+                const j = col.At(doneJobs, k)
+                hsig += format.I32(j.Id) + ";"
+                k += 1
+            }
+            const hGrp = sinty.PreferencesGroupFrom(
+                sinty.ObjectPointer(root, "pd-h-grp")
+            )
+            if hsig == sinty.ObjectText(root, "pd-h-sig") &&
+                hGrp.RowCount() > 0 {
+                return
+            }
+            sinty.SetObjectText(root, "pd-h-sig", hsig)
+            hGrp.Clear()
+            if doneJobs.Len() == 0 {
+                const empty = sinty.NewActionRow(
+                    i18n.Tr("Nothing Printed Yet"),
+                    i18n.Tr("Finished and cancelled documents are listed here")
+                )
+                empty.SetIconName("document-open-recent-symbolic")
+                empty.Row.SetActivatable(false)
+                hGrp.AddRow(empty.Row)
+                return
+            }
+            var idx = 0
+            while idx < doneJobs.Len() && idx < 5 {
+                hGrp.AddRow(pdJobRow(root, col.At(doneJobs, idx), false))
+                idx += 1
+            }
+        }
+    )
+}
+
+fn pdBuildOptions(root *void) void {
+    sinty.SetObjectText(root, "pd-opts-built", "1")
+    const name = sinty.ObjectText(root, "pd-name")
+    const req = print.CapabilitiesRequest(name)
+    pdRunAdmin(
+        root,
+        $req,
+        fn(outcome Result<print.IppMessage, print.PrintError>) void
+        capture(root) {
+            const caps = match outcome {
+                Ok(reply): match reply.First(print.PrinterGroup()) {
+                    Some(g): print.CapabilitiesFrom(
+                        g,
+                        print.DefaultMediaKeyword()
+                    )
+                    None: {
+                        sinty.SetObjectText(root, "pd-opts-built", "")
+                        return
+                    }
+                }
+                Err(err): {
+                    discard err
+                    sinty.SetObjectText(root, "pd-opts-built", "")
+                    return
+                }
+            }
+            pdPopulateOptions(root, caps)
+        }
+    )
+}
+
+fn pdPopulateOptions(root *void, caps print.Capabilities) void {
+    const optsGrp = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(root, "pd-opts-grp")
+    )
+    optsGrp.Clear()
+    sinty.SetObjectText(root, "pd-opt-media", caps.MediaDefault)
+    sinty.SetObjectText(root, "pd-opt-sides", caps.SidesDefault)
+    sinty.SetObjectText(root, "pd-opt-color", caps.ColorDefault)
+    sinty.SetObjectNumber(
+        root,
+        "pd-opt-qual",
+        f64.From(caps.QualityDefault)
+    )
+    sinty.SetObjectText(
+        root,
+        "pd-opt-sup-color",
+        if caps.SupportsColor() { "1" } else { "" }
+    )
+
+    var mediaOpts = col.NewVec<sinty.AppSettingOption>()
+    var i = 0
+    while i < caps.Media.Len() {
+        const m = col.At(caps.Media, i)
+        mediaOpts.Push(sinty.AppSettingOption {
+            Id = text.Copy(m.Keyword)
+            Label = m.Label()
+            Subtitle = ""
+        })
+        i += 1
+    }
+    const paper = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Paper Size"),
+        mediaOpts,
+        caps.MediaDefault
+    )
+    paper.OnSelected(fn(val String) void capture(root) {
+        sinty.SetObjectText(root, "pd-opt-media", val)
+        pdApplyOptions(root)
+    })
+    optsGrp.AddRow(paper.Row())
+
+    if caps.SupportsDuplex() {
+        pdAddDuplexOption(root, optsGrp, caps)
+    }
+    if caps.SupportsColor() {
+        pdAddColorOption(root, optsGrp, caps)
+    }
+    if caps.Qualities.Len() > 1 {
+        pdAddQualityOption(root, optsGrp, caps)
+    }
+
+    optsGrp.Root.SetVisible(true)
+}
+
+fn pdAddDuplexOption(
+    root *void,
+    optsGrp sinty.PreferencesGroup,
+    caps print.Capabilities
+) void {
+    var sidesOpts = col.NewVec<sinty.AppSettingOption>()
+    sidesOpts.Push(sinty.AppSettingOption {
+        Id = "one-sided"
+        Label = i18n.Tr("Off")
+        Subtitle = ""
+    })
+    sidesOpts.Push(sinty.AppSettingOption {
+        Id = "two-sided-long-edge"
+        Label = i18n.Tr("Long Edge (Book)")
+        Subtitle = ""
+    })
+    var hasShortEdge = false
+    var sIdx = 0
+    while sIdx < caps.Sides.Len() {
+        if col.TextAt(caps.Sides, sIdx) == "two-sided-short-edge" {
+            hasShortEdge = true
+            break
+        }
+        sIdx += 1
+    }
+    if hasShortEdge {
+        sidesOpts.Push(sinty.AppSettingOption {
+            Id = "two-sided-short-edge"
+            Label = i18n.Tr("Short Edge (Notepad)")
+            Subtitle = ""
+        })
+    }
+    const sidesRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Two-Sided"),
+        sidesOpts,
+        caps.SidesDefault
+    )
+    sidesRow.OnSelected(fn(val String) void capture(root) {
+        sinty.SetObjectText(root, "pd-opt-sides", val)
+        pdApplyOptions(root)
+    })
+    optsGrp.AddRow(sidesRow.Row())
+}
+
+fn pdAddColorOption(
+    root *void,
+    optsGrp sinty.PreferencesGroup,
+    caps print.Capabilities
+) void {
+    var colorOpts = col.NewVec<sinty.AppSettingOption>()
+    colorOpts.Push(sinty.AppSettingOption {
+        Id = "color"
+        Label = i18n.Tr("Colour")
+        Subtitle = ""
+    })
+    colorOpts.Push(sinty.AppSettingOption {
+        Id = "monochrome"
+        Label = i18n.Tr("Black and White")
+        Subtitle = ""
+    })
+    const cur = if caps.ColorDefault == "monochrome" {
+        "monochrome"
+    } else {
+        "color"
+    }
+    const colorRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Colour"),
+        colorOpts,
+        cur
+    )
+    colorRow.OnSelected(fn(val String) void capture(root) {
+        sinty.SetObjectText(root, "pd-opt-color", val)
+        pdApplyOptions(root)
+    })
+    optsGrp.AddRow(colorRow.Row())
+}
+
+fn pdAddQualityOption(
+    root *void,
+    optsGrp sinty.PreferencesGroup,
+    caps print.Capabilities
+) void {
+    var qualOpts = col.NewVec<sinty.AppSettingOption>()
+    var qIdx = 0
+    while qIdx < caps.Qualities.Len() {
+        const q = col.IntAt(caps.Qualities, qIdx)
+        qualOpts.Push(sinty.AppSettingOption {
+            Id = format.I32(q)
+            Label = print.QualityLabel(q)
+            Subtitle = ""
+        })
+        qIdx += 1
+    }
+    const qualRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Quality"),
+        qualOpts,
+        format.I32(caps.QualityDefault)
+    )
+    qualRow.OnSelected(fn(val String) void capture(root) {
+        const qv = if val == "3" {
+            3
+        } else {
+            if val == "4" { 4 } else { 5 }
+        }
+        sinty.SetObjectNumber(root, "pd-opt-qual", f64.From(qv))
+        pdApplyOptions(root)
+    })
+    optsGrp.AddRow(qualRow.Row())
+}
+
+fn pdApplyOptions(root *void) void {
+    const name = sinty.ObjectText(root, "pd-name")
+    const media = sinty.ObjectText(root, "pd-opt-media")
+    const duplex = print.DuplexFrom(sinty.ObjectText(root, "pd-opt-sides"))
+    const gray = sinty.ObjectText(root, "pd-opt-color") == "monochrome" ||
+        sinty.ObjectText(root, "pd-opt-sup-color") != "1"
+    const quality = match i32.From(
+        sinty.ObjectNumber(root, "pd-opt-qual", 4.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            4
+        }
+    }
+    pdRunPrinterChange(
+        root,
+        fn() Result<void, print.PrintError>
+        capture($name, $media, duplex, gray, quality) {
+            const target = text.Copy(name)
+            var options = print.NewJobOptions()
+            options.Media = text.Copy(media)
+            options.Duplex = duplex
+            options.Grayscale = gray
+            options.Quality = quality
+            const changing = spawn print.SetDefaultOptions($target, $options)
+            $changing.wait()
+        },
+        fn(owner *void, outcome Result<void, print.PrintError>) void {
+            match outcome {
+                Ok: {}
+                Err(err): { pdShowError(owner, err) }
+            }
+        }
+    )
+}
+
+fn pdConfirmRemove(root *void) void {
+    const app = match gio.ApplicationGetDefault() {
+        Some(a): sit.ApplicationFrom(a.Pointer(), false)
+        None: { return }
+    }
+    var shown = sinty.ObjectText(root, "pd-disp-name")
+    if shown == "" {
+        shown = sinty.ObjectText(root, "pd-name")
+    }
+    var icon = sinty.ObjectText(root, "pd-icon")
+    if icon == "" {
+        icon = "printer"
+    }
+    const dlg = sinty.NewShellConfirmDialog(
+        .Some(app),
+        i18n.Fill1(i18n.Tr("Remove “%s”?"), shown),
+        icon,
+        i18n.Tr(
+            "Documents waiting for this printer are cancelled. You can add " +
+            "the printer again later."
+        ),
+        i18n.Tr("Remove"),
+        .Destructive
+    )
+    dlg.OnResponse(fn(resp sinty.ConfirmResponse) void capture(root) {
+        match resp {
+            Primary: pdRemovePrinter(root)
+            _: {}
+        }
+    })
+    dlg.Dialog.Window.Present()
+}
+
+fn pdRemovePrinter(root *void) void {
+    const name = sinty.ObjectText(root, "pd-name")
+    const ticket = SidebarWaitDefault().Begin(
+        sit.WidgetFrom(root, false),
+        i18n.Tr("Removing the printer"),
+        "printer-symbolic",
+        fn() void {},
+        false
+    )
+    const anchor = sit.WidgetFrom(root, false)
+    discard sinty.RunWithResult<Result<void, print.PrintError>>(
+        fn() Result<void, print.PrintError> capture($name) {
+            const target = text.Copy(name)
+            const removal = spawn print.RemovePrinter($target)
+            $removal.wait()
+        },
+        fn(outcome Result<void, print.PrintError>) void
+        capture($anchor, $ticket) {
+            const root = anchor.Pointer()
+            match outcome {
+                Ok: {
+                    ticket.EndQuietly()
+                    pdStopRefresh(root)
+                    const sv = SettingsViewFrom(
+                        sinty.ObjectPointer(root, "pd-view")
+                    )
+                    sv.NavigateTo("printers")
+                }
+                Err(err): {
+                    ticket.End("")
+                    pdShowError(root, err)
+                }
+            }
+        }
+    )
+}
+
+fn pdPrintTestPage(root *void) void {
+    const testBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "pd-test-btn"),
+        false
+    )
+    testBtn.SetSensitive(false)
+    const name = sinty.ObjectText(root, "pd-name")
+    const disp = sinty.ObjectText(root, "pd-disp-name")
+    const uri = sinty.ObjectText(root, "pd-uri")
+    const ticket = SidebarWaitDefault().Begin(
+        sit.WidgetFrom(root, false),
+        i18n.Tr("Sending a test page"),
+        "document-print-symbolic",
+        fn() void {},
+        false
+    )
+    const pdfPath = path.Join(
+        glib.GetTmpDir(),
+        "singularity-test-page-" + glib.UuidStringRandom() + ".pdf"
+    )
+    const pCopy = text.Copy(name)
+    const dCopy = text.Copy(disp)
+    const uCopy = text.Copy(uri)
+    discard sinty.RunWithResult<Result<i32, print.PrintError>>(
+        fn() Result<i32, print.PrintError>
+        capture($pCopy, $dCopy, $uCopy, $pdfPath) {
+            var pr = print.NewPrinter(pCopy)
+            pr.Info = text.Copy(dCopy)
+            pr.DeviceUri = text.Copy(uCopy)
+            const written = print.WriteTestPage(pr, pdfPath) else error {
+                return .Err(error)
+            }
+            discard written
+            const doc = fs.ReadBytesSync(pdfPath, 4 * 1024 * 1024) else {
+                // Best-effort temp PDF cleanup after read failure.
+                discard fs.RemoveFile(pdfPath)
+                return .Err(
+                    print.PrintError {
+                    Kind = .Failed
+                    Message = i18n.Tr("Could not read generated test page")
+                }
+                )
+            }
+            // Best-effort temp PDF cleanup before submitting job.
+            discard fs.RemoveFile(pdfPath)
+            const socket = print.PrintServerSocket()
+            const req = print.SubmitRequest(
+                pCopy,
+                i18n.Tr("Test Page"),
+                "application/pdf",
+                print.NewJobOptions(),
+                .None
+            )
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp(
+                $socket,
+                $res,
+                $msg,
+                .Some(doc)
+            )
+            const reply = $ans.wait() else error { return .Err(error) }
+            match print.CheckIpp(reply) {
+                Ok: {}
+                Err(err): { return .Err(err) }
+            }
+            .Ok(print.JobIdFrom(reply))
+        },
+        fn(outcome Result<i32, print.PrintError>) void
+        capture(root, $ticket) {
+            const tb = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "pd-test-btn"),
+                false
+            )
+            tb.SetSensitive(true)
+            match outcome {
+                Ok(jobId): {
+                    discard jobId
+                    ticket.EndQuietly()
+                }
+                Err(err): {
+                    ticket.End("")
+                    pdShowError(root, err)
+                }
+            }
+            pdRefresh(root)
+        }
+    )
+}
+
+// Constructs the PrinterDetailPage for printerName wired to SettingsView.
+fn NewPrinterDetailPage(
+    settingsView SettingsView,
+    printerName String
+) PrinterDetailPage {
+    const viewPtr = settingsView.Root.Pointer()
+    var page = NewSettingsPage(
+        texts.Replace(printerName, "_", " "),
+        fn() void capture(viewPtr) {
+            SettingsViewFrom(viewPtr).NavigateTo("printers")
+        }
+    )
+    page.BackButton.SetVisible(true)
+    const root = page.Root.Pointer()
+    const backend = print.DefaultPrinterBackend()
+
+    const errBanner = sinty.NewBanner("", .Error)
+    errBanner.SetIconName("dialog-warning-symbolic")
+    errBanner.SetSecondaryLabel(i18n.Tr("Dismiss"))
+    errBanner.OnSecondaryClicked(fn() void capture(root) {
+        const eb = sinty.BannerFrom(sinty.ObjectPointer(root, "pd-err-banner"))
+        eb.Root.SetVisible(false)
+    })
+    errBanner.Root.SetMarginTop(12)
+    errBanner.Root.SetVisible(false)
+    page.AddWidget(errBanner.Root)
+
+    const body = sit.NewBox(.Vertical, 0)
+    page.AddWidget(body)
+
+    const heroBox = sit.NewBox(.Horizontal, 16)
+    heroBox.SetMarginTop(12)
+    heroBox.SetMarginStart(12)
+    heroBox.SetMarginEnd(12)
+    const heroIcon = sit.NewImageFromIconName("printer")
+    heroIcon.SetPixelSize(sinty.PageHeroIconSize())
+    sinty.IconMotionPlayWhenShown(heroIcon)
+    heroIcon.SetValign(.Center)
+    heroBox.Append(heroIcon)
+
+    const textCol = sit.NewBox(.Vertical, 3)
+    textCol.SetValign(.Center)
+    textCol.SetHexpand(true)
+    const nameLine = sit.NewBox(.Horizontal, 8)
+    const heroName = sit.NewLabel(texts.Replace(printerName, "_", " "))
+    heroName.AddCssClass("title-2")
+    heroName.SetXalign(0.0)
+    heroName.SetEllipsize(pango.EllipsizeMode.End)
+    nameLine.Append(heroName)
+    const heroStar = sit.NewImageFromIconName("starred-symbolic")
+    heroStar.AddCssClass("print-default-star")
+    heroStar.SetTooltipText(i18n.Tr("Default Printer"))
+    heroStar.SetVisible(false)
+    nameLine.Append(heroStar)
+    textCol.Append(nameLine)
+
+    const statusLine = sit.NewBox(.Horizontal, 6)
+    const heroDot = sit.NewBox(.Horizontal, 0)
+    heroDot.AddCssClass("print-status-dot")
+    heroDot.SetValign(.Center)
+    heroDot.SetSizeRequest(8, 8)
+    statusLine.Append(heroDot)
+    const heroStatus = sit.NewLabel("")
+    heroStatus.SetXalign(0.0)
+    heroStatus.SetEllipsize(pango.EllipsizeMode.End)
+    statusLine.Append(heroStatus)
+    textCol.Append(statusLine)
+
+    const heroMake = sit.NewLabel("")
+    heroMake.AddCssClass("dim-label")
+    heroMake.SetXalign(0.0)
+    heroMake.SetEllipsize(pango.EllipsizeMode.End)
+    textCol.Append(heroMake)
+
+    const heroLoc = sit.NewLabel("")
+    heroLoc.AddCssClass("caption")
+    heroLoc.AddCssClass("dim-label")
+    heroLoc.SetXalign(0.0)
+    heroLoc.SetEllipsize(pango.EllipsizeMode.End)
+    textCol.Append(heroLoc)
+
+    const heroUri = sit.NewLabel("")
+    heroUri.AddCssClass("caption")
+    heroUri.AddCssClass("dim-label")
+    heroUri.SetXalign(0.0)
+    heroUri.SetSelectable(true)
+    heroUri.SetEllipsize(pango.EllipsizeMode.Middle)
+    textCol.Append(heroUri)
+    heroBox.Append(textCol)
+    body.Append(heroBox)
+
+    const stateBanner = sinty.NewBanner("", .Warning)
+    stateBanner.Root.SetMarginTop(12)
+    stateBanner.Root.SetVisible(false)
+    stateBanner.OnButtonClicked(fn() void capture(root) {
+        if sinty.ObjectText(root, "pd-paused") == "1" {
+            pdSetPaused(root, false, false)
+        } else {
+            pdRefresh(root)
+        }
+    })
+    body.Append(stateBanner.Root)
+
+    const spin = sit.NewSpinner()
+    spin.SetSpinning(true)
+    spin.SetHalign(.Center)
+    spin.SetMarginTop(48)
+    spin.SetSizeRequest(32, 32)
+    body.Append(spin)
+
+    const groupsBox = sit.NewBox(.Vertical, 0)
+    groupsBox.SetVisible(false)
+    body.Append(groupsBox)
+
+    // Printing actions
+    const actGrp = sinty.NewPreferencesGroup(i18n.Tr("Printing"))
+    actGrp.Root.SetMarginTop(12)
+    if backend.Can(.SetDefault) {
+        const defRow = sinty.NewActionRow(i18n.Tr("Default Printer"), "")
+        defRow.SetIconName("starred-symbolic")
+        defRow.Row.SetActivatable(false)
+        const defBtn = sit.NewButtonWithLabel(i18n.Tr("Make Default"))
+        defBtn.SetValign(.Center)
+        discard defBtn.ConnectClicked(fn() void capture(root) {
+            const b = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "pd-def-btn"),
+                false
+            )
+            b.SetSensitive(false)
+            const name = sinty.ObjectText(root, "pd-name")
+            pdRunPrinterChange(
+                root,
+                fn() Result<void, print.PrintError> capture($name) {
+                    const target = text.Copy(name)
+                    const changing = spawn print.SetDefaultPrinter($target)
+                    $changing.wait()
+                },
+                fn(owner *void, outcome Result<void, print.PrintError>) void {
+                    match outcome {
+                        Ok: {}
+                        Err(err): { pdShowError(owner, err) }
+                    }
+                    const pointer = sinty.ObjectPointer(owner, "pd-def-btn")
+                    sit.ButtonFrom(pointer, false).SetSensitive(true)
+                    pdRefresh(owner)
+                }
+            )
+        })
+        defRow.AddSuffix(defBtn)
+        const defBadge = sit.NewBox(.Horizontal, 6)
+        defBadge.SetValign(.Center)
+        const star = sit.NewImageFromIconName("starred-symbolic")
+        star.AddCssClass("print-default-star")
+        defBadge.Append(star)
+        const dLbl = sit.NewLabel(i18n.Tr("Default"))
+        dLbl.AddCssClass("dim-label")
+        defBadge.Append(dLbl)
+        defBadge.SetVisible(false)
+        defRow.AddSuffix(defBadge)
+        actGrp.AddRow(defRow.Row)
+        sinty.SetObjectPointer(root, "pd-def-row", defRow.Row.Pointer())
+        sinty.SetObjectPointer(root, "pd-def-btn", defBtn.Pointer())
+        sinty.SetObjectPointer(root, "pd-def-badge", defBadge.Pointer())
+    }
+    if backend.Can(.Pause) {
+        const pauseRow = sinty.NewActionRow(i18n.Tr("Pause Printing"), "")
+        pauseRow.SetIconName("media-playback-pause-symbolic")
+        pauseRow.Row.SetActivatable(false)
+        const pauseBtn = sit.NewButtonWithLabel(i18n.Tr("Pause"))
+        pauseBtn.SetValign(.Center)
+        discard pauseBtn.ConnectClicked(fn() void capture(root) {
+            const paused = sinty.ObjectText(root, "pd-paused") == "1"
+            const pb = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "pd-pause-btn"),
+                false
+            )
+            pb.SetSensitive(false)
+            pdSetPaused(root, !paused, true)
+        })
+        pauseRow.AddSuffix(pauseBtn)
+        actGrp.AddRow(pauseRow.Row)
+        sinty.SetObjectPointer(root, "pd-pause-row", pauseRow.Row.Pointer())
+        sinty.SetObjectPointer(root, "pd-pause-btn", pauseBtn.Pointer())
+    }
+    const testRow = sinty.NewActionRow(
+        i18n.Tr("Print a Test Page"),
+        i18n.Tr("Checks colours, alignment and the connection")
+    )
+    testRow.SetIconName("document-print-symbolic")
+    testRow.Row.SetActivatable(false)
+    const testBtn = sit.NewButtonWithLabel(i18n.Tr("Print"))
+    testBtn.SetValign(.Center)
+    discard testBtn.ConnectClicked(fn() void capture(root) {
+        pdPrintTestPage(root)
+    })
+    testRow.AddSuffix(testBtn)
+    actGrp.AddRow(testRow.Row)
+    groupsBox.Append(actGrp.Root)
+
+    // Supplies
+    const supGrp = sinty.NewPreferencesGroup(i18n.Tr("Supplies"))
+    supGrp.Root.SetMarginTop(12)
+    const holder = sit.NewBox(.Vertical, 0)
+    holder.SetMarginTop(12)
+    holder.SetMarginBottom(12)
+    holder.SetMarginStart(14)
+    holder.SetMarginEnd(14)
+    const inks = print.NewInkLevels(true)
+    holder.Append(inks.Root)
+    const inksRow = sit.NewListBoxRow()
+    inksRow.SetActivatable(false)
+    inksRow.SetChild(holder)
+    supGrp.AddRow(inksRow)
+    const noLevels = sinty.NewActionRow(
+        i18n.Tr("Levels Appear After the First Job"),
+        i18n.Tr(
+            "The printer reports its ink or toner once it has printed " +
+            "something."
+        )
+    )
+    noLevels.SetIconName("printer-symbolic")
+    noLevels.Row.SetActivatable(false)
+    noLevels.Row.SetVisible(false)
+    supGrp.AddRow(noLevels.Row)
+    const lowRow = sinty.NewActionRow(
+        "",
+        i18n.Tr("Replace it soon to keep printing.")
+    )
+    lowRow.SetIconName("dialog-warning-symbolic")
+    lowRow.Row.SetActivatable(false)
+    lowRow.Row.SetVisible(false)
+    supGrp.AddRow(lowRow.Row)
+    groupsBox.Append(supGrp.Root)
+
+    // Waiting to Print
+    const qGrp = sinty.NewPreferencesGroup(i18n.Tr("Waiting to Print"))
+    qGrp.Root.SetMarginTop(12)
+    const openQueueBtn = sit.NewButtonWithLabel(i18n.Tr("Open Queue"))
+    openQueueBtn.SetValign(.Center)
+    openQueueBtn.SetTooltipText(
+        i18n.Tr("Show this printer's queue in its own window")
+    )
+    const qName = text.Copy(printerName)
+    discard openQueueBtn.ConnectClicked(fn() void capture($qName) {
+        PrintersUiOpenQueue(qName)
+    })
+    qGrp.AddHeaderSuffix(openQueueBtn)
+    groupsBox.Append(qGrp.Root)
+
+    if backend.Can(.CompletedJobs) {
+        const hGrp = sinty.NewPreferencesGroup(i18n.Tr("Recently Printed"))
+        hGrp.Root.SetMarginTop(12)
+        groupsBox.Append(hGrp.Root)
+        sinty.SetObjectPointer(root, "pd-h-grp", hGrp.Root.Pointer())
+    }
+
+    if backend.Can(.EditInfo) {
+        const infoGrp = sinty.NewPreferencesGroup(
+            i18n.Tr("Name and Location")
+        )
+        infoGrp.SetDescription(
+            i18n.Tr("How the printer appears in the print dialog of every app.")
+        )
+        infoGrp.Root.SetMarginTop(12)
+        const saveBtn = sit.NewButtonWithLabel(i18n.Tr("Save"))
+        saveBtn.AddCssClass("suggested-action")
+        saveBtn.SetValign(.Center)
+        saveBtn.SetSensitive(false)
+        infoGrp.AddHeaderSuffix(saveBtn)
+        const nameRow = sinty.NewEntryRow(i18n.Tr("Name"), "")
+        const locRow = sinty.NewEntryRow(i18n.Tr("Location"), "")
+        infoGrp.AddRow(nameRow.Row)
+        infoGrp.AddRow(locRow.Row)
+        groupsBox.Append(infoGrp.Root)
+        sinty.SetObjectPointer(root, "pd-save-btn", saveBtn.Pointer())
+        sinty.SetObjectPointer(root, "pd-name-row", nameRow.Row.Pointer())
+        sinty.SetObjectPointer(root, "pd-loc-row", locRow.Row.Pointer())
+        const onInfoChanged1 = fn() void capture(root) {
+            const sb = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "pd-save-btn"),
+                false
+            )
+            const nr = sinty.EntryRowFrom(
+                sinty.ObjectPointer(root, "pd-name-row")
+            )
+            const lr = sinty.EntryRowFrom(
+                sinty.ObjectPointer(root, "pd-loc-row")
+            )
+            const curName = texts.Trim(nr.Entry.GetText())
+            const curLoc = texts.Trim(lr.Entry.GetText())
+            sb.SetSensitive(
+                curName != "" &&
+                (curName != sinty.ObjectText(root, "pd-disp-name") ||
+                    curLoc != sinty.ObjectText(root, "pd-loc"))
+            )
+        }
+        const onInfoChanged2 = fn() void capture(root) {
+            const sb = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "pd-save-btn"),
+                false
+            )
+            const nr = sinty.EntryRowFrom(
+                sinty.ObjectPointer(root, "pd-name-row")
+            )
+            const lr = sinty.EntryRowFrom(
+                sinty.ObjectPointer(root, "pd-loc-row")
+            )
+            const curName = texts.Trim(nr.Entry.GetText())
+            const curLoc = texts.Trim(lr.Entry.GetText())
+            sb.SetSensitive(
+                curName != "" &&
+                (curName != sinty.ObjectText(root, "pd-disp-name") ||
+                    curLoc != sinty.ObjectText(root, "pd-loc"))
+            )
+        }
+        nameRow.OnChanged($onInfoChanged1)
+        locRow.OnChanged($onInfoChanged2)
+        discard saveBtn.ConnectClicked(fn() void capture(root) {
+            pdSaveInfo(root)
+        })
+        nameRow.OnEntryActivated(fn() void capture(root) { pdSaveInfo(root) })
+        locRow.OnEntryActivated(fn() void capture(root) { pdSaveInfo(root) })
+    }
+
+    if backend.Can(.DefaultOptions) {
+        const optsGrp = sinty.NewPreferencesGroup(
+            i18n.Tr("Default Options")
+        )
+        optsGrp.SetDescription(
+            i18n.Tr("Used when an app does not choose its own settings.")
+        )
+        optsGrp.Root.SetMarginTop(12)
+        optsGrp.Root.SetVisible(false)
+        groupsBox.Append(optsGrp.Root)
+        sinty.SetObjectPointer(root, "pd-opts-grp", optsGrp.Root.Pointer())
+    }
+
+    if backend.Can(.Share) {
+        const shGrp = sinty.NewPreferencesGroup(i18n.Tr("Sharing"))
+        shGrp.Root.SetMarginTop(12)
+        const shRow = sinty.NewSwitchRow(
+            i18n.Tr("Share on the Network"),
+            i18n.Tr(
+                "Other computers on your network can print to this printer"
+            ),
+            false
+        )
+        shRow.Action.SetIconName("network-workgroup-symbolic")
+        discard gobject.ConnectBare(
+            shRow.Switch.Pointer(),
+            "notify::active",
+            fn() void capture(root) {
+                if sinty.ObjectText(root, "pd-syncing") == "1" return
+                const sr = sinty.SwitchRowFrom(
+                    sinty.ObjectPointer(root, "pd-share-row")
+                )
+                const want = sr.Active()
+                if want == (sinty.ObjectText(root, "pd-shared") == "1") return
+                const name = sinty.ObjectText(root, "pd-name")
+                pdRunPrinterChange(
+                    root,
+                    fn() Result<void, print.PrintError> capture($name, want) {
+                        const backend = print.DefaultPrinterBackend()
+                        const target = text.Copy(name)
+                        const running = spawn print.SetShared(
+                            $backend, $target, want
+                        )
+                        $running.wait()
+                    },
+                    fn(owner *void, outcome Result<void, print.PrintError>) void
+                    capture(want) {
+                        match outcome {
+                            Ok: {}
+                            Err(err): {
+                                pdShowError(owner, err)
+                                sinty.SetObjectText(owner, "pd-syncing", "1")
+                                const pointer = sinty.ObjectPointer(
+                                    owner, "pd-share-row"
+                                )
+                                sinty.SwitchRowFrom(pointer).SetActive(!want)
+                                sinty.SetObjectText(owner, "pd-syncing", "")
+                            }
+                        }
+                        pdRefresh(owner)
+                    }
+                )
+            }
+        )
+        shGrp.AddRow(shRow.Action.Row)
+        groupsBox.Append(shGrp.Root)
+        sinty.SetObjectPointer(root, "pd-share-row", shRow.Action.Row.Pointer())
+    }
+
+    if backend.Can(.Remove) {
+        const rmGrp = sinty.NewPreferencesGroup(
+            i18n.Tr("Remove Printer")
+        )
+        rmGrp.SetDescription(
+            i18n.Tr(
+                "Removes the printer from this computer. Documents waiting " +
+                "for it are cancelled. You can add it again at any time."
+            )
+        )
+        rmGrp.Root.SetMarginTop(12)
+        const rmRow = sinty.NewActionRow(
+            i18n.Tr("Remove from This Computer"),
+            i18n.Tr("Apps no longer offer it for printing")
+        )
+        rmRow.SetIconName("user-trash-symbolic")
+        rmRow.Row.SetActivatable(false)
+        const rmBtn = sit.NewButtonWithLabel(i18n.Tr("Remove..."))
+        rmBtn.AddCssClass("destructive-action")
+        rmBtn.SetValign(.Center)
+        discard rmBtn.ConnectClicked(fn() void capture(root) {
+            pdConfirmRemove(root)
+        })
+        rmRow.AddSuffix(rmBtn)
+        rmGrp.AddRow(rmRow.Row)
+        groupsBox.Append(rmGrp.Root)
+    }
+
+    sinty.SetObjectText(root, "pd-name", printerName)
+    sinty.SetObjectPointer(root, "pd-view", viewPtr)
+    sinty.SetObjectPointer(root, "pd-ttl", page.TitleLabel.Pointer())
+    sinty.SetObjectPointer(root, "pd-err-banner", errBanner.Root.Pointer())
+    sinty.SetObjectPointer(root, "pd-state-banner", stateBanner.Root.Pointer())
+    sinty.SetObjectPointer(root, "pd-spin", spin.Pointer())
+    sinty.SetObjectPointer(root, "pd-groups", groupsBox.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-icon", heroIcon.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-name", heroName.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-star", heroStar.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-dot", heroDot.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-status", heroStatus.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-make", heroMake.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-loc", heroLoc.Pointer())
+    sinty.SetObjectPointer(root, "pd-hero-uri", heroUri.Pointer())
+    sinty.SetObjectPointer(root, "pd-inks", inks.Root.Pointer())
+    sinty.SetObjectPointer(root, "pd-inks-row", inksRow.Pointer())
+    sinty.SetObjectPointer(root, "pd-no-levels", noLevels.Row.Pointer())
+    sinty.SetObjectPointer(root, "pd-low-row", lowRow.Row.Pointer())
+    sinty.SetObjectPointer(root, "pd-q-grp", qGrp.Root.Pointer())
+    sinty.SetObjectPointer(root, "pd-test-btn", testBtn.Pointer())
+
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        pdRefresh(root)
+        const prev = match u32.From(
+            sinty.ObjectNumber(root, "pd-refresh-id", 0.0)
+        ) {
+            Ok(v): v
+            Err(err): {
+                discard err
+                0
+            }
+        }
+        if prev == 0 {
+            const id = glib.TimeoutAddSecondsFull(
+                0,
+                3,
+                fn() bool capture(root) {
+                    pdRefresh(root)
+                    true
+                })
+            sinty.SetObjectNumber(root, "pd-refresh-id", f64.From(id))
+        }
+    })
+    discard page.Root.ConnectUnmap(fn() void capture(root) {
+        pdStopRefresh(root)
+    })
+    discard gobject.ConnectBare(root, "destroy", fn() void capture(root) {
+        pdStopRefresh(root)
+    })
+
+    PrinterDetailPage { Page = page PrinterName = text.Copy(printerName) }
 }

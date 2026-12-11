@@ -3,118 +3,954 @@ package shell
 import sinty
 import sinty.collections as col
 import sinty.i18n
+import sinty.print as print
 import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import sit.pango as pango
+import std.format as format
 import std.text
+import texts
 
-// Discovered network or USB printer candidate for AddPrinterPage.
-struct DiscoveredPrinterEntry implements col.Cloner<DiscoveredPrinterEntry> {
-    // Device URI (e.g. "ipp://...").
-    Uri String
-    // Printer display name.
-    Name String
-    // Connection/model subtitle.
-    Subtitle String
-
-    // Returns a deep copy of this DiscoveredPrinterEntry.
-    fn Clone(self) DiscoveredPrinterEntry {
-        DiscoveredPrinterEntry {
-            Uri = text.Copy(self.Uri)
-            Name = text.Copy(self.Name)
-            Subtitle = text.Copy(self.Subtitle)
-        }
-    }
-}
-
-// Add Printer page supporting nearby discovery, manual address and driver pick.
+// Add Printer page supporting nearby discovery, manual address and legacy
+// driver selection.
 struct AddPrinterPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Dynamic list of nearby discovered printers.
-    NearbyBox sit.Box
-    // Manual printer IPP/hostname entry row.
-    AddressRow sinty.EntryRow
-    // Printer queue name entry row.
-    NameRow sinty.EntryRow
-    // Optional physical location entry row.
-    LocationRow sinty.EntryRow
-    // Selected driver status label.
-    DriverRow SettingsValueRow
+    // Inner stack switching between "choose" and "confirm".
+    InnerStack sit.Stack
+    // Error banner.
+    Banner sinty.Banner
+}
 
-    // Populates the discovered nearby printers list.
-    fn FillNearby(
-        self,
-        printers col.Vec<DiscoveredPrinterEntry>,
-        onChoose fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.NearbyBox)
-        var i = 0
-        while i < printers.Len() {
-            const p = col.At(printers, i)
-            const row = sinty.NewActionRow(p.Name, p.Subtitle)
-            const addBtn = sit.NewButtonWithLabel(i18n.Tr("Add"))
-            addBtn.SetValign(.Center)
-            onChoose(p.Uri, sit.ButtonFrom(addBtn.Pointer(), false))
-            row.AddSuffix(addBtn)
-            self.NearbyBox.Append(row.Row)
-            i += 1
-        }
+fn addPrinterFromRoot(root *void) AddPrinterPage {
+    const page = SettingsPageFrom(root)
+    AddPrinterPage {
+        Page = page
+        InnerStack = sit.StackFrom(sinty.ObjectPointer(root, "ap-stack"), false)
+        Banner = sinty.BannerFrom(sinty.ObjectPointer(root, "ap-banner"))
     }
 }
 
-// Constructs the AddPrinterPage wired to address lookup and add actions.
-fn NewAddPrinterPage(
-    $onBack fn() void,
-    $onLookupAddress fn() void,
-    $onConfirmAdd fn() void
-) AddPrinterPage {
-    const page = NewSettingsPage(i18n.Tr("Add Printer"), $onBack)
+fn addPrinterNormalizeUri(raw String) String {
+    const t = texts.Trim(raw)
+    if t == "" return ""
+    if !text.Contains(t, "://") {
+        if text.Contains(t, "/") return "ipp://" + t
+        return "ipp://" + t + "/ipp/print"
+    }
+    if text.StartsWith(t, "ipp://") || text.StartsWith(t, "ipps://") {
+        const after = text.Slice(t, 6, text.ByteLen(t)) else { return t }
+        if !text.Contains(after, "/") return t + "/ipp/print"
+    }
+    t
+}
 
-    const nearby = sinty.NewPreferencesGroup(i18n.Tr("Nearby Printers"))
-    const nearbyBox = sit.NewBox(.Vertical, 4)
-    nearby.AddRow(nearbyBox)
-    page.AddGroup(nearby)
+fn addPrinterHostOf(uri String) String {
+    match print.ParseDeviceAddress(uri) {
+        Some(addr): if addr.Host != "" {
+            text.Copy(addr.Host)
+        } else {
+            text.Copy(uri)
+        }
+        None: text.Copy(uri)
+    }
+}
 
-    const addrGroup = sinty.NewPreferencesGroup(i18n.Tr("Add by Address"))
-    const addrRow = sinty.NewEntryRow(
-        i18n.Tr("Printer Address or Host Name"),
-        ""
+fn addPrinterKnownUri(root *void, uri String) String {
+    const n = match i32.From(
+        sinty.ObjectNumber(root, "ap-existing-count", 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    var i = 0
+    while i < n {
+        const key = format.I32(i)
+        if sinty.ObjectText(root, "ap-ex-uri-" + key) == uri {
+            return sinty.ObjectText(root, "ap-ex-disp-" + key)
+        }
+        i += 1
+    }
+    ""
+}
+
+fn addPrinterUniqueQueue(root *void, display String) String {
+    const baseName = print.SanitizeName(display)
+    var candidate = text.Copy(baseName)
+    var n = 2
+    const count = match i32.From(
+        sinty.ObjectNumber(root, "ap-existing-count", 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    var taken = true
+    while taken {
+        taken = false
+        const candLow = texts.Lower(candidate)
+        var i = 0
+        while i < count {
+            const existingName = sinty.ObjectText(
+                root,
+                "ap-ex-name-" + format.I32(i)
+            )
+            if texts.Lower(existingName) == candLow {
+                taken = true
+                break
+            }
+            i += 1
+        }
+        if taken {
+            candidate = baseName + "_" + format.I32(n)
+            n += 1
+        }
+    }
+    candidate
+}
+
+fn addPrinterLoadExisting(root *void, $after fn() void) void {
+    discard sinty.RunWithResult<
+    Result<col.Vec<print.Printer>, print.PrintError>
+    >(
+        fn() Result<col.Vec<print.Printer>, print.PrintError> {
+            const socket = print.PrintServerSocket()
+            const req = print.PrintersRequest()
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp($socket, $res, $msg, .None)
+            const reply = $ans.wait() else error { return .Err(error) }
+            match print.CheckIpp(reply) {
+                Ok: {}
+                Err(err): { return .Err(err) }
+            }
+            .Ok(print.PrintersFrom(reply, ""))
+        },
+        fn(outcome Result<col.Vec<print.Printer>, print.PrintError>) void
+        capture(root, $after) {
+            match outcome {
+                Ok(list): {
+                    sinty.SetObjectNumber(
+                        root,
+                        "ap-existing-count",
+                        f64.From(list.Len())
+                    )
+                    var i = 0
+                    while i < list.Len() {
+                        const p = col.At(list, i)
+                        const k = format.I32(i)
+                        sinty.SetObjectText(root, "ap-ex-uri-" + k, p.DeviceUri)
+                        sinty.SetObjectText(root, "ap-ex-name-" + k, p.Name)
+                        sinty.SetObjectText(
+                            root,
+                            "ap-ex-disp-" + k,
+                            p.DisplayName()
+                        )
+                        i += 1
+                    }
+                }
+                Err(err): {
+                    discard err
+                    sinty.SetObjectNumber(root, "ap-existing-count", 0.0)
+                }
+            }
+            after()
+        }
     )
-    const lookupBtn = sit.NewButtonWithLabel(i18n.Tr("Find"))
-    lookupBtn.SetValign(.Center)
-    discard lookupBtn.ConnectClicked(fn() void capture($onLookupAddress) {
-        onLookupAddress()
-    })
-    addrRow.AddSuffix(lookupBtn)
-    addrGroup.AddRow(addrRow.Row)
-    page.AddGroup(addrGroup)
+}
+
+fn addPrinterShowStatusRow(
+    root *void,
+    title String,
+    subtitle String,
+    icon String,
+    spinning bool
+) void {
+    const grpPtr = sinty.ObjectPointer(root, "ap-nearby-grp")
+    if isNull(grpPtr) return
+    const grp = sinty.PreferencesGroupFrom(grpPtr)
+    grp.Clear()
+    const row = sinty.NewActionRow(title, subtitle)
+    row.SetIconName(icon)
+    row.Row.SetActivatable(false)
+    if spinning {
+        const spin = sit.NewSpinner()
+        spin.SetSpinning(true)
+        spin.SetValign(.Center)
+        row.AddSuffix(spin)
+    }
+    grp.AddRow(row.Row)
+}
+
+fn addPrinterSearch(root *void) void {
+    const grpPtr = sinty.ObjectPointer(root, "ap-nearby-grp")
+    if isNull(grpPtr) return
+    const prevPtr = sinty.ObjectPointer(root, "ap-disc-cancel")
+    if !isNull(prevPtr) {
+        gio.CancellableFrom(prevPtr, false).Cancel()
+        sinty.ForgetObjectData(root, "ap-disc-cancel")
+    }
+    const cancel = gio.NewCancellable()
+    const cancelPtr = cancel.Pointer()
+    sinty.SetObjectReference(root, "ap-disc-cancel", cancelPtr)
+    const searchBtnPtr = sinty.ObjectPointer(root, "ap-search-btn")
+    if !isNull(searchBtnPtr) {
+        sit.ButtonFrom(searchBtnPtr, false).SetSensitive(false)
+    }
+    addPrinterShowStatusRow(
+        root,
+        i18n.Tr("Looking for Printers..."),
+        i18n.Tr("This takes a few seconds"),
+        "printer-network-symbolic",
+        true
+    )
+    const prevTkt = sinty.ObjectPointer(root, "ap-disc-tkt")
+    if !isNull(prevTkt) {
+        SidebarWaitTicketFrom(prevTkt).EndQuietly()
+        sinty.ForgetObjectData(root, "ap-disc-tkt")
+    }
+    const ticket = SidebarWaitDefault().Begin(
+        sit.WidgetFrom(root, false),
+        i18n.Tr("Looking for printers"),
+        "printer-symbolic",
+        fn() void capture(cancelPtr) {
+            gio.CancellableFrom(cancelPtr, false).Cancel()
+        },
+        false
+    )
+    sinty.SetObjectReference(root, "ap-disc-tkt", ticket.Pointer())
+
+    discard sinty.RunWithResult<
+    Result<col.Vec<print.DiscoveredPrinter>, print.PrintError>
+    >(
+        fn() Result<col.Vec<print.DiscoveredPrinter>, print.PrintError> {
+            const socket = print.PrintServerSocket()
+            const req = print.DevicesRequest()
+            const print.PrintRequest { Resource as res Message as msg } = req
+            const ans = spawn print.ExchangeIpp($socket, $res, $msg, .None)
+            const reply = $ans.wait() else error { return .Err(error) }
+            match print.CheckIpp(reply) {
+                Ok: {}
+                Err(err): { return .Err(err) }
+            }
+            .Ok(print.DevicesFrom(reply))
+        },
+        fn(
+            outcome Result<col.Vec<print.DiscoveredPrinter>, print.PrintError>
+        ) void capture(root, cancelPtr) {
+            if sinty.ObjectPointer(root, "ap-disc-cancel") != cancelPtr return
+            sinty.ForgetObjectData(root, "ap-disc-cancel")
+            const tktPtr = sinty.ObjectPointer(root, "ap-disc-tkt")
+            if !isNull(tktPtr) {
+                SidebarWaitTicketFrom(tktPtr).EndQuietly()
+                sinty.ForgetObjectData(root, "ap-disc-tkt")
+            }
+            const sBtnPtr = sinty.ObjectPointer(root, "ap-search-btn")
+            if !isNull(sBtnPtr) {
+                sit.ButtonFrom(sBtnPtr, false).SetSensitive(true)
+            }
+            const grp = sinty.PreferencesGroupFrom(
+                sinty.ObjectPointer(root, "ap-nearby-grp")
+            )
+            match outcome {
+                Ok(found): {
+                    grp.Clear()
+                    var shown = 0
+                    const legacy = print.DefaultPrinterBackend().Can(
+                        .LegacyDriver
+                    )
+                    var i = 0
+                    while i < found.Len() {
+                        const d = col.At(found, i)
+                        i += 1
+                        if addPrinterKnownUri(root, d.Uri) != "" continue
+                        if !d.Driverless && !legacy continue
+                        var sub = if d.MakeModel != "" {
+                            text.Copy(d.MakeModel)
+                        } else {
+                            text.Copy(d.Uri)
+                        }
+                        if !d.Driverless {
+                            sub = i18n.Fill1(
+                                i18n.Tr("%s, needs a legacy driver"),
+                                sub
+                            )
+                        } else {
+                            if d.Usb {
+                                sub = i18n.Fill1(
+                                    i18n.Tr("%s, connected by cable"),
+                                    sub
+                                )
+                            }
+                        }
+                        const row = sinty.NewActionRow(d.Name, sub)
+                        const icon = sit.NewImageFromIconName(d.Icon())
+                        icon.SetPixelSize(40)
+                        icon.SetMarginEnd(12)
+                        row.AddPrefix(icon)
+                        const add = sit.NewButtonWithLabel(i18n.Tr("Add..."))
+                        add.SetValign(.Center)
+                        const dev = d.Clone()
+                        discard add.ConnectClicked(
+                            fn() void capture(root, dev) {
+                                addPrinterConfirmDiscovered(root, dev)
+                            }
+                        )
+                        row.OnActivated(fn() void capture(root, dev) {
+                                addPrinterConfirmDiscovered(root, dev)
+                            })
+                        row.AddSuffix(add)
+                        grp.AddRow(row.Row)
+                        shown += 1
+                    }
+                    if shown == 0 {
+                        addPrinterShowStatusRow(
+                            root,
+                            i18n.Tr("No New Printers Found"),
+                            i18n.Tr(
+                                "Turn the printer on and connect it to the " +
+                                "same network, or add it by its address " +
+                                "below."
+                            ),
+                            "printer-network-symbolic",
+                            false
+                        )
+                    }
+                }
+                Err(problem): {
+                    addPrinterShowStatusRow(
+                        root,
+                        i18n.Tr("Cannot Look for Printers"),
+                        PrintersUiErrorText(problem),
+                        "dialog-warning-symbolic",
+                        false
+                    )
+                }
+            }
+        }
+    )
+}
+
+fn addPrinterConfirmDiscovered(
+    root *void,
+    dev print.DiscoveredPrinter
+) void {
+    sinty.SetObjectText(root, "ap-tgt-disc", "1")
+    sinty.SetObjectText(root, "ap-tgt-uri", dev.Uri)
+    sinty.SetObjectText(root, "ap-tgt-make", dev.MakeModel)
+    sinty.SetObjectText(root, "ap-tgt-info", dev.Location)
+    sinty.SetObjectText(root, "ap-tgt-icon", dev.Icon())
+    sinty.SetObjectText(
+        root,
+        "ap-tgt-driverless",
+        if dev.Driverless { "1" } else { "" }
+    )
+    sinty.SetObjectText(root, "ap-caps-str", "")
+    sinty.SetObjectNumber(root, "ap-mk-count", 0.0)
+    addPrinterShowConfirm(root, dev.Name, dev.Location)
+}
+
+fn addPrinterCheckAddress(root *void) void {
+    const addrPtr = sinty.ObjectPointer(root, "ap-addr-row")
+    if isNull(addrPtr) return
+    const uri = addPrinterNormalizeUri(
+        sinty.EntryRowFrom(addrPtr).Entry.GetText()
+    )
+    if uri == "" return
+    const errLbl = sit.LabelFrom(
+        sinty.ObjectPointer(root, "ap-addr-err"),
+        false
+    )
+    errLbl.SetVisible(false)
+    const ipp = text.StartsWith(uri, "ipp://") ||
+        text.StartsWith(uri, "ipps://") ||
+        text.StartsWith(uri, "http://") ||
+        text.StartsWith(uri, "https://")
+    const legacyOnly = text.StartsWith(uri, "lpd://") ||
+        text.StartsWith(uri, "socket://")
+    if !ipp && !legacyOnly {
+        errLbl.SetText(
+            i18n.Tr(
+                "Use an address that starts with ipp://, ipps://, lpd:// or " +
+                "socket://."
+            )
+        )
+        errLbl.SetVisible(true)
+        return
+    }
+    const backend = print.DefaultPrinterBackend()
+    if legacyOnly {
+        if !backend.Can(.LegacyDriver) {
+            errLbl.SetText(
+                i18n.Tr(
+                    "This kind of address needs a legacy driver, which this " +
+                    "print service does not use. Try the printer's ipp:// " +
+                    "address."
+                )
+            )
+            errLbl.SetVisible(true)
+            return
+        }
+        sinty.SetObjectText(root, "ap-tgt-disc", "")
+        sinty.SetObjectText(root, "ap-tgt-uri", uri)
+        sinty.SetObjectText(root, "ap-tgt-make", "")
+        sinty.SetObjectText(root, "ap-tgt-driverless", "")
+        sinty.SetObjectText(root, "ap-caps-str", "")
+        addPrinterShowConfirm(root, addPrinterHostOf(uri), "")
+        return
+    }
+    const chkBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "ap-chk-btn"),
+        false
+    )
+    chkBtn.SetSensitive(false)
+    const cancel = gio.NewCancellable()
+    const cancelPtr = cancel.Pointer()
+    const ticket = SidebarWaitDefault().Begin(
+        sit.WidgetFrom(root, false),
+        i18n.Tr("Checking the printer"),
+        "printer-symbolic",
+        fn() void capture(cancelPtr) {
+            gio.CancellableFrom(cancelPtr, false).Cancel()
+        },
+        false
+    )
+    const uriCopy = text.Copy(uri)
+    discard sinty.RunWithResult<Result<print.IppGroup, print.PrintError>>(
+        fn() Result<print.IppGroup, print.PrintError> capture($uriCopy) {
+            print.ProbeDevice(uriCopy)
+        },
+        fn(outcome Result<print.IppGroup, print.PrintError>) void
+        capture(root, $ticket, $uri) {
+            const cBtn = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "ap-chk-btn"),
+                false
+            )
+            cBtn.SetSensitive(true)
+            ticket.End("")
+            match outcome {
+                Ok(g): {
+                    const make = g.Text("printer-make-and-model")
+                    var info = g.Text("printer-info")
+                    if info == "" {
+                        info = if make != "" {
+                            text.Copy(make)
+                        } else {
+                            addPrinterHostOf(uri)
+                        }
+                    }
+                    const loc = g.Text("printer-location")
+                    const caps = print.CapabilitiesFrom(
+                        g,
+                        print.DefaultMediaKeyword()
+                    )
+                    var parts = texts.NewList()
+                    parts.Append(
+                        if caps.SupportsColor() {
+                        i18n.Tr("Colour")
+                    } else {
+                        i18n.Tr("Black and white")
+                    }
+                    )
+                    if caps.SupportsDuplex() {
+                        parts.Append(i18n.Tr("two-sided"))
+                    }
+                    if caps.Media.Len() > 0 {
+                        parts.Append(
+                            i18n.Fill1(
+                                i18n.TrN(
+                                    "%d paper size",
+                                    "%d paper sizes",
+                                    caps.Media.Len()
+                                ),
+                                format.I32(caps.Media.Len())
+                            )
+                        )
+                    }
+                    sinty.SetObjectText(root, "ap-tgt-disc", "")
+                    sinty.SetObjectText(root, "ap-tgt-uri", uri)
+                    sinty.SetObjectText(root, "ap-tgt-make", make)
+                    sinty.SetObjectText(root, "ap-tgt-driverless", "1")
+                    sinty.SetObjectText(
+                        root,
+                        "ap-caps-str",
+                        texts.Join(parts, ", ")
+                    )
+                    addPrinterShowConfirm(root, info, loc)
+                }
+                Err(problem): {
+                    const msg = match problem.Kind {
+                        Unreachable: i18n.Fill1(
+                            i18n.Tr(
+                                "No printer answers at %s. Check the address " +
+                                "and that the printer is on."
+                            ),
+                            uri
+                        )
+                        _: PrintersUiErrorText(problem)
+                    }
+                    const eLbl = sit.LabelFrom(
+                        sinty.ObjectPointer(root, "ap-addr-err"),
+                        false
+                    )
+                    eLbl.SetText(msg)
+                    eLbl.SetVisible(true)
+                }
+            }
+        }
+    )
+}
+
+fn addPrinterShowConfirm(root *void, name String, location String) void {
+    const confirmPtr = sinty.ObjectPointer(root, "ap-confirm-box")
+    if isNull(confirmPtr) return
+    const confirmBox = sit.BoxFrom(confirmPtr, false)
+    var more = true
+    while more {
+        match confirmBox.GetFirstChild() {
+            Some(c): confirmBox.Remove(c)
+            None: { more = false }
+        }
+    }
+    sinty.SetObjectText(root, "ap-drv-id", "")
+    sinty.SetObjectText(root, "ap-drv-name", "")
+    const banner = sinty.BannerFrom(sinty.ObjectPointer(root, "ap-banner"))
+    banner.Root.SetVisible(false)
+
+    const tgtUri = sinty.ObjectText(root, "ap-tgt-uri")
+    const tgtMake = sinty.ObjectText(root, "ap-tgt-make")
+    const targetIcon = if sinty.ObjectText(root, "ap-tgt-icon") != "" {
+        sinty.ObjectText(root, "ap-tgt-icon")
+    } else {
+        const k = print.GuessKind(tgtMake, name + " " + tgtUri)
+        match k {
+            Generic: "printer-network"
+            _: print.KindIcon(k)
+        }
+    }
+
+    const head = sit.NewBox(.Horizontal, 16)
+    head.SetMarginTop(12)
+    head.SetMarginStart(12)
+    head.SetMarginEnd(12)
+    const icon = sit.NewImageFromIconName(targetIcon)
+    icon.SetPixelSize(sinty.PageHeroIconSize())
+    sinty.IconMotionPlayWhenShown(icon)
+    icon.SetValign(.Center)
+    head.Append(icon)
+
+    const textBox = sit.NewBox(.Vertical, 3)
+    textBox.SetValign(.Center)
+    textBox.SetHexpand(true)
+    const title = sit.NewLabel(name)
+    title.AddCssClass("title-2")
+    title.SetXalign(0.0)
+    title.SetWrap(true)
+    textBox.Append(title)
+    if tgtMake != "" && tgtMake != name {
+        const mk = sit.NewLabel(tgtMake)
+        mk.AddCssClass("dim-label")
+        mk.SetXalign(0.0)
+        mk.SetWrap(true)
+        textBox.Append(mk)
+    }
+    const capsStr = sinty.ObjectText(root, "ap-caps-str")
+    if capsStr != "" {
+        const c = sit.NewLabel(capsStr)
+        c.AddCssClass("caption")
+        c.SetXalign(0.0)
+        c.SetWrap(true)
+        textBox.Append(c)
+    }
+    const uriLbl = sit.NewLabel(tgtUri)
+    uriLbl.AddCssClass("caption")
+    uriLbl.AddCssClass("dim-label")
+    uriLbl.SetXalign(0.0)
+    uriLbl.SetEllipsize(pango.EllipsizeMode.Middle)
+    uriLbl.SetSelectable(true)
+    textBox.Append(uriLbl)
+    head.Append(textBox)
+    confirmBox.Append(head)
+
+    const already = addPrinterKnownUri(root, tgtUri)
+    if already != "" {
+        const note = sinty.NewBanner(
+            i18n.Fill1(
+                i18n.Tr(
+                    "This printer is already set up as “%s”. Adding it again " +
+                    "creates a second queue."
+                ),
+                already
+            ),
+            .Warning
+        )
+        note.SetIconName("dialog-information-symbolic")
+        note.Root.SetMarginTop(12)
+        confirmBox.Append(note.Root)
+    }
 
     const details = sinty.NewPreferencesGroup(i18n.Tr("Name and Location"))
-    const nameRow = sinty.NewEntryRow(i18n.Tr("Name"), "")
-    const locRow = sinty.NewEntryRow(i18n.Tr("Location"), "")
-    const drvRow = NewSettingsValueRow(
-        i18n.Tr("Driver"),
-        "",
-        i18n.Tr("Driverless IPP")
+    details.SetDescription(
+        i18n.Tr("How the printer appears in the print dialog of every app.")
     )
+    details.Root.SetMarginTop(12)
+    const nameRow = sinty.NewEntryRow(i18n.Tr("Name"), name)
+    const locRow = sinty.NewEntryRow(i18n.Tr("Location"), location)
+    locRow.Row.SetVisible(print.DefaultPrinterBackend().Can(.EditInfo))
     details.AddRow(nameRow.Row)
     details.AddRow(locRow.Row)
-    details.AddRow(drvRow.Row.Row)
-    details.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Add Printer"),
-            "",
-            i18n.Tr("Add"),
-            $onConfirmAdd
-        ).Row.Row
-    )
-    page.AddGroup(details)
+    confirmBox.Append(details.Root)
 
-    AddPrinterPage {
-        Page = page
-        NearbyBox = nearbyBox
-        AddressRow = addrRow
-        NameRow = nameRow
-        LocationRow = locRow
-        DriverRow = drvRow
+    const drvGrp = sinty.NewPreferencesGroup(i18n.Tr("Driver"))
+    drvGrp.Root.SetMarginTop(12)
+    const drvRow = sinty.NewActionRow("", "")
+    drvRow.SetIconName("emblem-ok-symbolic")
+    drvRow.Row.SetActivatable(false)
+    const clearDrv = sit.NewButtonWithLabel(i18n.Tr("Use Driverless"))
+    clearDrv.SetValign(.Center)
+    discard clearDrv.ConnectClicked(fn() void capture(root) {
+        sinty.SetObjectText(root, "ap-drv-id", "")
+        sinty.SetObjectText(root, "ap-drv-name", "")
+        addPrinterUpdateDriverState(root)
+    })
+    drvRow.AddSuffix(clearDrv)
+    drvGrp.AddRow(drvRow.Row)
+    confirmBox.Append(drvGrp.Root)
+
+    const confErr = sit.NewLabel("")
+    confErr.AddCssClass("error")
+    confErr.SetWrap(true)
+    confErr.SetXalign(0.0)
+    confErr.SetMarginTop(12)
+    confErr.SetMarginStart(12)
+    confErr.SetMarginEnd(12)
+    confErr.SetVisible(false)
+    confirmBox.Append(confErr)
+
+    const btns = sit.NewBox(.Horizontal, 12)
+    btns.SetHalign(.Center)
+    btns.SetMarginTop(24)
+    btns.SetMarginBottom(12)
+    const cancelBtn = sit.NewButtonWithLabel(i18n.Tr("Cancel"))
+    cancelBtn.AddCssClass("pill")
+    discard cancelBtn.ConnectClicked(fn() void capture(root) {
+        const st = sit.StackFrom(sinty.ObjectPointer(root, "ap-stack"), false)
+        st.SetVisibleChildName("choose")
+    })
+    btns.Append(cancelBtn)
+
+    const addBtn = sit.NewButtonWithLabel(i18n.Tr("Add Printer"))
+    addBtn.AddCssClass("pill")
+    addBtn.AddCssClass("suggested-action")
+    discard addBtn.ConnectClicked(fn() void capture(root) {
+        addPrinterSubmit(root)
+    })
+    btns.Append(addBtn)
+    confirmBox.Append(btns)
+
+    sinty.SetObjectPointer(root, "ap-name-row", nameRow.Row.Pointer())
+    sinty.SetObjectPointer(root, "ap-loc-row", locRow.Row.Pointer())
+    sinty.SetObjectPointer(root, "ap-drv-row", drvRow.Row.Pointer())
+    sinty.SetObjectPointer(root, "ap-clear-drv", clearDrv.Pointer())
+    sinty.SetObjectPointer(root, "ap-add-btn", addBtn.Pointer())
+    sinty.SetObjectPointer(root, "ap-conf-err", confErr.Pointer())
+
+    nameRow.OnChanged(fn() void capture(root) {
+        addPrinterUpdateDriverState(root)
+    })
+    nameRow.OnEntryActivated(fn() void capture(root) {
+        addPrinterSubmit(root)
+    })
+    locRow.OnEntryActivated(fn() void capture(root) {
+        addPrinterSubmit(root)
+    })
+
+    addPrinterUpdateDriverState(root)
+    const st = sit.StackFrom(sinty.ObjectPointer(root, "ap-stack"), false)
+    st.SetVisibleChildName("confirm")
+}
+
+fn addPrinterUpdateDriverState(root *void) void {
+    const drvRow = sinty.ActionRowFrom(sinty.ObjectPointer(root, "ap-drv-row"))
+    const clearBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "ap-clear-drv"),
+        false
+    )
+    const addBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "ap-add-btn"),
+        false
+    )
+    const nameRow = sinty.EntryRowFrom(sinty.ObjectPointer(root, "ap-name-row"))
+    const drvId = sinty.ObjectText(root, "ap-drv-id")
+    const drvName = sinty.ObjectText(root, "ap-drv-name")
+    const driverless = sinty.ObjectText(root, "ap-tgt-driverless") == "1"
+    if drvId != "" {
+        drvRow.SetTitle(drvName)
+        drvRow.SetSubtitle(i18n.Tr("Legacy driver"))
+        drvRow.SetIconName("application-x-executable-symbolic")
+        clearBtn.SetVisible(driverless)
+    } else {
+        if driverless {
+            drvRow.SetTitle(i18n.Tr("Driverless"))
+            drvRow.SetSubtitle(i18n.Tr("IPP Everywhere, no driver to install"))
+            drvRow.SetIconName("emblem-ok-symbolic")
+            clearBtn.SetVisible(false)
+        } else {
+            drvRow.SetTitle(i18n.Tr("Choose a Driver"))
+            drvRow.SetSubtitle(
+                i18n.Tr(
+                    "This printer needs a legacy driver; pick its model below"
+                )
+            )
+            drvRow.SetIconName("dialog-warning-symbolic")
+            clearBtn.SetVisible(false)
+        }
     }
+    const validName = texts.Trim(nameRow.Entry.GetText()) != ""
+    addBtn.SetSensitive((driverless || drvId != "") && validName)
+}
+
+fn addPrinterSubmit(root *void) void {
+    const addBtn = sit.ButtonFrom(
+        sinty.ObjectPointer(root, "ap-add-btn"),
+        false
+    )
+    if !addBtn.GetSensitive() return
+    const nameRow = sinty.EntryRowFrom(sinty.ObjectPointer(root, "ap-name-row"))
+    const locRow = sinty.EntryRowFrom(sinty.ObjectPointer(root, "ap-loc-row"))
+    const display = texts.Trim(nameRow.Entry.GetText())
+    if display == "" return
+    const location = texts.Trim(locRow.Entry.GetText())
+    addBtn.SetSensitive(false)
+    const ce = sit.LabelFrom(sinty.ObjectPointer(root, "ap-conf-err"), false)
+    ce.SetVisible(false)
+
+    addPrinterLoadExisting(root, fn() void capture(root, $display, $location) {
+        const queue = addPrinterUniqueQueue(root, display)
+        const sanitized = print.SanitizeName(display)
+        const shownName = if queue == sanitized {
+            text.Copy(display)
+        } else {
+            texts.Replace(queue, "_", " ")
+        }
+        const ticket = SidebarWaitDefault().Begin(
+            sit.WidgetFrom(root, false),
+            i18n.Fill1(i18n.Tr("Adding %s"), shownName),
+            "printer-symbolic",
+            fn() void {},
+            false
+        )
+        const uri = sinty.ObjectText(root, "ap-tgt-uri")
+        const drvId = sinty.ObjectText(root, "ap-drv-id")
+        const qCopy = text.Copy(queue)
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError>
+            capture($qCopy, $uri, $shownName, $location, $drvId) {
+                const target = text.Copy(qCopy)
+                const address = text.Copy(uri)
+                const label = text.Copy(shownName)
+                const place = text.Copy(location)
+                const driver = text.Copy(drvId)
+                const adding = spawn print.AddPrinter(
+                    $target, $address, $label, $place, $driver
+                )
+                $adding.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void
+            capture(root, $ticket, $queue) {
+                const btn = sit.ButtonFrom(
+                    sinty.ObjectPointer(root, "ap-add-btn"),
+                    false
+                )
+                match outcome {
+                    Ok: {
+                        ticket.EndQuietly()
+                        var sv = SettingsViewFrom(
+                            sinty.ObjectPointer(root, "ap-view")
+                        )
+                        const detail = NewPrinterDetailPage(sv, queue)
+                        sv.OpenSubpage(detail.Page, "printer-detail")
+                    }
+                    Err(problem): {
+                        ticket.End("")
+                        btn.SetSensitive(true)
+                        const errLbl = sit.LabelFrom(
+                            sinty.ObjectPointer(root, "ap-conf-err"),
+                            false
+                        )
+                        errLbl.SetText(
+                            PrintersUiErrorTitle(problem) + ". " +
+                            PrintersUiErrorText(problem)
+                        )
+                        errLbl.SetVisible(true)
+                    }
+                }
+            }
+        )
+    })
+}
+
+// Constructs the AddPrinterPage wired to SettingsView.
+fn NewAddPrinterPage(
+    settingsView SettingsView,
+    focusAddress bool
+) AddPrinterPage {
+    const viewPtr = settingsView.Root.Pointer()
+    var page = NewSettingsPage(i18n.Tr("Add Printer"), fn() void {})
+    const root = page.Root.Pointer()
+    page.BackButton.SetVisible(true)
+    discard page.BackButton.ConnectClicked(fn() void capture(root, viewPtr) {
+        const stack = sit.StackFrom(
+            sinty.ObjectPointer(root, "ap-stack"),
+            false
+        )
+        if stack.GetVisibleChildName() == "confirm" {
+            stack.SetVisibleChildName("choose")
+        } else {
+            SettingsViewFrom(viewPtr).NavigateTo("printers")
+        }
+    })
+
+    const banner = sinty.NewBanner("", .Error)
+    banner.SetIconName("dialog-warning-symbolic")
+    banner.Root.SetMarginTop(12)
+    banner.Root.SetVisible(false)
+    page.AddWidget(banner.Root)
+
+    const innerStack = sit.NewStack()
+    innerStack.SetTransitionType(.Crossfade)
+    innerStack.SetVhomogeneous(false)
+
+    const chooseBox = sit.NewBox(.Vertical, 0)
+    const backend = print.DefaultPrinterBackend()
+    if backend.Can(.AddDiscovered) {
+        const nearby = sinty.NewPreferencesGroup(i18n.Tr("Nearby Printers"))
+        nearby.SetDescription(
+            i18n.Tr(
+                "Printers on your network or connected by cable. Printers " +
+                "that need no driver come first."
+            )
+        )
+        const searchBtn = sit.NewButtonWithLabel(i18n.Tr("Search Again"))
+        searchBtn.SetValign(.Center)
+        discard searchBtn.ConnectClicked(fn() void capture(root) {
+            addPrinterSearch(root)
+        })
+        nearby.AddHeaderSuffix(searchBtn)
+        nearby.Root.SetMarginTop(12)
+        chooseBox.Append(nearby.Root)
+        sinty.SetObjectPointer(root, "ap-nearby-grp", nearby.Root.Pointer())
+        sinty.SetObjectPointer(root, "ap-search-btn", searchBtn.Pointer())
+    }
+    if backend.Can(.AddUri) {
+        const desc = if backend.Can(.LegacyDriver) {
+            i18n.Tr(
+                "Enter an ipp://, ipps://, lpd:// or socket:// address, or " +
+                "just the host name of the printer."
+            )
+        } else {
+            i18n.Tr(
+                "Enter an ipp:// or ipps:// address, or just the host name " +
+                "of the printer."
+            )
+        }
+        const grp = sinty.NewPreferencesGroup(i18n.Tr("Add by Address"))
+        grp.SetDescription(desc)
+        const addrRow = sinty.NewEntryRow(
+            i18n.Tr("Printer Address or Host Name"),
+            ""
+        )
+        addrRow.SetIconName("network-server-symbolic")
+        const checkBtn = sit.NewButtonWithLabel(i18n.Tr("Check"))
+        checkBtn.AddCssClass("suggested-action")
+        checkBtn.SetValign(.Center)
+        checkBtn.SetSensitive(false)
+        discard checkBtn.ConnectClicked(fn() void capture(root) {
+            addPrinterCheckAddress(root)
+        })
+        addrRow.AddSuffix(checkBtn)
+        addrRow.OnEntryActivated(fn() void capture(root) {
+            addPrinterCheckAddress(root)
+        })
+        addrRow.OnChanged(fn() void capture(root) {
+            const a = sinty.EntryRowFrom(
+                sinty.ObjectPointer(root, "ap-addr-row")
+            )
+            const b = sit.ButtonFrom(
+                sinty.ObjectPointer(root, "ap-chk-btn"),
+                false
+            )
+            const e = sit.LabelFrom(
+                sinty.ObjectPointer(root, "ap-addr-err"),
+                false
+            )
+            b.SetSensitive(texts.Trim(a.Entry.GetText()) != "")
+            e.SetVisible(false)
+        })
+        grp.AddRow(addrRow.Row)
+        grp.Root.SetMarginTop(12)
+        chooseBox.Append(grp.Root)
+
+        const addrErr = sit.NewLabel("")
+        addrErr.AddCssClass("error")
+        addrErr.SetWrap(true)
+        addrErr.SetXalign(0.0)
+        addrErr.SetMarginStart(12)
+        addrErr.SetMarginEnd(12)
+        addrErr.SetVisible(false)
+        chooseBox.Append(addrErr)
+
+        sinty.SetObjectPointer(root, "ap-addr-row", addrRow.Row.Pointer())
+        sinty.SetObjectPointer(root, "ap-chk-btn", checkBtn.Pointer())
+        sinty.SetObjectPointer(root, "ap-addr-err", addrErr.Pointer())
+    }
+
+    discard innerStack.AddNamed(chooseBox, "choose")
+    const confirmBox = sit.NewBox(.Vertical, 0)
+    discard innerStack.AddNamed(confirmBox, "confirm")
+    page.AddWidget(innerStack)
+
+    sinty.SetObjectPointer(root, "ap-view", viewPtr)
+    sinty.SetObjectPointer(root, "ap-stack", innerStack.Pointer())
+    sinty.SetObjectPointer(root, "ap-banner", banner.Root.Pointer())
+    sinty.SetObjectPointer(root, "ap-confirm-box", confirmBox.Pointer())
+    if focusAddress {
+        sinty.SetObjectText(root, "ap-focus-addr", "1")
+    }
+
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        if sinty.ObjectText(root, "ap-focus-addr") == "1" {
+            sinty.SetObjectText(root, "ap-focus-addr", "")
+            const aPtr = sinty.ObjectPointer(root, "ap-addr-row")
+            if !isNull(aPtr) {
+                discard sinty.EntryRowFrom(aPtr).GrabFocus()
+            }
+        }
+    })
+    discard gobject.ConnectBare(root, "destroy", fn() void capture(root) {
+        const cPtr = sinty.ObjectPointer(root, "ap-disc-cancel")
+        if !isNull(cPtr) {
+            gio.CancellableFrom(cPtr, false).Cancel()
+            sinty.ForgetObjectData(root, "ap-disc-cancel")
+        }
+        const tPtr = sinty.ObjectPointer(root, "ap-disc-tkt")
+        if !isNull(tPtr) {
+            SidebarWaitTicketFrom(tPtr).EndQuietly()
+            sinty.ForgetObjectData(root, "ap-disc-tkt")
+        }
+    })
+
+    addPrinterLoadExisting(root, fn() void capture(root) {
+        if print.DefaultPrinterBackend().Can(.AddDiscovered) {
+            addPrinterSearch(root)
+        }
+    })
+
+    AddPrinterPage { Page = page InnerStack = innerStack Banner = banner }
 }

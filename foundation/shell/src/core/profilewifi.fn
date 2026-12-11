@@ -1,0 +1,248 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit
+import sit.glib
+import texts
+
+extern c fn profileWifiUtf8(
+    bytes *const u8, size isize
+) *u8 as g_utf8_make_valid
+
+fn profileNetworkManager() String { "org.freedesktop.NetworkManager" }
+fn profileNetworkRoot() String { "/org/freedesktop/NetworkManager" }
+fn profileWireless() String { "org.freedesktop.NetworkManager.Device.Wireless" }
+fn profileAccessPoint() String { "org.freedesktop.NetworkManager.AccessPoint" }
+fn profileNetworkSettings() String { "org.freedesktop.NetworkManager.Settings" }
+fn profileNetworkSettingsPath() String {
+    "/org/freedesktop/NetworkManager/Settings"
+}
+
+fn profileWifiName(value sinty.Variant) String {
+    if !value.Is("ay") || value.Len() > 32 return ""
+    var raw [32]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    var index = 0
+    while index < value.Len() {
+        raw[index] = value.At(index).Byte()
+        index += 1
+    }
+    const size = isize.From(index)
+    // SAFETY: the initialized prefix of raw holds exactly size bytes.
+    unsafe {
+        return glib.TextFromFull(profileWifiUtf8(addressOf(raw[0]), size))
+    }
+}
+
+fn profileWifiSet(
+    app sit.Application, area sinty.ProfileArea, request f64, name String
+) void {
+    const owner = app.Pointer()
+    if sinty.ObjectNumber(owner, "profile-wifi-request", 0.0) != request return
+    setProfileStateValue(owner, area, "wifi",
+        sinty.VariantToJson(sinty.VariantText(name)))
+}
+
+fn readProfileWifiDevice(
+    bus sinty.Bus, app sit.Application, area sinty.ProfileArea,
+    paths sinty.Variant, index i32, request f64
+) void {
+    const owner = app.Pointer()
+    const active = sinty.ObjectNumber(owner, "profile-wifi-request", 0.0)
+    if active != request return
+    if index >= paths.Len() {
+        profileWifiSet(app, area, request, "")
+        return
+    }
+    const path = paths.At(index).Text()
+    const wireless = services.NewRemote(
+        profileNetworkManager(), path, profileWireless()
+    )
+    services.GetProperty(bus, wireless, "ActiveAccessPoint", fn(
+            access Option<sinty.Variant>
+        ) void capture(bus, app, area, paths, index, request) {
+            const found = access else {
+                readProfileWifiDevice(bus, app, area, paths, index + 1, request)
+                return
+            }
+            const path = found.Text()
+            if path == "" || path == "/" {
+                readProfileWifiDevice(bus, app, area, paths, index + 1, request)
+                return
+            }
+            const accessPoint = services.NewRemote(
+                profileNetworkManager(), path, profileAccessPoint()
+            )
+            services.GetProperty(bus, accessPoint, "Ssid", fn(
+                    ssid Option<sinty.Variant>
+                ) void capture(bus, app, area, paths, index, request) {
+                    const value = ssid else {
+                        readProfileWifiDevice(bus, app, area, paths, index + 1, request)
+                        return
+                    }
+                    const name = profileWifiName(value)
+                    if name == "" {
+                        readProfileWifiDevice(bus, app, area, paths, index + 1, request)
+                        return
+                    }
+                    profileWifiSet(app, area, request, name)
+                })
+        })
+}
+
+fn refreshProfileWifi(
+    bus sinty.Bus, app sit.Application, area sinty.ProfileArea
+) void {
+    const owner = app.Pointer()
+    const request = sinty.ObjectNumber(owner, "profile-wifi-request", 0.0) + 1.0
+    sinty.SetObjectNumber(owner, "profile-wifi-request", request)
+    const name = profileNetworkManager()
+    bus.CallWith(name, profileNetworkRoot(), name,
+        "GetDevices", sinty.VariantTuple0(), 1, 2000, fn(
+            reply Option<sinty.Variant>, problem String
+        ) void capture(bus, app, area, request) {
+            discard problem
+            const rows = reply else {
+                profileWifiSet(app, area, request, "")
+                return
+            }
+            if !rows.Is("(ao)") return
+            readProfileWifiDevice(bus, app, area, rows.At(0), 0, request)
+        })
+}
+
+fn profileSavedWifiId(reply sinty.Variant) String {
+    if !reply.Is("(a{sa{sv}})") return ""
+    const settings = reply.At(0)
+    const connection = settings.Lookup("connection") else { return "" }
+    if connection.LookupText("type", "") != "802-11-wireless" return ""
+    match settings.Lookup("802-11-wireless") {
+        Some(wireless): {
+            if wireless.LookupText("mode", "") == "ap" return ""
+        }
+        None: {}
+    }
+    connection.LookupText("id", "")
+}
+
+fn readProfileSavedWifi(
+    bus sinty.Bus, app sit.Application, area sinty.ProfileArea,
+    paths sinty.Variant, index i32, request f64, names texts.List
+) void {
+    const owner = app.Pointer()
+    const active = sinty.ObjectNumber(owner, "profile-saved-wifi-request", 0.0)
+    if active != request return
+    if index >= paths.Len() {
+        setProfileStateValue(owner, area, "known-wifi",
+            sinty.VariantToJson(sinty.VariantStrings(names)))
+        return
+    }
+    const path = paths.At(index).Text()
+    const iface = profileNetworkSettings() + ".Connection"
+    bus.CallWith(profileNetworkManager(), path, iface,
+        "GetSettings", sinty.VariantTuple0(), 1, 2000, fn(
+            reply Option<sinty.Variant>, problem String
+        ) void capture(bus, app, area, paths, index, request, names) {
+            discard problem
+            var available = names
+            match reply {
+                Some(found): {
+                    const id = profileSavedWifiId(found)
+                    if id != "" { available.Append(id) }
+                }
+                None: {}
+            }
+            readProfileSavedWifi(bus, app, area, paths, index + 1,
+                request, available)
+        })
+}
+
+fn refreshProfileSavedWifi(
+    bus sinty.Bus, app sit.Application, area sinty.ProfileArea
+) void {
+    const owner = app.Pointer()
+    const key = "profile-saved-wifi-request"
+    const request = sinty.ObjectNumber(owner, key, 0.0) + 1.0
+    sinty.SetObjectNumber(owner, key, request)
+    bus.CallWith(profileNetworkManager(), profileNetworkSettingsPath(),
+        profileNetworkSettings(), "ListConnections",
+        sinty.VariantTuple0(), 1, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture(bus, app, area, request) {
+            discard problem
+            const rows = reply else {
+                const pointer = app.Pointer()
+                const active = sinty.ObjectNumber(
+                    pointer, "profile-saved-wifi-request", 0.0)
+                if active == request {
+                    setProfileStateValue(pointer, area, "known-wifi", "[]")
+                }
+                return
+            }
+            if !rows.Is("(ao)") return
+            readProfileSavedWifi(bus, app, area, rows.At(0), 0, request,
+                texts.NewList())
+        })
+}
+
+fn watchProfileWifi(
+    &areas DesktopProfileAreas, bus sinty.Bus, app sit.Application,
+    area sinty.ProfileArea
+) void {
+    for member in ["DeviceAdded", "DeviceRemoved"] {
+        const name = profileNetworkManager()
+        const path = profileNetworkRoot()
+        const watch = bus.Subscribe(name, name, member, path, "",
+            fn(sender String, args sinty.Variant) void capture(bus, app, area) {
+                discard sender
+                discard args
+                refreshProfileWifi(bus, app, area)
+            })
+        areas.systemWatches.Push(watch)
+    }
+    for iface in [profileWireless(), profileAccessPoint()] {
+        const watch = bus.Subscribe(profileNetworkManager(),
+            "org.freedesktop.DBus.Properties", "PropertiesChanged", "", iface,
+            fn(sender String, args sinty.Variant) void capture(bus, app, area) {
+                discard sender
+                if !args.Is("(sa{sv}as)") return
+                const changes = args.At(1)
+                const names = args.At(2).Strings()
+                const property = if args.At(0).Text() == profileWireless() {
+                    "ActiveAccessPoint"
+                } else { "Ssid" }
+                match changes.Lookup(property) {
+                    Some(value): {
+                        discard value
+                        refreshProfileWifi(bus, app, area)
+                    }
+                    None: {
+                        if names.Contains(property) {
+                            refreshProfileWifi(bus, app, area)
+                        }
+                    }
+                }
+            })
+        areas.systemWatches.Push(watch)
+    }
+    for member in ["NewConnection", "ConnectionRemoved", "Updated"] {
+        const watch = bus.Subscribe(profileNetworkManager(), "", member, "", "",
+            fn(sender String, args sinty.Variant) void capture(bus, app, area) {
+                discard sender
+                discard args
+                refreshProfileSavedWifi(bus, app, area)
+            })
+        areas.systemWatches.Push(watch)
+    }
+    areas.systemWatches.Push(bus.WatchName(profileNetworkManager(),
+            fn(up bool) void capture(bus, app, area) {
+            discard up
+            refreshProfileWifi(bus, app, area)
+            refreshProfileSavedWifi(bus, app, area)
+        }))
+    refreshProfileWifi(bus, app, area)
+    refreshProfileSavedWifi(bus, app, area)
+}

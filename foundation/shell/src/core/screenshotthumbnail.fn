@@ -1,0 +1,365 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.display as display
+import sit.glib as glib
+import sit.pango as pango
+import std.text
+
+// Floating layer-shell thumbnail shown after taking a screenshot.
+struct ScreenshotThumbnail {
+    // Underlying layer-shell window.
+    Window sit.Window
+    // Preview image widget.
+    Picture sit.Picture
+    // Status caption label below the preview.
+    Status sit.Label
+    // Horizontal action buttons row.
+    Actions sit.Box
+
+    fn ptr(self) *void {
+        self.Window.Pointer()
+    }
+
+    // Shows the thumbnail for a captured file on the given monitor.
+    fn ShowFor(
+        self,
+        path String,
+        message String,
+        monitor Option<display.Monitor>
+    ) void {
+        sinty.SetObjectText(self.ptr(), "thumb-path", path)
+        self.Status.SetLabel(message)
+        match display.NewTextureFromFilename(path) {
+            Ok(tex): {
+                self.Picture.SetPaintable(
+                    display.PaintableFrom(tex.Pointer(), false)
+                )
+            }
+            Err(problem): {
+                glib.Warning(
+                    "Singularity",
+                    "[ScreenshotThumbnail] preview failed: " + problem.Message
+                )
+                self.Picture.SetPaintable(
+                    display.PaintableFromNullable(
+                        sinty.ObjectPointer(self.ptr(), "thumb-missing")
+                    )
+                )
+            }
+        }
+        match monitor {
+            Some(m): sit.LayerSetMonitor(self.Window, m)
+            None: {}
+        }
+        self.Window.Present()
+        thumbArmTimeout(self.ptr(), 8)
+    }
+
+    // Cancels any pending timeout and closes the thumbnail window.
+    fn Dismiss(self) void {
+        thumbDismiss(self.ptr())
+    }
+
+    // Registers a handler invoked with (path, action) on action trigger.
+    fn OnActionRequested(self, $handler fn(String, String) void) void {
+        const root = self.ptr()
+        sinty.OnObjectEvent(root, "thumb-action", fn() void capture(
+                root,
+                $handler
+            ) {
+                const p = sinty.ObjectText(root, "thumb-act-path")
+                const act = sinty.ObjectText(root, "thumb-act-name")
+                handler(p, act)
+            })
+    }
+}
+
+fn thumbFromRoot(root *void) ScreenshotThumbnail {
+    ScreenshotThumbnail {
+        Window = sit.WindowFrom(root, false)
+        Picture = sit.PictureFrom(
+            sinty.ObjectPointer(root, "thumb-pic"),
+            false
+        )
+        Status = sit.LabelFrom(
+            sinty.ObjectPointer(root, "thumb-status"),
+            false
+        )
+        Actions = sit.BoxFrom(
+            sinty.ObjectPointer(root, "thumb-actions"),
+            false
+        )
+    }
+}
+
+fn thumbFlag(root *void, key String) bool {
+    sinty.ObjectText(root, key) == "1"
+}
+
+fn thumbSetFlag(root *void, key String, value bool) void {
+    sinty.SetObjectText(root, key, if value { "1" } else { "" })
+}
+
+fn thumbTimeoutId(root *void) u32 {
+    match u32.From(sinty.ObjectNumber(root, "thumb-timeout", 0.0)) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+}
+
+fn thumbClearTimeout(root *void) void {
+    const id = thumbTimeoutId(root)
+    if id != 0 {
+        discard glib.SourceRemove(id)
+        sinty.SetObjectNumber(root, "thumb-timeout", 0.0)
+    }
+}
+
+fn thumbArmTimeout(root *void, seconds u32) void {
+    thumbClearTimeout(root)
+    const id = glib.TimeoutAddSecondsFull(0, seconds, fn() bool capture(root) {
+        sinty.SetObjectNumber(root, "thumb-timeout", 0.0)
+        if thumbFlag(root, "thumb-hovered") ||
+            thumbFlag(root, "thumb-menu-open") {
+            thumbArmTimeout(root, 2)
+            return false
+        }
+        thumbDismiss(root)
+        false
+    })
+    sinty.SetObjectNumber(root, "thumb-timeout", f64.From(id))
+}
+
+fn thumbDismiss(root *void) void {
+    thumbClearTimeout(root)
+    thumbSetFlag(root, "thumb-hovered", false)
+    thumbSetFlag(root, "thumb-menu-open", false)
+    CloseLayerWindow(sit.WindowFrom(root, false))
+}
+
+fn thumbRunAction(root *void, actionName String) void {
+    const path = sinty.ObjectText(root, "thumb-path")
+    thumbDismiss(root)
+    sinty.SetObjectText(root, "thumb-act-path", path)
+    sinty.SetObjectText(root, "thumb-act-name", actionName)
+    sinty.EmitObjectEvent(root, "thumb-action")
+}
+
+fn thumbAddToNote(root *void, noteId String) void {
+    const path = sinty.ObjectText(root, "thumb-path")
+    const name = sinty.NoteAttachmentName("screenshot", "png")
+    const title = i18n.Tr("Screenshot")
+    const md = i18n.Fill1(i18n.Tr("![%s]({link})\n"), title)
+    sinty.AddFileToNote(
+        noteId,
+        title,
+        path,
+        name,
+        md,
+        fn(note Option<sinty.NoteRef>, problem String) void capture(root) {
+            const status = sit.LabelFrom(
+                sinty.ObjectPointer(root, "thumb-status"),
+                false
+            )
+            match note {
+                Some(found): {
+                    if found.Created {
+                        status.SetLabel(i18n.Tr("Added to a new note"))
+                    } else {
+                        status.SetLabel(
+                            i18n.Fill1(i18n.Tr("Added to %s"), found.Title)
+                        )
+                    }
+                }
+                None: {
+                    status.SetLabel(problem)
+                    glib.Warning(
+                        "Singularity",
+                        "[ScreenshotThumbnail] add to note failed: " + problem
+                    )
+                }
+            }
+            thumbArmTimeout(root, 3)
+        }
+    )
+}
+
+fn thumbAddAction(
+    root *void,
+    actions sit.Box,
+    icon String,
+    label String,
+    actionName String
+) sit.Button {
+    const btn = sit.NewButtonFromIconName(icon)
+    btn.AddCssClass("flat")
+    btn.SetTooltipText(label)
+    if actionName != "" {
+        const act = text.Copy(actionName)
+        discard btn.ConnectClicked(fn() void capture(root, $act) {
+            thumbRunAction(root, act)
+        })
+    }
+    actions.Append(btn)
+    btn
+}
+
+// Constructs a ScreenshotThumbnail layer-shell overlay window.
+fn NewScreenshotThumbnail(app sit.Application) ScreenshotThumbnail {
+    const window = sit.NewApplicationWindow(app)
+    const root = window.Pointer()
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-screenshot-thumbnail")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetMargin(window, .Bottom, 24)
+    sit.LayerSetMargin(window, .Right, 24)
+    sit.LayerSetKeyboardMode(window, .OnDemand)
+    window.AddCssClass("singularity")
+    window.AddCssClass("screenshot-thumbnail")
+
+    const card = sit.NewBox(.Vertical, 8)
+    card.AddCssClass("dialog-card")
+    card.AddCssClass("screenshot-thumbnail-card")
+    sinty.UpdateBackgroundEffectClasses(
+        card,
+        sinty.ReadBackgroundEffect(.None)
+    )
+
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Contain)
+    picture.SetCanShrink(true)
+    picture.SetHalign(.Center)
+    picture.AddCssClass("screenshot-thumbnail-image")
+    picture.SetTooltipText(i18n.Tr("Mark Up"))
+    picture.SetCursorFromName("pointer")
+    const click = sit.NewGestureClick()
+    discard click.ConnectReleased(
+        fn(presses i32, x f64, y f64) void capture(root) {
+            discard presses
+            discard x
+            discard y
+            thumbRunAction(root, "markup")
+        }
+    )
+    picture.AddController(click)
+
+    const closeBtn = sit.NewButtonFromIconName("window-close-symbolic")
+    closeBtn.AddCssClass("flat")
+    closeBtn.AddCssClass("singularity-hover-btn")
+    closeBtn.SetHalign(.End)
+    closeBtn.SetValign(.Start)
+    closeBtn.SetMarginTop(6)
+    closeBtn.SetMarginEnd(6)
+    closeBtn.SetTooltipText(i18n.Tr("Close"))
+    discard closeBtn.ConnectClicked(fn() void capture(root) {
+        thumbDismiss(root)
+    })
+
+    const overlay = sit.NewOverlay()
+    overlay.SetChild(picture)
+    overlay.AddOverlay(closeBtn)
+    overlay.AddCssClass("singularity-hover-on-content")
+    card.Append(overlay)
+
+    const status = sit.NewLabel("")
+    status.AddCssClass("caption")
+    status.AddCssClass("dim-label")
+    status.SetEllipsize(pango.EllipsizeMode.End)
+    status.SetXalign(0.0)
+    status.SetMarginStart(4)
+    card.Append(status)
+
+    const actions = sit.NewBox(.Horizontal, 2)
+    actions.SetHalign(.Center)
+    discard thumbAddAction(
+        root,
+        actions,
+        "singularity-markup-symbolic",
+        i18n.Tr("Mark Up"),
+        "markup"
+    )
+    const noteBtn = thumbAddAction(
+        root,
+        actions,
+        "document-send-symbolic",
+        i18n.Tr("Add to a Note"),
+        ""
+    )
+    noteBtn.SetVisible(sinty.NotesAvailable())
+    const notePtr = noteBtn.Pointer()
+    discard noteBtn.ConnectClicked(fn() void capture(root, notePtr) {
+        thumbSetFlag(root, "thumb-menu-open", true)
+        sinty.PickNote(
+            sit.WidgetFrom(notePtr, false),
+            0,
+            0,
+            fn(id String) void capture(root) {
+                thumbAddToNote(root, id)
+                thumbSetFlag(root, "thumb-menu-open", false)
+                thumbArmTimeout(root, 4)
+            }
+        )
+    })
+    discard thumbAddAction(
+        root,
+        actions,
+        "edit-copy-symbolic",
+        i18n.Tr("Copy"),
+        "copy"
+    )
+    discard thumbAddAction(
+        root,
+        actions,
+        "singularity-share-symbolic",
+        i18n.Tr("Share"),
+        "share"
+    )
+    discard thumbAddAction(
+        root,
+        actions,
+        "folder-open-symbolic",
+        i18n.Tr("Show in Files"),
+        "show"
+    )
+    discard thumbAddAction(
+        root,
+        actions,
+        "user-trash-symbolic",
+        i18n.Tr("Move to Trash"),
+        "trash"
+    )
+    card.Append(actions)
+
+    const motion = sit.NewEventControllerMotion()
+    discard motion.ConnectEnter(fn(x f64, y f64) void capture(root) {
+        discard x
+        discard y
+        thumbSetFlag(root, "thumb-hovered", true)
+    })
+    discard motion.ConnectLeave(fn() void capture(root) {
+        thumbSetFlag(root, "thumb-hovered", false)
+        thumbArmTimeout(root, 4)
+    })
+    card.AddController(motion)
+
+    window.SetChild(card)
+
+    sinty.SetObjectPointer(root, "thumb-pic", picture.Pointer())
+    sinty.SetObjectPointer(root, "thumb-status", status.Pointer())
+    sinty.SetObjectPointer(root, "thumb-actions", actions.Pointer())
+
+    ScreenshotThumbnail {
+        Window = sit.WindowFrom(root, false)
+        Picture = picture
+        Status = status
+        Actions = actions
+    }
+}

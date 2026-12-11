@@ -1,0 +1,185 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+extern c fn alertVolumeMonitor() *void as g_volume_monitor_get
+extern c fn alertVolumeMounts(monitor *void) *void as g_volume_monitor_get_mounts
+extern c fn alertMountVolume(mount *void) *void as g_mount_get_volume
+extern c fn alertMountRoot(mount *void) *void as g_mount_get_root
+extern c fn alertMountEjectable(mount *void) i32 as g_mount_can_eject
+extern c fn alertVolumeId(volume *void, kind *const u8) *u8 as g_volume_get_identifier
+extern c fn alertUnmount(mount *void, flags u32, op *void, cancel *void,
+    done extern c fn(*void, *void, *void) void, data *void)
+void as g_mount_eject_with_operation
+extern c fn alertUnmountDone(mount *void, result *void, error **void) i32
+as g_mount_eject_with_operation_finish
+extern c fn alertListFree(list *void, dropItem extern c fn(*void) void) void as g_list_free_full
+extern c fn alertReleaseMount(mount *void) void as g_object_unref
+
+fn exactDriveOrPartition(candidate String, device String) bool {
+    if device == "" || !text.StartsWith(device, "/dev/") return false
+    if candidate == device return true
+    if !text.StartsWith(candidate, device) return false
+    var at = text.ByteLen(device)
+    if texts.ByteAt(candidate, at) == 112 { at += 1 }
+    if at >= text.ByteLen(candidate) return false
+    while at < text.ByteLen(candidate) {
+        const c = texts.ByteAt(candidate, at)
+        if c < 48 || c > 57 return false
+        at += 1
+    }
+    true
+}
+
+fn alertMountDevice(mount *void, kind String) String {
+    const identifier = glib.NewCText(kind)
+    // SAFETY: this borrows the mount and owns the returned volume and identifier.
+    unsafe {
+        const volume = alertMountVolume(mount)
+        if isNull(volume) return ""
+        const owned = gobject.ObjectFrom(volume, true)
+        return glib.TextFromFull(alertVolumeId(owned.Pointer(), identifier.Pointer()))
+    }
+}
+
+fn desktopMountFor(device String) Option<gobject.Object> {
+    if device == "" || !text.StartsWith(device, "/dev/") return .None
+    // SAFETY: GIO returns a referenced monitor and a full list of mount references.
+    unsafe {
+        const monitor = alertVolumeMonitor()
+        if isNull(monitor) return .None
+        const current = gobject.ObjectFrom(monitor, true)
+        const list = alertVolumeMounts(current.Pointer())
+        var found Option<gobject.Object> = .None
+        var index u32 = 0
+        while !isNull(list) {
+            const item = glibListDataAt(list, index)
+            index += 1
+            if isNull(item) break
+            if exactDriveOrPartition(alertMountDevice(item, "unix-device"), device) {
+                found = .Some(gobject.ObjectFrom(item, false))
+                break
+            }
+        }
+        if !isNull(list) { alertListFree(list, alertReleaseMount) }
+        return found
+    }
+}
+
+fn desktopMountRoot(mount gobject.Object) Option<gio.File> {
+    // SAFETY: GIO transfers the root reference for a live mount.
+    unsafe { return gio.FileFromOptional(alertMountRoot(mount.Pointer()), true) }
+}
+
+fn diskStoresBackups(mount gobject.Object) bool {
+    const schema = "dev.sinty.backups"
+    if !gio.SchemaHasKey(schema, "destination-kind") return false
+    const settings = gio.NewSettings(schema)
+    match Option.Some((settings.GetString("destination-kind")) + "") {
+        Some("disk"): {
+            if !gio.SettingsHasKey(settings, "destination-id") return false
+            const id = alertMountDevice(mount.Pointer(), "uuid")
+            return id != "" && id == settings.GetString("destination-id")
+        }
+        Some("folder"): {
+            if !gio.SettingsHasKey(settings, "destination-path") return false
+            const root = desktopMountRoot(mount) else { return false }
+            const base = root.GetPath()
+            const target = settings.GetString("destination-path")
+            return base != "" && (target == base || text.StartsWith(target, base + "/"))
+        }
+        _: { return false }
+    }
+}
+
+fn diskHealthButtons(device String, keyDevice bool) texts.List {
+    var actions = texts.NewList()
+    actions.Append("default")
+    actions.Append(i18n.Tr("Details"))
+    const mount = desktopMountFor(device)
+    match mount {
+        Some(found): {
+            actions.Append("copy")
+            actions.Append(i18n.Tr("Copy Files"))
+            if diskStoresBackups(found) {
+                actions.Append("backups")
+                actions.Append(i18n.Tr("Move Backups"))
+            }
+            var eject = false
+            // SAFETY: this checks ejectability on the referenced mount.
+            unsafe { eject = alertMountEjectable(found.Pointer()) != 0 }
+            if eject {
+                actions.Append("eject")
+                actions.Append(i18n.Tr("Eject"))
+            }
+        }
+        None: {}
+    }
+    if keyDevice {
+        actions.Append("key")
+        actions.Append(i18n.Tr("Make a New Key"))
+    }
+    actions
+}
+
+fn keyServiceHasDrive(rows sinty.Variant, device String) bool {
+    var index = 0
+    while index < rows.Len() {
+        const row = rows.At(index)
+        index += 1
+        if row.At(0).Text() == device && (row.At(4).Bool() || row.At(5).Bool()) return true
+    }
+    false
+}
+
+fn openDriveMount(device String) void {
+    const mount = desktopMountFor(device) else { return }
+    const root = desktopMountRoot(mount) else { return }
+    var uri = ""
+    // SAFETY: GIO transfers the URI while the root file handle remains live.
+    unsafe { uri = glib.TextFromFull(desktopIconFileUri(root.Pointer())) }
+    if !text.StartsWith(uri, "file://") return
+    const target = glib.NewCText(uri)
+    // SAFETY: the URI is live through the GIO launch request.
+    unsafe { discard launchDesktopIconUri(target.Pointer(), null<*void>(), null<**void>()) }
+}
+
+fn ejectUnhealthyMount(device String) void {
+    const mount = desktopMountFor(device) else { return }
+    // SAFETY: this validates the current mount before creating the callback.
+    unsafe { if alertMountEjectable(mount.Pointer()) == 0 return }
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(sender *void, result *void) void {
+            var error = null<*void>()
+            // SAFETY: this is the completion paired with the explicit eject.
+            unsafe { discard alertUnmountDone(sender, result, addressOf(error)) }
+            if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: the selected mount is still present and GIO retains it through completion.
+    unsafe {
+        alertUnmount(mount.Pointer(), 0, null<*void>(), null<*void>(),
+            native.Function, native.Data)
+    }
+}
+
+fn actDiskHealthAlert(device String, actionName String, emitter sinty.Emitter) void {
+    if shellPromptLocked() return
+    match Option.Some((actionName) + "") {
+        Some("copy"): openDriveMount(device)
+        Some("eject"): ejectUnhealthyMount(device)
+        Some("key"): desktopTextEvent(emitter, shellOpenSettingsCode(), "sinty-key")
+        Some("backups"): {
+            const catalog = loadDesktopAppCatalog()
+            discard launchDesktopId(catalog, "dev.sinty.backups.desktop", "")
+        }
+        Some("default"): desktopTextEvent(emitter, shellOpenSettingsCode(), "storage")
+        _: {}
+    }
+}

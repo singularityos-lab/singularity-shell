@@ -1,0 +1,243 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sinty.system
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.fs
+import std.path
+import texts
+
+fn setProfileStateValue(
+    owner *void, area sinty.ProfileArea, name String, value String
+) void {
+    const key = "profile-state-" + name
+    if sinty.ObjectText(owner, key) == value return
+    sinty.SetObjectText(owner, key, value)
+    area.NotifyChanged(texts.Split(name, 8))
+}
+
+fn profileScreens() String {
+    var names = texts.NewList()
+    const current = display.DisplayGetDefault() else { return "[]" }
+    const count = display.DisplayMonitorCount(current)
+    var index u32 = 0
+    while index < count {
+        const output = display.DisplayMonitorAt(current, index)
+        index += 1
+        const monitor = output else { continue }
+        const label = texts.Trim(monitor.GetConnector() + " " +
+            monitor.GetManufacturer() + " " + monitor.GetModel())
+        if label != "" { names.Append(label) }
+    }
+    sinty.VariantToJson(sinty.VariantStrings(names))
+}
+
+fn profileSystemValue(base String, name String) String {
+    const file = path.Join(base, name)
+    const value = fs.ReadTextSync(file, 4096) else { return "" }
+    texts.Trim(value)
+}
+
+fn appendProfileDevices(&names texts.List, root String, usb bool) void {
+    const readerValue = fs.OpenDir(root) else { return }
+    var reader = $readerValue
+    while true {
+        const entry = reader.Next() else { break }
+        const found = entry else { break }
+        const base = path.Join(root, found)
+        var product = ""
+        var maker = ""
+        if usb {
+            if profileSystemValue(base, "bDeviceClass") == "09" continue
+            product = profileSystemValue(base, "product")
+            maker = profileSystemValue(base, "manufacturer")
+        } else {
+            product = profileSystemValue(base, "device_name")
+            maker = profileSystemValue(base, "vendor_name")
+        }
+        if product != "" { names.Append(texts.Trim(maker + " " + product)) }
+    }
+    discard reader.Close()
+}
+
+fn profileConnectedDevices() String {
+    var names = texts.NewList()
+    appendProfileDevices(&names, "/sys/bus/usb/devices", true)
+    appendProfileDevices(&names, "/sys/bus/thunderbolt/devices", false)
+    sinty.VariantToJson(sinty.VariantStrings(names.Sorted()))
+}
+
+fn profileHasFullscreen(windows AppWindows) bool {
+    const handles = windows.Windows()
+    var index = 0
+    while index < handles.Len() {
+        if windows.Fullscreen(handles.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn profileKeyOwner(source *void) String {
+    const saved = sinty.ObjectText(source, "sinty-key-present")
+    const rows = match sinty.ParseVariant("a(ssss)", saved) {
+        Some(found): found
+        None: { return "" }
+    }
+    const me = glib.GetUserName()
+    var index = 0
+    while index < rows.Len() {
+        const owner = rows.At(index).At(2).Text()
+        if owner == me return owner
+        index += 1
+    }
+    if rows.Len() == 0 return ""
+    rows.At(0).At(2).Text()
+}
+
+fn DesktopBatteryPresent() bool {
+    const app = desktopApplicationPointer()
+    if isNull(app) return false
+    sinty.ObjectHas(app, "desktop-battery-present")
+}
+
+fn ConnectDesktopBatteryPresentChanged($handler fn() void) i32 {
+    const app = desktopApplicationPointer()
+    if isNull(app) return 0
+    sinty.ConnectObjectEvent(app, "desktop-battery-present-changed", $handler)
+}
+
+fn DisconnectDesktopBatteryPresentChanged(id i32) void {
+    const app = desktopApplicationPointer()
+    if !isNull(app) {
+        sinty.DisconnectObjectEvent(app, "desktop-battery-present-changed", id)
+    }
+}
+
+fn syncDesktopBatteryPresence(app *void, present bool) void {
+    if present == sinty.ObjectHas(app, "desktop-battery-present") return
+    if present { sinty.SetObjectText(app, "desktop-battery-present", "1") }
+    else { sinty.ForgetObjectData(app, "desktop-battery-present") }
+    sinty.EmitObjectEvent(app, "desktop-battery-present-changed")
+}
+
+fn refreshProfilePower(bus sinty.Bus, app sit.Application,
+    area sinty.ProfileArea) void {
+    services.ReadPowerState(bus, fn(state services.PowerState) void
+        capture(bus, app, area) {
+            const pointer = app.Pointer()
+            syncDesktopBatteryPresence(pointer, state.IsPresent)
+            const percent = format.I32(sinty.RoundToInt(state.Percentage))
+            setProfileStateValue(pointer, area, "battery", percent)
+            const upower = services.NewRemote(
+                "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                "org.freedesktop.UPower"
+            )
+            const hasBattery = state.IsPresent && !state.IsCharging
+            services.GetProperty(bus, upower, "OnBattery", fn(
+                    reply Option<sinty.Variant>
+                ) void capture(app, area, hasBattery) {
+                    var unplugged = false
+                    match reply {
+                        Some(found): { unplugged = found.Bool() }
+                        None: {}
+                    }
+                    setProfileStateValue(app.Pointer(), area, "on-battery",
+                        profileBool(hasBattery && unplugged))
+                })
+        })
+}
+
+fn profileState(
+    &areas DesktopProfileAreas, app sit.Application, windows AppWindows,
+    alerts gio.Cancellable
+) void {
+    const area = areas.stateArea
+    const names = ["wifi", "known-wifi", "screens", "devices", "fullscreen",
+        "game", "presenting", "key", "key-owner", "on-battery", "battery"]
+    for name in names {
+        var option = sinty.NewProfileOption(name, name, "structured")
+        option.ReadOnly = true
+        discard area.Add(option)
+    }
+    const game = services.GameModeManagerDefault()
+    areas.Add(area,
+        fn(key String) Option<String> capture(app, alerts, windows, game) {
+            match Option.Some((key) + "") {
+                Some("screens"): .Some(profileScreens())
+                Some("devices"): .Some(profileConnectedDevices())
+                Some("fullscreen"): .Some(
+                    profileBool(profileHasFullscreen(windows)))
+                Some("game"): .Some(profileBool(game.Active()))
+                Some("key-owner"): {
+                    const owner = profileKeyOwner(alerts.Pointer())
+                    return .Some(sinty.VariantToJson(sinty.VariantText(owner)))
+                }
+                Some("key"): .Some(
+                    profileBool(profileKeyOwner(alerts.Pointer()) != ""))
+                _: {}
+            }
+            const name = "profile-state-" + key
+            const cached = sinty.ObjectText(app.Pointer(), name)
+            if cached != "" return .Some(cached)
+            if key == "wifi" return .Some("\"\"")
+            if key == "known-wifi" return .Some("[]")
+            if key == "battery" return .Some("0")
+            if key == "presenting" || key == "on-battery" return .Some("false")
+            .None
+        },
+        fn(key String, written String) void { discard key discard written })
+    for event in ["app-windows-changed", "app-window-state"] {
+        windows.OnChange(event, fn(key String) void
+            capture(app, area, windows) {
+                discard key
+                setProfileStateValue(app.Pointer(), area, "fullscreen",
+                    profileBool(profileHasFullscreen(windows)))
+            })
+    }
+    game.OnStateChanged(fn() void capture(area) {
+        area.NotifyChanged(texts.Split("game", 8))
+    })
+    sinty.OnObjectEvent(alerts.Pointer(), "sinty-key-owners-changed",
+        fn() void capture(area) {
+            area.NotifyChanged(texts.Split("key key-owner", 32))
+        })
+    const subsystems = texts.Split("usb thunderbolt", 32)
+    areas.stateDevicesWatch = system.WatchUevents(subsystems,
+        fn(happened String, subsystem String, name String) void
+        capture(app, area) {
+            discard subsystem
+            discard name
+            if happened == "add" || happened == "remove" {
+                setProfileStateValue(app.Pointer(), area, "devices",
+                    profileConnectedDevices())
+            }
+        })
+    const bus = areas.system else { return }
+    watchProfileWifi(&areas, bus, app, area)
+    areas.systemWatches.Push(services.WatchPowerState(bus, fn() void
+            capture(bus, app, area) { refreshProfilePower(bus, app, area) }))
+    const root = services.NewRemote(
+        "org.freedesktop.UPower", "/org/freedesktop/UPower",
+        "org.freedesktop.UPower"
+    )
+    areas.systemWatches.Push(services.WatchProperties(bus, root,
+            fn(changed sinty.Variant, names texts.List) void
+            capture(bus, app, area) {
+            match changed.Lookup("OnBattery") {
+                Some(value): { discard value
+                    refreshProfilePower(bus, app, area)
+                }
+                None: {
+                    if names.Contains("OnBattery") {
+                        refreshProfilePower(bus, app, area)
+                    }
+                }
+            }
+        }))
+    refreshProfilePower(bus, app, area)
+}

@@ -1,0 +1,301 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.services as services
+import sit.gio as gio
+import sit.glib
+import std.collections
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn desktopPrivacySweepCode() u64 { 159 }
+
+struct PrivacyLease implements col.Cloner<PrivacyLease> {
+    app String
+    category String
+    kind String
+    granted i64
+    until i64
+    used bool
+
+    fn Clone(self) PrivacyLease {
+        PrivacyLease { app = text.Copy(self.app) category = text.Copy(self.category)
+            kind = text.Copy(self.kind) granted = self.granted until = self.until
+            used = self.used }
+    }
+
+    fn key(self) String { self.category + "\n" + self.app }
+
+    fn Matches(self, other PrivacyLease) bool {
+        self.app == other.app && self.category == other.category &&
+            self.kind == other.kind && self.granted == other.granted &&
+            self.until == other.until
+    }
+}
+
+fn decodePrivacyLease(&row json.Object) PrivacyLease {
+    PrivacyLease {
+        app = historyMemberText(&row, "app", "")
+        category = historyMemberText(&row, "category", "")
+        kind = historyMemberText(&row, "kind", "")
+        granted = aegisMemberInt(&row, "granted")
+        until = aegisMemberInt(&row, "until")
+        used = historyMemberFlag(&row, "used")
+    }
+}
+
+fn readPrivacyLeases() Option<col.Vec<PrivacyLease>> {
+    var permissions = col.NewVec<PrivacyLease>()
+    const data = match fs.ReadTextSync(privacyLeasePath(), 1048576) {
+        Ok(contents): contents
+        Err(problem): {
+            discard problem
+            if glib.FileTest(privacyLeasePath(), glib.FileTestExists()) return .None
+            return .Some(permissions)
+        }
+    }
+    const root = json.Parse(data) else { return .None }
+    match root {
+        Array(values): {
+            var entries = values
+            while true {
+                const item = entries.PopFront() else { break }
+                match item {
+                    Object(fields): {
+                        var row = fields
+                        const lease = decodePrivacyLease(&row)
+                        if lease.app != "" && lease.category != "" {
+                            permissions.Push(lease)
+                        }
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: { return .None }
+    }
+    .Some(permissions)
+}
+
+fn writePrivacyLeases(leases col.Vec<PrivacyLease>) void {
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var index = 0
+    while index < leases.Len() {
+        const lease = col.At(leases, index)
+        index += 1
+        writer.BeginObject()
+        settingsIndexText(&writer, "app", lease.app)
+        settingsIndexText(&writer, "category", lease.category)
+        settingsIndexText(&writer, "kind", lease.kind)
+        writer.SetMemberName("granted")
+        writer.AddIntValue(lease.granted)
+        writer.SetMemberName("until")
+        writer.AddIntValue(lease.until)
+        settingsIndexBool(&writer, "used", lease.used)
+        writer.EndObject()
+    }
+    writer.EndArray()
+    const file = privacyLeasePath()
+    if glib.MkdirWithParents(path.Parent(file), 448) != 0 return
+    discard fs.WriteTextAtomic(file, writer.Text(), 1048576)
+}
+
+fn matchingPrivacyLease(leases col.Vec<PrivacyLease>, value PrivacyLease) i32 {
+    var index = 0
+    while index < leases.Len() {
+        if col.At(leases, index).Matches(value) return index
+        index += 1
+    }
+    - 1
+}
+
+fn privacyPermissionTable(category String) String {
+    if category == "location" return "location"
+    if category == "camera" || category == "microphone" return "devices"
+    ""
+}
+
+fn privacyWithdrawResult(emitter sinty.Emitter, app String, category String,
+    reason String) void {
+    const result = sinty.VariantTuple3(sinty.VariantText(app),
+        sinty.VariantText(category), sinty.VariantText(reason))
+    desktopTextEvent(emitter, desktopPrivacyRevokedCode(), result.Print())
+}
+
+fn withdrawPrivacyLease(bus sinty.Bus, state gio.Cancellable, lease PrivacyLease,
+    emitter sinty.Emitter) void {
+    const table = privacyPermissionTable(lease.category)
+    if table == "" return
+    const active = readPrivacyLeases() else { return }
+    if matchingPrivacyLease(active, lease) < 0 return
+    const key = "revoking:" + lease.key()
+    const pointer = state.Pointer()
+    if sinty.ObjectHas(pointer, key) return
+    sinty.SetObjectText(pointer, key, "1")
+    services.DeletePermission(bus, table, lease.category, lease.app,
+        fn(success bool) void capture(state, lease, key, emitter) {
+            sinty.ForgetObjectData(state.Pointer(), key)
+            if !success return
+            const remainingValue = readPrivacyLeases() else { return }
+            var remaining = $remainingValue
+            const index = matchingPrivacyLease(remaining, lease)
+            if index < 0 return
+            discard remaining.RemoveAt(index)
+            writePrivacyLeases(remaining)
+            privacyWithdrawResult(emitter, lease.app, lease.category, "expired")
+        })
+}
+
+fn privacyAppVisible(windows AppWindows, app String) bool {
+    const ids = windows.Windows()
+    var index = 0
+    while index < ids.Len() {
+        const seen = windows.AppId(ids.At(index))
+        index += 1
+        if desktopPolicyAppId(seen) == desktopPolicyAppId(app) return true
+    }
+    false
+}
+
+fn expireClosedPrivacyLease(bus sinty.Bus, state gio.Cancellable, lease PrivacyLease,
+    emitter sinty.Emitter) void {
+    if !validGtkBusName(lease.app) return
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", sinty.VariantTuple1(sinty.VariantText(lease.app)), 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(bus, state,
+            lease, emitter) {
+            discard problem
+            const found = reply else { return }
+            if !found.At(0).Bool() { withdrawPrivacyLease(bus, state, lease, emitter) }
+        })
+}
+
+fn listPrivacyGrants(bus sinty.Bus, category String, emitter sinty.Emitter) void {
+    const table = privacyPermissionTable(category)
+    const name = text.Copy(category)
+    services.LookupPermissions(bus, table, category,
+        fn($found Option<own collections.Queue<services.PermissionEntry>>) void
+        capture(name, emitter) {
+            match $found {
+                Some(input): {
+                    var records = input
+                    var rows = sinty.NewVariantBuilder("a(ss)")
+                    while !records.IsEmpty() {
+                        const record = records.Dequeue() else { break }
+                        if record.Allowed() {
+                            rows.Add(sinty.VariantTuple2(
+                                    sinty.VariantText(record.AppId), sinty.VariantText(name)))
+                        }
+                    }
+                    desktopTextEvent(emitter, desktopPrivacySweepCode(), rows.End().Print())
+                }
+                None: {}
+            }
+        })
+}
+
+methods DesktopPrivacy {
+    fn Expire(self, windows AppWindows, ended texts.List, emitter sinty.Emitter) void {
+        const bus = self.bus else { return }
+        const leases = readPrivacyLeases() else { return }
+        const now = glib.GetRealTime()
+        var index = 0
+        while index < leases.Len() {
+            const lease = col.At(leases, index)
+            index += 1
+            if lease.kind == "hour" && lease.until > 0 && now >= lease.until {
+                withdrawPrivacyLease(bus, self.state, lease, emitter)
+                continue
+            }
+            if lease.kind == "once" && ended.Contains(lease.key()) {
+                withdrawPrivacyLease(bus, self.state, lease, emitter)
+                continue
+            }
+            if (lease.kind == "once" || lease.kind == "open") &&
+                now - lease.granted > 20000000 && !privacyAppVisible(windows, lease.app) {
+                expireClosedPrivacyLease(bus, self.state, lease, emitter)
+            }
+        }
+    }
+
+    fn WithdrawOnce(self, app String, category String, emitter sinty.Emitter) void {
+        const bus = self.bus else { return }
+        const leases = readPrivacyLeases() else { return }
+        var index = 0
+        while index < leases.Len() {
+            const lease = col.At(leases, index)
+            index += 1
+            if lease.app == app && lease.category == category && lease.kind == "once" {
+                withdrawPrivacyLease(bus, self.state, lease, emitter)
+                return
+            }
+        }
+    }
+
+    fn Tick(&self, windows AppWindows, emitter sinty.Emitter) void {
+        pollPrivacyDeviceGraph(emitter)
+        self.turns += 1
+        if self.turns % 8 == 0 { self.Expire(windows, texts.NewList(), emitter) }
+        if self.autoRevoke && self.turns % 900 == 8 {
+            match self.bus {
+                Some(bus): {
+                    for category in ["camera", "microphone", "location"] {
+                        listPrivacyGrants(bus, category, emitter)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn Sweep(&self, encoded String, emitter sinty.Emitter) void {
+        const rows = match sinty.ParseVariant("a(ss)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const bus = self.bus else { return }
+        if !self.autoRevoke return
+        const now = glib.GetRealTime()
+        var index = 0
+        while index < rows.Len() {
+            const row = rows.At(index)
+            index += 1
+            const app = row.At(0).Text()
+            const category = row.At(1).Text()
+            const table = privacyPermissionTable(category)
+            if table == "" || app == "" continue
+            const key = category + "\n" + app
+            match col.Get(self.firstSeen, key) {
+                Some(found): {
+                    var last = found.value
+                    var at = 0
+                    while at < self.entries.Len() {
+                        const record = col.At(self.entries, at)
+                        at += 1
+                        if record.app == app && record.category == category {
+                            if record.ended == 0 { last = now }
+                            if record.ended > last { last = record.ended }
+                        }
+                    }
+                    if now - last < 2592000000000 continue
+                    services.DeletePermission(bus, table, category, app,
+                        fn(success bool) void capture(emitter, app, category) {
+                            if success { privacyWithdrawResult(emitter, app, category, "unused") }
+                        })
+                    self.firstSeen.Set(key, shellAppSeconds { value = now })
+                }
+                None: {
+                    self.firstSeen.Set(key, shellAppSeconds { value = now })
+                }
+            }
+            self.dirty = true
+        }
+        self.Save()
+    }
+}

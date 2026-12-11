@@ -1,0 +1,185 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+
+fn desktopAgentConfirmCode() u64 { 176 }
+fn desktopAgentClosedCode() u64 { 177 }
+fn desktopAgentAnswerCode() u64 { 178 }
+fn desktopAgentOwnerCode() u64 { 179 }
+
+fn agentBusName() String { "dev.sinty.Agent" }
+fn agentBusPath() String { "/dev/sinty/Agent" }
+fn agentBusInterface() String { "dev.sinty.Agent1" }
+
+struct AgentConfirmation implements col.Cloner<AgentConfirmation> {
+    id u32
+    sender String
+    window sit.Window
+
+    fn Clone(self) AgentConfirmation {
+        AgentConfirmation { id = self.id sender = text.Copy(self.sender)
+            window = sit.WindowFrom(self.window.Pointer(), false) }
+    }
+}
+
+fn agentConfirmationKey(sender String, id u32) String {
+    sender + "/" + format.U32(id)
+}
+
+fn agentAnswerPayload(emitter sinty.Emitter, sender String, id u32, kind String) void {
+    const message = sinty.VariantTuple3(sinty.VariantText(sender),
+        sinty.VariantUint32(id), sinty.VariantText(kind))
+    desktopTextEvent(emitter, desktopAgentAnswerCode(), message.Print())
+}
+
+struct AgentConfirmations {
+    bus Option<sinty.Bus>
+    dialogs col.Map<AgentConfirmation>
+    asked u32
+    closed u32
+    owner u32
+
+    fn Open(&self, app sit.Application, encoded String, emitter sinty.Emitter) void {
+        const request = match sinty.ParseVariant("(sus)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const sender = request.At(0).Text()
+        const id = request.At(1).Uint32()
+        if !text.StartsWith(sender, ":") return
+        const bus = self.bus else { return }
+        if bus.NameOwner(agentBusName()) != sender return
+        if shellPromptLocked() {
+            self.Respond(bus, sender, id, "deny")
+            return
+        }
+        const key = agentConfirmationKey(sender, id)
+        match col.Get(self.dialogs, key) {
+            Some(shown): { shown.window.Present() return }
+            None: {}
+        }
+        const dialog = NewAgentConfirmDialog(app, id, request.At(2).Text(),
+            fn() void capture(emitter, sender, id) {
+                agentAnswerPayload(emitter, sender, id, "deny")
+            }, fn() void capture(emitter, sender, id) {
+                agentAnswerPayload(emitter, sender, id, "allow")
+            }, fn() void capture(emitter, sender, id) {
+                agentAnswerPayload(emitter, sender, id, "session")
+            })
+        discard dialog.Window.ConnectCloseRequest(fn() bool capture(emitter, sender, id) {
+            agentAnswerPayload(emitter, sender, id, "deny")
+            true
+        })
+        self.dialogs.Set(key, AgentConfirmation { id = id sender = sender
+            window = sit.WindowFrom(dialog.Window.Pointer(), false) })
+        dialog.Open()
+    }
+
+    fn Respond(self, bus sinty.Bus, sender String, id u32, decision String) void {
+        discard self
+        var method = "Answer"
+        var args = sinty.VariantTuple2(sinty.VariantUint32(id),
+            sinty.VariantBool(decision == "allow"))
+        if decision == "session" {
+            method = "AllowSession"
+            args = sinty.VariantTuple1(sinty.VariantUint32(id))
+        }
+        bus.CallWith(sender, agentBusPath(), agentBusInterface(), method, args, 4,
+            3000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                if problem != "" { warning("Agent confirmation: " + problem) }
+            })
+    }
+
+    fn Answer(&self, encoded String) void {
+        const answer = match sinty.ParseVariant("(sus)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const sender = answer.At(0).Text()
+        const id = answer.At(1).Uint32()
+        const dialog = self.dialogs.Remove(agentConfirmationKey(sender, id))
+        else { return }
+        const decision = answer.At(2).Text()
+        match self.bus {
+            Some(bus): {
+                if bus.NameOwner(agentBusName()) == sender {
+                    if decision != "deny" && shellPromptLocked() {
+                        self.Respond(bus, sender, id, "deny")
+                    } else {
+                        self.Respond(bus, sender, id, decision)
+                    }
+                }
+            }
+            None: {}
+        }
+        dialog.window.Destroy()
+    }
+
+    fn Closed(&self, encoded String) void {
+        const request = match sinty.ParseVariant("(su)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const key = agentConfirmationKey(request.At(0).Text(), request.At(1).Uint32())
+        match self.dialogs.Remove(key) {
+            Some(dialog): dialog.window.Destroy()
+            None: {}
+        }
+    }
+
+    fn Clear(&self) void {
+        self.dialogs.Each(fn(key String, dialog AgentConfirmation) void {
+            discard key
+            dialog.window.Destroy()
+        })
+        self.dialogs.Clear()
+    }
+
+    fn Stop(&self) void {
+        self.Clear()
+        match self.bus {
+            Some(bus): {
+                bus.Unsubscribe(self.asked)
+                bus.Unsubscribe(self.closed)
+                bus.Unsubscribe(self.owner)
+            }
+            None: {}
+        }
+    }
+}
+
+fn StartAgentConfirmations(emitter sinty.Emitter) AgentConfirmations {
+    var pending = AgentConfirmations { bus = .None dialogs = col.NewMap<AgentConfirmation>()
+        asked = 0 closed = 0 owner = 0 }
+    if !AgentAvailable() return pending
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return pending }
+    }
+    pending.bus = .Some(bus)
+    pending.asked = bus.Subscribe(agentBusName(), agentBusInterface(),
+        "ConfirmRequested", agentBusPath(), "",
+        fn(sender String, request sinty.Variant) void capture(emitter) {
+            if !request.Is("(us)") return
+            const params = sinty.VariantTuple3(sinty.VariantText(sender),
+                request.At(0), request.At(1))
+            desktopTextEvent(emitter, desktopAgentConfirmCode(), params.Print())
+        })
+    pending.closed = bus.Subscribe(agentBusName(), agentBusInterface(),
+        "ConfirmClosed", agentBusPath(), "",
+        fn(sender String, request sinty.Variant) void capture(emitter) {
+            if !request.Is("(u)") return
+            const params = sinty.VariantTuple2(sinty.VariantText(sender), request.At(0))
+            desktopTextEvent(emitter, desktopAgentClosedCode(), params.Print())
+        })
+    pending.owner = bus.WatchName(agentBusName(), fn(present bool) void capture(emitter) {
+        discard present
+        emitter.Emit(desktopAgentOwnerCode())
+    })
+    pending
+}

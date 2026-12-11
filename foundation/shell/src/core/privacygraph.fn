@@ -1,0 +1,178 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.glib
+import std.collections
+import std.json as json
+import std.text
+import texts
+
+fn desktopPrivacyGraphCode() u64 { 155 }
+fn desktopPrivacyOpenCode() u64 { 160 }
+
+struct PrivacyGraphNode implements col.Cloner<PrivacyGraphNode> {
+    className String
+    app String
+    name String
+    binary String
+    fromClient String
+    camera bool
+    monitor bool
+
+    fn Clone(self) PrivacyGraphNode {
+        PrivacyGraphNode { className = text.Copy(self.className)
+            app = text.Copy(self.app) name = text.Copy(self.name) binary = text.Copy(self.binary)
+            fromClient = text.Copy(self.fromClient) camera = self.camera monitor = self.monitor }
+    }
+}
+
+fn privacyGraphProperty(&object json.Object, key String) String {
+    const found = match object.Take(key) {
+        Some(found): found
+        None: { return "" }
+    }
+    match found {
+        Text(value): value
+        Number(value): value
+        Bool(value): {
+            if value return "true"
+            "false"
+        }
+        _: ""
+    }
+}
+
+fn privacyGraphNode(&info json.Object) Option<PrivacyGraphNode> {
+    const fields = match info.Take("props") {
+        Some(found): found
+        None: { return .None }
+    }
+    match fields {
+        Object(properties): {
+            var data = properties
+            const api = privacyGraphProperty(&data, "device.api")
+            const factory = privacyGraphProperty(&data, "factory.name")
+            const device = privacyGraphProperty(&data, "api.v4l2.path")
+            const location = privacyGraphProperty(&data, "api.libcamera.location")
+            var name = privacyGraphProperty(&data, "application.name")
+            if name == "" { name = privacyGraphProperty(&data, "node.name") }
+            return .Some(PrivacyGraphNode {
+                className = privacyGraphProperty(&data, "media.class")
+                app = privacyGraphProperty(&data, "pipewire.access.portal.app_id")
+                name = name binary = privacyGraphProperty(&data, "application.process.binary")
+                fromClient = privacyGraphProperty(&data, "client.id")
+                monitor = privacyGraphProperty(&data, "stream.monitor") == "true"
+                camera = api == "v4l2" || api == "libcamera" || device != "" ||
+                    location != "" || text.StartsWith(factory, "api.v4l2") ||
+                    text.StartsWith(factory, "api.libcamera")
+            })
+        }
+        _: { return .None }
+    }
+}
+
+fn privacyGraphApp(node PrivacyGraphNode, clients col.Map<PrivacyGraphNode>
+) String {
+    if node.app != "" return text.Copy(node.app)
+    match col.Get(clients, node.fromClient) {
+        Some(client): { if client.app != "" return text.Copy(client.app) }
+        None: {}
+    }
+    if node.binary != "" return text.Copy(node.binary)
+    if node.name != "" return text.Copy(node.name)
+    match col.Get(clients, node.fromClient) {
+        Some(client): {
+            if client.binary != "" return text.Copy(client.binary)
+            text.Copy(client.name)
+        }
+        None: ""
+    }
+}
+
+fn privacyGraphResult(input String) Option<String> {
+    const root = json.Parse(input) else { return .None }
+    var objects = match root {
+        Array(values): values
+        _: { return .None }
+    }
+    var nodes = col.NewMap<PrivacyGraphNode>()
+    var clients = col.NewMap<PrivacyGraphNode>()
+    var links = sinty.NewVariantBuilder("a(ss)")
+    while true {
+        const row = objects.PopFront() else { break }
+        match row {
+            Object(object): {
+                var header = object
+                const id = privacyGraphProperty(&header, "id")
+                const kind = historyMemberText(&header, "type", "")
+                if id == "" continue
+                match header.Take("info") {
+                    Some(Object(info)): {
+                        var data = info
+                        if kind == "PipeWire:Interface:Link" {
+                            const output = privacyGraphProperty(&data, "output-node-id")
+                            const input = privacyGraphProperty(&data, "input-node-id")
+                            if input != "" && output != "" {
+                                links.Add(sinty.VariantTuple2(
+                                        sinty.VariantText(output), sinty.VariantText(input)))
+                            }
+                            continue
+                        }
+                        const node = privacyGraphNode(&data) else { continue }
+                        match Option.Some((kind) + "") {
+                            Some("PipeWire:Interface:Node"): nodes.Set(id, $node)
+                            Some("PipeWire:Interface:Client"): clients.Set(id, $node)
+                            _: { discard node }
+                        }
+                    }
+                    _: {}
+                }
+            }
+            _: {}
+        }
+    }
+    const pairs = links.End()
+    var active = sinty.NewVariantBuilder("a(ss)")
+    var seen = texts.NewList()
+    var index = 0
+    while index < pairs.Len() {
+        const link = pairs.At(index)
+        index += 1
+        const source = match col.Get(nodes, link.At(0).Text()) {
+            Some(found): found
+            None: { continue }
+        }
+        const sink = match col.Get(nodes, link.At(1).Text()) {
+            Some(found): found
+            None: { continue }
+        }
+        var category = ""
+        if source.camera && source.className == "Video/Source" &&
+            text.StartsWith(sink.className, "Stream/Input/Video") {
+            category = "camera"
+        }
+        if source.className == "Audio/Source" && !sink.monitor &&
+            text.StartsWith(sink.className, "Stream/Input/Audio") {
+            category = "microphone"
+        }
+        if category == "" continue
+        const app = privacyGraphApp(sink, clients)
+        const key = category + "\n" + app
+        if app == "" || seen.Contains(key) continue
+        seen.Append(key)
+        active.Add(sinty.VariantTuple2(sinty.VariantText(app), sinty.VariantText(category)))
+    }
+    .Some(active.End().Print())
+}
+
+fn pollPrivacyDeviceGraph(emitter sinty.Emitter) void {
+    const command = glib.FindProgramInPath("pw-dump")
+    if command == "" return
+    var args = collections.NewList<String>()
+    args.PushFront(command)
+    launchSearchProcess($args, fn(output String) void capture(emitter) {
+        const usage = privacyGraphResult(output) else { return }
+        desktopTextEvent(emitter, desktopPrivacyGraphCode(), usage)
+    })
+}

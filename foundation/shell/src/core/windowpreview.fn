@@ -1,0 +1,173 @@
+package shell
+
+import sinty
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.bytes
+import std.format
+import texts
+
+extern c fn captureShellPreview(
+    handle *void,
+    callback extern c fn(i32, i32, i32, *void, *void) void,
+    owner *void,
+    destroy extern c fn(*void) void
+) void as singularity_wayland_capture_preview
+
+extern c fn trimShellPreviewPool() void as singularity_wayland_preview_pool_trim
+
+fn desktopTestPreviewCode() u64 { 213 }
+
+// Requests a window preview for the desktop debug tools.
+fn RequestDesktopTestPreview(picture sit.Picture) void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.SetObjectPointer(app, "desktop-preview-target", picture.Pointer())
+    sinty.EmitObjectEvent(app, "desktop-test-preview")
+    sinty.ForgetObjectData(app, "desktop-preview-target")
+}
+
+fn previewGeneration(app *void) f64 {
+    sinty.ObjectNumber(app, "preview-generation", 0.0)
+}
+
+fn shellPreviewKeys(app *void) texts.List {
+    texts.Lines(sinty.ObjectText(app, "shell-preview-pending")).Without("")
+}
+
+fn releasePreviewWaiters(pending *void) void {
+    const count = sinty.ObjectHandlerCount(pending, "preview-ready")
+    var index = 0
+    while index < count {
+        sinty.RemoveObjectHandler(pending, "preview-ready", index)
+        index += 1
+    }
+}
+
+// Drops pending previews and trims the compositor buffer pool.
+fn TrimShellPreviews() void {
+    // SAFETY: the preview pool is only accessed on the desktop thread.
+    unsafe { trimShellPreviewPool() }
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.SetObjectNumber(app, "preview-generation",
+        previewGeneration(app) + 1.0)
+    const keys = shellPreviewKeys(app)
+    sinty.ForgetObjectData(app, "shell-preview-pending")
+    var index = 0
+    while index < keys.Len() {
+        const key = keys.At(index)
+        const pending = sinty.ObjectPointer(app, key)
+        if !isNull(pending) { releasePreviewWaiters(pending) }
+        sinty.ForgetObjectData(app, key)
+        index += 1
+    }
+}
+
+fn shellPreviewTexture(
+    width i32,
+    height i32,
+    stride i32,
+    pixels *void
+) Option<display.Texture> {
+    if width <= 0 || height <= 0 || isNull(pixels) return .None
+    if width > 8192 || height > 8192 || stride < width * 4 return .None
+    const length = i64.From(stride) * i64.From(height)
+    if length > 67108864 return .None
+    const count = u64.From(length) else { return .None }
+    const strideBytes = u64.From(stride) else { return .None }
+    // SAFETY: the preview buffer stays mapped for this callback.
+    unsafe {
+        const copy = bytes.CopyFromRaw(
+            pointerCast<*const u8>(pixels), count
+        ) else { return .None }
+        const storage = glib.NewNativeBytes(copy) else { return .None }
+        const texture = display.NewMemoryTexture(width, height,
+            .B8G8R8A8Premultiplied, storage, strideBytes)
+        return .Some(display.TextureFrom(texture.Pointer(), false))
+    }
+}
+
+fn queueShellPreview(
+    pending *void,
+    $ready fn(display.Texture) void
+) void {
+    sinty.OnObjectEvent(pending, "preview-ready",
+        fn() void capture(pending, $ready) {
+            const result = sinty.ObjectPointer(pending, "preview-texture")
+            if !isNull(result) { ready(display.TextureFrom(result, false)) }
+        })
+}
+
+// Requests a fresh frame, sharing an in-flight capture for the same size.
+fn RequestShellPreview(
+    window String,
+    maxWidth i32,
+    maxHeight i32,
+    $ready fn(display.Texture) void
+) void {
+    const handle = nativeWindowHandle(window)
+    if isNull(handle) return
+    const pointer = desktopApplicationPointer()
+    if isNull(pointer) return
+    const app = sit.ApplicationFrom(pointer, false)
+    const generation = previewGeneration(pointer)
+    const key = "shell-preview:" + format.F64(generation) + ":" + window + ":" +
+        format.I32(maxWidth) + ":" + format.I32(maxHeight)
+    const previous = sinty.ObjectPointer(pointer, key)
+    if !isNull(previous) {
+        queueShellPreview(previous, $ready)
+        return
+    }
+    const pending = gio.NewCancellable()
+    sinty.SetObjectReference(pointer, key, pending.Pointer())
+    var keys = shellPreviewKeys(pointer)
+    keys.Append(key + "")
+    sinty.SetObjectText(pointer, "shell-preview-pending",
+        texts.Join(keys, "\n"))
+    queueShellPreview(pending.Pointer(), $ready)
+    const callback = cCallback<extern c fn(i32, i32, i32, *void, *void) void>(
+        fn(width i32, height i32, stride i32, pixels *void) void
+        capture($app, $pending, $key, generation) {
+            const owner = pending.Pointer()
+            const application = app.Pointer()
+            if previewGeneration(application) != generation return
+            sinty.ForgetObjectData(application, key)
+            const keys = shellPreviewKeys(application).Without(key)
+            sinty.SetObjectText(application, "shell-preview-pending",
+                texts.Join(keys, "\n"))
+            const decoded = shellPreviewTexture(width, height, stride, pixels)
+            const image = match $decoded {
+                Some(texture): texture
+                None: { return }
+            }
+            sinty.SetObjectPointer(owner, "preview-texture", image.Pointer())
+            sinty.EmitObjectEvent(owner, "preview-ready")
+            sinty.ForgetObjectData(owner, "preview-texture")
+        },
+        userData = 5
+    )
+    const request = $callback.IntoNative()
+    // SAFETY: the caller passes a live handle and native capture releases it.
+    unsafe {
+        captureShellPreview(handle, request.Function,
+            request.Data, request.Destroy)
+    }
+}
+
+
+// Requests a fresh frame and sets it on the picture when ready.
+fn CaptureShellPreview(
+    window String,
+    picture sit.Picture,
+    maxWidth i32,
+    maxHeight i32
+) void {
+    const target = sit.PictureFrom(picture.Pointer(), false)
+    RequestShellPreview(window, maxWidth, maxHeight,
+        fn(texture display.Texture) void capture($target) {
+            target.SetPaintable(texture)
+        })
+}

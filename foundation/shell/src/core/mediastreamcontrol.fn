@@ -1,0 +1,179 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit.gio as gio
+import std.text
+import texts
+
+// Bridges AudioManager stream mute/lookup to MediaPlayerCard.
+struct ShellMediaStreamControl {
+    // Underlying PulseAudio/PipeWire audio manager.
+    Audio services.AudioManager
+
+    // Registers a handler called whenever app streams change.
+    fn OnStreamsChanged(self, $handler fn() void) void {
+        self.Audio.OnMixerChanged($handler)
+    }
+
+    // Looks up active audio streams matching pid or hint strings.
+    fn FindStreams(self, pid i32, hints texts.List) services.StreamsFound {
+        self.Audio.FindStreams(pid, hints)
+    }
+
+    // Mutes or unmutes all audio streams matching pid or hint strings.
+    fn SetStreamsMuted(self, pid i32, hints texts.List, muted bool) void {
+        self.Audio.SetStreamsMuted(pid, hints, muted)
+    }
+}
+
+// Constructs a ShellMediaStreamControl bound to the given AudioManager.
+fn NewShellMediaStreamControl(
+    audio services.AudioManager
+) ShellMediaStreamControl {
+    ShellMediaStreamControl { Audio = audio }
+}
+
+// Pauses competing players while exclusive playback is enabled.
+struct MediaPlaybackGuard {
+    bus Option<sinty.Bus>
+    subscription u32
+
+    // Removes the MPRIS property subscription.
+    fn Stop(self) void {
+        if self.subscription == 0 return
+        match self.bus {
+            Some(bus): bus.Unsubscribe(self.subscription)
+            None: {}
+        }
+    }
+}
+
+// Watches MPRIS players for changes to playback state.
+fn NewMediaPlaybackGuard() MediaPlaybackGuard {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return MediaPlaybackGuard { bus = .None subscription = 0 } }
+    }
+    const settings = match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(found): found
+        None: { return MediaPlaybackGuard { bus = .None subscription = 0 } }
+    }
+    if !gio.SettingsHasKey(settings, "media-exclusive-playback") {
+        return MediaPlaybackGuard { bus = .None subscription = 0 }
+    }
+    const subscription = bus.Subscribe(
+        "",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2.Player",
+        fn(sender String, parameters sinty.Variant) void capture(
+            bus, $settings
+        ) {
+            if !parameters.Is("(sa{sv}as)") return
+            if !settings.GetBoolean("media-exclusive-playback") return
+            const status = parameters.At(1).LookupText("PlaybackStatus", "")
+            if status == "Playing" { guardPauseOthers(bus, sender) }
+        }
+    )
+    MediaPlaybackGuard { bus = .Some(bus) subscription = subscription }
+}
+
+fn guardPauseOthers(bus sinty.Bus, playingOwner String) void {
+    const ownerCopy = text.Copy(playingOwner)
+    bus.Call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        sinty.VariantTuple0(),
+        1000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus,
+            $ownerCopy
+        ) {
+            discard problem
+            const found = match reply {
+                Some(v): v.Copy()
+                None: { return }
+            }
+            const names = found.At(0).Strings()
+            var i = 0
+            while i < names.Len() {
+                const name = names.At(i)
+                i += 1
+                if !text.StartsWith(name, "org.mpris.MediaPlayer2.") continue
+                guardCheckAndPause(bus, name, ownerCopy)
+            }
+        }
+    )
+}
+
+fn guardCheckAndPause(
+    bus sinty.Bus,
+    name String,
+    playingOwner String
+) void {
+    const playerName = text.Copy(name)
+    const activeOwner = text.Copy(playingOwner)
+    bus.Call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+        sinty.VariantTuple1(sinty.VariantText(name)),
+        500,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus,
+            $playerName,
+            $activeOwner
+        ) {
+            discard problem
+            const found = match reply {
+                Some(v): v.Copy()
+                None: { return }
+            }
+            if found.At(0).Text() == activeOwner return
+            guardPauseIfPlaying(bus, playerName)
+        }
+    )
+}
+
+fn guardPauseIfPlaying(bus sinty.Bus, playerName String) void {
+    const target = text.Copy(playerName)
+    bus.Call(
+        playerName,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        sinty.VariantTuple2(
+            sinty.VariantText("org.mpris.MediaPlayer2.Player"),
+            sinty.VariantText("PlaybackStatus")
+        ),
+        500,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus,
+            $target
+        ) {
+            discard problem
+            const found = match reply {
+                Some(v): v.Copy()
+                None: { return }
+            }
+            if found.At(0).Unboxed().Text() != "Playing" return
+            bus.Call(
+                target,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+                "Pause",
+                sinty.VariantTuple0(),
+                1000,
+                fn(r Option<sinty.Variant>, e String) void {
+                    discard r
+                    discard e
+                }
+            )
+        }
+    )
+}

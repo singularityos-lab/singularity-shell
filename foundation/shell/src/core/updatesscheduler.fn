@@ -1,0 +1,258 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.format
+import texts
+
+fn desktopUpdatesPageCode() u64 { 141 }
+
+extern c fn updatesNetworkMonitor() *void as g_network_monitor_get_default
+extern c fn updatesNetworkMetered(monitor *void) i32
+as g_network_monitor_get_network_metered
+
+fn unmeteredUpdateNetwork() bool {
+    // SAFETY: the default monitor is kept alive by GIO.
+    unsafe {
+        const monitor = updatesNetworkMonitor()
+        return !isNull(monitor) && updatesNetworkMetered(monitor) == 0
+    }
+}
+
+fn updatesAreDue(settings gio.Settings, now i64) bool {
+    if !notificationSettingBool(settings, "updates-automatic-check", false) return false
+    var interval i64 = 86400
+    if notificationSettingText(settings, "updates-check-frequency", "") == "weekly" {
+        interval = 604800
+    }
+    const last = GuardedSettingsValue(settings, "updates-last-check", "x").Int64()
+    last <= 0 || last > now || now - last >= interval
+}
+
+fn announceDesktopUpdate(state gio.Cancellable, settings gio.Settings,
+    status services.UpdateStatus) void {
+    var ready = false
+    match status.State {
+        Ready: { ready = true }
+        Available: {}
+        _: { return }
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    var signature = "available:" + status.AvailableVersion
+    var title = i18n.Tr("Updates Available")
+    var body = i18n.Tr("Download them from Settings.")
+    if status.AvailableVersion != "" {
+        title = status.AvailableVersion + " " + i18n.Tr("Is Available")
+        body = i18n.Tr("Download it from Settings.")
+    }
+    if ready {
+        signature = "ready:" + status.AvailableVersion
+        title = i18n.Tr("Updates Ready to Install")
+        body = i18n.Tr("They install at the next restart.")
+    }
+    if notificationSettingText(settings, "updates-notified", "") == signature ||
+        sinty.ObjectText(state.Pointer(), "updates-notified") == signature { return }
+    var info = sinty.NewVariantBuilder("(susssasa{sv}i)")
+    var actions = texts.NewList()
+    actions.Append("default")
+    actions.Append(i18n.Tr("Open Settings"))
+    const hints = sinty.NewVariantBuilder("a{sv}")
+    info.Add(sinty.VariantText(i18n.Tr("Updates")))
+    info.Add(sinty.VariantUint32(0))
+    info.Add(sinty.VariantText("singularity-updates"))
+    info.Add(sinty.VariantText(title))
+    info.Add(sinty.VariantText(body))
+    info.Add(sinty.VariantStrings(actions))
+    info.Add(hints.End())
+    info.Add(sinty.VariantInt32(-1))
+    bus.Call("org.freedesktop.Notifications", notificationsPath(),
+        notificationsInterface(), "Notify", info.End(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture(state, settings, signature) {
+            discard problem
+            const found = reply else { return }
+            const id = found.At(0).Uint32()
+            sinty.SetObjectText(state.Pointer(), "update-" + format.U32(id), "1")
+            sinty.SetObjectText(state.Pointer(), "updates-notified", signature)
+            if gio.SettingsHasKey(settings, "updates-notified") {
+                discard settings.SetString("updates-notified", signature)
+            }
+        })
+}
+
+fn readDesktopUpdate(bus sinty.Bus, config system.UpdateConfig,
+    $done fn(Option<services.UpdateStatus>) void) void {
+    bus.Call(config.AtomicBusName, config.AtomicObjectPath,
+        "org.freedesktop.DBus.Properties", "GetAll",
+        sinty.VariantTuple1(sinty.VariantText("dev.sinty.UpdateProvider1")), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture($done, config) {
+            discard problem
+            match reply {
+                Some(value): {
+                    var status = services.NewUpdateStatus()
+                    services.ApplyAtomicUpdate(&status, value.At(0),
+                        config.AtomicName, true)
+                    done(.Some(status))
+                }
+                None: { done(.None) }
+            }
+        })
+}
+
+fn afterDesktopUpdateCheck(state gio.Cancellable, settings gio.Settings,
+    bus sinty.Bus, config system.UpdateConfig) void {
+    readDesktopUpdate(bus, config,
+        fn(selected Option<services.UpdateStatus>) void capture(state, settings,
+            bus, config) {
+            const owner = state.Pointer()
+            const status = selected else {
+                sinty.ForgetObjectData(owner, "updates-running")
+                return
+            }
+            var available = false
+            match status.State {
+                Available: { available = true }
+                _: {}
+            }
+            if available && status.CanDownload && unmeteredUpdateNetwork() &&
+                notificationSettingBool(settings, "updates-automatic-download",
+                false) {
+                services.RunAtomicUpdate(bus, config, "Download",
+                    fn(problem String) void capture(state, settings, bus,
+                        config, $status) {
+                        if problem != "" { announceDesktopUpdate(state, settings, status) }
+                        readDesktopUpdate(bus, config,
+                            fn(finalStatus Option<services.UpdateStatus>) void
+                            capture(state, settings) {
+                                sinty.ForgetObjectData(state.Pointer(), "updates-running")
+                                match finalStatus {
+                                    Some(found): announceDesktopUpdate(state, settings, found)
+                                    None: {}
+                                }
+                            })
+                    })
+                return
+            }
+            sinty.ForgetObjectData(owner, "updates-running")
+            announceDesktopUpdate(state, settings, status)
+        })
+}
+
+fn runDesktopUpdateCheck(state gio.Cancellable, settings gio.Settings) void {
+    const owner = state.Pointer()
+    if sinty.ObjectHas(owner, "updates-running") ||
+        !updatesAreDue(settings, glib.GetRealTime() / 1000000) { return }
+    const config = system.LoadUpdateConfig()
+    match config.Backend {
+        Automatic: {}
+        Atomic: {}
+        _: { return }
+    }
+    const selected = if config.AtomicOnSession { sinty.SessionBus() }
+    else { sinty.SystemBus() }
+    const bus = selected else { return }
+    sinty.SetObjectText(owner, "updates-running", "1")
+    readDesktopUpdate(bus, config,
+        fn(selected Option<services.UpdateStatus>) void capture(state, settings,
+            bus, config) {
+            const owner = state.Pointer()
+            const status = selected else {
+                sinty.ForgetObjectData(owner, "updates-running")
+                return
+            }
+            var busy = status.State.Busy()
+            match status.State {
+                Scheduled: { busy = true }
+                _: {}
+            }
+            if busy {
+                sinty.ForgetObjectData(owner, "updates-running")
+                return
+            }
+            services.RunAtomicUpdate(bus, config, "Check",
+                fn(problem String) void capture(state, settings, bus, config) {
+                    if problem != "" {
+                        sinty.ForgetObjectData(state.Pointer(), "updates-running")
+                        return
+                    }
+                    const when = sinty.VariantInt64(glib.GetRealTime() / 1000000)
+                    discard SetSettingsValueSafely(settings, "updates-last-check", when)
+                    afterDesktopUpdateCheck(state, settings, bus, config)
+                })
+        })
+}
+
+struct DesktopUpdates {
+    state gio.Cancellable
+    clock u32
+    bus Option<sinty.Bus>
+    actionName u32
+    closed u32
+
+    fn Stop(self) void {
+        const initial = sinty.ObjectNumber(
+            self.state.Pointer(), "updates-first", 0.0)
+        match u32.From(initial) {
+            Ok(first): { if first != 0 { discard glib.SourceRemove(first) } }
+            Err(problem): { discard problem }
+        }
+        if self.clock != 0 { discard glib.SourceRemove(self.clock) }
+        match self.bus {
+            Some(bus): {
+                bus.Unsubscribe(self.actionName)
+                bus.Unsubscribe(self.closed)
+            }
+            None: {}
+        }
+    }
+}
+
+fn StartDesktopUpdates(settings gio.Settings, emitter sinty.Emitter) DesktopUpdates {
+    const state = gio.NewCancellable()
+    var updates = DesktopUpdates {
+        state = state clock = 0 actionName = 0 closed = 0 bus = sinty.SessionBus()
+    }
+    const first = glib.TimeoutAddSecondsFull(0, 120,
+        fn() bool capture(state, settings) {
+            sinty.ForgetObjectData(state.Pointer(), "updates-first")
+            runDesktopUpdateCheck(state, settings)
+            false
+        })
+    sinty.SetObjectNumber(state.Pointer(), "updates-first", f64.From(first))
+    updates.clock = glib.TimeoutAddSecondsFull(0, 1800,
+        fn() bool capture(state, settings) {
+            runDesktopUpdateCheck(state, settings)
+            true
+        })
+    match updates.bus {
+        Some(bus): {
+            updates.actionName = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "ActionInvoked", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state, emitter) {
+                    discard sender
+                    if values.At(1).Text() == "default" &&
+                        sinty.ObjectHas(state.Pointer(),
+                        "update-" + format.U32(values.At(0).Uint32())) {
+                        emitter.Emit(desktopUpdatesPageCode())
+                    }
+                })
+            updates.closed = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "NotificationClosed", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state) {
+                    discard sender
+                    sinty.ForgetObjectData(state.Pointer(),
+                        "update-" + format.U32(values.At(0).Uint32()))
+                })
+        }
+        None: {}
+    }
+    updates
+}

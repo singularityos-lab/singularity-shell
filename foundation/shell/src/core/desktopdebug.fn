@@ -1,0 +1,355 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.cairo
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+
+fn desktopDebugChangedCode() u64 { 201 }
+fn desktopDebugTickCode() u64 { 202 }
+
+extern c fn desktopDebugFrameClock(widget *void) *void as sit_widget_get_frame_clock
+extern c fn desktopDebugFrameRate(clock *void) f64 as sit_frame_clock_get_fps
+extern c fn desktopDebugWindows(app *void) *void as sit_application_get_windows
+extern c fn desktopDebugApp() *void as g_application_get_default
+extern c fn glibListDataAt(list *void, index u32) *void as g_list_nth_data
+
+fn desktopApplicationPointer() *void {
+    // SAFETY: callers are on the desktop application thread.
+    unsafe { return desktopDebugApp() }
+}
+
+fn SetDesktopDebugOption(key String, enabled bool) void {
+    const current = desktopApplicationPointer()
+    if isNull(current) return
+    for option in ["debug-mode", "hud-visible", "devtools-visible",
+        "sidebar-pinned", "overview-pinned", "workspaces-pinned"] {
+        if key == option {
+            var value = 0.0
+            if enabled { value = 1.0 }
+            sinty.SetObjectNumber(current, "debug-" + key, value)
+            sinty.EmitObjectEvent(current, "desktop-debug-updated")
+            return
+        }
+    }
+}
+
+fn DesktopDebugOption(key String) bool {
+    const current = desktopApplicationPointer()
+    if isNull(current) return false
+    sinty.ObjectNumber(current, "debug-" + key, 0.0) != 0.0
+}
+
+fn debugWidgetCount(widget sit.Widget) i32 {
+    var count = 1
+    var child = widget.GetFirstChild()
+    while true {
+        match child {
+            Some(found): {
+                count += debugWidgetCount(found)
+                child = found.GetNextSibling()
+            }
+            None: { return count }
+        }
+    }
+    count
+}
+
+fn refreshDebugWindowStats(app sit.Application, hud sit.Window, output sit.Label) void {
+    var total = 0
+    var active = "-"
+    var list = null<*void>()
+    // SAFETY: the live application owns its current GTK window list.
+    unsafe { list = desktopDebugWindows(app.Pointer()) }
+    var index u32 = 0
+    while !isNull(list) {
+        var item = null<*void>()
+        // SAFETY: this reads the current application window list without retaining it.
+        unsafe { item = glibListDataAt(list, index) }
+        if isNull(item) break
+        if item != hud.Pointer() { total += debugWidgetCount(sit.WidgetFrom(item, false)) }
+        index += 1
+    }
+    match app.GetActiveWindow() {
+        Some(window): {
+            if window.Pointer() != hud.Pointer() {
+                active = format.I32(debugWidgetCount(sit.WidgetFrom(window.Pointer(), false)))
+            }
+        }
+        None: {}
+    }
+    output.SetText(i18n.Tr("Shell widgets") + ": " + format.I32(total) +
+        "\n" + i18n.Tr("Active win widgets") + ": " + active)
+}
+
+fn debugSection(title String) sit.Label {
+    const label = sit.NewLabel(title)
+    label.SetHalign(.Start)
+    label.AddCssClass("debug-hud-row")
+    label
+}
+
+struct DesktopDebug {
+    hud sit.Window
+    focused sit.Label
+    windows sit.Label
+    running sit.Label
+    frames sit.Label
+    widgets sit.Label
+    inspector sit.Window
+    inspectorCanvas sit.Fixed
+    inspectorSidebar sit.Box
+    events sit.ListBox
+    eventFilter sit.Entry
+    timer u32
+
+    fn Sync(&self, emitter sinty.Emitter) void {
+        const showHud = DesktopDebugOption("hud-visible")
+        const showInspector = DesktopDebugOption("devtools-visible")
+        if showHud { self.hud.Present() } else { self.hud.SetVisible(false) }
+        if showInspector { self.inspector.Present() }
+        else { self.inspector.SetVisible(false) }
+        if self.timer == 0 && (showHud || showInspector) {
+            self.timer = glib.TimeoutAddSecondsFull(0, 1, fn() bool capture(emitter) {
+                emitter.Emit(desktopDebugTickCode())
+                true
+            })
+            emitter.Emit(desktopDebugTickCode())
+        }
+        if self.timer != 0 && !showHud && !showInspector {
+            discard glib.SourceRemove(self.timer)
+            self.timer = 0
+        }
+    }
+
+    fn AttachDock(
+        self, dock sit.Window, body sit.Box, settings gio.Settings,
+        emitter sinty.Emitter
+    ) void {
+        addDevtoolsPanel(self.inspector, self.inspectorCanvas,
+            self.inspectorSidebar, "Dock State", "refresh values", 176, 16, 300,
+            fn(holder sit.Box) void capture(dock, body, settings, emitter) {
+                refreshDevDockState(holder, dock, body, settings, emitter)
+            })
+    }
+
+    fn AppendEvent(self, message String) void {
+        appendDevEvent(self.events, self.eventFilter, message)
+    }
+
+    fn Refresh(self, app sit.Application, windows AppWindows, catalog DesktopAppCatalog) void {
+        if self.hud.GetVisible() {
+            const id = windows.AppId(windows.Focused())
+            var title = "-"
+            if id != "" { title = id }
+            self.focused.SetText(i18n.Tr("Focused app") + ": " + title)
+            self.windows.SetText(i18n.Tr("Wayland wins") + ": " + format.I32(windows.Windows().Len()))
+            self.running.SetText(i18n.Tr("Running apps") + ": " +
+                format.I32(windows.RunningApplications(catalog).Len()))
+            var rate = "-"
+            // SAFETY: this reads the borrowed frame clock while the window is mapped.
+            unsafe {
+                const clock = desktopDebugFrameClock(self.hud.Pointer())
+                if !isNull(clock) { rate = format.F64(desktopDebugFrameRate(clock)) }
+            }
+            self.frames.SetText(i18n.Tr("Shell FPS") + ": " + rate)
+            refreshDebugWindowStats(app, self.hud, self.widgets)
+        }
+        if self.inspector.GetVisible() {
+            updateDevtoolsInputRegion(self.inspector, self.inspectorCanvas)
+        }
+    }
+
+    fn Stop(&self) void {
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        self.hud.Destroy()
+        self.inspector.Destroy()
+    }
+}
+
+fn newShellDebugWindow(app sit.Application, kind String) sit.Window {
+    const native = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(native.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, kind)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetMargin(window, .Top, 52)
+    sit.LayerSetMargin(window, .Right, 12)
+    sit.LayerSetExclusiveZone(window, -1)
+    styleDesktopWindow(window, kind)
+    window
+}
+
+fn updateDevtoolsInputRegion(window sit.Window, canvas sit.Fixed) void {
+    const surface = sit.NativeFrom(window.Pointer(), false).GetSurface()
+    else { return }
+    const region = cairo.NewRegion()
+    var child = canvas.GetFirstChild()
+    while true {
+        const widget = child else { break }
+        child = widget.GetNextSibling()
+        if !widget.GetVisible() continue
+        const width = widget.GetWidth()
+        const height = widget.GetHeight()
+        if width <= 0 || height <= 0 continue
+        const position = canvas.GetChildPosition(widget)
+        const bounds = cairo.RectangleInt {
+            X = sinty.TruncateToInt(position.X)
+            Y = sinty.TruncateToInt(position.Y)
+            Width = width
+            Height = height
+        }
+        discard cairo.RegionUnionRectangle(region, bounds)
+    }
+    surface.SetInputRegion(region)
+}
+
+fn queueDevtoolsInputRegion(window *void, canvas *void) void {
+    if sinty.ObjectHas(window, "devtools-input-queued") return
+    sinty.SetObjectText(window, "devtools-input-queued", "1")
+    const panel = sit.WindowFrom(window, false)
+    const fixed = sit.FixedFrom(canvas, false)
+    discard glib.IdleAddFull(200, fn() bool capture(panel, fixed) {
+        sinty.ForgetObjectData(panel.Pointer(), "devtools-input-queued")
+        updateDevtoolsInputRegion(panel, fixed)
+        false
+    })
+}
+
+fn devtoolsSidebar(canvas sit.Fixed) sit.Box {
+    const sidebar = sit.NewBox(.Vertical, 4)
+    sidebar.AddCssClass("devtools-sidebar")
+    sidebar.SetSizeRequest(168, -1)
+    sidebar.SetVexpand(true)
+    const title = sit.NewLabel("SINGULARITY DEV")
+    title.AddCssClass("devtools-sidebar-title")
+    title.SetHalign(.Start)
+    sidebar.Append(title)
+    const section = sit.NewLabel("INSPECT")
+    section.AddCssClass("devtools-sidebar-section")
+    section.SetHalign(.Start)
+    section.SetMarginTop(8)
+    sidebar.Append(section)
+    canvas.Put(sidebar, 0.0, 0.0)
+    sidebar
+}
+
+fn addDevtoolsPanel(
+    window sit.Window, canvas sit.Fixed, sidebar sit.Box, title String,
+    refreshTitle String, x i32, y i32, width i32,
+    $fill fn(sit.Box) void
+) void {
+    const control = sit.NewButtonWithLabel(title)
+    control.AddCssClass("devtools-sidebar-btn")
+    control.SetHasFrame(false)
+    control.SetHalign(.Fill)
+    sidebar.Append(control)
+    const inspector = window.Pointer()
+    const fixed = canvas.Pointer()
+    const button = control.Pointer()
+    const panel = NewDevPanel(canvas, title,
+        fn() void capture(button) {
+            const toggle = sit.ButtonFrom(button, false)
+            discard toggle.Activate()
+        },
+        fn() void capture(inspector, fixed) {
+            queueDevtoolsInputRegion(inspector, fixed)
+        })
+    panel.Root.SetSizeRequest(width, -1)
+    panel.Place(canvas, x, y)
+    panel.Root.SetVisible(false)
+    const holder = sit.NewBox(.Vertical, 4)
+    const root = panel.Root.Pointer()
+    sinty.OnObjectEvent(root, "devpanel-refresh",
+        fn() void capture(holder, $fill) { fill(holder) })
+    if refreshTitle != "" {
+        const refresh = sit.NewButtonWithLabel(refreshTitle)
+        refresh.AddCssClass("devtools-sidebar-btn")
+        refresh.SetHasFrame(false)
+        refresh.SetHalign(.Start)
+        discard refresh.ConnectClicked(fn() void capture(root) {
+            sinty.EmitObjectEvent(root, "devpanel-refresh")
+        })
+        panel.Content.Append(refresh)
+    }
+    panel.Content.Append(holder)
+    discard control.ConnectClicked(fn() void
+        capture(root, button, inspector, fixed) {
+            const target = sit.BoxFrom(root, false)
+            const control = sit.ButtonFrom(button, false)
+            if target.GetVisible() {
+                target.SetVisible(false)
+                control.RemoveCssClass("devtools-active")
+            } else {
+                sinty.EmitObjectEvent(root, "devpanel-refresh")
+                target.SetVisible(true)
+                control.AddCssClass("devtools-active")
+            }
+            queueDevtoolsInputRegion(inspector, fixed)
+        })
+}
+
+fn StartDesktopDebug(app sit.Application, emitter sinty.Emitter) DesktopDebug {
+    const hud = newShellDebugWindow(app, "debug-hud")
+    const box = sit.NewBox(.Vertical, 6)
+    box.SetMarginTop(10)
+    box.SetMarginBottom(10)
+    box.SetMarginStart(14)
+    box.SetMarginEnd(14)
+    const header = sit.NewLabel(i18n.Tr("Debug HUD"))
+    header.AddCssClass("debug-hud-title")
+    header.SetHalign(.Start)
+    box.Append(header)
+    box.Append(sit.NewSeparator(.Horizontal))
+    const focused = debugSection("")
+    const windows = debugSection("")
+    const running = debugSection("")
+    const frames = debugSection("")
+    const widgets = debugSection("")
+    for line in [focused, windows, running, frames, widgets] { box.Append(line) }
+    hud.SetChild(box)
+    const surface = hud.Pointer()
+    discard gobject.ConnectBareAfter(surface, "map", fn() void capture(surface) {
+        match sit.NativeFrom(surface, false).GetSurface() {
+            Some(found): found.SetInputRegion(cairo.NewRegion())
+            None: {}
+        }
+    })
+    const inspector = newShellDebugWindow(app, "devtools-overlay")
+    sit.LayerSetNamespace(inspector, "singularity-devtools")
+    sit.LayerSetAnchor(inspector, .Bottom, true)
+    sit.LayerSetAnchor(inspector, .Left, true)
+    sit.LayerSetMargin(inspector, .Top, 0)
+    sit.LayerSetMargin(inspector, .Right, 0)
+    sit.LayerSetKeyboardMode(inspector, .OnDemand)
+    const canvas = sit.NewFixed()
+    inspector.SetChild(canvas)
+    const inspectorPtr = inspector.Pointer()
+    const canvasPtr = canvas.Pointer()
+    const sidebar = devtoolsSidebar(canvas)
+    const events = sit.NewListBox()
+    const eventFilter = sit.NewEntry()
+    const application = app.Pointer()
+    addDevtoolsPanel(inspector, canvas, sidebar, "Widget Tree", "refresh tree",
+        204, 44, 340, fn(holder sit.Box) void
+        capture(application, inspectorPtr, surface) {
+            refreshDevWidgetTree(sit.ApplicationFrom(application, false),
+                holder, inspectorPtr, surface)
+        })
+    attachDevEvents(inspector, canvas, sidebar, eventFilter, events, emitter)
+    discard gobject.ConnectBareAfter(inspectorPtr, "map",
+        fn() void capture(inspectorPtr, canvasPtr) {
+            queueDevtoolsInputRegion(inspectorPtr, canvasPtr)
+        })
+    sinty.OnObjectEvent(app.Pointer(), "desktop-debug-updated", emitter.Handler(desktopDebugChangedCode()))
+    DesktopDebug { hud = hud focused = focused windows = windows running = running
+        frames = frames widgets = widgets inspector = inspector
+        inspectorCanvas = canvas inspectorSidebar = sidebar
+        events = events eventFilter = eventFilter timer = 0 }
+}

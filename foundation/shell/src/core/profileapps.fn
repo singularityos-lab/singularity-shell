@@ -1,0 +1,294 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.json as sjson
+import sit.gio as gio
+import sit.glib
+import std.json as json
+import std.text
+import texts
+
+fn desktopProfilePlacementCode() u64 { 195 }
+
+fn profileAppId(value String) String {
+    const lower = glib.Utf8Strdown(value, -1)
+    if !text.EndsWith(lower, ".desktop") return lower
+    texts.Slice(lower, 0, text.ByteLen(lower) - 8)
+}
+
+fn profileWindowApp(catalog DesktopAppCatalog, windows AppWindows, key String) String {
+    profileAppId(dockResolveId(catalog, windows.AppId(key)))
+}
+
+fn profileAppRow(id String, workspace i32, output String, until i64) sinty.Variant {
+    var row = sinty.NewVariantBuilder("(sisx)")
+    row.Add(sinty.VariantText(id))
+    row.Add(sinty.VariantInt32(workspace))
+    row.Add(sinty.VariantText(output))
+    row.Add(sinty.VariantInt64(until))
+    row.End()
+}
+
+fn profileAppRows(owner *void, key String) sinty.Variant {
+    const serialized = sinty.ObjectText(owner, "profile-apps-" + key)
+    match sinty.ParseVariant("a(sisx)", serialized) {
+        Some(found): found
+        None: {
+            var empty = sinty.NewVariantBuilder("a(sisx)")
+            empty.End()
+        }
+    }
+}
+
+fn saveProfileAppRows(owner *void, key String, items sinty.Variant) void {
+    sinty.SetObjectText(owner, "profile-apps-" + key, items.Print())
+}
+
+fn profileAppRowsJson(items sinty.Variant) String {
+    var out = sjson.NewWriter(false)
+    out.BeginArray()
+    var index = 0
+    while index < items.Len() {
+        const row = items.At(index)
+        index += 1
+        out.BeginObject()
+        out.SetMemberName("app")
+        out.AddStringValue(row.At(0).Text())
+        out.SetMemberName("workspace")
+        out.AddIntValue(i64.From(row.At(1).Int32()))
+        out.SetMemberName("output")
+        out.AddStringValue(row.At(2).Text())
+        out.EndObject()
+    }
+    out.EndArray()
+    out.Text()
+}
+
+fn profileWantedApps(written String) Option<sinty.Variant> {
+    const parsed = json.Parse(written) else { return .None }
+    var out = sinty.NewVariantBuilder("a(sisx)")
+    var seen = texts.NewList()
+    match parsed {
+        Array(rows): {
+            var values = rows
+            while seen.Len() < 128 {
+                const item = values.PopFront() else { break }
+                match item {
+                    Object(fields): {
+                        var row = fields
+                        const id = profileAppId(historyMemberText(&row, "app", ""))
+                        if id == "" || seen.Contains(id) ||
+                            text.StartsWith(id, "dev.sinty.desktop") { continue }
+                        var workspace = -1
+                        match row.Take("workspace") {
+                            Some(value): {
+                                const number = sjson.IntOf(value)
+                                if number >= 0 && number <= 255 { workspace = lowWord(number) }
+                            }
+                            None: {}
+                        }
+                        seen.Append(text.Copy(id))
+                        out.Add(profileAppRow(id, workspace,
+                                historyMemberText(&row, "output", ""), 0))
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: { return .None }
+    }
+    .Some(out.End())
+}
+
+fn profileFindApp(items sinty.Variant, id String) Option<sinty.Variant> {
+    var index = 0
+    while index < items.Len() {
+        const row = items.At(index)
+        index += 1
+        if row.At(0).Text() == id return .Some(row)
+    }
+    .None
+}
+
+fn profileHasApp(items sinty.Variant, id String) bool {
+    match profileFindApp(items, id) {
+        Some(row): { discard row true }
+        None: false
+    }
+}
+
+fn profileAppWindows(windows AppWindows, catalog DesktopAppCatalog, id String) texts.List {
+    const keys = windows.Windows()
+    var result = texts.NewList()
+    var index = 0
+    while index < keys.Len() {
+        const key = keys.At(index)
+        index += 1
+        if profileWindowApp(catalog, windows, key) == id { result.Append(key) }
+    }
+    result
+}
+
+fn profileSafeToClose(inhibitors *void, id String) bool {
+    if isNull(inhibitors) return false
+    const entries = inhibitorContents(inhibitors)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if (entry.At(3).Uint32() & 1) != 0 &&
+            profileAppId(entry.At(1).Text()) == id { return false }
+    }
+    true
+}
+
+fn profileWindowRow(catalog DesktopAppCatalog, windows AppWindows, window String) sinty.Variant {
+    profileAppRow(profileWindowApp(catalog, windows, window),
+        windows.workspaceOrdinal(windows.WorkspaceFor(window)), windows.Connector(window), 0)
+}
+
+fn profileRunningApps(windows AppWindows) String {
+    const catalog = loadDesktopAppCatalog()
+    const keys = windows.Windows()
+    var rows = sinty.NewVariantBuilder("a(sisx)")
+    var seen = texts.NewList()
+    var index = 0
+    while index < keys.Len() {
+        const key = keys.At(index)
+        index += 1
+        const info = catalog.Resolve(windows.AppId(key)) else { continue }
+        const id = profileAppId(info.GetId())
+        if id == "" || text.StartsWith(id, "dev.sinty.desktop") || seen.Contains(id) continue
+        seen.Append(id)
+        rows.Add(profileWindowRow(catalog, windows, key))
+    }
+    profileAppRowsJson(rows.End())
+}
+
+fn profileQueuePlacement(owner *void, row sinty.Variant, enabled bool) void {
+    const id = row.At(0).Text()
+    const current = profileAppRows(owner, "pending")
+    var next = sinty.NewVariantBuilder("a(sisx)")
+    const now = glib.GetMonotonicTime()
+    var index = 0
+    while index < current.Len() {
+        const item = current.At(index)
+        index += 1
+        if item.At(0).Text() != id && item.At(3).Int64() > now { next.Add(item) }
+    }
+    if enabled && (row.At(1).Int32() >= 0 || row.At(2).Text() != "") {
+        next.Add(profileAppRow(id, row.At(1).Int32(), row.At(2).Text(), now + 60000000))
+    }
+    saveProfileAppRows(owner, "pending", next.End())
+}
+
+fn profileCloseWindows(windows AppWindows, keys texts.List) void {
+    var index = 0
+    while index < keys.Len() {
+        windows.Close(keys.At(index))
+        index += 1
+    }
+}
+
+fn profileApplyApps(state *void, blockers *void, windows AppWindows,
+    key String, wanted sinty.Variant) void {
+    const catalog = loadDesktopAppCatalog()
+    const current = profileAppRows(state, key)
+    var next = sinty.NewVariantBuilder("a(sisx)")
+    var index = 0
+    while index < wanted.Len() {
+        const row = wanted.At(index)
+        index += 1
+        const id = row.At(0).Text()
+        match profileFindApp(current, id) {
+            Some(tracked): { next.Add(tracked) continue }
+            None: {}
+        }
+        const running = profileAppWindows(windows, catalog, id)
+        if key == "open" {
+            if running.Len() != 0 continue
+            profileQueuePlacement(state, row, true)
+            if launchDesktopId(catalog, id + ".desktop", "") { next.Add(row) }
+            else { profileQueuePlacement(state, row, false) }
+            continue
+        }
+        if running.Len() == 0 || !profileSafeToClose(blockers, id) continue
+        next.Add(profileWindowRow(catalog, windows, running.At(0)))
+        profileCloseWindows(windows, running)
+    }
+    index = 0
+    while index < current.Len() {
+        const row = current.At(index)
+        index += 1
+        const id = row.At(0).Text()
+        if profileHasApp(wanted, id) continue
+        const running = profileAppWindows(windows, catalog, id)
+        if key == "open" {
+            profileQueuePlacement(state, row, false)
+            if profileSafeToClose(blockers, id) { profileCloseWindows(windows, running) }
+        } else {
+            if running.Len() != 0 continue
+            profileQueuePlacement(state, row, true)
+            if !launchDesktopId(catalog, id + ".desktop", "") {
+                profileQueuePlacement(state, row, false)
+            }
+        }
+    }
+    saveProfileAppRows(state, key, next.End())
+}
+
+fn placeProfileApp(state gio.Cancellable, windows AppWindows,
+    catalog DesktopAppCatalog, window String) void {
+    const id = profileWindowApp(catalog, windows, window)
+    const row = profileFindApp(profileAppRows(state.Pointer(), "pending"), id)
+    else { return }
+    profileQueuePlacement(state.Pointer(), row, false)
+    if row.At(3).Int64() <= glib.GetMonotonicTime() || !windows.Windows().Contains(window) return
+    windows.PlaceOn(window, row.At(2).Text(), row.At(1).Int32())
+}
+
+fn registerProfileApps(&areas DesktopProfileAreas, source AppWindows,
+    idle DesktopIdle, emitter sinty.Emitter) gio.Cancellable {
+    const state = gio.NewCancellable()
+    const sourcePointer = source.carrier.Pointer()
+    var blockers = null<*void>()
+    match idle.inhibitors {
+        Some(serviceHandle): { blockers = serviceHandle.state.Pointer() }
+        None: {}
+    }
+    const area = shellProfileArea(sinty.ProfileAreaApps(), "view-app-grid-symbolic")
+    discard area.Add(sinty.NewProfileOption("open", i18n.Tr("Open Apps"), "structured"))
+    const closeOption = sinty.NewProfileOption("close", i18n.Tr("Close Apps"),
+        "structured").WithSubtitle(i18n.Tr("Apps with unsaved work stay open"))
+    discard area.Add(closeOption)
+    var running = sinty.NewProfileOption("running", i18n.Tr("Open Now"), "structured")
+    running.ReadOnly = true
+    discard area.Add(running)
+    areas.Add(area,
+        fn(key String) Option<String> capture(state, sourcePointer) {
+            if key == "running" { return .Some(profileRunningApps(appWindowTracker(sourcePointer))) }
+            if key == "open" || key == "close" {
+                return .Some(profileAppRowsJson(profileAppRows(state.Pointer(), key)))
+            }
+            .None
+        }, fn(key String, value String) void capture(state, sourcePointer, blockers, area) {
+            if key != "open" && key != "close" return
+            const wanted = profileWantedApps(value) else { return }
+            profileApplyApps(state.Pointer(), blockers, appWindowTracker(sourcePointer), key, wanted)
+            const options = texts.Split(key, 32)
+            area.NotifyChanged(options)
+        })
+    source.OnChange("app-windows-changed", fn(key String) void capture(area) {
+        discard key
+        area.NotifyChanged(texts.Split("running", 32))
+    })
+    source.OnChange("app-window-opened", fn(key String) void capture(emitter) {
+        const window = text.Copy(key)
+        discard glib.TimeoutAddFull(0, 300, fn() bool capture(emitter, window) {
+                desktopTextEvent(emitter, desktopProfilePlacementCode(), window)
+                false
+            })
+    })
+    state
+}

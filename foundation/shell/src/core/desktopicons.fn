@@ -1,0 +1,487 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.system as system
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+extern c fn desktopIconFileInfo(
+    file *void, attributes *const u8, flags u32, stop *void, error **void
+) *void as g_file_query_info
+
+extern c fn desktopIconFileIcon(info *void) *void as g_file_info_get_icon
+
+extern c fn desktopIconFileUri(file *void) *u8 as g_file_get_uri
+
+extern c fn launchDesktopIconUri(
+    uri *const u8, context *void, error **void
+) i32 as g_app_info_launch_default_for_uri
+
+extern c fn trashDesktopIconFile(file *void, stop *void, error **void) i32
+as g_file_trash
+
+fn desktopIconsRefreshCode() u64 { 100 }
+fn desktopIconDragCode() u64 { 101 }
+fn desktopIconSortCode() u64 { 102 }
+
+fn desktopIconPositionsPath() String {
+    glib.GetHomeDir() + "/.config/singularity/desktop-icons.txt"
+}
+
+fn desktopIconSafeName(name String) bool {
+    name != "" && name != "." && name != ".." && !text.Contains(name, "/")
+}
+
+fn desktopIconType(name String) String {
+    const parts = texts.Split(name, 46)
+    if parts.Len() < 2 return ""
+    texts.Lower(parts.At(parts.Len() - 1))
+}
+
+fn desktopIconImage(file gio.File, name String, location String) sit.Image {
+    const image = sit.NewImageFromIconName("text-x-generic")
+    image.SetPixelSize(48)
+    if text.EndsWith(name, ".desktop") {
+        match gio.DesktopAppInfoNewFromFilename(location) {
+            Some(info): match info.GetIcon() {
+                Some(icon): {
+                    image.SetFromGicon(icon)
+                    return image
+                }
+                None: {}
+            }
+            None: {}
+        }
+    }
+    const attributes = glib.NewCText("standard::icon")
+    const none = null<*void>()
+    // SAFETY: the live file is queried synchronously and the result is owned.
+    unsafe {
+        const info = desktopIconFileInfo(file.Pointer(), attributes.Pointer(),
+            0, none, null<**void>())
+        if isNull(info) return image
+        const icon = desktopIconFileIcon(info)
+        if !isNull(icon) {
+            image.SetFromGicon(gio.IconFrom(icon, false))
+        }
+        gobject.Unref(info)
+    }
+    image
+}
+
+fn openDesktopIcon(directory String, name String) void {
+    if !desktopIconSafeName(name) return
+    const location = directory + "/" + name
+    const policy = ReadDesktopLaunchPolicy()
+    if text.EndsWith(name, ".desktop") {
+        if !policy.Visible(name) return
+        match gio.DesktopAppInfoNewFromFilename(location) {
+            Some(info): {
+                discard launchDesktopEntry(info, "")
+                return
+            }
+            None: { return }
+        }
+    }
+    if policy.kiosk != "" return
+    const file = gio.FileNewForPath(location)
+    match display.DisplayGetDefault() {
+        Some(shown): {
+            const context = shown.GetAppLaunchContext()
+            // SAFETY: the URI is owned and the launch context remains live.
+            unsafe {
+                const uri = desktopIconFileUri(file.Pointer())
+                if isNull(uri) return
+                var problem = null<*void>()
+                discard launchDesktopIconUri(uri, context.Pointer(),
+                    addressOf(problem))
+                glib.FreeMemory(pointerCast<*void>(uri))
+                if !isNull(problem) { warning(glib.ErrorFrom(problem).Message) }
+            }
+        }
+        None: {}
+    }
+}
+
+fn removeDesktopIcon(directory String, name String) void {
+    if !desktopIconSafeName(name) return
+    if ReadDesktopLaunchPolicy().kiosk != "" return
+    const file = gio.FileNewForPath(directory + "/" + name)
+    // SAFETY: the file is a direct child of the configured desktop directory.
+    unsafe {
+        var problem = null<*void>()
+        discard trashDesktopIconFile(file.Pointer(), null<*void>(),
+            addressOf(problem))
+        if !isNull(problem) { warning(glib.ErrorFrom(problem).Message) }
+    }
+}
+
+struct desktopIconPosition {
+    name String
+    x i32
+    y i32
+}
+
+fn readDesktopIconPositions(file String) texts.List {
+    const data = fs.ReadTextSync(file, 1048576) else { return texts.NewList() }
+    texts.Lines(data).Without("")
+}
+
+fn desktopIconPositionOf(line String, name String) Option<desktopIconPosition> {
+    const prefix = name + ":"
+    if !text.StartsWith(line, prefix) return .None
+    const coords = shortcutSuffix(line, text.ByteLen(prefix))
+    const parts = texts.Split(coords, 44)
+    if parts.Len() != 2 return .None
+    const x = parse.I32(parts.At(0)) else { return .None }
+    const y = parse.I32(parts.At(1)) else { return .None }
+    if x < 0 || y < 0 return .None
+    .Some(desktopIconPosition { name = text.Copy(name) x = x y = y })
+}
+
+fn desktopIconCoordinate(x i32, y i32) String {
+    format.I32(x) + "," + format.I32(y)
+}
+
+struct DesktopIcons {
+    window sit.Window
+    grid sit.Fixed
+    directory String
+    positionsFile String
+    rendered texts.List
+    ordering String
+
+    fn SetMonitor(self) void {
+        match sinty.FormFactorMainMonitor() {
+            Some(output): sit.LayerSetMonitor(self.window, output)
+            None: {}
+        }
+    }
+
+    fn Position(
+        self, name String, previous texts.List, taken texts.List,
+        rows i32, columns i32
+    ) desktopIconPosition {
+        var at = 0
+        while at < previous.Len() {
+            const source = previous.At(at)
+            at += 1
+            match desktopIconPositionOf(source, name) {
+                Some(position): {
+                    const value = desktopIconCoordinate(position.x, position.y)
+                    if position.y < 24 + rows * 100 &&
+                        position.x < 24 + columns * 100 &&
+                        !taken.Contains(value) { return position }
+                }
+                None: {}
+            }
+        }
+        var x = 24
+        var y = 24
+        while taken.Contains(desktopIconCoordinate(x, y)) {
+            y += 100
+            if y >= 24 + rows * 100 {
+                x += 100
+                y = 24
+            }
+        }
+        desktopIconPosition { name = text.Copy(name) x = x y = y }
+    }
+
+    fn Rebuild(
+        &self, settings gio.Settings, previous texts.List, emitter sinty.Emitter
+    ) void {
+        const visible = self.directory != "" &&
+            settings.GetBoolean("show-desktop-icons")
+        self.window.SetVisible(visible)
+        if !visible return
+        while true {
+            match self.grid.GetFirstChild() {
+                Some(child): {
+                    const menu = sinty.ObjectPointer(child.Pointer(),
+                        "desktop-icon-menu")
+                    if !isNull(menu) { sit.PopoverFrom(menu, false).Unparent() }
+                    self.grid.Remove(child)
+                }
+                None: { break }
+            }
+        }
+        var rows = 6
+        var columns = 8
+        match sinty.FormFactorMainMonitor() {
+            Some(output): {
+                const area = output.GetGeometry()
+                rows = (area.Height - 58) / 100
+                columns = (area.Width - 24) / 100
+            }
+            None: {}
+        }
+        if rows < 1 { rows = 1 }
+        if columns < 1 { columns = 1 }
+        var names = system.DirectoryNames(self.directory).Sorted()
+        if self.ordering == "type" {
+            var groups = texts.NewList()
+            var index = 0
+            while index < names.Len() {
+                const item = names.At(index)
+                index += 1
+                groups.Append(desktopIconType(item) + "/" + item)
+            }
+            const sorted = groups.Sorted()
+            names = texts.NewList()
+            index = 0
+            while index < sorted.Len() {
+                const entry = sorted.At(index)
+                index += 1
+                const separator = match text.Find(entry, "/") {
+                    Some(found): found
+                    None: { continue }
+                }
+                names.Append(shortcutSuffix(entry, separator + 1))
+            }
+        }
+        var taken = texts.NewList()
+        self.rendered = texts.NewList()
+        var at = 0
+        while at < names.Len() && self.rendered.Len() < rows * columns {
+            const name = names.At(at)
+            at += 1
+            if text.StartsWith(name, ".") || !desktopIconSafeName(name) continue
+            const position = self.Position(name, previous, taken, rows, columns)
+            if position.x >= 24 + columns * 100 continue
+            const item = desktopIconItem(self.directory, name, position, emitter)
+            self.grid.Put(item, f64.From(position.x), f64.From(position.y))
+            const point = desktopIconCoordinate(position.x, position.y)
+            taken.Append(text.Copy(point))
+            self.rendered.Append(name + ":" + point)
+        }
+    }
+
+    fn Save(self) void {
+        const directory = glib.PathGetDirname(self.positionsFile)
+        if glib.MkdirWithParents(directory, 448) != 0 return
+        var lines = texts.NewList()
+        var index = 0
+        while index < self.rendered.Len() {
+            const line = self.rendered.At(index)
+            index += 1
+            if !text.Contains(line, "
+") && !text.Contains(line, "
+") {
+                lines.Append(text.Copy(line))
+            }
+        }
+        const store = system.NewDurableFile(self.positionsFile, 384)
+        store.Write(texts.Join(lines, "\n") + "\n")
+        store.Flush()
+    }
+
+    fn Drag(&self, encoded String, settings gio.Settings,
+        emitter sinty.Emitter) void {
+        match sinty.ParseVariant("(sii)", encoded) {
+            Some(payload): {
+                const name = payload.At(0).Text()
+                if !desktopIconSafeName(name) return
+                const prefix = name + ":"
+                const coordinate = ":" + desktopIconCoordinate(
+                    payload.At(1).Int32(), payload.At(2).Int32())
+                var next = texts.NewList()
+                next.Append(name + coordinate)
+                var index = 0
+                while index < self.rendered.Len() {
+                    const line = self.rendered.At(index)
+                    index += 1
+                    if text.StartsWith(line, prefix) continue
+                    if text.EndsWith(line, coordinate) return
+                    next.Append(text.Copy(line))
+                }
+                self.Rebuild(settings, next, emitter)
+                self.Save()
+            }
+            None: {}
+        }
+    }
+
+    fn Stop(self) void {
+        sinty.ForgetWatch(self.window.Pointer(), "desktop-files")
+        var icon = self.grid.GetFirstChild()
+        while true {
+            match icon {
+                Some(child): {
+                    const target = sinty.ObjectPointer(child.Pointer(),
+                        "desktop-icon-menu")
+                    if !isNull(target) { sit.PopoverFrom(target, false).Unparent() }
+                    icon = child.GetNextSibling()
+                }
+                None: { break }
+            }
+        }
+        match self.window.GetChild() {
+            Some(root): {
+                const target = sinty.ObjectPointer(root.Pointer(), "desktop-icon-menu")
+                if !isNull(target) { sit.PopoverFrom(target, false).Unparent() }
+            }
+            None: {}
+        }
+        self.window.Destroy()
+    }
+}
+
+fn desktopIconDragMessage(
+    emitter sinty.Emitter, name String, x i32, y i32, dx f64, dy f64
+) void {
+    if dx < 8.0 && dx > -8.0 && dy < 8.0 && dy > -8.0 return
+    const nextX = i32.From((f64.From(x - 24) + dx + 50.0) / 100.0)
+    else { return }
+    const nextY = i32.From((f64.From(y - 24) + dy + 50.0) / 100.0)
+    else { return }
+    if nextX < 0 || nextY < 0 return
+    const data = sinty.VariantTuple3(sinty.VariantText(name),
+        sinty.VariantInt32(24 + nextX * 100),
+        sinty.VariantInt32(24 + nextY * 100))
+    desktopTextEvent(emitter, desktopIconDragCode(), data.Print())
+}
+
+fn desktopIconsMenu(
+    anchor sit.IsWidget, $folder String, $name String, emitter sinty.Emitter
+) void {
+    const popover = sit.NewPopover()
+    const actions = sit.NewBox(.Vertical, 0)
+    if name == "" {
+        addDockMenuButton(actions, emitter, i18n.Tr("Change Background"),
+            "background", desktopIconSortCode())
+        addDockMenuButton(actions, emitter, i18n.Tr("Sort by Name"),
+            "name", desktopIconSortCode())
+        addDockMenuButton(actions, emitter, i18n.Tr("Sort by Type"),
+            "type", desktopIconSortCode())
+        addDockMenuButton(actions, emitter, i18n.Tr("Arrange to Grid"),
+            "grid", desktopIconSortCode())
+        addDockMenuButton(actions, emitter, i18n.Tr("Refresh"),
+            "refresh", desktopIconSortCode())
+    } else {
+        const item = text.Copy(name)
+        const directory = text.Copy(folder)
+        const open = sit.NewButtonWithLabel(i18n.Tr("Open"))
+        discard open.ConnectClicked(fn() void capture($directory, $item) {
+            openDesktopIcon(directory, item)
+        })
+        actions.Append(open)
+        const trash = sit.NewButtonWithLabel(i18n.Tr("Move to Trash"))
+        discard trash.ConnectClicked(fn() void capture($folder, $name) {
+            removeDesktopIcon(folder, name)
+        })
+        actions.Append(trash)
+    }
+    popover.SetChild(actions)
+    popover.SetParent(anchor)
+    const target = popover.Pointer()
+    sinty.SetObjectPointer(anchor.Pointer(), "desktop-icon-menu", target)
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.ConnectPressed(fn(count i32, x f64, y f64) void capture(target) {
+        discard count
+        const left = i32.From(x) else { return }
+        const top = i32.From(y) else { return }
+        const menu = sit.PopoverFrom(target, false)
+        menu.SetPointingTo(.Some(display.Rectangle {
+            X = left Y = top Width = 1 Height = 1
+        }))
+        menu.Popup()
+    })
+    anchor.AddController(click)
+}
+
+fn desktopIconItem(
+    directory String, name String, position desktopIconPosition,
+    emitter sinty.Emitter
+) sit.Box {
+    const item = sit.NewBox(.Vertical, 4)
+    item.AddCssClass("desktop-icon")
+    item.SetSizeRequest(90, 100)
+    item.SetTooltipText(name)
+    const location = directory + "/" + name
+    const file = gio.FileNewForPath(location)
+    item.Append(desktopIconImage(file, name, location))
+    const label = sit.NewLabel(name)
+    label.SetWrap(true)
+    label.SetLines(2)
+    label.SetMaxWidthChars(12)
+    item.Append(label)
+    const doubleClick = sit.NewGestureClick()
+    doubleClick.SetButton(1)
+    const folder = text.Copy(directory)
+    const entry = text.Copy(name)
+    discard doubleClick.ConnectPressed(fn(count i32, x f64, y f64) void
+        capture($folder, $entry) {
+            discard x
+            discard y
+            if count == 2 { openDesktopIcon(folder, entry) }
+        })
+    item.AddController(doubleClick)
+    const drag = sit.NewGestureDrag()
+    const moving = text.Copy(name)
+    const x = position.x
+    const y = position.y
+    discard drag.ConnectDragEnd(fn(dx f64, dy f64) void
+        capture(emitter, $moving, x, y) {
+            desktopIconDragMessage(emitter, moving, x, y, dx, dy)
+        })
+    item.AddController(drag)
+    desktopIconsMenu(item, text.Copy(directory), text.Copy(name), emitter)
+    item
+}
+
+fn StartDesktopIcons(
+    app sit.Application, settings gio.Settings, emitter sinty.Emitter
+) DesktopIcons {
+    const member = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(member.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-desktop-icons")
+    sit.LayerSetLayer(window, .Background)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    styleDesktopWindow(window, "desktop-icons")
+    const grid = sit.NewFixed()
+    grid.SetHexpand(true)
+    grid.SetVexpand(true)
+    const root = sit.NewOverlay()
+    root.SetChild(grid)
+    window.SetChild(root)
+    desktopIconsMenu(root, "", "", emitter)
+    const directory = glib.GetUserSpecialDir(.DirectoryDesktop)
+    if directory != "" {
+        discard sinty.WatchPathOn(window.Pointer(), "desktop-files", directory,
+            true, fn(file String, other String, actionName sinty.FileEvent) void
+            capture(emitter) {
+                discard file
+                discard other
+                discard actionName
+                emitter.Emit(desktopIconsRefreshCode())
+            }
+        )
+    }
+    discard gobject.ConnectNotice(settings.Pointer(), "changed::show-desktop-icons",
+        emitter.Handler(desktopIconsRefreshCode()))
+    var icons = DesktopIcons {
+        window = window grid = grid directory = directory
+        positionsFile = desktopIconPositionsPath()
+        rendered = texts.NewList() ordering = "name"
+    }
+    icons.SetMonitor()
+    icons.Rebuild(settings, readDesktopIconPositions(icons.positionsFile), emitter)
+    icons
+}

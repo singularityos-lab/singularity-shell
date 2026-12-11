@@ -1,0 +1,426 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn tilingUpdateCode() u64 { 26 }
+fn tilingInteractionCode() u64 { 27 }
+fn tilingRecalculateCode() u64 { 28 }
+
+extern c fn trackTilingInteractions(
+    callback extern c fn(*void, u32, u32, i32, i32, i32, i32,
+        i32, i32, u32, i32, *void) void,
+    data *void
+) void as singularity_wayland_set_tiling_interaction_callback
+
+extern c fn desktopTilingInteraction(
+    handle *void, phase u32, kind u32, x i32, y i32, width i32, height i32,
+    cursorX i32, cursorY i32, edges u32, floats i32, data *void
+) void as shell_tiling_interaction {
+    if !activeAppWindows(data) return
+    discard y
+    discard height
+    discard edges
+    const event = windowKey(handle) + " " + format.U32(phase) + " " +
+        format.U32(kind) + " " + format.I32(x) + " " + format.I32(width) + " " +
+        format.I32(cursorX) + " " + format.I32(cursorY) + " " + format.I32(floats)
+    sinty.EmitObjectText(data, "tiling-interaction", event)
+}
+
+fn tilingEligible(windows AppWindows, key String) bool {
+    const id = windows.AppId(key)
+    if id == "" || id == "unknown-wayland-surface" ||
+        text.StartsWith(id, "chrome-") || text.Contains(id, ".flextop.chrome-") {
+        return false
+    }
+    // SAFETY: the caller passes a live window from ActiveWindows.
+    unsafe { return waylandToplevelCanTile(nativeWindowHandle(key)) != 0 }
+}
+
+struct TilingManager {
+    layout ScrollingColumns
+    tiled texts.List
+    floating texts.List
+    focused String
+    dragged String
+    stackTarget String
+    stackRow i32
+    safeMode SafeMode
+    enabled bool
+    scrolling bool
+    pending u32
+    settings gio.Settings
+
+    fn Schedule(&self, runtime sinty.Runtime) void {
+        if !self.safeMode.Allows(.Tiling) return
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.pending = runtime.After(70, tilingRecalculateCode())
+    }
+
+    fn updateMode(&self) void {
+        var enabled = false
+        var scrolling = false
+        if gio.SchemaHasKey(desktopIdentifier(), "tiling-enabled") {
+            enabled = self.settings.GetBoolean("tiling-enabled")
+        }
+        if enabled && gio.SchemaHasKey(desktopIdentifier(), "tiling-layout") {
+            scrolling = self.settings.GetString("tiling-layout") == "scrolling"
+        }
+        if scrolling != self.scrolling {
+            var nativeState u32 = 0
+            if scrolling { nativeState = 1 }
+            // SAFETY: only the desktop thread changes the tiling mode.
+            unsafe { setWaylandScrollingMode(nativeState) }
+        }
+        self.enabled = enabled
+        self.scrolling = scrolling
+    }
+
+    fn release(&self, windows AppWindows, keep texts.List) void {
+        const live = windows.Windows()
+        var retained = texts.NewList()
+        var index = 0
+        while index < self.tiled.Len() {
+            const key = self.tiled.At(index)
+            index += 1
+            if keep.Contains(key) {
+                retained.Append(key + "")
+                continue
+            }
+            if live.Contains(key) {
+                // SAFETY: the key still names a live toplevel.
+                unsafe { markWaylandTiled(nativeWindowHandle(key), 0) }
+            }
+        }
+        self.tiled = $retained
+    }
+
+    fn synchronize(&self, keep texts.List) void {
+        var remove = texts.NewList()
+        var column = 0
+        while column < self.layout.columns.Len() {
+            const entries = col.At(self.layout.columns, column).windows
+            var row = 0
+            while row < entries.Len() {
+                const key = col.TextAt(entries, row)
+                if !keep.Contains(key) { remove.Append(key + "") }
+                row += 1
+            }
+            column += 1
+        }
+        var index = 0
+        while index < remove.Len() {
+            self.layout.Remove(remove.At(index))
+            index += 1
+        }
+        index = 0
+        var position = self.layout.Find(self.focused) + 1
+        if position == 0 { position = self.layout.columns.Len() }
+        while index < keep.Len() {
+            const key = keep.At(index)
+            if self.layout.Find(key) < 0 {
+                self.layout.Insert(key, position, 0)
+                position += 1
+            }
+            index += 1
+        }
+    }
+
+    fn place(&self, skip String, animated bool) void {
+        var column = 0
+        while column < self.layout.columns.Len() {
+            const items = col.At(self.layout.columns, column).windows
+            var row = 0
+            while row < items.Len() {
+                const key = col.TextAt(items, row)
+                const rect = self.layout.Rectangle(column, row, items.Len())
+                row += 1
+                if key == skip continue
+                const handle = nativeWindowHandle(key)
+                // SAFETY: the current layout contains only tracked windows.
+                unsafe {
+                    if !self.tiled.Contains(key) {
+                        markWaylandTiled(handle, 1)
+                        self.tiled.Append(key + "")
+                    }
+                    if animated {
+                        animateWaylandToplevel(handle, rect.X, rect.Y,
+                            rect.Width, rect.Height)
+                    } else {
+                        positionWaylandToplevel(handle, rect.X, rect.Y,
+                            rect.Width, rect.Height)
+                    }
+                }
+            }
+            column += 1
+        }
+    }
+
+    fn referenceWidth(self, windows AppWindows, area display.Rectangle) i32 {
+        discard self
+        match windows.ActiveMonitor() {
+            Some(monitor): monitor.GetGeometry().Width
+            None: area.Width
+        }
+    }
+
+    fn Apply(&self, windows AppWindows) void {
+        self.pending = 0
+        if !self.safeMode.Allows(.Tiling) return
+        self.updateMode()
+        const known = windows.ActiveWindows()
+        var selected = texts.NewList()
+        var index = 0
+        while index < known.Len() {
+            const key = known.At(index)
+            index += 1
+            if !self.enabled || !tilingEligible(windows, key) continue
+            if self.scrolling && (self.floating.Contains(key) ||
+                windows.Fullscreen(key) || windows.Minimized(key)) { continue }
+            selected.Append(key + "")
+        }
+        if !self.scrolling {
+            const empty = texts.NewList()
+            self.release(windows, empty)
+            self.synchronize(empty)
+            self.floating = texts.NewList()
+            self.layout.offset = 0.0
+            if self.enabled { windows.Tile(selected) }
+            return
+        }
+        match layoutBounds(windows) {
+            Some(area): {
+                self.layout.SetWorkarea(area, tilingOutputBounds(area),
+                    self.referenceWidth(windows, area),
+                    tilingSetting(self.settings, "tiling-gap", 8),
+                    tilingSetting(self.settings, "tiling-column-width", 65))
+            }
+            None: { return }
+        }
+        self.release(windows, selected)
+        self.synchronize(selected)
+        self.layout.ClampOffset()
+        if self.dragged != "" && selected.Contains(self.dragged) {
+            self.place(self.dragged, false)
+            return
+        }
+        const wanted = windows.Focused()
+        const column = self.layout.Find(wanted)
+        var animate = false
+        if wanted != self.focused && column >= 0 {
+            self.focused = text.Copy(wanted)
+            self.layout.Reveal(column, tilingWindowBounds(wanted, self.layout.area))
+            animate = tilingAnimate()
+        }
+        self.place("", animate)
+    }
+
+    fn FocusAdjacent(&self, windows AppWindows, direction i32) bool {
+        if !self.scrolling return false
+        const current = self.layout.Find(windows.Focused())
+        const wanted = current + direction
+        if current < 0 || wanted < 0 || wanted >= self.layout.columns.Len() {
+            return false
+        }
+        const key = col.TextAt(col.At(self.layout.columns, wanted).windows, 0)
+        windows.Activate(key)
+        self.focused = text.Copy(key)
+        self.layout.Reveal(wanted, tilingWindowBounds(key, self.layout.area))
+        self.place("", tilingAnimate())
+        true
+    }
+
+    fn ResetDrag(&self) void {
+        self.dragged = ""
+        self.stackTarget = ""
+        self.stackRow = 0
+        // SAFETY: preview commands are serialized on the desktop thread.
+        unsafe { showWaylandDropTarget(0, 0, 0, 0, 0) }
+    }
+
+    fn updateDropTarget(&self, index i32, cursorX i32, cursorY i32) void {
+        self.stackTarget = ""
+        var column = 0
+        while column < self.layout.columns.Len() {
+            if column == index {
+                column += 1
+                continue
+            }
+            const windows = col.At(self.layout.columns, column).windows
+            const first = self.layout.Rectangle(column, 0, windows.Len())
+            const last = self.layout.Rectangle(column, windows.Len() - 1,
+                windows.Len())
+            if cursorX >= first.X && cursorX < first.X + first.Width &&
+                cursorY >= first.Y && cursorY < last.Y + last.Height {
+                var row = 0
+                while row < windows.Len() {
+                    const rect = self.layout.Rectangle(column, row, windows.Len())
+                    if cursorY < rect.Y + rect.Height / 2 { break }
+                    row += 1
+                }
+                self.stackTarget = col.TextAt(windows, 0)
+                self.stackRow = row
+                const target = self.layout.Rectangle(column, row, windows.Len() + 1)
+                // SAFETY: the preview takes values and retains no references.
+                unsafe {
+                    showWaylandDropTarget(target.X, target.Y, target.Width,
+                        target.Height, 1)
+                }
+                return
+            }
+            column += 1
+        }
+        const target = self.layout.Rectangle(index, 0, 1)
+        // SAFETY: the preview takes values and retains no references.
+        unsafe {
+            showWaylandDropTarget(target.X, target.Y, target.Width, target.Height, 1)
+        }
+    }
+
+    fn Drag(&self, windows AppWindows, payload String) void {
+        if !self.scrolling || !self.safeMode.Allows(.Tiling) return
+        const args = texts.Split(payload, 32)
+        if args.Len() != 8 return
+        const key = args.At(0)
+        if !windows.Windows().Contains(key) return
+        const phase = parse.I32(args.At(1)) else { return }
+        const kind = parse.I32(args.At(2)) else { return }
+        const x = parse.I32(args.At(3)) else { return }
+        const width = parse.I32(args.At(4)) else { return }
+        const pointerX = parse.I32(args.At(5)) else { return }
+        const pointerY = parse.I32(args.At(6)) else { return }
+        const floats = args.At(7) != "0"
+        const column = self.layout.Find(key)
+        if column < 0 return
+        if phase == 0 {
+            self.dragged = text.Copy(key)
+            const item = col.At(self.layout.columns, column)
+            if kind == 0 && item.windows.Len() > 1 {
+                self.layout.Remove(key)
+                self.layout.Insert(key, column + 1, item.width)
+            }
+            return
+        }
+        if kind == 1 {
+            self.layout.Resize(column, width)
+            self.layout.offset = f64.From(self.layout.area.X +
+                self.layout.LogicalX(column) - x)
+            self.layout.ClampOffset()
+            if phase == 1 { self.place(key, false) }
+            if phase == 2 {
+                self.ResetDrag()
+                self.place("", false)
+            }
+            return
+        }
+        if phase == 1 {
+            if floats {
+                self.stackTarget = ""
+                // SAFETY: the preview is a compositor-owned indicator.
+                unsafe { showWaylandDropTarget(0, 0, 0, 0, 0) }
+                return
+            }
+            var destination = column
+            var at = 0
+            while at < self.layout.columns.Len() {
+                const rect = self.layout.Rectangle(at, 0, 1)
+                if pointerX > rect.X + rect.Width / 2 { destination = at }
+                at += 1
+            }
+            if destination != column {
+                const moved = self.layout.columns.RemoveAt(column)
+                self.layout.columns.Insert(destination, $moved)
+            }
+            self.updateDropTarget(destination, pointerX, pointerY)
+            self.place(key, false)
+            return
+        }
+        if phase != 2 return
+        const target = text.Copy(self.stackTarget)
+        const row = self.stackRow
+        self.ResetDrag()
+        if floats {
+            self.layout.Remove(key)
+            self.floating.Append(key + "")
+            self.tiled = self.tiled.Without(key)
+            // SAFETY: the toplevel is still live.
+            unsafe { detachWaylandTiled(nativeWindowHandle(key)) }
+        }
+        if !floats && target != "" { self.layout.Stack(key, target, row) }
+        self.layout.ClampOffset()
+        self.place("", tilingAnimate())
+    }
+
+    fn Stop(&self, windows AppWindows) void {
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        if !self.safeMode.Allows(.Tiling) return
+        self.ResetDrag()
+        self.release(windows, texts.NewList())
+        // SAFETY: switching modes leaves compositor tiling state clean.
+        unsafe { setWaylandScrollingMode(0) }
+    }
+}
+
+fn tilingAnimate() bool {
+    if sinty.MotionReduced() return false
+    // SAFETY: queried on the desktop thread.
+    unsafe { return tilingAnimationAvailable() != 0 }
+}
+
+fn tilingSetting(settings gio.Settings, key String, fallback i32) i32 {
+    if !gio.SchemaHasKey(desktopIdentifier(), key) return fallback
+    settings.GetInt(key)
+}
+
+fn StartTilingManager(
+    settings gio.Settings, windows AppWindows, emitter sinty.Emitter
+) TilingManager {
+    const safeMode = DefaultSafeMode()
+    if safeMode.Allows(.Tiling) {
+        const pointer = windows.carrier.Pointer()
+        // SAFETY: the live app tracker guards the callback through shutdown.
+        unsafe { trackTilingInteractions(desktopTilingInteraction, pointer) }
+        windows.OnChange(
+            "tiling-interaction", fn(payload String) void capture(emitter) {
+                const item = gio.NewCancellable()
+                sinty.SetObjectText(item.Pointer(), "tiling-interaction", payload)
+                emitter.EmitWith(tilingInteractionCode(), item)
+            }
+        )
+        const events = [
+            "app-windows-changed", "app-window-state", "app-window-focused",
+            "app-window-output", "app-workspaces-changed"
+        ]
+        for event in events {
+            windows.OnChange(event, fn(key String) void capture(emitter) {
+                discard key
+                emitter.Emit(tilingUpdateCode())
+            })
+        }
+        const keys = ["tiling-enabled", "tiling-layout", "tiling-gap",
+            "tiling-column-width"]
+        for key in keys {
+            if !gio.SchemaHasKey(desktopIdentifier(), key) continue
+            discard gobject.ConnectNotice(
+                settings.Pointer(), "changed::" + key,
+                emitter.Handler(tilingUpdateCode())
+            )
+        }
+    }
+    TilingManager {
+        layout = NewScrollingColumns()
+        tiled = texts.NewList() floating = texts.NewList()
+        focused = "" dragged = "" stackTarget = "" stackRow = 0
+        safeMode = safeMode enabled = false scrolling = false pending = 0
+        settings = gio.SettingsFrom(settings.Pointer(), false)
+    }
+}

@@ -1,0 +1,281 @@
+package shell
+
+import sinty.collections as col
+import sit.glib
+import std.format
+import std.parse
+import std.text
+import texts
+
+extern c fn addCalendarDays(moment *void, days i32) *void as g_date_time_add_days
+
+fn calendarStepDay(moment glib.LocalTime, days i32) Option<glib.LocalTime> {
+    const current = match glib.NewLocalDateTime(moment.Year, moment.Month,
+        moment.Day, 12, 0, 0.0) {
+        Some(found): found
+        None: { return .None }
+    }
+    // SAFETY: the live date is retained until GLib returns the new date.
+    unsafe { return calendarLocalTimeFromFull(addCalendarDays(current.Pointer(), days)) }
+}
+
+struct calendarRepeat {
+    frequency String
+    interval i32
+    count i32
+    until Option<glib.LocalTime>
+    weekdays texts.List
+    dates texts.List
+    months texts.List
+    positions texts.List
+}
+
+fn calendarRepeatUntil(value String) Option<glib.LocalTime> {
+    if text.ByteLen(value) < 8 return .None
+    const year = texts.Slice(value, 0, 4)
+    const month = texts.Slice(value, 4, 6)
+    const day = texts.Slice(value, 6, 8)
+    const date = year + "-" + month + "-" + day
+    if text.ByteLen(value) == 8 return calendarMoment(date + "T23:59:59")
+    if text.ByteLen(value) < 15 return .None
+    const time = texts.Slice(value, 9, 11) + ":" + texts.Slice(value, 11, 13) +
+        ":" + texts.Slice(value, 13, 15)
+    var zone = ""
+    if text.EndsWith(value, "Z") { zone = "Z" }
+    calendarMoment(date + "T" + time + zone)
+}
+
+fn parseCalendarRepeat(raw String) calendarRepeat {
+    var rule = calendarRepeat {
+        frequency = "" interval = 1 count = 0 until = .None
+        weekdays = texts.NewList() dates = texts.NewList()
+        months = texts.NewList() positions = texts.NewList()
+    }
+    var content = texts.Trim(raw)
+    if text.StartsWith(content, "RRULE:") { content = shortcutSuffix(content, 6) }
+    const fields = texts.Split(content, 59)
+    var index = 0
+    while index < fields.Len() {
+        const pair = texts.Split(fields.At(index), 61)
+        index += 1
+        if pair.Len() != 2 continue
+        const value = pair.At(1)
+        match Option.Some((texts.Lower(pair.At(0))) + "") {
+            Some("freq"): { rule.frequency = texts.Lower(value) }
+            Some("interval"): {
+                const interval = signedOf(value)
+                if interval > 0 && interval <= 20000 { rule.interval = interval }
+            }
+            Some("count"): { rule.count = signedOf(value) }
+            Some("until"): { rule.until = calendarRepeatUntil(value) }
+            Some("byday"): { rule.weekdays = texts.Split(texts.Lower(value), 44).Without("") }
+            Some("bymonthday"): { rule.dates = texts.Split(value, 44).Without("") }
+            Some("bymonth"): { rule.months = texts.Split(value, 44).Without("") }
+            Some("bysetpos"): { rule.positions = texts.Split(value, 44).Without("") }
+            _: {}
+        }
+    }
+    rule
+}
+
+fn repeatDayAllowed(
+    rule calendarRepeat, date glib.LocalTime, ordinal bool
+) bool {
+    if rule.months.Len() > 0 && !rule.months.Contains(format.I32(date.Month)) {
+        return false
+    }
+    const days = CalendarDaysInMonth(date.Year, date.Month)
+    if rule.dates.Len() > 0 && !rule.dates.Contains(format.I32(date.Day)) &&
+        !rule.dates.Contains(format.I32(date.Day - days - 1)) { return false }
+    if rule.weekdays.Len() == 0 return true
+    const names = ["mo", "tu", "we", "th", "fr", "sa", "su"]
+    const weekday = usize.From(date.DayOfWeek - 1) else { return false }
+    const code = text.Copy(names[weekday])
+    var index = 0
+    while index < rule.weekdays.Len() {
+        const item = rule.weekdays.At(index)
+        index += 1
+        if item == code return true
+        if !text.EndsWith(item, code) continue
+        if !ordinal return true
+        const position = signedOf(texts.Slice(item, 0, text.ByteLen(item) - 2))
+        if position == (date.Day + 6) / 7 ||
+            position == -((days - date.Day) / 7 + 1) { return true }
+    }
+    false
+}
+
+fn recurrencePeriodStart(rule calendarRepeat, seed glib.LocalTime)
+Option<glib.LocalTime> {
+    const day = match glib.LocalTimeOf(seed.Year, seed.Month, seed.Day,
+        0, 0, 0) {
+        Some(found): found
+        None: { return .None }
+    }
+    match Option.Some((rule.frequency) + "") {
+        Some("weekly"): calendarStepDay(day, 1 - seed.DayOfWeek)
+        Some("monthly"): glib.LocalTimeOf(seed.Year, seed.Month, 1, 0, 0, 0)
+        Some("yearly"): glib.LocalTimeOf(seed.Year, 1, 1, 0, 0, 0)
+        Some("daily"): .Some(day)
+        _: .None
+    }
+}
+
+fn nextRecurrencePeriod(rule calendarRepeat, current glib.LocalTime)
+Option<glib.LocalTime> {
+    if rule.frequency == "yearly" {
+        return glib.LocalTimeOf(current.Year + rule.interval, 1, 1, 0, 0, 0)
+    }
+    if rule.frequency == "monthly" {
+        const count = current.Month - 1 + rule.interval
+        return glib.LocalTimeOf(current.Year + count / 12, count % 12 + 1,
+            1, 0, 0, 0)
+    }
+    if rule.frequency == "weekly" { return calendarStepDay(current, rule.interval * 7) }
+    calendarStepDay(current, rule.interval)
+}
+
+fn addCalendarCandidate(
+    &days texts.List, rule calendarRepeat, seed glib.LocalTime,
+    year i32, month i32, day i32, ordinal bool
+) void {
+    if day < 1 || day > CalendarDaysInMonth(year, month) return
+    const point = match glib.LocalTimeOf(year, month, day, seed.Hour,
+        seed.Minute, seed.Second) {
+        Some(found): found
+        None: { return }
+    }
+    if repeatDayAllowed(rule, point, ordinal) {
+        days.Append(format.I64(point.UnixSeconds))
+    }
+}
+
+fn monthRepeatCandidates(
+    &days texts.List, rule calendarRepeat, seed glib.LocalTime,
+    year i32, month i32
+) void {
+    if rule.weekdays.Len() == 0 && rule.dates.Len() == 0 {
+        addCalendarCandidate(&days, rule, seed, year, month, seed.Day, true)
+        return
+    }
+    var day = 1
+    const end = CalendarDaysInMonth(year, month)
+    while day <= end {
+        addCalendarCandidate(&days, rule, seed, year, month, day, true)
+        day += 1
+    }
+}
+
+fn calendarCandidates(
+    rule calendarRepeat, seed glib.LocalTime, period glib.LocalTime
+) texts.List {
+    var values = texts.NewList()
+    match Option.Some((rule.frequency) + "") {
+        Some("daily"): addCalendarCandidate(&values, rule, seed, period.Year,
+            period.Month, period.Day, false)
+        Some("weekly"): {
+            var n = 0
+            while n < 7 {
+                const day = match calendarStepDay(period, n) {
+                    Some(found): found
+                    None: { break }
+                }
+                n += 1
+                if rule.weekdays.Len() == 0 && day.DayOfWeek != seed.DayOfWeek {
+                    continue
+                }
+                addCalendarCandidate(&values, rule, seed, day.Year,
+                    day.Month, day.Day, false)
+            }
+        }
+        Some("monthly"): monthRepeatCandidates(&values, rule, seed,
+            period.Year, period.Month)
+        Some("yearly"): {
+            if rule.months.Len() == 0 {
+                monthRepeatCandidates(&values, rule, seed, period.Year, seed.Month)
+            }
+            if rule.months.Len() != 0 {
+                var month = 1
+                while month <= 12 {
+                    if rule.months.Contains(format.I32(month)) {
+                        monthRepeatCandidates(&values, rule, seed, period.Year, month)
+                    }
+                    month += 1
+                }
+            }
+        }
+        _: {}
+    }
+    if rule.positions.Len() == 0 return values
+    var limited = texts.NewList()
+    var at = 0
+    while at < values.Len() {
+        if rule.positions.Contains(format.I32(at + 1)) ||
+            rule.positions.Contains(format.I32(at - values.Len())) {
+            limited.Append(values.At(at))
+        }
+        at += 1
+    }
+    limited
+}
+
+fn calendarEventAt(
+    entry CalendarEventItem, start glib.LocalTime, duration i64
+) CalendarEventItem {
+    const end = glib.LocalTimeAt(start.UnixSeconds + duration)
+    var item = entry.Clone()
+    item.Year = start.Year
+    item.Month = start.Month
+    item.Day = start.Day
+    item.StartHour = start.Hour
+    item.StartMinute = start.Minute
+    item.EndHour = end.Hour
+    item.EndMinute = end.Minute
+    item
+}
+
+fn expandCalendarRepeat(
+    &result col.Vec<CalendarEventItem>, entry CalendarEventItem, raw String,
+    skip texts.List, start i64, duration i64, first i64, last i64
+) void {
+    const seed = glib.LocalTimeAt(start)
+    const rule = parseCalendarRepeat(raw)
+    const periodValue = match recurrencePeriodStart(rule, seed) {
+        Some(found): found
+        None: { return }
+    }
+    var period = $periodValue
+    var count = 0
+    var cycles = 0
+    while cycles < 20000 && period.UnixSeconds < last {
+        const candidates = calendarCandidates(rule, seed, period)
+        var at = 0
+        while at < candidates.Len() {
+            const next = signedOfWide(candidates.At(at))
+            at += 1
+            if next < start continue
+            if next >= last || (rule.count > 0 && count >= rule.count) return
+            match rule.until {
+                Some(limit): { if next > limit.UnixSeconds return }
+                None: {}
+            }
+            count += 1
+            if next + duration <= first && next < first continue
+            const point = glib.LocalTimeAt(next)
+            if skip.Contains(glib.FormatLocalTime(point, "%Y%m%dT%H%M")) continue
+            result.Push(calendarEventAt(entry, point, duration))
+        }
+        const advance = match nextRecurrencePeriod(rule, period) {
+            Some(found): found
+            None: { return }
+        }
+        if advance.UnixSeconds <= period.UnixSeconds return
+        period = advance
+        cycles += 1
+    }
+}
+
+fn signedOfWide(value String) i64 {
+    const number = parse.I64(value) else { return 0 }
+    number
+}

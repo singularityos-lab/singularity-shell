@@ -1,57 +1,2110 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.json as sjson
 import sit
+import sit.display as display
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.format as format
+import std.fs
+import std.json as tree
+import std.path
+import std.process
+import std.text
+import std.time
+import texts
 
-// Online Wallpaper Sources browser subpage (OCS / Wallhaven search & results).
+fn wpBrowserPendingText(message String) String {
+    i18n.Tr(message + glib.UnicharToUtf8(8230))
+}
+
+fn wpBrowserCrawlItemCap() i32 { 4000 }
+fn wpBrowserThumbLanes() i32 { 8 }
+fn wpBrowserCardBatchSize() i32 { 150 }
+fn wpBrowserPrefetchMarginPx() f64 { 400.0 }
+fn wpBrowserEvictMarginPx() f64 { 1600.0 }
+fn wpBrowserCacheSchema() i64 { 1 }
+fn wpBrowserCacheTtlSec() i64 { 6 * 3600 }
+fn wpBrowserCachePartialTtlSec() i64 { 30 * 60 }
+fn wpBrowserThumbBudgetBytes() u64 { 200 * 1024 * 1024 }
+fn wpBrowserThumbMaxBytes() u64 { 4 * 1024 * 1024 }
+
+struct wpBrowseCacheEntry implements col.Cloner<wpBrowseCacheEntry> {
+    Item sinty.WallpaperItem
+    Category String
+
+    fn Clone(self) wpBrowseCacheEntry {
+        wpBrowseCacheEntry {
+            Item = self.Item.Clone()
+            Category = text.Copy(self.Category)
+        }
+    }
+}
+
+struct wpBrowseCache {
+    Provider String
+    Created i64
+    Partial bool
+    Entries col.Vec<wpBrowseCacheEntry>
+}
+
+// Online Wallpaper Sources browser subpage (OCS / Bing / stock search).
 struct WallpaperProviderBrowserPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Search query entry row.
+    // Provider selector group.
+    ProviderGroup sinty.PreferencesGroup
+    // Provider selector row.
+    ProviderRow sinty.SelectionRow
+    // Online stock search group.
+    OnlineSearchGroup sinty.PreferencesGroup
+    // Online stock search query row.
+    OnlineSearch sinty.EntryRow
+    // Previous page button for stock search.
+    PreviousPage sit.Button
+    // Next page button for stock search.
+    NextPage sit.Button
+    // Client-side filter entry row.
     SearchRow sinty.EntryRow
-    // Dynamic list of wallpaper providers.
-    ProvidersBox sit.Box
-    // Grid of remote wallpaper thumbnail results.
-    ResultsGrid sit.FlowBox
+    // Refresh button bypassing browse cache.
+    RefreshButton sit.Button
+    // Category selector row.
+    CategoryRow sinty.SelectionRow
+    // Busy spinner for loads and imports.
+    Spinner sit.Spinner
+    // Status message label.
+    Status sit.Label
+    // Grid of remote wallpaper thumbnail cards.
+    Grid sit.FlowBox
+
+    fn rootPtr(self) *void {
+        self.Page.Root.Pointer()
+    }
+
+    // Registers a handler called when a wallpaper pack is imported.
+    fn OnImported(self, $handler fn() void) void {
+        sinty.OnObjectEvent(self.rootPtr(), "wp-imported", $handler)
+    }
+
+    // Selects a wallpaper provider by id and loads its choices or search.
+    fn SelectProvider(self, providerId String) void {
+        wpSelectProvider(self, providerId)
+    }
+
+    // Re-runs the active browse view (stock search or selected category).
+    fn BrowseAll(self) void {
+        wpBrowseAll(self)
+    }
+
+    // Applies the free-text filter to loaded cards.
+    fn FilterCards(self) void {
+        wpFilterCards(self)
+    }
 }
 
-// Constructs the WallpaperProviderBrowserPage wired to search callback.
+fn wpInt(root *void, key String, fallback i32) i32 {
+    match i32.From(sinty.ObjectNumber(root, key, f64.From(fallback))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            fallback
+        }
+    }
+}
+
+fn wpSetInt(root *void, key String, value i32) void {
+    sinty.SetObjectNumber(root, key, f64.From(value))
+}
+
+fn wpFlag(root *void, key String) bool {
+    sinty.ObjectText(root, key) == "1"
+}
+
+fn wpSetFlag(root *void, key String, value bool) void {
+    sinty.SetObjectText(root, key, if value { "1" } else { "" })
+}
+
+fn wpIdxKey(prefix String, index i32) String {
+    prefix + format.I32(index)
+}
+
+fn wpInitState(root *void) void {
+    wpSetInt(root, "wp-gen", 0)
+    wpSetInt(root, "wp-photo-page", 1)
+    wpSetInt(root, "wp-photo-pages", 1)
+    wpSetInt(root, "wp-card-count", 0)
+    wpSetInt(root, "wp-cat-count", 0)
+    wpSetFlag(root, "wp-loading", false)
+    wpSetFlag(root, "wp-refresh", false)
+    wpSetFlag(root, "wp-updating", false)
+    wpSetFlag(root, "wp-mapped", false)
+    sinty.SetObjectText(root, "wp-active-cat", "")
+    sinty.SetObjectText(root, "wp-active-imp", "")
+    const cancel = gio.NewCancellable()
+    sinty.SetObjectPointer(root, "wp-cancel", gobject.Ref(cancel.Pointer()))
+}
+
+fn wpStoreItem(holder *void, item sinty.WallpaperItem) void {
+    sinty.SetObjectText(holder, "it-owner", item.OwnerId)
+    sinty.SetObjectText(holder, "it-prov", item.ProviderId)
+    sinty.SetObjectText(holder, "it-id", item.Id)
+    sinty.SetObjectText(holder, "it-name", item.Name)
+    sinty.SetObjectText(holder, "it-author", item.Author)
+    sinty.SetObjectText(holder, "it-license", item.License)
+    sinty.SetObjectText(holder, "it-preview", item.Preview)
+    sinty.SetObjectText(holder, "it-full", item.FullResUrl)
+    sinty.SetObjectText(holder, "it-attr", item.Attribution)
+    sinty.SetObjectText(holder, "it-page", item.PageUrl)
+    sinty.SetObjectText(holder, "it-creator", item.CreatorUrl)
+    sinty.SetObjectText(holder, "it-licurl", item.LicenseUrl)
+    wpSetInt(holder, "it-w", item.Width)
+    wpSetInt(holder, "it-h", item.Height)
+    sinty.SetObjectText(holder, "it-thumb", item.ThumbnailPath)
+    sinty.SetObjectText(holder, "it-local", item.LocalPath)
+    wpSetFlag(holder, "it-pinned", item.Pinned)
+    sinty.SetObjectText(holder, "it-market", item.Market)
+    sinty.SetObjectText(holder, "it-date", item.ArchiveDate)
+    sinty.SetObjectText(holder, "it-bing", item.BingImageId)
+    sinty.SetObjectText(holder, "it-tags", texts.Join(item.Tags, "\n"))
+}
+
+fn wpLoadItem(holder *void) sinty.WallpaperItem {
+    var item = sinty.NewWallpaperItem()
+    item.OwnerId = sinty.ObjectText(holder, "it-owner")
+    item.ProviderId = sinty.ObjectText(holder, "it-prov")
+    item.Id = sinty.ObjectText(holder, "it-id")
+    item.Name = sinty.ObjectText(holder, "it-name")
+    item.Author = sinty.ObjectText(holder, "it-author")
+    item.License = sinty.ObjectText(holder, "it-license")
+    item.Preview = sinty.ObjectText(holder, "it-preview")
+    item.FullResUrl = sinty.ObjectText(holder, "it-full")
+    item.Attribution = sinty.ObjectText(holder, "it-attr")
+    item.PageUrl = sinty.ObjectText(holder, "it-page")
+    item.CreatorUrl = sinty.ObjectText(holder, "it-creator")
+    item.LicenseUrl = sinty.ObjectText(holder, "it-licurl")
+    item.Width = wpInt(holder, "it-w", 0)
+    item.Height = wpInt(holder, "it-h", 0)
+    item.ThumbnailPath = sinty.ObjectText(holder, "it-thumb")
+    item.LocalPath = sinty.ObjectText(holder, "it-local")
+    item.Pinned = wpFlag(holder, "it-pinned")
+    item.Market = sinty.ObjectText(holder, "it-market")
+    item.ArchiveDate = sinty.ObjectText(holder, "it-date")
+    item.BingImageId = sinty.ObjectText(holder, "it-bing")
+    const rawTags = sinty.ObjectText(holder, "it-tags")
+    if rawTags != "" {
+        const parts = texts.Split(rawTags, 10)
+        var i = 0
+        while i < parts.Len() {
+            const tag = parts.At(i)
+            i += 1
+            if tag != "" { item.Tags.Append($tag) }
+        }
+    }
+    item
+}
+
+fn wpStoreWidgets(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    sinty.SetObjectPointer(root, "wp-prov-grp", page.ProviderGroup.Root.Pointer())
+    sinty.SetObjectPointer(root, "wp-prov-row", page.ProviderRow.Row().Pointer())
+    sinty.SetObjectPointer(
+        root,
+        "wp-online-grp",
+        page.OnlineSearchGroup.Root.Pointer()
+    )
+    sinty.SetObjectPointer(root, "wp-online-row", page.OnlineSearch.Row.Pointer())
+    sinty.SetObjectPointer(root, "wp-prev-btn", page.PreviousPage.Pointer())
+    sinty.SetObjectPointer(root, "wp-next-btn", page.NextPage.Pointer())
+    sinty.SetObjectPointer(root, "wp-search-row", page.SearchRow.Row.Pointer())
+    sinty.SetObjectPointer(root, "wp-refresh-btn", page.RefreshButton.Pointer())
+    sinty.SetObjectPointer(root, "wp-cat-row", page.CategoryRow.Row().Pointer())
+    sinty.SetObjectPointer(root, "wp-spinner", page.Spinner.Pointer())
+    sinty.SetObjectPointer(root, "wp-status", page.Status.Pointer())
+    sinty.SetObjectPointer(root, "wp-grid", page.Grid.Pointer())
+}
+
+fn wpPageFromRoot(root *void) WallpaperProviderBrowserPage {
+    const page = SettingsPageFrom(root)
+    WallpaperProviderBrowserPage {
+        Page = page
+        ProviderGroup = sinty.PreferencesGroupFrom(
+            sinty.ObjectPointer(root, "wp-prov-grp")
+        )
+        ProviderRow = sinty.SelectionRowFrom(
+            sinty.ObjectPointer(root, "wp-prov-row")
+        )
+        OnlineSearchGroup = sinty.PreferencesGroupFrom(
+            sinty.ObjectPointer(root, "wp-online-grp")
+        )
+        OnlineSearch = sinty.EntryRowFrom(
+            sinty.ObjectPointer(root, "wp-online-row")
+        )
+        PreviousPage = sit.ButtonFrom(
+            sinty.ObjectPointer(root, "wp-prev-btn"),
+            false
+        )
+        NextPage = sit.ButtonFrom(
+            sinty.ObjectPointer(root, "wp-next-btn"),
+            false
+        )
+        SearchRow = sinty.EntryRowFrom(
+            sinty.ObjectPointer(root, "wp-search-row")
+        )
+        RefreshButton = sit.ButtonFrom(
+            sinty.ObjectPointer(root, "wp-refresh-btn"),
+            false
+        )
+        CategoryRow = sinty.SelectionRowFrom(
+            sinty.ObjectPointer(root, "wp-cat-row")
+        )
+        Spinner = sit.SpinnerFrom(
+            sinty.ObjectPointer(root, "wp-spinner"),
+            false
+        )
+        Status = sit.LabelFrom(sinty.ObjectPointer(root, "wp-status"), false)
+        Grid = sit.FlowBoxFrom(sinty.ObjectPointer(root, "wp-grid"), false)
+    }
+}
+
+// Constructs the Wallpaper Sources page inside the current settings stack.
 fn NewWallpaperProviderBrowserPage(
-    $onBack fn() void,
-    $onSearch fn() void
+    stack sit.Stack
 ) WallpaperProviderBrowserPage {
-    const page = NewSettingsPage(i18n.Tr("Wallpaper Sources"), $onBack)
+    const stackPtr = stack.Pointer()
+    const page = NewSettingsPage(
+        i18n.Tr("Wallpaper Sources"),
+        fn() void capture(stackPtr) {
+            sit.StackFrom(stackPtr, false).SetVisibleChildName("desktop")
+        }
+    )
 
-    const prov = sinty.NewPreferencesGroup(i18n.Tr("Providers"))
-    const provBox = sit.NewBox(.Vertical, 4)
-    prov.AddRow(provBox)
-    page.AddGroup(prov)
+    const providerGroup = sinty.NewPreferencesGroup("")
+    const emptyOpts = col.NewVec<sinty.AppSettingOption>()
+    const providerRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Wallpaper source"),
+        emptyOpts,
+        ""
+    )
+    providerGroup.AddRow(providerRow.Row())
+    page.AddGroup(providerGroup)
 
-    const searchGroup = sinty.NewPreferencesGroup(i18n.Tr("Search"))
-    const searchRow = sinty.NewEntryRow(i18n.Tr("Search wallpapers"), "")
-    const goBtn = sit.NewButtonWithLabel(i18n.Tr("Search"))
-    goBtn.SetValign(.Center)
-    discard goBtn.ConnectClicked(fn() void capture($onSearch) {
-        onSearch()
-    })
-    searchRow.AddSuffix(goBtn)
+    const onlineSearchGroup = sinty.NewPreferencesGroup("")
+    const onlineSearch = sinty.NewEntryRow(
+        i18n.Tr("Search wallpapers"),
+        "nature"
+    )
+    const onlineApply = sit.NewButtonFromIconName("object-select-symbolic")
+    onlineApply.SetTooltipText(i18n.Tr("Search"))
+    onlineApply.SetValign(.Center)
+    onlineApply.AddCssClass("flat")
+    onlineSearch.AddSuffix(onlineApply)
+    onlineSearchGroup.AddRow(onlineSearch.Row)
+
+    const pagination = sinty.NewActionRow(i18n.Tr("Search results"), "")
+    const prevPage = sit.NewButtonWithLabel(i18n.Tr("Previous"))
+    const nextPage = sit.NewButtonWithLabel(i18n.Tr("Next"))
+    prevPage.SetValign(.Center)
+    nextPage.SetValign(.Center)
+    pagination.AddSuffix(prevPage)
+    pagination.AddSuffix(nextPage)
+    onlineSearchGroup.AddRow(pagination.Row)
+    page.AddGroup(onlineSearchGroup)
+
+    const searchGroup = sinty.NewPreferencesGroup("")
+    const searchRow = sinty.NewEntryRow(
+        i18n.Tr("Filter loaded wallpapers"),
+        ""
+    )
+    const refreshBtn = sit.NewButtonFromIconName("view-refresh-symbolic")
+    refreshBtn.SetTooltipText(i18n.Tr("Refresh now (ignore cached results)"))
+    refreshBtn.SetValign(.Center)
+    searchRow.AddSuffix(refreshBtn)
     searchGroup.AddRow(searchRow.Row)
     page.AddGroup(searchGroup)
 
-    const grid = sit.NewFlowBox()
-    grid.SetSelectionMode(.None)
-    grid.SetHomogeneous(true)
-    grid.SetMinChildrenPerLine(2)
-    grid.SetMaxChildrenPerLine(3)
-    grid.SetColumnSpacing(10)
-    grid.SetRowSpacing(10)
-    page.AddWidget(sit.WidgetFrom(grid.Pointer(), false))
+    const categoryGroup = sinty.NewPreferencesGroup("")
+    const categoryRow = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Category"),
+        col.NewVec<sinty.AppSettingOption>(),
+        ""
+    )
+    categoryGroup.AddRow(categoryRow.Row())
+    page.AddGroup(categoryGroup)
 
-    WallpaperProviderBrowserPage {
+    const resultsGroup = sinty.NewPreferencesGroup("")
+    const progressRow = sit.NewListBoxRow()
+    progressRow.SetActivatable(false)
+    const progress = sit.NewBox(.Horizontal, 8)
+    progress.SetMarginStart(8)
+    progress.SetMarginEnd(8)
+    progress.SetMarginTop(6)
+    progress.SetMarginBottom(6)
+    const spinner = sit.NewSpinner()
+    spinner.SetValign(.Center)
+    progress.Append(spinner)
+    const status = sit.NewLabel("")
+    status.SetWrap(true)
+    status.SetXalign(0.0)
+    status.SetHexpand(true)
+    progress.Append(status)
+    progressRow.SetChild(progress)
+    resultsGroup.AddRow(progressRow)
+
+    const grid = sit.NewFlowBox()
+    grid.AddCssClass("wallpaper-gallery")
+    grid.SetValign(.Start)
+    grid.SetHalign(.Fill)
+    grid.SetHexpand(true)
+    grid.SetMaxChildrenPerLine(2)
+    grid.SetMinChildrenPerLine(2)
+    grid.SetSelectionMode(.None)
+    grid.SetColumnSpacing(14)
+    grid.SetRowSpacing(14)
+    grid.SetMarginTop(10)
+    grid.SetMarginBottom(10)
+    grid.SetMarginStart(10)
+    grid.SetMarginEnd(10)
+    const gridRow = sit.NewListBoxRow()
+    gridRow.SetActivatable(false)
+    gridRow.SetChild(grid)
+    resultsGroup.AddRow(gridRow)
+    page.AddGroup(resultsGroup)
+
+    const root = page.Root.Pointer()
+    wpInitState(root)
+
+    grid.SetFilterFunc(fn(child sit.FlowBoxChild) bool capture(root) {
+        wpFilterGridChild(root, child)
+    })
+    discard page.Scroller.GetVadjustment().ConnectValueChanged(
+        fn() void capture(root) {
+            wpQueueViewportThumbnails(wpPageFromRoot(root))
+        }
+    )
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        if !wpFlag(root, "wp-mapped") {
+            wpSetFlag(root, "wp-mapped", true)
+            return
+        }
+        wpBrowseAll(wpPageFromRoot(root))
+    })
+    discard onlineApply.ConnectClicked(fn() void capture(root) {
+        wpStartStockSearch(root)
+    })
+    onlineSearch.OnEntryActivated(fn() void capture(root) {
+        wpStartStockSearch(root)
+    })
+    discard prevPage.ConnectClicked(fn() void capture(root) {
+        const curPage = wpInt(root, "wp-photo-page", 1)
+        if curPage > 1 { wpSetInt(root, "wp-photo-page", curPage - 1) }
+        wpBrowseAll(wpPageFromRoot(root))
+    })
+    discard nextPage.ConnectClicked(fn() void capture(root) {
+        const curPage = wpInt(root, "wp-photo-page", 1)
+        wpSetInt(root, "wp-photo-page", curPage + 1)
+        wpBrowseAll(wpPageFromRoot(root))
+    })
+    searchRow.OnChanged(fn() void capture(root) {
+        if wpFlag(root, "wp-updating") return
+        wpFilterCards(wpPageFromRoot(root))
+    })
+    discard refreshBtn.ConnectClicked(fn() void capture(root) {
+        wpSetFlag(root, "wp-refresh", true)
+        wpBrowseAll(wpPageFromRoot(root))
+    })
+    providerRow.OnSelected(fn(id String) void capture(root) {
+        if wpFlag(root, "wp-updating") return
+        wpSelectProvider(wpPageFromRoot(root), id)
+    })
+    categoryRow.OnSelected(fn(id String) void capture(root) {
+        if wpFlag(root, "wp-updating") return
+        wpOnCategorySelected(wpPageFromRoot(root), id)
+    })
+
+    const browser = WallpaperProviderBrowserPage {
         Page = page
+        ProviderGroup = providerGroup
+        ProviderRow = providerRow
+        OnlineSearchGroup = onlineSearchGroup
+        OnlineSearch = onlineSearch
+        PreviousPage = prevPage
+        NextPage = nextPage
         SearchRow = searchRow
-        ProvidersBox = provBox
-        ResultsGrid = grid
+        RefreshButton = refreshBtn
+        CategoryRow = categoryRow
+        Spinner = spinner
+        Status = status
+        Grid = grid
     }
+    wpStoreWidgets(browser)
+    wpInitialize(browser)
+    browser
+}
+
+fn wpStartStockSearch(root *void) void {
+    wpSetInt(root, "wp-photo-page", 1)
+    wpBrowseAll(wpPageFromRoot(root))
+}
+
+fn wpNextRequest(root *void) i32 {
+    const gen = wpInt(root, "wp-gen", 0) + 1
+    wpSetInt(root, "wp-gen", gen)
+    const prevPtr = sinty.ObjectPointer(root, "wp-cancel")
+    if !isNull(prevPtr) {
+        gio.CancellableFrom(prevPtr, false).Cancel()
+        gobject.Unref(prevPtr)
+    }
+    const cancel = gio.NewCancellable()
+    sinty.SetObjectPointer(root, "wp-cancel", gobject.Ref(cancel.Pointer()))
+    gen
+}
+
+fn wpCancelPtr(root *void) *void {
+    sinty.ObjectPointer(root, "wp-cancel")
+}
+
+fn wpIsCurrent(root *void, gen i32, cancelPtr *void) bool {
+    if wpIsCancelledPtr(cancelPtr) return false
+    wpInt(root, "wp-gen", 0) == gen
+}
+
+fn wpIsCancelledPtr(cancelPtr *void) bool {
+    if isNull(cancelPtr) return false
+    // SAFETY: cancelPtr is a live GCancellable pointer.
+    unsafe {
+        return desktopCancellableState(cancelPtr) != 0
+    }
+}
+
+fn wpResetCards(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const count = wpInt(root, "wp-card-count", 0)
+    var i = 0
+    while i < count {
+        sinty.ForgetObjectData(root, wpIdxKey("wp-card-", i))
+        sinty.ForgetObjectData(root, wpIdxKey("wp-card-btn-", i))
+        sinty.ForgetObjectData(root, wpIdxKey("wp-card-match-", i))
+        sinty.ForgetObjectData(root, wpIdxKey("wp-req-", i))
+        sinty.ForgetObjectData(root, wpIdxKey("wp-pend-", i))
+        i += 1
+    }
+    wpSetInt(root, "wp-card-count", 0)
+    wpClearGrid(page.Grid)
+}
+
+fn wpClearGrid(grid sit.FlowBox) void {
+    var more = true
+    while more {
+        match grid.GetFirstChild() {
+            Some(child): grid.Remove(child)
+            None: {
+                more = false
+            }
+        }
+    }
+}
+
+fn wpUpdateControls(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const importing = sinty.ObjectText(root, "wp-active-imp") != ""
+    const busy = wpFlag(root, "wp-loading")
+    const count = wpInt(root, "wp-card-count", 0)
+    const photoPage = wpInt(root, "wp-photo-page", 1)
+    const photoPageCount = wpInt(root, "wp-photo-pages", 1)
+
+    page.SearchRow.Row.SetSensitive(!importing)
+    page.RefreshButton.SetSensitive(!importing && !busy)
+    var i = 0
+    while i < count {
+        const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+        const btnPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-btn-", i))
+        if !isNull(cardPtr) && !isNull(btnPtr) {
+            const item = wpLoadItem(cardPtr)
+            const imported = wpFlag(root, "wp-imp-" + item.Key())
+            sit.ButtonFrom(btnPtr, false).SetSensitive(!importing && !imported)
+        }
+        i += 1
+    }
+    page.CategoryRow.Row().SetSensitive(!busy)
+    page.PreviousPage.SetSensitive(!busy && !importing && photoPage > 1)
+    page.NextPage.SetSensitive(
+        !busy && !importing && photoPage < photoPageCount
+    )
+    page.OnlineSearch.Row.SetSensitive(!importing && !busy)
+    if busy || importing {
+        page.Spinner.Start()
+    } else {
+        page.Spinner.Stop()
+    }
+}
+
+fn wpInitialize(page WallpaperProviderBrowserPage) void {
+    const list = sinty.WallpaperProviderRegistryDefault().List()
+    var firstProvider = ""
+    var i = 0
+    while i < list.Len() {
+        const provider = col.At(list, i)
+        i += 1
+        if provider.Id() == "singularity" continue
+        firstProvider = provider.Id()
+        break
+    }
+    wpRebuildProviderRow(page, firstProvider)
+    if firstProvider != "" {
+        wpSelectProvider(page, firstProvider)
+    } else {
+        page.Status.SetText(
+            i18n.Tr(
+                "Enable a wallpaper source plugin to browse additional wallpapers."
+            )
+        )
+    }
+}
+
+fn wpSetChoices(
+    row sinty.SelectionRow,
+    options col.Vec<sinty.AppSettingOption>,
+    current String
+) void {
+    var items = col.NewVec<sinty.SelectionItem>()
+    var i = 0
+    while i < options.Len() {
+        const opt = col.At(options, i)
+        items.Push(sinty.SelectionItem {
+            Id = text.Copy(opt.Id)
+            Label = text.Copy(opt.Label)
+            Subtitle = text.Copy(opt.Subtitle)
+            Icon = .None
+        })
+        i += 1
+    }
+    row.SetDetailedItems(items)
+    row.SetCurrentValue(current)
+}
+
+fn wpRebuildProviderRow(
+    page WallpaperProviderBrowserPage,
+    current String
+) void {
+    const root = page.rootPtr()
+    const list = sinty.WallpaperProviderRegistryDefault().List()
+    var options = col.NewVec<sinty.AppSettingOption>()
+    var i = 0
+    while i < list.Len() {
+        const provider = col.At(list, i)
+        i += 1
+        if provider.Id() == "singularity" continue
+        options.Push(sinty.AppSettingOption {
+            Id = text.Copy(provider.Id())
+            Label = i18n.Tr(provider.DisplayName())
+            Subtitle = ""
+        })
+    }
+    wpSetFlag(root, "wp-updating", true)
+    wpSetChoices(page.ProviderRow, options, current)
+    wpSetFlag(root, "wp-updating", false)
+}
+
+fn wpStoreCategories(
+    root *void,
+    categories col.Vec<sinty.WallpaperProviderChoice>
+) void {
+    const prev = wpInt(root, "wp-cat-count", 0)
+    var j = 0
+    while j < prev {
+        sinty.ForgetObjectData(root, wpIdxKey("wp-cat-id-", j))
+        sinty.ForgetObjectData(root, wpIdxKey("wp-cat-name-", j))
+        j += 1
+    }
+    wpSetInt(root, "wp-cat-count", categories.Len())
+    var i = 0
+    while i < categories.Len() {
+        const c = col.At(categories, i)
+        sinty.SetObjectText(root, wpIdxKey("wp-cat-id-", i), c.Id)
+        sinty.SetObjectText(root, wpIdxKey("wp-cat-name-", i), c.Name)
+        i += 1
+    }
+}
+
+fn wpRebuildCategoryRow(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const catCount = wpInt(root, "wp-cat-count", 0)
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(sinty.AppSettingOption {
+        Id = ""
+        Label = wpBrowserPendingText("Select a category")
+        Subtitle = ""
+    })
+    var i = 0
+    while i < catCount {
+        options.Push(sinty.AppSettingOption {
+            Id = sinty.ObjectText(root, wpIdxKey("wp-cat-id-", i))
+            Label = sinty.ObjectText(root, wpIdxKey("wp-cat-name-", i))
+            Subtitle = ""
+        })
+        i += 1
+    }
+    page.CategoryRow.Row().SetVisible(catCount > 1)
+    const wasUpdating = wpFlag(root, "wp-updating")
+    wpSetFlag(root, "wp-updating", true)
+    wpSetChoices(
+        page.CategoryRow,
+        options,
+        sinty.ObjectText(root, "wp-active-cat")
+    )
+    wpSetFlag(root, "wp-updating", wasUpdating)
+}
+
+fn wpSelectProvider(
+    page WallpaperProviderBrowserPage,
+    providerId String
+) void {
+    if providerId == "" return
+    const root = page.rootPtr()
+    wpSetFlag(root, "wp-refresh", false)
+    sinty.SetObjectText(root, "wp-active-cat", "")
+    const provider = match sinty.WallpaperProviderRegistryDefault().Lookup(
+        providerId
+    ) {
+        Some(found): found
+        None: { return }
+    }
+    const photos = provider.SupportsSearch()
+    page.OnlineSearchGroup.Root.SetVisible(photos)
+    page.CategoryRow.Row().SetVisible(!photos)
+    if photos {
+        wpSetInt(root, "wp-photo-page", 1)
+        wpStoreCategories(root, col.NewVec<sinty.WallpaperProviderChoice>())
+        wpBrowseAll(page)
+        return
+    }
+    wpSelectProviderChoices(page, provider)
+}
+
+fn wpSelectProviderChoices(
+    page WallpaperProviderBrowserPage,
+    provider sinty.WallpaperProvider
+) void {
+    const root = page.rootPtr()
+    const gen = wpNextRequest(root)
+    const cancelPtr = wpCancelPtr(root)
+    wpSetFlag(root, "wp-loading", true)
+    const displayName = text.Copy(provider.DisplayName())
+    const providerId = text.Copy(provider.Id())
+    page.Status.SetText(i18n.Fill1(wpBrowserPendingText("Loading %s choices"), displayName))
+    wpUpdateControls(page)
+    provider.Choices(
+        "",
+        .Some(gio.CancellableFrom(cancelPtr, false)),
+        fn(outcome Result<col.Vec<sinty.WallpaperProviderChoice>, String>) void
+        capture(root, gen, cancelPtr, $displayName, $providerId) {
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            const browser = wpPageFromRoot(root)
+            match outcome {
+                Ok(loaded): {
+                    wpRebuildProviderRow(browser, providerId)
+                    wpStoreCategories(root, loaded)
+                    sinty.SetObjectText(root, "wp-active-cat", "")
+                    wpResetCards(browser)
+                    wpSetFlag(root, "wp-loading", false)
+                    wpRebuildCategoryRow(browser)
+                    wpUpdateControls(browser)
+                    const catCount = wpInt(root, "wp-cat-count", 0)
+                    if !browser.CategoryRow.Row().GetVisible() &&
+                        catCount == 1 {
+                        const onlyId = sinty.ObjectText(root, "wp-cat-id-0")
+                        sinty.SetObjectText(root, "wp-active-cat", onlyId)
+                        wpBrowseCategory(browser, onlyId)
+                    } else {
+                        browser.Status.SetText(
+                            i18n.Tr("Select a category to browse.")
+                        )
+                    }
+                }
+                Err(problem): {
+                    wpSetFlag(root, "wp-loading", false)
+                    browser.Status.SetText(
+                        i18n.Fill2(
+                            i18n.Tr("Could not load %s choices: %s"),
+                            displayName,
+                            problem
+                        )
+                    )
+                    wpUpdateControls(browser)
+                }
+            }
+        }
+    )
+}
+
+fn wpOnCategorySelected(page WallpaperProviderBrowserPage, id String) void {
+    const root = page.rootPtr()
+    sinty.SetObjectText(root, "wp-active-cat", id)
+    if id == "" {
+        discard wpNextRequest(root)
+        wpResetCards(page)
+        wpSetFlag(root, "wp-loading", false)
+        page.Status.SetText(i18n.Tr("Select a category to browse."))
+        wpUpdateControls(page)
+        return
+    }
+    wpBrowseCategory(page, id)
+}
+
+fn wpBrowseAll(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const currentId = page.ProviderRow.CurrentValue()
+    match sinty.WallpaperProviderRegistryDefault().Lookup(currentId) {
+        Some(provider): {
+            if provider.SupportsSearch() {
+                wpBrowseStock(page, provider)
+                return
+            }
+        }
+        None: {}
+    }
+    if currentId == "" {
+        wpSetFlag(root, "wp-loading", false)
+        page.Status.SetText(i18n.Tr("No usable wallpaper providers."))
+        wpUpdateControls(page)
+        return
+    }
+    const activeCat = sinty.ObjectText(root, "wp-active-cat")
+    if activeCat == "" return
+    wpBrowseCategory(page, activeCat)
+}
+
+fn wpBrowseStock(
+    page WallpaperProviderBrowserPage,
+    provider sinty.WallpaperProvider
+) void {
+    const root = page.rootPtr()
+    const gen = wpNextRequest(root)
+    const cancelPtr = wpCancelPtr(root)
+    wpSetFlag(root, "wp-loading", true)
+    wpResetCards(page)
+    const refreshNow = wpFlag(root, "wp-refresh")
+    wpSetFlag(root, "wp-refresh", false)
+    wpSetInt(root, "wp-photo-pages", 1)
+    const reqPage = wpInt(root, "wp-photo-page", 1)
+
+    page.Status.SetText(wpBrowserPendingText("Searching Stock Photos"))
+    wpUpdateControls(page)
+    const displayName = text.Copy(provider.DisplayName())
+    const query = page.OnlineSearch.Entry.GetText()
+    provider.Browse(
+        "",
+        query,
+        reqPage,
+        refreshNow,
+        .Some(gio.CancellableFrom(cancelPtr, false)),
+        fn(outcome Result<sinty.WallpaperProviderResult, String>) void
+        capture(root, gen, cancelPtr, $displayName, reqPage) {
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            const browser = wpPageFromRoot(root)
+            var resultStatus = ""
+            match outcome {
+                Ok(res): {
+                    wpSetInt(root, "wp-photo-pages", res.PageCount)
+                    var i = 0
+                    while i < res.Items.Len() {
+                        wpAddCard(browser, col.At(res.Items, i))
+                        i += 1
+                    }
+                    const cardCount = wpInt(root, "wp-card-count", 0)
+                    resultStatus = if res.Stale {
+                        i18n.Fill1(
+                            i18n.Tr(
+                                "Showing cached %s results; refresh failed."
+                            ),
+                            displayName
+                        )
+                    } else {
+                        var vals = texts.NewList()
+                        vals.Append(text.Copy(displayName))
+                        vals.Append(format.I32(reqPage))
+                        vals.Append(format.I32(res.PageCount))
+                        vals.Append(format.I32(cardCount))
+                        i18n.Fill(
+                            i18n.Tr("%s · page %d of %d · %d images"),
+                            vals
+                        )
+                    }
+                }
+                Err(problem): {
+                    resultStatus = i18n.Fill2(
+                        i18n.Tr("%s search failed: %s"),
+                        displayName,
+                        problem
+                    )
+                }
+            }
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            wpSetFlag(root, "wp-loading", false)
+            wpFilterCards(browser)
+            browser.Status.SetText(resultStatus)
+            wpQueueViewportThumbnails(browser)
+            wpUpdateControls(browser)
+        }
+    )
+}
+
+fn wpBrowseCategory(
+    page WallpaperProviderBrowserPage,
+    category String
+) void {
+    const root = page.rootPtr()
+    const gen = wpNextRequest(root)
+    const cancelPtr = wpCancelPtr(root)
+    const providerId = page.ProviderRow.CurrentValue()
+    if providerId == "" {
+        wpSetFlag(root, "wp-loading", false)
+        page.Status.SetText(i18n.Tr("No usable wallpaper providers."))
+        wpUpdateControls(page)
+        return
+    }
+    const backend = match sinty.WallpaperProviderRegistryDefault().Lookup(
+        providerId
+    ) {
+        Some(found): found
+        None: {
+            wpSetFlag(root, "wp-loading", false)
+            page.Status.SetText(i18n.Tr("No usable wallpaper providers."))
+            wpUpdateControls(page)
+            return
+        }
+    }
+    wpResetCards(page)
+    var categoryName = text.Copy(category)
+    const catCount = wpInt(root, "wp-cat-count", 0)
+    var ci = 0
+    while ci < catCount {
+        if sinty.ObjectText(root, wpIdxKey("wp-cat-id-", ci)) == category {
+            categoryName = sinty.ObjectText(root, wpIdxKey("wp-cat-name-", ci))
+            break
+        }
+        ci += 1
+    }
+    const refreshNow = wpFlag(root, "wp-refresh")
+
+    if !refreshNow {
+        const at = wpCacheNow()
+        match wpCacheLoadRaw(providerId, category) {
+            Some(cached): {
+                if cached.Entries.Len() > 0 {
+                    const isFresh = wpCacheFresh(cached, at)
+                    const ageLabel = wpCacheAgeText(wpCacheAge(cached, at))
+                    const wpBrowseCache {
+                        Provider as unusedProv
+                        Created as unusedCreated
+                        Partial as unusedPartial
+                        Entries as entries
+                    } = cached
+                    discard unusedProv
+                    discard unusedCreated
+                    discard unusedPartial
+                    const catArg = text.Copy(category)
+                    const provArg = text.Copy(providerId)
+                    wpPopulateCardsBatched(
+                        page,
+                        $entries,
+                        0,
+                        gen,
+                        cancelPtr,
+                        fn() void capture(
+                            root,
+                            gen,
+                            cancelPtr,
+                            $provArg,
+                            $catArg,
+                            backend,
+                            isFresh,
+                            $ageLabel
+                        ) {
+                            if !wpIsCurrent(root, gen, cancelPtr) return
+                            const browser = wpPageFromRoot(root)
+                            wpSetFlag(root, "wp-loading", false)
+                            wpFilterCards(browser)
+                            const count = wpInt(root, "wp-card-count", 0)
+                            browser.Status.SetText(
+                                i18n.Fill2(
+                                    i18n.Tr(
+                                        "%d wallpapers · %s · Refresh for new uploads"
+                                    ),
+                                    format.I32(count),
+                                    ageLabel
+                                )
+                            )
+                            wpUpdateControls(browser)
+                            wpQueueViewportThumbnails(browser)
+                            if !isFresh {
+                                wpRevalidateCached(
+                                    browser,
+                                    backend,
+                                    provArg,
+                                    catArg,
+                                    gen,
+                                    cancelPtr
+                                )
+                            }
+                        }
+                    )
+                    return
+                }
+            }
+            None: {}
+        }
+    }
+
+    wpSetFlag(root, "wp-loading", true)
+    page.Status.SetText(i18n.Fill1(wpBrowserPendingText("Loading %s"), categoryName))
+    wpUpdateControls(page)
+
+    const catCopy = text.Copy(category)
+    const provCopy = text.Copy(providerId)
+    backend.Browse(
+        category,
+        "",
+        1,
+        refreshNow,
+        .Some(gio.CancellableFrom(cancelPtr, false)),
+        fn(outcome Result<sinty.WallpaperProviderResult, String>) void
+        capture(root, gen, cancelPtr, $provCopy, $catCopy) {
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            const browser = wpPageFromRoot(root)
+            var errMsg = ""
+            match outcome {
+                Ok(res): {
+                    if res.Warning != "" {
+                        errMsg = i18n.Tr(res.Warning)
+                    }
+                    var i = 0
+                    var count = 0
+                    while i < res.Items.Len() && count < wpBrowserCrawlItemCap() {
+                        wpAddCard(browser, col.At(res.Items, i))
+                        count += 1
+                        i += 1
+                    }
+                }
+                Err(problem): {
+                    errMsg = text.Copy(problem)
+                }
+            }
+            wpSetFlag(root, "wp-loading", false)
+            wpSetFlag(root, "wp-refresh", false)
+            wpFilterCards(browser)
+            const totalCards = wpInt(root, "wp-card-count", 0)
+            if errMsg != "" {
+                browser.Status.SetText(
+                    i18n.Fill2(
+                        i18n.Tr("%d wallpapers loaded · %s"),
+                        format.I32(totalCards),
+                        errMsg
+                    )
+                )
+            }
+            wpUpdateControls(browser)
+            if !wpIsCancelledPtr(cancelPtr) && totalCards > 0 {
+                wpStoreCache(browser, provCopy, catCopy, errMsg != "")
+            }
+            wpQueueViewportThumbnails(browser)
+        }
+    )
+}
+
+fn wpRevalidateCached(
+    page WallpaperProviderBrowserPage,
+    backend sinty.WallpaperProvider,
+    providerId String,
+    category String,
+    gen i32,
+    cancelPtr *void
+) void {
+    const root = page.rootPtr()
+    const provCopy = text.Copy(providerId)
+    const catCopy = text.Copy(category)
+    backend.Browse(
+        category,
+        "",
+        1,
+        false,
+        .Some(gio.CancellableFrom(cancelPtr, false)),
+        fn(outcome Result<sinty.WallpaperProviderResult, String>) void
+        capture(root, gen, cancelPtr, $provCopy, $catCopy) {
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            const browser = wpPageFromRoot(root)
+            var errMsg = ""
+            var results = col.NewVec<wpBrowseCacheEntry>()
+            var seen = texts.NewList()
+            match outcome {
+                Ok(res): {
+                    if res.Warning != "" {
+                        errMsg = i18n.Tr(res.Warning)
+                    }
+                    var i = 0
+                    while i < res.Items.Len() &&
+                        results.Len() < wpBrowserCrawlItemCap() {
+                        const item = col.At(res.Items, i)
+                        i += 1
+                        const k = item.Key()
+                        if seen.Contains(k) continue
+                        seen.Append($k)
+                        results.Push(wpBrowseCacheEntry {
+                            Item = item
+                            Category = text.Copy(catCopy)
+                        })
+                    }
+                }
+                Err(problem): {
+                    errMsg = text.Copy(problem)
+                }
+            }
+            if results.Len() == 0 return
+            discard wpCacheSave(
+                provCopy,
+                catCopy,
+                results,
+                errMsg != "",
+                wpCacheNow()
+            )
+            wpResetCards(browser)
+            wpPopulateCardsBatched(
+                browser,
+                $results,
+                0,
+                gen,
+                cancelPtr,
+                fn() void capture(root, gen, cancelPtr, $errMsg) {
+                    if !wpIsCurrent(root, gen, cancelPtr) return
+                    const b = wpPageFromRoot(root)
+                    wpFilterCards(b)
+                    if errMsg != "" {
+                        const cnt = wpInt(root, "wp-card-count", 0)
+                        b.Status.SetText(
+                            i18n.Fill2(
+                                i18n.Tr("%d wallpapers loaded · %s"),
+                                format.I32(cnt),
+                                errMsg
+                            )
+                        )
+                    }
+                    wpUpdateControls(b)
+                    wpQueueViewportThumbnails(b)
+                }
+            )
+        }
+    )
+}
+
+fn wpPopulateCardsBatched(
+    page WallpaperProviderBrowserPage,
+    $entries col.Vec<wpBrowseCacheEntry>,
+    start i32,
+    gen i32,
+    cancelPtr *void,
+    $done fn() void
+) void {
+    const root = page.rootPtr()
+    if !wpIsCurrent(root, gen, cancelPtr) return
+    sinty.OnObjectEvent(root, "wp-batch-done", $done)
+    const prev = wpInt(root, "wp-batch-count", 0)
+    var j = 0
+    while j < prev {
+        sinty.ForgetObjectData(root, wpIdxKey("wp-batch-it-", j))
+        j += 1
+    }
+    wpSetInt(root, "wp-batch-count", entries.Len())
+    var idx = 0
+    while idx < entries.Len() {
+        const entry = col.At(entries, idx)
+        const holder = sinty.NewStateObject().Pointer()
+        wpStoreItem(holder, entry.Item)
+        sinty.SetObjectPointer(root, wpIdxKey("wp-batch-it-", idx), holder)
+        idx += 1
+    }
+    wpPopulateBatchStep(page, start, gen, cancelPtr)
+}
+
+fn wpPopulateBatchStep(
+    page WallpaperProviderBrowserPage,
+    start i32,
+    gen i32,
+    cancelPtr *void
+) void {
+    const root = page.rootPtr()
+    if !wpIsCurrent(root, gen, cancelPtr) return
+    const total = wpInt(root, "wp-batch-count", 0)
+    var i = start
+    var processed = 0
+    while i < total {
+        if !wpIsCurrent(root, gen, cancelPtr) return
+        const holder = sinty.ObjectPointer(root, wpIdxKey("wp-batch-it-", i))
+        if !isNull(holder) {
+            wpAddCard(page, wpLoadItem(holder))
+        }
+        i += 1
+        processed += 1
+        if processed >= wpBrowserCardBatchSize() {
+            wpQueueViewportThumbnails(page)
+            discard glib.IdleAddFull(200, fn() bool capture(
+                    root,
+                    i,
+                    gen,
+                    cancelPtr
+                ) {
+                    wpPopulateBatchStep(
+                        wpPageFromRoot(root),
+                        i,
+                        gen,
+                        cancelPtr
+                    )
+                    false
+                })
+            return
+        }
+    }
+    sinty.EmitObjectEvent(root, "wp-batch-done")
+}
+
+fn wpStoreCache(
+    page WallpaperProviderBrowserPage,
+    provider String,
+    category String,
+    partial bool
+) void {
+    const root = page.rootPtr()
+    const count = wpInt(root, "wp-card-count", 0)
+    var snapshot = col.NewVec<wpBrowseCacheEntry>()
+    var i = 0
+    while i < count {
+        const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+        if !isNull(cardPtr) {
+            snapshot.Push(wpBrowseCacheEntry {
+                Item = wpLoadItem(cardPtr)
+                Category = text.Copy(category)
+            })
+        }
+        i += 1
+    }
+    discard wpCacheSave(provider, category, snapshot, partial, wpCacheNow())
+}
+
+fn wpFilterCards(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const raw = texts.Trim(page.SearchRow.Entry.GetText())
+    const query = texts.Lower(raw)
+    const totalCards = wpInt(root, "wp-card-count", 0)
+    var count = 0
+    var i = 0
+    while i < totalCards {
+        const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+        const matches = if !isNull(cardPtr) {
+            wpCardMatches(wpLoadItem(cardPtr), query)
+        } else {
+            false
+        }
+        wpSetFlag(root, wpIdxKey("wp-card-match-", i), matches)
+        if matches { count += 1 }
+        i += 1
+    }
+    page.Grid.InvalidateFilter()
+    wpQueueViewportThumbnails(page)
+    if !wpFlag(root, "wp-loading") &&
+        sinty.ObjectText(root, "wp-active-imp") == "" {
+        if totalCards == 0 {
+            page.Status.SetText(
+                i18n.Tr("No importable wallpapers for this category.")
+            )
+        } else {
+            if count == 0 {
+                page.Status.SetText(
+                    i18n.Tr(
+                        "No matches among loaded wallpapers. Clear the filter or refresh."
+                    )
+                )
+            } else {
+                page.Status.SetText(
+                    i18n.Fill2(
+                        i18n.Tr("%d wallpapers shown · %d loaded"),
+                        format.I32(count),
+                        format.I32(totalCards)
+                    )
+                )
+            }
+        }
+    }
+}
+
+fn wpFilterGridChild(root *void, child sit.FlowBoxChild) bool {
+    const idx = child.GetIndex()
+    const count = wpInt(root, "wp-card-count", 0)
+    if idx < 0 || idx >= count return false
+    const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", idx))
+    if isNull(cardPtr) return false
+    match child.GetChild() {
+        Some(w): w.Pointer() == cardPtr &&
+            wpFlag(root, wpIdxKey("wp-card-match-", idx))
+        None: false
+    }
+}
+
+fn wpCardMatches(item sinty.WallpaperItem, query String) bool {
+    if query == "" return true
+    const hay = texts.Lower(item.Name + " " + item.Author)
+    text.Contains(hay, query)
+}
+
+fn wpHasCard(root *void, item sinty.WallpaperItem) bool {
+    const targetKey = item.Key()
+    const count = wpInt(root, "wp-card-count", 0)
+    var i = 0
+    while i < count {
+        const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+        if !isNull(cardPtr) {
+            const existing = wpLoadItem(cardPtr)
+            if existing.Key() == targetKey ||
+                (existing.ProviderId == item.ProviderId &&
+                existing.Id == item.Id) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn wpHasHttpScheme(url String) bool {
+    text.StartsWith(url, "https://") || text.StartsWith(url, "http://")
+}
+
+fn wpAddCard(
+    page WallpaperProviderBrowserPage,
+    item sinty.WallpaperItem
+) void {
+    const root = page.rootPtr()
+    if wpHasCard(root, item) return
+    var normalized = item.Clone()
+    if normalized.ProviderId != "openverse" &&
+        normalized.ProviderId != "unsplash" {
+        normalized.Name = WallpaperPlainText(normalized.Name)
+        normalized.Author = WallpaperPlainText(normalized.Author)
+        normalized.License = WallpaperPlainText(normalized.License)
+    }
+    const cardTitle = if normalized.Name != "" {
+        text.Copy(normalized.Name)
+    } else {
+        i18n.Tr("Wallpaper")
+    }
+    const card = NewPlaceholderWallpaperCard(normalized.Key(), cardTitle)
+    const authorLabel = if normalized.Author != "" {
+        text.Copy(normalized.Author)
+    } else {
+        i18n.Tr("Unknown author")
+    }
+    const licenseLabel = if normalized.License != "" {
+        text.Copy(normalized.License)
+    } else {
+        i18n.Tr("No license stated")
+    }
+    card.SetBadge(
+        authorLabel + " · " + normalized.ProviderId + "  ·  " + licenseLabel
+    )
+    if normalized.Attribution != "" || normalized.PageUrl != "" ||
+        normalized.LicenseUrl != "" {
+        const meta = WallpaperAttribution {
+            Title = ""
+            Author = if normalized.Attribution != "" {
+                text.Copy(normalized.Attribution)
+            } else {
+                text.Copy(normalized.Author)
+            }
+            Source = normalized.ProviderId + " · " + normalized.License
+            PageUrl = text.Copy(normalized.PageUrl)
+            LicenseUrl = text.Copy(normalized.LicenseUrl)
+            Valid = true
+        }
+        const credit = sit.NewLabel(WallpaperDisplayText(meta))
+        credit.SetUseMarkup(false)
+        credit.SetWrap(true)
+        credit.SetSelectable(true)
+        credit.SetMaxWidthChars(28)
+        card.Root.Append(credit)
+        if wpHasHttpScheme(normalized.CreatorUrl) {
+            card.Root.Append(
+                sit.NewLinkButtonWithLabel(
+                    normalized.CreatorUrl,
+                    i18n.Tr("Creator page")
+                )
+            )
+        }
+        if wpHasHttpScheme(normalized.PageUrl) {
+            card.Root.Append(
+                sit.NewLinkButtonWithLabel(
+                    normalized.PageUrl,
+                    i18n.Tr("Original image / attribution")
+                )
+            )
+        }
+        if wpHasHttpScheme(normalized.LicenseUrl) {
+            card.Root.Append(
+                sit.NewLinkButtonWithLabel(
+                    normalized.LicenseUrl,
+                    normalized.License
+                )
+            )
+        }
+    }
+
+    const cardIndex = wpInt(root, "wp-card-count", 0)
+    const button = if normalized.LocalPath != "" {
+        const btn = sit.NewButtonWithLabel(i18n.Tr("Set as Wallpaper"))
+        const localPath = text.Copy(normalized.LocalPath)
+        discard btn.ConnectClicked(
+            fn() void capture(root, $localPath) {
+                const browser = wpPageFromRoot(root)
+                if sinty.LocalWallpaperApply(localPath) {
+                    browser.Status.SetText(i18n.Tr("Wallpaper changed."))
+                } else {
+                    browser.Status.SetText(
+                        i18n.Tr("This image is no longer available.")
+                    )
+                }
+            }
+        )
+        btn
+    } else {
+        const alreadyAdded = wpFlag(root, "wp-imp-" + normalized.Key())
+        const label = if alreadyAdded {
+            i18n.Tr("Added")
+        } else {
+            i18n.Tr("Import")
+        }
+        const btn = sit.NewButtonWithLabel(label)
+        btn.SetSensitive(!alreadyAdded)
+        discard btn.ConnectClicked(fn() void capture(root, cardIndex) {
+            wpImportCard(wpPageFromRoot(root), cardIndex)
+        })
+        btn
+    }
+    const btnPtr = button.Pointer()
+    const cardPtr = card.Root.Pointer()
+    wpStoreItem(cardPtr, normalized)
+    card.AppendActionButton(button)
+    page.Grid.Append(card.Root)
+    sinty.SetObjectPointer(root, wpIdxKey("wp-card-", cardIndex), cardPtr)
+    sinty.SetObjectPointer(root, wpIdxKey("wp-card-btn-", cardIndex), btnPtr)
+    wpSetFlag(root, wpIdxKey("wp-card-match-", cardIndex), true)
+    wpSetInt(root, "wp-card-count", cardIndex + 1)
+}
+
+fn wpQueueViewportThumbnails(page WallpaperProviderBrowserPage) void {
+    const root = page.rootPtr()
+    const gen = wpInt(root, "wp-gen", 0)
+    const cancelPtr = wpCancelPtr(root)
+    if isNull(cancelPtr) return
+    discard glib.IdleAddFull(200, fn() bool capture(root, gen, cancelPtr) {
+        if !wpIsCurrent(root, gen, cancelPtr) return false
+        const browser = wpPageFromRoot(root)
+        const vadj = browser.Page.Scroller.GetVadjustment()
+        const top = vadj.GetValue()
+        const bottom = top + vadj.GetPageSize()
+        const count = wpInt(root, "wp-card-count", 0)
+        var queued = false
+        var i = 0
+        while i < count {
+            const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+            if isNull(cardPtr) {
+                i += 1
+                continue
+            }
+            const child = match browser.Grid.GetChildAtIndex(i) {
+                Some(c): c
+                None: {
+                    i += 1
+                    continue
+                }
+            }
+            if !wpFlag(root, wpIdxKey("wp-card-match-", i)) {
+                wpSetFlag(root, wpIdxKey("wp-req-", i), false)
+                wpSetFlag(root, wpIdxKey("wp-pend-", i), false)
+                WallpaperCardFrom(cardPtr).SetPaintable(.None)
+                i += 1
+                continue
+            }
+            var bounds [4]f32 = [0.0, 0.0, 0.0, 0.0]
+            var computed = false
+            // SAFETY: bounds is a 4-float stack buffer for sit.ComputeBounds.
+            unsafe {
+                computed = sit.ComputeBounds(
+                    child.Pointer(),
+                    browser.Page.ContentBox.Pointer(),
+                    addressOf(bounds[0])
+                )
+            }
+            if !computed {
+                i += 1
+                continue
+            }
+            const childTop = f64.From(bounds[1])
+            const childBottom = childTop + f64.From(bounds[3])
+            const near = childBottom >= top - wpBrowserPrefetchMarginPx() &&
+                childTop <= bottom + wpBrowserPrefetchMarginPx()
+            const far = childBottom < top - wpBrowserEvictMarginPx() ||
+                childTop > bottom + wpBrowserEvictMarginPx()
+            if near && !wpFlag(root, wpIdxKey("wp-req-", i)) {
+                wpSetFlag(root, wpIdxKey("wp-req-", i), true)
+                wpSetFlag(root, wpIdxKey("wp-pend-", i), true)
+                queued = true
+            } else {
+                if far && wpFlag(root, wpIdxKey("wp-req-", i)) {
+                    wpSetFlag(root, wpIdxKey("wp-req-", i), false)
+                    wpSetFlag(root, wpIdxKey("wp-pend-", i), false)
+                    WallpaperCardFrom(cardPtr).SetPaintable(.None)
+                }
+            }
+            i += 1
+        }
+        if queued {
+            var lane = 0
+            while lane < wpBrowserThumbLanes() {
+                wpRunThumbnailLane(browser, lane, gen, cancelPtr)
+                lane += 1
+            }
+        }
+        false
+    })
+}
+
+fn wpRunThumbnailLane(
+    page WallpaperProviderBrowserPage,
+    start i32,
+    gen i32,
+    cancelPtr *void
+) void {
+    const root = page.rootPtr()
+    if !wpIsCurrent(root, gen, cancelPtr) return
+    const count = wpInt(root, "wp-card-count", 0)
+    var nextIndex = -1
+    var thumbPath = ""
+    var previewUrl = ""
+    var cardPtr = sinty.ObjectPointer(root, "wp-empty")
+    var i = start
+    while i < count {
+        if wpFlag(root, wpIdxKey("wp-pend-", i)) {
+            wpSetFlag(root, wpIdxKey("wp-pend-", i), false)
+            cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", i))
+            if !isNull(cardPtr) {
+                nextIndex = i
+                thumbPath = sinty.ObjectText(cardPtr, "it-thumb")
+                previewUrl = sinty.ObjectText(cardPtr, "it-preview")
+                break
+            }
+        }
+        i += wpBrowserThumbLanes()
+    }
+    if nextIndex < 0 return
+
+    const queued = sinty.RunWithResult<Option<String>>(
+        fn() Option<String> capture($thumbPath, $previewUrl) {
+            if thumbPath != "" {
+                if !sinty.FileExists(thumbPath) return .None
+                return .Some(text.Copy(thumbPath))
+            }
+            if !wpHasHttpScheme(previewUrl) return .Some("")
+            wpFetchCachedThumbnail(previewUrl)
+        },
+        fn(resolved Option<String>) void
+        capture(root, nextIndex, gen, cancelPtr, cardPtr) {
+            if !wpIsCurrent(root, gen, cancelPtr) return
+            match resolved {
+                Some(localFile): {
+                    if localFile != "" {
+                        match sinty.LoadScaledTexture(
+                            localFile,
+                            344,
+                            208,
+                            true
+                        ) {
+                            Ok(tex): {
+                                if wpFlag(root, wpIdxKey("wp-req-", nextIndex)) {
+                                    WallpaperCardFrom(cardPtr).SetPaintable(
+                                        .Some(
+                                            display.PaintableFrom(
+                                                tex.Pointer(),
+                                                false
+                                            )
+                                        )
+                                    )
+                                }
+                            }
+                            Err(failure): {
+                                discard failure
+                                wpShowThumbUnavailable(root, gen, cardPtr)
+                            }
+                        }
+                    }
+                }
+                None: { wpShowThumbUnavailable(root, gen, cardPtr) }
+            }
+            wpRunThumbnailLane(
+                wpPageFromRoot(root),
+                nextIndex + wpBrowserThumbLanes(),
+                gen,
+                cancelPtr
+            )
+        }
+    )
+    if !queued {
+        wpRunThumbnailLane(
+            page,
+            nextIndex + wpBrowserThumbLanes(),
+            gen,
+            cancelPtr
+        )
+    }
+}
+
+fn wpShowThumbUnavailable(root *void, gen i32, cardPtr *void) void {
+    if wpInt(root, "wp-gen", 0) == gen && !isNull(cardPtr) {
+        sit.WidgetFrom(cardPtr, false).SetTooltipText(
+            i18n.Tr("Preview unavailable")
+        )
+    }
+}
+
+fn wpImportCard(page WallpaperProviderBrowserPage, cardIndex i32) void {
+    const root = page.rootPtr()
+    if sinty.ObjectText(root, "wp-active-imp") != "" return
+    const count = wpInt(root, "wp-card-count", 0)
+    if cardIndex < 0 || cardIndex >= count return
+    const cardPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-", cardIndex))
+    const btnPtr = sinty.ObjectPointer(root, wpIdxKey("wp-card-btn-", cardIndex))
+    if isNull(cardPtr) || isNull(btnPtr) return
+    const item = wpLoadItem(cardPtr)
+    if wpFlag(root, "wp-imp-" + item.Key()) return
+    sinty.SetObjectText(root, "wp-active-imp", item.Key())
+    const btn = sit.ButtonFrom(btnPtr, false)
+    btn.SetLabel(i18n.Tr("Importing..."))
+    page.Status.SetText(i18n.Tr("Downloading and preparing wallpaper pack..."))
+    wpUpdateControls(page)
+
+    const owner = if item.OwnerId != "" {
+        text.Copy(item.OwnerId)
+    } else {
+        text.Copy(item.ProviderId)
+    }
+    const provider = match sinty.WallpaperProviderRegistryDefault().Lookup(
+        owner
+    ) {
+        Some(found): found
+        None: {
+            btn.SetLabel(i18n.Tr("Retry import"))
+            page.Status.SetText(
+                i18n.Fill1(
+                    i18n.Tr("Import failed: %s"),
+                    i18n.Tr("Wallpaper provider is not active.")
+                )
+            )
+            sinty.SetObjectText(root, "wp-active-imp", "")
+            wpUpdateControls(page)
+            return
+        }
+    }
+    const keyCopy = text.Copy(item.Key())
+    provider.ImportItem(
+        item,
+        .None,
+        fn(outcome Result<String, String>) void capture(root, $keyCopy, btnPtr) {
+            const browser = wpPageFromRoot(root)
+            const actionBtn = sit.ButtonFrom(btnPtr, false)
+            match outcome {
+                Ok(importedPath): {
+                    discard importedPath
+                    wpSetFlag(root, "wp-imp-" + keyCopy, true)
+                    actionBtn.SetLabel(i18n.Tr("Added"))
+                    browser.Status.SetText(
+                        i18n.Tr(
+                            "Theme pack updated. Choose it in Wallpaper Source."
+                        )
+                    )
+                    sinty.EmitObjectEvent(root, "wp-imported")
+                }
+                Err(problem): {
+                    actionBtn.SetLabel(i18n.Tr("Retry import"))
+                    browser.Status.SetText(
+                        i18n.Fill1(i18n.Tr("Import failed: %s"), problem)
+                    )
+                }
+            }
+            sinty.SetObjectText(root, "wp-active-imp", "")
+            wpUpdateControls(browser)
+        }
+    )
+}
+fn wpThumbCacheDir() String {
+    path.Join(
+        path.Join(glib.GetUserCacheDir(), "singularity"),
+        "wallpaper-thumbnails"
+    )
+}
+
+fn wpThumbCachePath(url String) String {
+    const key = glib.ComputeChecksumForString(.Sha256, url)
+    path.Join(wpThumbCacheDir(), key)
+}
+
+struct wpThumbEntry implements col.Cloner<wpThumbEntry> {
+    Path String
+    Size u64
+    Modified i64
+
+    fn Clone(self) wpThumbEntry {
+        wpThumbEntry {
+            Path = text.Copy(self.Path)
+            Size = self.Size
+            Modified = self.Modified
+        }
+    }
+}
+
+fn wpFetchCachedThumbnail(url String) Option<String> {
+    const target = wpThumbCachePath(url)
+    if sinty.FileExists(target) {
+        match fs.Size(target) {
+            Ok(size): {
+                if size > 0 && size <= wpBrowserThumbMaxBytes() {
+                    return .Some(target)
+                }
+            }
+            Err(err): { discard err }
+        }
+    }
+    const curl = glib.FindProgramInPath("curl")
+    if curl == "" return .None
+    const dir = wpThumbCacheDir()
+    if !sinty.MakeFolder(dir) return .None
+    const stamp = format.I64(wpCacheNow())
+    const tmp = path.Join(dir, ".thumbnail-" + stamp + ".tmp")
+    const run = process.Run(
+        curl,
+        [
+            "-fsSL",
+            "--max-time",
+            "25",
+            "--max-filesize",
+            "4194304",
+            "-A",
+            "Singularity-Wallpaper-Browser/1",
+            "-o",
+            text.Copy(tmp),
+            text.Copy(url)
+        ],
+        [],
+        process.DefaultOptions()
+    ) else {
+        discard fs.RemoveFile(tmp)
+        return .None
+    }
+    if run.ExitCode != 0 {
+        discard fs.RemoveFile(tmp)
+        return .None
+    }
+    match fs.Size(tmp) {
+        Ok(size): {
+            if size == 0 || size > wpBrowserThumbMaxBytes() {
+                discard fs.RemoveFile(tmp)
+                return .None
+            }
+        }
+        Err(err): {
+            discard err
+            discard fs.RemoveFile(tmp)
+            return .None
+        }
+    }
+    match fs.Rename(tmp, target) {
+        Ok: {}
+        Err(err): {
+            discard err
+            discard fs.RemoveFile(tmp)
+            return .None
+        }
+    }
+    wpEvictThumbCacheIfNeeded(dir)
+    .Some(target)
+}
+
+fn wpEvictThumbCacheIfNeeded(dir String) void {
+    var entries = col.NewVec<wpThumbEntry>()
+    var total u64 = 0
+    var reader = match fs.OpenDir(dir) {
+        Ok(r): r
+        Err(err): {
+            discard err
+            return
+        }
+    }
+    while true {
+        const next = reader.Next() else { break }
+        const name = match next {
+            Some(n): n
+            None: { break }
+        }
+        if text.StartsWith(name, ".") continue
+        const full = path.Join(dir, name)
+        const kind = fs.Kind(full) else { continue }
+        const isFile = match kind {
+            File: true
+            _: false
+        }
+        if !isFile continue
+        const size = fs.Size(full) else { continue }
+        const mod = match fs.Modified(full) {
+            Ok(v): v
+            Err(err): {
+                discard err
+                0
+            }
+        }
+        const modI64 = match i64.From(mod) {
+            Ok(v): v
+            Err(err): {
+                discard err
+                0
+            }
+        }
+        total += size
+        entries.Push(wpThumbEntry {
+            Path = full
+            Size = size
+            Modified = modI64
+        })
+    }
+    if total <= wpBrowserThumbBudgetBytes() return
+    var picked = texts.NewList()
+    while total > wpBrowserThumbBudgetBytes() {
+        var bestIdx = -1
+        var bestMod i64 = 0
+        var j = 0
+        while j < entries.Len() {
+            const candidate = col.At(entries, j)
+            if !picked.Contains(candidate.Path) {
+                if bestIdx < 0 || candidate.Modified < bestMod {
+                    bestIdx = j
+                    bestMod = candidate.Modified
+                }
+            }
+            j += 1
+        }
+        if bestIdx < 0 break
+        const chosen = col.At(entries, bestIdx)
+        picked.Append(text.Copy(chosen.Path))
+        match fs.RemoveFile(chosen.Path) {
+            Ok: {
+                total = if total >= chosen.Size {
+                    total - chosen.Size
+                } else {
+                    0
+                }
+            }
+            Err(err): { discard err }
+        }
+    }
+}
+
+fn wpCacheNow() i64 {
+    match i64.From(time.Now().Unix()) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+}
+
+fn wpValidProviderId(provider String) bool {
+    const size = text.ByteLen(provider)
+    if size == 0 || size > 32 return false
+    var i u64 = 0
+    while i < size {
+        const b = texts.ByteAt(provider, i)
+        i += 1
+        const ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok return false
+    }
+    true
+}
+
+fn wpValidCategoryId(category String) bool {
+    const size = text.ByteLen(category)
+    if size == 0 || size > 64 return false
+    var i u64 = 0
+    while i < size {
+        const b = texts.ByteAt(category, i)
+        i += 1
+        const ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 95
+        if !ok return false
+    }
+    true
+}
+
+fn wpCacheDir() String {
+    path.Join(
+        path.Join(glib.GetUserCacheDir(), "singularity"),
+        "wallpaper-browse"
+    )
+}
+
+fn wpCachePath(provider String, category String) String {
+    const name = if category != "" {
+        provider + "_" + category
+    } else {
+        text.Copy(provider)
+    }
+    path.Join(wpCacheDir(), name + ".json")
+}
+
+fn wpCacheFresh(cache wpBrowseCache, at i64) bool {
+    if cache.Created > at return false
+    const ttl = if cache.Partial {
+        wpBrowserCachePartialTtlSec()
+    } else {
+        wpBrowserCacheTtlSec()
+    }
+    at - cache.Created < ttl
+}
+
+fn wpCacheAge(cache wpBrowseCache, at i64) i64 {
+    if at > cache.Created { at - cache.Created } else { 0 }
+}
+
+fn wpCacheAgeText(seconds i64) String {
+    if seconds < 120 return i18n.Tr("loaded just now")
+    if seconds < 7200 {
+        return i18n.Fill1(
+            i18n.Tr("loaded %d minutes ago"),
+            format.I64(seconds / 60)
+        )
+    }
+    i18n.Fill1(i18n.Tr("loaded %d hours ago"), format.I64(seconds / 3600))
+}
+
+fn wpCacheLoadRaw(provider String, category String) Option<wpBrowseCache> {
+    if !wpValidProviderId(provider) || !wpValidCategoryId(category) return .None
+    const filePath = wpCachePath(provider, category)
+    if !sinty.FileExists(filePath) return .None
+    const data = fs.ReadTextSync(filePath, 16 * 1024 * 1024) else { return .None }
+    wpCacheParse(data, provider)
+}
+
+fn wpCacheParse(data String, provider String) Option<wpBrowseCache> {
+    const rootVal = tree.Parse(data) else { return .None }
+    var obj = match rootVal {
+        Object(m): m
+        _: { return .None }
+    }
+    const schema = sjson.TakeInt(&obj, "schema", 0)
+    if schema != wpBrowserCacheSchema() return .None
+    const prov = sjson.TakeText(&obj, "provider", "")
+    if prov != provider return .None
+    const created = sjson.TakeInt(&obj, "created", -1)
+    if created < 0 return .None
+    const partial = sjson.TakeBool(&obj, "partial", false)
+    var itemsArr = match sjson.TakeArray(&obj, "items") {
+        Some(a): a
+        None: { return .None }
+    }
+    var entries = col.NewVec<wpBrowseCacheEntry>()
+    var seen = texts.NewList()
+    while true {
+        const next = itemsArr.PopFront()
+        match next {
+            Some(node): {
+                match node {
+                    Object(rec): {
+                        var r = rec
+                        var item = sinty.NewWallpaperItem()
+                        item.OwnerId = sjson.TakeText(&r, "owner", "")
+                        item.ProviderId = sjson.TakeText(&r, "provider", "")
+                        item.Id = sjson.TakeText(&r, "id", "")
+                        if item.ProviderId == "" || item.Id == "" continue
+                        const cat = sjson.TakeText(&r, "category", "")
+                        item.Name = sjson.TakeText(&r, "name", "")
+                        item.Author = sjson.TakeText(&r, "author", "")
+                        item.License = sjson.TakeText(&r, "license", "")
+                        item.Preview = sjson.TakeText(&r, "preview", "")
+                        item.FullResUrl = sjson.TakeText(&r, "url", "")
+                        item.Attribution = sjson.TakeText(&r, "attribution", "")
+                        item.PageUrl = sjson.TakeText(&r, "page_url", "")
+                        item.CreatorUrl = sjson.TakeText(&r, "creator_url", "")
+                        item.LicenseUrl = sjson.TakeText(&r, "license_url", "")
+                        item.Width = match i32.From(sjson.TakeInt(&r, "width", 0)) {
+                            Ok(v): v
+                            Err(err): {
+                                discard err
+                                0
+                            }
+                        }
+                        item.Height = match i32.From(sjson.TakeInt(&r, "height", 0)) {
+                            Ok(v): v
+                            Err(err): {
+                                discard err
+                                0
+                            }
+                        }
+                        item.ThumbnailPath = sjson.TakeText(
+                            &r,
+                            "thumbnail_path",
+                            ""
+                        )
+                        item.Market = sjson.TakeText(&r, "market", "")
+                        item.ArchiveDate = sjson.TakeText(&r, "date", "")
+                        item.BingImageId = sjson.TakeText(&r, "image_id", "")
+                        item.Pinned = sjson.TakeBool(&r, "pinned", false)
+                        match sjson.TakeArray(&r, "tags") {
+                            Some(tagArr): {
+                                var tagsArr = tagArr
+                                while true {
+                                    match tagsArr.PopFront() {
+                                        Some(tv): {
+                                            match sjson.TextOf(tv) {
+                                                Some(ts): {
+                                                    if ts != "" &&
+                                                        !item.Tags.Contains(ts) {
+                                                        item.Tags.Append($ts)
+                                                    }
+                                                }
+                                                None: {}
+                                            }
+                                        }
+                                        None: { break }
+                                    }
+                                }
+                            }
+                            None: {}
+                        }
+                        const k = item.Key()
+                        if !seen.Contains(k) {
+                            seen.Append($k)
+                            entries.Push(wpBrowseCacheEntry {
+                                Item = item
+                                Category = cat
+                            })
+                        }
+                    }
+                    _: {}
+                }
+            }
+            None: { break }
+        }
+    }
+    .Some(wpBrowseCache {
+        Provider = text.Copy(prov)
+        Created = created
+        Partial = partial
+        Entries = entries
+    })
+}
+
+fn wpCacheSerialize(
+    provider String,
+    entries col.Vec<wpBrowseCacheEntry>,
+    partial bool,
+    created i64
+) String {
+    var rootObj = tree.NewObject()
+    discard rootObj.Set(
+        "schema",
+        tree.Value.Number(format.I64(wpBrowserCacheSchema()))
+    )
+    discard rootObj.Set("provider", tree.Value.Text(text.Copy(provider)))
+    discard rootObj.Set("created", tree.Value.Number(format.I64(created)))
+    discard rootObj.Set("partial", tree.Value.Bool(partial))
+    var arr = tree.NewArray()
+    var i = 0
+    while i < entries.Len() {
+        const entry = col.At(entries, i)
+        i += 1
+        const wpBrowseCacheEntry { Item as item Category as cat } = entry
+        var obj = tree.NewObject()
+        discard obj.Set("owner", tree.Value.Text(text.Copy(item.OwnerId)))
+        discard obj.Set(
+            "provider",
+            tree.Value.Text(text.Copy(item.ProviderId))
+        )
+        discard obj.Set("id", tree.Value.Text(text.Copy(item.Id)))
+        discard obj.Set("category", tree.Value.Text(cat))
+        discard obj.Set("name", tree.Value.Text(text.Copy(item.Name)))
+        discard obj.Set("author", tree.Value.Text(text.Copy(item.Author)))
+        discard obj.Set("license", tree.Value.Text(text.Copy(item.License)))
+        discard obj.Set("preview", tree.Value.Text(text.Copy(item.Preview)))
+        discard obj.Set("url", tree.Value.Text(text.Copy(item.FullResUrl)))
+        discard obj.Set(
+            "attribution",
+            tree.Value.Text(text.Copy(item.Attribution))
+        )
+        discard obj.Set("page_url", tree.Value.Text(text.Copy(item.PageUrl)))
+        discard obj.Set(
+            "creator_url",
+            tree.Value.Text(text.Copy(item.CreatorUrl))
+        )
+        discard obj.Set(
+            "license_url",
+            tree.Value.Text(text.Copy(item.LicenseUrl))
+        )
+        discard obj.Set(
+            "width",
+            tree.Value.Number(format.I64(i64.From(item.Width)))
+        )
+        discard obj.Set(
+            "height",
+            tree.Value.Number(format.I64(i64.From(item.Height)))
+        )
+        discard obj.Set(
+            "thumbnail_path",
+            tree.Value.Text(text.Copy(item.ThumbnailPath))
+        )
+        discard obj.Set("market", tree.Value.Text(text.Copy(item.Market)))
+        discard obj.Set("date", tree.Value.Text(text.Copy(item.ArchiveDate)))
+        discard obj.Set(
+            "image_id",
+            tree.Value.Text(text.Copy(item.BingImageId))
+        )
+        discard obj.Set("pinned", tree.Value.Bool(item.Pinned))
+        var tags = tree.NewArray()
+        var t = 0
+        while t < item.Tags.Len() {
+            tags.Add(tree.Value.Text(text.Copy(item.Tags.At(t))))
+            t += 1
+        }
+        discard obj.Set("tags", tree.Value.Array($tags))
+        arr.Add(tree.Value.Object($obj))
+    }
+    discard rootObj.Set("items", tree.Value.Array($arr))
+    match tree.Stringify(tree.Value.Object($rootObj)) {
+        Ok(s): s
+        Err(err): {
+            discard err
+            "{}"
+        }
+    }
+}
+
+fn wpCacheSave(
+    provider String,
+    category String,
+    entries col.Vec<wpBrowseCacheEntry>,
+    partial bool,
+    created i64
+) bool {
+    if !wpValidProviderId(provider) || !wpValidCategoryId(category) return false
+    const dir = wpCacheDir()
+    if !sinty.MakeFolder(dir) return false
+    const payload = wpCacheSerialize(provider, entries, partial, created)
+    sinty.WriteTextFile(wpCachePath(provider, category), payload)
 }

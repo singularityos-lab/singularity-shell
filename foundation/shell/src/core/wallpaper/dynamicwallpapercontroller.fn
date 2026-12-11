@@ -1,0 +1,369 @@
+package shell
+
+import reals
+import sinty
+import sinty.system
+import sit
+import sit.cairo as cairo
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.concurrent
+import std.fs
+import std.format
+import std.parse
+import std.path
+import std.text
+import texts
+
+extern c fn dynamicDateUtcOffset(date *void) i64 as g_date_time_get_utc_offset
+extern c fn dynamicDateNowLocal() *void as g_date_time_new_now_local
+extern c fn dynamicDateUnref(date *void) void as g_date_time_unref
+
+fn DynamicWallpaperKey() String { "background-dynamic-uri" }
+fn dynamicPictureKey() String { "background-picture-uri" }
+
+struct dynamicWallpaperLocation {
+    latitude f64
+    longitude f64
+    source String
+}
+
+fn dynamicLocation(settings gio.Settings) dynamicWallpaperLocation {
+    const manual = wallpaperDesktopLocation(settings)
+    if manual.present {
+        return dynamicWallpaperLocation {
+            latitude = manual.latitude
+            longitude = manual.longitude
+            source = "manual"
+        }
+    }
+    match system.TimezoneCoordinates(system.LocalTimezoneId(), "") {
+        Some(value): {
+            return dynamicWallpaperLocation {
+                latitude = value.Latitude
+                longitude = value.Longitude
+                source = "timezone"
+            }
+        }
+        None: {}
+    }
+    var longitude = 0.0
+    // SAFETY: the local date is owned here and released after reading.
+    unsafe {
+        const date = dynamicDateNowLocal()
+        if !isNull(date) {
+            longitude = sinty.FloatOf(dynamicDateUtcOffset(date)) / 240000000.0
+            dynamicDateUnref(date)
+        }
+    }
+    if longitude < -180.0 { longitude = -180.0 }
+    if longitude > 180.0 { longitude = 180.0 }
+    dynamicWallpaperLocation {
+        latitude = 40.0
+        longitude = longitude
+        source = "approximate"
+    }
+}
+
+fn dynamicWallpaperNow() i64 {
+    const clock = match environmentValue("SINGULARITY_DYNAMIC_WALLPAPER_CLOCK") {
+        Some(path): path
+        None: { return glib.LocalNow().UnixSeconds }
+    }
+    const value = fs.ReadTextSync(clock, 4096) else {
+        return glib.LocalNow().UnixSeconds
+    }
+    match glib.UnixFromIso8601(texts.Trim(value)) {
+        Some(timestamp): timestamp
+        None: glib.LocalNow().UnixSeconds
+    }
+}
+
+struct DynamicWallpaperController {
+    settings Option<gio.Settings>
+
+    fn Available(self) bool {
+        match self.settings {
+            Some(settings): gio.SettingsHasKey(settings, DynamicWallpaperKey())
+            None: false
+        }
+    }
+
+    fn SelectedUri(self) String {
+        const settings = match self.settings {
+            Some(found): gio.SettingsFrom(found.Pointer(), false)
+            None: { return "" }
+        }
+        const selected = dockSettingsString(settings, DynamicWallpaperKey(), "")
+        if selected != "" return selected
+        dockSettingsString(settings, dynamicPictureKey(), "")
+    }
+
+    fn Wallpaper(self) Option<DynamicWallpaper> {
+        const settings = match self.settings {
+            Some(found): gio.SettingsFrom(found.Pointer(), false)
+            None: { return .None }
+        }
+        const uri = dockSettingsString(settings, DynamicWallpaperKey(), "")
+        const file = wallpaperDesktopFile(uri)
+        if file == "" return .None
+        const wallpaper = LoadDynamicWallpaper(file) else { return .None }
+        .Some(wallpaper)
+    }
+
+    fn CurrentState(self) Option<DynamicWallpaperState> {
+        const settings = match self.settings {
+            Some(found): gio.SettingsFrom(found.Pointer(), false)
+            None: { return .None }
+        }
+        const wallpaper = match self.Wallpaper() {
+            Some(found): found
+            None: { return .None }
+        }
+        const location = dynamicLocation(settings)
+        const dark = desktopEffectiveTheme(settings) != "light"
+        .Some(wallpaper.Evaluate(dynamicWallpaperNow(), dark, true,
+                location.latitude, location.longitude))
+    }
+
+    fn LocationSource(self) String {
+        const settings = match self.settings {
+            Some(found): gio.SettingsFrom(found.Pointer(), false)
+            None: { return "" }
+        }
+        dynamicLocation(settings).source
+    }
+
+    fn ConnectStateChanged(self, $callback fn() void) u64 {
+        if !self.Available() return 0
+        const id = ConnectDesktopWallpaperChanged($callback)
+        const handler = u64.From(id) else { return 0 }
+        handler
+    }
+
+    fn DisconnectStateChanged(self, id u64) void {
+        if self.Available() && id != 0 {
+            const handler = i32.From(id) else { return }
+            DisconnectDesktopWallpaperChanged(handler)
+        }
+    }
+}
+
+fn DynamicWallpaperControllerDefault() DynamicWallpaperController {
+    DynamicWallpaperController {
+        settings = sinty.SafeSettings("dev.sinty.desktop")
+    }
+}
+
+fn dynamicWallpaperCache() String {
+    path.Join(glib.GetUserCacheDir(), "singularity/dynamic-wallpaper")
+}
+
+fn dynamicPaintCover(
+    context cairo.Context, surface cairo.Surface, width i32, height i32,
+    alpha f64
+) void {
+    const across = sinty.FloatOfInt(width) / sinty.FloatOfInt(surface.Width())
+    const down = sinty.FloatOfInt(height) / sinty.FloatOfInt(surface.Height())
+    const scale = reals.Larger(across, down)
+    const x = (sinty.FloatOfInt(width) -
+        sinty.FloatOfInt(surface.Width()) * scale) / 2.0
+    const y = (sinty.FloatOfInt(height) -
+        sinty.FloatOfInt(surface.Height()) * scale) / 2.0
+    context.Save()
+    context.Translate(x, y)
+    context.Scale(scale, scale)
+    context.SetSourceSurface(surface, 0.0, 0.0)
+    const pattern = context.GetSource()
+    pattern.SetFilter(.Bilinear)
+    context.PaintWithAlpha(alpha)
+    context.Restore()
+}
+
+fn renderDynamicWallpaperBlend(
+    from String, to String, progress f64, width i32, height i32, target String
+) bool {
+    const first = sinty.LoadScaledTexture(from, width, height, true) else {
+        return false
+    }
+    const second = sinty.LoadScaledTexture(to, width, height, true) else {
+        return false
+    }
+    const a = display.TextureToSurface(first) else { return false }
+    const b = display.TextureToSurface(second) else { return false }
+    if a.Width() <= 0 || a.Height() <= 0 return false
+    if b.Width() <= 0 || b.Height() <= 0 return false
+    const canvas = cairo.NewImageSurface(width, height)
+    if !canvas.IsValid() return false
+    const context = cairo.NewContext(canvas)
+    dynamicPaintCover(context, a, width, height, 1.0)
+    const alpha = reals.Rounded(reals.Clamped(progress, 0.0, 1.0) * 255.0) / 255.0
+    dynamicPaintCover(context, b, width, height, alpha)
+    if glib.MkdirWithParents(glib.PathGetDirname(target), 448) != 0 {
+        return false
+    }
+    const temporary = target + "." + format.U32(glib.RandomInt()) + ".part"
+    if canvas.WritePng(temporary) && glib.Rename(temporary, target) == 0 {
+        return true
+    }
+    discard sinty.RemoveFile(temporary)
+    false
+}
+
+fn rememberDynamicPicture(settings gio.Settings, owner *void) void {
+    if isNull(owner) || !gio.SettingsHasKey(settings, DynamicWallpaperKey()) {
+        return
+    }
+    const picture = dockSettingsString(settings, dynamicPictureKey(), "")
+    const previous = sinty.ObjectText(owner, "dynamic-wallpaper-picture")
+    if picture == previous return
+    sinty.SetObjectText(owner, "dynamic-wallpaper-picture", picture)
+    const current = dockSettingsString(settings, DynamicWallpaperKey(), "")
+    const file = wallpaperDesktopFile(picture)
+    if IsDynamicPath(file) {
+        if picture != current {
+            discard sinty.SafeSetString(settings, DynamicWallpaperKey(), picture)
+        }
+        return
+    }
+    if current == "" || picture == "" ||
+        text.StartsWith(file, dynamicWallpaperCache() + "/") {
+        return
+    }
+    if picture == sinty.ObjectText(owner, "dynamic-wallpaper-output") return
+    match LoadDynamicWallpaper(wallpaperDesktopFile(current)) {
+        Ok(manifest): { if manifest.Images().Contains(file) return }
+        Err(problem): { discard problem }
+    }
+    discard sinty.SafeSetString(settings, DynamicWallpaperKey(), "")
+}
+
+fn writeDynamicPicture(settings gio.Settings, app *void, file String) void {
+    if file == "" return
+    const uri = glib.FilenameToUri(file, "") else { return }
+    sinty.SetObjectText(app, "dynamic-wallpaper-output", uri)
+    if dockSettingsString(settings, dynamicPictureKey(), "") == uri return
+    if !sinty.SafeSetString(settings, dynamicPictureKey(), uri) return
+    const directory = dynamicWallpaperCache()
+    const names = galleryNames(directory)
+    var victims = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.StartsWith(name, "blend-") || !text.EndsWith(name, ".png") {
+            continue
+        }
+        const candidate = path.Join(directory, name)
+        if candidate != file { victims.Append($candidate) }
+    }
+    if victims.Len() <= 2 return
+    index = 0
+    while index < victims.Len() {
+        discard sinty.RemoveFile(victims.At(index))
+        index += 1
+    }
+}
+
+struct dynamicOutputSize {
+    width i32
+    height i32
+}
+
+fn dynamicOutputDimensions() dynamicOutputSize {
+    const current = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return dynamicOutputSize { width = 1920 height = 1080 } }
+    }
+    var result = dynamicOutputSize { width = 0 height = 0 }
+    const count = display.DisplayMonitorCount(current)
+    var index u32 = 0
+    while index < count {
+        match display.DisplayMonitorAt(current, index) {
+            Some(monitor): {
+                const rect = monitor.GetGeometry()
+                const scale = monitor.GetScaleFactor()
+                const width = rect.Width * scale
+                const height = rect.Height * scale
+                if width > result.width { result.width = width }
+                if height > result.height { result.height = height }
+            }
+            None: {}
+        }
+        index += 1
+    }
+    if result.width <= 0 || result.height <= 0 {
+        return dynamicOutputSize { width = 1920 height = 1080 }
+    }
+    result
+}
+
+fn publishDynamicWallFrame(owner sit.Widget, settings gio.Settings,
+    state DynamicWallpaperState) void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    const manifest = dockSettingsString(settings, DynamicWallpaperKey(), "")
+    if manifest == "" {
+        sinty.ForgetObjectData(app, "dynamic-wallpaper-render")
+        return
+    }
+    if !state.IsBlend() {
+        sinty.ForgetObjectData(app, "dynamic-wallpaper-render")
+        writeDynamicPicture(settings, app, state.SingleImage())
+        return
+    }
+    const dimensions = dynamicOutputDimensions()
+    const hash = glib.ComputeChecksumForString(.Sha1, state.Key())
+    const digest = texts.Slice(hash, 0, 16)
+    const target = path.Join(dynamicWallpaperCache(), "blend-" + digest + ".png")
+    if glib.FileTest(target, glib.FileTestIsRegular()) {
+        sinty.ForgetObjectData(app, "dynamic-wallpaper-render")
+        writeDynamicPicture(settings, app, target)
+        return
+    }
+    const token = manifest + "\n" + target
+    if sinty.ObjectText(app, "dynamic-wallpaper-render") == token return
+    sinty.SetObjectText(app, "dynamic-wallpaper-render", token)
+    const from = text.Copy(state.From)
+    const to = text.Copy(state.To)
+    const progress = state.Progress
+    const work transferable fn(concurrent.Cancellation)
+    Option<transferable fn() void> = fn(cancel concurrent.Cancellation)
+    Option<transferable fn() void>
+    capture($target, $token, $from, $to, dimensions, progress) {
+        discard cancel
+        const result = renderDynamicWallpaperBlend(from, to, progress,
+            dimensions.width, dimensions.height, target)
+        const file = if result { text.Copy(target) }
+        else { text.Copy(to) if progress >= 0.5 else text.Copy(from) }
+        const finished = text.Copy(token)
+        .Some(fn() void capture($file, $finished) {
+            const current = desktopApplicationPointer()
+            if isNull(current) return
+            const pending = sinty.ObjectText(current,
+                "dynamic-wallpaper-render")
+            if pending != finished return
+            sinty.ForgetObjectData(current, "dynamic-wallpaper-render")
+            const settings = match sinty.SafeSettings("dev.sinty.desktop") {
+                Some(found): found
+                None: { return }
+            }
+            const selected = dockSettingsString(settings,
+                DynamicWallpaperKey(), "")
+            if !text.StartsWith(finished, selected + "\n") return
+            writeDynamicPicture(settings, current, file)
+        })
+    }
+    DesktopDispatch(owner, .User, $work)
+}
+
+fn dynamicWallpaperTickSeconds() i64 {
+    const value = match environmentValue("SINGULARITY_DYNAMIC_WALLPAPER_TICK") {
+        Some(found): found
+        None: { return 60 }
+    }
+    const seconds = parse.I64(texts.Trim(value)) else { return 60 }
+    if seconds > 0 return seconds
+    60
+}

@@ -1,0 +1,261 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import std.format
+import texts
+
+fn notificationsInterface() String { "org.freedesktop.Notifications" }
+fn notificationsPath() String { "/org/freedesktop/Notifications" }
+fn notificationReceivedCode() u64 { 13 }
+fn notificationClosedCode() u64 { 14 }
+fn notificationActionCode() u64 { 15 }
+fn notificationReplyCode() u64 { 16 }
+fn notificationSaveCode() u64 { 17 }
+fn notificationExpiredCode() u64 { 18 }
+fn notificationDismissedCode() u64 { 19 }
+
+fn notificationsDocument() String {
+    "<node><interface name='org.freedesktop.Notifications'>" +
+        "<method name='Notify'><arg type='s'/><arg type='u'/>" +
+        "<arg type='s'/><arg type='s'/><arg type='s'/><arg type='as'/>" +
+        "<arg type='a{sv}'/><arg type='i'/><arg type='u' direction='out'/>" +
+        "</method><method name='CloseNotification'><arg type='u'/></method>" +
+        "<method name='GetCapabilities'><arg type='as' direction='out'/>" +
+        "</method><method name='GetServerInformation'>" +
+        "<arg type='s' direction='out'/><arg type='s' direction='out'/>" +
+        "<arg type='s' direction='out'/><arg type='s' direction='out'/>" +
+        "</method><signal name='NotificationClosed'><arg type='u'/>" +
+        "<arg type='u'/></signal><signal name='ActionInvoked'>" +
+        "<arg type='u'/><arg type='s'/></signal>" +
+        "<signal name='NotificationReplied'><arg type='u'/>" +
+        "<arg type='s'/></signal></interface></node>"
+}
+
+fn notificationCapabilities() sinty.Variant {
+    var values = texts.NewList()
+    values.Append("body")
+    values.Append("actions")
+    values.Append("icon-static")
+    values.Append("persistence")
+    values.Append("inline-reply")
+    values.Append("sound")
+    values.Append("x-kde-reply-placeholder-text")
+    sinty.VariantTuple1(sinty.VariantStrings(values))
+}
+
+fn notificationServerInformation() sinty.Variant {
+    var fields = sinty.NewVariantBuilder("(ssss)")
+    fields.Add(sinty.VariantText("Singularity"))
+    fields.Add(sinty.VariantText("Singularity"))
+    fields.Add(sinty.VariantText("1.0"))
+    fields.Add(sinty.VariantText("1.2"))
+    fields.End()
+}
+
+extern c fn newNotificationOwners(
+    hash *void, equal *void, keyDestroy *void,
+    valueDestroy extern c fn(*void) void
+) *void as g_hash_table_new_full
+extern c fn freeNotificationOwners(table *void) void as g_hash_table_unref
+extern c fn findNotificationOwner(table *void, key *void) *const u8 as g_hash_table_lookup
+extern c fn insertNotificationOwner(
+    table *void, key *void, owner *void
+) i32 as g_hash_table_insert
+extern c fn removeNotificationOwner(table *void, key *void) i32 as g_hash_table_remove
+
+struct notificationOwners {
+    table *void
+
+    fn drop(&self) void {
+        // SAFETY: this structure owns one reference to the hash table.
+        unsafe { freeNotificationOwners(self.table) }
+    }
+}
+
+fn notificationOwnerKey(id u32) *void {
+    // SAFETY: GLib uses the value as an opaque integer key.
+    unsafe { return pointerFromAddress<*void>(usize.From(id)) }
+}
+
+fn notificationOwner(table *void, id u32) String {
+    // SAFETY: the stored C string lives until this key is replaced or removed.
+    unsafe {
+        const owner = findNotificationOwner(table, notificationOwnerKey(id))
+        if isNull(owner) return ""
+        return glib.TextFromPointer(owner)
+    }
+}
+
+fn setNotificationOwner(table *void, id u32, owner String) void {
+    const name = glib.NewCText(owner)
+    // SAFETY: the table takes ownership of the duplicated string.
+    unsafe {
+        discard insertNotificationOwner(
+            table, notificationOwnerKey(id), pointerCast<*void>(glib.DuplicateText(name.Pointer()))
+        )
+    }
+}
+
+fn notificationEvent(
+    emitter sinty.Emitter, code u64, id u32, payload String
+) void {
+    const item = gio.NewCancellable()
+    sinty.SetObjectText(item.Pointer(), "id", format.U64(u64.From(id)))
+    sinty.SetObjectText(item.Pointer(), "payload", payload)
+    emitter.EmitWith(code, item)
+}
+
+fn notificationInput(emitter sinty.Emitter, id u32, arguments sinty.Variant) void {
+    const event = gio.NewCancellable()
+    sinty.SetObjectText(event.Pointer(), "id", format.U32(id))
+    sinty.SetObjectVariant(event.Pointer(), "notification-arguments", arguments)
+    emitter.EmitWith(notificationReceivedCode(), event)
+}
+
+fn allocateNotificationId(state *void, next glib.CellRef) u32 {
+    var id = next.Get()
+    while notificationOwner(state, id) != "" {
+        id += 1
+        if id == 0 { id = 1 }
+    }
+    var successor = id + 1
+    if successor == 0 { successor = 1 }
+    next.Set(successor)
+    id
+}
+
+fn notificationMethod(
+    state *void, next glib.CellRef, emitter sinty.Emitter,
+    call sinty.Invocation, arguments sinty.Variant
+) void {
+    if call.Method == "GetCapabilities" {
+        call.Return(notificationCapabilities())
+        return
+    }
+    if call.Method == "GetServerInformation" {
+        call.Return(notificationServerInformation())
+        return
+    }
+    if call.Method == "Notify" {
+        const requested = arguments.At(1).Uint32()
+        var id = requested
+        if requested == 0 ||
+            notificationOwner(state, requested) !=
+            call.Sender {
+            id = allocateNotificationId(state, next)
+        }
+        setNotificationOwner(state, id, call.Sender)
+        notificationInput(emitter, id, arguments)
+        call.Return(sinty.VariantTuple1(sinty.VariantUint32(id)))
+        return
+    }
+    if call.Method == "CloseNotification" {
+        const id = arguments.At(0).Uint32()
+        if notificationOwner(state, id) == call.Sender {
+            notificationEvent(emitter, notificationClosedCode(), id, "")
+        }
+        call.ReturnEmpty()
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+struct NotificationService {
+    bus sinty.Bus
+    state gio.Cancellable
+    next glib.Cell
+    owners notificationOwners
+    server own sinty.Export
+    lock own sinty.Export
+
+    fn NotifyLocal(self, arguments sinty.Variant, emitter sinty.Emitter) u32 {
+        const id = allocateNotificationId(self.owners.table, self.next.Ref())
+        setNotificationOwner(self.owners.table, id, notificationsInterface())
+        notificationInput(emitter, id, arguments)
+        id
+    }
+
+    fn PublishLockView(self, history sinty.Variant) void {
+        sinty.SetObjectText(self.state.Pointer(), "lock-items", history.Print())
+        LockScreenNotificationsChanged(self.bus)
+    }
+
+    fn Close(self, id u32, reason u32) void {
+        // SAFETY: this service owns the table and removes the key once.
+        unsafe {
+            if removeNotificationOwner(self.owners.table,
+                notificationOwnerKey(id)) == 0 { return }
+        }
+        self.bus.Emit(
+            notificationsPath(), notificationsInterface(), "NotificationClosed",
+            sinty.VariantTuple2(
+                sinty.VariantUint32(id), sinty.VariantUint32(reason)
+            )
+        )
+    }
+
+    fn Action(self, id u32, signalName String, value String) void {
+        if notificationOwner(self.owners.table, id) == "" return
+        self.bus.Emit(
+            notificationsPath(), notificationsInterface(), signalName,
+            sinty.VariantTuple2(
+                sinty.VariantUint32(id), sinty.VariantText(value)
+            )
+        )
+    }
+}
+
+fn NewNotificationService(
+    bus sinty.Bus, emitter sinty.Emitter, firstId u32
+) Result<NotificationService, String> {
+    const state = gio.NewCancellable()
+    const next = glib.NewCell()
+    const number = next.Ref()
+    number.Set(firstId)
+    // SAFETY: null hash and compare select direct pointer keys.
+    var table = null<*void>()
+    unsafe {
+        table = newNotificationOwners(
+            null<*void>(), null<*void>(), null<*void>(), glib.nativeFree
+        )
+    }
+    const owners = notificationOwners { table = table }
+    const server = bus.Export(
+        notificationsPath(), notificationsDocument(), notificationsInterface(),
+        fn(call sinty.Invocation, arguments sinty.Variant) void capture(
+            table, number, emitter
+        ) {
+            notificationMethod(table, number, emitter, call, arguments)
+        }
+    ) else problem { return .Err(problem) }
+    const items = gio.CancellableFrom(state.Pointer(), false)
+    const lock = ExportLockScreenNotifications(
+        bus, fn() sinty.Variant capture($items) {
+            match sinty.ParseVariant(
+                "a(ssssx)", sinty.ObjectText(items.Pointer(), "lock-items")
+            ) {
+                Some(value): { return value }
+                None: {
+                    var empty = sinty.NewVariantBuilder("a(ssssx)")
+                    return empty.End()
+                }
+            }
+        }
+    ) else problem { return .Err(problem) }
+    discard bus.OwnName(notificationsInterface())
+    .Ok(NotificationService {
+        bus = bus state = state next = next owners = owners server = $server lock = $lock
+    })
+}
+
+fn notificationWakesDesktop(item *void) bool {
+    if isNull(item) return false
+    const args = match sinty.ObjectVariant(item, "notification-arguments") {
+        Some(value): value
+        None: { return false }
+    }
+    if !args.Is("(susssasa{sv}i)") return false
+    notificationUrgency(args.At(6)) >= 2
+}

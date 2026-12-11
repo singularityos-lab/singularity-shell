@@ -1,0 +1,273 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import std.text
+import texts
+
+extern c fn hasWaylandProjection() i32 as singularity_projection_available
+extern c fn createWaylandProjection(
+    name *const u8, width i32, height i32, refresh i32, kind *const u8,
+    output **u8, currentWidth *i32, currentHeight *i32
+) *void as singularity_projection_create
+
+extern c fn mapWaylandProjectionTouch(handle *void, device *const u8) void
+as singularity_projection_map_touch
+
+extern c fn sendWaylandProjectionTouch(
+    handle *void, actionName u32, id i32, x i32, y i32
+) void as singularity_projection_touch
+
+extern c fn frameWaylandProjectionTouch(handle *void) void
+as singularity_projection_touch_frame
+
+extern c fn sendWaylandProjectionKey(handle *void, key u32, pressed i32) void
+as singularity_projection_key
+
+extern c fn modeWaylandProjection(
+    handle *void, width i32, height i32, refresh i32
+) i32 as singularity_projection_set_mode
+
+extern c fn destroyWaylandProjection(handle *void) void
+as singularity_projection_destroy
+
+fn projectionName() String { "dev.sinty.Projection1" }
+fn projectionPath() String { "/dev/sinty/Projection1" }
+
+fn projectionDocument() String {
+    "<node><interface name='dev.sinty.Projection1'>" +
+        "<property name='Available' type='b' access='read'/>" +
+        "<method name='CreateOutput'><arg type='s'/><arg type='i'/>" +
+        "<arg type='i'/><arg type='i'/><arg type='s'/>" +
+        "<arg type='s' direction='out'/><arg type='i' direction='out'/>" +
+        "<arg type='i' direction='out'/></method>" +
+        "<method name='MapTouch'><arg type='s'/><arg type='s'/></method>" +
+        "<method name='Touch'><arg type='s'/><arg type='u'/><arg type='ai'/>" +
+        "<arg type='ai'/><arg type='ai'/></method>" +
+        "<method name='Key'><arg type='s'/><arg type='u'/><arg type='b'/></method>" +
+        "<method name='SetMode'><arg type='s'/><arg type='i'/><arg type='i'/>" +
+        "<arg type='i'/></method><method name='Release'><arg type='s'/>" +
+        "</method><signal name='OutputRemoved'><arg type='s'/></signal>" +
+        "</interface></node>"
+}
+
+fn projectionNames(state *void) texts.List {
+    texts.Lines(sinty.ObjectText(state, "projection-names")).Without("")
+}
+
+fn destroyProjectionLease(state *void, bus sinty.Bus, name String) void {
+    const key = "projection:" + name
+    const handle = sinty.ObjectPointer(state, key)
+    if isNull(handle) return
+    const output = sinty.ObjectText(state, key + ":output")
+    const watch = u32.From(sinty.ObjectNumber(state, key + ":watch", 0.0))
+    else { return }
+    sinty.ForgetObjectData(state, key)
+    sinty.ForgetObjectData(state, key + ":owner")
+    sinty.ForgetObjectData(state, key + ":output")
+    sinty.ForgetObjectData(state, key + ":watch")
+    const remaining = projectionNames(state).Without(name)
+    sinty.SetObjectText(state, "projection-names", texts.Join(remaining, "\n"))
+    // SAFETY: the stored pointer was removed before destroying the output.
+    unsafe { destroyWaylandProjection(handle) }
+    bus.Emit(projectionPath(), projectionName(), "OutputRemoved",
+        sinty.VariantTuple1(sinty.VariantText(output)))
+    if watch != 0 { bus.Unsubscribe(watch) }
+}
+
+fn projectionCreate(
+    state *void, bus sinty.Bus, call sinty.Invocation, args sinty.Variant
+) void {
+    const name = args.At(0).Text()
+    const width = args.At(1).Int32()
+    const height = args.At(2).Int32()
+    const refresh = args.At(3).Int32()
+    const factor = args.At(4).Text()
+    if name == "" || text.Contains(name, "\n") || width <= 0 ||
+        height <= 0 || refresh < 0 {
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs",
+            "The projection name and mode must be valid")
+        return
+    }
+    const kind = sinty.FormFactorKindParse(factor) else {
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Unknown form factor")
+        return
+    }
+    const key = "projection:" + name
+    if !isNull(sinty.ObjectPointer(state, key)) {
+        call.Fail("org.freedesktop.DBus.Error.LimitsExceeded",
+            "A projection already has this name")
+        return
+    }
+    const title = glib.NewCText(name)
+    const form = glib.NewCText(sinty.FormFactorKindId(kind))
+    var handle = null<*void>()
+    var output = null<*u8>()
+    var actualWidth = 0
+    var actualHeight = 0
+    // SAFETY: the live compositor copies the strings and fills the out parameters.
+    unsafe { handle = createWaylandProjection(title.Pointer(), width, height,
+            refresh, form.Pointer(), addressOf(output), addressOf(actualWidth),
+            addressOf(actualHeight)) }
+    const created = glib.TextFromFull(output)
+    if isNull(handle) || created == "" {
+        if !isNull(handle) {
+            // SAFETY: creation transferred this otherwise unused handle.
+            unsafe { destroyWaylandProjection(handle) }
+        }
+        call.Fail("org.freedesktop.DBus.Error.Failed",
+            "The compositor declined the projection")
+        return
+    }
+    sinty.SetObjectPointer(state, key, handle)
+    sinty.SetObjectText(state, key + ":owner", call.Sender)
+    sinty.SetObjectText(state, key + ":output", created)
+    var names = projectionNames(state)
+    names.Append(text.Copy(name))
+    sinty.SetObjectText(state, "projection-names", texts.Join(names, "\n"))
+    const lease = text.Copy(name)
+    const watch = bus.WatchName(call.Sender, fn(alive bool) void
+        capture(state, bus, $lease) {
+            if !alive { destroyProjectionLease(state, bus, lease) }
+        })
+    sinty.SetObjectNumber(state, key + ":watch", f64.From(watch))
+    call.Return(sinty.VariantTuple3(sinty.VariantText(created),
+            sinty.VariantInt32(actualWidth), sinty.VariantInt32(actualHeight)))
+}
+
+fn projectionTouch(
+    handle *void, call sinty.Invocation, args sinty.Variant
+) void {
+    const actionName = args.At(1).Uint32()
+    const ids = args.At(2)
+    const xs = args.At(3)
+    const ys = args.At(4)
+    if actionName > 3 || ids.Len() < 1 ||
+        ids.Len() != xs.Len() || ids.Len() != ys.Len() {
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs",
+            "The touch contacts and coordinates must match")
+        return
+    }
+    var index = 0
+    // SAFETY: the caller owns this live projection and arrays have equal lengths.
+    unsafe {
+        while index < ids.Len() {
+            sendWaylandProjectionTouch(handle, actionName, ids.At(index).Int32(),
+                xs.At(index).Int32(), ys.At(index).Int32())
+            index += 1
+        }
+        frameWaylandProjectionTouch(handle)
+    }
+    call.ReturnEmpty()
+}
+
+fn runProjectionOperation(
+    state *void, bus sinty.Bus, call sinty.Invocation, args sinty.Variant
+) void {
+    if call.Method == "Get" && args.Is("(ss)") &&
+        args.At(0).Text() == projectionName() &&
+        args.At(1).Text() == "Available" {
+        var available = false
+        // SAFETY: queries the compositor registry on its owning thread.
+        unsafe { available = hasWaylandProjection() != 0 }
+        call.Return(sinty.VariantTuple1(
+                sinty.VariantBoxed(sinty.VariantBool(available))))
+        return
+    }
+    if call.Method == "CreateOutput" && args.Is("(siiis)") {
+        projectionCreate(state, bus, call, args)
+        return
+    }
+    if args.Len() == 0 {
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs",
+            "A projection name is required")
+        return
+    }
+    const name = args.At(0).Text()
+    const key = "projection:" + name
+    const handle = sinty.ObjectPointer(state, key)
+    if isNull(handle) || sinty.ObjectText(state, key + ":owner") != call.Sender {
+        call.Fail("org.freedesktop.DBus.Error.AccessDenied",
+            "The projection is not owned by this caller")
+        return
+    }
+    if call.Method == "Touch" && args.Is("(suaiaiai)") {
+        projectionTouch(handle, call, args)
+        return
+    }
+    if call.Method == "Release" && args.Is("(s)") {
+        destroyProjectionLease(state, bus, name)
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "MapTouch" && args.Is("(ss)") {
+        const device = glib.NewCText(args.At(1).Text())
+        // SAFETY: the owner supplied a name for its live projection.
+        unsafe { mapWaylandProjectionTouch(handle, device.Pointer()) }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Key" && args.Is("(sub)") {
+        var pressed = 0
+        if args.At(2).Bool() { pressed = 1 }
+        // SAFETY: the key is delivered only to the owner's projection.
+        unsafe { sendWaylandProjectionKey(handle, args.At(1).Uint32(), pressed) }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "SetMode" && args.Is("(siii)") {
+        const width = args.At(1).Int32()
+        const height = args.At(2).Int32()
+        const refresh = args.At(3).Int32()
+        var changed = false
+        if width > 0 && height > 0 && refresh >= 0 {
+            // SAFETY: the mode is set on the owner's live output.
+            unsafe { changed = modeWaylandProjection(handle, width, height, refresh) != 0 }
+        }
+        if changed { call.ReturnEmpty() }
+        else { call.Fail("org.freedesktop.DBus.Error.Failed", "Mode rejected") }
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+struct DesktopProjection {
+    state gio.Cancellable
+    bus sinty.Bus
+    registration own sinty.Export
+    name u32
+
+    fn Stop(self) void {
+        const owner = self.state.Pointer()
+        const names = projectionNames(owner)
+        var at = 0
+        while at < names.Len() {
+            destroyProjectionLease(owner, self.bus, names.At(at))
+            at += 1
+        }
+        releaseShellBusName(self.name)
+    }
+}
+
+fn StartDesktopProjection() Option<own DesktopProjection> {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const state = gio.NewCancellable()
+    const owner = state.Pointer()
+    const registration = bus.Export(projectionPath(), projectionDocument(),
+        projectionName(), fn(call sinty.Invocation, args sinty.Variant)
+        void capture(bus, owner) {
+            runProjectionOperation(owner, bus, call, args)
+        }) else problem {
+        warning("Projection: " + problem)
+        return .None
+    }
+    const name = bus.OwnName(projectionName())
+    const serviceHandle = DesktopProjection {
+        state = $state bus = bus registration = $registration name = name
+    }
+    .Some($serviceHandle)
+}

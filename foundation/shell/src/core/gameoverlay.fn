@@ -1,0 +1,260 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.text
+
+fn desktopGameActionCode() u64 { 175 }
+
+struct DesktopGameOverlay {
+    window sit.Window
+    title sit.Label
+    subtitle sit.Label
+    time sit.Label
+    icon sit.Image
+    notes sit.Box
+    mode sit.Button
+    profile sit.Button
+    focus sit.Button
+    tearing sit.Button
+    performance sit.Button
+    since i64
+    playing String
+
+    fn Observe(&self, windows AppWindows, settings gio.Settings, emitter sinty.Emitter) void {
+        const key = windows.Focused()
+        if !windows.Fullscreen(key) {
+            self.since = 0
+            self.playing = ""
+            return
+        }
+        if self.since != 0 && self.playing == key return
+        self.playing = text.Copy(key)
+        self.since = glib.GetMonotonicTime()
+        if self.window.GetVisible() return
+        const accel = labwcShortcutOverrides(settings).LookupText("toggle_game_overlay",
+            "<Super>g")
+        if accel == "" return
+        desktopOsdEvent(emitter, "applications-games-symbolic",
+            shortcutDisplayKeys(accel) + " " + i18n.Tr("opens the game overlay"), -1.0)
+    }
+
+    fn Refresh(self, windows AppWindows, catalog DesktopAppCatalog, settings gio.Settings,
+        notifications NotificationManager) void {
+        const now = glib.LocalNow()
+        self.time.SetText(glib.FormatLocalTime(now, "%H:%M  %A %e %B"))
+        match catalog.Resolve(windows.AppId(windows.Focused())) {
+            Some(app): {
+                self.title.SetText(app.GetDisplayName())
+                self.icon.SetFromIconName(formAppIcon(app))
+            }
+            None: {
+                const title = windows.Title(windows.Focused())
+                var name = i18n.Tr("Playing")
+                if title != "" { name = title }
+                self.title.SetText(name)
+                self.icon.SetFromIconName("applications-games-symbolic")
+            }
+        }
+        var elapsed = i18n.Tr("Windowed")
+        if self.since > 0 {
+            const minutes = (glib.GetMonotonicTime() - self.since) / 60000000
+            elapsed = i18n.Tr("Playing now")
+            if minutes >= 1 { elapsed = i18n.Tr("Playing for") + " " +
+                    format.I64(minutes) + " " + i18n.Tr("min") }
+        }
+        self.subtitle.SetText(elapsed)
+        const mode = services.GameModeManagerDefault()
+        self.mode.SetSensitive(mode.Available())
+        gameTileState(self.mode, "Game Mode", mode.Active())
+        gameTileState(self.tearing, "Allow Tearing",
+            notificationSettingBool(settings, "allow-tearing", false))
+        gameTileState(self.performance, "Performance Overlay",
+            notificationSettingBool(settings, "mangohud-auto", false))
+        gameTileState(self.focus, "Focus", settings.GetBoolean("do-not-disturb"))
+        const profiles = services.PowerProfilesManagerDefault()
+        self.profile.SetVisible(profiles.Available())
+        self.profile.SetLabel(shortcutDisplayName(profiles.ActiveProfile()))
+        clearRecentsBox(self.notes)
+        const history = notifications.History()
+        var index = 0
+        var added = 0
+        while index < history.Len() && added < 3 {
+            const note = col.At(history, index)
+            index += 1
+            if note.Held continue
+            const card = sit.NewBox(.Vertical, 2)
+            card.AddCssClass("game-overlay-note")
+            const title = sit.NewLabel(note.Summary)
+            const body = sit.NewLabel(note.MaskedBody())
+            title.SetXalign(0.0)
+            title.SetEllipsize(.End)
+            title.SetMaxWidthChars(34)
+            body.SetXalign(0.0)
+            body.SetEllipsize(.End)
+            body.SetMaxWidthChars(34)
+            card.Append(title)
+            card.Append(body)
+            self.notes.Append(card)
+            added += 1
+        }
+    }
+
+    fn Handle(self, actionName String, settings gio.Settings, runtime sinty.Runtime) void {
+        if actionName == "close" || actionName == "screenshot" {
+            self.window.SetVisible(false)
+            if actionName == "screenshot" { discard runtime.After(330, screenshotCode()) }
+            return
+        }
+        if actionName == "mode" {
+            const mode = services.GameModeManagerDefault()
+            if mode.Requested() { mode.Deactivate() }
+            else { mode.Activate("overlay") }
+            return
+        }
+        if actionName == "power" {
+            const manager = services.PowerProfilesManagerDefault()
+            var profile = "performance"
+            if manager.ActiveProfile() == profile { profile = "balanced" }
+            manager.SetProfile(profile)
+            return
+        }
+        if actionName == "focus" {
+            var selection = FocusDoNotDisturb()
+            if settings.GetBoolean("do-not-disturb") { selection = "" }
+            focusSetManual(settings, selection, 0)
+            return
+        }
+        if actionName == "allow-tearing" || actionName == "mangohud-auto" {
+            desktopShortcutToggleSetting(desktopIdentifier(), actionName)
+        }
+    }
+}
+
+fn gameTileState(button sit.Button, title String, active bool) void {
+    button.SetLabel(i18n.Tr(title))
+    if active { button.AddCssClass("selected") }
+    else { button.RemoveCssClass("selected") }
+}
+
+fn gameOverlayTile(label String, actionName String, emitter sinty.Emitter) sit.Button {
+    const tile = sit.NewButtonWithLabel(i18n.Tr(label))
+    tile.AddCssClass("game-overlay-tile")
+    const name = text.Copy(actionName)
+    discard tile.ConnectClicked(fn() void capture(emitter, name) {
+        desktopTextEvent(emitter, desktopGameActionCode(), name)
+    })
+    tile
+}
+
+fn gameOverlaySliders() sit.Box {
+    const sliders = sit.NewBox(.Horizontal, 28)
+    sliders.SetHalign(.Center)
+    const audio = services.AudioManagerDefault()
+    const volume = sit.NewScaleWithRange(.Horizontal, 0.0, audio.MaxVolume(), 1.0)
+    volume.SetSizeRequest(180, -1)
+    volume.SetValue(audio.Volume())
+    volume.SetTooltipText(i18n.Tr("Volume"))
+    const v = volume.Pointer()
+    discard volume.ConnectValueChanged(fn() void capture(audio, v) {
+        audio.UpdateVolume(sit.ScaleFrom(v, false).GetValue())
+    })
+    sliders.Append(volume)
+    const brightness = services.BrightnessManagerDefault()
+    const light = sit.NewScaleWithRange(.Horizontal, 1.0, 100.0, 1.0)
+    light.SetSizeRequest(180, -1)
+    light.SetValue(brightness.Brightness())
+    light.SetTooltipText(i18n.Tr("Brightness"))
+    const l = light.Pointer()
+    discard light.ConnectValueChanged(fn() void capture(brightness, l) {
+        brightness.SetLevel(sit.ScaleFrom(l, false).GetValue())
+    })
+    sliders.Append(light)
+    sliders
+}
+
+fn StartGameOverlay(app sit.Application, emitter sinty.Emitter) DesktopGameOverlay {
+    const native = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(native.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-game-overlay")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    for edge in [sit.LayerShellEdge.Top, sit.LayerShellEdge.Bottom,
+        sit.LayerShellEdge.Left, sit.LayerShellEdge.Right] {
+        sit.LayerSetAnchor(window, edge, true)
+    }
+    styleDesktopWindow(window, "game-overlay")
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("game-overlay-stage")
+    const top = sit.NewBox(.Horizontal, 24)
+    top.AddCssClass("game-overlay-top")
+    const icon = sit.NewImageFromIconName("applications-games-symbolic")
+    icon.SetPixelSize(56)
+    top.Append(icon)
+    const application = sit.NewBox(.Vertical, 2)
+    application.SetHexpand(true)
+    const title = sit.NewLabel("")
+    title.SetXalign(0.0)
+    title.AddCssClass("title-1")
+    const subtitle = sit.NewLabel("")
+    subtitle.SetXalign(0.0)
+    subtitle.AddCssClass("game-overlay-sub")
+    application.Append(title)
+    application.Append(subtitle)
+    top.Append(application)
+    const side = sit.NewBox(.Vertical, 12)
+    const time = sit.NewLabel("")
+    time.AddCssClass("game-overlay-clock")
+    side.Append(time)
+    const notes = sit.NewBox(.Vertical, 12)
+    side.Append(notes)
+    top.Append(side)
+    root.Append(top)
+    const middle = sit.NewBox(.Vertical, 0)
+    middle.SetVexpand(true)
+    const close = gameOverlayTile("Return to Game", "close", emitter)
+    close.SetHalign(.Center)
+    close.SetValign(.Center)
+    middle.Append(close)
+    root.Append(middle)
+    const bottom = sit.NewBox(.Vertical, 16)
+    bottom.AddCssClass("game-overlay-bottom")
+    const options = sit.NewBox(.Horizontal, 12)
+    options.SetHalign(.Center)
+    const mode = gameOverlayTile("Game Mode", "mode", emitter)
+    const performance = gameOverlayTile("Performance Overlay", "mangohud-auto", emitter)
+    performance.SetVisible(glib.FindProgramInPath("mangohud") != "")
+    const tearing = gameOverlayTile("Allow Tearing", "allow-tearing", emitter)
+    const focus = gameOverlayTile("Focus", "focus", emitter)
+    const profile = gameOverlayTile("Power", "power", emitter)
+    options.Append(mode)
+    options.Append(performance)
+    options.Append(tearing)
+    options.Append(focus)
+    options.Append(profile)
+    options.Append(gameOverlayTile("Screenshot", "screenshot", emitter))
+    bottom.Append(options)
+    bottom.Append(gameOverlaySliders())
+    root.Append(bottom)
+    window.SetChild(root)
+    const keys = sit.NewEventControllerKey()
+    discard keys.ConnectKeyPressed(fn(keyval u32, keycode u32, mods u32) bool capture(emitter) {
+        discard keycode
+        discard mods
+        if keyval != 65307 && keyval != 65288 return false
+        desktopTextEvent(emitter, desktopGameActionCode(), "close")
+        true
+    })
+    window.AddController(keys)
+    DesktopGameOverlay { window = window title = title subtitle = subtitle time = time
+        icon = icon notes = notes mode = mode profile = profile focus = focus
+        tearing = tearing performance = performance since = 0 playing = "" }
+}

@@ -1,0 +1,371 @@
+package shell
+
+import linux
+import sinty
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+extern c fn initializeAccessibleMenus() i32 as atspi_init
+extern c fn setAccessibleMenuTimeouts(call i32, startup i32) void
+as atspi_set_timeout
+extern c fn accessibleDesktop(index i32) *void as atspi_get_desktop
+extern c fn accessibleChildCount(node *void, error **void) i32
+as atspi_accessible_get_child_count
+extern c fn accessibleChild(node *void, index i32, error **void) *void
+as atspi_accessible_get_child_at_index
+extern c fn accessibleRole(node *void, error **void) *u8
+as atspi_accessible_get_role_name
+extern c fn accessibleName(node *void, error **void) *u8
+as atspi_accessible_get_name
+extern c fn accessibleActions(node *void) *void as atspi_accessible_get_action_iface
+extern c fn invokeAccessibleAction(actionName *void, index i32, error **void) i32
+as atspi_action_do_action
+
+fn connectAccessibleMenu() Option<gobject.Object> {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const reply = bus.CallSync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus",
+        "GetAddress", sinty.VariantTuple0(), 1000) else { return .None }
+    if !reply.Is("(s)") || reply.At(0).Text() == "" return .None
+    // SAFETY: libatspi operates only in the short-lived menu helper.
+    unsafe {
+        setAccessibleMenuTimeouts(600, 800)
+        discard initializeAccessibleMenus()
+        const desktop = accessibleDesktop(0)
+        if isNull(desktop) return .None
+        return .Some(gobject.ObjectFrom(desktop, true))
+    }
+}
+
+fn menuAccessibleChild(parent gobject.Object, index i32) Option<gobject.Object> {
+    // SAFETY: the live node returns a child reference or null.
+    unsafe {
+        const child = accessibleChild(parent.Pointer(), index, null<**void>())
+        if isNull(child) return .None
+        return .Some(gobject.ObjectFrom(child, true))
+    }
+}
+
+fn menuAccessibleCount(parent gobject.Object) i32 {
+    // SAFETY: the live node is queried only within the availability-bounded helper.
+    unsafe { return accessibleChildCount(parent.Pointer(), null<**void>()) }
+}
+
+fn menuAccessibleRole(node gobject.Object) String {
+    // SAFETY: libatspi transfers the role string to this caller.
+    unsafe { return glib.TextFromFull(accessibleRole(node.Pointer(), null<**void>())) }
+}
+
+fn menuAccessibleName(node gobject.Object) String {
+    // SAFETY: libatspi transfers the name string to this caller.
+    unsafe { return glib.TextFromFull(accessibleName(node.Pointer(), null<**void>())) }
+}
+
+fn accessibleAppMatches(name String, id String) bool {
+    const label = texts.Lower(texts.Trim(name))
+    if label == "" return false
+    const target = desktopPolicyAppId(id)
+    if label == target return true
+    const parts = texts.Split(target, 46)
+    if parts.Len() == 0 return false
+    const last = parts.At(parts.Len() - 1)
+    if label == last return true
+    if text.ByteLen(label) < 3 || text.ByteLen(last) < 3 return false
+    text.StartsWith(label, last) || text.StartsWith(last, label) ||
+        text.Contains(target, label)
+}
+
+fn accessibleApplication(root gobject.Object, name String) Option<gobject.Object> {
+    const count = menuAccessibleCount(root)
+    var at = 0
+    while at < count && at < 128 {
+        const index = at
+        at += 1
+        match menuAccessibleChild(root, index) {
+            Some(app): {
+                if accessibleAppMatches(menuAccessibleName(app), name) {
+                    return .Some($app)
+                }
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn findAccessibleMenu(
+    node gobject.Object, path String, depth i32, &budget i32
+) Option<String> {
+    if depth > 6 || budget <= 0 return .None
+    budget -= 1
+    if menuAccessibleRole(node) == "menu bar" return .Some(text.Copy(path))
+    const count = menuAccessibleCount(node)
+    var at = 0
+    while at < count && budget > 0 {
+        const index = at
+        at += 1
+        match menuAccessibleChild(node, index) {
+            Some(child): {
+                const childPath = path + "," + format.I32(index)
+                match findAccessibleMenu(child, childPath, depth + 1, &budget) {
+                    Some(found): { return .Some($found) }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn accessibleNodeForPath(app gobject.Object, expression String)
+Option<gobject.Object> {
+    const parts = texts.Split(expression, 44)
+    if parts.Len() == 0 || parts.Len() > 15 return .None
+    var node = gobject.ObjectFrom(app.Pointer(), false)
+    var at = 0
+    while at < parts.Len() {
+        const index = parse.I32(parts.At(at)) else { return .None }
+        if index < 0 || index >= menuAccessibleCount(node) return .None
+        match menuAccessibleChild(node, index) {
+            Some(child): { node = $child }
+            None: { return .None }
+        }
+        at += 1
+    }
+    .Some($node)
+}
+
+fn accessibleMenuRole(role String) bool {
+    role == "menu" || role == "popup menu" || role == "menu item" ||
+        role == "check menu item" || role == "radio menu item" ||
+        role == "tearoff menu item"
+}
+
+fn writeAccessibleEntries(
+    node gobject.Object, ancestry String, parent String,
+    &builder sinty.VariantBuilder, &budget i32, depth i32
+) void {
+    if depth >= 8 return
+    const count = menuAccessibleCount(node)
+    var at = 0
+    while at < count && budget > 0 {
+        const index = at
+        at += 1
+        budget -= 1
+        match menuAccessibleChild(node, index) {
+            Some(item): {
+                const role = menuAccessibleRole(item)
+                if role != "separator" && !accessibleMenuRole(role) continue
+                const path = ancestry + "," + format.I32(index)
+                const title = menuAccessibleName(item)
+                if role != "separator" && title == "" {
+                    writeAccessibleEntries(item, path, parent, &builder, &budget,
+                        depth + 1)
+                    continue
+                }
+                var entry = sinty.NewVariantBuilder("(ssss)")
+                entry.Add(sinty.VariantText(parent))
+                entry.Add(sinty.VariantText(path))
+                entry.Add(sinty.VariantText(role))
+                entry.Add(sinty.VariantText(title))
+                builder.Add(entry.End())
+                if role != "separator" {
+                    writeAccessibleEntries(item, path, path, &builder, &budget,
+                        depth + 1)
+                }
+            }
+            None: {}
+        }
+    }
+}
+
+fn runAccessibleMenuScan(id String) i32 {
+    const desktop = connectAccessibleMenu() else { return 0 }
+    const app = accessibleApplication(desktop, id) else { return 0 }
+    var budget = 128
+    const count = menuAccessibleCount(app)
+    var at = 0
+    while at < count && budget > 0 {
+        const index = at
+        at += 1
+        const window = menuAccessibleChild(app, index) else { continue }
+        const role = menuAccessibleRole(window)
+        if role != "frame" && role != "dialog" && role != "window" continue
+        const path = findAccessibleMenu(window, format.I32(index), 0, &budget)
+        else { continue }
+        const bar = match accessibleNodeForPath(app, path) {
+            Some(found): found
+            None: { continue }
+        }
+        var entries = sinty.NewVariantBuilder("a(ssss)")
+        var capacity = 192
+        writeAccessibleEntries(bar, path, "", &entries, &capacity, 0)
+        const tree = entries.End()
+        if tree.Len() > 0 {
+            print(tree.Print() + "\n")
+            return 0
+        }
+    }
+    0
+}
+
+fn runAccessibleMenuActivation(id String, path String, expected String) i32 {
+    const desktop = connectAccessibleMenu() else { return 1 }
+    const app = accessibleApplication(desktop, id) else { return 1 }
+    const node = match accessibleNodeForPath(app, path) {
+        Some(found): found
+        None: { return 1 }
+    }
+    if !accessibleMenuRole(menuAccessibleRole(node)) ||
+        menuAccessibleName(node) != expected { return 1 }
+    // SAFETY: the node is a menu item with the selected accessible name.
+    unsafe {
+        const actionName = accessibleActions(node.Pointer())
+        if isNull(actionName) return 1
+        if invokeAccessibleAction(actionName, 0, null<**void>()) == 0 return 1
+        return 0
+    }
+}
+
+fn startMenuAccessibilityHelper(
+    command String, app String, path String, expected String, flags u32
+) *void {
+    const binary = linux.ReadLink("/proc/self/exe") else { return null<*void>() }
+    var words = collections.NewList<String>()
+    if path != "" {
+        words.PushFront(text.Copy(expected))
+        words.PushFront(text.Copy(path))
+    }
+    words.PushFront(text.Copy(app))
+    words.PushFront(text.Copy(command))
+    words.PushFront(text.Copy(binary))
+    const args = glib.NewCTextListOf($words)
+    var error = null<*void>()
+    // SAFETY: GLib copies the terminated vector and returns an owned process.
+    unsafe {
+        const child = spawnNotificationSound(args.Pointer(), flags, addressOf(error))
+        if !isNull(error) { discard glib.ErrorFrom(error) }
+        return child
+    }
+}
+
+fn accessibleMenuAction(
+    group gio.SimpleActionGroup, bar sit.PopoverMenuBar, application String,
+    path String, label String, identity String, index i32
+) String {
+    const name = "a11y-" + format.I32(index)
+    const native = glib.NewCText(name)
+    // SAFETY: the action constructor copies the live action name.
+    var raw = null<*void>()
+    unsafe { raw = newMenuItemAction(native.Pointer(), null<*void>()) }
+    const actionName = gio.SimpleActionFrom(raw, true)
+    const pageView = bar.Pointer()
+    const app = text.Copy(application)
+    const route = text.Copy(path)
+    const expected = text.Copy(label)
+    const focus = text.Copy(identity)
+    discard gobject.ConnectNotice(actionName.Pointer(), "activate",
+        fn() void capture(pageView, $app, $route, $expected, $focus) {
+            if menuRequestIdentity(sit.PopoverMenuBarFrom(pageView, false)) != focus return
+            const process = startMenuAccessibilityHelper("--atspi-activate",
+                app, route, expected, 40)
+            if !isNull(process) { gobject.Unref(process) }
+        })
+    group.AddAction(actionName)
+    "atspi." + name
+}
+
+fn buildAccessibleSubmenu(
+    rows sinty.Variant, parent String, group gio.SimpleActionGroup,
+    bar sit.PopoverMenuBar, app String, identity String, depth i32
+) gio.Menu {
+    const menu = gio.NewMenu()
+    if depth > 8 return menu
+    var section = gio.NewMenu()
+    var index = 0
+    while index < rows.Len() {
+        const entry = rows.At(index)
+        index += 1
+        if entry.At(0).Text() != parent continue
+        const role = entry.At(2).Text()
+        if role == "separator" {
+            if gtkMenuItemCount(section) > 0 {
+                menu.AppendSection("", section)
+                section = gio.NewMenu()
+            }
+            continue
+        }
+        const path = entry.At(1).Text()
+        const label = entry.At(3).Text()
+        const sub = buildAccessibleSubmenu(rows, path, group, bar, app, identity,
+            depth + 1)
+        if gtkMenuItemCount(sub) > 0 {
+            section.AppendSubmenu(label, sub)
+        } else {
+            section.Append(label, accessibleMenuAction(group, bar, app, path, label,
+                    identity, index))
+        }
+    }
+    if gtkMenuItemCount(section) > 0 { menu.AppendSection("", section) }
+    menu
+}
+
+fn showAccessibleGlobalMenu(bar sit.PopoverMenuBar, app String) void {
+    const process = startMenuAccessibilityHelper("--atspi-menu", app, "", "", 36)
+    if isNull(process) return
+    const retained = gobject.ObjectFrom(process, true)
+    const stop = gio.NewCancellable()
+    const timer = glib.TimeoutAddFull(0, 2500, fn() bool capture($retained) {
+        sinty.SetObjectNumber(retained.Pointer(), "accessible-menu-timer", 0.0)
+        // SAFETY: stops only this isolated helper if its probe ran too long.
+        unsafe { recorderForceExit(retained.Pointer()) }
+        false
+    })
+    const pageView = sit.PopoverMenuBarFrom(bar.Pointer(), false)
+    const expected = menuRequestIdentity(bar)
+    const owner = text.Copy(app)
+    const handle = gobject.ObjectFrom(process, false)
+    // The timer is looked up on the live process so the completion can remove it.
+    sinty.SetObjectNumber(process, "accessible-menu-timer", f64.From(timer))
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(object *void, result *void) void capture($pageView, $expected, $owner,
+            $handle) {
+            discard handle
+            const timer = screenshotSourceId(object, "accessible-menu-timer")
+            if timer != 0 { discard glib.SourceRemove(timer) }
+            var stdout = null<*u8>()
+            var problem = null<*void>()
+            var good = false
+            // SAFETY: the matching async result transfers stdout.
+            unsafe { good = regionResult(object, result, addressOf(stdout),
+                    null<**u8>(), addressOf(problem)) != 0 }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            const data = glib.TextFromFull(stdout)
+            if !good || data == "" || menuRequestIdentity(pageView) != expected return
+            const rows = match sinty.ParseVariant("a(ssss)", data) {
+                Some(found): found
+                None: { return }
+            }
+            const group = gio.NewSimpleActionGroup()
+            const model = buildAccessibleSubmenu(rows, "", group, pageView, owner,
+                expected, 0)
+            if gtkMenuItemCount(model) == 0 return
+            pageView.InsertActionGroup("atspi", group)
+            pageView.SetMenuModel(model)
+            pageView.SetVisible(true)
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GLib owns the one-use completion and the process for this call.
+    unsafe { communicateRegion(process, null<*const u8>(), stop.Pointer(),
+            native.Function, native.Data) }
+}

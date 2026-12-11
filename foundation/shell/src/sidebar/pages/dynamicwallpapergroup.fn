@@ -2,48 +2,333 @@ package shell
 
 import sinty
 import sinty.i18n
+import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.concurrent
+import std.parse
+import std.text
+import texts
 
-// Preferences group managing time-of-day dynamic wallpaper scheduling.
+// Coordinates key in dev.sinty.desktop for solar dynamic wallpapers.
+fn DynamicWallpaperCoordinatesKey() String {
+    "dynamic-wallpaper-coordinates"
+}
+
+// Parses "lat, lon" coordinates and validates [-90, 90] and [-180, 180].
+fn ParseDynamicCoordinates(raw String) bool {
+    const parts = texts.Split(raw, 44)
+    if parts.Len() != 2 return false
+    const lat = match parse.F64(texts.Trim(parts.At(0))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            return false
+        }
+    }
+    const lon = match parse.F64(texts.Trim(parts.At(1))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            return false
+        }
+    }
+    lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0
+}
+
+// Preferences group managing dynamic wallpapers, solar coordinates, and
+// importing HEIC/XML/manifest dynamic wallpapers.
 struct DynamicWallpaperGroup {
     // Underlying PreferencesGroup widget.
     Group sinty.PreferencesGroup
-    // Current dynamic wallpaper status value row.
-    StatusRow SettingsValueRow
-    // Toggle following solar sunrise/sunset times.
-    SolarRow SettingsSwitchRow
 
-    // Updates the displayed dynamic wallpaper status label.
-    fn SetStatus(self, statusText String) void {
-        self.StatusRow.ValueLabel.SetText(statusText)
+    fn state(self) *void {
+        self.Group.Root.Pointer()
+    }
+
+    // Imports a dynamic wallpaper file asynchronously and selects it.
+    fn ImportPath(self, filePath String) void {
+        importDynamicWallpaperPath(self.state(), filePath)
     }
 }
 
-// Constructs a DynamicWallpaperGroup wired to import/create actions.
-fn NewDynamicWallpaperGroup(
-    statusText String,
-    useSolar bool,
-    $onImport fn() void
-) DynamicWallpaperGroup {
-    const group = sinty.NewPreferencesGroup(i18n.Tr("Dynamic Wallpaper"))
-    const status = NewSettingsValueRow(i18n.Tr("Status"), "", statusText)
-    const solar = NewSettingsSwitchRow(
-        i18n.Tr("Follow Sunlight"),
-        i18n.Tr("Shift wallpaper frames with sunrise and sunset"),
-        useSolar
-    )
-    group.AddRow(status.Row.Row)
-    group.AddRow(solar.Row.Row)
-    group.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Import Dynamic Wallpaper"),
-            i18n.Tr("Load a time-of-day wallpaper archive"),
-            i18n.Tr("Import"),
-            $onImport
-        ).Row.Row
-    )
-    DynamicWallpaperGroup {
-        Group = group
-        StatusRow = status
-        SolarRow = solar
+fn dynGroupImportHint() String {
+    if DynamicWallpaperHeicSupported() {
+        return i18n.Tr(
+            "HEIC from macOS, a time-based XML slideshow or a Singularity " +
+            "manifest"
+        )
     }
+    i18n.Tr(
+        "A time-based XML slideshow or a Singularity manifest. HEIC needs " +
+        "a decoder that is not installed."
+    )
+}
+
+fn dynGroupLocationText(source String) String {
+    if source == "manual" {
+        return i18n.Tr("Sun position for the coordinates below")
+    }
+    if source == "timezone" {
+        return i18n.Tr("Sun position for your time zone")
+    }
+    i18n.Tr("Sun position for an approximate location")
+}
+
+fn dynGroupKindSubtitle(
+    controller DynamicWallpaperController,
+    kind DynamicWallpaperKind
+) String {
+    match kind {
+        Solar: {
+            discard controller.CurrentState()
+            return dynGroupLocationText(controller.LocationSource())
+        }
+        Appearance: {
+            if sinty.ThemeShellDark() {
+                return i18n.Tr("Follows the appearance, dark now")
+            }
+            return i18n.Tr("Follows the appearance, light now")
+        }
+        Cycle: {
+            return i18n.Tr("Timed slideshow")
+        }
+        Schedule: {
+            return i18n.Tr("Changes at set times of day")
+        }
+    }
+}
+
+fn dynGroupUpdate(rootPtr *void) void {
+    const statusPtr = sinty.ObjectPointer(rootPtr, "dwg-status")
+    const locPtr = sinty.ObjectPointer(rootPtr, "dwg-location")
+    if isNull(statusPtr) || isNull(locPtr) return
+    const controller = DynamicWallpaperControllerDefault()
+    const statusRow = sinty.ActionRowFrom(statusPtr)
+    match controller.Wallpaper() {
+        Some(wp): {
+            sit.WidgetFrom(statusPtr, false).SetVisible(true)
+            const isSolar = match wp.Kind {
+                Solar: true
+                _: false
+            }
+            sit.WidgetFrom(locPtr, false).SetVisible(isSolar)
+            statusRow.SetTitle(wp.DisplayName())
+            statusRow.SetSubtitle(dynGroupKindSubtitle(controller, wp.Kind))
+            sinty.ActionRowFrom(locPtr).SetSubtitle(
+                i18n.Tr(
+                    "Latitude and longitude, for example 45.46, 9.19. " +
+                    "Leave empty to use the time zone."
+                )
+            )
+        }
+        None: {
+            sit.WidgetFrom(statusPtr, false).SetVisible(false)
+            sit.WidgetFrom(locPtr, false).SetVisible(false)
+        }
+    }
+}
+
+fn dynGroupSaveLocation(rootPtr *void, locPtr *void) void {
+    const entryPtr = sinty.ObjectPointer(rootPtr, "dwg-location-entry")
+    if isNull(entryPtr) return
+    const value = texts.Trim(sit.EntryFrom(entryPtr, false).GetText())
+    if value != "" && !ParseDynamicCoordinates(value) return
+    const settingsPtr = sinty.ObjectPointer(rootPtr, "dwg-settings")
+    if !isNull(settingsPtr) {
+        const settings = gio.SettingsFrom(settingsPtr, false)
+        discard sinty.SafeSetString(
+            settings,
+            DynamicWallpaperCoordinatesKey(),
+            value
+        )
+    }
+    discard locPtr
+    dynGroupUpdate(rootPtr)
+}
+
+fn finishDynamicImport(
+    rootPtr *void,
+    $manifest String,
+    $failure String
+) transferable fn() void {
+    fn() void capture(rootPtr, $manifest, $failure) {
+        sinty.ForgetObjectData(rootPtr, "dwg-importing")
+        const importPtr = sinty.ObjectPointer(rootPtr, "dwg-import")
+        if !isNull(importPtr) {
+            const row = sinty.ActionRowFrom(importPtr)
+            if failure != "" {
+                row.SetSubtitle(
+                    i18n.Fill1(i18n.Tr("Could not import: %s"), failure)
+                )
+                sit.WidgetFrom(importPtr, false).AddCssClass("error")
+                return
+            }
+            row.SetSubtitle(dynGroupImportHint())
+        }
+        if failure != "" return
+        const pagePtr = sinty.ObjectPointer(rootPtr, "dwg-page")
+        if !isNull(pagePtr) {
+            DesktopPageFrom(pagePtr).ShowCollection("dynamic-imports")
+        }
+        const settingsPtr = sinty.ObjectPointer(rootPtr, "dwg-settings")
+        if !isNull(settingsPtr) {
+            const settings = gio.SettingsFrom(settingsPtr, false)
+            const uri = gio.FileNewForPath(manifest).GetUri()
+            discard sinty.SafeSetString(settings, "background-picture-uri", uri)
+        }
+    }
+}
+
+fn importDynamicWallpaperPath(rootPtr *void, filePath String) void {
+    sinty.SetObjectText(rootPtr, "dwg-importing", "1")
+    const importPtr = sinty.ObjectPointer(rootPtr, "dwg-import")
+    if !isNull(importPtr) {
+        sinty.ActionRowFrom(importPtr).SetSubtitle(i18n.Tr("Importing…"))
+        sit.WidgetFrom(importPtr, false).RemoveCssClass("error")
+    }
+    const target = text.Copy(filePath)
+    DesktopDispatch(
+        sit.WidgetFrom(rootPtr, false),
+        .User,
+        fn(cancel concurrent.Cancellation) Option<
+        transferable fn() void
+        > capture($target, rootPtr) {
+            discard cancel
+            var manifest = ""
+            var failure = ""
+            match ImportDynamicWallpaperFile(target) {
+                Ok(found): {
+                    manifest = found
+                }
+                Err(err): {
+                    failure = err
+                }
+            }
+            .Some(finishDynamicImport(rootPtr, $manifest, $failure))
+        }
+    )
+}
+
+fn dynGroupChooseFile(rootPtr *void) void {
+    if sinty.ObjectHas(rootPtr, "dwg-importing") return
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(i18n.Tr("Import Dynamic Wallpaper"))
+    const filter = sit.NewFileFilter()
+    filter.SetName(i18n.Tr("Dynamic Wallpapers"))
+    filter.AddSuffix("json")
+    filter.AddSuffix("xml")
+    if DynamicWallpaperHeicSupported() {
+        filter.AddSuffix("heic")
+        filter.AddSuffix("heif")
+    }
+    dialog.SetDefaultFilter(filter)
+    const keeper = sit.FileDialogFrom(dialog.Pointer(), false)
+    const win = match sit.WidgetFrom(rootPtr, false).GetRoot() {
+        Some(found): sit.WindowFrom(found.Pointer(), false)
+        None: sit.NewWindow()
+    }
+    dialog.Open(
+        win,
+        gio.NewCancellable(),
+        fn(source gobject.Object, result gio.AsyncResult) void capture(
+            $keeper,
+            rootPtr
+        ) {
+            discard source
+            const file = keeper.OpenFinish(result) else {
+                return
+            }
+            const chosen = file.GetPath()
+            if chosen != "" {
+                importDynamicWallpaperPath(rootPtr, chosen)
+            }
+        }
+    )
+}
+
+// Constructs the 1:1 DynamicWallpaperGroup for DesktopPage.
+fn NewDynamicWallpaperGroup(page DesktopPage) DynamicWallpaperGroup {
+    const group = sinty.NewDescribedPreferencesGroup(
+        i18n.Tr("Dynamic Wallpaper"),
+        i18n.Tr(
+            "Wallpapers that follow the time of day or the light and dark " +
+            "appearance."
+        )
+    )
+    const rootPtr = group.Root.Pointer()
+    sinty.SetObjectPointer(rootPtr, "dwg-page", page.state())
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const sPtr = gobject.Ref(settings.Pointer())
+    sinty.SetObjectPointer(rootPtr, "dwg-settings", sPtr)
+
+    const statusRow = sinty.NewActionRow("", "")
+    statusRow.SetIconName("preferences-desktop-wallpaper-symbolic")
+    group.AddRow(statusRow.Row)
+    sinty.SetObjectPointer(rootPtr, "dwg-status", statusRow.Row.Pointer())
+
+    const coords = settings.GetString(DynamicWallpaperCoordinatesKey())
+    const locationRow = sinty.NewEntryRow(i18n.Tr("Location"), coords)
+    locationRow.SetIconName("find-location-symbolic")
+    const locPtr = locationRow.Row.Pointer()
+    const entryPtr = locationRow.Entry.Pointer()
+    sinty.SetObjectPointer(rootPtr, "dwg-location", locPtr)
+    sinty.SetObjectPointer(rootPtr, "dwg-location-entry", entryPtr)
+    locationRow.OnEntryActivated(fn() void capture(rootPtr, locPtr) {
+        dynGroupSaveLocation(rootPtr, locPtr)
+    })
+    locationRow.OnChanged(fn() void capture(locPtr, entryPtr) {
+        const value = texts.Trim(sit.EntryFrom(entryPtr, false).GetText())
+        const widget = sit.WidgetFrom(locPtr, false)
+        if value == "" || ParseDynamicCoordinates(value) {
+            widget.RemoveCssClass("error")
+        } else {
+            widget.AddCssClass("error")
+        }
+    })
+    group.AddRow(locationRow.Row)
+
+    const importRow = sinty.NewActionRow(
+        i18n.Tr("Import Dynamic Wallpaper"),
+        dynGroupImportHint()
+    )
+    importRow.SetIconName("document-open-symbolic")
+    importRow.Row.SetActivatable(true)
+    importRow.OnActivated(fn() void capture(rootPtr) {
+        dynGroupChooseFile(rootPtr)
+    })
+    group.AddRow(importRow.Row)
+    sinty.SetObjectPointer(rootPtr, "dwg-import", importRow.Row.Pointer())
+
+    const controller = DynamicWallpaperControllerDefault()
+    const ctrlHandler = controller.ConnectStateChanged(
+        fn() void capture(rootPtr) {
+            dynGroupUpdate(rootPtr)
+        }
+    )
+    const picHandler = sinty.WatchSetting(
+        settings,
+        "background-picture-uri",
+        fn() void capture(rootPtr) {
+            dynGroupUpdate(rootPtr)
+        }
+    )
+    const themeWatch = sinty.OnThemeModeChanged(fn() void capture(rootPtr) {
+        dynGroupUpdate(rootPtr)
+    })
+    discard gobject.ConnectNotice(
+        rootPtr,
+        "destroy",
+        fn() void capture(sPtr, ctrlHandler, picHandler, $themeWatch) {
+            discard themeWatch
+            DynamicWallpaperControllerDefault().DisconnectStateChanged(
+                ctrlHandler
+            )
+            gobject.Disconnect(sPtr, picHandler)
+            gobject.Unref(sPtr)
+        }
+    )
+    dynGroupUpdate(rootPtr)
+    DynamicWallpaperGroup { Group = group }
 }

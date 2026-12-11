@@ -1,0 +1,370 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject as gobject
+import std.parse
+import std.text
+import texts
+
+fn openNotificationsCode() u64 { 20 }
+fn clearNotificationsCode() u64 { 21 }
+fn disableFocusCode() u64 { 22 }
+fn refreshNotificationsCode() u64 { 23 }
+fn clearNotificationGroupCode() u64 { 24 }
+fn expandNotificationGroupCode() u64 { 25 }
+
+fn notificationFocusReason(reason FocusReason) String {
+    match reason {
+        Schedule: i18n.Tr("Scheduled")
+        Presenting: i18n.Tr("While presenting")
+        Fullscreen: i18n.Tr("While a full-screen app or game runs")
+        Profile: i18n.Tr("Set by a profile")
+        _: ""
+    }
+}
+
+fn notificationFocusBanner(state FocusState) FocusBannerState {
+    match state.Mode {
+        Some(mode): FocusBannerState {
+            Active = true IconName = text.Copy(mode.IconName)
+            DisplayName = text.Copy(mode.Name)
+            ReasonLabel = notificationFocusReason(state.Reason)
+        }
+        None: FocusBannerState {
+            Active = false IconName = "" DisplayName = "" ReasonLabel = ""
+        }
+    }
+}
+
+fn notificationFocus(
+    settings gio.Settings, fullscreen bool, presenting bool
+) FocusState {
+    discard fullscreen
+    discard presenting
+    const modes = loadShellFocusModes()
+    var manual = ""
+    if settings.GetBoolean("do-not-disturb") {
+        manual = FocusDoNotDisturb()
+        const schema = notificationSoundSchema()
+        if gio.SchemaHasKey(schema, "focus-mode") {
+            const focus = gio.NewSettings(schema)
+            const selected = focus.GetString("focus-mode")
+            if modes.IndexOf(selected) >= 0 { manual = text.Copy(selected) }
+            const until = focusRememberedUntil()
+            if until > 0 && until <= glib.GetRealTime() / 1000000 {
+                focusSetManual(settings, "", 0)
+                manual = ""
+            }
+        }
+    }
+    if manual != "" return modes.Evaluate(manual, glib.LocalNow(), false, false)
+    match notificationProfileFocus() {
+        Some(profile): {
+            if profile.silences return NewFocusState(.Some(profile.mode), .Profile)
+        }
+        None: {}
+    }
+    NewFocusState(.None, .None)
+}
+
+struct DesktopNotifications {
+    manager NotificationManager
+    display NotificationDisplay
+    center NotificationCenter
+    shade NotificationCenter
+    state gio.Cancellable
+    sidebar Sidebar
+    serviceHandle Option<NotificationService>
+    pendingSave u32
+    digestTimer u32
+    presenting bool
+    suppressAwaySound bool
+
+    fn refresh(&self, emitter sinty.Emitter) void {
+        const history = self.manager.History()
+        var entries = col.NewVec<NotificationEntry>()
+        var index = 0
+        while index < history.Len() {
+            entries.Push(notificationEntry(col.At(history, index), false))
+            index += 1
+        }
+        const now = glib.GetRealTime()
+        self.center.Rebuild(entries, now, emitter)
+        self.shade.Rebuild(entries, now, emitter)
+        self.sidebar.SetNotificationCount(self.manager.Count())
+        match self.serviceHandle {
+            Some(serviceHandle): serviceHandle.PublishLockView(notificationLockItems(history))
+            None: {}
+        }
+    }
+
+    fn SyncFocus(self, settings gio.Settings, fullscreen bool) void {
+        const focus = notificationFocus(settings, fullscreen, self.presenting)
+        self.center.Banner.Sync(notificationFocusBanner(focus))
+        self.shade.Banner.Sync(notificationFocusBanner(focus))
+    }
+
+    fn ShowTestBanner(&self, emitter sinty.Emitter) void {
+        const actions = col.NewVec<String>()
+        const item = NewNotification(
+            999999, "Singularity Debug", "Debug Test Notification",
+            "Sent from the Developer Debug Panel.", "dialog-information",
+            $actions
+        )
+        showNotificationBanner(&self.display, NotificationDelivery {
+            Item = item
+            ShowBanner = true
+            Timeout = -1
+            Critical = false
+        }, emitter)
+    }
+
+    fn scheduleSave(&self, runtime sinty.Runtime) void {
+        if self.pendingSave != 0 return
+        self.pendingSave = runtime.After(700, notificationSaveCode())
+    }
+
+    fn ScheduleDigest(&self, runtime sinty.Runtime) void {
+        if self.digestTimer != 0 { discard glib.SourceRemove(self.digestTimer) }
+        self.digestTimer = 0
+        const delay = nextNotificationDigest()
+        if delay != 0 { self.digestTimer = runtime.After(delay, desktopDigestDueCode()) }
+    }
+
+    fn Digest(&self, settings gio.Settings, fullscreen bool,
+        runtime sinty.Runtime) void {
+        self.digestTimer = 0
+        self.ScheduleDigest(runtime)
+        var id = self.manager.NextId()
+        match self.serviceHandle {
+            Some(serviceHandle): { id = allocateNotificationId(serviceHandle.owners.table,
+                    serviceHandle.next.Ref()) }
+            None: {}
+        }
+        const item = releaseNotificationDigest(&self.manager, id) else { return }
+        const focus = notificationFocus(settings, fullscreen, self.presenting)
+        match focus.Mode {
+            None: {
+                const hints = sinty.NewVariantBuilder("a{sv}")
+                self.manager.sound.Play(hints.End())
+                showNotificationBanner(&self.display, NotificationDelivery {
+                    Item = item ShowBanner = true Timeout = -1 Critical = false
+                }, runtime.Emitter())
+            }
+            Some(mode): { discard mode }
+        }
+        self.refresh(runtime.Emitter())
+        self.scheduleSave(runtime)
+    }
+
+    fn receive(
+        &self, id u32, arguments sinty.Variant, settings gio.Settings, fullscreen bool,
+        runtime sinty.Runtime
+    ) void {
+        if !arguments.Is("(susssasa{sv}i)") return
+        const focus = notificationFocus(settings, fullscreen, self.presenting)
+        const mute = match focus.Mode {
+            Some(mode): mode.MuteSounds
+            None: match notificationProfileFocus() {
+                Some(profile): profile.mode.MuteSounds
+                None: false
+            }
+        }
+        match self.manager.Receive(id, arguments, focus.Mode, mute || self.suppressAwaySound) {
+            Some(delivery): {
+                showNotificationBanner(&self.display, delivery, runtime.Emitter())
+            }
+            None: {
+                discard hideNotificationBanner(&self.display, id, "")
+                match self.serviceHandle {
+                    Some(serviceHandle): serviceHandle.Close(id, 4)
+                    None: {}
+                }
+            }
+        }
+        self.refresh(runtime.Emitter())
+        self.scheduleSave(runtime)
+    }
+
+    fn close(&self, id u32, reason u32, runtime sinty.Runtime) void {
+        discard hideNotificationBanner(&self.display, id, "")
+        if self.manager.Remove(id) {
+            self.refresh(runtime.Emitter())
+            self.scheduleSave(runtime)
+        }
+        match self.serviceHandle {
+            Some(serviceHandle): serviceHandle.Close(id, reason)
+            None: {}
+        }
+    }
+
+    fn CloseUsedCode(&self, id u32, runtime sinty.Runtime) void {
+        self.close(id, 3, runtime)
+    }
+
+    fn clear(&self, runtime sinty.Runtime) void {
+        const ids = self.manager.Clear()
+        var index = 0
+        while index < ids.Len() {
+            var id u32 = 0
+            ids.Visit(index, fn(value u32) void capture(&id) { id = value })
+            self.close(id, 2, runtime)
+            index += 1
+        }
+        self.refresh(runtime.Emitter())
+        self.scheduleSave(runtime)
+    }
+
+    fn handle(
+        &self, code u64, item *void, settings gio.Settings, fullscreen bool,
+        runtime sinty.Runtime
+    ) void {
+        if code == notificationSaveCode() {
+            self.pendingSave = 0
+            self.manager.Save()
+            return
+        }
+        if code == refreshNotificationsCode() {
+            if self.manager.Prune() { self.scheduleSave(runtime) }
+            self.refresh(runtime.Emitter())
+            return
+        }
+        if code == clearNotificationsCode() {
+            self.clear(runtime)
+            return
+        }
+        if code == disableFocusCode() {
+            deactivateNotificationFocus(settings,
+                notificationFocus(settings, fullscreen, self.presenting))
+            self.SyncFocus(settings, fullscreen)
+            return
+        }
+        if isNull(item) return
+        const value = parse.U64(sinty.ObjectText(item, "id")) else { return }
+        const id = u32.From(value) else { return }
+        const payload = sinty.ObjectText(item, "payload")
+        if code == clearNotificationGroupCode() {
+            const history = self.manager.History()
+            var index = 0
+            while index < history.Len() {
+                const entry = col.At(history, index)
+                if entry.GroupKey() == payload {
+                    self.close(entry.Id, 2, runtime)
+                }
+                index += 1
+            }
+            return
+        }
+        if code == expandNotificationGroupCode() {
+            self.center.SetExpanded(payload, id == 1)
+            self.shade.SetExpanded(payload, id == 1)
+            return
+        }
+        if code == notificationReceivedCode() {
+            match sinty.ObjectVariant(item, "notification-arguments") {
+                Some(value): {
+                    self.receive(id, value, settings, fullscreen, runtime)
+                }
+                None: {}
+            }
+            return
+        }
+        if code == notificationClosedCode() {
+            self.close(id, 3, runtime)
+            return
+        }
+        if code == notificationDismissedCode() {
+            self.close(id, 2, runtime)
+            return
+        }
+        if code == notificationExpiredCode() {
+            if hideNotificationBanner(&self.display, id, payload) {
+                match self.serviceHandle {
+                    Some(serviceHandle): serviceHandle.Close(id, 1)
+                    None: {}
+                }
+            }
+            return
+        }
+        if code == notificationActionCode() {
+            match self.serviceHandle {
+                Some(serviceHandle): serviceHandle.Action(id, "ActionInvoked", payload)
+                None: {}
+            }
+            return
+        }
+        if code == notificationReplyCode() && texts.Trim(payload) != "" {
+            match self.serviceHandle {
+                Some(serviceHandle): serviceHandle.Action(id, "NotificationReplied", payload)
+                None: {}
+            }
+            self.close(id, 2, runtime)
+        }
+    }
+
+    fn Stop(&self) void {
+        if self.pendingSave != 0 {
+            discard glib.SourceRemove(self.pendingSave)
+        }
+        if self.digestTimer != 0 { discard glib.SourceRemove(self.digestTimer) }
+        self.manager.Flush()
+        self.manager.StopCodes()
+        closeNotificationDisplay(&self.display)
+    }
+}
+
+fn newDesktopNotificationService(
+    emitter sinty.Emitter, firstId u32
+) Option<NotificationService> {
+    match sinty.SessionBus() {
+        Some(bus): {
+            const serviceHandle = NewNotificationService(bus, emitter, firstId)
+            else problem {
+                warning("Notifications: " + problem)
+                return .None
+            }
+            return .Some($serviceHandle)
+        }
+        None: { return .None }
+    }
+}
+
+fn NewDesktopNotifications(
+    app sit.Application, sidebar Sidebar, emitter sinty.Emitter
+) DesktopNotifications {
+    const manager = NewNotificationManager(emitter)
+    const serviceHandle = newDesktopNotificationService(emitter, manager.NextId())
+    const center = NewNotificationCenter(emitter.Handler(disableFocusCode()))
+    const shade = NewNotificationCenter(emitter.Handler(disableFocusCode()))
+    const widget = sit.WidgetFrom(center.Root.Pointer(), false)
+    const state = gio.NewCancellable()
+    sidebar.SetNotifications(widget, emitter.Handler(clearNotificationsCode()))
+    sidebar.SetShadeNotifications(sit.WidgetFrom(shade.Root.Pointer(), false))
+    const retained = SidebarFrom(sidebar.Pointer())
+    var notifications = DesktopNotifications {
+        manager = manager display = NewNotificationDisplay(app)
+        center = center shade = shade state = state sidebar = retained
+        serviceHandle = serviceHandle
+        pendingSave = 0 digestTimer = 0 presenting = false suppressAwaySound = false
+    }
+    notifications.refresh(emitter)
+    notifications
+}
+
+fn connectDesktopNotificationSettings(
+    emitter sinty.Emitter, key String, code u64
+) Option<gio.Settings> {
+    const schema = notificationSoundSchema()
+    if !gio.SchemaHasKey(schema, key) return .None
+    const settings = gio.NewSettings(schema)
+    discard gobject.ConnectNotice(
+        settings.Pointer(), "changed::" + key,
+        emitter.Handler(code)
+    )
+    .Some(settings)
+}

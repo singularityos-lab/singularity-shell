@@ -1,0 +1,530 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.display
+import std.text
+import sit.glib
+import std.format
+import std.parse
+import texts
+
+export c var appWindowsAddress usize as shell_app_windows_address = 0
+
+fn activeAppWindows(data *void) bool {
+    // SAFETY: all callbacks and the tracker run on the desktop thread.
+    unsafe {
+        return !isNull(data) && pointerAddress(data) == appWindowsAddress
+    }
+}
+
+extern c fn trackWaylandWindows(
+    opened extern c fn(*void, *const u8, *void) void,
+    closed extern c fn(*void, *void) void,
+    focused extern c fn(*void, *void) void,
+    titled extern c fn(*void, *const u8, *void) void,
+    changed extern c fn(*void, i32, i32, i32, *void) void,
+    workspaceOpened extern c fn(*void, *const u8, *void) void,
+    workspaceClosed extern c fn(*void, *void) void,
+    workspaceChanged extern c fn(*void, u32, *void) void,
+    data *void
+) void as singularity_wayland_init
+
+extern c fn trackWaylandOutput(
+    changed extern c fn(*void, *void) void,
+    data *void
+) void as singularity_wayland_set_window_output_changed_callback
+
+extern c fn trackWaylandGeometry(
+    changed extern c fn(*void, *void) void,
+    data *void
+) void as singularity_wayland_set_window_geometry_changed_callback
+
+extern c fn activateWaylandAppWindow(
+    handle *void
+) void as singularity_wayland_activate_window
+
+extern c fn closeWaylandAppWindow(
+    handle *void
+) void as singularity_wayland_close_window
+
+extern c fn activateWaylandAppWorkspace(
+    handle *void
+) void as singularity_wayland_activate_workspace
+
+extern c fn createWaylandAppWorkspace(
+    name *const u8
+) void as singularity_wayland_create_workspace
+
+extern c fn waylandApplicationMonitor(
+    handle *void
+) *void as singularity_wayland_get_window_monitor
+
+extern c fn waylandApplicationWorkspaceConnector(
+    handle *void
+) *const u8 as singularity_wayland_get_workspace_connector
+
+fn windowKey(handle *void) String {
+    format.U64(u64.From(pointerAddress(handle)))
+}
+
+fn nativeWindowHandle(key String) *void {
+    // SAFETY: this restores the opaque handle previously recorded by Wayland.
+    unsafe {
+        const number = parse.U64(key) else { return null<*void>() }
+        return pointerFromAddress<*void>(usize.From(number))
+    }
+}
+
+fn appTrackList(data *void, key String) texts.List {
+    texts.Split(sinty.ObjectText(data, key), 32).Without("")
+}
+
+fn appStoreList(data *void, key String, entries texts.List) void {
+    sinty.SetObjectText(data, key, texts.Join(entries, " "))
+}
+
+fn appStoreWindowText(data *void, key String, field String, value String) void {
+    sinty.SetObjectText(data, field + "." + key, value)
+}
+
+fn appWindowText(data *void, key String, field String) String {
+    sinty.ObjectText(data, field + "." + key)
+}
+
+fn appEmitWindow(data *void, event String, key String) void {
+    sinty.EmitObjectText(data, event, key)
+}
+
+extern c fn appWaylandOpened(
+    handle *void,
+    title *const u8,
+    data *void
+) void as shell_app_wayland_opened {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    var windows = appTrackList(data, "app-windows")
+    if windows.Contains(key) return
+    // SAFETY: the protocol text is live for this callback.
+    unsafe {
+        var id = glib.TextFromPointer(title)
+        if texts.Trim(id) == "" {
+            id = "unknown-wayland-surface"
+        }
+        appStoreWindowText(data, key, "id", id)
+        appStoreWindowText(data, key, "title", id)
+    }
+    appStoreWindowText(data, key, "state", "000")
+    windows.Append(key + "")
+    appStoreList(data, "app-windows", windows)
+    adoptAppWindow(data, key)
+    appEmitWindow(data, "app-window-opened", key)
+    appEmitWindow(data, "app-windows-changed", key)
+}
+
+extern c fn appWaylandClosed(
+    handle *void,
+    data *void
+) void as shell_app_wayland_closed {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    const windows = appTrackList(data, "app-windows")
+    if !windows.Contains(key) return
+    appStoreList(data, "app-windows", windows.Without(key))
+    const recent = appTrackList(data, "app-recent")
+    appStoreList(data, "app-recent", recent.Without(key))
+    if sinty.ObjectText(data, "app-focused") == key {
+        sinty.SetObjectText(data, "app-focused", "")
+        appEmitWindow(data, "app-window-focused", "")
+    }
+    appEmitWindow(data, "app-window-closed", key)
+    appStoreWindowText(data, key, "id", "")
+    appStoreWindowText(data, key, "title", "")
+    appStoreWindowText(data, key, "state", "")
+    appStoreWindowText(data, key, "workspace", "")
+    appStoreWindowText(data, key, "workspace-index", "")
+    appEmitWindow(data, "app-windows-changed", key)
+}
+
+extern c fn appWaylandFocused(
+    handle *void,
+    data *void
+) void as shell_app_wayland_focused {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    const windows = appTrackList(data, "app-windows")
+    if !windows.Contains(key) {
+        sinty.SetObjectText(data, "app-focused", "")
+        appEmitWindow(data, "app-window-focused", "")
+        return
+    }
+    sinty.SetObjectText(data, "app-focused", key)
+    const existing = appTrackList(data, "app-recent").Without(key)
+    var recent = texts.NewList()
+    recent.Append(key + "")
+    var index = 0
+    while index < existing.Len() {
+        recent.Append(existing.At(index))
+        index += 1
+    }
+    appStoreList(data, "app-recent", recent)
+    appEmitWindow(data, "app-window-focused", key)
+}
+
+extern c fn appWaylandTitled(
+    handle *void,
+    title *const u8,
+    data *void
+) void as shell_app_wayland_titled {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    // SAFETY: the protocol text is live for this callback.
+    unsafe {
+        appStoreWindowText(data, key, "title", glib.TextFromPointer(title))
+    }
+    appEmitWindow(data, "app-window-titled", key)
+}
+
+fn windowFlag(value i32) String {
+    if value == 0 return "0"
+    "1"
+}
+
+extern c fn appWaylandState(
+    handle *void,
+    maximized i32,
+    fullscreen i32,
+    minimized i32,
+    data *void
+) void as shell_app_wayland_state {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    const previous = appWindowText(data, key, "state")
+    const state = windowFlag(maximized) + windowFlag(fullscreen) +
+        windowFlag(minimized)
+    appStoreWindowText(data, key, "state", state)
+    if minimized != 0 && texts.ByteAt(previous, 2) != 49 &&
+        sinty.ObjectText(data, "app-focused") == key {
+        appWindowTracker(data).FocusDesktop()
+    }
+    appEmitWindow(data, "app-window-state", key)
+}
+
+extern c fn appWaylandWorkspaceAdded(
+    handle *void,
+    name *const u8,
+    data *void
+) void as shell_app_wayland_workspace_added {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    var spaces = appTrackList(data, "app-workspaces")
+    if spaces.Contains(key) return
+    // SAFETY: the protocol text is live for this callback.
+    unsafe {
+        var title = glib.TextFromPointer(name)
+        if title == "" || title == "Workspace" {
+            title = format.I32(spaces.Len() + 1)
+        }
+        appStoreWindowText(data, key, "workspace-name", title)
+    }
+    spaces.Append(key + "")
+    appStoreList(data, "app-workspaces", spaces)
+    appEmitWindow(data, "app-workspaces-changed", key)
+    if sinty.ObjectText(data, "activate-new-workspace") != "true" return
+    const window = sinty.ObjectText(data, "new-workspace-window")
+    sinty.SetObjectText(data, "activate-new-workspace", "")
+    sinty.SetObjectText(data, "new-workspace-window", "")
+    const tracker = appWindowTracker(data)
+    discard glib.IdleAddFull(200, fn() bool capture($tracker, $window, $key) {
+        if !activeAppWindows(tracker.carrier.Pointer()) return false
+        if window != "" { tracker.MoveToWorkspace(window, key) }
+        tracker.ActivateWorkspace(key)
+        false
+    })
+}
+
+extern c fn appWaylandWorkspaceRemoved(
+    handle *void,
+    data *void
+) void as shell_app_wayland_workspace_removed {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    const spaces = appTrackList(data, "app-workspaces")
+    if !spaces.Contains(key) return
+    const tracker = appWindowTracker(data)
+    const ordinal = format.I32(tracker.workspaceOrdinal(key))
+    const windows = tracker.Windows()
+    var index = 0
+    while index < windows.Len() {
+        const window = windows.At(index)
+        index += 1
+        if tracker.WorkspaceFor(window) == key {
+            appStoreWindowText(data, window, "workspace-index", ordinal)
+        }
+    }
+    appStoreList(data, "app-workspaces", spaces.Without(key))
+    appStoreWindowText(data, key, "workspace-name", "")
+    appStoreWindowText(data, key, "workspace-state", "")
+    adoptAllAppWindows(data)
+    appEmitWindow(data, "app-workspaces-changed", key)
+}
+
+extern c fn appWaylandWorkspaceState(
+    handle *void,
+    flags u32,
+    data *void
+) void as shell_app_wayland_workspace_state {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    const value = format.U32(flags)
+    appStoreWindowText(data, key, "workspace-state", value)
+    if (flags & 1) != 0 { adoptAllAppWindows(data) }
+    appEmitWindow(data, "app-workspaces-changed", key)
+}
+
+extern c fn appWaylandOutput(
+    handle *void,
+    data *void
+) void as shell_app_wayland_output {
+    if !activeAppWindows(data) return
+    const key = windowKey(handle)
+    followAppWindowOutput(data, key)
+    appEmitWindow(data, "app-window-output", key)
+}
+
+extern c fn appWaylandGeometry(
+    handle *void,
+    data *void
+) void as shell_app_wayland_geometry {
+    if !activeAppWindows(data) return
+    appEmitWindow(data, "app-window-geometry", windowKey(handle))
+}
+
+// Tracks the compositor's toplevels and workspaces.
+struct AppWindows {
+    carrier gio.Cancellable
+
+    // Returns the toplevel keys in compositor announcement order.
+    fn Windows(self) texts.List {
+        appTrackList(self.carrier.Pointer(), "app-windows")
+    }
+
+    // Returns focused windows first, with unfocused windows at the end.
+    fn Recent(self) texts.List {
+        var recent = appTrackList(self.carrier.Pointer(), "app-recent")
+        const windows = self.Windows()
+        var index = 0
+        while index < windows.Len() {
+            const key = windows.At(index)
+            if !recent.Contains(key) {
+                recent.Append(key + "")
+            }
+            index += 1
+        }
+        recent
+    }
+
+    // Returns the key of the focused toplevel.
+    fn Focused(self) String {
+        sinty.ObjectText(self.carrier.Pointer(), "app-focused")
+    }
+
+    // Returns the application's compositor ID.
+    fn AppId(self, key String) String {
+        appWindowText(self.carrier.Pointer(), key, "id")
+    }
+
+    // Returns the title last sent by the compositor.
+    fn Title(self, key String) String {
+        appWindowText(self.carrier.Pointer(), key, "title")
+    }
+
+    // Reports whether the toplevel is fullscreen.
+    fn Fullscreen(self, key String) bool {
+        const flags = appWindowText(self.carrier.Pointer(), key, "state")
+        texts.ByteAt(flags, 1) == 49
+    }
+
+    // Reports whether the toplevel is maximized and visible.
+    fn Maximized(self, key String) bool {
+        const flags = appWindowText(self.carrier.Pointer(), key, "state")
+        texts.ByteAt(flags, 0) == 49 && texts.ByteAt(flags, 2) != 49
+    }
+
+    // Reports whether the toplevel is minimized.
+    fn Minimized(self, key String) bool {
+        const flags = appWindowText(self.carrier.Pointer(), key, "state")
+        texts.ByteAt(flags, 2) == 49
+    }
+
+    // Returns the display containing the tracked window, when advertised.
+    fn Monitor(self, key String) Option<display.Monitor> {
+        if !self.Windows().Contains(key) return .None
+        // SAFETY: the live toplevel yields an owned monitor reference.
+        unsafe {
+            const owner = waylandApplicationMonitor(nativeWindowHandle(key))
+            return display.MonitorFromOptional(owner, true)
+        }
+    }
+
+    // Returns the focused window's monitor, or the primary display.
+    fn ActiveMonitor(self) Option<display.Monitor> {
+        const found = self.Monitor(self.Focused())
+        match $found {
+            Some(monitor): { return .Some($monitor) }
+            None: {}
+        }
+        match display.DisplayGetDefault() {
+            Some(current): display.DisplayMonitorAt(current, 0)
+            None: .None
+        }
+    }
+
+    // Clears stale window focus as the desktop gets keyboard focus.
+    fn FocusDesktop(self) void {
+        const owner = self.carrier.Pointer()
+        sinty.SetObjectText(owner, "app-focused", "")
+        appEmitWindow(owner, "app-window-focused", "")
+    }
+
+    // Returns running desktop IDs with duplicates removed.
+    fn RunningApplications(self, catalog DesktopAppCatalog) texts.List {
+        const windows = self.Windows()
+        var ids = texts.NewList()
+        var index = 0
+        while index < windows.Len() {
+            const id = self.AppId(windows.At(index))
+            index += 1
+            const item = match catalog.Resolve(id) {
+                Some(info): info.GetId()
+                None: text.Copy(id)
+            }
+            if item != "" && !ids.Contains(item) {
+                ids.Append(item + "")
+            }
+        }
+        ids
+    }
+
+    // Returns workspace keys in compositor announcement order.
+    fn Workspaces(self) texts.List {
+        appTrackList(self.carrier.Pointer(), "app-workspaces")
+    }
+
+    // Returns the workspace's current display name.
+    fn WorkspaceName(self, key String) String {
+        appWindowText(self.carrier.Pointer(), key, "workspace-name")
+    }
+
+    // Returns the connector assigned to a workspace.
+    fn WorkspaceConnector(self, key String) String {
+        if !self.Workspaces().Contains(key) return ""
+        // SAFETY: the workspace remains live while its connector is copied.
+        unsafe {
+            const connector = waylandApplicationWorkspaceConnector(
+                nativeWindowHandle(key)
+            )
+            return glib.TextFromPointer(connector)
+        }
+    }
+
+    // Reports whether the compositor marked a workspace active.
+    fn WorkspaceActive(self, key String) bool {
+        const flags = parse.U32(
+            appWindowText(self.carrier.Pointer(), key, "workspace-state")
+        ) else { return false }
+        (flags & 1) != 0
+    }
+
+    // Follows an update, with the affected window or workspace key.
+    fn OnChange(self, event String, $callback fn(String) void) void {
+        sinty.OnObjectText(self.carrier.Pointer(), event, $callback)
+    }
+
+    // Asks the compositor to activate an existing toplevel.
+    fn Activate(self, key String) void {
+        if !self.Windows().Contains(key) return
+        // SAFETY: the key identifies a live tracked toplevel.
+        unsafe {
+            activateWaylandAppWindow(nativeWindowHandle(key))
+        }
+    }
+
+    // Asks the compositor to close an existing toplevel.
+    fn Close(self, key String) void {
+        if !self.Windows().Contains(key) return
+        // SAFETY: the key identifies a live tracked toplevel.
+        unsafe {
+            closeWaylandAppWindow(nativeWindowHandle(key))
+        }
+    }
+
+    // Asks the compositor to activate a workspace.
+    fn ActivateWorkspace(self, key String) void {
+        if !self.Workspaces().Contains(key) return
+        // SAFETY: the key identifies a live tracked workspace.
+        unsafe {
+            activateWaylandAppWorkspace(nativeWindowHandle(key))
+        }
+    }
+
+    // Stops delivery before the application's tracker is released.
+    fn Stop(self) void {
+        // SAFETY: the desktop thread owns the tracker and its callbacks.
+        unsafe {
+            if activeAppWindows(self.carrier.Pointer()) {
+                appWindowsAddress = 0
+            }
+        }
+    }
+
+    // Creates missing workspaces according to the desktop settings.
+    fn EnsureWorkspaces(self, dynamic bool, requested i32) void {
+        var count = self.Workspaces().Len()
+        var wanted = requested
+        if dynamic {
+            wanted = 1
+        }
+        while count < wanted {
+            self.CreateWorkspace(format.I32(count + 1))
+            count += 1
+        }
+    }
+
+    // Creates and activates a workspace, optionally moving a window into it.
+    fn CreateActiveWorkspace(self, name String, window String) void {
+        if window != "" && !self.Windows().Contains(window) return
+        const owner = self.carrier.Pointer()
+        sinty.SetObjectText(owner, "activate-new-workspace", "true")
+        sinty.SetObjectText(owner, "new-workspace-window", window)
+        self.CreateWorkspace(name)
+    }
+
+    // Requests a workspace.
+    fn CreateWorkspace(self, name String) void {
+        discard self
+        const title = glib.NewCText(name)
+        // SAFETY: the title outlives the protocol call.
+        unsafe {
+            createWaylandAppWorkspace(title.Pointer())
+        }
+    }
+}
+
+// Begins tracking windows. One tracker lives for the desktop session.
+fn StartAppWindows() AppWindows {
+    const carrier = gio.NewCancellable()
+    const pointer = carrier.Pointer()
+    // SAFETY: the application holds the carrier while callbacks are active.
+    unsafe {
+        appWindowsAddress = pointerAddress(pointer)
+        trackWaylandWindows(
+            appWaylandOpened, appWaylandClosed, appWaylandFocused,
+            appWaylandTitled, appWaylandState, appWaylandWorkspaceAdded,
+            appWaylandWorkspaceRemoved, appWaylandWorkspaceState, pointer
+        )
+        trackWaylandOutput(appWaylandOutput, pointer)
+        trackWaylandGeometry(appWaylandGeometry, pointer)
+    }
+    AppWindows { carrier = carrier }
+}

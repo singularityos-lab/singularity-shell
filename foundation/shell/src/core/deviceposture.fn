@@ -1,0 +1,408 @@
+package shell
+
+import linux
+import sinty
+import sinty.services as services
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+fn desktopPostureCode() u64 { 127 }
+fn desktopPostureSettleCode() u64 { 128 }
+fn desktopLidCode() u64 { 129 }
+fn desktopOrientationCode() u64 { 130 }
+
+fn posturePowerRemote() services.Remote {
+    services.NewRemote("dev.sinty.Power1", "/dev/sinty/Power1", "dev.sinty.Power1")
+}
+
+fn postureUpowerRemote() services.Remote {
+    services.NewRemote("org.freedesktop.UPower", "/org/freedesktop/UPower",
+        "org.freedesktop.UPower")
+}
+
+fn devicePostureProperty(
+    bus sinty.Bus, remote services.Remote, field String,
+    $done fn(sinty.Variant) void
+) void {
+    services.GetProperty(bus, remote, field,
+        fn(value Option<sinty.Variant>) void capture($done) {
+            match value {
+                Some(found): { done(found) }
+                None: {}
+            }
+        })
+}
+
+fn acquireDesktopLid(bus sinty.Bus, state gio.Cancellable, emitter sinty.Emitter)
+void {
+    const pointer = state.Pointer()
+    if sinty.ObjectHas(pointer, "lid-claim") return
+    sinty.SetObjectText(pointer, "lid-claim", "1")
+    var args = sinty.NewVariantBuilder("(ssss)")
+    args.Add(sinty.VariantText("handle-lid-switch"))
+    args.Add(sinty.VariantText("Singularity"))
+    args.Add(sinty.VariantText("Set by the desktop"))
+    args.Add(sinty.VariantText("block"))
+    const retained = gio.CancellableFrom(pointer, false)
+    bus.CallTakingFile(loginBus(), loginManagerPath(), loginManagerInterface(),
+        "Inhibit", args.End(), 3000,
+        fn(reply Option<sinty.Variant>, fd i32, problem String) void
+        capture($retained, emitter) {
+            discard reply
+            const owner = retained.Pointer()
+            if fd < 0 {
+                sinty.ForgetObjectData(owner, "lid-claim")
+                if problem != "" { warning("Lid: " + problem) }
+                return
+            }
+            if sinty.ObjectHas(owner, "posture-stopped") {
+                linux.CloseDescriptor(fd)
+                return
+            }
+            sinty.SetObjectNumber(owner, "lid-inhibitor", f64.From(fd))
+            emitter.Emit(desktopPostureCode())
+        })
+}
+
+fn orientationTurns(value String) i32 {
+    match Option.Some((value) + "") {
+        Some("left-up"): 1
+        Some("bottom-up"): 2
+        Some("right-up"): 3
+        _: 0
+    }
+}
+
+fn rotatedDisplayTransform(base i32, turns i32) i32 {
+    var flip = 0
+    if base >= 4 { flip = 4 }
+    flip + (base - flip + turns) % 4
+}
+
+fn postureMode(
+    displays DisplayManager, name String, id String, fold sinty.Fold
+) i32 {
+    match displays.PreferredMode(id) {
+        Some(mode): {
+            if fold.IsInnerOutput(name, mode.Width, mode.Height) return 1
+            if fold.IsCoverOutput(name, mode.Width, mode.Height) return 2
+        }
+        None: {
+            if fold.IsInnerOutput(name, 0, 0) return 1
+            if fold.IsCoverOutput(name, 0, 0) return 2
+        }
+    }
+    0
+}
+
+struct DesktopDevicePosture {
+    state gio.Cancellable
+    system Option<sinty.Bus>
+    lidSubscription u32
+    sensorSubscription u32
+    fold sinty.Fold
+    foldChange i32
+    closed bool
+    doneLid bool
+    folded bool
+    doze bool
+    pending u32
+    tucked texts.List
+    lidHidden texts.List
+
+    fn Lid(&self, value String, runtime sinty.Runtime) void {
+        const closed = value == "closed"
+        if closed != self.closed { self.doneLid = false }
+        self.closed = closed
+        self.Schedule(runtime)
+    }
+
+    fn Schedule(&self, runtime sinty.Runtime) void {
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.pending = runtime.After(800, desktopPostureSettleCode())
+    }
+
+    fn SyncSensor(self, settings gio.Settings, emitter sinty.Emitter) void {
+        const bus = self.system else { return }
+        const pointer = self.state.Pointer()
+        if sinty.ObjectHas(pointer, "orientation-changing") return
+        const quiet = gio.SettingsHasKey(settings, "orientation-lock") &&
+            settings.GetBoolean("orientation-lock")
+        const kind = sinty.FormFactorCurrent()
+        const mobile = sinty.FormFactorKindEquals(kind, .Phone) ||
+            sinty.FormFactorKindEquals(kind, .Tablet)
+        const available = sinty.ObjectText(pointer, "has-accelerometer") == "yes"
+        const want = available && mobile && !quiet
+        if want == sinty.ObjectHas(pointer, "orientation-claimed") return
+        const remote = posturePowerRemote()
+        var operation = "ReleaseOrientation"
+        if want { operation = "ClaimOrientation" }
+        else { sinty.ForgetObjectData(pointer, "orientation-claimed") }
+        sinty.SetObjectText(pointer, "orientation-changing", "1")
+        const owner = gio.CancellableFrom(pointer, false)
+        bus.CallWith(remote.Name, remote.Path, remote.Interface, operation,
+            sinty.VariantTuple0(), 1, 5000,
+            fn(reply Option<sinty.Variant>, problem String) void
+            capture(bus, $owner, want, emitter) {
+                const state = owner.Pointer()
+                sinty.ForgetObjectData(state, "orientation-changing")
+                if sinty.ObjectHas(state, "posture-stopped") return
+                if want && problem == "" {
+                    sinty.SetObjectText(state, "orientation-claimed", "1")
+                    devicePostureProperty(bus, posturePowerRemote(), "Orientation",
+                        fn(value sinty.Variant) void capture(emitter) {
+                            if value.Is("s") {
+                                desktopTextEvent(emitter, desktopOrientationCode(),
+                                    value.Text())
+                            }
+                        })
+                }
+                discard reply
+                if !want || problem == "" { emitter.Emit(desktopPostureCode()) }
+            })
+    }
+
+    fn SetOrientation(self, value String, runtime sinty.Runtime) void {
+        if value == "undefined" || value == "" return
+        sinty.SetObjectText(self.state.Pointer(), "orientation", value)
+        runtime.Emitter().Emit(desktopPostureCode())
+    }
+
+    fn FoldWindows(&self, windows AppWindows, closed bool) void {
+        if closed == self.folded || !self.fold.Clamshell() return
+        if !closed {
+            var index = 0
+            while index < self.tucked.Len() {
+                windows.SetMinimized(self.tucked.At(index), false)
+                index += 1
+            }
+            self.tucked = texts.NewList()
+            return
+        }
+        const keys = windows.Windows()
+        var index = 0
+        while index < keys.Len() {
+            const id = keys.At(index)
+            index += 1
+            if windows.Minimized(id) continue
+            windows.SetMinimized(id, true)
+            self.tucked.Append(text.Copy(id))
+        }
+    }
+
+    fn Apply(&self, hardware DisplayManager, windows AppWindows,
+        settings gio.Settings, runtime sinty.Runtime) void {
+        self.pending = 0
+        const state = self.state.Pointer()
+        const fold = self.fold
+        const folded = fold.Foldable() && !fold.Convertible() &&
+            sinty.FoldPostureId(fold.Posture()) == "closed"
+        self.FoldWindows(windows, folded)
+        const newlyFolded = folded && !self.folded
+        self.folded = folded
+        const convert = fold.Convertible() && sinty.FoldPostureIsTablet(fold.Posture())
+        if convert != self.doze {
+            self.doze = convert
+            runtime.Emitter().Emit(desktopShortcutConfigCode())
+        }
+        var external = false
+        var cover = false
+        const heads = hardware.Heads()
+        var index = 0
+        while index < heads.Len() {
+            const id = heads.At(index)
+            index += 1
+            const name = hardware.Connector(id)
+            if postureMode(hardware, name, id, fold) == 2 { cover = true }
+            if !sinty.FoldIsBuiltin(name) && hardware.Enabled(id) { external = true }
+        }
+        const hasLid = sinty.ObjectHas(state, "lid-inhibitor") &&
+            (!fold.Foldable() || fold.Convertible())
+        if newlyFolded {
+            var actionName = dockSettingsString(settings, "fold-close-action", "continue")
+            if !cover { actionName = "suspend" }
+            if actionName == "lock" { shortcutLockScreen() }
+            if actionName == "suspend" { desktopPowerAction("Suspend") }
+        }
+        const docked = dockSettingsString(settings, "lid-close-docked-action", "")
+        const lidClosed = self.closed && hasLid
+        if lidClosed && !self.doneLid {
+            self.doneLid = true
+            var actionName = dockSettingsString(settings, "lid-close-action", "suspend")
+            if external { actionName = docked }
+            if actionName == "lock" { shortcutLockScreen() }
+            if actionName == "suspend" { desktopPowerAction("Suspend") }
+        }
+        const disableLid = lidClosed && external && docked != "suspend"
+        const orient = sinty.ObjectHas(state, "orientation-claimed") &&
+            sinty.ObjectText(state, "orientation") != ""
+        const turns = orientationTurns(sinty.ObjectText(state, "orientation"))
+        var hidden = self.lidHidden.Without("")
+        hardware.ApplyPolicy(fn(id String, name String, enabled i32, transform i32)
+            DisplayHeadPolicy capture(hardware, fold, state, folded, cover,
+                disableLid, orient, turns, &hidden) {
+                var wanted = enabled
+                var rotation = transform
+                const screen = postureMode(hardware, name, id, fold)
+                if fold.Foldable() && !fold.Convertible() && cover {
+                    if screen == 1 {
+                        wanted = 1
+                        if folded { wanted = 0 }
+                    }
+                    if screen == 2 {
+                        wanted = 0
+                        if folded { wanted = 1 }
+                    }
+                }
+                if disableLid && sinty.FoldIsBuiltin(name) {
+                    if wanted != 0 && !hidden.Contains(name) {
+                        hidden.Append(text.Copy(name))
+                    }
+                    wanted = 0
+                } else {
+                    if hidden.Contains(name) {
+                        wanted = 1
+                        hidden = hidden.Without(name)
+                    }
+                }
+                if sinty.FoldIsBuiltin(name) || screen != 0 {
+                    const key = "orientation-base:" + name
+                    if orient {
+                        if !sinty.ObjectHas(state, key) {
+                            sinty.SetObjectNumber(state, key, f64.From(transform))
+                        }
+                        rotation = rotatedDisplayTransform(inputNumber(state, key),
+                            turns)
+                    } else {
+                        if sinty.ObjectHas(state, key) {
+                            rotation = inputNumber(state, key)
+                            sinty.ForgetObjectData(state, key)
+                        }
+                    }
+                }
+                DisplayHeadPolicy { enabled = wanted transform = rotation }
+            })
+        self.lidHidden = $hidden
+    }
+
+    fn Stop(&self) void {
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.pending = 0
+        self.fold.DisconnectChanged(self.foldChange)
+        const state = self.state.Pointer()
+        sinty.SetObjectText(state, "posture-stopped", "1")
+        match self.system {
+            Some(bus): {
+                bus.Unsubscribe(self.lidSubscription)
+                bus.Unsubscribe(self.sensorSubscription)
+                if sinty.ObjectHas(state, "orientation-claimed") {
+                    const remote = posturePowerRemote()
+                    bus.CallWith(remote.Name, remote.Path, remote.Interface,
+                        "ReleaseOrientation", sinty.VariantTuple0(), 1, 2000,
+                        fn(reply Option<sinty.Variant>, problem String) void {
+                            discard reply
+                            discard problem
+                        })
+                }
+            }
+            None: {}
+        }
+        if sinty.ObjectHas(state, "lid-inhibitor") {
+            linux.CloseDescriptor(inputNumber(state, "lid-inhibitor"))
+            sinty.ForgetObjectData(state, "lid-inhibitor")
+        }
+    }
+}
+
+fn StartDesktopDevicePosture(
+    settings gio.Settings, emitter sinty.Emitter
+) DesktopDevicePosture {
+    const fold = sinty.FoldDefault()
+    const changed = fold.OnChanged(fn(old sinty.FoldPosture) void capture(emitter) {
+        discard old
+        emitter.Emit(desktopPostureCode())
+    })
+    const state = gio.NewCancellable()
+    const bus = sinty.SystemBus()
+    var lid u32 = 0
+    var sensor u32 = 0
+    match bus {
+        Some(found): {
+            const guard = gio.CancellableFrom(state.Pointer(), false)
+            lid = services.WatchProperties(found, postureUpowerRemote(),
+                fn(values sinty.Variant, names texts.List) void
+                capture($guard, found, emitter) {
+                    discard names
+                    if services.BoolOf(values, "LidIsPresent", false) {
+                        acquireDesktopLid(found, guard, emitter)
+                    }
+                    match values.Lookup("LidIsClosed") {
+                        Some(value): emitDesktopLid(emitter, value.Bool())
+                        None: {}
+                    }
+                })
+            const present = gio.CancellableFrom(state.Pointer(), false)
+            devicePostureProperty(found, postureUpowerRemote(), "LidIsPresent",
+                fn(value sinty.Variant) void capture($present, found, emitter) {
+                    if value.Is("b") && value.Bool() {
+                        acquireDesktopLid(found, present, emitter)
+                    }
+                })
+            devicePostureProperty(found, postureUpowerRemote(), "LidIsClosed",
+                fn(value sinty.Variant) void capture(emitter) {
+                    if value.Is("b") { emitDesktopLid(emitter, value.Bool()) }
+                })
+            const orientation = gio.CancellableFrom(state.Pointer(), false)
+            sensor = services.WatchProperties(found, posturePowerRemote(),
+                fn(values sinty.Variant, names texts.List) void
+                capture($orientation, emitter) {
+                    discard names
+                    match values.Lookup("HasAccelerometer") {
+                        Some(value): setPostureSensor(orientation, value, emitter)
+                        None: {}
+                    }
+                    const value = values.LookupText("Orientation", "")
+                    if value != "" {
+                        desktopTextEvent(emitter, desktopOrientationCode(), value)
+                    }
+                })
+            const initial = gio.CancellableFrom(state.Pointer(), false)
+            devicePostureProperty(found, posturePowerRemote(), "HasAccelerometer",
+                fn(value sinty.Variant) void capture($initial, emitter) {
+                    setPostureSensor(initial, value, emitter)
+                })
+        }
+        None: {}
+    }
+    for key in ["orientation-lock", "form-factor", "fold-close-action",
+        "lid-close-action", "lid-close-docked-action"] {
+        if gio.SettingsHasKey(settings, key) {
+            discard gobject.ConnectNotice(settings.Pointer(), "changed::" + key,
+                emitter.Handler(desktopPostureCode()))
+        }
+    }
+    DesktopDevicePosture {
+        state = state system = bus lidSubscription = lid sensorSubscription = sensor
+        fold = fold foldChange = changed closed = false doneLid = false
+        folded = false doze = false pending = 0 tucked = texts.NewList()
+        lidHidden = texts.NewList()
+    }
+}
+
+fn emitDesktopLid(emitter sinty.Emitter, closed bool) void {
+    var change = "opened"
+    if closed { change = "closed" }
+    desktopTextEvent(emitter, desktopLidCode(), change)
+}
+
+fn setPostureSensor(state gio.Cancellable, value sinty.Variant,
+    emitter sinty.Emitter) void {
+    if !value.Is("b") return
+    var available = "no"
+    if value.Bool() { available = "yes" }
+    sinty.SetObjectText(state.Pointer(), "has-accelerometer", available)
+    emitter.Emit(desktopPostureCode())
+}

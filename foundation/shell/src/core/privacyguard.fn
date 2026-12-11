@@ -1,0 +1,339 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import sit.glib
+import std.collections
+import std.format
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn desktopPrivacyTickCode() u64 { 156 }
+fn desktopPrivacyLocationCode() u64 { 157 }
+fn desktopPrivacyRevokedCode() u64 { 158 }
+
+struct PrivacyTimelineEntry implements col.Cloner<PrivacyTimelineEntry> {
+    app String
+    category String
+    kind String
+    started i64
+    ended i64
+
+    fn Clone(self) PrivacyTimelineEntry {
+        PrivacyTimelineEntry { app = text.Copy(self.app)
+            category = text.Copy(self.category) kind = text.Copy(self.kind)
+            started = self.started ended = self.ended }
+    }
+
+    fn key(self) String { self.category + "\n" + self.app }
+}
+
+fn privacyTimelinePath() String {
+    path.Join(glib.GetUserStateDir(), "singularity/privacy-timeline.json")
+}
+
+fn privacyLeasePath() String {
+    path.Join(glib.GetUserStateDir(), "singularity/privacy-leases.json")
+}
+
+fn privacyTimelineEntry(&fields json.Object) PrivacyTimelineEntry {
+    const start = aegisMemberInt(&fields, "started")
+    var end = aegisMemberInt(&fields, "ended")
+    if end == 0 { end = start }
+    PrivacyTimelineEntry {
+        app = historyMemberText(&fields, "app", "")
+        category = historyMemberText(&fields, "category", "")
+        kind = historyMemberText(&fields, "kind", "use")
+        started = start ended = end
+    }
+}
+
+fn loadPrivacyTimeline(&timeline DesktopPrivacy, data String) void {
+    const root = json.Parse(data) else { return }
+    match root {
+        Object(fields): {
+            var object = fields
+            match object.Take("auto-revoke") {
+                Some(setting): { timeline.autoRevoke = sjson.BoolOf(setting) }
+                None: {}
+            }
+            match object.Take("first-seen") {
+                Some(Object(keys)): {
+                    var entries = keys
+                    while true {
+                        const field = entries.PopFront() else { break }
+                        const seconds = sjson.IntOf(field.Value)
+                        timeline.firstSeen.Set(field.Key, shellAppSeconds { value = seconds })
+                    }
+                }
+                _: {}
+            }
+            match object.Take("entries") {
+                Some(Array(values)): {
+                    var entries = values
+                    while true {
+                        const item = entries.PopFront() else { break }
+                        match item {
+                            Object(value): {
+                                var fields = value
+                                const entry = privacyTimelineEntry(&fields)
+                                if entry.app != "" && entry.category != "" {
+                                    timeline.entries.Push(entry)
+                                }
+                            }
+                            _: {}
+                        }
+                    }
+                }
+                _: {}
+            }
+        }
+        _: {}
+    }
+}
+
+fn privacyLocationLookup(bus sinty.Bus, emitter sinty.Emitter) void {
+    services.LookupPermissions(bus, "location", "location",
+        fn($found Option<own collections.Queue<services.PermissionEntry>>) void
+        capture(emitter) {
+            match $found {
+                Some(rows): {
+                    var permissions = rows
+                    var entries = sinty.NewVariantBuilder("a(sx)")
+                    while !permissions.IsEmpty() {
+                        const row = permissions.Dequeue() else { break }
+                        if row.Values.Len() < 2 continue
+                        const used = signedOfWide(row.Values.At(1))
+                        if used <= 0 continue
+                        entries.Add(sinty.VariantTuple2(
+                                sinty.VariantText(row.AppId), sinty.VariantInt64(used)))
+                    }
+                    desktopTextEvent(emitter, desktopPrivacyLocationCode(),
+                        entries.End().Print())
+                }
+                None: {}
+            }
+        })
+}
+
+fn permissionUsageNotice(items col.Vec<PrivacyTimelineEntry>) String {
+    var cameras = texts.NewList()
+    var microphones = texts.NewList()
+    if dictationMicrophoneInUse() { microphones = dictationMicrophoneLabels() }
+    var index = 0
+    while index < items.Len() {
+        const event = col.At(items, index)
+        index += 1
+        if event.ended != 0 continue
+        if event.category == "camera" { cameras.Append(event.app + "") }
+        if event.category == "microphone" && !microphones.Contains(event.app) {
+            microphones.Append(event.app + "")
+        }
+    }
+    var lines = texts.NewList()
+    if cameras.Len() != 0 {
+        lines.Append(i18n.Tr("Camera") + ": " + texts.Join(cameras, ", "))
+    }
+    if microphones.Len() != 0 {
+        lines.Append(i18n.Tr("Microphone") + ": " + texts.Join(microphones, ", "))
+    }
+    texts.Join(lines, "\n")
+}
+
+struct DesktopPrivacy {
+    entries col.Vec<PrivacyTimelineEntry>
+    firstSeen col.Map<shellAppSeconds>
+    location col.Map<shellAppSeconds>
+    state gio.Cancellable
+    writer system.DurableFile
+    bus Option<sinty.Bus>
+    tick u32
+    locationWatch u32
+    autoRevoke bool
+    dirty bool
+    turns i32
+
+    fn Save(&self) void {
+        if !self.dirty return
+        self.dirty = false
+        const now = glib.GetRealTime()
+        var kept = col.NewVec<PrivacyTimelineEntry>()
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        settingsIndexBool(&writer, "auto-revoke", self.autoRevoke)
+        writer.SetMemberName("first-seen")
+        writer.BeginObject()
+        self.firstSeen.Each(fn(name String, seen shellAppSeconds) void capture(&writer) {
+            writer.SetMemberName(name)
+            writer.AddIntValue(seen.value)
+        })
+        writer.EndObject()
+        writer.SetMemberName("entries")
+        writer.BeginArray()
+        const cutoff = now - 2592000000000
+        var index = 0
+        while index < self.entries.Len() {
+            const event = col.At(self.entries, index)
+            index += 1
+            if event.ended != 0 && event.started < cutoff continue
+            var end = event.ended
+            if end == 0 { end = now }
+            writer.BeginObject()
+            settingsIndexText(&writer, "app", event.app)
+            settingsIndexText(&writer, "category", event.category)
+            settingsIndexText(&writer, "kind", event.kind)
+            writer.SetMemberName("started")
+            writer.AddIntValue(event.started)
+            writer.SetMemberName("ended")
+            writer.AddIntValue(end)
+            writer.EndObject()
+            kept.Push(event)
+        }
+        writer.EndArray()
+        writer.EndObject()
+        self.writer.Write(writer.Text())
+        self.entries = $kept
+    }
+
+    fn SyncDevices(&self, encoded String, button sit.Button,
+        windows AppWindows, emitter sinty.Emitter) void {
+        const active = match sinty.ParseVariant("a(ss)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const now = glib.GetRealTime()
+        var seen = texts.NewList()
+        var index = 0
+        while index < active.Len() {
+            const row = active.At(index)
+            index += 1
+            seen.Append(row.At(1).Text() + "\n" + row.At(0).Text())
+        }
+        var live = texts.NewList()
+        var ended = texts.NewList()
+        index = 0
+        while index < self.entries.Len() {
+            var item = col.At(self.entries, index)
+            if item.ended == 0 {
+                const key = item.key()
+                if seen.Contains(key) { live.Append(key) }
+                else {
+                    ended.Append(key)
+                    item.ended = now
+                    self.entries.Put(index, $item)
+                    self.dirty = true
+                }
+            }
+            index += 1
+        }
+        index = 0
+        while index < active.Len() {
+            const row = active.At(index)
+            index += 1
+            const app = row.At(0).Text()
+            const category = row.At(1).Text()
+            const key = category + "\n" + app
+            if live.Contains(key) continue
+            self.entries.Push(PrivacyTimelineEntry { app = app category = category
+                kind = "use" started = now ended = 0 })
+            self.dirty = true
+        }
+        if ended.Len() > 0 { self.Expire(windows, ended, emitter) }
+        const notice = permissionUsageNotice(self.entries)
+        button.SetTooltipText(notice)
+        button.SetVisible(notice != "")
+        self.Save()
+    }
+
+    fn SyncLocation(&self, encoded String, emitter sinty.Emitter) void {
+        const rows = match sinty.ParseVariant("a(sx)", encoded) {
+            Some(found): found
+            None: { return }
+        }
+        const clock = glib.GetMonotonicTime()
+        const real = glib.GetRealTime()
+        var index = 0
+        while index < rows.Len() {
+            const row = rows.At(index)
+            index += 1
+            const app = row.At(0).Text()
+            const used = row.At(1).Int64()
+            if used <= 0 || used > clock continue
+            const before = col.Get(self.location, app)
+            self.location.Set(app, shellAppSeconds { value = used })
+            const former = before else { continue }
+            if former.value == used continue
+            const timestamp = real - (clock - used)
+            self.entries.Push(PrivacyTimelineEntry { app = app + "" category = "location"
+                kind = "use" started = timestamp ended = timestamp })
+            self.dirty = true
+            self.WithdrawOnce(app, "location", emitter)
+        }
+        self.Save()
+    }
+
+    fn Revoked(&self, value String) void {
+        const result = match sinty.ParseVariant("(sss)", value) {
+            Some(found): found
+            None: { return }
+        }
+        const now = glib.GetRealTime()
+        self.entries.Push(PrivacyTimelineEntry { app = result.At(0).Text()
+            category = result.At(1).Text() kind = result.At(2).Text()
+            started = now ended = now })
+        self.dirty = true
+        self.Save()
+    }
+
+    fn Stop(&self) void {
+        discard glib.SourceRemove(self.tick)
+        match self.bus {
+            Some(bus): bus.Unsubscribe(self.locationWatch)
+            None: {}
+        }
+        self.Save()
+        self.writer.Flush()
+    }
+}
+
+fn StartDesktopPrivacy(emitter sinty.Emitter) DesktopPrivacy {
+    const file = privacyTimelinePath()
+    const state = gio.NewCancellable()
+    const tick = glib.TimeoutAddSecondsFull(0, 4,
+        fn() bool capture(emitter) {
+            emitter.Emit(desktopPrivacyTickCode())
+            true
+        })
+    var privacy = DesktopPrivacy { entries = col.NewVec<PrivacyTimelineEntry>()
+        state = state firstSeen = col.NewMap<shellAppSeconds>()
+        location = col.NewMap<shellAppSeconds>() writer = system.NewPrivateDurableFile(file)
+        bus = sinty.SessionBus() tick = tick locationWatch = 0 autoRevoke = true
+        dirty = false turns = 0 }
+    match fs.ReadTextSync(file, 8388608) {
+        Ok(written): loadPrivacyTimeline(&privacy, written)
+        Err(problem): { discard problem }
+    }
+    match privacy.bus {
+        Some(bus): {
+            privacy.locationWatch = services.WatchPermissions(bus,
+                fn(table String, id String) void capture(bus, emitter) {
+                    if table == "location" && id == "location" {
+                        privacyLocationLookup(bus, emitter)
+                    }
+                })
+            privacyLocationLookup(bus, emitter)
+        }
+        None: {}
+    }
+    pollPrivacyDeviceGraph(emitter)
+    privacy
+}

@@ -1,0 +1,165 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit.gio as gio
+import std.text
+
+fn desktopCallStateEvent() String { "desktop-call-state" }
+
+struct DesktopCalls {
+    state gio.Cancellable
+    bus Option<sinty.Bus>
+    watches col.Vec<u32>
+
+    fn Active(self) bool {
+        sinty.ObjectHas(self.state.Pointer(), "voice-active")
+    }
+
+    fn Stop(self) void {
+        const pointer = self.state.Pointer()
+        services.AppAudioDefault().FollowCalls(false)
+        sinty.SetObjectText(pointer, "stopped", "1")
+        match self.bus {
+            Some(bus): {
+                var index = 0
+                while index < self.watches.Len() {
+                    bus.Unsubscribe(col.At(self.watches, index))
+                    index += 1
+                }
+            }
+            None: {}
+        }
+    }
+}
+
+fn setDesktopCallState(owner gio.Cancellable, active bool) void {
+    const pointer = owner.Pointer()
+    if sinty.ObjectHas(pointer, "stopped") return
+    if sinty.ObjectHas(pointer, "voice-active") == active return
+    if active { sinty.SetObjectText(pointer, "voice-active", "1") }
+    else { sinty.ForgetObjectData(pointer, "voice-active") }
+    services.AppAudioDefault().FollowCalls(active)
+    sinty.EmitObjectEvent(pointer, desktopCallStateEvent())
+}
+
+fn updateDesktopHfp(owner gio.Cancellable) void {
+    if sinty.ObjectHas(owner.Pointer(), "ofono") return
+    const inputs = services.AudioManagerDefault().Sources()
+    var index = 0
+    while index < inputs.Len() {
+        if text.StartsWith(col.At(inputs, index).Name, "bluez_input") {
+            setDesktopCallState(owner, true)
+            return
+        }
+        index += 1
+    }
+    setDesktopCallState(owner, false)
+}
+
+fn desktopCallRequestActive(owner gio.Cancellable, request f64) bool {
+    const pointer = owner.Pointer()
+    !sinty.ObjectHas(pointer, "stopped") &&
+        sinty.ObjectNumber(pointer, "request", 0.0) == request
+}
+
+fn checkDesktopModemCalls(
+    bus sinty.Bus, owner gio.Cancellable, modems sinty.Variant,
+    index i32, request f64
+) void {
+    if !desktopCallRequestActive(owner, request) return
+    if index >= modems.Len() {
+        setDesktopCallState(owner, false)
+        return
+    }
+    const path = modems.At(index).At(0).Text()
+    bus.CallWith("org.ofono", path, "org.ofono.VoiceCallManager", "GetCalls",
+        sinty.VariantTuple0(), 0, 2000, fn(
+            reply Option<sinty.Variant>, problem String
+        ) void capture(bus, owner, modems, index, request) {
+            discard problem
+            if !desktopCallRequestActive(owner, request) return
+            match reply {
+                Some(rows): {
+                    if rows.Is("(a(oa{sv}))") && rows.At(0).Len() != 0 {
+                        setDesktopCallState(owner, true)
+                        return
+                    }
+                }
+                None: {}
+            }
+            checkDesktopModemCalls(bus, owner, modems, index + 1, request)
+        })
+}
+
+fn refreshDesktopCalls(bus sinty.Bus, owner gio.Cancellable) void {
+    const pointer = owner.Pointer()
+    if sinty.ObjectHas(pointer, "stopped") return
+    const request = sinty.ObjectNumber(pointer, "request", 0.0) + 1.0
+    sinty.SetObjectNumber(pointer, "request", request)
+    bus.CallWith("org.ofono", "/", "org.ofono.Manager", "GetModems",
+        sinty.VariantTuple0(), 0, 2000, fn(
+            reply Option<sinty.Variant>, problem String
+        ) void capture(bus, owner, request) {
+            discard problem
+            if !desktopCallRequestActive(owner, request) return
+            match reply {
+                Some(rows): {
+                    if rows.Is("(a(oa{sv}))") && rows.At(0).Len() != 0 {
+                        sinty.SetObjectText(owner.Pointer(), "ofono", "1")
+                        const modems = rows.At(0)
+                        checkDesktopModemCalls(bus, owner, modems, 0, request)
+                        return
+                    }
+                }
+                None: {}
+            }
+            sinty.ForgetObjectData(owner.Pointer(), "ofono")
+            updateDesktopHfp(owner)
+        })
+}
+
+fn StartDesktopCalls() DesktopCalls {
+    const owner = gio.NewCancellable()
+    services.AppAudioDefault().FollowCalls(false)
+    const system = sinty.SystemBus()
+    var calls = DesktopCalls {
+        state = owner bus = system watches = col.NewVec<u32>()
+    }
+    services.AudioManagerDefault().OnDevicesChanged(
+        fn() void capture(owner) { updateDesktopHfp(owner) }
+    )
+    match system {
+        Some(bus): {
+            const signals = [
+                "ModemAdded", "ModemRemoved", "CallAdded", "CallRemoved"
+            ]
+            for member in signals {
+                const watch = bus.Subscribe("org.ofono", "", member, "", "",
+                    fn(sender String, args sinty.Variant) void
+                    capture(bus, owner) {
+                        discard sender
+                        discard args
+                        refreshDesktopCalls(bus, owner)
+                    })
+                calls.watches.Push(watch)
+            }
+            calls.watches.Push(bus.WatchName("org.ofono",
+                    fn(up bool) void capture(bus, owner) {
+                    if up {
+                        refreshDesktopCalls(bus, owner)
+                        return
+                    }
+                    const pointer = owner.Pointer()
+                    const old = sinty.ObjectNumber(pointer, "request", 0.0)
+                    sinty.SetObjectNumber(pointer, "request", old + 1.0)
+                    sinty.ForgetObjectData(pointer, "ofono")
+                    updateDesktopHfp(owner)
+                }))
+            refreshDesktopCalls(bus, owner)
+        }
+        None: updateDesktopHfp(owner)
+    }
+    calls
+}

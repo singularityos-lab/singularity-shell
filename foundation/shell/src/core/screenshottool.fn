@@ -1,0 +1,1000 @@
+package shell
+
+import reals
+import sinty
+import sinty.i18n
+import sit
+import sit.cairo as cairo
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+extern c fn communicateRegion(
+    process *void, input *const u8, stop *void,
+    completed extern c fn(*void, *void, *void) void, data *void
+) void as g_subprocess_communicate_utf8_async
+
+extern c fn regionResult(
+    process *void, result *void, output **u8, stderr **u8, problem **void
+) i32 as g_subprocess_communicate_utf8_finish
+
+fn desktopCaptureRegionCode() u64 { 123 }
+
+fn desktopCaptureUnavailableCode() u64 { 219 }
+
+fn showScreenshotUnavailable(app sit.Application) void {
+    if shellPromptLocked() return
+    const dialog = NewPowerConfirmDialog(
+        app,
+        i18n.Tr("Screenshots unavailable"),
+        "camera-photo-symbolic",
+        i18n.Tr(
+            "Singularity could not capture a screenshot. The screenshot " +
+            "service is not available in this session. This usually means " +
+            "you are not running inside the Singularity session, or " +
+            "xdg-desktop-portal-singularity is not installed. See the " +
+            "documentation for details."
+        ),
+        i18n.Tr("Open documentation"),
+        false,
+        fn() void {
+            const context = gio.NewAppLaunchContext()
+            const uri = "https://sinty.dev/docs/troubleshooting/"
+            match gio.LaunchDefaultForUri(uri, context) {
+                Ok(opened): { discard opened }
+                Err(problem): { warning(problem.Message) }
+            }
+        }
+    )
+    dialog.Open()
+}
+
+fn captureRegionCoordinates(value String) Option<display.Rectangle> {
+    const fields = texts.Split(texts.Trim(value), 32).Without("")
+    if fields.Len() != 2 return .None
+    const location = texts.Split(fields.At(0), 44)
+    const extent = texts.Split(fields.At(1), 120)
+    if location.Len() != 2 || extent.Len() != 2 return .None
+    const x = parse.I32(location.At(0)) else { return .None }
+    const y = parse.I32(location.At(1)) else { return .None }
+    const w = parse.I32(extent.At(0)) else { return .None }
+    const h = parse.I32(extent.At(1)) else { return .None }
+    if w <= 0 || h <= 0 return .None
+    .Some(display.Rectangle { X = x Y = y Width = w Height = h })
+}
+
+fn spawnCaptureRegion(program String) Option<gobject.Object> {
+    var words = collections.NewList<String>()
+    words.PushFront(text.Copy(program))
+    const args = glib.NewCTextListOf($words)
+    // SAFETY: the live vector is copied and the stdout reader is requested.
+    unsafe {
+        var error = null<*void>()
+        const process = spawnNotificationSound(args.Pointer(), 36,
+            addressOf(error))
+        if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
+        if isNull(process) return .None
+        return .Some(gobject.ObjectFrom(process, true))
+    }
+}
+
+fn chooseCaptureRegion(
+    state gio.Cancellable, notifyCancel bool, emitter sinty.Emitter
+) bool {
+    const owner = state.Pointer()
+    if !isNull(sinty.ObjectPointer(owner, "region-picker")) return false
+    const program = screenshotCompanion("singularity-region-picker")
+    if program == "" return false
+    const child = match spawnCaptureRegion(program) {
+        Some(process): process
+        None: { return false }
+    }
+    sinty.SetObjectReference(owner, "region-picker", child.Pointer())
+    const carrier = gio.CancellableFrom(owner, false)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(child *void, result *void) void capture($carrier, notifyCancel, emitter) {
+            var value = ""
+            var success = false
+            // SAFETY: the async result transfers stdout to this callback.
+            unsafe {
+                var output = null<*u8>()
+                var problem = null<*void>()
+                success = regionResult(child, result, addressOf(output),
+                    null<**u8>(), addressOf(problem)) != 0 &&
+                    recorderSuccessful(child) != 0
+                if !isNull(problem) { discard glib.ErrorFrom(problem) }
+                value = glib.TextFromFull(output)
+            }
+            sinty.ForgetObjectData(carrier.Pointer(), "region-picker")
+            if success && value != "" {
+                desktopTextEvent(emitter, desktopCaptureRegionCode(), value)
+                return
+            }
+            if notifyCancel {
+                desktopTextEvent(emitter, desktopCaptureRegionCode(), "")
+            }
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: the child remains alive while GLib owns the completion.
+    unsafe {
+        communicateRegion(child.Pointer(), null<*const u8>(), null<*void>(),
+            native.Function, native.Data)
+    }
+    true
+}
+
+fn captureRegionMonitor(area display.Rectangle) Option<display.Monitor> {
+    match display.DisplayGetDefault() {
+        Some(shown): {
+            const count = display.DisplayMonitorCount(shown)
+            var index u32 = 0
+            while index < count {
+                match display.DisplayMonitorAt(shown, index) {
+                    Some(monitor): {
+                        const bounds = monitor.GetGeometry()
+                        if area.X >= bounds.X && area.Y >= bounds.Y &&
+                            i64.From(area.X) + i64.From(area.Width) <=
+                            i64.From(bounds.X) + i64.From(bounds.Width) &&
+                            i64.From(area.Y) + i64.From(area.Height) <=
+                            i64.From(bounds.Y) + i64.From(bounds.Height) {
+                            return .Some(monitor)
+                        }
+                    }
+                    None: {}
+                }
+                index += 1
+            }
+        }
+        None: {}
+    }
+    .None
+}
+
+fn captureScreenshotOutput(
+    connector String,
+    geometry String,
+    cursor bool,
+    $done fn(String) void
+) bool {
+    if connector == "" {
+        return captureLocalScreenshot(geometry, "", cursor, $done)
+    }
+    captureLocalScreenshot("", connector, cursor, $done)
+}
+
+fn dropScreenshotFreeze(data *void) void {
+    const source = screenshotSourceId(data, "freeze-timeout")
+    if source != 0 { discard glib.SourceRemove(source) }
+    sinty.SetObjectNumber(data, "freeze-timeout", 0)
+    sinty.SetObjectNumber(data, "freeze-pending", 0)
+    sinty.SetObjectText(data, "freeze-token", "")
+    removeLocalScreenshot(sinty.ObjectText(data, "frozen-plain"))
+    removeLocalScreenshot(sinty.ObjectText(data, "frozen-cursor"))
+    sinty.SetObjectText(data, "frozen-plain", "")
+    sinty.SetObjectText(data, "frozen-cursor", "")
+}
+
+fn finishScreenshotFreeze(data *void, window sit.Window) void {
+    const source = screenshotSourceId(data, "freeze-timeout")
+    if source != 0 { discard glib.SourceRemove(source) }
+    sinty.SetObjectNumber(data, "freeze-timeout", 0)
+    sinty.SetObjectNumber(data, "freeze-pending", 0)
+    if shellPromptLocked() {
+        dropScreenshotFreeze(data)
+        return
+    }
+    window.Present()
+}
+
+fn screenshotFreezeResult(
+    data *void,
+    window sit.Window,
+    token String,
+    cursor bool,
+    file String
+) void {
+    if sinty.ObjectText(data, "freeze-token") != token {
+        removeLocalScreenshot(file)
+        return
+    }
+    if cursor { sinty.SetObjectText(data, "frozen-cursor", file) }
+    else { sinty.SetObjectText(data, "frozen-plain", file) }
+    const waiting = sinty.ObjectNumber(data, "freeze-pending", 0)
+    if waiting <= 0 return
+    sinty.SetObjectNumber(data, "freeze-pending", waiting - 1)
+    if waiting == 1 { finishScreenshotFreeze(data, window) }
+}
+
+fn captureScreenshotFreeze(
+    state gio.Cancellable,
+    window sit.Window,
+    connector String,
+    geometry String,
+    token String,
+    cursor bool
+) void {
+    const owner = gio.CancellableFrom(state.Pointer(), false)
+    const surface = sit.WindowFrom(window.Pointer(), false)
+    const expected = text.Copy(token)
+    if !captureScreenshotOutput(
+        connector, geometry, cursor,
+        fn(file String) void capture($owner, $surface, $expected, cursor) {
+            screenshotFreezeResult(owner.Pointer(), surface, expected, cursor,
+                file)
+        }
+    ) {
+        screenshotFreezeResult(state.Pointer(), window, token, cursor, "")
+    }
+}
+
+fn startScreenshotFreeze(
+    state gio.Cancellable,
+    window sit.Window,
+    connector String,
+    geometry String
+) void {
+    const data = state.Pointer()
+    dropScreenshotFreeze(data)
+    if connector == "" && geometry == "" {
+        window.Present()
+        return
+    }
+    const token = glib.UuidStringRandom()
+    sinty.SetObjectText(data, "freeze-token", token)
+    sinty.SetObjectNumber(data, "freeze-pending", 2)
+    const owner = gio.CancellableFrom(data, false)
+    const surface = sit.WindowFrom(window.Pointer(), false)
+    const expected = text.Copy(token)
+    const timer = glib.TimeoutAddFull(
+        0, 1000, fn() bool capture($owner, $surface, $expected) {
+            const pointer = owner.Pointer()
+            if sinty.ObjectText(pointer, "freeze-token") == expected {
+                sinty.SetObjectNumber(pointer, "freeze-timeout", 0)
+                finishScreenshotFreeze(pointer, surface)
+            }
+            false
+        }
+    )
+    sinty.SetObjectNumber(data, "freeze-timeout", f64.From(timer))
+    captureScreenshotFreeze(state, window, connector, geometry, token, false)
+    captureScreenshotFreeze(state, window, connector, geometry, token, true)
+}
+
+fn takeScreenshotFreeze(data *void, cursor bool) String {
+    var key = "frozen-plain"
+    if cursor { key = "frozen-cursor" }
+    const file = sinty.ObjectText(data, key)
+    sinty.SetObjectText(data, key, "")
+    dropScreenshotFreeze(data)
+    file
+}
+
+fn screenshotCropArea(
+    area display.Rectangle,
+    output display.Rectangle,
+    width i32,
+    height i32
+) Option<display.Rectangle> {
+    if output.Width <= 0 return .None
+    const scale = f64.From(width) / f64.From(output.Width)
+    const x = i32.From(reals.Rounded(
+            (f64.From(area.X) - f64.From(output.X)) * scale
+        )) else { return .None }
+    const y = i32.From(reals.Rounded(
+            (f64.From(area.Y) - f64.From(output.Y)) * scale
+        )) else { return .None }
+    const w = i32.From(reals.Rounded(f64.From(area.Width) * scale)) else {
+        return .None
+    }
+    const h = i32.From(reals.Rounded(f64.From(area.Height) * scale)) else {
+        return .None
+    }
+    var left = x
+    var top = y
+    if left < 0 { left = 0 }
+    if top < 0 { top = 0 }
+    var wClip = width - left
+    var hClip = height - top
+    if w < wClip { wClip = w }
+    if h < hClip { hClip = h }
+    if wClip <= 0 || hClip <= 0 return .None
+    .Some(display.Rectangle {
+        X = left
+        Y = top
+        Width = wClip
+        Height = hClip
+    })
+}
+
+fn cropScreenshot(
+    source String, target String, area display.Rectangle, output display.Rectangle
+) bool {
+    const texture = display.NewTextureFromFilename(source) else { return false }
+    const surface = display.TextureToSurface(texture) else { return false }
+    const bounds = match screenshotCropArea(
+        area, output, surface.Width(), surface.Height()
+    ) {
+        Some(found): found
+        None: { return false }
+    }
+    const image = cairo.NewImageSurface(bounds.Width, bounds.Height)
+    if !image.IsValid() return false
+    const context = cairo.NewContext(image)
+    context.SetSourceSurface(surface, -f64.From(bounds.X), -f64.From(bounds.Y))
+    context.Paint()
+    image.WritePng(target)
+}
+
+fn deliverScreenshotCrop(
+    file String, area display.Rectangle, output display.Rectangle,
+    connector String, message String, emitter sinty.Emitter
+) void {
+    const target = screenshotLocalFile()
+    if target == "" {
+        removeLocalScreenshot(file)
+        return
+    }
+    const input = text.Copy(file)
+    const workPath = text.Copy(target)
+    const delivery = text.Copy(target)
+    const displayName = text.Copy(connector)
+    const status = text.Copy(message)
+    if sinty.RunInThread(
+        fn() void capture($input, $workPath, area, output) {
+            if !cropScreenshot(input, workPath, area, output) {
+                removeLocalScreenshot(workPath)
+            }
+            removeLocalScreenshot(input)
+        },
+        fn() void capture($delivery, $displayName, $status, emitter) {
+            if shellPromptLocked() {
+                removeLocalScreenshot(delivery)
+                return
+            }
+            if glib.FileTest(delivery, glib.FileTestExists()) {
+                emitScreenshotReady(emitter, delivery, status, displayName)
+            }
+        }
+    ) { return }
+    removeLocalScreenshot(file)
+}
+
+fn captureScreenshotMonitor(
+    connector String, geometry String, cursor bool, emitter sinty.Emitter
+) bool {
+    const output = text.Copy(connector)
+    captureScreenshotOutput(
+        connector, geometry, cursor,
+        fn(file String) void capture(emitter, $output) {
+            if file == "" {
+                emitter.Emit(desktopCaptureUnavailableCode())
+                return
+            }
+            emitScreenshotReady(emitter, file,
+                i18n.Tr("Saved and copied to clipboard"), output)
+        }
+    )
+}
+
+fn requestScreenshotMonitor(
+    screenshots DesktopScreenshots,
+    connector String,
+    geometry String,
+    cursor bool,
+    emitter sinty.Emitter
+) void {
+    if !captureScreenshotMonitor(connector, geometry, cursor, emitter) {
+        screenshots.RequestOnOutput(false, connector, emitter)
+    }
+}
+
+fn screenshotRectangle(area display.Rectangle) String {
+    format.I32(area.X) + "," + format.I32(area.Y) + " " +
+        format.I32(area.Width) + "x" + format.I32(area.Height)
+}
+
+struct DesktopCaptureTool {
+    state gio.Cancellable
+    window sit.Window
+    windowTile sit.ToggleButton
+    regionTile sit.ToggleButton
+    video sit.ToggleButton
+    audio sit.ToggleButton
+    cursor sit.ToggleButton
+    selectedOutput String
+    selectedGeometry String
+    selectedWindow String
+    selectedApp String
+    selectedTitle String
+    pendingJob u32
+
+    fn Open(&self, windows AppWindows, emitter sinty.Emitter) void {
+        if shellPromptLocked() return
+        const data = self.state.Pointer()
+        if !isNull(sinty.ObjectPointer(data, "recorder-child")) {
+            stopScreenRecorder(self.state, emitter)
+            return
+        }
+        if self.pendingJob != 0 || self.window.GetVisible() return
+        if sinty.ObjectNumber(data, "freeze-pending", 0) > 0 return
+        if !isNull(sinty.ObjectPointer(data, "region-picker")) return
+        if sinty.ObjectText(data, "frozen-region") != "" return
+        self.selectedWindow = windows.Focused()
+        self.selectedTitle = windows.Title(self.selectedWindow)
+        self.selectedApp = windows.AppId(self.selectedWindow)
+        self.selectedOutput = ""
+        self.selectedGeometry = ""
+        match windows.ActiveMonitor() {
+            Some(monitor): {
+                self.selectedOutput = monitor.GetConnector()
+                const geometry = monitor.GetGeometry()
+                self.selectedGeometry = screenshotRectangle(geometry)
+                sit.LayerSetMonitor(self.window, monitor)
+            }
+            None: {}
+        }
+        startScreenshotFreeze(self.state, self.window, self.selectedOutput,
+            self.selectedGeometry)
+    }
+
+    fn Begin(
+        &self, runtime sinty.Runtime, screenshots DesktopScreenshots,
+        windows AppWindows, emitter sinty.Emitter
+    ) void {
+        if self.pendingJob != 0 || !self.window.GetVisible() return
+        const data = self.state.Pointer()
+        if shellPromptLocked() {
+            dropScreenshotFreeze(data)
+            self.window.SetVisible(false)
+            return
+        }
+        const seconds = sinty.ObjectNumber(data, "delay", 0)
+        if seconds == 0 && !self.video.GetActive() {
+            const file = takeScreenshotFreeze(data, self.cursor.GetActive())
+            if file != "" {
+                self.window.SetVisible(false)
+                self.CaptureFrozen(file, screenshots, windows, emitter)
+                return
+            }
+        }
+        dropScreenshotFreeze(data)
+        self.window.SetVisible(false)
+        var wait u32 = 250
+        if seconds > 0 {
+            const milliseconds = u32.From(seconds * 1000) else { return }
+            wait = milliseconds
+        }
+        self.pendingJob = runtime.After(wait, desktopCaptureTimerCode())
+    }
+
+    fn Capture(&self, &screenshots DesktopScreenshots, windows AppWindows,
+        emitter sinty.Emitter) void {
+        self.pendingJob = 0
+        if shellPromptLocked() return
+        const region = self.regionTile.GetActive()
+        const window = self.windowTile.GetActive()
+        if !self.video.GetActive() {
+            self.CapturePhoto(screenshots, windows, region, window, emitter)
+            return
+        }
+        const state = self.state.Pointer()
+        sinty.ForgetObjectData(state, "recorder-retry")
+        sinty.ForgetObjectData(state, "recorder-reported")
+        if region {
+            if !chooseCaptureRegion(self.state, false, emitter) { self.Failed(emitter) }
+            return
+        }
+        var app = ""
+        var title = ""
+        if window {
+            app = text.Copy(self.selectedApp)
+            title = text.Copy(self.selectedTitle)
+        }
+        if !startScreenRecorder(self.state, self.selectedOutput, app, title, "",
+            self.cursor.GetActive(), self.audio.GetActive(), emitter) {
+            self.Failed(emitter)
+        }
+    }
+
+    fn CaptureFrozen(
+        self, file String, screenshots DesktopScreenshots,
+        windows AppWindows, emitter sinty.Emitter
+    ) void {
+        if self.regionTile.GetActive() {
+            const data = self.state.Pointer()
+            sinty.SetObjectText(data, "frozen-region", file)
+            if chooseCaptureRegion(self.state, true, emitter) { return }
+            sinty.SetObjectText(data, "frozen-region", "")
+            removeLocalScreenshot(file)
+            screenshots.RequestOnOutput(true, self.selectedOutput, emitter)
+            return
+        }
+        if self.windowTile.GetActive() {
+            const geometry = screenshotWindowArea(windows, self.selectedWindow)
+            const region = captureRegionCoordinates(geometry)
+            const output = captureRegionCoordinates(self.selectedGeometry)
+            match region {
+                Some(area): {
+                    match output {
+                        Some(bounds): {
+                            deliverScreenshotCrop(file, area, bounds, self.selectedOutput,
+                                i18n.Tr("Window captured and copied to clipboard"), emitter)
+                            return
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        emitScreenshotReady(emitter, file,
+            i18n.Tr("Saved and copied to clipboard"), self.selectedOutput)
+    }
+
+    fn CapturePhoto(
+        self,
+        screenshots DesktopScreenshots,
+        windows AppWindows,
+        region bool,
+        window bool,
+        emitter sinty.Emitter
+    ) void {
+        if region {
+            screenshots.RequestOnOutput(true, self.selectedOutput, emitter)
+            return
+        }
+        const cursor = self.cursor.GetActive()
+        if window {
+            const geometry = screenshotWindowArea(windows, self.selectedWindow)
+            if geometry != "" && self.CaptureWindow(geometry, cursor, emitter) {
+                return
+            }
+        }
+        requestScreenshotMonitor(screenshots, self.selectedOutput,
+            self.selectedGeometry, cursor, emitter)
+    }
+
+    fn CaptureWindow(
+        self, geometry String, cursor bool, emitter sinty.Emitter
+    ) bool {
+        const connector = text.Copy(self.selectedOutput)
+        const monitor = text.Copy(self.selectedGeometry)
+        captureLocalScreenshot(
+            geometry, "", cursor,
+            fn(file String) void capture($connector, $monitor, cursor, emitter) {
+                if file == "" {
+                    if !captureScreenshotMonitor(
+                        connector, monitor, cursor, emitter
+                    ) {
+                        emitter.Emit(desktopCaptureUnavailableCode())
+                    }
+                    return
+                }
+                emitScreenshotReady(emitter, file,
+                    i18n.Tr("Window captured and copied to clipboard"), connector)
+            }
+        )
+    }
+
+    fn Region(self, value String, emitter sinty.Emitter) void {
+        const data = self.state.Pointer()
+        const file = sinty.ObjectText(data, "frozen-region")
+        if file != "" {
+            sinty.SetObjectText(data, "frozen-region", "")
+            self.FrozenRegion(file, value, emitter)
+            return
+        }
+        if shellPromptLocked() return
+        const picked = match captureRegionCoordinates(value) {
+            Some(found): found
+            None: {
+                self.Failed(emitter)
+                return
+            }
+        }
+        const shown = match captureRegionMonitor(picked) {
+            Some(found): found
+            None: {
+                self.Failed(emitter)
+                return
+            }
+        }
+        const screen = shown.GetGeometry()
+        const crop = format.I32(picked.X - screen.X) + "," +
+            format.I32(picked.Y - screen.Y) + "," +
+            format.I32(picked.Width) + "," + format.I32(picked.Height)
+        if !startScreenRecorder(self.state, shown.GetConnector(), "", "", crop,
+            self.cursor.GetActive(), self.audio.GetActive(), emitter) {
+            self.Failed(emitter)
+        }
+    }
+
+    fn FrozenRegion(self, file String, value String, emitter sinty.Emitter)
+    void {
+        if shellPromptLocked() {
+            removeLocalScreenshot(file)
+            return
+        }
+        const area = match captureRegionCoordinates(value) {
+            Some(found): found
+            None: {
+                removeLocalScreenshot(file)
+                return
+            }
+        }
+        const output = match captureRegionCoordinates(self.selectedGeometry) {
+            Some(found): found
+            None: {
+                removeLocalScreenshot(file)
+                return
+            }
+        }
+        deliverScreenshotCrop(file, area, output, self.selectedOutput,
+            i18n.Tr("Region saved and copied to clipboard"), emitter)
+    }
+
+    fn Failed(self, emitter sinty.Emitter) void {
+        emitRecorderResult(self.state.Pointer(), "failed", "",
+            i18n.Tr("Could not start recording for this selection."), emitter)
+    }
+
+    fn Stop(&self, emitter sinty.Emitter) void {
+        if self.pendingJob != 0 { discard glib.SourceRemove(self.pendingJob) }
+        self.pendingJob = 0
+        stopScreenRecorder(self.state, emitter)
+        const data = self.state.Pointer()
+        dropScreenshotFreeze(data)
+        removeLocalScreenshot(sinty.ObjectText(data, "frozen-region"))
+        sinty.SetObjectText(data, "frozen-region", "")
+        const picker = sinty.ObjectPointer(data, "region-picker")
+        if !isNull(picker) {
+            // SAFETY: only the region picker started by this tool is stopped.
+            unsafe { recorderForceExit(picker) }
+        }
+        self.window.Destroy()
+    }
+}
+
+fn screenshotTile(icon String, title String) sit.ToggleButton {
+    const tile = sit.NewToggleButton()
+    tile.AddCssClass("screenshot-tile")
+    tile.SetTooltipText(title)
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(24)
+    tile.SetChild(image)
+    tile
+}
+
+fn screenshotOption(icon String, title String) sit.ToggleButton {
+    const toggle = sit.NewToggleButton()
+    toggle.SetIconName(icon)
+    toggle.SetTooltipText(title)
+    toggle
+}
+
+fn syncScreenshotKind(video bool, audio sit.ToggleButton, shutter sit.Button)
+void {
+    audio.SetVisible(video)
+    if video {
+        shutter.AddCssClass("recording")
+        shutter.SetTooltipText(i18n.Tr("Start Recording"))
+        return
+    }
+    shutter.RemoveCssClass("recording")
+    shutter.SetTooltipText(i18n.Tr("Take Screenshot"))
+}
+
+fn screenshotTimerItem(
+    seconds i32,
+    state gio.Cancellable,
+    timer sit.MenuButton,
+    label sit.Label,
+    popup sit.Popover
+) sit.Button {
+    const value = format.I32(seconds)
+    var title = i18n.Tr("No Timer")
+    if seconds > 0 {
+        title = i18n.Fill1(i18n.TrN("%d Second", "%d Seconds", seconds), value)
+    }
+    const item = sit.NewButtonWithLabel(title)
+    item.AddCssClass("flat")
+    match item.GetChild() {
+        Some(child): child.SetHalign(.Start)
+        None: {}
+    }
+    const data = state.Pointer()
+    const menu = timer.Pointer()
+    const output = label.Pointer()
+    const pop = popup.Pointer()
+    discard item.ConnectClicked(fn() void capture(
+            seconds, $value, data, menu, output, pop
+        ) {
+            sinty.SetObjectNumber(data, "delay", f64.From(seconds))
+            const caption = sit.LabelFrom(output, false)
+            const button = sit.MenuButtonFrom(menu, false)
+            caption.SetLabel(value)
+            caption.SetVisible(seconds > 0)
+            if seconds > 0 { button.AddCssClass("active") }
+            else { button.RemoveCssClass("active") }
+            sit.PopoverFrom(pop, false).Popdown()
+        })
+    item
+}
+
+fn screenshotTimer(state gio.Cancellable, popup sit.Popover) sit.MenuButton {
+    const timer = sit.NewMenuButton()
+    timer.AddCssClass("screenshot-option")
+    timer.SetTooltipText(i18n.Tr("Timer"))
+    const content = sit.NewBox(.Horizontal, 2)
+    content.SetHalign(.Center)
+    content.Append(sit.NewImageFromIconName("alarm-symbolic"))
+    const label = sit.NewLabel("")
+    label.SetVisible(false)
+    content.Append(label)
+    timer.SetChild(content)
+    const list = sit.NewBox(.Vertical, 2)
+    list.Append(screenshotTimerItem(0, state, timer, label, popup))
+    list.Append(screenshotTimerItem(3, state, timer, label, popup))
+    list.Append(screenshotTimerItem(5, state, timer, label, popup))
+    list.Append(screenshotTimerItem(10, state, timer, label, popup))
+    popup.SetChild(list)
+    timer.SetPopover(popup)
+    timer
+}
+
+fn NewDesktopCaptureTool(
+    app sit.Application,
+    emitter sinty.Emitter
+) DesktopCaptureTool {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-screenshot-tool")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetMargin(window, .Bottom, 80)
+    sit.LayerSetKeyboardMode(window, .OnDemand)
+    window.SetTitle(i18n.Tr("Screenshot"))
+    styleDesktopWindow(window, "screenshot-tool")
+    installScreenshotCss()
+
+    const gutter = sit.NewBox(.Vertical, 0)
+    gutter.SetMarginTop(20)
+    gutter.SetMarginBottom(20)
+    gutter.SetMarginStart(20)
+    gutter.SetMarginEnd(20)
+    const card = sit.NewBox(.Vertical, 0)
+    card.AddCssClass("dialog-card")
+    gutter.Append(card)
+    const content = sit.NewBox(.Vertical, 12)
+    content.SetMarginTop(12)
+    content.SetMarginBottom(12)
+    content.SetMarginStart(14)
+    content.SetMarginEnd(14)
+    card.Append(content)
+
+    const modes = sit.NewBox(.Horizontal, 8)
+    modes.SetHalign(.Center)
+    const region = screenshotTile(
+        "singularity-markup-crop-symbolic", i18n.Tr("Selection")
+    )
+    const screen = screenshotTile("video-display-symbolic", i18n.Tr("Screen"))
+    const target = screenshotTile("window-symbolic", i18n.Tr("Window"))
+    screen.SetGroup(region)
+    target.SetGroup(region)
+    screen.SetActive(true)
+    modes.Append(region)
+    modes.Append(screen)
+    modes.Append(target)
+    content.Append(modes)
+
+    const bottom = sit.NewCenterBox()
+    const kind = sit.NewBox(.Horizontal, 0)
+    kind.AddCssClass("screenshot-kind")
+    kind.SetValign(.Center)
+    const photo = screenshotOption(
+        "camera-photo-symbolic", i18n.Tr("Screenshot")
+    )
+    const video = screenshotOption(
+        "camera-video-symbolic", i18n.Tr("Screen Recording")
+    )
+    video.SetGroup(photo)
+    photo.SetActive(true)
+    kind.Append(photo)
+    kind.Append(video)
+    bottom.SetStartWidget(kind)
+
+    const shutter = sit.NewButton()
+    shutter.AddCssClass("screenshot-shutter")
+    shutter.SetValign(.Center)
+    const dot = sit.NewBox(.Horizontal, 0)
+    dot.AddCssClass("shutter-dot")
+    dot.SetHalign(.Center)
+    dot.SetValign(.Center)
+    shutter.SetChild(dot)
+    bottom.SetCenterWidget(shutter)
+    window.SetDefaultWidget(shutter)
+
+    const state = gio.NewCancellable()
+    sinty.OnObjectEvent(state.Pointer(), "recording-retry",
+        emitter.Handler(desktopRecordingRetryCode()))
+    const data = state.Pointer()
+    const surface = window.Pointer()
+    discard window.ConnectCloseRequest(fn() bool capture(data, surface) {
+        dropScreenshotFreeze(data)
+        sit.WindowFrom(surface, false).SetVisible(false)
+        true
+    })
+    const extras = sit.NewBox(.Horizontal, 4)
+    extras.SetValign(.Center)
+    extras.SetHalign(.End)
+    const popup = sit.NewPopover()
+    const timer = screenshotTimer(state, popup)
+    const cursor = screenshotOption(
+        "input-mouse-symbolic", i18n.Tr("Show Pointer")
+    )
+    cursor.AddCssClass("screenshot-option")
+    cursor.SetActive(true)
+    const audio = screenshotOption(
+        "audio-volume-high-symbolic", i18n.Tr("Record Audio")
+    )
+    audio.AddCssClass("screenshot-option")
+    extras.Append(timer)
+    extras.Append(cursor)
+    extras.Append(audio)
+    bottom.SetEndWidget(extras)
+    content.Append(bottom)
+    window.SetChild(gutter)
+
+    connectScreenshotControls(window, video, audio, shutter, popup, emitter)
+    DesktopCaptureTool {
+        state = state
+        window = window
+        regionTile = region
+        windowTile = target
+        video = video
+        audio = audio
+        cursor = cursor
+        selectedOutput = ""
+        selectedGeometry = ""
+        selectedWindow = ""
+        selectedApp = ""
+        selectedTitle = ""
+        pendingJob = 0
+    }
+}
+
+fn connectScreenshotControls(
+    window sit.Window,
+    video sit.ToggleButton,
+    audio sit.ToggleButton,
+    shutter sit.Button,
+    popup sit.Popover,
+    emitter sinty.Emitter
+) void {
+    syncScreenshotKind(false, audio, shutter)
+    const speaker = audio.Pointer()
+    const button = shutter.Pointer()
+    const toggle = video.Pointer()
+    discard video.ConnectToggled(fn() void capture(speaker, button, toggle) {
+        syncScreenshotKind(
+            sit.ToggleButtonFrom(toggle, false).GetActive(),
+            sit.ToggleButtonFrom(speaker, false),
+            sit.ButtonFrom(button, false)
+        )
+    })
+    discard shutter.ConnectClicked(emitter.Handler(desktopCaptureBeginCode()))
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(.Capture)
+    const pop = popup.Pointer()
+    discard keys.ConnectKeyPressed(
+        fn(keyval u32, keycode u32, mods u32) bool capture(
+            button, pop, emitter
+        ) {
+            discard keycode
+            discard mods
+            if keyval != 65293 && keyval != 65421 return false
+            if sit.PopoverFrom(pop, false).GetVisible() return false
+            if !sit.ButtonFrom(button, false).GetSensitive() return false
+            emitter.Emit(desktopCaptureBeginCode())
+            true
+        }
+    )
+    window.AddController(keys)
+}
+
+fn installScreenshotCss() void {
+    const screen = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return }
+    }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(screenshotCss())
+    sit.StyleContextAddProviderForDisplay(screen, provider, 801)
+}
+
+fn screenshotCss() String {
+    ".screenshot-tool button.screenshot-tile {\n" +
+        "    min-width: 100px;\n" +
+        "    min-height: 60px;\n" +
+        "    border-radius: 14px;\n" +
+        "    background: alpha(@text_color, 0.06);\n" +
+        "    color: @text_color;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-tile:hover {\n" +
+        "    background: alpha(@text_color, 0.10);\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-tile:checked {\n" +
+        "    background: @accent_bg_color;\n" +
+        "    color: @accent_fg_color;\n" +
+        "}\n" +
+        ".screenshot-tool .screenshot-kind {\n" +
+        "    background: alpha(@text_color, 0.06);\n" +
+        "    border-radius: 999px;\n" +
+        "    padding: 3px;\n" +
+        "}\n" +
+        ".screenshot-tool .screenshot-kind button {\n" +
+        "    min-width: 36px;\n" +
+        "    min-height: 30px;\n" +
+        "    padding: 0;\n" +
+        "    border: none;\n" +
+        "    border-radius: 999px;\n" +
+        "    background: transparent;\n" +
+        "    box-shadow: none;\n" +
+        "}\n" +
+        ".screenshot-tool .screenshot-kind button:hover:not(:checked) {\n" +
+        "    background: alpha(@text_color, 0.08);\n" +
+        "}\n" +
+        ".screenshot-tool .screenshot-kind button:checked {\n" +
+        "    background: @accent_bg_color;\n" +
+        "    color: @accent_fg_color;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-shutter {\n" +
+        "    min-width: 52px;\n" +
+        "    min-height: 52px;\n" +
+        "    padding: 0;\n" +
+        "    border-radius: 999px;\n" +
+        "    background: none;\n" +
+        "    box-shadow: inset 0 0 0 3px @text_color;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-shutter .shutter-dot {\n" +
+        "    min-width: 40px;\n" +
+        "    min-height: 40px;\n" +
+        "    border-radius: 999px;\n" +
+        "    background: @text_color;\n" +
+        "    transition: background 150ms ease, min-width 150ms ease, " +
+        "min-height 150ms ease;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-shutter:hover .shutter-dot {\n" +
+        "    min-width: 36px;\n" +
+        "    min-height: 36px;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-shutter.recording .shutter-dot {\n" +
+        "    background: #e5534b;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-option,\n" +
+        ".screenshot-tool .screenshot-option > button {\n" +
+        "    min-width: 36px;\n" +
+        "    min-height: 36px;\n" +
+        "    padding: 0;\n" +
+        "    border: none;\n" +
+        "    border-radius: 999px;\n" +
+        "    background: transparent;\n" +
+        "    box-shadow: none;\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-option:hover,\n" +
+        ".screenshot-tool .screenshot-option > button:hover {\n" +
+        "    background: alpha(@text_color, 0.08);\n" +
+        "}\n" +
+        ".screenshot-tool button.screenshot-option:checked,\n" +
+        ".screenshot-tool .screenshot-option.active > button {\n" +
+        "    background: alpha(@accent_bg_color, 0.18);\n" +
+        "    color: @accent_color;\n" +
+        "}\n"
+}

@@ -1,0 +1,115 @@
+package shell
+
+import sinty
+import sit.display
+import sit.glib
+import sit.gobject
+import std.bytes
+
+extern c fn clipboardByteProvider(mime *const u8, data *void) *void
+as gdk_content_provider_new_for_bytes
+
+extern c fn clipboardProviderUnion(parts **void, count usize) *void
+as gdk_content_provider_new_union
+
+fn clipboardProvider(
+    value String, sensitive bool
+) Option<display.ContentProvider> {
+    const data = glib.NewNativeBytes(bytes.FromText(value)) else { return .None }
+    const marker = glib.NewNativeBytes(bytes.FromText("secret"))
+    else { return .None }
+    const utf8 = glib.NewCText("text/plain;charset=utf-8")
+    const plain = glib.NewCText("text/plain")
+    const hidden = glib.NewCText("x-kde-passwordManagerHint")
+    var providers = [null<*void>(), null<*void>(), null<*void>()]
+    var count usize = 2
+    // SAFETY: the union takes ownership of all providers; names and bytes
+    // remain live during construction.
+    unsafe {
+        providers[0] = clipboardByteProvider(utf8.Pointer(), data.Pointer())
+        providers[1] = clipboardByteProvider(plain.Pointer(), data.Pointer())
+        if sensitive {
+            providers[2] = clipboardByteProvider(hidden.Pointer(), marker.Pointer())
+            count = 3
+        }
+        var index usize = 0
+        while index < count {
+            if isNull(providers[index]) {
+                for part in providers {
+                    if !isNull(part) { gobject.Unref(part) }
+                }
+                return .None
+            }
+            index += 1
+        }
+        const pointer = clipboardProviderUnion(addressOf(providers[0]), count)
+        return .Some(display.ContentProviderFrom(pointer, true))
+    }
+}
+
+fn copyShellClipboard(value String, sensitive bool, clearAfter u32) bool {
+    const provider = clipboardProvider(value, sensitive) else { return false }
+    match display.DisplayGetDefault() {
+        Some(shown): {
+            const clipboard = shown.GetClipboard()
+            if !clipboard.SetContent(provider) return false
+            if clearAfter == 0 return true
+            var seconds = clearAfter
+            if seconds > 300 { seconds = 300 }
+            discard glib.TimeoutAddSecondsFull(0, seconds,
+                fn() bool capture($clipboard, $provider) {
+                    match clipboard.GetContent() {
+                        Some(active): {
+                            if active.Pointer() == provider.Pointer() {
+                                discard clipboard.UnsetContent()
+                            }
+                        }
+                        None: {}
+                    }
+                    false
+                }
+            )
+            return true
+        }
+        None: { return false }
+    }
+}
+
+fn ExportAgentClipboard() Option<own sinty.Export> {
+    const name = "dev.sinty.AgentClipboard1"
+    const xml = "<node><interface name='dev.sinty.AgentClipboard1'>" +
+        "<method name='Copy'><arg type='s'/><arg type='b'/><arg type='u'/>" +
+        "</method></interface></node>"
+    match sinty.SessionBus() {
+        Some(bus): {
+            const registration = bus.Export("/dev/sinty/Shell/AgentClipboard",
+                xml, name,
+                fn(call sinty.Invocation, args sinty.Variant) void capture(bus) {
+                    if call.Method != "Copy" || !args.Is("(sbu)") {
+                        call.Fail("org.freedesktop.DBus.Error.UnknownMethod",
+                            call.Method)
+                        return
+                    }
+                    const owner = bus.NameOwner("dev.sinty.Agent")
+                    if owner == "" || owner != call.Sender {
+                        call.Fail("org.freedesktop.DBus.Error.AccessDenied",
+                            "Only the system agent may copy")
+                        return
+                    }
+                    if !copyShellClipboard(args.At(0).Text(), args.At(1).Bool(),
+                        args.At(2).Uint32()) {
+                        call.Fail("org.freedesktop.DBus.Error.Failed",
+                            "Could not set the clipboard selection")
+                        return
+                    }
+                    call.ReturnEmpty()
+                }
+            ) else problem {
+                warning("Agent clipboard: " + problem)
+                return .None
+            }
+            return .Some($registration)
+        }
+        None: { return .None }
+    }
+}

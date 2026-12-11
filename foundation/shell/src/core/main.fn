@@ -1,0 +1,1636 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+import std.parse
+import texts
+
+extern c fn addDesktopUnixSignal(
+    priority i32,
+    number i32,
+    callback extern c fn(*void) i32,
+    data *void,
+    destroy extern c fn(*void) void
+) u32 as g_unix_signal_add_full
+
+fn trackDesktopSignal(emitter sinty.Emitter, number i32, code u64) u32 {
+    const watcher = cCallback<extern c fn(*void) i32>(
+        fn() i32 capture(emitter, code) {
+            emitter.Emit(code)
+            1
+        },
+        userData = 1
+    )
+    const callback = $watcher.IntoNative()
+    // SAFETY: GLib owns the callback until the signal source is removed.
+    unsafe {
+        return addDesktopUnixSignal(
+            0, number, callback.Function, callback.Data, callback.Destroy
+        )
+    }
+}
+
+fn desktopIdentifier() String {
+    "dev.sinty.desktop"
+}
+
+fn desktopUpdateReloadCode() u64 { 207 }
+fn desktopSimulateCornerCode() u64 { 211 }
+fn desktopTestNotificationCode() u64 { 212 }
+
+fn RequestDesktopUpdateReload() void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.EmitObjectEvent(app, "desktop-update-reload")
+}
+
+fn RotateDesktopWallpaperNow() void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.EmitObjectEvent(app, "desktop-rotate-wallpaper")
+}
+
+fn SimulateDesktopHotCorner(index i32) void {
+    if index < 0 || index >= 4 return
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.EmitObjectText(app, "desktop-simulate-corner", format.I32(index))
+}
+
+fn SendDesktopTestNotification() void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    sinty.EmitObjectEvent(app, "desktop-test-notification")
+}
+
+fn openSidebarCode() u64 { 1 }
+fn desktopCommandCode() u64 { 2 }
+fn refreshDesktopCode() u64 { 3 }
+fn screenshotCode() u64 { 5 }
+fn openSettingsCode() u64 { 7 }
+fn sidebarBackCode() u64 { 9 }
+fn stopDesktopCode() u64 { 10 }
+fn desktopFrameCode() u64 { 11 }
+fn configureWorkspacesCode() u64 { 12 }
+fn stopDesktopSaveCode() u64 { 92 }
+
+fn desktopArguments(args [String]) texts.List {
+    var result = texts.NewList()
+    for arg in args {
+        result.Append(text.Copy(arg))
+    }
+    result
+}
+
+fn prepareDesktopProcess() void {
+    discard PrepareInputEnvironment()
+    PrepareLocale()
+    CapProcessThreads()
+    PrepareRendering()
+    RedirectSessionLog()
+    PrepareSystemBus()
+    PrepareSchemaDirectory()
+}
+
+fn main(args [String]) i32 {
+    if len(args) == 3 && args[1] == "--atspi-menu" {
+        return runAccessibleMenuScan(args[2])
+    }
+    if len(args) == 5 && args[1] == "--atspi-activate" {
+        return runAccessibleMenuActivation(args[2], args[3], args[4])
+    }
+    prepareDesktopProcess()
+    if !gio.SchemaHasKey(desktopIdentifier(), "bar-layout-edit-mode") {
+        warning("The Sinty desktop settings schema is unavailable")
+        return 1
+    }
+    const runtime = sinty.Start(desktopIdentifier(), "Singularity Desktop")
+    if !sit.LayerIsSupported() {
+        warning("The compositor does not support layer shell")
+        return 1
+    }
+    const app = sinty.NewApplication(
+        desktopIdentifier(), runtime.Emitter(), true, openSidebarCode(),
+        desktopCommandCode()
+    )
+    const arguments = desktopArguments(args)
+    sinty.RunApplication(
+        $app,
+        arguments,
+        fn(current sinty.Application) i32 capture($runtime) {
+            runDesktop(current.Native, runtime)
+        }
+    )
+}
+
+fn runDesktop(app sit.Application, runtime sinty.Runtime) i32 {
+    KeepLocalInput()
+    const settings = gio.NewSettings(desktopIdentifier())
+    discard settings.SetBoolean("bar-layout-edit-mode", false)
+    var journal = NewShellSealedLog()
+    journal.Start(glib.GetMonotonicTime())
+    const hardware = NewDisplayManager()
+    const tracker = StartAppWindows()
+    const emitter = runtime.Emitter()
+    var pageDispatch = sinty.NewAsync<u8>(emitter, desktopDispatchReadyCode())
+    // SAFETY: the slot is cleared before the desktop loop or pool exits.
+    unsafe {
+        sinty.SetObjectPointer(app.Pointer(), "desktop-page-dispatch",
+            pointerCast<*void>(addressOf(pageDispatch)))
+    }
+    sinty.OnObjectEvent(app.Pointer(), "desktop-update-reload",
+        emitter.Handler(desktopUpdateReloadCode()))
+    sinty.OnObjectEvent(app.Pointer(), "desktop-rotate-wallpaper",
+        emitter.Handler(desktopRotateWallpaperCode()))
+    sinty.OnObjectEvent(app.Pointer(), "desktop-test-notification",
+        emitter.Handler(desktopTestNotificationCode()))
+    sinty.OnObjectEvent(app.Pointer(), "desktop-reset-grid",
+        emitter.Handler(desktopResetGridCode()))
+    const appPointer = app.Pointer()
+    sinty.OnObjectEvent(appPointer, "desktop-test-preview",
+        fn() void capture(appPointer, emitter) {
+            const target = sinty.ObjectPointer(
+                appPointer, "desktop-preview-target")
+            if !isNull(target) {
+                emitter.EmitWith(desktopTestPreviewCode(),
+                    sit.PictureFrom(target, false))
+            }
+        })
+    sinty.OnObjectText(app.Pointer(), "desktop-simulate-corner",
+        fn(value String) void capture(emitter) {
+            desktopTextEvent(emitter, desktopSimulateCornerCode(), value)
+        })
+    const appPause = StartAppPause(emitter)
+    const restartSignal = trackDesktopSignal(emitter, 10, stopDesktopCode())
+    const terminateSignal = trackDesktopSignal(emitter, 15, stopDesktopSaveCode())
+    const interruptSignal = trackDesktopSignal(emitter, 2, stopDesktopSaveCode())
+    const hangupSignal = trackDesktopSignal(emitter, 1, stopDesktopSaveCode())
+    var tiling = StartTilingManager(settings, tracker, emitter)
+    tiling.Schedule(runtime)
+    var sidebar = NewSidebar(app, emitter)
+    sinty.SetObjectPointer(app.Pointer(), "desktop-sidebar", sidebar.Pointer())
+    var debug = StartDesktopDebug(app, emitter)
+    sidebar.OnOpenSettingsWindow(fn(page String) void capture(emitter) {
+        desktopTextEvent(emitter, shellOpenSettingsCode(), page)
+    })
+    var settingsWindow = NewSettingsWindow(
+        app, emitter.Handler(sidebarBackCode())
+    )
+    const settingsIndex = StartSettingsIndex(settingsWindow.View, emitter)
+    var notifications = NewDesktopNotifications(app, sidebar, emitter)
+    var resources = StartDesktopResources(emitter)
+    const calls = StartDesktopCalls()
+    sinty.SetObjectReference(app.Pointer(), "desktop-calls", calls.state.Pointer())
+    sinty.OnObjectEvent(calls.state.Pointer(), desktopCallStateEvent(),
+        emitter.Handler(refreshDesktopCode()))
+    sinty.OnObjectEvent(app.Pointer(), "desktop-bluetooth-changed",
+        emitter.Handler(refreshDesktopCode()))
+    const desktopAlerts = StartDesktopAlerts(emitter)
+    notifications.ScheduleDigest(runtime)
+    var matrix = StartDesktopLedMatrix(settings, emitter)
+    const matrixHistory = notifications.manager.HistoryChanged.Connect(
+        emitter.Handler(desktopLedNotificationCode())
+    )
+    if matrix.active { matrix.SyncNotifications(notifications.manager) }
+    const hands = StartDesktopHandControl(settings, emitter)
+    var crashes = StartDesktopCrashReporter(emitter)
+    sinty.OnObjectText(app.Pointer(), "desktop-app-crashed", fn(value String) void capture(emitter) {
+        desktopTextEvent(emitter, desktopCrashLaunchCode(), value)
+    })
+    const digestSettings = connectDesktopNotificationSettings(emitter,
+        "digest-times", desktopDigestSettingsCode())
+    var calendar = NewCalendarManager(emitter)
+    sidebar.SetCalendarEvents(calendar.ReadView())
+    const reminderCalendar = calendar.ReadView()
+    const reminders = StartCalendarReminders($reminderCalendar, emitter)
+    const updates = StartDesktopUpdates(settings, emitter)
+    const focus = StartDesktopFocus(settings, emitter)
+    const notificationPrune = glib.TimeoutAddSecondsFull(
+        0, 3600, fn() bool capture(emitter) {
+            emitter.Emit(refreshNotificationsCode())
+            true
+        }
+    )
+    const retention = connectDesktopNotificationSettings(
+        emitter, "history-retention-days", refreshNotificationsCode()
+    )
+    const lockNotifications = connectDesktopNotificationSettings(
+        emitter, "lock-screen-enabled", refreshNotificationsCode()
+    )
+    const registrar = desktopAppMenuRegistrar(emitter)
+    const shortcutExport = ExportDesktopShortcuts(emitter)
+    const ushPortal = StartUshPortal(app)
+    ConnectDesktopShortcutSettings(settings, emitter)
+    emitter.Emit(desktopShortcutConfigCode())
+    var shortcuts = NewDesktopShortcuts()
+    var launcher = NewDesktopLauncher(app, settingsWindow.View, emitter)
+    var forms = StartDesktopForms(emitter)
+    var recovery = NewDesktopRecovery()
+    var appearance = StartDesktopAppearance(settings, emitter)
+    var extreme = StartDesktopExtremeMode(settings, emitter)
+    var tablet = StartDesktopTablet(emitter)
+    var pulse = StartDesktopPulse(app, emitter)
+    var cheatsheet = StartDesktopCheatsheet(app, settings, emitter)
+    var xsettings = NewDesktopXSettings()
+    var privacy = StartDesktopPrivacy(emitter)
+    const inputMethod = StartDesktopInputMethod(settings, emitter)
+    var dictation = StartDesktopDictation(app, settings, inputMethod, emitter)
+    match notifications.manager.codes {
+        Some(codes): inputMethod.BindCodes(codes, emitter)
+        None: {}
+    }
+    var keyboard = StartDesktopScreenKeyboard(app, settings, emitter)
+    var overview = NewDesktopWorkspaceOverview()
+    var gestures = NewDesktopGestures()
+    StartDesktopGestures(tracker, emitter)
+    var clipboard = NewClipboardHistory(app, settings, emitter)
+    const nearby = StartNearbyBridge(emitter)
+    var osd = NewDesktopOsd(app)
+    const mediaGuard = NewMediaPlaybackGuard()
+    var screenshots = NewDesktopScreenshots(app)
+    var gameOverlay = StartGameOverlay(app, emitter)
+    var aegis = StartDesktopAegis(app, emitter)
+    var captureTool = NewDesktopCaptureTool(app, emitter)
+    var emoji = NewDesktopEmojiPicker(app, emitter)
+    StartLogindLock()
+    var idle = StartDesktopIdle(settings, emitter)
+    var profileAreas = StartDesktopProfileAreas(app, settings, idle, tracker,
+        desktopAlerts, emitter)
+    var lifecycle = StartAppLifecycle(appPause, settings, emitter)
+    const appIo = StartAppIoClasses(appPause, emitter)
+    var powerKeys = StartDesktopPowerKeys()
+    var posture = StartDesktopDevicePosture(settings, emitter)
+    var battery = NewBatteryRefresh(settings, emitter)
+    var screenTime = StartDesktopScreenTime(emitter)
+    var parental = NewDesktopParental()
+    var stage = NewStageManager(settings, emitter)
+    watchDesktopPanelSettings(settings, emitter)
+    var panel = buildDesktopPanel(app, settings, nearby, emitter, sinty.FormFactorMainMonitor())
+    var globalMenu = NewGlobalMenu(panel.Menu)
+    const localWallpaperProvider = RegisterDesktopWallpaperProvider()
+    var plugins = StartDesktopPlugins(panel, tracker, settings, emitter)
+    var pluginSurfaces = StartDesktopPluginSurfaces(plugins.ContextPointer(), emitter)
+    var pluginPanel = false
+    var pluginDock = false
+    var pluginStartup = runtime.After(500, desktopLoadPluginsCode())
+    var wallpaper = StartDesktopWallpapers(app, settings, emitter)
+    var rotator = StartDesktopWallpaperRotator(emitter)
+    var icons = StartDesktopIcons(app, settings, emitter)
+    var dock = buildDesktopDock(app, true, emitter)
+    debug.AttachDock(dock.Window, dock.container, settings, emitter)
+    dock.UseMonitor(sinty.FormFactorMainMonitor())
+    var secondaryShell = NewSecondaryShell(app, settings, nearby, emitter)
+    watchShellOutputs(settings, emitter)
+    const corners = NewHotCorners(app)
+    corners.Bind(panel.Window, settings, 0, emitter)
+    corners.Bind(dock.Window, settings, 2, emitter)
+    var catalog = loadDesktopAppCatalog()
+    forms.AppsChanged(app, catalog, settings, emitter)
+    const appsChanged = WatchDesktopApps(emitter)
+    connectDesktopDockSettings(settings, emitter)
+    emitter.Emit(refreshDesktopCode())
+    const policyTimer = glib.TimeoutAddSecondsFull(
+        0, 20, fn() bool capture(emitter) {
+            emitter.Emit(desktopAppCatalogCode())
+            true
+        }
+    )
+    const shell = openDesktopShellService(app, emitter)
+    const filePreviewService = ExportDesktopFilePreview(emitter)
+    var filePreview = NewDesktopFilePreview()
+    const agentClipboard = ExportAgentClipboard()
+    var agentConfirmations = StartAgentConfirmations(emitter)
+    var signIn = StartDesktopSignIn(app, emitter)
+    const projection = StartDesktopProjection()
+    const pauseExport = ExportAppPause(appPause, emitter)
+    var scopePrune u32 = 0
+    if appPause.Available() {
+        scopePrune = glib.TimeoutAddSecondsFull(0, 10,
+            fn() bool capture(emitter) {
+                emitter.Emit(desktopScopePruneCode())
+                true
+            })
+    }
+    match shell {
+        Some(serviceHandle): {
+            serviceHandle.SetComponent("panel", panel.Window.Pointer())
+            serviceHandle.SetComponent("dock", dock.Window.Pointer())
+            serviceHandle.SetComponent("background", wallpaper.MainSurface())
+        }
+        None: {}
+    }
+    const changeCount = gobject.ConnectNotice(
+        settings.Pointer(), "changed::workspace-count",
+        emitter.Handler(configureWorkspacesCode())
+    )
+    const changeDynamic = gobject.ConnectNotice(
+        settings.Pointer(), "changed::dynamic-workspaces",
+        emitter.Handler(configureWorkspacesCode())
+    )
+    tracker.EnsureWorkspaces(
+        settings.GetBoolean("dynamic-workspaces"),
+        settings.GetInt("workspace-count")
+    )
+    const tick = glib.TimeoutAddSecondsFull(
+        0,
+        1,
+        fn() bool capture(emitter) {
+            emitter.Emit(refreshDesktopCode())
+            true
+        }
+    )
+    WatchDesktopOutputColor(settings, emitter)
+    hardware.OnChange(emitter.Handler(desktopDisplayRestoreCode()))
+    hardware.OnChange(emitter.Handler(refreshDesktopCode()))
+    hardware.OnChange(emitter.Handler(tilingUpdateCode()))
+    hardware.OnChange(emitter.Handler(desktopBatteryRefreshCode()))
+    hardware.OnChange(emitter.Handler(desktopPostureCode()))
+    tracker.OnChange(
+        "app-window-opened", fn(key String) void capture(emitter) {
+            desktopTextEvent(emitter, desktopRecoveryWindowCode(), key)
+            const opened = text.Copy(key)
+            discard glib.TimeoutAddFull(0, 300,
+                fn() bool capture(emitter, $opened) {
+                    desktopTextEvent(emitter, desktopScopeOpenedCode(), opened)
+                    false
+                })
+            emitter.Emit(desktopAppCatalogCode())
+        }
+    )
+    tracker.OnChange(
+        "app-windows-changed",
+        fn(key String) void capture(emitter) {
+            discard key
+            emitter.Emit(refreshDesktopCode())
+        }
+    )
+    tracker.OnChange(
+        "app-window-focused",
+        fn(key String) void capture(emitter) {
+            desktopTextEvent(emitter, desktopScreenTimeFocusCode(), key)
+            emitter.Emit(desktopFocusCode())
+            emitter.Emit(refreshDesktopCode())
+        }
+    )
+    const stageEvents = ["app-windows-changed", "app-window-output",
+        "app-window-state"]
+    for signal in stageEvents {
+        tracker.OnChange(signal, fn(key String) void capture(emitter) {
+            discard key
+            emitter.Emit(desktopStageRefreshCode())
+        })
+    }
+    const frame = cCallback<extern c fn(*void, *void, *void) i32>(
+        fn(widget *void, clock *void) i32 capture(emitter) {
+            discard widget
+            discard clock
+            emitter.Emit(desktopFrameCode())
+            0
+        },
+        userData = 3
+    )
+    const callback = $frame.IntoNative()
+    discard sit.AddTickCallback(
+        panel.Window.Pointer(), callback.Function,
+        callback.Data, callback.Destroy
+    )
+    panel.Window.Present()
+    dock.Window.Present()
+    var startedDesktop = false
+    var saveSession = false
+    var exitCode i32 = 0
+    var restorePrompt u32 = 0
+    while true {
+        const event = match runtime.Next() {
+            Some(next): next
+            None: { break }
+        }
+        const code = event.Code
+        if code == stopDesktopCode() break
+        if code == desktopDispatchReadyCode() {
+            match pageDispatch.Next() {
+                Some(apply): {
+                    var unused u8 = 0
+                    apply(&unused)
+                }
+                None: {}
+            }
+            continue
+        }
+        if code == desktopUpdateReloadCode() {
+            exitCode = UpdateIndicatorReloadExitCode()
+            break
+        }
+        if code == stopDesktopSaveCode() {
+            saveSession = true
+            break
+        }
+        if code == desktopResourcesCode() {
+            resources.Check(notifications, runtime)
+            continue
+        }
+        if code == desktopResourceSampleCode() {
+            resources.Sample(notifications, emitter)
+            continue
+        }
+        if code >= desktopAboutCode() && code <= desktopShutdownCode() {
+            runDesktopSystemAction(app, code)
+            continue
+        }
+        if code == desktopPostureCode() {
+            posture.SyncSensor(settings, emitter)
+            posture.Schedule(runtime)
+            continue
+        }
+        if code == desktopPostureSettleCode() {
+            posture.Apply(hardware, tracker, settings, runtime)
+            continue
+        }
+        if code == desktopLidCode() && event.HasItem() {
+            posture.Lid(sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopOrientationCode() && event.HasItem() {
+            posture.SetOrientation(
+                sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopPowerKeyTimeoutCode() {
+            powerKeys.Timeout(&idle, settings, app)
+            continue
+        }
+        if code == tilingUpdateCode() {
+            tiling.Schedule(runtime)
+            continue
+        }
+        if code == tilingRecalculateCode() {
+            tiling.Apply(tracker)
+            continue
+        }
+        if code == tilingInteractionCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(),
+                "tiling-interaction")
+            tiling.Drag(tracker, value)
+            continue
+        }
+        if code >= notificationReceivedCode() &&
+            code <= expandNotificationGroupCode() {
+            const item = event.ItemPointer()
+            if code == openNotificationsCode() {
+                notifications.SyncFocus(
+                    settings, tracker.Fullscreen(tracker.Focused())
+                )
+                if sidebarFromPanelEvent(sidebar, item) {
+                    sidebar.ToggleSystem()
+                } else {
+                    sidebar.ToggleNotifications()
+                }
+            } else {
+                crashes.Notification(code, item, sidebar.Window, catalog, emitter)
+                if code == notificationActionCode() && event.HasItem() {
+                    recordingActionEvent(captureTool.state, item)
+                }
+                if code == notificationReceivedCode() {
+                    notifications.suppressAwaySound = idle.activityIdle &&
+                        NotificationSoundFollowsActiveDevice() && NearbyInUseElsewhere(nearby)
+                    if idle.blanked && notificationWakesDesktop(item) { idle.Wake() }
+                }
+                notifications.handle(
+                    code, item, settings,
+                    tracker.Fullscreen(tracker.Focused()), runtime
+                )
+            }
+            continue
+        }
+        if code == desktopCrashLaunchCode() && event.HasItem() {
+            crashes.QueueLaunch(sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopCrashScanCode() {
+            crashes.Scan(app, catalog, notifications, &journal, emitter)
+            continue
+        }
+        if code == desktopDigestDueCode() {
+            notifications.Digest(settings, tracker.Fullscreen(tracker.Focused()),
+                runtime)
+            continue
+        }
+        if code == desktopDigestSettingsCode() {
+            notifications.ScheduleDigest(runtime)
+            continue
+        }
+        if code == desktopExtremeModeCode() {
+            extreme.Update()
+            continue
+        }
+        if code == desktopGameActionCode() && event.HasItem() {
+            gameOverlay.Handle(sinty.ObjectText(event.ItemPointer(), "value"),
+                settings, runtime)
+            if gameOverlay.window.GetVisible() {
+                gameOverlay.Refresh(tracker, catalog, settings, notifications.manager)
+            }
+            continue
+        }
+        if code == desktopAgentOwnerCode() {
+            agentConfirmations.Clear()
+            continue
+        }
+        if code >= desktopAgentConfirmCode() && code <= desktopAgentAnswerCode() &&
+            event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            if code == desktopAgentConfirmCode() {
+                agentConfirmations.Open(app, value, emitter)
+            }
+            if code == desktopAgentClosedCode() { agentConfirmations.Closed(value) }
+            if code == desktopAgentAnswerCode() { agentConfirmations.Answer(value) }
+            continue
+        }
+        if code == desktopPrivacyTickCode() {
+            privacy.Tick(tracker, emitter)
+            continue
+        }
+        if code == desktopPrivacyOpenCode() {
+            openShellSettings(&sidebar, &settingsWindow, settings, "privacy")
+            continue
+        }
+        if code >= desktopPrivacyGraphCode() && code <= desktopPrivacySweepCode() &&
+            event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            if code == desktopPrivacyGraphCode() {
+                privacy.SyncDevices(value, panel.Privacy, tracker, emitter)
+            }
+            if code == desktopPrivacyLocationCode() { privacy.SyncLocation(value, emitter) }
+            if code == desktopPrivacyRevokedCode() { privacy.Revoked(value) }
+            if code == desktopPrivacySweepCode() { privacy.Sweep(value, emitter) }
+            continue
+        }
+        if code >= desktopAegisAlertCode() && code <= desktopAegisDismissedCode() {
+            var value = ""
+            if event.HasItem() { value = sinty.ObjectText(event.ItemPointer(), "value") }
+            if code == desktopAegisAlertCode() { aegis.Alert(value, catalog, emitter) }
+            if code == desktopAegisTickCode() { aegis.Tick() }
+            if code == desktopAegisSosCode() { aegis.ShowSos(emitter) }
+            if code == desktopAegisDetailsCode() { aegis.SosDetails(value, emitter) }
+            if code == desktopAegisDismissCode() { aegis.Dismiss(emitter) }
+            if code == desktopAegisCloseCode() ||
+                (code == desktopAegisDismissedCode() &&
+                value == aegis.dialog.CurrentId) { aegis.Close() }
+            if code == desktopAegisWeatherCode() &&
+                launchDesktopId(catalog, "dev.sinty.weather.desktop", "") {
+                aegis.Close()
+            }
+            continue
+        }
+        if code == desktopLauncherCode() {
+            if pluginSurfaces.ToggleOverviewOrLauncher() continue
+            launcher.Toggle(false, emitter)
+            emitter.Emit(refreshDesktopCode())
+            continue
+        }
+        if code == desktopLauncherQueryCode() {
+            launcher.Filter(emitter)
+            continue
+        }
+        if (code == desktopRemoteSearchCode() || code == desktopLocalSearchCode()) &&
+            event.HasItem() {
+            launcher.ProviderHits(sinty.ObjectText(event.ItemPointer(), "value"),
+                code == desktopRemoteSearchCode(), emitter)
+            continue
+        }
+        if code == desktopLauncherSubmitCode() {
+            launcher.Submit(emitter)
+            continue
+        }
+        if code == desktopLauncherPickCode() && event.HasItem() {
+            launcher.Pick(sinty.ObjectText(event.ItemPointer(), "value"),
+                emitter)
+            continue
+        }
+        if code == desktopFolderDropCode() && event.HasItem() {
+            launcher.Drop(sinty.ObjectText(event.ItemPointer(), "value"),
+                emitter)
+            continue
+        }
+        if code == desktopFolderEditCode() && event.HasItem() {
+            launcher.EditFolder(
+                sinty.ObjectText(event.ItemPointer(), "value"), emitter)
+            continue
+        }
+        if code >= clipboardContentsCode() && code <= clipboardToggleCode() {
+            const item = event.ItemPointer()
+            clipboard.Handle(code, item, notifications.manager, nearby, runtime)
+            continue
+        }
+        if code == desktopNearbyClipboardCode() && event.HasItem() {
+            clipboard.ReceiveNearby(
+                sinty.ObjectText(event.ItemPointer(), "value"), nearby,
+                notifications.manager, emitter
+            )
+            continue
+        }
+        if code >= emojiSearchCode() && code <= emojiToggleCode() {
+            const item = event.ItemPointer()
+            handleDesktopEmoji(&emoji, code, item)
+            continue
+        }
+        if code == desktopShortcutConfigCode() {
+            writeDesktopShortcuts(settings, posture.doze, tablet, hardware)
+            continue
+        }
+        if code == desktopTabletReloadCode() {
+            if tablet.Read() { emitter.Emit(desktopShortcutConfigCode()) }
+            continue
+        }
+        if code == desktopTabletWatchCode() {
+            tablet.Schedule(runtime)
+            continue
+        }
+        if code == desktopPulseConfigureCode() {
+            pulse.Configure()
+            continue
+        }
+        if code == desktopPulseReloadCode() {
+            pulse.Reload()
+            continue
+        }
+        if code == desktopPulseBeginCode() {
+            pulse.Begin()
+            continue
+        }
+        if code == desktopPulseMotionCode() && event.HasItem() {
+            pulse.Move(sinty.ObjectText(event.ItemPointer(), "value"))
+            continue
+        }
+        if code == desktopPulseEndCode() && event.HasItem() {
+            pulse.End(sinty.ObjectText(event.ItemPointer(), "value") == "2",
+                catalog, emitter)
+            continue
+        }
+        if code == desktopCheatsheetHoldCode() && event.HasItem() {
+            cheatsheet.Show(sinty.ObjectText(event.ItemPointer(), "value"),
+                settings, tracker, catalog, emitter)
+            continue
+        }
+        if code == desktopCheatsheetRefreshCode() {
+            if cheatsheet.window.GetVisible() { cheatsheet.Refresh(settings) }
+            continue
+        }
+        if code == desktopCheatsheetAppCode() && event.HasItem() {
+            cheatsheet.AppShortcuts(sinty.ObjectText(event.ItemPointer(), "value"),
+                tracker, catalog, settings)
+            continue
+        }
+        if code == desktopCheatsheetCloseCode() {
+            cheatsheet.window.SetVisible(false)
+            continue
+        }
+        if code == desktopCheatsheetDelayCode() {
+            cheatsheet.SyncHold(settings)
+            continue
+        }
+        if code == desktopDockPauseCode() || code == desktopDockResumeCode() {
+            if event.HasItem() {
+                const id = sinty.ObjectText(event.ItemPointer(), "value")
+                if appPause.Change(id, code == desktopDockPauseCode()) {
+                    emitter.Emit(desktopScopeChangedCode())
+                }
+            }
+            continue
+        }
+        if code >= desktopDockAppCode() && code <= desktopDockCloseCode() &&
+            event.HasItem() {
+            const id = sinty.ObjectText(event.ItemPointer(), "value")
+            handleDesktopDock(code, id, tracker, catalog, settings)
+            continue
+        }
+        if code == desktopAppCatalogCode() {
+            catalog = loadDesktopAppCatalog()
+            forms.AppsChanged(app, catalog, settings, emitter)
+            enforceDesktopApplications(catalog, tracker)
+            parental.Check(screenTime.Today(), shellPromptLocked())
+            continue
+        }
+        if code == desktopResetGridCode() {
+            launcher.folders.ResetOrder(catalog)
+            if launcher.Window.GetVisible() { launcher.Filter(emitter) }
+            continue
+        }
+        if code == desktopScreenTimeCode() {
+            const locked = shellPromptLocked()
+            signIn.Locked(locked, emitter)
+            screenTime.Tick(settings, idle.activityIdle, idle.breakIdle, locked)
+            parental.Check(screenTime.Today(), locked)
+            continue
+        }
+        if code == desktopScreenTimeFocusCode() && event.HasItem() {
+            const key = sinty.ObjectText(event.ItemPointer(), "value")
+            screenTime.Account(settings, idle.activityIdle, idle.breakIdle,
+                shellPromptLocked())
+            screenTime.app = desktopPolicyAppId(
+                dockResolveId(catalog, tracker.AppId(key)))
+            continue
+        }
+        if code >= idleInhibitorsCode() && code <= desktopIdleProbeCode() {
+            const item = event.ItemPointer()
+            idle.Handle(code, item, app, runtime)
+            if code == desktopBatteryCode() {
+                battery.Update(hardware, settings, idle.power)
+                emitter.Emit(desktopLifecycleCode())
+            }
+            continue
+        }
+        if code == desktopBatteryRefreshCode() {
+            battery.Update(hardware, settings, idle.power)
+            continue
+        }
+        if code >= desktopOverviewCode() && code <= desktopOverviewCloseWindowCode() {
+            if code == desktopOverviewCode() &&
+                pluginSurfaces.ToggleRole(.Workspaces) { continue }
+            const item = event.ItemPointer()
+            overview.Handle(code, item, app, tracker, emitter)
+            emitter.Emit(refreshDesktopCode())
+            continue
+        }
+        if code >= shellOpenSettingsCode() &&
+            code <= shellMoveFavoriteCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            if code == shellOpenSettingsCode() {
+                openShellSettings(&sidebar, &settingsWindow, settings, value)
+            }
+            if code == shellOpenAppSettingsCode() {
+                openShellApplicationDetails(&sidebar, &settingsWindow,
+                    settings, catalog, value)
+            }
+            if code == shellAddFavoriteCode() {
+                InsertPinnedApplication(settings, catalog, value,
+                    PinnedApplications(settings).Len())
+            }
+            if code == shellRemoveFavoriteCode() {
+                UnpinApplication(settings, catalog, value)
+            }
+            if code == shellMoveFavoriteCode() {
+                match sinty.ParseVariant("(si)", value) {
+                    Some(args): MovePinnedApplication(settings, catalog,
+                        args.At(0).Text(), args.At(1).Int32())
+                    None: {}
+                }
+            }
+            continue
+        }
+        if code == desktopGestureCode() && event.HasItem() {
+            gestures.Handle(sinty.ObjectText(event.ItemPointer(), "value"),
+                app, settings, tracker, &tiling, &launcher, &overview,
+                emitter)
+            continue
+        }
+        if code == desktopStageSettingsCode() {
+            stage.ApplySetting(app, tracker, settings, catalog, emitter)
+            continue
+        }
+        if code == desktopStageRefreshCode() {
+            stage.Sync(tracker, catalog, emitter)
+            continue
+        }
+        if code == desktopStageThumbnailsCode() {
+            stage.RefreshThumbnails()
+            continue
+        }
+        if code == desktopStageActivateCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            match parse.U32(value) {
+                Ok(id): stage.Activate(id, tracker, catalog, emitter)
+                Err(problem): { discard problem }
+            }
+            continue
+        }
+        if code == desktopStageMoveCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            match sinty.ParseVariant("(sus)", value) {
+                Some(command): stage.Move(command, tracker, catalog, emitter)
+                None: {}
+            }
+            continue
+        }
+        if code == desktopOsdCode() && event.HasItem() {
+            osd.Show(sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopLevelOsdCode() && event.HasItem() {
+            osd.ShowLevel(sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopMediaOsdCode() && event.HasItem() {
+            osd.ShowMedia(event.ItemPointer(), runtime)
+            continue
+        }
+        if code == desktopOsdHideCode() {
+            osd.Hide()
+            continue
+        }
+        if code == desktopCaptureBeginCode() {
+            captureTool.Begin(runtime, screenshots, tracker, emitter)
+            continue
+        }
+        if code == desktopCaptureTimerCode() {
+            captureTool.Capture(&screenshots, tracker, emitter)
+            continue
+        }
+        if code == desktopCaptureRegionCode() && event.HasItem() {
+            captureTool.Region(sinty.ObjectText(event.ItemPointer(), "value"),
+                emitter)
+            continue
+        }
+        if code == desktopRecordingResultCode() && event.HasItem() {
+            const item = event.ItemPointer()
+            const detail = sinty.ObjectText(item, "detail")
+            if sinty.ObjectText(item, "kind") == "saved" {
+                recordingNotifySaved(captureTool.state,
+                    sinty.ObjectText(item, "file"), texts.Lines(detail).Without(""))
+            } else {
+                const focus = notificationFocus(
+                    settings, tracker.Fullscreen(tracker.Focused()), notifications.presenting
+                )
+                recordingNotifyFailed(captureTool.state, app, detail,
+                    notificationFocusBanner(focus).Active)
+            }
+            continue
+        }
+        if code == desktopRecordingRetryCode() {
+            retryScreenRecorder(captureTool.state, emitter)
+            continue
+        }
+        if code == desktopRecordingStatusCode() {
+            const recording = sinty.ObjectHas(captureTool.state.Pointer(),
+                "recorder-running")
+            if recording { panel.Window.AddCssClass("recording") }
+            else { panel.Window.RemoveCssClass("recording") }
+            continue
+        }
+        if code == desktopCaptureUnavailableCode() {
+            showScreenshotUnavailable(app)
+            continue
+        }
+        if code == desktopScreenshotReadyCode() && event.HasItem() {
+            const source = event.ItemPointer()
+            const file = sinty.ObjectText(source, "value")
+            const message = sinty.ObjectText(source, "message")
+            const output = sinty.ObjectText(source, "output")
+            const candidate = desktopMonitorByConnector(output)
+            const monitor = match $candidate {
+                Some(found): .Some($found)
+                None: tracker.ActiveMonitor()
+            }
+            screenshots.Show(app, file, message, monitor)
+            continue
+        }
+        if code == desktopRecoveryPromptCode() {
+            restorePrompt = 0
+            recovery.Offer(app, catalog, emitter)
+            continue
+        }
+        if code == desktopRecoveryConfirmCode() {
+            recovery.Confirm(catalog, runtime)
+            continue
+        }
+        if code == desktopRecoveryTimeoutCode() {
+            recovery.Expire()
+            continue
+        }
+        if code == desktopRecoveryWindowCode() && event.HasItem() {
+            recovery.Opened(tracker, catalog,
+                sinty.ObjectText(event.ItemPointer(), "value"), runtime)
+            continue
+        }
+        if code == desktopRecoveryPlaceCode() && event.HasItem() {
+            recovery.Place(tracker,
+                sinty.ObjectText(event.ItemPointer(), "value"))
+            continue
+        }
+        if code == desktopShortcutCode() && event.HasItem() {
+            const actionName = sinty.ObjectText(event.ItemPointer(), "value")
+            if text.StartsWith(actionName, "tablet-key:") {
+                sendTabletShortcut(shortcutSuffix(actionName, 11))
+                continue
+            }
+            if text.StartsWith(actionName, "profile:") {
+                activateShellProfile(shortcutSuffix(actionName, 8), "shortcut")
+                continue
+            }
+            if actionName == "toggle_shortcut_cheatsheet" {
+                cheatsheet.Show("toggle", settings, tracker, catalog, emitter)
+                continue
+            }
+            if actionName == "toggle_dictation" {
+                dictation.Toggle(settings, inputMethod, emitter)
+                continue
+            }
+            if actionName == "toggle_game_overlay" {
+                if gameOverlay.window.GetVisible() { gameOverlay.window.SetVisible(false) }
+                else {
+                    gameOverlay.Refresh(tracker, catalog, settings, notifications.manager)
+                    gameOverlay.window.Present()
+                }
+                continue
+            }
+            if actionName == "power_button" {
+                powerKeys.Press(&idle, &screenshots, runtime, settings, app)
+                continue
+            }
+            if actionName == "sleep_button" {
+                desktopPowerAction("Suspend")
+                continue
+            }
+            if actionName == "volume_down" &&
+                powerKeys.VolumeDown(&screenshots, emitter) {
+                continue
+            }
+            if actionName == "toggle_workspace_overview" {
+                if pluginSurfaces.ToggleRole(.Workspaces) continue
+                overview.Toggle(app, tracker, emitter)
+                continue
+            }
+            if actionName == "hide_workspace_overview" {
+                overview.Close()
+                continue
+            }
+            if actionName == "toggle_clipboard_history" {
+                clipboard.Toggle(emitter)
+                continue
+            }
+            if actionName == "toggle_emoji_picker" {
+                emoji.Toggle()
+                continue
+            }
+            if actionName == "screenshot_tool" {
+                captureTool.Open(tracker, emitter)
+                continue
+            }
+            if actionName == "screenshot_region" {
+                screenshots.Request(true, emitter)
+                continue
+            }
+            if actionName == "screenshot_window" {
+                screenshots.RequestWindow(tracker, emitter)
+                continue
+            }
+            if text.StartsWith(actionName, "a11y:") {
+                desktopAccessibilityFeedback(shortcutSuffix(actionName, 5),
+                    emitter)
+                continue
+            }
+            if actionName == "zoom_in" || actionName == "zoom_out" {
+                var step = 0.5
+                if actionName == "zoom_out" { step = -0.5 }
+                stepDesktopMagnifier(step)
+                continue
+            }
+            if desktopMediaAction(actionName, emitter) { continue }
+            if !shortcuts.Execute(actionName, settings, tracker,
+                &tiling, &launcher, runtime) {
+                warning("Unknown shortcut: " + actionName)
+            }
+            continue
+        }
+        if code == oneTimeCodeUsedCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            match parse.U32(value) {
+                Ok(id): notifications.CloseUsedCode(id, runtime)
+                Err(problem): { discard problem }
+            }
+            continue
+        }
+        if code == desktopIconsRefreshCode() {
+            icons.Rebuild(settings,
+                readDesktopIconPositions(icons.positionsFile), emitter)
+            continue
+        }
+        if code == desktopIconDragCode() && event.HasItem() {
+            icons.Drag(sinty.ObjectText(event.ItemPointer(), "value"),
+                settings, emitter)
+            continue
+        }
+        if code == desktopIconSortCode() && event.HasItem() {
+            const actionName = sinty.ObjectText(event.ItemPointer(), "value")
+            if actionName == "background" {
+                if settings.GetBoolean("settings-in-window") {
+                    settingsWindow.OpenPage("background")
+                } else {
+                    sidebar.OpenPage("background")
+                }
+                continue
+            }
+            var previous = readDesktopIconPositions(icons.positionsFile)
+            if actionName != "refresh" {
+                previous = texts.NewList()
+                icons.ordering = text.Copy(actionName)
+            }
+            icons.Rebuild(settings, previous, emitter)
+            if actionName != "refresh" { icons.Save() }
+            continue
+        }
+        if code == desktopLifecycleCode() {
+            lifecycle.Update(appPause, settings, idle.power, emitter)
+            appIo.Update(appPause, tracker.AppId(tracker.Focused()), lifecycle)
+            continue
+        }
+        if code == desktopAppIoCode() {
+            appIo.Update(appPause, tracker.AppId(tracker.Focused()), lifecycle)
+            continue
+        }
+        if code == desktopLifecycleInhibitorsCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            lifecycle.Freeze(appPause, value, emitter)
+            continue
+        }
+        if code == desktopScopeOpenedCode() && event.HasItem() {
+            appPause.Place(tracker,
+                sinty.ObjectText(event.ItemPointer(), "value"))
+            emitter.Emit(desktopAppIoCode())
+            continue
+        }
+        if code == desktopScopeResumeCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            if appPause.Change(tracker.AppId(value), false) {
+                emitter.Emit(desktopScopeChangedCode())
+            }
+            continue
+        }
+        if code == desktopScopePruneCode() {
+            appPause.Prune()
+            continue
+        }
+        if code == desktopScopeChangedCode() {
+            dock.snapshot = ""
+            secondaryShell.InvalidateDocks()
+            emitter.Emit(refreshDesktopCode())
+            continue
+        }
+        if code == desktopMenuRegistrationCode() {
+            globalMenu.Reload(tracker, registrar)
+            continue
+        }
+        if code == desktopFocusCode() {
+            stage.Focus(tracker, catalog, emitter)
+            emitter.Emit(desktopAppIoCode())
+            const fullscreen = tracker.Fullscreen(tracker.Focused())
+            match focus {
+                Some(serviceHandle): {
+                    notifications.presenting = serviceHandle.Presenting()
+                    setProfileStateValue(app.Pointer(), profileAreas.stateArea,
+                        "presenting", profileBool(notifications.presenting))
+                    serviceHandle.Refresh(settings, fullscreen)
+                }
+                None: {}
+            }
+            notifications.SyncFocus(settings, fullscreen)
+            continue
+        }
+        if code == desktopPanelLayoutCode() {
+            secondaryShell.Layout(settings, emitter)
+            panel.Arrange(settings, emitter)
+            sidebar.SetPinned(settings.GetBoolean("bar-layout-edit-mode"))
+            continue
+        }
+        if code == desktopPanelMoveCode() && event.HasItem() {
+            panel.Move(sinty.ObjectText(event.ItemPointer(), "value"),
+                settings, emitter)
+            continue
+        }
+        if code == desktopLoadPluginsCode() {
+            pluginStartup = 0
+            plugins.LoadPlugins()
+            if DefaultSafeMode().Active {
+                discard runtime.After(300, openSettingsCode())
+            }
+            continue
+        }
+        if code == desktopPluginWorkspacesCode() {
+            syncPluginWorkspaces(plugins.context, tracker)
+            continue
+        }
+        if code == desktopPluginsChangedCode() {
+            plugins.EnableConfiguredPlugins()
+            continue
+        }
+        if code == desktopPluginSurfaceAddedCode() && event.HasItem() {
+            pluginSurfaces.OnProviderObjectAdded(event.ItemPointer())
+            continue
+        }
+        if code == desktopPluginSurfaceRemovedCode() && event.HasItem() {
+            pluginSurfaces.OnProviderObjectRemoved(event.ItemPointer())
+            continue
+        }
+        if code == desktopPluginSurfacesCode() {
+            const primary = sinty.FormFactorMainMonitor()
+            const monitor = match primary {
+                Some(found): found.Pointer()
+                None: null<*void>()
+            }
+            const kind = formOutputKind(sinty.FormFactorCurrent())
+            const kiosk = ReadDesktopLaunchPolicy().kiosk != ""
+            const layout = ReconcileDesktopPluginSurfaces(&pluginSurfaces,
+                app, monitor, FormShellWantsPanel(kind, kiosk),
+                FormShellWantsDock(kind, kiosk))
+            pluginPanel = layout.IsPluginServed(.Panel, monitor)
+            pluginDock = layout.IsPluginServed(.Dock, monitor)
+            if pluginDock { dock.Stop() }
+            match shell {
+                Some(serviceHandle): {
+                    const panelSurface = if pluginPanel {
+                        pluginSurfaces.HostedWindow(.Panel, monitor)
+                    } else { panel.Window.Pointer() }
+                    const dockSurface = if pluginDock {
+                        pluginSurfaces.HostedWindow(.Dock, monitor)
+                    } else { dock.Window.Pointer() }
+                    serviceHandle.SetComponent("panel", panelSurface)
+                    serviceHandle.SetComponent("dock", dockSurface)
+                }
+                None: {}
+            }
+            emitter.Emit(refreshDesktopCode())
+            continue
+        }
+        if code == desktopSignInRefreshCode() {
+            signIn.Refresh(emitter)
+            continue
+        }
+        if code == desktopSignInSnapshotCode() && event.HasItem() {
+            signIn.Sync(sinty.ObjectText(event.ItemPointer(), "value"))
+            continue
+        }
+        if code == desktopSignInEntryCode() {
+            if !signIn.busy { signIn.dialog.UpdateAllow() }
+            continue
+        }
+        if code == desktopSignInAllowCode() || code == desktopSignInDenyCode() {
+            signIn.Answer(code == desktopSignInAllowCode(), emitter)
+            continue
+        }
+        if code == desktopSignInResultCode() && event.HasItem() {
+            signIn.Result(sinty.ObjectText(event.ItemPointer(), "value"), emitter)
+            continue
+        }
+        if code == desktopDictationCancelCode() {
+            dictation.Cancel(inputMethod)
+            continue
+        }
+        if code == desktopDictationStopCode() {
+            dictation.Finish()
+            continue
+        }
+        if code == desktopCalendarSubscriptionsCode() {
+            sinty.SetObjectNumber(calendar.state.Pointer(), "calendar-web-refreshed", 0.0)
+            calendar.Refresh()
+            calendar.PollFeeds(emitter)
+            continue
+        }
+        if code == desktopHandControlCode() {
+            hands.Sync(settings, emitter)
+            continue
+        }
+        if code == desktopLedMatrixCode() {
+            matrix.Tick(emitter)
+            continue
+        }
+        if code == desktopLedSettingsCode() {
+            matrix.Settings(settings, emitter)
+            if matrix.active { matrix.SyncNotifications(notifications.manager) }
+            continue
+        }
+        if code == desktopLedNotificationCode() {
+            if matrix.active { matrix.SyncNotifications(notifications.manager) }
+            continue
+        }
+        if code == desktopCalendarFeedsCode() {
+            calendar.PollFeeds(emitter)
+            continue
+        }
+        if code == desktopCalendarRefreshCode() {
+            calendar.Refresh()
+            continue
+        }
+        if code == desktopCalendarCode() {
+            if sidebarFromPanelEvent(sidebar, event.ItemPointer()) {
+                sidebar.ToggleSystem()
+            } else {
+                calendar.Refresh()
+                sidebar.ToggleCalendar()
+            }
+            continue
+        }
+        if code == desktopWallpaperPageCode() {
+            if settings.GetBoolean("settings-in-window") {
+                settingsWindow.OpenPage("background")
+            } else {
+                sidebar.OpenPage("background")
+            }
+            continue
+        }
+        if code == openSidebarCode() {
+            const panelWindow = event.ItemPointer()
+            if isNull(panelWindow) {
+                sidebar.SetTargetMonitor(tracker.ActiveMonitor())
+            } else {
+                discard sidebarFromPanelEvent(sidebar, panelWindow)
+            }
+            sidebar.ToggleSystem()
+        }
+        if code == desktopUpdatesPageCode() {
+            if settings.GetBoolean("settings-in-window") {
+                settingsWindow.OpenPage("updates")
+            } else {
+                sidebar.OpenPage("updates")
+            }
+            continue
+        }
+        if code == desktopCommandCode() && event.HasItem() {
+            const item = gobject.ObjectFrom(event.ItemPointer(), false)
+            const arguments = sinty.CommandLineArguments(item)
+            if arguments.At(1) == "--quit" {
+                saveSession = true
+                break
+            }
+            if arguments.At(1) == "--settings" {
+                settingsWindow.OpenPage(arguments.At(2))
+            }
+            if arguments.At(1) == "--control-center" {
+                sidebar.OpenSystem()
+            }
+        }
+        if code == desktopFrameCode() && !startedDesktop {
+            startedDesktop = true
+            journal.FirstFrame(glib.GetMonotonicTime())
+            settingsWindow.View.WarmSearchIndex()
+            appearance.Apply(settings)
+            xsettings.Update(settings, runtime)
+            const keys = tracker.Windows()
+            var at = 0
+            while at < keys.Len() {
+                appPause.Place(tracker, keys.At(at))
+                at += 1
+            }
+            enforceDesktopApplications(catalog, tracker)
+            stage.ApplySetting(app, tracker, settings, catalog, emitter)
+            startDesktopAutostart()
+            startDesktopTour(settings)
+            restorePrompt = runtime.After(700, desktopRecoveryPromptCode())
+        }
+        if code == configureWorkspacesCode() {
+            tracker.EnsureWorkspaces(
+                settings.GetBoolean("dynamic-workspaces"),
+                settings.GetInt("workspace-count")
+            )
+        }
+        if code == desktopDebugChangedCode() {
+            debug.Sync(emitter)
+            sidebar.SetPinned(DesktopDebugOption("sidebar-pinned"))
+            continue
+        }
+        if code == desktopDebugTickCode() {
+            debug.Refresh(app, tracker, catalog)
+            continue
+        }
+        if code == desktopDevEventCode() && event.HasItem() {
+            debug.AppendEvent(
+                sinty.ObjectText(event.ItemPointer(), "value"))
+            continue
+        }
+        if code == desktopTestNotificationCode() {
+            notifications.ShowTestBanner(emitter)
+            continue
+        }
+        if code == desktopTestPreviewCode() && event.HasItem() {
+            const windows = tracker.Windows()
+            if windows.Len() != 0 {
+                CaptureShellPreview(windows.At(0),
+                    sit.PictureFrom(event.ItemPointer(), false), 480, 320)
+            }
+            continue
+        }
+        if code == desktopFilePreviewShowCode() && event.HasItem() {
+            filePreview.Show(app, event.ItemPointer())
+            continue
+        }
+        if code == desktopFilePreviewCloseCode() {
+            filePreview.Close()
+            continue
+        }
+        if code == desktopDisplayRestoreCode() {
+            hardware.RestoreConfiguration()
+            continue
+        }
+        if code == desktopOutputColorCode() {
+            if writeShellDisplayOutput(hardware, settings) {
+                LabwcBackend.New().Reconfigure()
+            }
+            continue
+        }
+        if code == desktopProfilePlacementCode() && event.HasItem() {
+            placeProfileApp(profileAreas.apps, tracker, catalog,
+                sinty.ObjectText(event.ItemPointer(), "value"))
+            continue
+        }
+        if code == desktopShellOutputsCode() || code == desktopMonitorsCode() {
+            const primary = sinty.FormFactorMainMonitor()
+            panel.UseMonitor(primary)
+            dock.UseMonitor(primary)
+            secondaryShell.Rebuild(app, settings, nearby, emitter)
+            pluginSurfaces.ScheduleReconcile()
+            if code == desktopShellOutputsCode() continue
+            profileAreas.stateArea.NotifyChanged(texts.Split("screens", 8))
+            if notificationSettingBool(settings, "tablet-keep-aspect", false) {
+                emitter.Emit(desktopShortcutConfigCode())
+            }
+            wallpaper.WatchMonitors(app)
+            emitter.Emit(desktopFormsRefreshCode())
+            icons.SetMonitor()
+            emitter.Emit(desktopIconsRefreshCode())
+            match shell {
+                Some(serviceHandle): serviceHandle.SetComponent(
+                    "background", wallpaper.MainSurface()
+                )
+                None: {}
+            }
+            tiling.Schedule(runtime)
+            stage.Monitors(app, tracker, catalog, emitter)
+            if overview.Visible() { overview.Open(app, tracker, emitter) }
+            continue
+        }
+        if code == desktopRotateScheduleCode() {
+            rotator.Schedule(emitter)
+            continue
+        }
+        if code == desktopRotateWallpaperCode() {
+            rotator.Rotate(settings, emitter)
+            continue
+        }
+        if code == desktopSimulateCornerCode() && event.HasItem() {
+            const value = sinty.ObjectText(event.ItemPointer(), "value")
+            const index = parse.I32(value) else { continue }
+            corners.Simulate(index, settings, emitter)
+            continue
+        }
+        if code == desktopRotateReadyCode() {
+            rotator.Apply(settings, emitter)
+            continue
+        }
+        if code == desktopWallpaperSettingsCode() {
+            wallpaper.Invalidate()
+            wallpaper.Refresh(settings)
+            continue
+        }
+        if code == desktopXSettingsDueCode() {
+            xsettings.Exited(runtime)
+            continue
+        }
+        if code == desktopXSettingsReloadCode() {
+            xsettings.Reload(emitter)
+            continue
+        }
+        if code == desktopAppearanceCode() {
+            appearance.Apply(settings)
+            xsettings.Update(settings, runtime)
+            wallpaper.Invalidate()
+            wallpaper.Refresh(settings)
+            continue
+        }
+        if code == desktopImeRefreshCode() {
+            inputMethod.Refresh()
+            keyboard.Layout(settings, inputMethod)
+            continue
+        }
+        if code == desktopKeyboardUpdateCode() {
+            keyboard.Sync(settings, inputMethod)
+            continue
+        }
+        if code == desktopImeOtpChangedCode() {
+            inputMethod.RefreshCodes()
+            keyboard.Sync(settings, inputMethod)
+            continue
+        }
+        if code == desktopImeOtpUsedCode() && event.HasItem() {
+            match parse.U32(sinty.ObjectText(event.ItemPointer(), "value")) {
+                Ok(id): {
+                    match notifications.manager.codes {
+                        Some(codes): codes.UseFromIme(id, emitter)
+                        None: {}
+                    }
+                }
+                Err(problem): { discard problem }
+            }
+            keyboard.Sync(settings, inputMethod)
+            continue
+        }
+        if code == desktopKeyboardInputCode() && event.HasItem() {
+            const input = sinty.ObjectText(event.ItemPointer(), "value")
+            if input == "otp" { discard imeInsertOtp(inputMethod.state.Pointer()) }
+            else { keyboard.Input(input) }
+            continue
+        }
+        if code == desktopOpenAppCode() && event.HasItem() {
+            const id = sinty.ObjectText(event.ItemPointer(), "value")
+            discard launchDesktopId(catalog, id, "")
+            continue
+        }
+        if code == desktopFormRevealCode() {
+            shortcutRevealDesktop()
+            continue
+        }
+        if code == desktopFormsRefreshCode() {
+            forms.Rebuild(app, catalog, settings, emitter)
+            emitter.Emit(desktopPanelLayoutCode())
+            emitter.Emit(desktopLifecycleCode())
+            continue
+        }
+        if code == refreshDesktopCode() {
+            gameOverlay.Observe(tracker, settings, emitter)
+            if gameOverlay.window.GetVisible() {
+                gameOverlay.Refresh(tracker, catalog, settings, notifications.manager)
+            }
+            inputMethod.Focus(tracker.AppId(tracker.Focused()))
+            appearance.Refresh(settings)
+            if !pluginPanel { panel.Refresh(tracker) }
+            globalMenu.Update(tracker, registrar)
+            const overviewActive = overview.Visible() ||
+                launcher.Window.GetVisible()
+            const kind = formOutputKind(sinty.FormFactorCurrent())
+            const kiosk = ReadDesktopLaunchPolicy().kiosk != ""
+            if !pluginDock && FormShellWantsDock(kind, kiosk) {
+                dock.Refresh(tracker, catalog, settings, appPause,
+                    emitter, overviewActive)
+            } else {
+                dock.SetUnavailable()
+            }
+            secondaryShell.Refresh(tracker, catalog, settings, appPause,
+                emitter, overviewActive)
+            if pluginPanel || !FormShellWantsPanel(kind, kiosk) {
+                panel.Window.SetVisible(false)
+            }
+            var panelHeight = 0
+            if panel.Window.GetVisible() { panelHeight = panel.Window.GetHeight() }
+            var dockHeight = 0
+            if dock.Window.GetVisible() { dockHeight = dock.Window.GetHeight() }
+            sidebar.SetBarHeights(panelHeight, dockHeight)
+            sidebar.RefreshForm()
+            forms.Tick()
+            wallpaper.Refresh(settings)
+        }
+        if code == screenshotCode() {
+            captureTool.Open(tracker, emitter)
+        }
+        if code == openSettingsCode() {
+            if settings.GetBoolean("settings-in-window") {
+                settingsWindow.OpenPage("")
+            } else {
+                sidebar.OpenPage("desktop")
+            }
+        }
+        if code == sidebarBackCode() {
+            sidebar.OpenSystem()
+        }
+    }
+    discard changeCount
+    discard changeDynamic
+    if saveSession { saveDesktopRecovery(tracker, catalog) }
+    if restorePrompt != 0 { discard glib.SourceRemove(restorePrompt) }
+    recovery.Stop()
+    stage.Invalidate(tracker)
+    tiling.Stop(tracker)
+    screenTime.Account(settings, idle.activityIdle, idle.breakIdle, shellPromptLocked())
+    screenTime.Stop()
+    profileAreas.Stop()
+    xsettings.Stop()
+    launcher.Hide()
+    extreme.Stop()
+    tablet.Stop()
+    pulse.Stop()
+    cheatsheet.Stop()
+    privacy.Stop()
+    updates.Stop()
+    desktopAlerts.Stop()
+    agentConfirmations.Stop()
+    signIn.Stop()
+    aegis.Stop()
+    gameOverlay.window.Destroy()
+    appIo.Stop()
+    lifecycle.Stop(appPause)
+    appPause.Stop()
+    if scopePrune != 0 { discard glib.SourceRemove(scopePrune) }
+    keyboard.Stop()
+    dictation.Cancel(inputMethod)
+    dictation.window.Destroy()
+    inputMethod.Stop()
+    tracker.Stop()
+    discard glib.SourceRemove(restartSignal)
+    discard glib.SourceRemove(terminateSignal)
+    discard glib.SourceRemove(interruptSignal)
+    discard glib.SourceRemove(hangupSignal)
+    discard glib.SourceRemove(tick)
+    discard glib.SourceRemove(policyTimer)
+    discard appsChanged
+    if pluginStartup != 0 { discard glib.SourceRemove(pluginStartup) }
+    pluginSurfaces.Dispose()
+    plugins.DeactivateExtensions()
+    sinty.WallpaperProviderRegistryDefault().Remove(localWallpaperProvider)
+    sinty.ForgetObjectData(app.Pointer(), "desktop-page-dispatch")
+    pageDispatch.Shutdown()
+    debug.Stop()
+    secondaryShell.Stop()
+    dock.Stop()
+    dock.reveal.Window.Destroy()
+    dock.Window.Destroy()
+    globalMenu.Stop()
+    panel.Window.Destroy()
+    corners.Stop()
+    icons.Stop()
+    rotator.Stop()
+    wallpaper.Stop()
+    sinty.ForgetObjectData(app.Pointer(), "desktop-sidebar")
+    sidebar.Window.Destroy()
+    settingsWindow.Window.Destroy()
+    discard glib.SourceRemove(notificationPrune)
+    discard retention
+    discard lockNotifications
+    discard digestSettings
+    reminders.Stop()
+    calendar.Stop()
+    match focus {
+        Some(serviceHandle): serviceHandle.Stop()
+        None: {}
+    }
+    sinty.ForgetObjectData(app.Pointer(), "shell-crash-watch-launches")
+    crashes.Stop()
+    discard matrixHistory
+    matrix.Stop()
+    hands.Stop(false)
+    resources.Stop()
+    calls.Stop()
+    sinty.ForgetObjectData(app.Pointer(), "desktop-calls")
+    notifications.Stop()
+    discard registrar
+    discard shortcutExport
+    discard shell
+    filePreview.Close()
+    discard filePreviewService
+    discard ushPortal
+    discard settingsIndex
+    discard agentClipboard
+    match projection {
+        Some(serviceHandle): serviceHandle.Stop()
+        None: {}
+    }
+    discard pauseExport
+    overview.Close()
+    forms.Stop()
+    launcher.Window.Destroy()
+    captureTool.Stop(emitter)
+    screenshots.Stop()
+    mediaGuard.Stop()
+    osd.Stop()
+    posture.Stop()
+    powerKeys.Stop()
+    idle.Stop()
+    battery.Update(hardware, settings, false)
+    nearby.Stop()
+    clipboard.Stop()
+    emoji.Window.Destroy()
+    exitCode
+}
+
+fn desktopAppMenuRegistrar(emitter sinty.Emitter) Option<AppMenuRegistrar> {
+    match sinty.SessionBus() {
+        Some(bus): {
+            const registrar = NewAppMenuRegistrar(bus, emitter) else problem {
+                warning("App menu: " + problem)
+                return .None
+            }
+            return .Some($registrar)
+        }
+        None: { return .None }
+    }
+}
+
+fn desktopPowerAction(method String) void {
+    match sinty.SystemBus() {
+        Some(bus): bus.CallWith(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            method,
+            sinty.VariantTuple1(sinty.VariantBool(true)),
+            0, 10000,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                if problem != "" {
+                    warning("Power: " + problem)
+                }
+            }
+        )
+        None: {}
+    }
+}
