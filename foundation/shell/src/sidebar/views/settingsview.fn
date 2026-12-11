@@ -1,252 +1,684 @@
 package shell
 
-import sinty.collections as col
+import sinty
 import sinty.i18n
 import sit
+import sit.gio as gio
+import sit.glib
 import std.text
 import texts
 
-// Navigation category entry shown in SettingsView sidebar list.
-struct SettingsNavEntry implements col.Cloner<SettingsNavEntry> {
-    // Unique page identifier (e.g. "desktop", "network").
-    PageId String
-    // Localized navigation label.
-    Title String
-    // Icon name displayed beside the title.
-    IconName String
-
-    // Returns a deep copy of this SettingsNavEntry.
-    fn Clone(self) SettingsNavEntry {
-        SettingsNavEntry {
-            PageId = text.Copy(self.PageId)
-            Title = text.Copy(self.Title)
-            IconName = text.Copy(self.IconName)
-        }
-    }
-}
-
-// Adaptive settings navigator with search, history, quick grid and page stack.
+// The settings view: a handle to one shared state, copied freely as the
+// settings view object was in the original shell.
 struct SettingsView {
-    // Root vertical container box.
-    Root sit.Box
-    // Adaptive stack toggling "sidebar" and "content" when narrow.
-    MainStack sit.Stack
-    // Stack holding registered SettingsPage views by name.
-    SettingsStack sit.Stack
-    // Split horizontal container for wide windowed mode.
-    SplitBox sit.Box
-    // Navigation sidebar column containing search and category list.
-    NavBox sit.Box
-    // Search input filtering settings entries.
-    SearchEntry sit.SearchEntry
-    // Container displaying live search hits.
-    SearchResultsBox sit.Box
-    // Vertical category navigation list.
-    NavList sit.Box
-    // True when running inside standalone SettingsWindow.
-    SplitMode bool
-    // True when narrow split window is folded into single-pane stack.
-    Folded bool
-    // True on TV Settings where per-page back buttons are hidden.
-    HideBackButtons bool
-    // Navigation history stack of visited page identifiers.
-    History texts.List
-    // Current index within History (-1 when empty).
-    HistoryIndex i32
-    // Registered settings page identifiers.
-    RegisteredPages texts.List
 
-    // Registers a named page widget inside SettingsStack.
-    fn RegisterPage(&self, name String, widget sit.Widget) void {
-        if !notifListHas(self.RegisteredPages, name) {
-            self.RegisteredPages.Append(text.Copy(name))
-            discard self.SettingsStack.AddNamed(widget, name)
+    // Holds every widget and value of the view.
+    state gio.Cancellable
+
+    // Gives a handle of this view for another holder.
+    // SAFETY: the pointer is the live state of the view, kept by its holders.
+    fn Handle(self) *void {
+        self.state.Pointer()
+    }
+
+    // Gives the root widget of the view.
+    fn Root(self) sit.Box {
+        sit.BoxFrom(sinty.ObjectPointer(self.Handle(), "root"), false)
+    }
+
+    // Gives the identifier of the page on screen.
+    fn CurrentPageName(self) String {
+        const stack = settingsStack(self)
+        text.Copy(stack.GetVisibleChildName())
+    }
+
+    // Opens a page, building it at the first visit, and records the visit.
+    fn NavigateTo(self, pageName String) void {
+        if !settingsHasPage(self, pageName) {
+            settingsBuildPage(self, pageName)
         }
+        if !settingsHasPage(self, pageName) { return }
+        settingsShowPage(self, pageName)
     }
 
-    // Navigates to a registered settings page and records history.
-    fn NavigateTo(&self, name String) void {
-        if name == "" return
-        self.SettingsStack.SetVisibleChildName(name)
-        if self.Folded {
-            self.MainStack.SetVisibleChildName("content")
-        }
-        self.recordHistory(name)
-    }
-
-    // Opens a dynamically constructed subpage and switches to it.
-    fn OpenSubpage(&self, page SettingsPage, name String) void {
-        self.RegisterPage(name, sit.WidgetFrom(page.Root.Pointer(), false))
-        self.NavigateTo(name)
-    }
-
-    // Steps backward or forward in navigation history by delta (-1 or +1).
-    fn StepHistory(&self, delta i32) bool {
-        const next = self.HistoryIndex + delta
-        if next < 0 || next >= self.History.Len() return false
-        self.HistoryIndex = next
-        const target = self.History.At(next)
-        self.SettingsStack.SetVisibleChildName(target)
+    // Shows a page already in the stack, or tells whether it is there.
+    fn ShowPageName(self, name String) bool {
+        if !settingsHasPage(self, name) { return false }
+        settingsShowPage(self, name)
         true
     }
 
-    // Clears recorded navigation history.
-    fn ForgetHistory(&self) void {
-        self.History = texts.NewList()
-        self.HistoryIndex = -1
+    // Returns to the list of the settings.
+    fn GoHome(self) void {
+        sinty.SetObjectText(self.Handle(), "settings-search", "")
+        if settingsNumber(self, "settings-split") != 0 && settingsNumber(self,
+            "settings-folded") == 0 {
+            self.NavigateTo("desktop")
+            return
+        }
+        self.ShowPageName("home")
     }
 
-    fn recordHistory(&self, name String) void {
-        if self.HistoryIndex >= 0 && self.HistoryIndex < self.History.Len() {
-            if self.History.At(self.HistoryIndex) == name return
+    // Steps in the history of the visited pages and tells whether it moved.
+    fn StepHistory(self, delta i32) bool {
+        const visits = sinty.ObjectText(self.Handle(), "settings-history")
+        const history = texts.Split(visits, 10)
+        const saved = settingsNumber(self, "settings-history-index")
+        const held = i32.From(saved) else {
+            return false
         }
-        var trimmed = texts.NewList()
-        var i = 0
-        while i <= self.HistoryIndex && i < self.History.Len() {
-            trimmed.Append(text.Copy(self.History.At(i)))
-            i += 1
-        }
-        trimmed.Append(text.Copy(name))
-        self.History = $trimmed
-        self.HistoryIndex = self.History.Len() - 1
+        const next = held + delta
+        if next < 0 || next >= history.Len() { return false }
+        const name = history.At(next)
+        if !settingsHasPage(self, name) { return false }
+        sinty.SetObjectNumber(
+            self.Handle(),
+            "settings-history-index",
+            f64.From(next))
+        sinty.SetObjectNumber(self.Handle(), "settings-restoring", 1.0)
+        const shown = self.ShowPageName(name)
+        sinty.SetObjectNumber(self.Handle(), "settings-restoring", 0.0)
+        shown
     }
 
-    // Populates the category navigation list from entries.
-    fn PopulateNav(
-        self,
-        entries col.Vec<SettingsNavEntry>,
-        onSelect fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.NavList)
-        var i = 0
-        while i < entries.Len() {
-            const entry = col.At(entries, i)
-            const row = sit.NewBox(.Horizontal, 10)
-            row.AddCssClass("settings-nav-row")
-            const ico = sit.NewImageFromIconName(entry.IconName)
-            ico.SetPixelSize(18)
-            const lbl = sit.NewLabel(entry.Title)
-            lbl.SetXalign(0.0)
-            lbl.SetHexpand(true)
-            row.Append(ico)
-            row.Append(lbl)
-            const btn = sit.NewButton()
-            btn.AddCssClass("flat")
-            btn.SetChild(row)
-            onSelect(entry.PageId, sit.ButtonFrom(btn.Pointer(), false))
-            self.NavList.Append(btn)
-            i += 1
-        }
+    // Empties the history of the visited pages.
+    fn ForgetHistory(self) void {
+        sinty.SetObjectText(self.Handle(), "settings-history", "")
+        sinty.SetObjectNumber(self.Handle(), "settings-history-index", -1.0)
     }
 
-    // Filters and displays search results for query against entries.
-    fn FilterSearch(
-        self,
-        query String,
-        entries col.Vec<SettingsSearchEntry>,
-        onActivate fn(SettingsSearchEntry, sit.Button) void
-    ) void {
-        clearRecentsBox(self.SearchResultsBox)
-        const needle = notifLowerAscii(texts.Trim(query))
-        const active = needle != ""
-        self.SearchResultsBox.SetVisible(active)
-        self.NavList.SetVisible(!active)
-        if !active return
-
-        var i = 0
-        while i < entries.Len() {
-            const e = col.At(entries, i)
-            const hay = notifLowerAscii(e.Title + " " + e.Subtitle)
-            if text.Contains(hay, needle) {
-                const row = sit.NewBox(.Vertical, 2)
-                const t = sit.NewLabel(e.Title)
-                t.SetXalign(0.0)
-                row.Append(t)
-                if e.Subtitle != "" {
-                    const s = sit.NewLabel(e.Subtitle)
-                    s.AddCssClass("dim-label")
-                    s.AddCssClass("caption")
-                    s.SetXalign(0.0)
-                    row.Append(s)
-                }
-                const btn = sit.NewButton()
-                btn.AddCssClass("flat")
-                btn.SetChild(row)
-                onActivate(e, sit.ButtonFrom(btn.Pointer(), false))
-                self.SearchResultsBox.Append(btn)
-            }
-            i += 1
+    // Opens a page built elsewhere under a name, replacing the previous one.
+    fn OpenSubpage(self, page SettingsPage, name String) void {
+        const stack = settingsStack(self)
+        match stack.GetChildByName(name) {
+            Some(previous): { stack.Remove(previous) }
+            None: {}
         }
+        const folded = settingsNumber(self, "settings-folded") != 0
+        page.AdaptiveBackButton.SetVisible(folded)
+        settingsForgetPage(self, name)
+        discard stack.AddNamed(sit.WidgetFrom(page.Root.Pointer(), false), name)
+        sinty.SetObjectText(self.Handle(), "settings-page-" + name, "1")
+        settingsShowPage(self, name)
     }
+
+    // Opens a page and asks to bring a setting with the given title to view.
+    fn RevealTitle(self, pageName String, title String) void {
+        self.NavigateTo(pageName)
+        sinty.SetObjectText(self.Handle(), "settings-reveal-page", pageName)
+        sinty.SetObjectText(self.Handle(), "settings-reveal-title", title)
+        sinty.EmitObjectEvent(self.Handle(), "settings-reveal")
+    }
+
+    // Opens the details of an app and returns to the given page on back.
+    fn OpenAppDetails(self, info AppDetailsInfo, backPage String) void {
+        const owner = self.Handle()
+        const wanted = text.Copy(backPage)
+        var built = NewAppDetailsPage(info,
+            fn() void capture(owner, wanted) {
+                SettingsViewHandle(owner, false).NavigateTo(wanted)
+            },
+            fn() void capture(owner) { settingsAppEvent(owner, "launch") },
+            fn() void capture(owner) { settingsAppEvent(owner, "permissions") },
+            fn() void capture(owner) {
+                settingsAppEvent(owner, "notifications")
+            },
+            fn() void capture(owner) { settingsAppEvent(owner, "uninstall") })
+        built.Page.BackButton.SetVisible(true)
+        const folded = settingsNumber(self, "settings-folded") != 0
+        built.Page.AdaptiveBackButton.SetVisible(folded)
+        settingsForgetPage(self, "app-details")
+        self.OpenSubpage(built.Page, "app-details")
+    }
+
+    // Gives the title of a page as the navigation shows it.
+    fn PageTitle(self, page String) String {
+        SettingsNavTitle(page)
+    }
+
+    // Gives the icon of a page as the navigation shows it.
+    fn PageIcon(self, page String) String {
+        SettingsPageIcon(page)
+    }
+
+    // Gives the pages of the navigation list.
+    fn AllPages(self) texts.List {
+        settingsNavPageList()
+    }
+
+
 }
 
-// Constructs a SettingsView for either sidebar or standalone split window mode.
+// Gives the settings view that owns a page.
+// SAFETY: the pointer must be the live state of a settings view.
+fn SettingsViewHandle(pointer *void, full bool) SettingsView {
+    SettingsView { state = gio.CancellableFrom(pointer, full) }
+}
+
+// Tells whether a page is shown at the top level of the settings.
+fn settingsIsTopLevelPage(pageName String) bool {
+    const pages = texts.Split("network apps users accounts displays region " +
+        "datetime" +
+        "desktop sound bluetooth printers keyboard tablet developer" +
+        "connected-devices accessibility plugins performance agent" +
+        "system power autostart notifications hub updates privacy" +
+        "sharing wellbeing sinty-key profiles storage safety" +
+        "smart-home car network-mobile network-esim dev-modem", 32)
+    pages.Contains(pageName)
+}
+
+// Constructs the settings view, split in two panes or as a single pane.
 fn NewSettingsView(
     splitMode bool,
     $onBackToSystem fn() void
 ) SettingsView {
+    const state = gio.NewCancellable()
+    const holder = SettingsView { state = state }
+    const owner = holder.Handle()
     const root = sit.NewBox(.Vertical, 0)
     const mainStack = sit.NewStack()
     mainStack.SetTransitionType(.SlideLeftRight)
     mainStack.SetVexpand(true)
     mainStack.SetHexpand(true)
-
     const settingsStack = sit.NewStack()
     settingsStack.SetTransitionType(.SlideLeftRight)
     settingsStack.SetHexpand(true)
     settingsStack.SetVhomogeneous(false)
-    settingsStack.SetHhomogeneous(splitMode)
-
+    settingsStack.SetHhomogeneous(true)
     const navBox = sit.NewBox(.Vertical, 8)
     navBox.AddCssClass("navigation-sidebar")
     navBox.SetVexpand(true)
-
     const search = sit.NewSearchEntry()
-    search.SetPlaceholderText(i18n.Tr("Search settings..."))
+    search.SetPlaceholderText(i18n.Tr("Search Settings"))
+    search.SetMarginBottom(8)
     navBox.Append(search)
-
-    const searchResults = sit.NewBox(.Vertical, 4)
-    searchResults.SetVisible(false)
-    navBox.Append(searchResults)
-
-    const navList = sit.NewBox(.Vertical, 6)
+    const results = sit.NewBox(.Vertical, 4)
+    results.SetVisible(false)
+    navBox.Append(results)
+    const quick = sit.NewGrid()
+    quick.SetColumnHomogeneous(true)
+    quick.SetRowSpacing(8)
+    quick.SetColumnSpacing(8)
+    quick.SetMarginBottom(8)
+    quick.AddCssClass("quick-settings-grid")
+    navBox.Append(quick)
+    const navList = sit.NewBox(.Vertical, 8)
     navBox.Append(navList)
-
     const splitBox = sit.NewBox(.Horizontal, 0)
     splitBox.SetVexpand(true)
+    settingsLayout(splitMode, mainStack, settingsStack, navBox, splitBox, root,
+        owner, $onBackToSystem)
+    sinty.SetObjectReference(owner, "root", root.Pointer())
+    sinty.SetObjectReference(owner, "main-stack", mainStack.Pointer())
+    sinty.SetObjectReference(owner, "settings-stack", settingsStack.Pointer())
+    sinty.SetObjectReference(owner, "split-box", splitBox.Pointer())
+    sinty.SetObjectReference(owner, "nav-box", navBox.Pointer())
+    sinty.SetObjectReference(owner, "search", search.Pointer())
+    sinty.SetObjectReference(owner, "results", results.Pointer())
+    sinty.SetObjectReference(owner, "quick", quick.Pointer())
+    sinty.SetObjectReference(owner, "nav-list", navList.Pointer())
+    sinty.SetObjectNumber(owner, "settings-split", settingsFlag(splitMode))
+    sinty.SetObjectNumber(owner, "settings-history-index", -1.0)
+    settingsRebuildNav(holder)
+    holder
+}
 
-    if splitMode {
-        const navScroll = sit.NewScrolledWindow()
-        navScroll.SetPolicy(.Never, .Automatic)
-        navScroll.SetVexpand(true)
-        navScroll.SetSizeRequest(240, -1)
-        navScroll.SetChild(navBox)
-        splitBox.Append(navScroll)
-        splitBox.Append(settingsStack)
-        root.Append(splitBox)
-    } else {
-        const home = NewSettingsPage(i18n.Tr("Settings"), $onBackToSystem)
-        home.BackButton.SetVisible(true)
-        home.AddWidget(sit.WidgetFrom(navBox.Pointer(), false))
-        discard settingsStack.AddNamed(home.Root, "home")
-        settingsStack.SetVisibleChildName("home")
+// Adds the home page holding the navigation to the stack of pages.
+fn settingsAddHome(
+    settingsStack sit.Stack,
+    navBox sit.Box,
+    $onBackToSystem fn() void
+) void {
+    settingsStack.SetHhomogeneous(false)
+    const home = NewSettingsPage(i18n.Tr("Settings"), $onBackToSystem)
+    home.BackButton.SetVisible(true)
+    home.AddWidget(sit.WidgetFrom(navBox.Pointer(), false))
+    const widget = sit.WidgetFrom(home.Root.Pointer(), false)
+    discard settingsStack.AddNamed(widget, "home")
+    settingsStack.SetVisibleChildName("home")
+}
+
+// Places the navigation and the pages as the mode of the view asks.
+fn settingsLayout(
+    splitMode bool,
+    mainStack sit.Stack,
+    settingsStack sit.Stack,
+    navBox sit.Box,
+    splitBox sit.Box,
+    root sit.Box,
+    owner *void,
+    $onBackToSystem fn() void
+) void {
+    if !splitMode {
+        settingsAddHome(settingsStack, navBox, $onBackToSystem)
         root.Append(settingsStack)
+        return
     }
+    const navScroll = sit.NewScrolledWindow()
+    navScroll.SetPolicy(.Never, .Automatic)
+    navScroll.SetVexpand(true)
+    navScroll.SetSizeRequest(240, -1)
+    navScroll.SetChild(sit.WidgetFrom(navBox.Pointer(), false))
+    settingsStackPanes(mainStack, navScroll, settingsStack)
+    splitBox.Append(navScroll)
+    splitBox.Append(settingsStack)
+    root.Append(splitBox)
+    sinty.SetObjectReference(owner, "nav-scroller", navScroll.Pointer())
+}
 
-    SettingsView {
-        Root = root
-        MainStack = mainStack
-        SettingsStack = settingsStack
-        SplitBox = splitBox
-        NavBox = navBox
-        SearchEntry = search
-        SearchResultsBox = searchResults
-        NavList = navList
-        SplitMode = splitMode
-        Folded = false
-        HideBackButtons = false
-        History = texts.NewList()
-        HistoryIndex = -1
-        RegisteredPages = texts.NewList()
+// Puts the navigation and the pages in the stack that toggles them.
+fn settingsStackPanes(
+    mainStack sit.Stack,
+    navScroll sit.ScrolledWindow,
+    settingsStack sit.Stack
+) void {
+    const side = sit.WidgetFrom(navScroll.Pointer(), false)
+    discard mainStack.AddNamed(side, "sidebar")
+    const content = sit.WidgetFrom(settingsStack.Pointer(), false)
+    discard mainStack.AddNamed(content, "content")
+}
+
+fn settingsFlag(value bool) f64 {
+    if value { return 1.0 }
+    0.0
+}
+
+fn settingsStack(holder SettingsView) sit.Stack {
+    sit.StackFrom(sinty.ObjectPointer(holder.Handle(), "settings-stack"), false)
+}
+
+fn settingsNumber(holder SettingsView, key String) f64 {
+    sinty.ObjectNumber(holder.Handle(), key, 0.0)
+}
+
+fn settingsHasPage(holder SettingsView, pageName String) bool {
+    sinty.ObjectHas(holder.Handle(), "settings-page-" + pageName)
+}
+
+fn settingsForgetPage(holder SettingsView, pageName String) void {
+    sinty.ForgetObjectData(holder.Handle(), "settings-page-" + pageName)
+}
+
+// Shows a page and records the visit, unless the history is being restored.
+fn settingsShowPage(holder SettingsView, pageName String) void {
+    const owner = holder.Handle()
+    settingsStack(holder).SetVisibleChildName(pageName)
+    if settingsNumber(holder, "settings-folded") != 0 {
+        const held = sinty.ObjectPointer(owner, "main-stack")
+        const main = sit.StackFrom(held, false)
+        main.SetVisibleChildName("content")
+    }
+    sinty.SetObjectText(owner, "settings-shown", pageName)
+    sinty.EmitObjectEvent(owner, "settings-page-shown")
+    const history = texts.Split(sinty.ObjectText(owner, "settings-history"), 10)
+    if settingsNumber(holder, "settings-restoring") != 0 { return }
+    const saved = settingsNumber(holder, "settings-history-index")
+    const index = i32.From(saved) else { return }
+    const current = text.Copy(history.At(index))
+    if index >= 0 && index < history.Len() && current == pageName {
+        return
+    }
+    var kept = texts.NewList()
+    var at = 0
+    while at <= index && at < history.Len() {
+        const name = history.At(at)
+        kept.Append($name)
+        at += 1
+    }
+    kept.Append(text.Copy(pageName))
+    sinty.SetObjectText(owner, "settings-history", texts.Join(kept, "\n"))
+    sinty.SetObjectNumber(
+        owner,
+        "settings-history-index",
+        f64.From(kept.Len() - 1))
+}
+
+
+// Fills the list of pages and the quick grid of the settings.
+fn settingsRebuildNav(holder SettingsView) void {
+    const held = sinty.ObjectPointer(holder.Handle(), "nav-list")
+    const navList = sit.BoxFrom(held, false)
+    const pages = settingsSortedNavPages()
+    var index = 0
+    while index < pages.Len() {
+        const page = pages.At(index)
+        const row = NewSettingsListRow(SettingsNavTitle(page),
+            SettingsPageIcon(page))
+        settingsConnectRow(holder, row, page)
+        navList.Append(row)
+        index += 1
+    }
+}
+
+// Gives the pages of the navigation in the order of their titles.
+fn settingsSortedNavPages() texts.List {
+    var pages = settingsNavPageList()
+    var sorted = texts.NewList()
+    var taken = texts.NewList()
+    var placed = 0
+    while placed < pages.Len() {
+        var best = ""
+        var at = 0
+        while at < pages.Len() {
+            const name = pages.At(at)
+            if !taken.Contains(name) &&
+                (best == "" ||
+                glib.Utf8Collate(SettingsNavTitle(name),
+                    SettingsNavTitle(best)) < 0) {
+                best = name
+            }
+            at += 1
+        }
+        taken.Append(text.Copy(best))
+        sorted.Append($best)
+        placed += 1
+    }
+    sorted
+}
+
+// Opens a page when its row is clicked.
+fn settingsConnectRow(holder SettingsView, row sit.Box, pageName String) void {
+    const owner = holder.Handle()
+    const wanted = text.Copy(pageName)
+    const gesture = sit.NewGestureClick()
+    discard gesture.ConnectReleased(fn(npeaks i32, x f64, y f64) void
+        capture(owner, wanted) {
+            discard npeaks
+            discard x
+            discard y
+            SettingsViewHandle(owner, false).NavigateTo(wanted)
+        })
+    row.AddController(gesture)
+}
+
+
+// Gives the title of a page in the navigation list.
+fn SettingsNavTitle(page String) String {
+    const pairs = settingsNavTitleTable()
+    var i usize = 0
+    while i + 1 < 68 {
+        if pairs[i] == page { return i18n.Tr(pairs[i + 1]) }
+        i += 2
+    }
+    text.Copy(page)
+}
+
+fn settingsNavTitleTable() [68]String {
+    [
+        "network", "Network", "sharing", "Sharing", "apps", "Apps",
+        "autostart", "Autostart", "privacy", "Privacy", "users", "Users",
+        "accounts", "Online Accounts", "displays", "Displays",
+        "region", "Region & Language", "datetime", "Date & Time",
+
+        "desktop",
+        "Desktop",
+        "sound",
+        "Sound",
+        "notifications",
+        "Notifications",
+        "hub", "Hub", "wellbeing", "Wellbeing", "safety", "Safety",
+        "profiles", "Profiles", "bluetooth", "Bluetooth",
+        "connected-devices", "Connected Devices", "printers", "Printers",
+        "smart-home", "Home", "car", "Car", "keyboard", "Keyboard",
+        "tablet", "Graphics Tablet", "developer", "Developer",
+
+        "accessibility",
+        "Accessibility",
+        "plugins",
+        "Plugins",
+        "power",
+        "Power",
+        "performance", "Performance", "agent", "Sinty AI", "updates", "Updates",
+        "system", "System", "sinty-key", "Sinty Key", "storage", "Storage"
+    ]
+}
+
+// Gives the symbolic icon of a page.
+fn SettingsPageIcon(page String) String {
+    const pairs = settingsPageIconTable()
+    var i usize = 0
+    while i + 1 < 76 {
+        if pairs[i] == page { return text.Copy(pairs[i + 1]) }
+        i += 2
+    }
+    "preferences-system-symbolic"
+}
+
+fn settingsPageIconTable() [76]String {
+    [
+
+        "network",
+        "network-wireless-symbolic",
+        "network-mobile",
+        "network-cellular-symbolic",
+
+        "dev-modem",
+        "network-cellular-symbolic",
+        "network-esim",
+        "media-flash-symbolic",
+        "sharing", "folder-remote-symbolic", "apps", "view-app-grid-symbolic",
+        "users", "system-users-symbolic", "accounts", "avatar-default-symbolic",
+
+        "displays",
+        "video-display-symbolic",
+        "region",
+        "preferences-desktop-locale-symbolic",
+
+        "datetime",
+        "preferences-system-time-symbolic",
+        "desktop",
+        "preferences-desktop-wallpaper-symbolic",
+
+        "sound",
+        "audio-volume-high-symbolic",
+        "notifications",
+        "preferences-system-notifications-symbolic",
+
+        "hub",
+        "mail-inbox-symbolic",
+        "wellbeing",
+        "preferences-system-time-symbolic",
+
+        "safety",
+        "aegis-security-symbolic",
+        "profiles",
+        "focus-custom-symbolic",
+
+        "bluetooth",
+        "bluetooth-active-symbolic",
+        "connected-devices",
+        "phone-symbolic",
+
+        "printers",
+        "printer-symbolic",
+        "smart-home",
+        "go-home-symbolic",
+        "car",
+        "sinty-car-symbolic",
+
+        "keyboard",
+        "input-keyboard-symbolic",
+        "tablet",
+        "input-tablet-symbolic",
+
+        "developer",
+        "applications-engineering-symbolic",
+        "autostart",
+        "system-run-symbolic",
+
+        "privacy",
+        "preferences-system-privacy-symbolic",
+        "accessibility",
+        "preferences-desktop-accessibility-symbolic",
+
+        "plugins",
+        "emblem-system-symbolic",
+        "power",
+        "battery-full-charged-symbolic",
+
+        "performance",
+        "power-profile-performance-symbolic",
+        "agent",
+        "dialog-question-symbolic",
+
+        "updates",
+        "software-update-available-symbolic",
+        "system",
+        "computer-symbolic",
+
+        "sinty-key",
+        "drive-removable-media-symbolic",
+        "storage",
+        "drive-harddisk-symbolic",
+        "sinty-core", "video-display-symbolic"
+    ]
+}
+
+// Gives the pages of the navigation list, in the order of the settings.
+fn settingsNavPageList() texts.List {
+    var pages = texts.Split("network sharing apps autostart privacy users " +
+        "accounts" +
+        "displays region datetime desktop sound notifications" +
+        "profiles wellbeing safety bluetooth connected-devices" +
+        "printers smart-home car keyboard tablet accessibility" +
+        "plugins power performance updates storage system", 32)
+    const agent = "agent"
+    if AgentConfigured() { pages.Append($agent) }
+    pages
+}
+
+// Creates a row of the navigation list that opens its page.
+fn NewSettingsListRow(label String, iconName String) sit.Box {
+    const row = sit.NewBox(.Horizontal, 12)
+    row.AddCssClass("sidebar-row")
+    const icon = sit.NewImageFromIconName(iconName)
+    icon.SetPixelSize(20)
+    row.Append(icon)
+    const caption = sit.NewLabel(label)
+    caption.SetHexpand(true)
+    caption.SetHalign(.Start)
+    row.Append(caption)
+    const arrow = sit.NewImageFromIconName("go-next-symbolic")
+    arrow.AddCssClass("dim-label")
+    arrow.SetPixelSize(16)
+    row.Append(arrow)
+    row
+}
+
+// Finishes a page built for the view and adds it to the stack of pages.
+fn settingsPlacePage(
+    holder SettingsView,
+    pageName String,
+    root sit.Widget,
+    back sit.Button
+) void {
+    if settingsNumber(holder, "settings-split") != 0 &&
+        settingsIsTopLevelPage(pageName) {
+        back.SetVisible(false)
+    } else {
+        back.SetVisible(true)
+    }
+    discard settingsStack(holder).AddNamed(root, pageName)
+    sinty.SetObjectText(holder.Handle(), "settings-page-" + pageName, "1")
+}
+
+// Gives whether a page shows the spacer above its content.
+fn settingsWantsSpacer(holder SettingsView) bool {
+    settingsNumber(holder, "settings-split") != 0 &&
+        settingsNumber(holder, "settings-folded") == 0
+}
+
+// Gives the artwork of a page.
+fn settingsArtwork(pageName String) String {
+    SettingsArtworkFind(pageName, SettingsPageIcon(pageName))
+}
+
+// Builds the pages whose Foundation page needs only the view.
+fn settingsBuildPage(holder SettingsView, pageName String) void {
+    const owner = holder.Handle()
+    if pageName == "printers" {
+        var built = NewPrintersPage(settingsHome(owner), fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "apps" {
+        var built = NewAppsPage(settingsHome(owner), fn() void {}, fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "autostart" {
+        var built = NewAutostartPage(settingsHome(owner), fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "plugins" {
+        var built = NewPluginsPage(settingsHome(owner))
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "profiles" {
+        var built = NewProfilesPage(settingsHome(owner), fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "agent" {
+        var built = NewAgentPage(settingsHome(owner), fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    settingsBuildToolPage(holder, pageName)
+}
+
+// Builds the pages of the tools of the settings that need only the view.
+fn settingsBuildToolPage(holder SettingsView, pageName String) void {
+    const owner = holder.Handle()
+    if pageName == "privacy" {
+        var built = NewPrivacyPage(settingsHome(owner), fn() void {},
+            fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+    if pageName == "wallpaper-browser" {
+        var built = NewWallpaperProviderBrowserPage(settingsHome(owner),
+            fn() void {})
+        built.Page.ShowTopSpacer(settingsWantsSpacer(holder))
+        built.Page.ShowArtwork(settingsArtwork(pageName))
+        settingsPlacePage(holder, pageName,
+            sit.WidgetFrom(built.Page.Root.Pointer(), false),
+            built.Page.BackButton)
+    }
+}
+
+// Raises a request of the details of an app for the core of the shell.
+fn settingsAppEvent(owner *void, name String) void {
+    sinty.SetObjectText(owner, "settings-app-request", name)
+    sinty.EmitObjectEvent(owner, "settings-app-request")
+}
+
+// Gives a fresh handler that returns to the list of the settings.
+fn settingsHome(owner *void) fn() void {
+    fn() void capture(owner) {
+        SettingsViewHandle(owner, false).GoHome()
     }
 }
