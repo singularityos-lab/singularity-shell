@@ -1,93 +1,631 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.system as system
 import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
 
 // Keyboard settings page (input sources, spell check, autocorrect, shortcuts).
 struct KeyboardPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Dynamic list of active keyboard layouts.
-    InputSourcesBox sit.Box
-    // Toggle spell checking.
-    SpellCheckRow SettingsSwitchRow
-    // Toggle automatic spelling correction.
-    AutocorrectRow SettingsSwitchRow
-    // Toggle word suggestions while typing.
-    SuggestionsRow SettingsSwitchRow
 }
 
-// Constructs the KeyboardPage wired to subpage navigation callbacks.
+// Constructs the Keyboard page and its input source list.
 fn NewKeyboardPage(
-    spellCheck bool,
-    autocorrect bool,
-    suggestions bool,
-    $onBack fn() void,
-    $onAddSource fn() void,
-    $onInputMethods fn() void,
-    $onShortcuts fn() void
+    settingsView SettingsView,
+    $onInputMethods fn() void
 ) KeyboardPage {
-    const page = NewSettingsPage(i18n.Tr("Keyboard"), $onBack)
+    const settingsOwner = settingsView.Handle()
+    const back = fn() void capture(settingsOwner) {
+        SettingsViewHandle(settingsOwner, false).GoHome()
+    }
+    const page = NewSettingsPage(i18n.Tr("Keyboard"), $back)
+
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(settings): buildKeyboardShortcuts(page, settings)
+        None: {}
+    }
 
     const inputs = sinty.NewPreferencesGroup(i18n.Tr("Input Sources"))
-    const srcBox = sit.NewBox(.Vertical, 4)
-    inputs.AddRow(srcBox)
-    inputs.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Add Input Source"),
-            i18n.Tr("Choose an additional keyboard layout"),
-            "list-add-symbolic",
-            $onAddSource
-        ).Row
+    inputs.SetDescription(
+        i18n.Tr("Choose the keyboard layouts available in the desktop")
     )
-    inputs.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Input Methods"),
-            i18n.Tr("Configure Japanese, Chinese and other IME engines"),
-            "input-keyboard-symbolic",
-            $onInputMethods
-        ).Row
-    )
+    refreshKeyboardSources(inputs.Root.Pointer(), settingsOwner)
     page.AddGroup(inputs)
 
-    const typing = sinty.NewPreferencesGroup(i18n.Tr("Typing"))
-    const spellRow = NewSettingsSwitchRow(
-        i18n.Tr("Check Spelling"),
-        "",
-        spellCheck
-    )
-    const autoRow = NewSettingsSwitchRow(
-        i18n.Tr("Correct Spelling Automatically"),
-        "",
-        autocorrect
-    )
-    const sugRow = NewSettingsSwitchRow(
-        i18n.Tr("Show Suggestions"),
-        "",
-        suggestions
-    )
-    typing.AddRow(spellRow.Row.Row)
-    typing.AddRow(autoRow.Row.Row)
-    typing.AddRow(sugRow.Row.Row)
-    page.AddGroup(typing)
-
-    const sc = sinty.NewPreferencesGroup(i18n.Tr("Shortcuts"))
-    sc.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Global Shortcuts"),
-            i18n.Tr("View and customize keyboard shortcuts"),
-            "preferences-desktop-keyboard-shortcuts-symbolic",
-            $onShortcuts
-        ).Row
-    )
-    page.AddGroup(sc)
-
-    KeyboardPage {
-        Page = page
-        InputSourcesBox = srcBox
-        SpellCheckRow = spellRow
-        AutocorrectRow = autoRow
-        SuggestionsRow = sugRow
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(settings): {
+            addKeyboardTyping(page, settings, settingsOwner, $onInputMethods)
+            addKeyboardPointerGroup(page, settings)
+            addKeyboardGestureGroup(page, settings)
+        }
+        None: {}
     }
+
+    KeyboardPage { Page = page }
+}
+
+fn keyboardNavigationRow(
+    title String,
+    description String,
+    icon String,
+    $activate fn() void
+) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, description)
+    row.SetIconName(icon)
+    row.Row.SetActivatable(true)
+    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+    chevron.SetPixelSize(12)
+    chevron.AddCssClass("dim-label")
+    chevron.SetValign(.Center)
+    row.AddSuffix(chevron)
+    row.OnActivated($activate)
+    row
+}
+
+fn keyboardToggle(
+    settings gio.Settings,
+    key String,
+    title String,
+    description String
+) sinty.SwitchRow {
+    const row = sinty.NewSwitchRow(title, description, settings.GetBoolean(key))
+    gio.BindSetting(settings, key, row.Switch.Pointer(), "active", .Default)
+    row
+}
+
+fn keyboardDictationStatus(settings gio.Settings) String {
+    if settings.GetBoolean("dictation-enabled") {
+        return i18n.Tr("Press Super+H in any text field")
+    }
+    i18n.Tr("Off")
+}
+
+fn keyboardDictationRow(
+    settings gio.Settings,
+    settingsOwner *void
+) sinty.ActionRow {
+    const row = keyboardNavigationRow(i18n.Tr("Dictation"),
+        keyboardDictationStatus(settings), "audio-input-microphone-symbolic",
+        fn() void capture(settingsOwner) {
+            SettingsViewHandle(settingsOwner, false).NavigateTo("dictation")
+        })
+    const rowPointer = row.Row.Pointer()
+    const settingsPointer = settings.Pointer()
+    const watch = sinty.WatchSetting(settings, "dictation-enabled",
+        fn() void capture(rowPointer, settingsPointer) {
+            const cfg = gio.SettingsFrom(settingsPointer, false)
+            sinty.ActionRowFrom(rowPointer).SetSubtitle(
+                keyboardDictationStatus(cfg)
+            )
+        })
+    const widget = sit.WidgetFrom(rowPointer, false)
+    const retained = gio.SettingsFrom(settingsPointer, false)
+    discard widget.ConnectDestroy(fn() void capture($retained, watch) {
+        if watch != 0 { gobject.Disconnect(retained.Pointer(), watch) }
+    })
+    row
+}
+
+fn addKeyboardLanguageGroup(
+    page SettingsPage,
+    settings gio.Settings,
+    settingsOwner *void,
+    $openMethods fn() void
+) void {
+    const group = sinty.NewPreferencesGroup(
+        i18n.Tr("Input Methods and Dictation")
+    )
+    const methodsRow = keyboardNavigationRow(i18n.Tr("Input Methods"),
+        i18n.Tr("Pinyin, Japanese, Hangul and more"),
+        "input-keyboard-symbolic", $openMethods)
+    group.AddRow(methodsRow.Row)
+    group.AddRow(keyboardDictationRow(settings, settingsOwner).Row)
+    const spelling = keyboardToggle(settings, "spell-check-all-apps",
+        i18n.Tr("Check Spelling in All Apps"), i18n.Tr(
+            "Suggest corrections near the cursor in other apps too. " +
+            "Press Tab to take one. Words are not underlined there."
+        ))
+    group.AddRow(spelling.Action.Row)
+    page.AddGroup(group)
+}
+
+fn addKeyboardOptionalTyping(
+    group sinty.PreferencesGroup,
+    settings gio.Settings
+) void {
+    if gio.SettingsHasKey(settings, "keyboard-haptic-feedback") &&
+        system.HapticsAvailable() {
+        const haptic = keyboardToggle(settings, "keyboard-haptic-feedback",
+            i18n.Tr("Vibrate on Key Press"),
+            i18n.Tr("A short vibration on every key of the screen keyboard"))
+        group.AddRow(haptic.Action.Row)
+    }
+    const accents = keyboardToggle(settings, "press-hold-accents",
+        i18n.Tr("Hold Keys for Accents"),
+        i18n.Tr("Hold a letter to pick an accented variant " +
+            "instead of repeating it"))
+    group.AddRow(accents.Action.Row)
+    if gio.SettingsHasKey(settings, "shortcut-cheatsheet-hold") {
+        const cheatsheet = keyboardToggle(settings, "shortcut-cheatsheet-hold",
+            i18n.Tr("Hold Super for Shortcuts"), i18n.Tr(
+                "Hold the Super key to see the shortcuts of the desktop " +
+                "and of the focused app"
+            ))
+        group.AddRow(cheatsheet.Action.Row)
+    }
+}
+
+fn addKeyboardTyping(
+    page SettingsPage,
+    settings gio.Settings,
+    settingsOwner *void,
+    $openMethods fn() void
+) void {
+    addKeyboardLanguageGroup(page, settings, settingsOwner, $openMethods)
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Typing"))
+    const spell = keyboardToggle(settings, "spell-check-enabled",
+        i18n.Tr("Check Spelling"),
+        i18n.Tr("Underline misspelled words and suggest corrections"))
+    const correct = keyboardToggle(settings, "spell-autocorrect",
+        i18n.Tr("Correct Spelling Automatically"),
+        i18n.Tr("Fix misspelled words on Space, press Backspace to undo"))
+    const suggestions = keyboardToggle(settings, "spell-suggestions",
+        i18n.Tr("Show Suggestions"),
+        i18n.Tr("Offer corrections under the word or above " +
+            "the screen keyboard"))
+    group.AddRow(spell.Action.Row)
+    group.AddRow(correct.Action.Row)
+    group.AddRow(suggestions.Action.Row)
+    addKeyboardOptionalTyping(group, settings)
+    page.AddGroup(group)
+}
+
+fn configuredKeyboardSources() Option<sinty.Variant> {
+    match sinty.SafeSettings("org.gnome.desktop.input-sources") {
+        Some(settings): {
+            const sources = GuardedSettingsValue(settings, "sources", "a(ss)")
+            if sources.Is("a(ss)") { return .Some($sources) }
+        }
+        None: {}
+    }
+    .None
+}
+
+fn firstXkbSource(sources sinty.Variant) i32 {
+    var index = 0
+    while index < sources.Len() {
+        if sources.At(index).At(0).Text() == "xkb" { return index }
+        index += 1
+    }
+    - 1
+}
+
+fn storeKeyboardSources(settings gio.Settings, sources sinty.Variant) void {
+    const selected = firstXkbSource(sources)
+    var ordered = sinty.NewVariantBuilder("a(ss)")
+    if selected >= 0 { ordered.Add(sources.At(selected)) }
+    var index = 0
+    while index < sources.Len() {
+        if index != selected { ordered.Add(sources.At(index)) }
+        index += 1
+    }
+    if !SetSettingsValueSafely(settings, "sources", ordered.End()) ||
+        selected < 0 { return }
+    const locale = system.SplitLayoutId(sources.At(selected).At(1).Text())
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(desktop): {
+            const layout = text.Copy(locale.Before)
+            const variant = text.Copy(locale.After)
+            discard SetSettingsStringSafely(desktop, "xkb-layout", layout)
+            discard SetSettingsStringSafely(desktop, "xkb-variant", variant)
+        }
+        None: {}
+    }
+}
+
+fn changeKeyboardSource(kind String, id String, add bool) void {
+    const schema = "org.gnome.desktop.input-sources"
+    const settings = match sinty.SafeSettings(schema) {
+        Some(found): found
+        None: { return }
+    }
+    const current = GuardedSettingsValue(settings, "sources", "a(ss)")
+    if !current.Is("a(ss)") || (!add && current.Len() <= 1) { return }
+    var next = sinty.NewVariantBuilder("a(ss)")
+    if add {
+        next.Add(sinty.VariantTuple2(
+                sinty.VariantText(kind), sinty.VariantText(id)))
+    }
+    var index = 0
+    var kept = 0
+    while index < current.Len() {
+        const source = current.At(index)
+        index += 1
+        if source.At(0).Text() == kind && source.At(1).Text() == id {
+            continue
+        }
+        next.Add(source)
+        kept += 1
+    }
+    if !add && (kept == 0 || kept == current.Len()) { return }
+    storeKeyboardSources(settings, next.End())
+}
+
+fn addKeyboardSourceRow(
+    group sinty.PreferencesGroup,
+    settingsOwner *void,
+    source sinty.Variant,
+    canRemove bool
+) void {
+    const kind = source.At(0).Text()
+    const id = source.At(1).Text()
+    const label = if kind == "xkb" { glib.Utf8Strup(id, -1) }
+    else { text.Copy(id) }
+    const row = sinty.NewActionRow(label, i18n.Tr("Keyboard layout"))
+    row.SetIconName("input-keyboard-symbolic")
+    const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+    remove.AddCssClass("flat")
+    remove.AddCssClass("destructive-action")
+    const tooltip = if canRemove { i18n.Tr("Remove Input Source") }
+    else { i18n.Tr("Cannot remove the last input source") }
+    remove.SetTooltipText(tooltip)
+    remove.SetSensitive(canRemove)
+    if canRemove {
+        const rowPointer = row.Row.Pointer()
+        const groupPointer = group.Root.Pointer()
+        const confirmation = sinty.PreferencesRowOf(row.Row)
+        discard remove.ConnectClicked(fn() void capture(rowPointer) {
+            const rowWidget = sit.WidgetFrom(rowPointer, false)
+            const confirm = sinty.PreferencesRowOf(rowWidget)
+            confirm.RequestConfirmation(i18n.Tr("Remove"), i18n.Tr("Cancel"),
+                .Cancel)
+        })
+        confirmation.OnConfirmed(fn() void capture(
+                groupPointer, settingsOwner, $kind, $id
+            ) {
+                changeKeyboardSource(kind, id, false)
+                refreshKeyboardSources(groupPointer, settingsOwner)
+            })
+    }
+    row.AddSuffix(remove)
+    group.AddRow(row.Row)
+}
+
+fn addKeyboardSourceAction(
+    group sinty.PreferencesGroup,
+    settingsOwner *void
+) void {
+    const add = sinty.NewActionRow(
+        i18n.Tr("Add Input Source"),
+        i18n.Tr("Add another keyboard layout")
+    )
+    add.SetIconName("list-add-symbolic")
+    add.Row.SetActivatable(true)
+    const groupPointer = group.Root.Pointer()
+    add.OnActivated(fn() void capture(groupPointer, settingsOwner) {
+        const holder = SettingsViewHandle(settingsOwner, false)
+        const picker = NewAddInputSourcePage(holder)
+        picker.OnSourceSelected(
+            fn(id String, name String) void
+            capture(groupPointer, settingsOwner) {
+                discard name
+                changeKeyboardSource("xkb", id, true)
+                refreshKeyboardSources(groupPointer, settingsOwner)
+                SettingsViewHandle(settingsOwner, false).NavigateTo("keyboard")
+            })
+        holder.OpenSubpage(picker.Page, "add-input-source")
+    })
+    group.AddRow(add.Row)
+}
+
+fn refreshKeyboardSources(groupPointer *void, settingsOwner *void) void {
+    const group = sinty.PreferencesGroupFrom(groupPointer)
+    while group.RowCount() > 0 { group.RemoveRow(group.RowAt(0)) }
+    match configuredKeyboardSources() {
+        Some(sources): {
+            const canRemove = sources.Len() > 1
+            var index = 0
+            while index < sources.Len() {
+                addKeyboardSourceRow(group, settingsOwner, sources.At(index),
+                    canRemove)
+                index += 1
+            }
+        }
+        None: {}
+    }
+    addKeyboardSourceAction(group, settingsOwner)
+}
+
+
+fn keyboardOption(id String, label String) sinty.AppSettingOption {
+    sinty.AppSettingOption {
+        Id = text.Copy(id)
+        Label = text.Copy(label)
+        Subtitle = ""
+    }
+}
+
+fn keyboardOptions(
+    first sinty.AppSettingOption,
+    second sinty.AppSettingOption,
+    third sinty.AppSettingOption
+) col.Vec<sinty.AppSettingOption> {
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(first.Clone())
+    options.Push(second.Clone())
+    options.Push(third.Clone())
+    options
+}
+
+fn keyboardChoice(
+    settings gio.Settings,
+    key String,
+    title String,
+    options col.Vec<sinty.AppSettingOption>
+) sinty.SelectionRow {
+    const row = sinty.NewOptionsSelectionRow(title, options,
+        settings.GetString(key))
+    const pointer = row.Row().Pointer()
+    const settingsPointer = settings.Pointer()
+    const settingName = text.Copy(key)
+    const watched = text.Copy(key)
+    row.OnSelected(fn(id String) void capture(settingsPointer, $settingName) {
+        const cfg = gio.SettingsFrom(settingsPointer, false)
+        discard SetSettingsStringSafely(cfg, settingName, id)
+    })
+    const watch = sinty.WatchSetting(settings, key,
+        fn() void capture(pointer, settingsPointer, $watched) {
+            const cfg = gio.SettingsFrom(settingsPointer, false)
+            sinty.SelectionRowFrom(pointer).SetCurrentValue(
+                cfg.GetString(watched)
+            )
+        })
+    const retained = gio.SettingsFrom(settingsPointer, false)
+    const widget = sit.WidgetFrom(pointer, false)
+    discard widget.ConnectDestroy(fn() void capture($retained, watch) {
+        if watch != 0 { gobject.Disconnect(retained.Pointer(), watch) }
+    })
+    row
+}
+
+fn addOptionalKeyboardToggle(
+    group sinty.PreferencesGroup,
+    settings gio.Settings,
+    key String,
+    title String,
+    description String
+) void {
+    if !gio.SettingsHasKey(settings, key) { return }
+    const row = keyboardToggle(settings, key, title, description)
+    group.AddRow(row.Action.Row)
+}
+
+fn addKeyboardPointerSwitches(
+    group sinty.PreferencesGroup,
+    settings gio.Settings
+) void {
+    const acceleration = keyboardToggle(settings, "mouse-acceleration",
+        i18n.Tr("Mouse Acceleration"),
+        i18n.Tr("Turn off for a flat 1:1 pointer profile"))
+    group.AddRow(acceleration.Action.Row)
+    if gio.SettingsHasKey(settings, "window-drag-modifier") {
+        const options = keyboardOptions(
+            keyboardOption("super", i18n.Tr("Hold Super and Drag")),
+            keyboardOption("alt", i18n.Tr("Hold Alt and Drag")),
+            keyboardOption("none", i18n.Tr("Off"))
+        )
+        const drag = keyboardChoice(settings, "window-drag-modifier",
+            i18n.Tr("Move Windows From Anywhere"), options)
+        group.AddRow(drag.Row())
+    }
+    addOptionalKeyboardToggle(group, settings, "touchpad-tap-to-click",
+        i18n.Tr("Tap to Click"),
+        i18n.Tr("Tap the touchpad lightly instead of pressing to click"))
+    addOptionalKeyboardToggle(group, settings, "touchpad-disable-while-typing",
+        i18n.Tr("Ignore Touchpad While Typing"),
+        i18n.Tr("A palm resting on the touchpad does not move the pointer " +
+            "while you type"))
+    addOptionalKeyboardToggle(group, settings, "touchpad-off-with-mouse",
+        i18n.Tr("Turn Off Touchpad With a Mouse"),
+        i18n.Tr("Use only the mouse while one is connected"))
+}
+
+fn bindKeyboardVisibility(
+    settings gio.Settings,
+    key String,
+    row sit.IsWidget
+) void {
+    gio.BindSetting(settings, key, row.Pointer(), "visible", .Get)
+}
+
+fn addKeyboardScrollSwitches(
+    group sinty.PreferencesGroup,
+    settings gio.Settings
+) void {
+    const twoFinger = keyboardToggle(settings, "touchpad-two-finger-scroll",
+        i18n.Tr("Two-Finger Scrolling"),
+        i18n.Tr("Scroll with two fingers anywhere on the touchpad"))
+    group.AddRow(twoFinger.Action.Row)
+    const natural = keyboardToggle(settings, "natural-scrolling",
+        i18n.Tr("Natural Scrolling"),
+        i18n.Tr("Reverse the two-finger scroll direction"))
+    bindKeyboardVisibility(settings, "touchpad-two-finger-scroll",
+        natural.Action.Row)
+    group.AddRow(natural.Action.Row)
+    const edge = keyboardToggle(settings, "touchpad-edge-scroll",
+        i18n.Tr("Edge Scrolling"),
+        i18n.Tr("Scroll with one finger along the right or bottom edge"))
+    group.AddRow(edge.Action.Row)
+    const edgeNatural = keyboardToggle(settings, "touchpad-edge-natural-scroll",
+        i18n.Tr("Natural Edge Scrolling"),
+        i18n.Tr("Reverse the edge scroll direction"))
+    bindKeyboardVisibility(settings, "touchpad-edge-scroll",
+        edgeNatural.Action.Row)
+    group.AddRow(edgeNatural.Action.Row)
+    const circular = keyboardToggle(settings, "touchpad-circular-scroll",
+        i18n.Tr("Circular Scrolling"),
+        i18n.Tr("Start on an edge, then keep scrolling by moving in a circle"))
+    const edgeKey = "touchpad-edge-scroll"
+    bindKeyboardVisibility(settings, edgeKey, circular.Action.Row)
+    group.AddRow(circular.Action.Row)
+}
+
+fn cancelKeyboardScaleWrite(pointer *void) void {
+    const stored = sinty.ObjectNumber(pointer, "keyboard-scale-source", 0.0)
+    const source = u32.From(stored) else { return }
+    if source != 0 { discard glib.SourceRemove(source) }
+    sinty.ForgetObjectData(pointer, "keyboard-scale-source")
+}
+
+fn keyboardScaleText(value f64, percent bool) String {
+    const shown = format.I32(wholeI32(value))
+    if percent { return shown + "%" }
+    shown
+}
+
+fn connectKeyboardScale(
+    scale sit.Scale,
+    value sit.Label,
+    settings gio.Settings,
+    key String,
+    percent bool
+) void {
+    const pointer = scale.Pointer()
+    const labelPointer = value.Pointer()
+    const retained = gio.SettingsFrom(settings.Pointer(), false)
+    const settingName = text.Copy(key)
+    discard scale.ConnectValueChanged(fn() void
+        capture(pointer, labelPointer, $retained, $settingName, percent) {
+            const active = sit.ScaleFrom(pointer, false)
+            sit.LabelFrom(labelPointer, false).SetLabel(
+                keyboardScaleText(active.GetValue(), percent)
+            )
+            cancelKeyboardScaleWrite(pointer)
+            const cfg = gio.SettingsFrom(retained.Pointer(), false)
+            const keyCopy = text.Copy(settingName)
+            const source = glib.TimeoutAddFull(0, 200, fn() bool
+                capture(pointer, $cfg, $keyCopy, percent) {
+                    sinty.ForgetObjectData(pointer, "keyboard-scale-source")
+                    const scaleValue = sit.ScaleFrom(pointer, false).GetValue()
+                    const stored = if percent { scaleValue / 100.0 }
+                    else { scaleValue }
+                    const variant = sinty.VariantDouble(stored)
+                    discard SetSettingsValueSafely(cfg, keyCopy, variant)
+                    false
+                })
+            const timer = f64.From(source)
+            sinty.SetObjectNumber(pointer, "keyboard-scale-source", timer)
+        })
+    const widget = sit.WidgetFrom(pointer, false)
+    discard widget.ConnectDestroy(fn() void capture(pointer) {
+        cancelKeyboardScaleWrite(pointer)
+    })
+}
+
+fn keyboardScale(
+    settings gio.Settings,
+    key String,
+    title String,
+    subtitle String,
+    minimum f64,
+    maximum f64,
+    percent bool
+) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, subtitle)
+    row.Row.SetActivatable(false)
+    const factor = if percent { 100.0 } else { 1.0 }
+    const step = if percent { 5.0 } else { 1.0 }
+    const scale = sit.NewScaleWithRange(.Horizontal, minimum, maximum, step)
+    scale.SetSizeRequest(170, -1)
+    scale.SetDrawValue(false)
+    if percent { scale.AddMark(100.0, .Bottom, "") }
+    scale.SetValue(settings.GetDouble(key) * factor)
+    const value = sit.NewLabel(keyboardScaleText(scale.GetValue(), percent))
+    const suffix = sit.NewBox(.Horizontal, 0)
+    suffix.Append(scale)
+    suffix.Append(value)
+    row.AddSuffix(suffix)
+    connectKeyboardScale(scale, value, settings, key, percent)
+    row
+}
+
+fn addKeyboardPointerGroup(page SettingsPage, settings gio.Settings) void {
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Mouse & Touchpad"))
+    addKeyboardPointerSwitches(group, settings)
+    addKeyboardScrollSwitches(group, settings)
+    const touchpad = keyboardScale(settings, "touchpad-scroll-speed",
+        i18n.Tr("Touchpad Scroll Speed"),
+        i18n.Tr("How far content moves as your fingers scroll"),
+        25.0, 175.0, true)
+    const mouse = keyboardScale(settings, "mouse-scroll-speed",
+        i18n.Tr("Mouse Scroll Speed"),
+        i18n.Tr("How far content moves for each wheel step"),
+        25.0, 175.0, true)
+    group.AddRow(touchpad.Row)
+    group.AddRow(mouse.Row)
+    page.AddGroup(group)
+}
+
+fn addKeyboardGestureChoice(
+    group sinty.PreferencesGroup,
+    row sinty.SelectionRow,
+    settings gio.Settings
+) void {
+    bindKeyboardVisibility(settings, "gestures-enabled", row.Row())
+    group.AddRow(row.Row())
+}
+
+fn addKeyboardGestureGroup(page SettingsPage, settings gio.Settings) void {
+    const group = sinty.NewDescribedPreferencesGroup(
+        i18n.Tr("Touchpad Gestures"),
+        i18n.Tr("Swipe left or right to change workspace, down for the " +
+            "workspace overview and up for the launcher.")
+    )
+    const enabled = keyboardToggle(settings, "gestures-enabled",
+        i18n.Tr("Gestures"),
+        i18n.Tr("Turn off to leave every multi-finger swipe to applications"))
+    group.AddRow(enabled.Action.Row)
+    const fingers = keyboardChoice(settings, "gesture-fingers",
+        i18n.Tr("Fingers"), keyboardOptions(
+            keyboardOption("3", i18n.Tr("Three")),
+            keyboardOption("4", i18n.Tr("Four")),
+            keyboardOption("both", i18n.Tr("Three or Four"))
+        ))
+    addKeyboardGestureChoice(group, fingers, settings)
+    const direction = keyboardChoice(settings, "gesture-direction",
+        i18n.Tr("Direction"), keyboardOptions(
+            keyboardOption("natural", i18n.Tr("Content Follows Fingers")),
+            keyboardOption("inverted", i18n.Tr("Inverted")),
+            keyboardOption("follow-scroll", i18n.Tr("Same as Scrolling"))
+        ))
+    addKeyboardGestureChoice(group, direction, settings)
+    const switching = keyboardToggle(settings, "gesture-two-dimensional",
+        i18n.Tr("Change Direction Mid-Swipe"), i18n.Tr(
+            "Switch workspace and open the overview, or move between " +
+            "workspaces in the overview, in one swipe"
+        ))
+    bindKeyboardVisibility(settings, "gestures-enabled", switching.Action.Row)
+    group.AddRow(switching.Action.Row)
+    const sensitivity = keyboardScale(settings, "gesture-sensitivity",
+        i18n.Tr("Sensitivity"),
+        i18n.Tr("Higher values need a shorter swipe for each step"),
+        50.0, 200.0, true)
+    bindKeyboardVisibility(settings, "gestures-enabled", sensitivity.Row)
+    group.AddRow(sensitivity.Row)
+    const delay = keyboardScale(settings, "gesture-threshold",
+        i18n.Tr("Direction Delay"),
+        i18n.Tr("How far the fingers move before a gesture picks " +
+            "its first direction"),
+        8.0, 32.0, false)
+    bindKeyboardVisibility(settings, "gestures-enabled", delay.Row)
+    group.AddRow(delay.Row)
+    page.AddGroup(group)
 }

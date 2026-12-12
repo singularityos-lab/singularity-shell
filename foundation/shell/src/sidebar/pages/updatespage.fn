@@ -1,69 +1,580 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import texts
 
-// System and Firmware Updates page (check, stage, schedule, history, firmware).
 struct UpdatesPage {
-    // Underlying SettingsPage container.
     Page SettingsPage
-    // Current OS update status row.
-    OsRow SettingsValueRow
-    // Active download/install progress status row.
-    ProgressRow SettingsValueRow
 }
 
-// Constructs the UpdatesPage wired to check, automatic, history and firmware.
-fn NewUpdatesPage(
-    osName String,
-    statusText String,
-    $onBack fn() void,
-    $onCheckNow fn() void,
-    $onAutoUpdates fn() void,
-    $onHistory fn() void,
-    $onFirmware fn() void
-) UpdatesPage {
-    const page = NewSettingsPage(i18n.Tr("Updates"), $onBack)
+struct UpdateStatus {
+    Title String
+    Detail String
+    Button String
+}
 
-    const sys = sinty.NewPreferencesGroup(i18n.Tr("System and Firmware"))
-    const osRow = NewSettingsValueRow(osName, "", statusText)
-    const progRow = NewSettingsValueRow(i18n.Tr("Progress"), "", "")
-    progRow.Row.Row.SetVisible(false)
-    sys.AddRow(osRow.Row.Row)
-    sys.AddRow(progRow.Row.Row)
-    sys.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Check for Updates"),
-            "",
-            i18n.Tr("Check"),
-            $onCheckNow
-        ).Row.Row
-    )
-    sys.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Automatic Updates"),
-            i18n.Tr("Schedule and release channel"),
-            "singularity-updates-symbolic",
-            $onAutoUpdates
-        ).Row
-    )
-    sys.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Update History"),
-            i18n.Tr("Previously installed system and firmware updates"),
-            "document-open-recent-symbolic",
-            $onHistory
-        ).Row
-    )
-    sys.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Firmware"),
-            i18n.Tr("Hardware firmware and graphics drivers"),
-            "computer-symbolic",
-            $onFirmware
-        ).Row
-    )
-    page.AddGroup(sys)
+fn updateStatus(title String, detail String, button String) UpdateStatus {
+    UpdateStatus { Title = title + "" Detail = detail + "" Button = button + "" }
+}
 
-    UpdatesPage { Page = page OsRow = osRow ProgressRow = progRow }
+fn updateTimeAgo(when i64) String {
+    if when <= 0 { return i18n.Tr("never") }
+    const seconds = glib.GetRealTime() / 1000000 - when
+    if seconds < 90 { return i18n.Tr("just now") }
+    if seconds < 3600 {
+        const minutes = wholeI32(f64.From(seconds / 60))
+        return i18n.Fill1(
+            i18n.TrN("%d minute ago", "%d minutes ago", minutes),
+            format.I32(minutes)
+        )
+    }
+    if seconds < 86400 {
+        const hours = wholeI32(f64.From(seconds / 3600))
+        return i18n.Fill1(
+            i18n.TrN("%d hour ago", "%d hours ago", hours), format.I32(hours)
+        )
+    }
+    if seconds < 172800 { return i18n.Tr("yesterday") }
+    texts.Trim(glib.FormatLocalTime(
+            glib.LocalTimeAt(when), i18n.Tr("%-d %B %Y")))
+}
+
+fn updateLastCheck(provider services.UpdateProvider) i64 {
+    const checked = provider.LastCheck()
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(settings): {
+            const saved = GuardedSettingsValue(
+                settings, "updates-last-check", "x").Int64()
+            if saved > checked { saved } else { checked }
+        }
+        None: checked
+    }
+}
+
+fn updatePackageSummary(provider services.UpdateProvider) String {
+    const packages = provider.Packages()
+    const count = packages.Len()
+    var security = 0
+    var index = 0
+    while index < count {
+        if col.At(packages, index).Security { security += 1 }
+        index += 1
+    }
+    var summary = i18n.Fill1(
+        i18n.TrN("%d package", "%d packages", count), format.I32(count))
+    if security > 0 {
+        summary = i18n.Fill2(i18n.Tr("%s, %d with security fixes"),
+            summary, format.I32(security))
+    }
+    const size = provider.DownloadSize()
+    if size > 0 { summary = summary + ", " + glib.FormatSize(size) }
+    summary
+}
+
+fn availableUpdateStatus(provider services.UpdateProvider) UpdateStatus {
+    const version = provider.AvailableVersion()
+    const button = if provider.CanDownload() { i18n.Tr("Download") }
+    else { i18n.Tr("Install on Restart") }
+    if version != "" {
+        const size = provider.DownloadSize()
+        const detail = if size == 0 { version + "" } else {
+            i18n.Fill2(i18n.Tr("%s, %s to download"), version,
+                glib.FormatSize(size))
+        }
+        return updateStatus(i18n.Tr("Update Available"), detail, button)
+    }
+    const count = provider.Packages().Len()
+    const title = i18n.Fill1(
+        i18n.TrN("%d Update Available", "%d Updates Available", count),
+        format.I32(count))
+    updateStatus(title, updatePackageSummary(provider), button)
+}
+
+fn scheduledUpdateStatus(provider services.UpdateProvider) UpdateStatus {
+    const mode = provider.LiveClass()
+    if mode == "reload" {
+        return updateStatus(i18n.Tr("Ready to Apply"),
+            i18n.Tr("Some parts of the desktop restart. " +
+                "Your work and apps stay open."), i18n.Tr("Apply Now"))
+    }
+    if mode == "relogin" {
+        return updateStatus(i18n.Tr("Log Out to Finish Updating"),
+            i18n.Tr("The update is applied when you log out and back in."),
+            i18n.Tr("Log Out"))
+    }
+    if mode == "silent" {
+        return updateStatus(i18n.Tr("Applying Update"),
+            i18n.Tr("Nothing to do: the update applies on its own."), "")
+    }
+    updateStatus(i18n.Tr("Restart to Finish Updating"),
+        i18n.Tr("The update installs while the computer restarts."),
+        i18n.Tr("Restart"))
+}
+
+fn currentUpdateStatus(provider services.UpdateProvider) UpdateStatus {
+    const version = provider.CurrentVersion()
+    const os = if version == "" { system.OsName() } else { version + "" }
+    const check = i18n.Tr("Check")
+    match provider.State() {
+        Checking: updateStatus(i18n.Tr("Checking for Updates"),
+            i18n.Tr("Looking for a newer version of the system"), "")
+        UpToDate: updateStatus(i18n.Tr("Up to Date"),
+            i18n.Fill2(i18n.Tr("%s. Last checked %s."), os,
+                updateTimeAgo(updateLastCheck(provider))), check)
+        Available: availableUpdateStatus(provider)
+        Held: {
+            const last = provider.HeldUntil()
+            const available = provider.AvailableVersion()
+            const detail = if last > 0 {
+                const when = glib.FormatLocalTime(glib.LocalTimeAt(last),
+                    i18n.Tr("%A %e %B at %H:%M"))
+                i18n.Fill2(
+                    i18n.Tr("%s. Your organization makes it available from %s."),
+                    available, when)
+            } else {
+                i18n.Fill1(
+                    i18n.Tr("%s. Your organization makes it available later."),
+                    available)
+            }
+            updateStatus(i18n.Tr("Update Scheduled"), detail, check)
+        }
+        Downloading: updateStatus(i18n.Tr("Downloading Updates"),
+            i18n.Tr("You can keep working while the update downloads"), "")
+        Ready: updateStatus(i18n.Tr("Ready to Install"),
+            i18n.Tr("Downloaded. Choose Install on Restart to install it " +
+                "when the computer starts again."), i18n.Tr("Install on Restart"))
+        Scheduled: scheduledUpdateStatus(provider)
+        Failed: {
+            const errorText = provider.LastError()
+            const detail = if errorText != "" { errorText + "" }
+            else { i18n.Tr("The update service reported a problem") }
+            updateStatus(i18n.Tr("Update Failed"), detail, i18n.Tr("Try Again"))
+        }
+        _: {
+            if provider.Kind() == "none" {
+                return updateStatus(i18n.Tr("Updated Outside Settings"),
+                    i18n.Tr("This system has no update service Settings can " +
+                        "use. Use your distribution's own tools to update it."),
+                    "")
+            }
+            const last = updateLastCheck(provider)
+            const title = if last > 0 {
+                i18n.Fill1(i18n.Tr("Checked %s"), updateTimeAgo(last))
+            } else { i18n.Tr("Not Checked Yet") }
+            updateStatus(title, os, check)
+        }
+    }
+}
+
+fn updateWidget(owner *void, name String) sit.Widget {
+    sit.WidgetFrom(sinty.ObjectPointer(owner, name), false)
+}
+
+fn updatePageRow(owner *void, name String) sinty.ActionRow {
+    sinty.ActionRowFrom(sinty.ObjectPointer(owner, name))
+}
+
+fn updateNotes(owner *void, provider services.UpdateProvider) void {
+    const notes = sinty.ExpanderRowFrom(
+        sinty.ObjectPointer(owner, "updates-notes"))
+    const items = provider.Packages()
+    const release = provider.ReleaseNotes()
+    const notesState = match provider.State() {
+        Available: true
+        Downloading: true
+        Ready: true
+        Scheduled: true
+        _: false
+    }
+    const show = notesState && (items.Len() > 0 || release != "")
+    notes.ClearRows()
+    notes.Row().SetVisible(show)
+    if !show { return }
+    if release != "" {
+        notes.Action.SetSubtitle(provider.AvailableVersion())
+        const label = sit.NewLabel(release)
+        label.SetWrap(true)
+        label.SetWrapMode(.WordChar)
+        label.SetXalign(0)
+        label.SetMarginStart(12)
+        label.SetMarginEnd(12)
+        label.SetMarginTop(6)
+        label.SetMarginBottom(10)
+        label.SetSelectable(true)
+        notes.AddRow(label)
+        return
+    }
+    notes.Action.SetSubtitle(updatePackageSummary(provider))
+    var index = 0
+    while index < items.Len() && index < 30 {
+        const item = col.At(items, index)
+        const row = sinty.NewActionRow(item.Name, item.Version)
+        if item.Security { row.SetIconName("security-high-symbolic") }
+        if item.Summary != "" { row.Row.SetTooltipText(item.Summary) }
+        notes.AddRow(row.Row)
+        index += 1
+    }
+    if index < items.Len() {
+        const rest = format.I32(items.Len() - index)
+        notes.AddRow(sinty.NewActionRow(
+                i18n.Fill1(i18n.Tr("%d more"), rest), "").Row)
+    }
+}
+
+fn refreshUpdateStatus(owner *void, provider services.UpdateProvider) void {
+    const status = currentUpdateStatus(provider)
+    const busy = sinty.ObjectHas(owner, "updates-busy")
+    const state = provider.State()
+    const spinning = busy || state.Busy()
+    const os = updatePageRow(owner, "updates-os")
+    const missing = provider.Kind() == "none"
+    const hero = sinty.WelcomePageFrom(
+        sinty.ObjectPointer(owner, "updates-hero"))
+    hero.SetTitle(status.Title)
+    hero.SetSubtitle(if missing { status.Detail + "" }
+        else { provider.Description() })
+    os.SetTitle(if missing { system.OsName() } else { provider.Name() })
+    os.SetSubtitle(if missing {
+        i18n.Tr("Updated with the tools of your distribution")
+    } else { status.Detail + "" })
+    const spinner = sit.SpinnerFrom(
+        sinty.ObjectPointer(owner, "updates-spinner"), false)
+    spinner.SetVisible(spinning)
+    spinner.SetSpinning(spinning)
+    const primary = sit.ButtonFrom(
+        sinty.ObjectPointer(owner, "updates-primary"), false)
+    primary.SetVisible(status.Button != "" && !spinning)
+    primary.SetLabel(status.Button)
+    const suggested = match state {
+        Available: true
+        Ready: true
+        _: false
+    }
+    if suggested { primary.AddCssClass("suggested-action") }
+    else { primary.RemoveCssClass("suggested-action") }
+    const scheduled = match state { Scheduled: true _: false }
+    const downloading = match state { Downloading: true _: false }
+    updateWidget(owner, "updates-later").SetVisible(
+        scheduled && provider.CanUnschedule())
+    updateWidget(owner, "updates-newer").SetVisible(scheduled && !busy)
+    updateWidget(owner, "updates-cancel").SetVisible(
+        provider.CanCancel() && !busy)
+    const row = updatePageRow(owner, "updates-progress-row")
+    row.Row.SetVisible(downloading)
+    if downloading {
+        const bar = sit.ProgressBarFrom(
+            sinty.ObjectPointer(owner, "updates-progress"), false)
+        const progress = provider.Progress()
+        if progress < 0 {
+            bar.Pulse()
+            row.SetSubtitle("")
+        } else {
+            bar.SetFraction(if progress > 1 { 1.0 } else { progress })
+            row.SetSubtitle(format.I32(wholeI32(progress * 100.0)) + "%")
+        }
+    }
+    updateNotes(owner, provider)
+}
+
+fn runUpdateOperation(
+    owner *void, provider services.UpdateProvider, operation String
+) void {
+    if sinty.ObjectHas(owner, "updates-busy") { return }
+    sinty.SetObjectText(owner, "updates-busy", "1")
+    refreshUpdateStatus(owner, provider)
+    const retained = sit.WidgetFrom(owner, false)
+    const intent = operation + ""
+    const done = fn(problem String) void capture($retained, provider, $intent) {
+        if problem == "" && intent == "check" {
+            match sinty.SafeSettings("dev.sinty.desktop") {
+                Some(settings): {
+                    const now = sinty.VariantInt64(glib.GetRealTime() / 1000000)
+                    discard SetSettingsValueSafely(
+                        settings, "updates-last-check", now)
+                }
+                None: {}
+            }
+        }
+        if problem != "" { warning("Updates: " + intent + ": " + problem) }
+        const pointer = retained.Pointer()
+        sinty.ForgetObjectData(pointer, "updates-busy")
+        refreshUpdateStatus(pointer, provider)
+    }
+    match Option.Some(operation + "") {
+        Some("download"): provider.Download($done)
+        Some("schedule"): provider.Schedule($done)
+        Some("unschedule"): provider.Unschedule($done)
+        Some("cancel"): provider.CancelDownload($done)
+        Some("apply-live"): provider.ApplyLive($done)
+        _: provider.Check($done)
+    }
+}
+
+fn prepareUpdateRestart() void {
+    const pointer = desktopApplicationPointer()
+    const app Option<sit.Application> = if isNull(pointer) {.None }
+    else {.Some(sit.ApplicationFrom(pointer, false)) }
+    const dialog = sinty.NewShellConfirmDialog(
+        app, i18n.Tr("Restart to Update?"), "singularity-updates",
+        i18n.Tr("Save your work first. Apps close, and the update installs " +
+            "before the system starts again."), i18n.Tr("Restart"), .Suggested)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void {
+        match response {
+            Primary: { discard requestDesktopSessionEnd("Reboot") }
+            _: {}
+        }
+    })
+    dialog.Present()
+}
+
+fn runPrimaryUpdateOperation(owner *void, provider services.UpdateProvider) void {
+    match provider.State() {
+        Available: {
+            const intent = if provider.CanDownload() { "download" }
+            else { "schedule" }
+            runUpdateOperation(owner, provider, intent)
+        }
+        Ready: runUpdateOperation(owner, provider, "schedule")
+        Scheduled: {
+            const mode = provider.LiveClass()
+            if mode == "reload" {
+                runUpdateOperation(owner, provider, "apply-live")
+                return
+            }
+            if mode == "relogin" {
+                discard requestDesktopSessionEnd("Logout")
+                return
+            }
+            if mode != "silent" { prepareUpdateRestart() }
+        }
+        _: runUpdateOperation(owner, provider, "check")
+    }
+}
+
+fn registerUpdateOperations(owner *void, provider services.UpdateProvider) void {
+    const primary = sinty.ObjectPointer(owner, "updates-primary")
+    discard sit.ButtonFrom(primary, false).ConnectClicked(fn() void
+        capture(owner, provider) { runPrimaryUpdateOperation(owner, provider) })
+    for name in ["cancel", "unschedule", "check"] {
+        const key = "updates-control-" + name
+        const pointer = sinty.ObjectPointer(owner, key)
+        const operation = name + ""
+        discard sit.ButtonFrom(pointer, false).ConnectClicked(fn() void
+            capture(owner, provider, $operation) {
+                runUpdateOperation(owner, provider, operation)
+            })
+    }
+    const handler = provider.ConnectChanged(fn() void capture(owner, provider) {
+        refreshUpdateStatus(owner, provider)
+    })
+    discard sit.WidgetFrom(owner, false).ConnectDestroy(fn() void
+        capture(provider, handler) { provider.DisconnectChanged(handler) })
+    updateWidget(owner, "updates-auto").SetVisible(provider.Kind() != "none")
+    refreshUpdateStatus(owner, provider)
+}
+
+fn updateSubpage(settingsOwner *void, route String) void {
+    const holder = SettingsViewHandle(settingsOwner, false)
+    if route == "automatic-updates" {
+        const child = NewAutomaticUpdatesPage(holder)
+        holder.OpenSubpage(child.Page, route)
+        return
+    }
+    if route == "update-history" {
+        const child = NewUpdateHistoryPage(holder)
+        holder.OpenSubpage(child.Page, route)
+        return
+    }
+    holder.NavigateTo(route)
+}
+
+fn buildUpdateStatusRows(group sinty.PreferencesGroup, owner *void) void {
+    const os = sinty.NewActionRow(system.OsName(),
+        i18n.Tr("Looking for the update service..."))
+    os.SetIconName("computer-symbolic")
+    const spinner = sit.NewSpinner()
+    spinner.SetValign(.Center)
+    spinner.SetVisible(false)
+    os.AddSuffix(spinner)
+    const primary = sit.NewButtonWithLabel(i18n.Tr("Check"))
+    primary.SetValign(.Center)
+    primary.SetVisible(false)
+    os.AddSuffix(primary)
+    group.AddRow(os.Row)
+    sinty.SetObjectPointer(owner, "updates-os", os.Row.Pointer())
+    sinty.SetObjectPointer(owner, "updates-spinner", spinner.Pointer())
+    sinty.SetObjectPointer(owner, "updates-primary", primary.Pointer())
+
+    const progress = sinty.NewActionRow(i18n.Tr("Downloading"), "")
+    const bar = sit.NewProgressBar()
+    bar.SetValign(.Center)
+    bar.SetSizeRequest(120, -1)
+    progress.AddSuffix(bar)
+    const cancel = sit.NewButtonWithLabel(i18n.Tr("Cancel"))
+    cancel.SetValign(.Center)
+    progress.AddSuffix(cancel)
+    progress.Row.SetVisible(false)
+    group.AddRow(progress.Row)
+    sinty.SetObjectPointer(owner, "updates-progress-row", progress.Row.Pointer())
+    sinty.SetObjectPointer(owner, "updates-progress", bar.Pointer())
+    sinty.SetObjectPointer(owner, "updates-cancel", cancel.Pointer())
+    sinty.SetObjectPointer(owner, "updates-control-cancel", cancel.Pointer())
+
+    const notes = sinty.NewExpanderRow(i18n.Tr("What's New"), "",
+        "text-x-generic-symbolic")
+    notes.Row().SetVisible(false)
+    group.AddRow(notes.Row())
+    sinty.SetObjectPointer(owner, "updates-notes", notes.Row().Pointer())
+}
+
+fn addUpdateOperationRow(
+    group sinty.PreferencesGroup,
+    owner *void,
+    key String,
+    operation String,
+    title String,
+    detail String,
+    label String
+) void {
+    const row = sinty.NewActionRow(title, detail)
+    const button = sit.NewButtonWithLabel(label)
+    button.SetValign(.Center)
+    row.AddSuffix(button)
+    row.Row.SetVisible(false)
+    group.AddRow(row.Row)
+    sinty.SetObjectPointer(owner, key, row.Row.Pointer())
+    sinty.SetObjectPointer(owner, "updates-control-" + operation, button.Pointer())
+}
+
+fn buildAutomaticUpdateLink(
+    group sinty.PreferencesGroup, owner *void, settingsOwner *void
+) void {
+    const settings = sinty.SafeSettings("dev.sinty.desktop")
+    const summary = match settings {
+        Some(config): AutomaticUpdatesSummary(config)
+        None: i18n.Tr("Off. Check for updates yourself.")
+    }
+    const row = keyboardNavigationRow(i18n.Tr("Automatic Updates"), summary,
+        "preferences-system-time-symbolic", fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "automatic-updates")
+        })
+    row.Row.SetVisible(false)
+    group.AddRow(row.Row)
+    const pointer = row.Row.Pointer()
+    sinty.SetObjectPointer(owner, "updates-auto", pointer)
+    match settings {
+        Some(config): {
+            const configPointer = config.Pointer()
+            for key in ["updates-automatic-check", "updates-check-frequency",
+                "updates-automatic-download"] {
+                const handler = sinty.WatchSetting(config, key, fn() void
+                    capture(pointer, configPointer) {
+                        const current = gio.SettingsFrom(configPointer, false)
+                        sinty.ActionRowFrom(pointer).SetSubtitle(
+                            AutomaticUpdatesSummary(current))
+                    })
+                const retained = gio.SettingsFrom(configPointer, false)
+                discard row.Row.ConnectDestroy(fn() void
+                    capture($retained, handler) {
+                        if handler != 0 { gobject.Disconnect(retained.Pointer(), handler) }
+                    })
+            }
+        }
+        None: {}
+    }
+}
+
+fn openUpdatesStore(owner *void) void {
+    match gio.DesktopAppInfoNew("dev.sinty.store.desktop") {
+        Some(info): {
+            const requested = if gio.DesktopAppInfoHasAction(info, "updates") {
+                "updates"
+            } else { "" }
+            discard launchDesktopEntry(info, requested)
+        }
+        None: updatePageRow(owner, "updates-os").SetSubtitle(
+            i18n.Tr("Store is not installed"))
+    }
+}
+
+fn NewUpdatesPage(settingsView SettingsView) UpdatesPage {
+    const settingsOwner = settingsView.Handle()
+    var page = NewSettingsPage(i18n.Tr("Updates"),
+        fn() void capture(settingsOwner) {
+            SettingsViewHandle(settingsOwner, false).GoHome()
+        })
+    const owner = page.Root.Pointer()
+    const hero = sinty.NewWelcomePage("singularity-updates", "", "")
+    hero.SetSection(true)
+    hero.SetEmbedded(true)
+    hero.SetCompact(true)
+    hero.SetState(true)
+    hero.AddAction("dev.sinty.store", i18n.Tr("App Updates"),
+        i18n.Tr("Apps are updated in Store"),
+        fn() void capture(owner) { openUpdatesStore(owner) })
+    hero.AddAction("document-open-recent", i18n.Tr("Update History"),
+        i18n.Tr("See which updates were installed and when"),
+        fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "update-history")
+        })
+    page.AddWidget(hero.Root)
+    sinty.SetObjectPointer(owner, "updates-hero", hero.Root.Pointer())
+
+    const group = sinty.NewPreferencesGroup(i18n.Tr("System and Firmware"))
+    group.SetDescription(i18n.Tr(
+            "Updates for the operating system and for the firmware inside your devices."))
+    buildUpdateStatusRows(group, owner)
+    addUpdateOperationRow(group, owner, "updates-later", "unschedule",
+        i18n.Tr("Install Another Time"),
+        i18n.Tr("Keep the download without installing it on restart"),
+        i18n.Tr("Cancel"))
+    addUpdateOperationRow(group, owner, "updates-newer", "check",
+        i18n.Tr("Newer Update"),
+        i18n.Tr("Look for a version released after this download"),
+        i18n.Tr("Check"))
+    const firmware = keyboardNavigationRow(i18n.Tr("Firmware"),
+        i18n.Tr("Looking for devices..."), "application-x-firmware-symbolic",
+        fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "firmware")
+        })
+    group.AddRow(firmware.Row)
+    addAutomaticUpdateLink(group, owner, settingsOwner)
+    page.AddGroup(group)
+    page.AddSearchAction(i18n.Tr("Check for Updates"),
+        i18n.Tr("Look for a newer version of the system now"),
+        fn() void capture(owner) {
+            const retained = sit.WidgetFrom(owner, false)
+            services.UpdateProviderDefault(
+                fn(provider services.UpdateProvider) void capture($retained) {
+                    runUpdateOperation(retained.Pointer(), provider, "check")
+                })
+        })
+    page.AddSearchAction(i18n.Tr("Firmware"),
+        i18n.Tr("Device firmware, drivers and security metadata"),
+        fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "firmware")
+        })
+    page.AddSearchAction(i18n.Tr("Automatic Updates"),
+        i18n.Tr("Check for and download updates in the background"),
+        fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "automatic-updates")
+        })
+    page.AddSearchAction(i18n.Tr("Update History"),
+        i18n.Tr("See which updates were installed and when"),
+        fn() void capture(settingsOwner) {
+            updateSubpage(settingsOwner, "update-history")
+        })
+    const retained = sit.WidgetFrom(owner, false)
+    services.UpdateProviderDefault(fn(provider services.UpdateProvider) void
+        capture($retained) { registerUpdateOperations(retained.Pointer(), provider) })
+    UpdatesPage { Page = page }
 }
