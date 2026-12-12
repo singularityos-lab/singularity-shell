@@ -1,7 +1,9 @@
 package shell
 
+import sinty
 import sinty.collections as col
 import sinty.plugins as plugins
+import sit.gio as gio
 import sit.gobject as gobject
 
 // Replaceable shell surface roles matching Singularity.ShellRole.
@@ -134,26 +136,44 @@ fn ShellSurfaceAnchorFromValue(value i32) ShellSurfaceAnchor {
     .Bottom
 }
 
-// Native callback table for in-process Foundation surface providers.
+// Callback registrations for an in-process Foundation surface provider.
 struct ShellSurfaceCallbacks implements col.Cloner<ShellSurfaceCallbacks> {
-    // Builds a content GtkWidget pointer for monitor, or null to decline.
-    CreateContent fn(*void) *void
-    // Activates a provider-owned surface on monitor.
-    SurfaceActivate fn(*void) void
-    // Deactivates a provider-owned surface on monitor.
-    SurfaceDeactivate fn(*void) void
-    // Toggles visibility for toggled roles (Overview, Workspaces, Launcher).
-    Toggle fn() void
+    state gio.Cancellable
 
-    // Returns a copy of this callback table.
+    // Retains the callback registrations for another provider handle.
     fn Clone(self) ShellSurfaceCallbacks {
         ShellSurfaceCallbacks {
-            CreateContent = self.CreateContent
-            SurfaceActivate = self.SurfaceActivate
-            SurfaceDeactivate = self.SurfaceDeactivate
-            Toggle = self.Toggle
+            state = gio.CancellableFrom(self.state.Pointer(), false)
         }
     }
+
+    fn create(self, monitorPtr *void) *void {
+        const owner = self.state.Pointer()
+        sinty.ForgetObjectData(owner, "surface-content")
+        sinty.EmitObjectPointer(owner, "create", monitorPtr)
+        const content = sinty.ObjectPointer(owner, "surface-content")
+        sinty.ForgetObjectData(owner, "surface-content")
+        content
+    }
+}
+
+// Registers the callbacks used by a native provider.
+fn NewShellSurfaceCallbacks(
+    $create fn(*void) *void,
+    $activate fn(*void) void,
+    $deactivate fn(*void) void,
+    $toggle fn() void
+) ShellSurfaceCallbacks {
+    const state = gio.NewCancellable()
+    const owner = state.Pointer()
+    sinty.OnObjectPointer(owner, "create", fn(monitor *void) void
+        capture(owner, $create) {
+            sinty.SetObjectPointer(owner, "surface-content", create(monitor))
+        })
+    sinty.OnObjectPointer(owner, "activate", $activate)
+    sinty.OnObjectPointer(owner, "deactivate", $deactivate)
+    sinty.OnObjectEvent(owner, "toggle", $toggle)
+    ShellSurfaceCallbacks { state = state }
 }
 
 fn nullSurfacePointer() *void {
@@ -165,12 +185,7 @@ fn nullSurfacePointer() *void {
 
 // Default no-op callback table for constructing native surface providers.
 fn EmptyShellSurfaceCallbacks() ShellSurfaceCallbacks {
-    ShellSurfaceCallbacks {
-        CreateContent = fn(_ *void) *void { nullSurfacePointer() }
-        SurfaceActivate = fn(_ *void) void {}
-        SurfaceDeactivate = fn(_ *void) void {}
-        Toggle = fn() void {}
-    }
+    ShellSurfaceCallbacks { state = gio.NewCancellable() }
 }
 
 // Registered shell surface provider entry (GObject plugin or native callbacks).
@@ -212,8 +227,7 @@ implements col.Cloner<ShellSurfaceProviderHandle> {
         if self.IsObject {
             return callProviderCreateContent(self.ObjectPtr, monitorPtr)
         }
-        const cb = self.Callbacks.CreateContent
-        cb(monitorPtr)
+        self.Callbacks.create(monitorPtr)
     }
 
     // Activates a provider-owned surface on monitor in SurfaceOwnership mode.
@@ -222,8 +236,7 @@ implements col.Cloner<ShellSurfaceProviderHandle> {
             callProviderActivate(self.ObjectPtr, monitorPtr)
             return
         }
-        const cb = self.Callbacks.SurfaceActivate
-        cb(monitorPtr)
+        sinty.EmitObjectPointer(self.Callbacks.state.Pointer(), "activate", monitorPtr)
     }
 
     // Deactivates a provider-owned surface on monitor.
@@ -232,8 +245,7 @@ implements col.Cloner<ShellSurfaceProviderHandle> {
             callProviderDeactivate(self.ObjectPtr, monitorPtr)
             return
         }
-        const cb = self.Callbacks.SurfaceDeactivate
-        cb(monitorPtr)
+        sinty.EmitObjectPointer(self.Callbacks.state.Pointer(), "deactivate", monitorPtr)
     }
 
     // Routes a shell toggle request to the provider.
@@ -242,8 +254,7 @@ implements col.Cloner<ShellSurfaceProviderHandle> {
             callProviderToggle(self.ObjectPtr)
             return
         }
-        const cb = self.Callbacks.Toggle
-        cb()
+        sinty.EmitObjectEvent(self.Callbacks.state.Pointer(), "toggle")
     }
 }
 
@@ -391,8 +402,7 @@ struct ShellSurfaceRegistry {
     // Monotonic revision incremented on every provider addition or removal.
     revision u64
     // Optional change listener invoked whenever the provider set changes.
-    hasChangedHandler bool
-    onChanged fn() void
+    changed gio.Cancellable
 
     fn drop(&self) void {
         self.releaseObjects()
@@ -408,21 +418,19 @@ struct ShellSurfaceRegistry {
     }
 
     fn notifyChanged(self) void {
-        if !self.hasChangedHandler return
-        const cb = self.onChanged
-        cb()
+        sinty.EmitObjectEvent(self.changed.Pointer(), "changed")
     }
 
     // Registers a change callback fired on add, remove or clear.
     fn SetOnChanged(&self, $handler fn() void) void {
-        self.hasChangedHandler = true
-        self.onChanged = $handler
+        const changed = gio.NewCancellable()
+        sinty.OnObjectEvent(changed.Pointer(), "changed", $handler)
+        self.changed = changed
     }
 
     // Clears the registered change callback.
     fn ClearOnChanged(&self) void {
-        self.hasChangedHandler = false
-        self.onChanged = fn() void {}
+        self.changed = gio.NewCancellable()
     }
 
     // Returns the number of registered providers.
@@ -465,7 +473,7 @@ struct ShellSurfaceRegistry {
             Anchor = anchor
             IsObject = false
             ObjectPtr = nullSurfacePointer()
-            Callbacks = callbacks
+            Callbacks = callbacks.Clone()
         }
         )
         self.revision += 1
@@ -510,7 +518,7 @@ struct ShellSurfaceRegistry {
             None: { return .None }
         }
         discard gobject.Ref(instance)
-        self.providers.Push(inspected)
+        self.providers.Push($inspected)
         self.revision += 1
         self.notifyChanged()
         .Some(id)
@@ -616,8 +624,7 @@ fn NewShellSurfaceRegistry() ShellSurfaceRegistry {
         providers = col.NewVec<ShellSurfaceProviderHandle>()
         nextId = 0
         revision = 0
-        hasChangedHandler = false
-        onChanged = fn() void {}
+        changed = gio.NewCancellable()
     }
 }
 
