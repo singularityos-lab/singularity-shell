@@ -73,7 +73,7 @@ namespace Singularity.Dictation {
         public void start() {
             if (busy) return;
             if (!settings.get_boolean("dictation-enabled")) {
-                notify_problem(_("Dictation is turned off in Settings"));
+                notify_problem(_("Dictation is off in Settings"));
                 return;
             }
             string reason;

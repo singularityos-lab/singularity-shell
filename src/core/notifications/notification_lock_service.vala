@@ -38,7 +38,7 @@ namespace Singularity {
                     item.summary = n.summary;
                     item.body = n.body;
                 } else {
-                    item.summary = _("Notification");
+                    item.summary = _("Unlock to read");
                     item.body = "";
                 }
                 items += item;

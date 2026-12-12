@@ -34,7 +34,7 @@ namespace Singularity {
             string[] actions = { "default", _("Open Settings") };
             uint id = notifications.notify (_("Online Accounts"), 0, account.icon_name,
                 _("Sign In to %s Again").printf (account.provider_name),
-                _("%s no longer accepts the saved sign-in. Apps cannot use this account until you sign in again.").printf (account.display_name),
+                _("%s rejected the saved sign-in. Apps cannot use this account until you sign in again.").printf (account.display_name),
                 actions, new HashTable<string, Variant> (str_hash, str_equal), -1);
             shown[id] = account.id;
         }

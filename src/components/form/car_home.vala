@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -80,11 +80,6 @@ namespace Singularity {
             where.add_css_class("car-card-title");
             where.xalign = 0;
             _idle.append(where);
-            var hint = new Label(_("Ask for a place or open Maps to start a route."));
-            hint.add_css_class("car-card-subtitle");
-            hint.xalign = 0;
-            hint.wrap = true;
-            _idle.append(hint);
             var maps = new Button.with_label(_("Open Maps"));
             maps.add_css_class("suggested-action");
             maps.add_css_class("car-pill");
@@ -289,13 +284,13 @@ namespace Singularity {
             call.add_css_class("car-call-accept");
             call.add_css_class("car-round");
             call.tooltip_text = _("Call");
-            call.update_property(Gtk.AccessibleProperty.LABEL, _("Call"), -1);
+            call.update_property(Sit.AccessibleProperty.LABEL, _("Call"), -1);
             call.clicked.connect(() => dial());
             var erase = new Button();
             erase.child = new Image.from_icon_name("edit-clear-symbolic");
             erase.add_css_class("car-round");
             erase.tooltip_text = _("Delete");
-            erase.update_property(Gtk.AccessibleProperty.LABEL, _("Delete"), -1);
+            erase.update_property(Sit.AccessibleProperty.LABEL, _("Delete"), -1);
             erase.clicked.connect(() => {
                 string text = _number.label;
                 if (text.length > 0) _number.label = text.substring(0, text.length - 1);
@@ -412,7 +407,7 @@ namespace Singularity {
             button.add_css_class("car-round");
             button.add_css_class(css);
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return button;
         }
 
@@ -471,7 +466,7 @@ namespace Singularity {
         }
     }
 
-    public class CarHome : Gtk.Window {
+    public class CarHome : Sit.Window {
         private const string MAPS_APP = "dev.sinty.maps.desktop";
         private const string[] CAR_CATEGORIES = { "Audio", "Music", "Player", "Maps", "Telephony", "Weather", "News", "Feed" };
         private const string FORM_FACTORS_KEY = "X-Sinty-FormFactors";
@@ -486,19 +481,19 @@ namespace Singularity {
         private int _cover;
         private string _size_class;
         private ulong _geometry_id = 0;
-        private Gdk.Monitor _monitor;
+        private Sit.Monitor _monitor;
         private GlanceMedia _media_card;
         private GlanceMedia _media_page;
 
-        public CarHome(Gtk.Application app, Gdk.Monitor monitor) {
+        public CarHome(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-car-home");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("car-home");
@@ -542,7 +537,7 @@ namespace Singularity {
             _monitor = monitor;
         }
 
-        private void fit(Gdk.Monitor monitor) {
+        private void fit(Sit.Monitor monitor) {
             int height = monitor.geometry.height;
             string wanted = size_class(height);
             if (wanted != _size_class) {
@@ -621,7 +616,7 @@ namespace Singularity {
             button.child = new Image.from_icon_name(icon);
             button.add_css_class("car-rail-button");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             button.clicked.connect(() => show_page(page));
             _rail_buttons[page] = button;
             return button;
@@ -632,7 +627,7 @@ namespace Singularity {
             button.child = new Image.from_icon_name(icon);
             button.add_css_class("car-rail-button");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return button;
         }
 
@@ -707,7 +702,7 @@ namespace Singularity {
                 var item = new FlowBoxChild();
                 item.child = tile;
                 item.set_data<string>("car-app", info.get_id());
-                item.update_property(Gtk.AccessibleProperty.LABEL, info.get_display_name(), -1);
+                item.update_property(Sit.AccessibleProperty.LABEL, info.get_display_name(), -1);
                 _apps.append(item);
             }
         }

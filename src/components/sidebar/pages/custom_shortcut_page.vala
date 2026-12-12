@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -39,8 +39,8 @@ namespace Singularity.SidebarPages {
             general.add_row(name_row);
 
             var kinds = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
-            kinds.add(option("action", _("App Action"), _("An action from an app, such as Translate Clipboard")));
-            kinds.add(option("command", _("Command"), _("A command line")));
+            kinds.add(option("action", _("App Action"), _("For example, Translate Clipboard")));
+            kinds.add(option("command", _("Command"), ""));
             bool is_command = existing != null && !existing.is_app_action;
             kind_row = new SelectionRow.with_options(_("Runs"), kinds, is_command ? "command" : "action");
             kind_row.selected.connect(() => update_kind());

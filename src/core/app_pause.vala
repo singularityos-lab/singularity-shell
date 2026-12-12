@@ -91,10 +91,10 @@ namespace Singularity {
 
         public void start() {
             if (!available) return;
-            var css = new Gtk.CssProvider();
+            var css = new Sit.CssProvider();
             css.load_from_string(".dock-item.paused image { filter: grayscale(1); opacity: 0.55; }");
-            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            Sit.StyleContext.add_provider_for_display(Sit.Display.get_default(), css,
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
             var apps = AppSystem.get_default();
             apps.app_opened.connect((handle, app_id) => {
                 Timeout.add(300, () => {
@@ -446,7 +446,7 @@ namespace Singularity {
                 ? _("The Computer Is Working Hard")
                 : _("Memory Is Running Low");
             string body = ngettext("%s is using a lot of resources. Pause it until you need it again?",
-                "%s are using a lot of resources. Pause them until you need them again?",
+                "%s are using a lot of resources. Pause them?",
                 names.length).printf(string.joinv(", ", names));
             string[] actions = { "pause", ngettext("Pause App", "Pause Apps", names.length), "later", _("Not Now") };
             suggestion = SystemMonitor.get_default().notifications.notify(_("System"), suggestion,

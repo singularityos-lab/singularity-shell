@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -32,7 +32,7 @@ namespace Singularity.SidebarPages {
             add_widget (bus_switch);
 
             search = new Singularity.Widgets.SearchEntry ();
-            search.placeholder_text = _("Filter names...");
+            search.placeholder_text = _("Filter names…");
             search.margin_bottom = 8;
             search.search_changed.connect (apply_filter);
             add_widget (search);
@@ -65,7 +65,7 @@ namespace Singularity.SidebarPages {
                 foreach (string n in activatable_reply.get_child_value (0).get_strv ()) all.add (n);
                 foreach (string name in all) {
                     bool active = running.contains (name);
-                    var row = new ActionRow (name, active ? null : _("Not running, started on demand"));
+                    var row = new ActionRow (name, active ? null : _("Not running, starts on demand"));
                     row.set_data<bool> ("unique", name.has_prefix (":"));
                     var go = new Button.from_icon_name ("go-next-symbolic");
                     go.add_css_class ("flat");
@@ -266,7 +266,7 @@ namespace Singularity.SidebarPages {
             box.margin_end = 16;
             box.margin_top = 4;
             box.margin_bottom = 12;
-            var hint = new Label (in_sig == "" ? _("This method takes no arguments.") : _("Arguments as a GVariant tuple of type (%s), for example (\"text\", 42).").printf (in_sig));
+            var hint = new Label (in_sig == "" ? _("This method takes no arguments.") : _("GVariant tuple of type (%s), for example (\"text\", 42).").printf (in_sig));
             hint.wrap = true;
             hint.xalign = 0;
             hint.add_css_class ("dim-label");
@@ -299,7 +299,7 @@ namespace Singularity.SidebarPages {
                 try {
                     if (in_sig != "") args = Variant.parse (new VariantType ("(" + in_sig + ")"), entry.text);
                 } catch (Error e) {
-                    show_result (result, _("The arguments are not valid: %s").printf (e.message));
+                    show_result (result, _("Invalid arguments: %s").printf (e.message));
                     return;
                 }
                 run.sensitive = false;

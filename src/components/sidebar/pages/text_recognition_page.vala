@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.TextRecognition;
 
@@ -26,12 +26,12 @@ namespace Singularity.SidebarPages {
             }
 
             var engine_group = new PreferencesGroup(_("Engine"),
-                _("Text in images can be selected and copied in Markup, Photos and Quick Look."));
+                _("Select and copy text in images in Markup, Photos and Quick Look."));
             engine_group.add_row(new ActionRow(recognizer.engine.name, _("Runs on this computer"), "singularity-live-text-symbolic"));
             add_group(engine_group);
 
             languages_group = new PreferencesGroup(_("Languages"),
-                _("Text is read in the languages turned on here. With none turned on, the system language is used."));
+                _("None selected uses the system language."));
             add_group(languages_group);
             recognizer.languages_changed.connect(sync_rows);
             load_languages.begin();
@@ -42,7 +42,7 @@ namespace Singularity.SidebarPages {
             languages_group.clear();
             rows.clear();
             if (installed.length == 0) {
-                languages_group.add_row(new ActionRow(_("No languages installed"), _("Install language data for the text recognition engine")));
+                languages_group.add_row(new ActionRow(_("No languages installed"), ""));
                 return;
             }
             var sorted = new Gee.ArrayList<string>();

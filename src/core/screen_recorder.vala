@@ -78,7 +78,7 @@ namespace Singularity {
         public static string new_basename() throws Error {
             string dir = videos_dir();
             if (DirUtils.create_with_parents(dir, 0755) != 0) {
-                throw new IOError.FAILED(_("Could not create the folder %s").printf(dir));
+                throw new IOError.FAILED(_("Couldn't create the folder %s").printf(dir));
             }
             var now = new DateTime.now_local();
             return Path.build_filename(dir, "Recording %s".printf(now.format("%Y-%m-%d %H-%M-%S")));
@@ -106,7 +106,7 @@ namespace Singularity {
                     GLib.SubprocessFlags.STDIN_PIPE | GLib.SubprocessFlags.STDOUT_PIPE);
             } catch (Error e) {
                 _proc = null;
-                report_failure(_("Could not start the screen recorder: %s").printf(e.message));
+                report_failure(_("Couldn't start the screen recorder: %s").printf(e.message));
                 return;
             }
 
@@ -139,7 +139,7 @@ namespace Singularity {
                     _kill_id = 0;
                     if (_proc == proc) {
                         warning("[ScreenRecorder] recorder did not finish, stopping it");
-                        report_failure(_("The screen recorder did not finish saving the video."));
+                        report_failure(_("The screen recorder didn't finish saving the video."));
                         proc.force_exit();
                     }
                     return Source.REMOVE;

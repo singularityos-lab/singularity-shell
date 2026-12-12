@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -27,7 +27,7 @@ namespace Singularity.SidebarPages {
             });
             all_sources = new List<InputSourceInfo>();
             search_entry = new Singularity.Widgets.SearchEntry();
-            search_entry.placeholder_text = _("Search languages...");
+            search_entry.placeholder_text = _("Search languages…");
             search_entry.search_changed.connect(filter_list);
             add_widget(search_entry);
             list_group = new PreferencesGroup(_("Available Layouts"));

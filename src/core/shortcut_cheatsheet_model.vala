@@ -85,53 +85,53 @@ namespace Singularity {
             };
         }
 
-        public static string modifier_label(Gdk.ModifierType mod) {
+        public static string modifier_label(Sit.ModifierType mod) {
             switch (mod) {
-                case Gdk.ModifierType.SUPER_MASK: return _("Super");
-                case Gdk.ModifierType.CONTROL_MASK: return _("Ctrl");
-                case Gdk.ModifierType.ALT_MASK: return _("Alt");
-                case Gdk.ModifierType.SHIFT_MASK: return _("Shift");
-                case Gdk.ModifierType.META_MASK: return _("Meta");
-                case Gdk.ModifierType.HYPER_MASK: return _("Hyper");
+                case Sit.ModifierType.SUPER_MASK: return _("Super");
+                case Sit.ModifierType.CONTROL_MASK: return _("Ctrl");
+                case Sit.ModifierType.ALT_MASK: return _("Alt");
+                case Sit.ModifierType.SHIFT_MASK: return _("Shift");
+                case Sit.ModifierType.META_MASK: return _("Meta");
+                case Sit.ModifierType.HYPER_MASK: return _("Hyper");
                 default: return "";
             }
         }
 
         public static string key_label(uint key) {
             switch (key) {
-                case Gdk.Key.Left: return _("Left");
-                case Gdk.Key.Right: return _("Right");
-                case Gdk.Key.Up: return _("Up");
-                case Gdk.Key.Down: return _("Down");
-                case Gdk.Key.Return: case Gdk.Key.KP_Enter: return _("Enter");
-                case Gdk.Key.space: return _("Space");
-                case Gdk.Key.Tab: case Gdk.Key.ISO_Left_Tab: return _("Tab");
-                case Gdk.Key.Escape: return _("Esc");
-                case Gdk.Key.BackSpace: return _("Backspace");
-                case Gdk.Key.Delete: return _("Delete");
-                case Gdk.Key.Print: return _("Print Screen");
-                case Gdk.Key.Page_Up: return _("Page Up");
-                case Gdk.Key.Page_Down: return _("Page Down");
-                case Gdk.Key.Home: return _("Home");
-                case Gdk.Key.End: return _("End");
+                case Sit.Key.Left: return _("Left");
+                case Sit.Key.Right: return _("Right");
+                case Sit.Key.Up: return _("Up");
+                case Sit.Key.Down: return _("Down");
+                case Sit.Key.Return: case Sit.Key.KP_Enter: return _("Enter");
+                case Sit.Key.space: return _("Space");
+                case Sit.Key.Tab: case Sit.Key.ISO_Left_Tab: return _("Tab");
+                case Sit.Key.Escape: return _("Esc");
+                case Sit.Key.BackSpace: return _("Backspace");
+                case Sit.Key.Delete: return _("Delete");
+                case Sit.Key.Print: return _("Print Screen");
+                case Sit.Key.Page_Up: return _("Page Up");
+                case Sit.Key.Page_Down: return _("Page Down");
+                case Sit.Key.Home: return _("Home");
+                case Sit.Key.End: return _("End");
                 default: break;
             }
-            unichar c = Gdk.keyval_to_unicode(key);
+            unichar c = Sit.keyval_to_unicode(key);
             if (c != 0 && c.isgraph()) return c.toupper().to_string();
-            string? name = Gdk.keyval_name(key);
+            string? name = Sit.keyval_name(key);
             return name ?? "";
         }
 
         public static string[]? keys_for_accel(string accel) {
             if (accel == "") return null;
             uint key;
-            Gdk.ModifierType mods;
-            if (!Gtk.accelerator_parse(accel, out key, out mods) || key == 0) return null;
+            Sit.ModifierType mods;
+            if (!Sit.accelerator_parse(accel, out key, out mods) || key == 0) return null;
             if ((key & 0xFFFF0000) == 0x10080000) return null;
             string[] keys = {};
-            Gdk.ModifierType[] order = {
-                Gdk.ModifierType.SUPER_MASK, Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.ALT_MASK,
-                Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.META_MASK, Gdk.ModifierType.HYPER_MASK
+            Sit.ModifierType[] order = {
+                Sit.ModifierType.SUPER_MASK, Sit.ModifierType.CONTROL_MASK, Sit.ModifierType.ALT_MASK,
+                Sit.ModifierType.SHIFT_MASK, Sit.ModifierType.META_MASK, Sit.ModifierType.HYPER_MASK
             };
             foreach (var mod in order) {
                 if ((mods & mod) != 0) keys += modifier_label(mod);

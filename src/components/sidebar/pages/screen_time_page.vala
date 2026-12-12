@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -34,7 +34,7 @@ namespace Singularity.SidebarPages {
             css_installed = true;
             var provider = new CssProvider();
             provider.load_from_string(".screen-time-hero { font-size: 2em; font-weight: 700; } .screen-time-meter trough, .screen-time-meter block { min-height: 6px; border-radius: 3px; } .screen-time-meter block.filled { background-color: @accent_bg_color; } .screen-time-meter block.empty { background-color: alpha(currentColor, 0.1); }");
-            StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, STYLE_PROVIDER_PRIORITY_APPLICATION);
+            StyleContext.add_provider_for_display(Sit.Display.get_default(), provider, STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
         public void set_week(int64[] week, string[] day_names, int selected_index) {
@@ -70,7 +70,7 @@ namespace Singularity.SidebarPages {
 
         private void draw(DrawingArea area, Cairo.Context cr, int width, int height) {
             var fg = get_color();
-            var accent = Gdk.RGBA();
+            var accent = Sit.RGBA();
             if (!accent.parse(Singularity.Style.StyleManager.get_default().accent_hex)) accent = fg;
             int64 max = 3600;
             foreach (int64 v in values) max = int64.max(max, v);
@@ -241,7 +241,7 @@ namespace Singularity.SidebarPages {
             int64 max = 1;
             foreach (var app in folded) max = int64.max(max, app.seconds);
             if (folded.size == 0) {
-                var empty = new ActionRow(_("No App Use Recorded"), _("Time spent in apps appears here."), "preferences-system-time-symbolic");
+                var empty = new ActionRow(_("No App Use Recorded"), "", "preferences-system-time-symbolic");
                 apps_group.add_row(empty);
                 app_rows.add(empty);
                 return;
@@ -295,9 +295,9 @@ namespace Singularity.SidebarPages {
             col.append(top);
             var meter = new LevelBar.for_interval(0, 1);
             meter.value = (double) usage.seconds / max;
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_LOW);
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_HIGH);
-            meter.remove_offset_value(Gtk.LEVEL_BAR_OFFSET_FULL);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_LOW);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_HIGH);
+            meter.remove_offset_value(Sit.LEVEL_BAR_OFFSET_FULL);
             meter.add_css_class("screen-time-meter");
             meter.hexpand = true;
             col.append(meter);
@@ -319,7 +319,7 @@ namespace Singularity.SidebarPages {
                 var status = new StatusPage();
                 status.icon_name = "singularity-screen-time";
                 status.title = _("Screen Time Not Available");
-                status.description = _("The screen time of this account is kept in its own folder, which this account cannot read.");
+                status.description = _("This account cannot read its screen time folder.");
                 add_widget(status);
                 return;
             }

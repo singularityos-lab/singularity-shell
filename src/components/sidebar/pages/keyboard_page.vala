@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Singularity.Widgets;
 
@@ -47,7 +47,7 @@ namespace Singularity {
             manager = SystemMonitor.get_default().shortcuts;
 
             shortcut_search = new Singularity.Widgets.SearchEntry();
-            shortcut_search.placeholder_text = _("Search shortcuts...");
+            shortcut_search.placeholder_text = _("Search shortcuts…");
             shortcut_search.margin_top = 4;
             shortcut_search.margin_bottom = 4;
             shortcut_search.margin_start = 12;
@@ -62,7 +62,7 @@ namespace Singularity {
             manager.custom_keybindings_changed.connect(() => rebuild_shortcuts());
 
             input_group = new PreferencesGroup(_("Input Sources"),
-                _("Choose the keyboard layouts available in the desktop"));
+                "");
             add_group(input_group);
             refresh_input_sources(view);
 
@@ -71,42 +71,42 @@ namespace Singularity {
             languages_group.add_row(Singularity.SidebarPages.InputMethodsPage.entry_row(view));
             languages_group.add_row(Singularity.SidebarPages.DictationPage.entry_row(view));
             var all_apps_row = new SwitchRow(_("Check Spelling in All Apps"),
-                _("Suggest corrections near the cursor in other apps too. Press Tab to take one. Words are not underlined there."),
+                _("Corrections near the cursor in other apps, Tab accepts. No underlines there."),
                 settings.get_boolean("spell-check-all-apps"));
             settings.bind("spell-check-all-apps", all_apps_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             languages_group.add_row(all_apps_row);
             add_group(languages_group);
             var typing_group = new PreferencesGroup(_("Typing"));
             var spell_row = new SwitchRow(_("Check Spelling"),
-                _("Underline misspelled words and suggest corrections"),
+                "",
                 settings.get_boolean("spell-check-enabled"));
             settings.bind("spell-check-enabled", spell_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             typing_group.add_row(spell_row);
             var autocorrect_row = new SwitchRow(_("Correct Spelling Automatically"),
-                _("Fix misspelled words on Space, press Backspace to undo"),
+                _("Fixes words on Space, Backspace undoes"),
                 settings.get_boolean("spell-autocorrect"));
             settings.bind("spell-autocorrect", autocorrect_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             typing_group.add_row(autocorrect_row);
             var suggestions_row = new SwitchRow(_("Show Suggestions"),
-                _("Offer corrections under the word or above the screen keyboard"),
+                _("Under the word or above the screen keyboard"),
                 settings.get_boolean("spell-suggestions"));
             settings.bind("spell-suggestions", suggestions_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             typing_group.add_row(suggestions_row);
             if (settings.settings_schema.has_key("keyboard-haptic-feedback") && Singularity.Haptics.get_default().available) {
                 var haptic_row = new SwitchRow(_("Vibrate on Key Press"),
-                    _("A short vibration on every key of the screen keyboard"),
+                    "",
                     settings.get_boolean("keyboard-haptic-feedback"));
                 settings.bind("keyboard-haptic-feedback", haptic_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 typing_group.add_row(haptic_row);
             }
             var accents_row = new SwitchRow(_("Hold Keys for Accents"),
-                _("Hold a letter to pick an accented variant instead of repeating it"),
+                _("Hold a letter for accented variants"),
                 settings.get_boolean("press-hold-accents"));
             settings.bind("press-hold-accents", accents_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             typing_group.add_row(accents_row);
             if (settings.settings_schema.has_key("shortcut-cheatsheet-hold")) {
                 var cheatsheet_row = new SwitchRow(_("Hold Super for Shortcuts"),
-                    _("Hold the Super key to see the shortcuts of the desktop and of the focused app"),
+                    _("Hold Super to see desktop and app shortcuts"),
                     settings.get_boolean("shortcut-cheatsheet-hold"));
                 settings.bind("shortcut-cheatsheet-hold", cheatsheet_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 typing_group.add_row(cheatsheet_row);
@@ -116,7 +116,7 @@ namespace Singularity {
 
             var pointer_group = new PreferencesGroup(_("Mouse & Touchpad"));
             var accel_row = new SwitchRow(_("Mouse Acceleration"),
-                _("Turn off for a flat 1:1 pointer profile"),
+                _("Off gives a flat 1:1 pointer profile"),
                 settings.get_boolean("mouse-acceleration"));
             settings.bind("mouse-acceleration", accel_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             pointer_group.add_row(accel_row);
@@ -126,70 +126,70 @@ namespace Singularity {
             }
             if (settings.settings_schema.has_key("touchpad-tap-to-click")) {
                 var tap_row = new SwitchRow(_("Tap to Click"),
-                    _("Tap the touchpad lightly instead of pressing to click"),
+                    "",
                     settings.get_boolean("touchpad-tap-to-click"));
                 settings.bind("touchpad-tap-to-click", tap_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 pointer_group.add_row(tap_row);
             }
             if (settings.settings_schema.has_key("touchpad-disable-while-typing")) {
                 var typing_row = new SwitchRow(_("Ignore Touchpad While Typing"),
-                    _("A palm resting on the touchpad does not move the pointer while you type"),
+                    "",
                     settings.get_boolean("touchpad-disable-while-typing"));
                 settings.bind("touchpad-disable-while-typing", typing_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 pointer_group.add_row(typing_row);
             }
             if (settings.settings_schema.has_key("touchpad-off-with-mouse")) {
                 var mouse_row = new SwitchRow(_("Turn Off Touchpad With a Mouse"),
-                    _("Use only the mouse while one is connected"),
+                    "",
                     settings.get_boolean("touchpad-off-with-mouse"));
                 settings.bind("touchpad-off-with-mouse", mouse_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 pointer_group.add_row(mouse_row);
             }
 
             var two_finger_row = new SwitchRow(_("Two-Finger Scrolling"),
-                _("Scroll with two fingers anywhere on the touchpad"),
+                "",
                 settings.get_boolean("touchpad-two-finger-scroll"));
             settings.bind("touchpad-two-finger-scroll", two_finger_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             pointer_group.add_row(two_finger_row);
 
             var natural_row = new SwitchRow(_("Natural Scrolling"),
-                _("Reverse the two-finger scroll direction"),
+                _("Content follows the fingers"),
                 settings.get_boolean("natural-scrolling"));
             settings.bind("natural-scrolling", natural_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             settings.bind("touchpad-two-finger-scroll", natural_row, "visible", SettingsBindFlags.GET);
             pointer_group.add_row(natural_row);
 
             var edge_row = new SwitchRow(_("Edge Scrolling"),
-                _("Scroll with one finger along the right or bottom edge"),
+                _("One finger along the right or bottom edge"),
                 settings.get_boolean("touchpad-edge-scroll"));
             settings.bind("touchpad-edge-scroll", edge_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             pointer_group.add_row(edge_row);
 
             var edge_natural_row = new SwitchRow(_("Natural Edge Scrolling"),
-                _("Reverse the edge scroll direction"),
+                _("Content follows the finger"),
                 settings.get_boolean("touchpad-edge-natural-scroll"));
             settings.bind("touchpad-edge-natural-scroll", edge_natural_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             settings.bind("touchpad-edge-scroll", edge_natural_row, "visible", SettingsBindFlags.GET);
             pointer_group.add_row(edge_natural_row);
 
             var circular_row = new SwitchRow(_("Circular Scrolling"),
-                _("Start on an edge, then keep scrolling by moving in a circle"),
+                _("Start on an edge, continue in a circle"),
                 settings.get_boolean("touchpad-circular-scroll"));
             settings.bind("touchpad-circular-scroll", circular_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             settings.bind("touchpad-edge-scroll", circular_row, "visible", SettingsBindFlags.GET);
             pointer_group.add_row(circular_row);
 
             pointer_group.add_row(scroll_speed_row(settings, "touchpad-scroll-speed",
-                _("Touchpad Scroll Speed"), _("How far content moves as your fingers scroll")));
+                _("Touchpad Scroll Speed"), ""));
             pointer_group.add_row(scroll_speed_row(settings, "mouse-scroll-speed",
-                _("Mouse Scroll Speed"), _("How far content moves for each wheel step")));
+                _("Mouse Scroll Speed"), ""));
             pointer_group.add_row(Singularity.SidebarPages.PulsePage.entry_row(view));
             add_group(pointer_group);
 
             var gesture_group = new PreferencesGroup(_("Touchpad Gestures"),
-                _("Swipe left or right to change workspace, down for the workspace overview and up for the launcher."));
+                _("Left or right switches workspace, down opens the overview, up opens the launcher."));
             var gestures_row = new SwitchRow(_("Gestures"),
-                _("Turn off to leave every multi-finger swipe to applications"),
+                _("Off leaves multi-finger swipes to apps"),
                 settings.get_boolean("gestures-enabled"));
             settings.bind("gestures-enabled", gestures_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             gesture_group.add_row(gestures_row);
@@ -206,19 +206,19 @@ namespace Singularity {
             gesture_group.add_row(direction_row);
 
             var two_d_row = new SwitchRow(_("Change Direction Mid-Swipe"),
-                _("Switch workspace and open the overview, or move between workspaces in the overview, in one swipe"),
+                _("One swipe can switch workspace and open the overview"),
                 settings.get_boolean("gesture-two-dimensional"));
             settings.bind("gesture-two-dimensional", two_d_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             settings.bind("gestures-enabled", two_d_row, "visible", SettingsBindFlags.GET);
             gesture_group.add_row(two_d_row);
 
             var sensitivity_row = scale_row(settings, "gesture-sensitivity", _("Sensitivity"),
-                _("Higher values need a shorter swipe for each step"), 50, 200, 100);
+                _("Higher values need shorter swipes"), 50, 200, 100);
             settings.bind("gestures-enabled", sensitivity_row, "visible", SettingsBindFlags.GET);
             gesture_group.add_row(sensitivity_row);
 
             var threshold_row = scale_row(settings, "gesture-threshold", _("Direction Delay"),
-                _("How far the fingers move before a gesture picks its first direction"), 8, 32, 1);
+                _("Finger travel before a gesture locks its direction"), 8, 32, 1);
             settings.bind("gestures-enabled", threshold_row, "visible", SettingsBindFlags.GET);
             gesture_group.add_row(threshold_row);
             add_group(gesture_group);
@@ -315,9 +315,9 @@ namespace Singularity {
             }
 
             add_fixed_shortcut(windows, _("Switch to Next Window"),
-                _("Cycle forward through open windows"), "<Alt>Tab", "focus-windows-symbolic");
+                "", "<Alt>Tab", "focus-windows-symbolic");
             add_fixed_shortcut(windows, _("Switch to Previous Window"),
-                _("Cycle backward through open windows"), "<Shift><Alt>Tab", "focus-windows-symbolic");
+                "", "<Shift><Alt>Tab", "focus-windows-symbolic");
             add_fixed_shortcut(windows, _("Close Window"),
                 _("Close the focused window"), "<Alt>F4", "window-close-symbolic");
 
@@ -332,19 +332,19 @@ namespace Singularity {
                     "<Control><Alt><Shift>%d".printf(i), "go-jump-symbolic");
             }
 
-            var custom = add_section(_("Custom"), _("Your own shortcuts for commands and app actions"));
+            var custom = add_section(_("Custom"), "");
             foreach (var keybinding in manager.custom_keybindings)
                 add_custom_shortcut(custom, keybinding);
             var add_row = new ActionRow(_("Add Shortcut"),
-                _("Run a command or an app action with a key combination"), "list-add-symbolic");
+                "", "list-add-symbolic");
             add_row.activated.connect(() => open_custom_editor(null));
             custom.group.add_row(add_row);
             custom.items.append(new ShortcutItem(add_row, "%s custom".printf(_("Add Shortcut")).down()));
 
             empty_group = new PreferencesGroup();
             empty_group.margin_top = 12;
-            empty_group.add_row(new ActionRow(_("No shortcuts found"),
-                _("Try a different search"), "system-search-symbolic"));
+            empty_group.add_row(new ActionRow(_("No Shortcuts Found"),
+                "", "system-search-symbolic"));
             shortcuts_box.append(empty_group);
             filter_shortcuts();
         }
@@ -595,7 +595,7 @@ namespace Singularity {
 
         private void show_capture_dialog(string name, string icon_name, string accelerator,
                                          owned AcceleratorChosen chosen) {
-            var app = (Gtk.Application) GLib.Application.get_default();
+            var app = (Sit.Application) GLib.Application.get_default();
             var dialog = new Singularity.Shell.ShellDialog(app);
             var content = new Box(Orientation.VERTICAL, 16);
             content.margin_top = 32;
@@ -645,20 +645,20 @@ namespace Singularity {
             var controller = new EventControllerKey();
             controller.propagation_phase = PropagationPhase.CAPTURE;
             controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     dialog.close_dialog();
                     return true;
                 }
                 switch (keyval) {
-                    case Gdk.Key.Control_L: case Gdk.Key.Control_R:
-                    case Gdk.Key.Shift_L: case Gdk.Key.Shift_R:
-                    case Gdk.Key.Alt_L: case Gdk.Key.Alt_R:
-                    case Gdk.Key.Super_L: case Gdk.Key.Super_R:
-                    case Gdk.Key.Meta_L: case Gdk.Key.Meta_R:
+                    case Sit.Key.Control_L: case Sit.Key.Control_R:
+                    case Sit.Key.Shift_L: case Sit.Key.Shift_R:
+                    case Sit.Key.Alt_L: case Sit.Key.Alt_R:
+                    case Sit.Key.Super_L: case Sit.Key.Super_R:
+                    case Sit.Key.Meta_L: case Sit.Key.Meta_R:
                         return true;
                 }
-                var modifiers = state & Gtk.accelerator_get_default_mod_mask();
-                string accel = Gtk.accelerator_name(keyval, modifiers);
+                var modifiers = state & Sit.accelerator_get_default_mod_mask();
+                string accel = Sit.accelerator_name(keyval, modifiers);
                 if (accel != "") {
                     chosen(accel);
                     dialog.close_dialog();
@@ -715,7 +715,7 @@ namespace Singularity {
             }
 
             var add_row = new ActionRow(_("Add Input Source"),
-                _("Add another keyboard layout"), "list-add-symbolic");
+                "", "list-add-symbolic");
             add_row.activated.connect(() => {
                 var page = new Singularity.SidebarPages.AddInputSourcePage(view);
                 page.source_selected.connect((id, name) => {

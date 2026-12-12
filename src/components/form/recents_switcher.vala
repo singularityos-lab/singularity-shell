@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -8,9 +8,9 @@ namespace Singularity {
 
         private int _width;
         private int _height;
-        private Gdk.Paintable? _paintable = null;
+        private Sit.Paintable? _paintable = null;
 
-        public Gdk.Paintable? paintable {
+        public Sit.Paintable? paintable {
             get { return _paintable; }
             set { _paintable = value; queue_draw(); }
         }
@@ -31,7 +31,7 @@ namespace Singularity {
             minimum_baseline = natural_baseline = -1;
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             if (_paintable == null) return;
             double iw = _paintable.get_intrinsic_width();
             double ih = _paintable.get_intrinsic_height();
@@ -42,7 +42,7 @@ namespace Singularity {
             double dw = iw * scale;
             double dh = ih * scale;
             var bounds = Graphene.Rect().init(0, 0, w, h);
-            var clip = Gsk.RoundedRect().init_from_rect(bounds, RADIUS);
+            var clip = Sit.RoundedRect().init_from_rect(bounds, RADIUS);
             snapshot.push_rounded_clip(clip);
             snapshot.save();
             snapshot.translate(Graphene.Point().init((float) ((w - dw) / 2.0), 0));
@@ -52,7 +52,7 @@ namespace Singularity {
         }
     }
 
-    public class RecentsSwitcher : Gtk.Window {
+    public class RecentsSwitcher : Sit.Window {
         private const double CLOSE_SWIPE = 120.0;
         private const double SWIPE_DECIDE = 4.0;
         private const double CARD_RATIO = 0.62;
@@ -68,18 +68,18 @@ namespace Singularity {
         private int _card_height = 460;
         private bool _closing = false;
         private Singularity.Animation.MotionBin? _swiping = null;
-        private Gdk.Monitor? _monitor = null;
+        private Sit.Monitor? _monitor = null;
 
         public signal void dismissed();
 
-        public RecentsSwitcher(Gtk.Application app) {
+        public RecentsSwitcher(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-recents");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("recents");
@@ -128,11 +128,11 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape || keyval == Gdk.Key.BackSpace) {
+                if (keyval == Sit.Key.Escape || keyval == Sit.Key.BackSpace) {
                     dismiss();
                     return true;
                 }
-                if (keyval == Gdk.Key.Up) {
+                if (keyval == Sit.Key.Up) {
                     var focus = get_focus();
                     var card = focus != null ? find_card(focus) : null;
                     if (card != null) {
@@ -145,7 +145,7 @@ namespace Singularity {
             ((Widget) this).add_controller(keys);
         }
 
-        public void open(Gdk.Monitor? monitor) {
+        public void open(Sit.Monitor? monitor) {
             _monitor = monitor;
             if (monitor != null) set_monitor(this, monitor);
             measure_cards();
@@ -175,9 +175,9 @@ namespace Singularity {
         }
 
         private void measure_cards() {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null || display.get_monitors().get_n_items() == 0) return;
-            var monitor = _monitor ?? display.get_monitors().get_item(0) as Gdk.Monitor;
+            var monitor = _monitor ?? display.get_monitors().get_item(0) as Sit.Monitor;
             var geo = monitor.geometry;
             bool tv = Singularity.FormFactor.at(monitor) == Singularity.FormFactorKind.TV;
             _card_width = tv ? TV_CARD_WIDTH : int.min(CARD_MAX_WIDTH, (int) (geo.width * CARD_RATIO));
@@ -188,7 +188,7 @@ namespace Singularity {
             Widget? w;
             while ((w = _cards.get_first_child()) != null) _cards.remove(w);
             int n = 0;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             bool filter = _monitor != null && display != null && display.get_monitors().get_n_items() > 1;
             foreach (var win in AppSystem.get_default().get_mru_windows()) {
                 if (filter && Singularity.wayland_get_window_monitor(win.handle) != _monitor) continue;
@@ -223,14 +223,14 @@ namespace Singularity {
             var motion = new Singularity.Animation.MotionBin(box);
             motion.focusable = true;
             motion.set_data<void*>("switcher-window", win.handle);
-            motion.update_property(Gtk.AccessibleProperty.LABEL, win.title, -1);
+            motion.update_property(Sit.AccessibleProperty.LABEL, win.title, -1);
 
             var click = new GestureClick();
             click.released.connect(() => open_window(motion));
             motion.add_controller(click);
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter || keyval == Gdk.Key.space) {
+                if (keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter || keyval == Sit.Key.space) {
                     open_window(motion);
                     return true;
                 }

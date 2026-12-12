@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -99,7 +99,7 @@ namespace Singularity {
                 unowned uint8[] buf = (uint8[])data;
                 buf.length = h * s;
                 try {
-                    var texture = new Gdk.MemoryTexture(w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(buf), s);
+                    var texture = new Sit.MemoryTexture(w, h, Sit.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(buf), s);
                     thumb_box.set_size_request((HEIGHT * w / h).clamp(MIN_WIDTH, MAX_WIDTH), HEIGHT);
                     preview_img.set_paintable(texture);
                     fallback_icon.visible = false;
@@ -133,7 +133,7 @@ namespace Singularity {
         private bool _list_mode = true;
         private uint _tap_check_id = 0;
 
-        public AppSwitcher(Gtk.Application app) {
+        public AppSwitcher(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -150,7 +150,7 @@ namespace Singularity {
                 rebuild_ui();
             });
 
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
 
             default_width = 800;
             default_height = 500;
@@ -165,12 +165,12 @@ namespace Singularity {
                 int oh = outer_box.get_allocated_height();
                 if (x < ox || x > ox + ow || y < oy || y > oy + oh) dismiss();
             });
-            ((Gtk.Widget)this).add_controller(click);
+            ((Sit.Widget)this).add_controller(click);
 
             var key_ctrl = new EventControllerKey();
             key_ctrl.key_pressed.connect(on_key_pressed);
             key_ctrl.key_released.connect(on_key_released);
-            ((Gtk.Widget)this).add_controller(key_ctrl);
+            ((Sit.Widget)this).add_controller(key_ctrl);
 
             outer_box = new Box(Orientation.VERTICAL, 0);
             outer_box.add_css_class("power-card");
@@ -213,27 +213,27 @@ namespace Singularity {
             hide();
         }
 
-        private bool on_key_pressed(uint keyval, uint keycode, Gdk.ModifierType state) {
+        private bool on_key_pressed(uint keyval, uint keycode, Sit.ModifierType state) {
             switch (keyval) {
-                case Gdk.Key.Tab:
-                case Gdk.Key.ISO_Left_Tab:
-                    if ((state & Gdk.ModifierType.SHIFT_MASK) != 0) cycle(-1);
+                case Sit.Key.Tab:
+                case Sit.Key.ISO_Left_Tab:
+                    if ((state & Sit.ModifierType.SHIFT_MASK) != 0) cycle(-1);
                     else cycle(1);
                     return true;
-                case Gdk.Key.Return:
-                case Gdk.Key.KP_Enter:
+                case Sit.Key.Return:
+                case Sit.Key.KP_Enter:
                     activate_selected();
                     return true;
-                case Gdk.Key.Escape:
+                case Sit.Key.Escape:
                     dismiss();
                     return true;
             }
             return false;
         }
 
-        private void on_key_released(uint keyval, uint keycode, Gdk.ModifierType state) {
-            if (keyval == Gdk.Key.Alt_L || keyval == Gdk.Key.Alt_R ||
-                keyval == Gdk.Key.Meta_L || keyval == Gdk.Key.Meta_R) {
+        private void on_key_released(uint keyval, uint keycode, Sit.ModifierType state) {
+            if (keyval == Sit.Key.Alt_L || keyval == Sit.Key.Alt_R ||
+                keyval == Sit.Key.Meta_L || keyval == Sit.Key.Meta_R) {
                 // Always activate on Alt release - the DBus round-trip overhead
                 // (~100-150 ms) means time-based thresholds cause premature dismissals.
                 activate_selected();
@@ -253,7 +253,7 @@ namespace Singularity {
                 if (!visible) return GLib.Source.REMOVE;
                 var seat = get_display().get_default_seat();
                 var kbd = seat != null ? seat.get_keyboard() : null;
-                if (kbd != null && (kbd.get_modifier_state() & Gdk.ModifierType.ALT_MASK) == 0)
+                if (kbd != null && (kbd.get_modifier_state() & Sit.ModifierType.ALT_MASK) == 0)
                     activate_selected();
                 return GLib.Source.REMOVE;
             });
@@ -379,7 +379,7 @@ namespace Singularity {
         // generic placeholder. Wayland toplevels do not expose their own icon.
         internal static void apply_window_icon(Image icon, AppSystem.Window win) {
             if (win.gicon != null) { icon.set_from_gicon(win.gicon); return; }
-            var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
             // Try themed names: the window icon_name, then the app_id and its
             // common variants. Only use a name the theme actually has, so we
             // do not set a bogus name (e.g. "Minecraft 26.1.2") that renders
@@ -423,8 +423,8 @@ namespace Singularity {
             }
         }
 
-        private void scroll_selected_into_view(Gtk.Widget item) {
-            Gtk.Widget content = _list_mode ? (Gtk.Widget) items_box : (Gtk.Widget) grid_box;
+        private void scroll_selected_into_view(Sit.Widget item) {
+            Sit.Widget content = _list_mode ? (Sit.Widget) items_box : (Sit.Widget) grid_box;
             Graphene.Rect bounds;
             if (!item.compute_bounds(content, out bounds)) return;
             int inset = GRID_INSET;
@@ -432,7 +432,7 @@ namespace Singularity {
             scroll_axis_into_view(scroll.vadjustment, (int) bounds.origin.y, (int) bounds.size.height + 2 * inset);
         }
 
-        private void scroll_axis_into_view(Gtk.Adjustment adj, int item_start, int item_size) {
+        private void scroll_axis_into_view(Sit.Adjustment adj, int item_start, int item_size) {
             int item_end = item_start + item_size;
             int viewport_size = (int)adj.page_size;
             if (item_start < (int)adj.value) {
@@ -492,7 +492,7 @@ namespace Singularity {
         }
 
         private void anchor_to_focused_monitor() {
-            Gdk.Monitor? target_mon = null;
+            Sit.Monitor? target_mon = null;
             var focused = AppSystem.get_default().get_focused_window_handle();
             if (focused != null) {
                 target_mon = Singularity.wayland_get_window_monitor(focused);
@@ -501,7 +501,7 @@ namespace Singularity {
                 target_mon = Singularity.Panel.find_primary_monitor();
             }
             if (target_mon != null) {
-                GtkLayerShell.set_monitor(this, target_mon);
+                Sit.LayerShell.set_monitor(this, target_mon);
                 var geom = target_mon.get_geometry();
                 int max_w = int.max(320, (int)(geom.width * 0.70));
                 int max_h = int.max(180, (int)(geom.height * 0.60));

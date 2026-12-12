@@ -1,19 +1,19 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public delegate Gtk.ListBoxRow SearchRowFactory(SearchResult result);
+    public delegate Sit.ListBoxRow SearchRowFactory(SearchResult result);
 
     public class SearchRowCache : GLib.Object {
-        private HashTable<SearchResult, Gtk.ListBoxRow> rows =
-            new HashTable<SearchResult, Gtk.ListBoxRow>(direct_hash, direct_equal);
+        private HashTable<SearchResult, Sit.ListBoxRow> rows =
+            new HashTable<SearchResult, Sit.ListBoxRow>(direct_hash, direct_equal);
         private SearchRowFactory factory;
 
         public SearchRowCache(owned SearchRowFactory factory) {
             this.factory = (owned) factory;
         }
 
-        public void apply(Gtk.ListBox list, List<SearchResult> results) {
+        public void apply(Sit.ListBox list, List<SearchResult> results) {
             var wanted = new HashTable<SearchResult, bool>(direct_hash, direct_equal);
             int index = 0;
             foreach (var result in results) {
@@ -41,7 +41,7 @@ namespace Singularity {
             foreach (var result in gone.data) rows.remove(result);
         }
 
-        public void clear(Gtk.ListBox list) {
+        public void clear(Sit.ListBox list) {
             var child = list.get_first_child();
             while (child != null) {
                 list.remove(child);

@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class PhoneHome : Gtk.Window {
+    public class PhoneHome : Sit.Window {
         private const int COLUMNS = 4;
         private const int WIDE_SLOT = 150;
         private const int WIDE_MIN_COLUMNS = 6;
@@ -22,7 +22,7 @@ namespace Singularity {
         private const double HUB_COMMIT = 0.3;
         private const double HUB_FLING = 900.0;
 
-        private unowned Gdk.Monitor _monitor;
+        private unowned Sit.Monitor _monitor;
         private AppLauncherGrid _grid;
         private DockMotionHints _motion_hints;
         private ScrolledWindow _pager;
@@ -47,20 +47,20 @@ namespace Singularity {
         private bool _hub_drag = false;
         private bool _hub_closing_drag = false;
         private double _hub_origin = 0;
-        private Gtk.GestureSwipe? _hub_velocity = null;
+        private Sit.GestureSwipe? _hub_velocity = null;
 
         public bool editing { get { return _editing; } }
 
-        public PhoneHome(Gtk.Application app, Gdk.Monitor monitor, bool wide = false) {
+        public PhoneHome(Sit.Application app, Sit.Monitor monitor, bool wide = false) {
             Object(application: app);
             _monitor = monitor;
             _wide = wide;
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-phone-home");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("phone-home");
@@ -90,7 +90,7 @@ namespace Singularity {
             var viewport = _pager.child as Viewport;
             if (viewport != null) viewport.scroll_to_focus = false;
             _pager.add_css_class("phone-home-pages");
-            var page_drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var page_drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             page_drop.drop.connect((val, x, y) => {
                 string? dragged = val.get_string();
                 if (dragged == null || !_editing) return false;
@@ -165,7 +165,7 @@ namespace Singularity {
 
         public signal void wallpaper_requested();
 
-        public Gdk.Monitor monitor { get { return _monitor; } }
+        public Sit.Monitor monitor { get { return _monitor; } }
 
         public bool hub_open { get { return _hub_open; } }
 
@@ -183,7 +183,7 @@ namespace Singularity {
 
         private void apply_dock_inset() {
             int dock = int.max(0, AppSystem.get_default().shell_dock_height);
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, -dock);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, -dock);
             _stage.margin_bottom = dock;
             _bar.margin_bottom = 12 + dock;
         }
@@ -408,7 +408,7 @@ namespace Singularity {
             });
             wheel.scroll.connect((dx, dy) => {
                 double delta = Math.fabs(dx) >= Math.fabs(dy) ? dx : dy;
-                if (wheel.get_unit() == Gdk.ScrollUnit.WHEEL) {
+                if (wheel.get_unit() == Sit.ScrollUnit.WHEEL) {
                     if (delta != 0) go_to_page(_page + (delta > 0 ? 1 : -1));
                     return true;
                 }
@@ -418,7 +418,7 @@ namespace Singularity {
                 return true;
             });
             wheel.scroll_end.connect(() => {
-                if (wheel.get_unit() == Gdk.ScrollUnit.WHEEL) return;
+                if (wheel.get_unit() == Sit.ScrollUnit.WHEEL) return;
                 settle_from(_wheel_dx);
                 _wheel_dx = 0;
             });
@@ -437,7 +437,7 @@ namespace Singularity {
             root.add_controller(hold);
 
             var context = new GestureClick();
-            context.button = Gdk.BUTTON_SECONDARY;
+            context.button = Sit.BUTTON_SECONDARY;
             context.pressed.connect((n, x, y) => {
                 if (_hub_open || _editing || over_item(root, x, y)) return;
                 show_home_menu(root, x, y);
@@ -471,7 +471,7 @@ namespace Singularity {
 
         private void show_home_menu(Widget parent, double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(parent);
-            menu.set_pointing_to(Gdk.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 });
+            menu.set_pointing_to(Sit.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 });
             menu.add_item(_("Edit Home Screen"), "document-edit-symbolic", () => enter_edit());
             menu.popup();
         }

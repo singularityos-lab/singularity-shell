@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -178,7 +178,7 @@ namespace Singularity {
             "💰 money bag"
         };
 
-        public EmojiPicker(Gtk.Application app) {
+        public EmojiPicker(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -194,7 +194,7 @@ namespace Singularity {
             var esc = new EventControllerKey();
             esc.set_propagation_phase(PropagationPhase.CAPTURE);
             esc.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     close_dialog();
                     return true;
                 }
@@ -263,7 +263,7 @@ namespace Singularity {
             scroller.margin_end = 8;
             content_box.append(scroller);
 
-            hint = new Label(_("Enter or click to copy, then paste with Ctrl+V. Esc to close."));
+            hint = new Label(_("Enter or click copies, Esc closes"));
             hint.add_css_class("dim-label");
             hint.add_css_class("emoji-hint");
             hint.halign = Align.CENTER;
@@ -310,7 +310,7 @@ namespace Singularity {
             string? emoji = child.get_data<string>("emoji");
             if (emoji == null) return;
             // Also copy to the clipboard as a fallback (Ctrl+V).
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) display.get_clipboard().set_text(emoji);
             close_dialog();
             // Type it into whatever regains focus once the picker closes, via

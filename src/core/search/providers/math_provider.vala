@@ -1,5 +1,5 @@
 using GLib;
-using Gdk;
+using Sit;
 
 namespace Singularity {
 

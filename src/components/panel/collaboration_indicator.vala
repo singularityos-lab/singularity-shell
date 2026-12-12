@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class CollaborationIndicator : Gtk.Button {
+    public class CollaborationIndicator : Sit.Button {
         private Singularity.Collab.Client client;
         private ulong sessions_id = 0;
 

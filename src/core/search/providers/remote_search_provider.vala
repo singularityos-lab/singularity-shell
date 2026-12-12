@@ -109,8 +109,8 @@ namespace Singularity {
                 if (image == null) continue;
                 var file = image.has_prefix("/") ? File.new_for_path(image) : File.new_for_uri(image);
                 try {
-                    var texture = yield Singularity.Async.run<Gdk.Texture>((c) => {
-                        return Gdk.Texture.from_file(file);
+                    var texture = yield Singularity.Async.run<Sit.Texture>((c) => {
+                        return Sit.Texture.from_file(file);
                     }, Singularity.Async.Qos.USER, cancellable);
                     var preview = SearchResultPreview.for_paintable(texture);
                     preview.large = result.get_data<bool>("preview-large");
@@ -284,18 +284,18 @@ namespace Singularity {
 
     public class SearchClipboard : Object {
         public static void copy(string text, bool sensitive, uint clear_after) {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             var clipboard = display.get_clipboard();
-            Gdk.ContentProvider provider;
+            Sit.ContentProvider provider;
             if (sensitive) {
-                provider = new Gdk.ContentProvider.union({
-                    new Gdk.ContentProvider.for_value(text),
-                    new Gdk.ContentProvider.for_bytes("x-kde-passwordManagerHint",
+                provider = new Sit.ContentProvider.union({
+                    new Sit.ContentProvider.for_value(text),
+                    new Sit.ContentProvider.for_bytes("x-kde-passwordManagerHint",
                         new Bytes("secret".data))
                 });
             } else {
-                provider = new Gdk.ContentProvider.for_value(text);
+                provider = new Sit.ContentProvider.for_value(text);
             }
             clipboard.set_content(provider);
             if (clear_after == 0) return;

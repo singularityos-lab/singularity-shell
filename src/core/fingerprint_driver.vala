@@ -57,11 +57,11 @@ namespace Singularity {
         private async void run(string method) throws Error {
             try {
                 yield SystemService.call(SERVICE, SERVICE_PATH, method, new Variant("(s)", id),
-                    _("The driver installer is not available"));
+                    _("The driver installer is unavailable"));
             } catch (IOError.PERMISSION_DENIED e) {
                 throw new IOError.CANCELLED(e.message);
             } catch (IOError.FAILED e) {
-                throw new IOError.FAILED(e.message != "" ? e.message : method == "Install" ? _("The driver could not be installed") : _("The driver could not be removed"));
+                throw new IOError.FAILED(e.message != "" ? e.message : method == "Install" ? _("Couldn't install the driver") : _("Couldn't remove the driver"));
             }
             installed = method == "Install";
         }

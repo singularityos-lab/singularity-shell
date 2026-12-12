@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -70,9 +70,9 @@ namespace Singularity {
 
         public static Widget detail(owned FocusTileAction open_settings) {
             var box = new Box(Orientation.VERTICAL, 0);
-            var modes_group = new PreferencesGroup(_("Focus"), _("Only the people and apps you allow can reach you."));
+            var modes_group = new PreferencesGroup(_("Focus"), _("Only allowed people and apps reach you."));
             var durations = new PreferencesGroup(_("Duration"));
-            var profiles_group = new PreferencesGroup(_("Profiles"), _("A profile changes the settings you chose for it."));
+            var profiles_group = new PreferencesGroup(_("Profiles"), "");
             box.append(modes_group);
             box.append(durations);
             box.append(profiles_group);

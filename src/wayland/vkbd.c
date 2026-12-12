@@ -18,8 +18,8 @@
 
 #include <wayland-client.h>
 #include <glib.h>
-#include <gdk/gdk.h>
-#include <gdk/wayland/gdkwayland.h>
+#include <sit/display.h>
+#include <sit/display/wayland/sitwayland.h>
 
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "vkbd.h"
@@ -147,9 +147,9 @@ static LayoutKey *layout_key(gunichar cp) {
 
 static gboolean ensure_vkbd(void) {
     if (vkbd != NULL) return TRUE;
-    GdkDisplay *gdk = gdk_display_get_default();
-    if (gdk == NULL || !GDK_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    wl_disp = gdk_wayland_display_get_wl_display(gdk);
+    SitDisplay *gdk = sit_display_get_default();
+    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
+    wl_disp = sit_wayland_display_get_wl_display(gdk);
     if (wl_disp == NULL) return FALSE;
     if (vk_manager == NULL) {
         struct wl_registry *reg = wl_display_get_registry(wl_disp);
@@ -160,9 +160,9 @@ static gboolean ensure_vkbd(void) {
         g_warning("vkbd: compositor has no virtual keyboard manager");
         return FALSE;
     }
-    GdkSeat *gseat = gdk_display_get_default_seat(gdk);
+    SitSeat *gseat = sit_display_get_default_seat(gdk);
     if (gseat == NULL) return FALSE;
-    struct wl_seat *seat = gdk_wayland_seat_get_wl_seat(gseat);
+    struct wl_seat *seat = sit_wayland_seat_get_wl_seat(gseat);
     if (seat == NULL) return FALSE;
     vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_manager, seat);
     return vkbd != NULL;

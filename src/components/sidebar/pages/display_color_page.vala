@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -44,12 +44,12 @@ namespace Singularity.SidebarPages {
             profile_status_row.visible = false;
             profile_group.add_row(profile_status_row);
 
-            import_row = new ActionRow(_("Import Profile"), _("Add an ICC profile from a file"), "document-open-symbolic");
+            import_row = new ActionRow(_("Import Profile"), _("ICC profile file"), "document-open-symbolic");
             import_row.activatable = true;
             import_row.activated.connect(on_import);
             profile_group.add_row(import_row);
 
-            calibrate_row = new ActionRow(_("Calibrate"), _("Measure this display with a colorimeter"), "applications-graphics-symbolic");
+            calibrate_row = new ActionRow(_("Calibrate"), _("Requires a colorimeter"), "applications-graphics-symbolic");
             calibrate_row.activatable = true;
             calibrate_row.visible = profiles.calibrate_command != null;
             calibrate_row.activated.connect(on_calibrate);
@@ -164,10 +164,10 @@ namespace Singularity.SidebarPages {
                 profile_status_row.subtitle = _("Profiles are not applied to the screen while HDR is on");
             } else if (!color.compositor_reports || info == null || !info.icc_supported) {
                 profile_status_row.subtitle = shared
-                    ? _("The graphics driver cannot apply profiles to the screen, apps that manage color still use it")
+                    ? _("The graphics driver cannot apply profiles to the screen. Color-managed apps still use it.")
                     : _("The graphics driver cannot apply profiles to the screen");
             } else if (info.icc_error != "") {
-                profile_status_row.subtitle = _("The profile could not be applied to the screen");
+                profile_status_row.subtitle = _("Couldn't apply the profile to the screen");
             } else {
                 profile_status_row.visible = false;
             }
@@ -181,8 +181,8 @@ namespace Singularity.SidebarPages {
             hdr_row.active = supported && color.hdr_enabled(key);
             if (supported) {
                 hdr_row.subtitle = info.hdr_active
-                    ? _("On, highlights and wide colors are shown as the display allows")
-                    : _("Brighter highlights and wider colors for HDR videos and games");
+                    ? _("On")
+                    : _("Brighter highlights and wider colors in HDR videos and games");
             } else {
                 hdr_row.subtitle = DisplayColor.hdr_reason_text(info, color.compositor_reports);
             }
@@ -190,22 +190,22 @@ namespace Singularity.SidebarPages {
             bool sdr_ok = info != null && info.sdr_brightness_supported;
             sdr_row.sensitive = sdr_ok;
             sdr_row.subtitle = sdr_ok
-                ? _("How bright regular apps look while HDR is on")
-                : _("The compositor cannot change this yet, regular apps use 203 nits");
+                ? _("Brightness of non-HDR apps")
+                : _("Fixed at 203 nits by the compositor");
             sdr_scale.set_value(color.sdr_brightness(key));
             syncing = false;
         }
 
         private void on_import() {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Import Color Profile");
-            var filter = new Gtk.FileFilter();
+            var filter = new Sit.FileFilter();
             filter.name = _("Color Profiles");
             filter.add_pattern("*.icc");
             filter.add_pattern("*.icm");
             filter.add_pattern("*.ICC");
             filter.add_pattern("*.ICM");
-            var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+            var filters = new GLib.ListStore(typeof(Sit.FileFilter));
             filters.append(filter);
             dialog.filters = filters;
             dialog.default_filter = filter;

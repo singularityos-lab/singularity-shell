@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -6,13 +6,13 @@ namespace Singularity.SidebarPages {
     public delegate void ParentalUpdate();
 
     public class ParentalAppsPage : ParentalSubpage {
-        private Gtk.SearchEntry search;
+        private Sit.SearchEntry search;
         private PreferencesGroup group;
         private Gee.ArrayList<ActionRow> rows = new Gee.ArrayList<ActionRow>();
 
         public ParentalAppsPage(SettingsView view, string back_name, ParentalSession session) {
             base(view, _("Apps"), back_name, session);
-            search = new Gtk.SearchEntry();
+            search = new Sit.SearchEntry();
             search.placeholder_text = _("Search apps");
             search.margin_top = 12;
             search.margin_start = 12;
@@ -21,7 +21,7 @@ namespace Singularity.SidebarPages {
             add_widget(search);
 
             group = new PreferencesGroup(_("Allowed Apps"),
-                _("Blocked apps are hidden from %s and cannot be started from the desktop.").printf(session.display_name));
+                _("Hidden from %s and blocked from starting.").printf(session.display_name));
             add_group(group);
 
             var apps = new Gee.ArrayList<AppInfo>();
@@ -63,13 +63,13 @@ namespace Singularity.SidebarPages {
             var policy = session.policy;
 
             var limit_group = new PreferencesGroup(_("Daily Limit"),
-                _("The screen locks when the time is used up. Time counts only while an app is in use."));
+                _("The screen locks when time runs out. Only time in apps counts."));
             var limit_row = new SwitchRow(_("Limit Screen Time"), null, policy.daily_limit_minutes > 0);
             limit_group.add_row(limit_row);
             var minutes_row = new SpinRow(_("Minutes a Day"), null, 15, 720, 15,
                 policy.daily_limit_minutes > 0 ? policy.daily_limit_minutes : 120);
             limit_group.add_row(minutes_row);
-            var warn_row = new SpinRow(_("Warn Before"), _("Minutes before the screen locks"), 1, 30, 1, policy.warning_minutes);
+            var warn_row = new SpinRow(_("Warn Before"), "", 1, 30, 1, policy.warning_minutes);
             limit_group.add_row(warn_row);
             add_group(limit_group);
 
@@ -94,7 +94,7 @@ namespace Singularity.SidebarPages {
                 session.queue_save();
             });
 
-            var bed_group = new PreferencesGroup(_("Bedtime"), _("The screen stays locked during these hours."));
+            var bed_group = new PreferencesGroup(_("Bedtime"), "");
             var bed_row = new SwitchRow(_("Lock at Bedtime"), null, policy.bedtime_enabled);
             bed_group.add_row(bed_row);
             TimePicker from_picker;
@@ -155,10 +155,10 @@ namespace Singularity.SidebarPages {
             base(view, _("Websites"), back_name, session);
             var policy = session.policy;
             var filter_group = new PreferencesGroup(_("Filter"),
-                _("Applies to the Singularity browser. Other browsers need their own settings."));
-            var filter_row = new SwitchRow(_("Filter Websites"), _("Block the sites listed below"), policy.web_filter_enabled);
+                _("Applies to the Singularity browser only."));
+            var filter_row = new SwitchRow(_("Filter Websites"), "", policy.web_filter_enabled);
             filter_group.add_row(filter_row);
-            var allow_row = new SwitchRow(_("Only Allow Listed Sites"), _("Block every site that is not in the list"), policy.web_allow_listed_only);
+            var allow_row = new SwitchRow(_("Only Allow Listed Sites"), "", policy.web_allow_listed_only);
             filter_group.add_row(allow_row);
             add_group(filter_group);
 
@@ -180,13 +180,13 @@ namespace Singularity.SidebarPages {
             });
             allow_row.switch_btn.notify["active"].connect(() => {
                 session.policy.web_allow_listed_only = allow_row.active;
-                filter_row.subtitle = allow_row.active ? _("Open only the sites listed below") : _("Block the sites listed below");
+                filter_row.subtitle = allow_row.active ? "" : "";
                 rebuild();
                 session.queue_save();
             });
             allow_row.sensitive = policy.web_filter_enabled;
             sites_group.sensitive = policy.web_filter_enabled;
-            if (policy.web_allow_listed_only) filter_row.subtitle = _("Open only the sites listed below");
+            if (policy.web_allow_listed_only) filter_row.subtitle = "";
             rebuild();
         }
 

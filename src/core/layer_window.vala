@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -39,8 +39,8 @@ namespace Singularity {
      * so a destroyed surface keeps receiving signals and can be shown again.
      * Membership of the toplevel list is the one reliable marker.
      */
-    public bool window_was_destroyed (Gtk.Window window) {
-        var toplevels = Gtk.Window.get_toplevels ();
+    public bool window_was_destroyed (Sit.Window window) {
+        var toplevels = Sit.Window.get_toplevels ();
         for (uint i = 0; i < toplevels.get_n_items (); i++) {
             if (toplevels.get_item (i) == window) return false;
         }
@@ -77,13 +77,13 @@ namespace Singularity {
         }
     }
 
-    private void _collect_tree (Gtk.Widget widget, GenericArray<Gtk.Widget> widgets,
+    private void _collect_tree (Sit.Widget widget, GenericArray<Sit.Widget> widgets,
                                 GenericArray<Object> controllers) {
         var list = widget.observe_controllers ();
         for (uint i = 0; i < list.get_n_items (); i++) controllers.add (list.get_item (i));
         // A scrolled window keeps pointers to its own scrollbars and reads
         // them when it is disposed, so only its content is ours to take apart.
-        var scrolled = widget as Gtk.ScrolledWindow;
+        var scrolled = widget as Sit.ScrolledWindow;
         if (scrolled != null) {
             if (scrolled.child != null) {
                 widgets.add (scrolled.child);
@@ -110,15 +110,15 @@ namespace Singularity {
      * attached is detached first: GTK requires a widget to have no parent by
      * the time it is disposed.
      */
-    public void release_window_tree (Gtk.Window window) {
-        var widgets = new GenericArray<Gtk.Widget> ();
+    public void release_window_tree (Sit.Window window) {
+        var widgets = new GenericArray<Sit.Widget> ();
         var controllers = new GenericArray<Object> ();
         _collect_tree (window, widgets, controllers);
         window.dispose ();
         for (int i = 0; i < widgets.length; i++) {
             // A scrolled window cannot be disposed twice, and it is disposed
             // again when the last reference goes. Emptying it is enough here.
-            var scrolled = widgets[i] as Gtk.ScrolledWindow;
+            var scrolled = widgets[i] as Sit.ScrolledWindow;
             if (scrolled != null) {
                 scrolled.child = null;
                 continue;
@@ -129,8 +129,8 @@ namespace Singularity {
         for (int i = 0; i < controllers.length; i++) controllers[i].dispose ();
     }
 
-    public void close_layer_window (Gtk.Window window) {
-        ((Gtk.Widget) window).hide ();
-        ((Gtk.Widget) window).unrealize ();
+    public void close_layer_window (Sit.Window window) {
+        ((Sit.Widget) window).hide ();
+        ((Sit.Widget) window).unrealize ();
     }
 }

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -85,11 +85,6 @@ namespace Singularity {
             nothing.add_css_class("glance-title");
             nothing.xalign = 0;
             _empty.append(nothing);
-            var hint = new Label(_("Music, podcasts and radio show up here."));
-            hint.add_css_class("glance-subtitle");
-            hint.xalign = 0;
-            hint.wrap = true;
-            _empty.append(hint);
             append(_empty);
 
             if (!full) {
@@ -118,7 +113,7 @@ namespace Singularity {
             button.child = image;
             button.add_css_class("glance-round");
             button.tooltip_text = label;
-            button.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            button.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             button.clicked.connect(() => action());
             return button;
         }
@@ -143,10 +138,10 @@ namespace Singularity {
             _artwork.set_app(np.app_id);
             if (np.cover_serial != _cover_serial) {
                 _cover_serial = np.cover_serial;
-                Gdk.Texture? cover = null;
+                Sit.Texture? cover = null;
                 if (np.cover_path != "") {
                     try {
-                        cover = Gdk.Texture.from_filename(np.cover_path);
+                        cover = Sit.Texture.from_filename(np.cover_path);
                     } catch (Error e) {
                         cover = null;
                     }

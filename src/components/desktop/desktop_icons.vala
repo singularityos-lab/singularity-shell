@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class DesktopIcons : Gtk.Window {
+    public class DesktopIcons : Sit.Window {
         private GLib.Settings settings;
         private Fixed icon_container;
         private FileMonitor? monitor;
@@ -32,7 +32,7 @@ namespace Singularity {
             }
         }
 
-        public DesktopIcons(Gtk.Application app, Gdk.Monitor? monitor = null) {
+        public DesktopIcons(Sit.Application app, Sit.Monitor? monitor = null) {
             Object(application: app);
             settings = new GLib.Settings("dev.sinty.desktop");
             desktop_path = XdgUserDirs.desktop_dir();
@@ -44,12 +44,12 @@ namespace Singularity {
             // surface follows the focused output, so the icons jump to another
             // monitor when it turns on and vanish when it turns off (#105/#56).
             if (monitor != null) set_monitor(this, monitor);
-            set_layer(this, GtkLayerShell.Layer.BACKGROUND);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             add_css_class("desktop-icons");
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -58,7 +58,7 @@ namespace Singularity {
             icon_container.vexpand = true;
             set_child(icon_container);
             var bg_right_click = new GestureClick();
-            bg_right_click.button = Gdk.BUTTON_SECONDARY;
+            bg_right_click.button = Sit.BUTTON_SECONDARY;
             bg_right_click.pressed.connect((n_press, x, y) => {
                 show_background_menu(x, y);
             });
@@ -83,7 +83,7 @@ namespace Singularity {
         }
 
         private void setup_drop_target() {
-            var drop_target = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop_target = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             var drop_motion = new DropControllerMotion();
             drop_motion.enter.connect((x, y) => {
                 if (placeholder == null) {
@@ -369,7 +369,7 @@ namespace Singularity {
                     }
                 }
                 if (cached != null) {
-                    icon_widget.set_from_paintable(Gdk.Texture.for_pixbuf(cached));
+                    icon_widget.set_from_paintable(Singularity.Imaging.texture_from_pixbuf(cached));
                 }
             } else {
                 set_icon_from_info(icon_widget, info);
@@ -395,13 +395,13 @@ namespace Singularity {
             label.add_css_class("desktop-icon-label");
             item.append(label);
             var drag_source = new DragSource();
-            drag_source.set_actions(Gdk.DragAction.MOVE);
+            drag_source.set_actions(Sit.DragAction.MOVE);
             string filename = info.get_display_name();
             drag_source.prepare.connect((px, py) => {
-                return new Gdk.ContentProvider.for_value(filename);
+                return new Sit.ContentProvider.for_value(filename);
             });
             drag_source.drag_begin.connect((drag) => {
-                var paintable = new Gtk.WidgetPaintable(item).get_current_image();
+                var paintable = new Sit.WidgetPaintable(item).get_current_image();
                 drag_source.set_icon(paintable, ICON_WIDTH / 2, ICON_HEIGHT / 2);
                 item.opacity = 0.0;
             });
@@ -410,7 +410,7 @@ namespace Singularity {
             });
             item.add_controller(drag_source);
             var click = new GestureClick();
-            click.button = Gdk.BUTTON_PRIMARY;
+            click.button = Sit.BUTTON_PRIMARY;
             click.released.connect((n_press, cx, cy) => {
                 if (n_press == 2) {
                     open_file(file, info);
@@ -418,15 +418,15 @@ namespace Singularity {
             });
             item.add_controller(click);
             var right_click = new GestureClick();
-            right_click.button = Gdk.BUTTON_SECONDARY;
+            right_click.button = Sit.BUTTON_SECONDARY;
             right_click.pressed.connect((n_press, cx, cy) => {
-                right_click.set_state(Gtk.EventSequenceState.CLAIMED);
+                right_click.set_state(Sit.EventSequenceState.CLAIMED);
                 show_context_menu(item, file, info);
             });
             item.add_controller(right_click);
             var key_controller = new EventControllerKey();
             key_controller.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.space) {
+                if (keyval == Sit.Key.space) {
                     try {
                         var app = (SingularityApp)application;
                         app.preview_manager.show_preview(file.get_uri());
@@ -455,8 +455,8 @@ namespace Singularity {
             var gicon = entry.get_icon();
             if (gicon == null) return false;
             if (gicon is ThemedIcon) {
-                var display = Gdk.Display.get_default();
-                var theme = (display != null) ? Gtk.IconTheme.get_for_display(display) : null;
+                var display = Sit.Display.get_default();
+                var theme = (display != null) ? Sit.IconTheme.get_for_display(display) : null;
                 foreach (var name in ((ThemedIcon) gicon).get_names()) {
                     if (theme != null && theme.has_icon(name)) {
                         icon_widget.icon_name = name;
@@ -474,8 +474,8 @@ namespace Singularity {
 
             // Avoid blank/missing placeholders: if the themed icon can't be resolved, use a generic fallback.
             if (gicon is ThemedIcon) {
-                var display = Gdk.Display.get_default();
-                var theme = (display != null) ? Gtk.IconTheme.get_for_display(display) : null;
+                var display = Sit.Display.get_default();
+                var theme = (display != null) ? Sit.IconTheme.get_for_display(display) : null;
                 foreach (var name in ((ThemedIcon) gicon).get_names()) {
                     if (theme != null && theme.has_icon(name)) {
                         icon_widget.icon_name = name;
@@ -498,14 +498,14 @@ namespace Singularity {
         private void open_file(File file, FileInfo info) {
             try {
                 if (info.get_file_type() == FileType.DIRECTORY) {
-                    AppInfo.launch_default_for_uri(file.get_uri(), Gdk.Display.get_default().get_app_launch_context());
+                    AppInfo.launch_default_for_uri(file.get_uri(), Sit.Display.get_default().get_app_launch_context());
                 } else {
                     string name = info.get_display_name();
                     if (name.has_suffix(".desktop")) {
                         var app = new DesktopAppInfo.from_filename(file.get_path());
                         if (app != null) {
                             if (!ParentalEnforcer.get_default().allows(app)) return;
-                            app.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                            app.launch(null, Sit.Display.get_default().get_app_launch_context());
                             return;
                         }
                     }
@@ -521,7 +521,7 @@ namespace Singularity {
                 var uris = new List<string>();
                 uris.append(file.get_uri());
                 if (!ParentalEnforcer.get_default().allows(app)) return;
-                app.launch_uris(uris, Gdk.Display.get_default().get_app_launch_context());
+                app.launch_uris(uris, Sit.Display.get_default().get_app_launch_context());
             } catch (Error e) {
                 warning("Failed to open with %s: %s", app.get_name(), e.message);
             }
@@ -593,7 +593,7 @@ namespace Singularity {
 
         private void show_background_menu(double x, double y) {
             var menu = new Singularity.Widgets.ContextMenu(icon_container);
-            Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+            Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
             menu.set_pointing_to(rect);
             menu.add_item("Change Background", "preferences-desktop-wallpaper-symbolic", () => {
                 var app = (SingularityApp)application;

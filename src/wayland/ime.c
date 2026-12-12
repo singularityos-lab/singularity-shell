@@ -10,8 +10,8 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include <glib.h>
-#include <gdk/gdk.h>
-#include <gdk/wayland/gdkwayland.h>
+#include <sit/display.h>
+#include <sit/display/wayland/sitwayland.h>
 
 #include "input-method-unstable-v2-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -363,10 +363,10 @@ static const struct wl_seat_listener seat_listener = { seat_capabilities, seat_n
 gboolean singularity_ime_start(SingularityImeKeyFunc kf, gpointer kd, SingularityImeStateFunc sf,
                                gpointer sd, SingularityImePointerFunc pf, gpointer pd) {
     if (input_method != NULL) return TRUE;
-    GdkDisplay *gdk = gdk_display_get_default();
-    if (gdk == NULL || !GDK_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = gdk_wayland_display_get_wl_display(gdk);
-    seat = gdk_wayland_seat_get_wl_seat(gdk_display_get_default_seat(gdk));
+    SitDisplay *gdk = sit_display_get_default();
+    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
+    display = sit_wayland_display_get_wl_display(gdk);
+    seat = sit_wayland_seat_get_wl_seat(sit_display_get_default_seat(gdk));
     if (seat == NULL) return FALSE;
 
     struct wl_registry *registry = wl_display_get_registry(display);

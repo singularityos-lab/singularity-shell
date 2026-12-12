@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class DeviceChargingIndicator : Gtk.Button {
+    public class DeviceChargingIndicator : Sit.Button {
         private const string USB_DEVICES = "/sys/bus/usb/devices";
         private const string TYPEC = "/sys/class/typec";
         private const string[] PHONE_VENDORS = {
@@ -136,15 +136,15 @@ namespace Singularity {
             string? name;
             while ((name = dir.read_name()) != null) {
                 if (name.contains("-")) continue;
-                var role = read(Path.build_filename(TYPEC, name, "power_role"));
+                var role = read(GLib.Path.build_filename(TYPEC, name, "power_role"));
                 if (role != null && role.contains("[source]") &&
-                    FileUtils.test(Path.build_filename(TYPEC, name + "-partner"), FileTest.EXISTS)) return true;
+                    FileUtils.test(GLib.Path.build_filename(TYPEC, name + "-partner"), FileTest.EXISTS)) return true;
             }
             return false;
         }
 
         private static string? usb_kind(string dev, string product) {
-            var vendor = read(Path.build_filename(dev, "idVendor")) ?? "";
+            var vendor = read(GLib.Path.build_filename(dev, "idVendor")) ?? "";
             if (vendor == "05ac") {
                 if (product.has_prefix("iPad")) return "tablet";
                 if (product.has_prefix("iPhone")) return "phone";
@@ -157,17 +157,17 @@ namespace Singularity {
             } catch (Error e) {
                 return null;
             }
-            string prefix = Path.get_basename(dev) + ":";
+            string prefix = GLib.Path.get_basename(dev) + ":";
             bool phone_interface = false;
             bool other_function = false;
             string? entry;
             while ((entry = dir.read_name()) != null) {
                 if (!entry.has_prefix(prefix)) continue;
-                var path = Path.build_filename(dev, entry);
-                var cls = read(Path.build_filename(path, "bInterfaceClass")) ?? "";
-                var sub = read(Path.build_filename(path, "bInterfaceSubClass")) ?? "";
-                var proto = read(Path.build_filename(path, "bInterfaceProtocol")) ?? "";
-                var label = read(Path.build_filename(path, "interface")) ?? "";
+                var path = GLib.Path.build_filename(dev, entry);
+                var cls = read(GLib.Path.build_filename(path, "bInterfaceClass")) ?? "";
+                var sub = read(GLib.Path.build_filename(path, "bInterfaceSubClass")) ?? "";
+                var proto = read(GLib.Path.build_filename(path, "bInterfaceProtocol")) ?? "";
+                var label = read(GLib.Path.build_filename(path, "interface")) ?? "";
                 if (label == "MTP" || (cls == "ff" && sub == "42" && proto == "01")) phone_interface = true;
                 else if (cls == "08" || cls == "09" || cls == "03" || cls == "0e" || cls == "01") other_function = true;
             }
@@ -214,11 +214,11 @@ namespace Singularity {
                 string? name;
                 while ((name = dir.read_name()) != null) {
                     if (name.contains(":") || name.has_prefix("usb")) continue;
-                    var dev = Path.build_filename(USB_DEVICES, name);
-                    var product = read(Path.build_filename(dev, "product")) ?? "";
+                    var dev = GLib.Path.build_filename(USB_DEVICES, name);
+                    var product = read(GLib.Path.build_filename(dev, "product")) ?? "";
                     var kind = usb_kind(dev, product);
                     if (kind == null) continue;
-                    if (apple_reported && read(Path.build_filename(dev, "idVendor")) == "05ac") continue;
+                    if (apple_reported && read(GLib.Path.build_filename(dev, "idVendor")) == "05ac") continue;
                     found.add(new Charging(kind, product));
                 }
             } catch (Error e) {
@@ -263,7 +263,7 @@ namespace Singularity {
                     label = _("Charging %s").printf(first.name);
                 }
                 tooltip_text = label;
-                update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+                update_property(Sit.AccessibleProperty.LABEL, label, -1);
             }
             if (show == shown) return;
             shown = show;

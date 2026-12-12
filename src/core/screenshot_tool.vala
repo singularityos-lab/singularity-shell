@@ -1,7 +1,7 @@
 using GLib;
-using Gtk;
+using Sit;
 using Gee;
-using GtkLayerShell;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -10,21 +10,21 @@ namespace Singularity {
 
         public void* focused_handle { get; set; default = null; }
 
-        private Gtk.ToggleButton _region_tile;
-        private Gtk.ToggleButton _screen_tile;
-        private Gtk.ToggleButton _window_tile;
-        private Gtk.ToggleButton _photo_btn;
-        private Gtk.ToggleButton _video_btn;
-        private Gtk.MenuButton _timer_btn;
-        private Gtk.Label _timer_label;
+        private Sit.ToggleButton _region_tile;
+        private Sit.ToggleButton _screen_tile;
+        private Sit.ToggleButton _window_tile;
+        private Sit.ToggleButton _photo_btn;
+        private Sit.ToggleButton _video_btn;
+        private Sit.MenuButton _timer_btn;
+        private Sit.Label _timer_label;
         private int _delay = 0;
         private string _active_mode = "screen";
-        private Gtk.ToggleButton _cursor_toggle;
-        private Gtk.ToggleButton _audio_toggle;
-        private Gtk.Button _capture_btn;
+        private Sit.ToggleButton _cursor_toggle;
+        private Sit.ToggleButton _audio_toggle;
+        private Sit.Button _capture_btn;
         private string? _frozen_plain = null;
         private string? _frozen_cursor = null;
-        private Gdk.Rectangle _frozen_geo;
+        private Sit.Rectangle _frozen_geo;
         private int _freeze_pending = 0;
         private uint _freeze_timeout = 0;
         private ScreenRecordingRequest? _last_recording = null;
@@ -32,21 +32,21 @@ namespace Singularity {
         private ulong screenshot_handler_id = 0;
         private bool _pending_region = false;
         private bool _pending_window = false;
-        private Gdk.Monitor? _target_monitor = null;
+        private Sit.Monitor? _target_monitor = null;
         private string? _target_connector = null;
         private Gee.HashMap<uint, string> _screenshot_notification_actions = new Gee.HashMap<uint, string>();
         private bool _thumbnail_connected = false;
 
-        public static ScreenshotTool get_default(Gtk.Application? app = null) {
+        public static ScreenshotTool get_default(Sit.Application? app = null) {
             if (_instance == null) {
                 _instance = new ScreenshotTool(app);
             }
             return _instance;
         }
 
-        private ScreenshotTool(Gtk.Application? app) {
+        private ScreenshotTool(Sit.Application? app) {
             Object(
-                application: app as Gtk.Application,
+                application: app as Sit.Application,
                 anchor_bottom: true,
                 margin_bottom_value: 80
             );
@@ -64,26 +64,26 @@ namespace Singularity {
             // Same surface as every other shell dialog: the ShellDialog window
             // is transparent, the visible card is a `.dialog-card` child, and a
             // gutter around it (SHADOW_MARGIN = 20px) leaves room for its shadow.
-            var gutter = new Gtk.Box(Gtk.Orientation.VERTICAL, 0);
+            var gutter = new Sit.Box(Sit.Orientation.VERTICAL, 0);
             gutter.margin_top = 20;
             gutter.margin_bottom = 20;
             gutter.margin_start = 20;
             gutter.margin_end = 20;
             content_box.append(gutter);
 
-            var card = new Gtk.Box(Gtk.Orientation.VERTICAL, 0);
+            var card = new Sit.Box(Sit.Orientation.VERTICAL, 0);
             card.add_css_class("dialog-card");
             gutter.append(card);
 
-            var box = new Gtk.Box(Gtk.Orientation.VERTICAL, 12);
+            var box = new Sit.Box(Sit.Orientation.VERTICAL, 12);
             box.margin_top = 12;
             box.margin_bottom = 12;
             box.margin_start = 14;
             box.margin_end = 14;
             card.append(box);
 
-            var modes = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 8);
-            modes.halign = Gtk.Align.CENTER;
+            var modes = new Sit.Box(Sit.Orientation.HORIZONTAL, 8);
+            modes.halign = Sit.Align.CENTER;
             box.append(modes);
             _region_tile = make_tile("singularity-markup-crop-symbolic", _("Selection"), "region", null);
             _screen_tile = make_tile("video-display-symbolic", _("Screen"), "screen", _region_tile);
@@ -93,17 +93,17 @@ namespace Singularity {
             modes.append(_window_tile);
             _screen_tile.active = true;
 
-            var bottom = new Gtk.CenterBox();
+            var bottom = new Sit.CenterBox();
             box.append(bottom);
 
-            var kind = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            var kind = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             kind.add_css_class("screenshot-kind");
-            kind.valign = Gtk.Align.CENTER;
-            _photo_btn = new Gtk.ToggleButton();
+            kind.valign = Sit.Align.CENTER;
+            _photo_btn = new Sit.ToggleButton();
             _photo_btn.icon_name = "camera-photo-symbolic";
             _photo_btn.tooltip_text = _("Screenshot");
             _photo_btn.active = true;
-            _video_btn = new Gtk.ToggleButton();
+            _video_btn = new Sit.ToggleButton();
             _video_btn.icon_name = "camera-video-symbolic";
             _video_btn.tooltip_text = _("Screen Recording");
             _video_btn.group = _photo_btn;
@@ -112,13 +112,13 @@ namespace Singularity {
             kind.append(_video_btn);
             bottom.start_widget = kind;
 
-            _capture_btn = new Gtk.Button();
+            _capture_btn = new Sit.Button();
             _capture_btn.add_css_class("screenshot-shutter");
-            _capture_btn.valign = Gtk.Align.CENTER;
-            var dot = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            _capture_btn.valign = Sit.Align.CENTER;
+            var dot = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             dot.add_css_class("shutter-dot");
-            dot.halign = Gtk.Align.CENTER;
-            dot.valign = Gtk.Align.CENTER;
+            dot.halign = Sit.Align.CENTER;
+            dot.valign = Sit.Align.CENTER;
             _capture_btn.child = dot;
             _capture_btn.clicked.connect(() => {
                 if (_video_btn.active) on_video_clicked();
@@ -127,27 +127,27 @@ namespace Singularity {
             bottom.center_widget = _capture_btn;
             default_widget = _capture_btn;
 
-            var extras = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 4);
-            extras.valign = Gtk.Align.CENTER;
-            extras.halign = Gtk.Align.END;
+            var extras = new Sit.Box(Sit.Orientation.HORIZONTAL, 4);
+            extras.valign = Sit.Align.CENTER;
+            extras.halign = Sit.Align.END;
 
-            _timer_btn = new Gtk.MenuButton();
+            _timer_btn = new Sit.MenuButton();
             _timer_btn.add_css_class("screenshot-option");
             _timer_btn.tooltip_text = _("Timer");
-            var timer_box = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 2);
-            timer_box.halign = Gtk.Align.CENTER;
-            timer_box.append(new Gtk.Image.from_icon_name("alarm-symbolic"));
-            _timer_label = new Gtk.Label("");
+            var timer_box = new Sit.Box(Sit.Orientation.HORIZONTAL, 2);
+            timer_box.halign = Sit.Align.CENTER;
+            timer_box.append(new Sit.Image.from_icon_name("alarm-symbolic"));
+            _timer_label = new Sit.Label("");
             _timer_label.visible = false;
             timer_box.append(_timer_label);
             _timer_btn.child = timer_box;
-            var timer_pop = new Gtk.Popover();
-            var timer_list = new Gtk.Box(Gtk.Orientation.VERTICAL, 2);
+            var timer_pop = new Sit.Popover();
+            var timer_list = new Sit.Box(Sit.Orientation.VERTICAL, 2);
             int[] delays = { 0, 3, 5, 10 };
             foreach (int d in delays) {
-                var item = new Gtk.Button.with_label(d == 0 ? _("No Timer") : ngettext("%d Second", "%d Seconds", d).printf(d));
+                var item = new Sit.Button.with_label(d == 0 ? _("No Timer") : ngettext("%d Second", "%d Seconds", d).printf(d));
                 item.add_css_class("flat");
-                item.child.halign = Gtk.Align.START;
+                item.child.halign = Sit.Align.START;
                 item.clicked.connect(() => {
                     _delay = d;
                     _timer_label.label = "%d".printf(d);
@@ -162,30 +162,30 @@ namespace Singularity {
             _timer_btn.popover = timer_pop;
             extras.append(_timer_btn);
 
-            _cursor_toggle = new Gtk.ToggleButton();
+            _cursor_toggle = new Sit.ToggleButton();
             _cursor_toggle.icon_name = "input-mouse-symbolic";
             _cursor_toggle.tooltip_text = _("Show Pointer");
             _cursor_toggle.add_css_class("screenshot-option");
             _cursor_toggle.active = true;
             extras.append(_cursor_toggle);
 
-            _audio_toggle = new Gtk.ToggleButton();
+            _audio_toggle = new Sit.ToggleButton();
             _audio_toggle.icon_name = "audio-volume-high-symbolic";
             _audio_toggle.tooltip_text = _("Record Audio");
             _audio_toggle.add_css_class("screenshot-option");
             extras.append(_audio_toggle);
             bottom.end_widget = extras;
 
-            var keys = new Gtk.EventControllerKey();
-            keys.propagation_phase = Gtk.PropagationPhase.CAPTURE;
+            var keys = new Sit.EventControllerKey();
+            keys.propagation_phase = Sit.PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Return && keyval != Gdk.Key.KP_Enter) return false;
+                if (keyval != Sit.Key.Return && keyval != Sit.Key.KP_Enter) return false;
                 if (!_capture_btn.sensitive || _timer_btn.active) return false;
                 if (_video_btn.active) on_video_clicked();
                 else on_take_clicked();
                 return true;
             });
-            ((Gtk.Widget) this).add_controller(keys);
+            ((Sit.Widget) this).add_controller(keys);
             sync_kind();
             notify["visible"].connect(() => {
                 if (!visible) drop_frozen();
@@ -408,11 +408,11 @@ namespace Singularity {
             return _delay;
         }
 
-        private Gtk.ToggleButton make_tile(string icon, string tooltip, string mode, Gtk.ToggleButton? group) {
-            var tile = new Gtk.ToggleButton();
+        private Sit.ToggleButton make_tile(string icon, string tooltip, string mode, Sit.ToggleButton? group) {
+            var tile = new Sit.ToggleButton();
             tile.add_css_class("screenshot-tile");
             tile.tooltip_text = tooltip;
-            var image = new Gtk.Image.from_icon_name(icon);
+            var image = new Sit.Image.from_icon_name(icon);
             image.pixel_size = 24;
             tile.child = image;
             if (group != null) tile.group = group;
@@ -446,11 +446,11 @@ namespace Singularity {
             }
             if (_target_monitor != null) {
                 _target_connector = _target_monitor.get_connector();
-                GtkLayerShell.set_monitor(this, _target_monitor);
+                Sit.LayerShell.set_monitor(this, _target_monitor);
             }
         }
 
-        private Gdk.Monitor? resolve_monitor_for_window(void* handle) {
+        private Sit.Monitor? resolve_monitor_for_window(void* handle) {
             int x, y, w, h, maximized, fullscreen;
             string? connector;
             bool got_geometry = Singularity.wayland_get_window_geometry(handle,
@@ -467,33 +467,33 @@ namespace Singularity {
             return Singularity.wayland_get_window_monitor(handle);
         }
 
-        private Gdk.Monitor? monitor_for_connector(string? connector) {
+        private Sit.Monitor? monitor_for_connector(string? connector) {
             if (connector == null || connector == "") return null;
 
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
 
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 if (monitor.get_connector() == connector) return monitor;
             }
             return null;
         }
 
-        private Gdk.Monitor? monitor_for_geometry(int x, int y, int w, int h) {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? monitor_for_geometry(int x, int y, int w, int h) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
 
             var monitors = display.get_monitors();
             int center_x = x + (w / 2);
             int center_y = y + (h / 2);
-            Gdk.Monitor? best_monitor = null;
+            Sit.Monitor? best_monitor = null;
             int best_area = 0;
 
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
 
                 var geo = monitor.get_geometry();
@@ -550,7 +550,7 @@ namespace Singularity {
 
             var request = mode == "window" ? _window_recording_request() : _screen_recording_request();
             if (request == null) {
-                _notify_recording_failed(_("Could not find the screen to record."));
+                _notify_recording_failed(_("Couldn't find the screen to record."));
                 return;
             }
             _start_recording_after(request, delay_secs);
@@ -589,7 +589,7 @@ namespace Singularity {
             bool got_geometry = Singularity.wayland_get_window_geometry(handle,
                 out x, out y, out w, out h, out maximized, out fullscreen, out connector);
 
-            Gdk.Monitor? monitor = got_geometry ? monitor_for_connector(connector) : null;
+            Sit.Monitor? monitor = got_geometry ? monitor_for_connector(connector) : null;
             if (monitor == null && got_geometry && w > 0 && h > 0) monitor = monitor_for_geometry(x, y, w, h);
             if (monitor == null) monitor = _target_monitor;
             if (monitor == null) return null;
@@ -622,7 +622,7 @@ namespace Singularity {
                 picker = new GLib.Subprocess(
                     GLib.SubprocessFlags.STDOUT_PIPE | GLib.SubprocessFlags.STDERR_SILENCE, helper);
             } catch (Error e) {
-                _notify_recording_failed(_("Could not open the region selector: %s").printf(e.message));
+                _notify_recording_failed(_("Couldn't open the region selector: %s").printf(e.message));
                 return;
             }
             _region_picker = picker;
@@ -638,12 +638,12 @@ namespace Singularity {
 
                 int x, y, w, h;
                 if (!_parse_region(output, out x, out y, out w, out h)) {
-                    _notify_recording_failed(_("The selected region is not valid."));
+                    _notify_recording_failed(_("Invalid region."));
                     return;
                 }
                 var monitor = monitor_for_geometry(x, y, w, h);
                 if (monitor == null || monitor.get_connector() == null) {
-                    _notify_recording_failed(_("Could not find the screen to record."));
+                    _notify_recording_failed(_("Couldn't find the screen to record."));
                     return;
                 }
                 var geo = monitor.get_geometry();
@@ -692,7 +692,7 @@ namespace Singularity {
                 _("Screen Recording Failed"), message, {}, hints, -1);
             warning("[ScreenshotTool] recording failed: %s", message);
 
-            var app = application as Gtk.Application;
+            var app = application as Sit.Application;
             if (app == null || !mgr.do_not_disturb_active) return;
             var retry = _last_recording;
             new PowerConfirmDialog(
@@ -716,7 +716,7 @@ namespace Singularity {
                 saved_path = ScreenshotPortal.get_default().save_to_pictures("file://" + file_path);
             }
             string open_path = saved_path ?? file_path;
-            var app = application as Gtk.Application;
+            var app = application as Sit.Application;
             if (open_path != null && app != null) {
                 var thumb = ScreenshotThumbnail.get_default(app);
                 if (!_thumbnail_connected) {
@@ -834,14 +834,14 @@ namespace Singularity {
         }
 
         private void _show_unavailable_dialog() {
-            var app = application as Gtk.Application;
+            var app = application as Sit.Application;
             if (app == null) return;
             hide();
             new PowerConfirmDialog(
                 app,
                 _("Screenshots unavailable"),
                 "camera-photo-symbolic",
-                _("Singularity could not capture a screenshot. The screenshot service is not available in this session. This usually means you are not running inside the Singularity session, or xdg-desktop-portal-singularity is not installed. See the documentation for details."),
+                _("The screenshot service is unavailable in this session. Screenshots require the Singularity session and xdg-desktop-portal-singularity."),
                 _("Open documentation"),
                 () => {
                     try {
@@ -994,12 +994,12 @@ namespace Singularity {
             return null;
         }
 
-        private Gdk.Monitor? first_monitor() {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? first_monitor() {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             if (monitors.get_n_items() == 0) return null;
-            return monitors.get_item(0) as Gdk.Monitor;
+            return monitors.get_item(0) as Sit.Monitor;
         }
 
         private bool file_has_data(string path) {
@@ -1012,11 +1012,11 @@ namespace Singularity {
             }
         }
         private void setup_styles() {
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(SCREENSHOT_CSS.data);
-            Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(), provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
+            Sit.StyleContext.add_provider_for_display(
+                Sit.Display.get_default(), provider,
+                Sit.STYLE_PROVIDER_PRIORITY_USER + 1);
         }
 
         private const string SCREENSHOT_CSS = """

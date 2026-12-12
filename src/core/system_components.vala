@@ -33,7 +33,7 @@ namespace Singularity {
         }
 
         // name, SPDX license, version probe.
-        // probe: "gtk"|"glib"|"pango"|"cairo"|"json" | "wlroots" |
+        // probe: "sit"|"glib"|"pango"|"cairo"|"json" | "wlroots" |
         //        "labwc" | "elf3:<program>" | "elf2:<program>" | "lib:<soname-prefix>" | "fn:<soname>:<prefix>" | "var:<soname>:<symbol>"
         private const string[,] LIST = {
             { "labwc",              "GPL-2.0-only",        "labwc" },
@@ -44,10 +44,9 @@ namespace Singularity {
             { "libinput",           "MIT",                 "lib:libinput.so" },
             { "libxkbcommon",       "MIT",                 "lib:libxkbcommon.so" },
             { "pixman",             "MIT",                 "lib:libpixman-1.so" },
-            { "gtk4-layer-shell",   "MIT",                 "lib:libgtk4-layer-shell.so" },
             { "libdecor",           "MIT",                 "lib:libdecor-0.so" },
             { "libliftoff",         "MIT",                 "lib:libliftoff.so" },
-            { "GTK",                "LGPL-2.1-or-later",   "gtk" },
+            { "SIT",                "LGPL-2.1-or-later",   "sit" },
             { "GLib",               "LGPL-2.1-or-later",   "glib" },
             { "Pango",              "LGPL-2.1-or-later",   "pango" },
             { "Cairo",              "LGPL-2.1-or-later",   "cairo" },
@@ -76,10 +75,6 @@ namespace Singularity {
                 bool warn = false;
                 foreach (var c in caps) if (c.required && !c.ok) warn = true;
                 string version = resolve(LIST[i, 2], labwc_raw);
-                if (LIST[i, 2] == "gtk" && has_sit()) {
-                    name = "SIT";
-                    version = "GTK " + version;
-                }
                 list.add(Component() {
                     name = name,
                     license = LIST[i, 1],
@@ -202,8 +197,8 @@ namespace Singularity {
         // --- version resolution ---
 
         private static string resolve(string probe, string labwc_raw) {
-            if (probe == "gtk")
-                return "%u.%u.%u".printf(Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version());
+            if (probe == "sit")
+                return "%u.%u.%u".printf(Sit.get_major_version(), Sit.get_minor_version(), Sit.get_micro_version());
             if (probe == "glib")
                 return "%u.%u.%u".printf(GLib.Version.major, GLib.Version.minor, GLib.Version.micro);
             if (probe == "pango") return Pango.version_string();
@@ -259,12 +254,6 @@ namespace Singularity {
             if (*p == null) return "Installed";
             unowned string v = (string) (*p);
             return v != "" ? v : "Installed";
-        }
-
-        private static bool has_sit() {
-            var self = Module.open(null, 0);
-            void* sym = null;
-            return self != null && self.symbol("sit_widget_set_visual_transform", out sym) && sym != null;
         }
 
         private static uint8[]? read_program(string name) {

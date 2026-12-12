@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gdk;
 using GLib;
 
@@ -106,9 +106,9 @@ namespace Singularity {
         public void start_rotation() {
             if (rotator != null) return;
             rotator = WallpaperRotator.get_default();
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null && display.get_monitors().get_n_items() > 0) {
-                var monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                var monitor = display.get_monitors().get_item(0) as Sit.Monitor;
                 if (monitor != null) {
                     var geometry = monitor.get_geometry();
                     if (geometry.height > 0)
@@ -269,9 +269,9 @@ namespace Singularity {
                         _mutex.unlock();
                         if (!still_valid) return;
 
-                        if (pb_display != null) display_texture = Texture.for_pixbuf(pb_display);
-                        if (pb_medium != null) { medium_texture = Texture.for_pixbuf(pb_medium); _display_pixbuf = pb_medium.copy(); }
-                        if (pb_small != null) preview_texture = Texture.for_pixbuf(pb_small);
+                        if (pb_display != null) display_texture = Singularity.Imaging.texture_from_pixbuf(pb_display);
+                        if (pb_medium != null) { medium_texture = Singularity.Imaging.texture_from_pixbuf(pb_medium); _display_pixbuf = pb_medium.copy(); }
+                        if (pb_small != null) preview_texture = Singularity.Imaging.texture_from_pixbuf(pb_small);
                         message("Wallpaper loaded: %s", load_path);
                         wallpaper_changed();
                         wallpaper_path_changed(load_path);
@@ -391,11 +391,11 @@ namespace Singularity {
         private void get_display_target_size(out int target_w, out int target_h) {
             target_w = 0;
             target_h = 0;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 var geom = monitor.geometry;
                 int scale = monitor.scale_factor;

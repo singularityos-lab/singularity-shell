@@ -1,16 +1,16 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
 
-    private Gdk.RGBA fan_theme_color(Widget widget, string name, string fallback) {
-        Gdk.RGBA color = Gdk.RGBA();
+    private Sit.RGBA fan_theme_color(Widget widget, string name, string fallback) {
+        Sit.RGBA color = Sit.RGBA();
         if (!widget.get_style_context().lookup_color(name, out color)) color.parse(fallback);
         return color;
     }
 
     private class FanLegendDot : DrawingArea {
-        private Gdk.RGBA? color = null;
+        private Sit.RGBA? color = null;
         private string color_name;
         private string fallback;
 
@@ -21,7 +21,7 @@ namespace Singularity {
             valign = Align.CENTER;
             set_draw_func((area, cr, w, h) => {
                 var c = color ?? fan_theme_color(this, this.color_name, this.fallback);
-                Gdk.cairo_set_source_rgba(cr, c);
+                Sit.cairo_set_source_rgba(cr, c);
                 cr.arc(w / 2.0, h / 2.0, 4, 0, 2 * Math.PI);
                 cr.fill();
             });

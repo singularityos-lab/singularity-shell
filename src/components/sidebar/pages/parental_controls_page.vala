@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -72,7 +72,7 @@ namespace Singularity.SidebarPages {
             banner.icon_name = "dialog-warning-symbolic";
             content_box.prepend(banner);
             session.failed.connect((msg) => {
-                banner.title = _("The change was not saved: %s").printf(msg);
+                banner.title = _("Not saved: %s").printf(msg);
                 banner.visible = true;
             });
             session.saved.connect(() => banner.visible = false);
@@ -100,14 +100,14 @@ namespace Singularity.SidebarPages {
             welcome.compact = true;
             welcome.app_icon_name = "singularity-parental-controls";
             welcome.title = display;
-            welcome.add_action("applications-games-symbolic", _("Apps"), _("Hide apps and stop them from starting"), open_apps);
-            welcome.add_action("preferences-system-time-symbolic", _("Time Limits"), _("A daily limit and a bedtime"), open_time);
-            welcome.add_action("web-browser-symbolic", _("Websites"), _("Filter what opens in the browser"), open_web);
-            welcome.add_action("utilities-system-monitor-symbolic", _("Screen Time"), _("See which apps were used and for how long"), open_screen_time);
+            welcome.add_action("applications-games-symbolic", _("Apps"), "", open_apps);
+            welcome.add_action("preferences-system-time-symbolic", _("Time Limits"), "", open_time);
+            welcome.add_action("web-browser-symbolic", _("Websites"), "", open_web);
+            welcome.add_action("utilities-system-monitor-symbolic", _("Screen Time"), "", open_screen_time);
             add_widget(welcome);
 
             var status_group = new PreferencesGroup(_("Status"),
-                _("Enforced by the desktop for this account. An administrator, or someone with a terminal, can get around these limits."));
+                _("Enforced by the desktop for this account. Administrators and terminal users can bypass them."));
             status_row = new ActionRow(_("Restrictions"), session.summary(), "channel-secure-symbolic");
             status_group.add_row(status_row);
             var backend_row = new ActionRow(_("Stored In"), session.store.name == "malcontent"

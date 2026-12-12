@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -10,7 +10,7 @@ namespace Singularity {
         private const int TABLET_BOTTOM_RESERVE = 104;
 
         private class Screen : Object {
-            public unowned Gdk.Monitor monitor;
+            public unowned Sit.Monitor monitor;
             public Singularity.FormFactorKind kind;
             public PhoneNavBar? nav = null;
             public TvHome? tv = null;
@@ -31,7 +31,7 @@ namespace Singularity {
             }
         }
 
-        private unowned Gtk.Application _app;
+        private unowned Sit.Application _app;
         private Gee.ArrayList<Screen> _screens = new Gee.ArrayList<Screen>();
         private HashTable<void*, bool> _form_maximized = new HashTable<void*, bool>(direct_hash, direct_equal);
         private Gee.HashSet<string> _known_outputs = new Gee.HashSet<string>();
@@ -49,7 +49,7 @@ namespace Singularity {
         private string _car_kind = "";
         private string _doorbell_camera = "";
 
-        public signal void home_requested(Gdk.Monitor? monitor);
+        public signal void home_requested(Sit.Monitor? monitor);
 
         private void on_doorbell(Singularity.Home.Device? camera, string snapshot) {
             foreach (var screen in _screens) {
@@ -113,17 +113,17 @@ namespace Singularity {
             else if (id == _car_access_note && action == "car-allow") link.set_access.begin(_car_address, _car_kind, "allow");
             else if (id == _car_access_note && action == "car-deny") link.set_access.begin(_car_address, _car_kind, "deny");
         }
-        public signal bool launcher_pull_begin(Gdk.Monitor? monitor);
+        public signal bool launcher_pull_begin(Sit.Monitor? monitor);
         public signal void wallpaper_requested();
-        public signal void launcher_pull_update(Gdk.Monitor? monitor, double dy);
-        public signal void launcher_pull_end(Gdk.Monitor? monitor, double dy);
-        public signal bool shade_pull_begin(Gdk.Monitor? monitor);
-        public signal void shade_pull_update(Gdk.Monitor? monitor, double dy);
-        public signal void shade_pull_end(Gdk.Monitor? monitor, double dy);
+        public signal void launcher_pull_update(Sit.Monitor? monitor, double dy);
+        public signal void launcher_pull_end(Sit.Monitor? monitor, double dy);
+        public signal bool shade_pull_begin(Sit.Monitor? monitor);
+        public signal void shade_pull_update(Sit.Monitor? monitor, double dy);
+        public signal void shade_pull_end(Sit.Monitor? monitor, double dy);
         public signal void next_requested();
         public signal void previous_requested();
 
-        public FormShell(Gtk.Application app) {
+        public FormShell(Sit.Application app) {
             _app = app;
             Singularity.Home.Hub.get_default().doorbell.connect(on_doorbell);
             SystemMonitor.get_default().notifications.action_invoked.connect(on_doorbell_action);
@@ -148,11 +148,11 @@ namespace Singularity {
             var ff = Singularity.FormFactor.get_default();
             ff.changed.connect(() => sync());
             ff.outputs_changed.connect(() => sync());
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
                 var monitors = display.get_monitors();
                 for (uint i = 0; i < monitors.get_n_items(); i++) {
-                    _known_outputs.add(connector_of((Gdk.Monitor) monitors.get_item(i)));
+                    _known_outputs.add(connector_of((Sit.Monitor) monitors.get_item(i)));
                 }
                 monitors.items_changed.connect(() => Idle.add(() => {
                     sync();
@@ -248,7 +248,7 @@ namespace Singularity {
             }
         }
 
-        private bool find_split(Gdk.Monitor monitor, out PaneGeometry left, out PaneGeometry right) {
+        private bool find_split(Sit.Monitor monitor, out PaneGeometry left, out PaneGeometry right) {
             left = PaneGeometry();
             right = PaneGeometry();
             PaneGeometry[] panes = {};
@@ -273,7 +273,7 @@ namespace Singularity {
             return true;
         }
 
-        private static string connector_of(Gdk.Monitor monitor) {
+        private static string connector_of(Sit.Monitor monitor) {
             return monitor.get_connector() ?? "";
         }
 
@@ -327,66 +327,66 @@ namespace Singularity {
             }
         }
 
-        private static Singularity.FormFactorKind kind_on(Gdk.Monitor? monitor) {
+        private static Singularity.FormFactorKind kind_on(Sit.Monitor? monitor) {
             return Singularity.FormFactor.at(monitor ?? Singularity.FormFactor.main_monitor());
         }
 
-        public static bool wants_panel(Gdk.Monitor? monitor = null) {
+        public static bool wants_panel(Sit.Monitor? monitor = null) {
             if (KioskMode.get_default().active) return false;
             var kind = kind_on(monitor);
             return kind != Singularity.FormFactorKind.TV && kind != Singularity.FormFactorKind.WATCH
                 && kind != Singularity.FormFactorKind.CAR && kind != Singularity.FormFactorKind.HOME;
         }
 
-        public static bool wants_desktop_icons(Gdk.Monitor? monitor = null) {
+        public static bool wants_desktop_icons(Sit.Monitor? monitor = null) {
             if (KioskMode.get_default().active) return false;
             var kind = kind_on(monitor);
             return kind != Singularity.FormFactorKind.PHONE && kind != Singularity.FormFactorKind.CAR && kind != Singularity.FormFactorKind.HOME;
         }
 
-        public static bool wants_dock(Gdk.Monitor? monitor = null) {
+        public static bool wants_dock(Sit.Monitor? monitor = null) {
             if (KioskMode.get_default().active) return false;
             var kind = kind_on(monitor);
             return kind == Singularity.FormFactorKind.DESKTOP || kind == Singularity.FormFactorKind.TABLET;
         }
 
-        public static bool wants_workspaces(Gdk.Monitor? monitor = null) {
+        public static bool wants_workspaces(Sit.Monitor? monitor = null) {
             return wants_dock(monitor);
         }
 
-        public static int dock_icon_size(GLib.Settings settings, Gdk.Monitor? monitor = null) {
+        public static int dock_icon_size(GLib.Settings settings, Sit.Monitor? monitor = null) {
             int size = settings.get_int("dock-icon-size");
             if (kind_on(monitor) == Singularity.FormFactorKind.TABLET) return int.max(size, TABLET_DOCK_ICON_SIZE);
             return size;
         }
 
-        public static bool dock_magnifies(GLib.Settings settings, Gdk.Monitor? monitor = null) {
+        public static bool dock_magnifies(GLib.Settings settings, Sit.Monitor? monitor = null) {
             return settings.get_boolean("dock-magnification") && !kind_on(monitor).is_touch_first();
         }
 
-        private static Gee.ArrayList<Gdk.Monitor> monitors() {
-            var list = new Gee.ArrayList<Gdk.Monitor>();
-            var display = Gdk.Display.get_default();
+        private static Gee.ArrayList<Sit.Monitor> monitors() {
+            var list = new Gee.ArrayList<Sit.Monitor>();
+            var display = Sit.Display.get_default();
             if (display == null) return list;
             var model = display.get_monitors();
-            for (uint i = 0; i < model.get_n_items(); i++) list.add((Gdk.Monitor) model.get_item(i));
+            for (uint i = 0; i < model.get_n_items(); i++) list.add((Sit.Monitor) model.get_item(i));
             return list;
         }
 
-        private Screen? screen_for(Gdk.Monitor? monitor) {
+        private Screen? screen_for(Sit.Monitor? monitor) {
             foreach (var screen in _screens) {
                 if (screen.monitor == monitor) return screen;
             }
             return null;
         }
 
-        private static bool on_monitor(void* handle, Gdk.Monitor? monitor) {
+        private static bool on_monitor(void* handle, Sit.Monitor? monitor) {
             if (monitor == null || monitors().size < 2) return true;
             var wm = Singularity.wayland_get_window_monitor(handle);
             return wm == null ? Singularity.FormFactor.is_main(monitor) : wm == monitor;
         }
 
-        private static Gdk.Monitor? active_monitor() {
+        private static Sit.Monitor? active_monitor() {
             return AppSystem.get_default().get_active_monitor() ?? Singularity.FormFactor.main_monitor();
         }
 
@@ -406,7 +406,7 @@ namespace Singularity {
             return gesture;
         }
 
-        public bool go_home(Gdk.Monitor? monitor = null) {
+        public bool go_home(Sit.Monitor? monitor = null) {
             var target = monitor ?? active_monitor();
             var kind = kind_on(target);
             if (kind != Singularity.FormFactorKind.TV && kind != Singularity.FormFactorKind.WATCH
@@ -436,7 +436,7 @@ namespace Singularity {
             if (_switcher != null) _switcher.dismiss();
         }
 
-        public void show_recents(Gdk.Monitor? monitor = null) {
+        public void show_recents(Sit.Monitor? monitor = null) {
             SnapController.get_default().dismiss_assist();
             if (_switcher == null) {
                 _switcher = new RecentsSwitcher(_app);
@@ -544,7 +544,7 @@ namespace Singularity {
             }
         }
 
-        private static bool covered_by_app(Gdk.Monitor? monitor) {
+        private static bool covered_by_app(Sit.Monitor? monitor) {
             foreach (var win in AppSystem.get_default().get_windows()) {
                 if (!win.is_minimized && on_monitor(win.handle, monitor)) return true;
             }
@@ -658,7 +658,7 @@ namespace Singularity {
             });
         }
 
-        private void offer_split(void* handle, Gdk.Monitor? monitor, Singularity.FormFactorKind kind) {
+        private void offer_split(void* handle, Sit.Monitor? monitor, Singularity.FormFactorKind kind) {
             if (monitor == null) return;
             var geo = monitor.geometry;
             int top = kind == Singularity.FormFactorKind.TABLET ? TABLET_TOP_RESERVE : 0;
@@ -667,7 +667,7 @@ namespace Singularity {
             SnapController.get_default().assist_split(handle, area);
         }
 
-        private Gdk.Monitor? companion_target(Gdk.Monitor phone, out CompanionMode mode) {
+        private Sit.Monitor? companion_target(Sit.Monitor phone, out CompanionMode mode) {
             mode = CompanionMode.TOUCHPAD;
             foreach (var monitor in monitors()) {
                 if (monitor == phone) continue;
@@ -698,7 +698,7 @@ namespace Singularity {
             }
         }
 
-        private void open_companion(Gdk.Monitor phone) {
+        private void open_companion(Sit.Monitor phone) {
             CompanionMode mode;
             var target = companion_target(phone, out mode);
             if (target == null) return;
@@ -721,7 +721,7 @@ namespace Singularity {
         private void offer_new_outputs() {
             var current = monitors();
             var seen = new Gee.HashSet<string>();
-            Gdk.Monitor? fresh = null;
+            Sit.Monitor? fresh = null;
             foreach (var monitor in current) {
                 string connector = connector_of(monitor);
                 seen.add(connector);

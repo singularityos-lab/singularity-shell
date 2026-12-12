@@ -16,7 +16,7 @@ namespace Singularity.SintyKey {
             notifications.notification_closed.connect((id, reason) => shown.remove(id));
             if (FileUtils.test("/run/sinty-key/guest", FileTest.EXISTS)) {
                 post(_("Guest Mode"),
-                    _("This computer does not know your Sinty Key. Your files stay on the Key and nothing is kept on this computer."), "sinty-key-guest");
+                    _("Unknown Sinty Key. Files stay on the Key, nothing stays on this computer."), "sinty-key-guest");
             }
             if (!Client.installed()) return;
             connect_bus.begin();
@@ -48,16 +48,16 @@ namespace Singularity.SintyKey {
                 now_owners[device] = owner;
                 if (!announce || states[device] == state) continue;
                 if (state == "locked" && !states.has_key(device)) {
-                    post(_("Sinty Key Connected"), _("Unlock it with its PIN to use the data on it."), "sinty-key-locked");
+                    post(_("Sinty Key Connected"), _("Unlock it with its PIN."), "sinty-key-locked");
                 } else if (state == "copy" && !states.has_key(device)) {
                     post(_("Older Sinty Key"),
-                        _("This Key is an older copy of one this computer knows. Open it with its recovery code."), "sinty-key-copy");
+                        _("Older copy of a known Key. Open it with its recovery code."), "sinty-key-copy");
                 }
             }
             if (announce) {
                 foreach (var entry in states.entries) {
                     if (now_states.has_key(entry.key) || entry.value == "locked" || entry.value == "copy") continue;
-                    post(_("Sinty Key Locked"), _("The Sinty Key was removed, so its data is locked again."), "sinty-key-locked");
+                    post(_("Sinty Key Locked"), _("Removed, data locked."), "sinty-key-locked");
                     if (owners[entry.key] == me) SessionManager.get_default().lock_screen();
                 }
             }
@@ -69,7 +69,7 @@ namespace Singularity.SintyKey {
             proxy.g_signal.connect((sender, name, args) => {
                 if (name == "BadgeKeyRemoved") {
                     post(_("Sinty Key Removed"),
-                        _("Plug the Key back in within two minutes and enter its PIN, or this session closes."), "sinty-key-locked");
+                        _("Reinsert the Key within two minutes and enter its PIN, or this session closes."), "sinty-key-locked");
                     SessionManager.get_default().lock_screen();
                 }
             });

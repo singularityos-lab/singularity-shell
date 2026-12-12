@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -93,7 +93,7 @@ namespace Singularity.SidebarPages {
             if (backend.can(Print.BackendFeature.EDIT_INFO)) build_info();
             if (backend.can(Print.BackendFeature.DEFAULT_OPTIONS)) {
                 options_group = new PreferencesGroup(_("Default Options"),
-                    _("Used when an app does not choose its own settings."));
+                    _("For apps that set no options."));
                 options_group.visible = false;
                 add_body(options_group);
             }
@@ -208,12 +208,12 @@ namespace Singularity.SidebarPages {
             row.activatable = false;
             row.child = holder;
             supplies_group.add_row(row);
-            no_levels_row = new ActionRow(_("Levels Appear After the First Job"),
-                _("The printer reports its ink or toner once it has printed something."), "printer-symbolic");
+            no_levels_row = new ActionRow(_("Levels Available After the First Job"),
+                _("The printer reports ink or toner after printing once."), "printer-symbolic");
             no_levels_row.activatable = false;
             no_levels_row.visible = false;
             supplies_group.add_row(no_levels_row);
-            low_row = new ActionRow("", _("Replace it soon to keep printing."), "dialog-warning-symbolic");
+            low_row = new ActionRow("", _("Replace it soon."), "dialog-warning-symbolic");
             low_row.activatable = false;
             low_row.visible = false;
             supplies_group.add_row(low_row);
@@ -224,7 +224,7 @@ namespace Singularity.SidebarPages {
             queue_group = new PreferencesGroup(_("Waiting to Print"));
             var open = new Button.with_label(_("Open Queue"));
             open.valign = Align.CENTER;
-            open.tooltip_text = _("Show this printer's queue in its own window");
+            open.tooltip_text = _("Open Queue");
             open.clicked.connect(() => PrintersUi.open_queue(printer_name));
             queue_group.add_header_suffix(open);
             add_body(queue_group);
@@ -268,7 +268,7 @@ namespace Singularity.SidebarPages {
                 group.add_row(pause_row);
             }
             var test_row = new ActionRow(_("Print a Test Page"),
-                _("Checks colours, alignment and the connection"), "document-print-symbolic");
+                _("Colours, alignment and connection"), "document-print-symbolic");
             test_row.activatable = false;
             test_btn = new Button.with_label(_("Print"));
             test_btn.valign = Align.CENTER;
@@ -280,7 +280,7 @@ namespace Singularity.SidebarPages {
 
         private void build_info() {
             var group = new PreferencesGroup(_("Name and Location"),
-                _("How the printer appears in the print dialog of every app."));
+                "");
             save_btn = new Button.with_label(_("Save"));
             save_btn.add_css_class("suggested-action");
             save_btn.valign = Align.CENTER;
@@ -307,7 +307,7 @@ namespace Singularity.SidebarPages {
         private void build_share() {
             var group = new PreferencesGroup(_("Sharing"));
             share_row = new SwitchRow(_("Share on the Network"),
-                _("Other computers on your network can print to this printer"), false);
+                _("Other computers on the network can print here"), false);
             share_row.icon_name = "network-workgroup-symbolic";
             share_row.switch_btn.notify["active"].connect(() => {
                 if (syncing || printer == null || share_row.active == printer.shared) return;
@@ -319,8 +319,8 @@ namespace Singularity.SidebarPages {
 
         private void build_remove() {
             var group = new PreferencesGroup(_("Remove Printer"),
-                _("Removes the printer from this computer. Documents waiting for it are cancelled. You can add it again at any time."));
-            var row = new ActionRow(_("Remove from This Computer"), _("Apps no longer offer it for printing"), "user-trash-symbolic");
+                _("Cancels waiting documents."));
+            var row = new ActionRow(_("Remove from This Computer"), "", "user-trash-symbolic");
             row.activatable = false;
             var remove = new Button.with_label(_("Remove…"));
             remove.add_css_class("destructive-action");
@@ -332,12 +332,12 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm_remove() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (app == null) return;
             string shown = printer != null ? printer.display_name : printer_name;
             var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Remove “%s”?").printf(shown),
                 printer != null ? printer.icon_name : "printer",
-                _("Documents waiting for this printer are cancelled. You can add the printer again later."),
+                _("Documents waiting for it are cancelled."),
                 _("Remove"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.response.connect((r) => {
                 if (r == ConfirmDialog.Response.PRIMARY) remove_printer.begin();
@@ -346,7 +346,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void remove_printer() {
-            var ticket = SidebarWait.get_default().begin(this, _("Removing the printer"), "printer-symbolic");
+            var ticket = SidebarWait.get_default().begin(this, _("Removing printer"), "printer-symbolic");
             try {
                 yield backend.remove_printer(printer_name);
             } catch (Error e) {
@@ -410,8 +410,8 @@ namespace Singularity.SidebarPages {
         private async void print_test_page() {
             if (printer == null) return;
             test_btn.sensitive = false;
-            var ticket = SidebarWait.get_default().begin(this, _("Sending a test page"), "document-print-symbolic");
-            string path = Path.build_filename(Environment.get_tmp_dir(),
+            var ticket = SidebarWait.get_default().begin(this, _("Sending test page"), "document-print-symbolic");
+            string path = GLib.Path.build_filename(Environment.get_tmp_dir(),
                 "singularity-test-page-%s.pdf".printf(Uuid.string_random()));
             try {
                 Print.TestPage.write(printer, path);
@@ -500,15 +500,15 @@ namespace Singularity.SidebarPages {
             low_row.visible = low != "";
 
             if (default_row != null) {
-                default_row.subtitle = p.is_default ? _("Apps choose this printer first") : _("Make apps choose this printer first");
+                default_row.subtitle = p.is_default ? "" : "";
                 default_btn.visible = !p.is_default;
                 default_badge.visible = p.is_default;
             }
             if (pause_row != null) {
                 bool paused = p.status == Print.PrinterStatus.PAUSED;
                 pause_row.title = paused ? _("Printing Is Paused") : _("Pause Printing");
-                pause_row.subtitle = paused ? _("Documents wait in the queue until you resume")
-                                            : _("Stop sending documents to the printer for now");
+                pause_row.subtitle = paused ? _("Documents wait until you resume")
+                                            : "";
                 pause_row.icon_name = paused ? "media-playback-start-symbolic" : "media-playback-pause-symbolic";
                 pause_btn.label = paused ? _("Resume") : _("Pause");
                 if (paused) pause_btn.add_css_class("suggested-action");
@@ -532,24 +532,24 @@ namespace Singularity.SidebarPages {
             if (p.offline) {
                 state_banner.style = BannerStyle.WARNING;
                 state_banner.icon_name = "network-offline-symbolic";
-                state_banner.title = _("Printer offline. Nothing answers at %s. Check that it is turned on and connected; waiting documents print when it is back.").printf(p.device_uri);
+                state_banner.title = _("Printer offline, nothing answers at %s. Check that it is on and connected. Waiting documents print when it returns.").printf(p.device_uri);
                 state_banner.button_label = _("Check Again");
                 state_banner.visible = true;
             } else if (p.status == Print.PrinterStatus.PAUSED) {
                 state_banner.style = BannerStyle.INFO;
                 state_banner.icon_name = "media-playback-pause-symbolic";
-                state_banner.title = _("Printing is paused. Documents wait in the queue until you resume.");
+                state_banner.title = _("Printing paused. Documents wait until you resume.");
                 if (backend.can(Print.BackendFeature.PAUSE)) state_banner.button_label = _("Resume");
                 state_banner.visible = true;
             } else if (p.attention_reason() != null) {
                 state_banner.style = BannerStyle.ERROR;
                 state_banner.icon_name = "dialog-warning-symbolic";
-                state_banner.title = _("%s. Fix it on the printer and printing continues by itself.").printf(p.attention_reason());
+                state_banner.title = _("%s. Printing resumes once fixed on the printer.").printf(p.attention_reason());
                 state_banner.visible = true;
             } else if (p.status == Print.PrinterStatus.REJECTING) {
                 state_banner.style = BannerStyle.WARNING;
                 state_banner.icon_name = "dialog-warning-symbolic";
-                state_banner.title = _("The printer does not accept new documents right now.");
+                state_banner.title = _("The printer is rejecting new documents.");
                 state_banner.visible = true;
             } else {
                 state_banner.visible = false;
@@ -573,7 +573,7 @@ namespace Singularity.SidebarPages {
                 queue_group.clear();
                 if (active.size == 0) {
                     var empty = new ActionRow(_("Nothing Waiting"),
-                        _("Documents you print appear here until they are done"), "document-print-symbolic");
+                        "", "document-print-symbolic");
                     empty.activatable = false;
                     queue_group.add_row(empty);
                 }
@@ -598,7 +598,7 @@ namespace Singularity.SidebarPages {
             history_group.clear();
             if (done.size == 0) {
                 var empty = new ActionRow(_("Nothing Printed Yet"),
-                    _("Finished and cancelled documents are listed here"), "document-open-recent-symbolic");
+                    "", "document-open-recent-symbolic");
                 empty.activatable = false;
                 history_group.add_row(empty);
                 return;

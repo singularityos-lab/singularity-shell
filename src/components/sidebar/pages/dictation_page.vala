@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Dictation;
 
@@ -27,7 +27,7 @@ namespace Singularity.SidebarPages {
 
         private static string status(GLib.Settings settings) {
             if (!settings.get_boolean("dictation-enabled")) return _("Off");
-            return _("Press Super+H in any text field");
+            return _("Super+H in any text field");
         }
 
         public static string size_label(int64 bytes) {
@@ -47,8 +47,8 @@ namespace Singularity.SidebarPages {
             settings = new GLib.Settings("dev.sinty.desktop");
 
             var general = new PreferencesGroup(_("Shortcut"),
-                _("Speak in any text field. Speech is recognized on this computer and never leaves it."));
-            var enabled = new SwitchRow(_("Dictation Shortcut"), _("Press Super+H in a text field to start and stop, Esc cancels"));
+                _("Speech is recognized on this computer and never leaves it."));
+            var enabled = new SwitchRow(_("Dictation Shortcut"), _("Super+H starts and stops in a text field, Esc cancels"));
             settings.bind("dictation-enabled", enabled.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(enabled);
             add_group(general);
@@ -60,7 +60,7 @@ namespace Singularity.SidebarPages {
             welcome.app_icon_name = "singularity-dictation";
             welcome.title = _("Get a Speech Model");
             welcome.add_action("singularity-dictation", _("Download a Speech Model"),
-                _("Pick a language and a size"), open_models);
+                "", open_models);
             add_widget(welcome);
 
             engine_group = new PreferencesGroup(_("Speech Engine"));
@@ -84,7 +84,7 @@ namespace Singularity.SidebarPages {
             add_group(models_group);
 
             recognition_group = new PreferencesGroup(_("Recognition"),
-                _("Say comma, period, question mark, new line or new paragraph. In Italian say virgola, punto, punto interrogativo, a capo or nuovo paragrafo."));
+                _("Spoken commands: comma, period, question mark, new line, new paragraph. In Italian: virgola, punto, punto interrogativo, a capo, nuovo paragrafo."));
             var languages = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
             string[] codes = { "auto", "en", "it", "de", "fr", "es", "pt", "nl", "zh", "ja", "ko" };
             foreach (string code in codes) {
@@ -97,10 +97,10 @@ namespace Singularity.SidebarPages {
             language.selected.connect((id) => settings.set_string("dictation-language", id));
             recognition_group.add_row(language);
             var punctuation = new SwitchRow(_("Automatic Punctuation"),
-                _("Add periods and commas where you pause. Spoken commands always work."));
+                _("Periods and commas at pauses. Spoken commands always work."));
             settings.bind("dictation-auto-punctuation", punctuation.switch_btn, "active", SettingsBindFlags.DEFAULT);
             recognition_group.add_row(punctuation);
-            var auto_stop = new SwitchRow(_("Stop When Silent"), _("Finish after a pause in speech"));
+            var auto_stop = new SwitchRow(_("Stop When Silent"), "");
             settings.bind("dictation-auto-stop", auto_stop.switch_btn, "active", SettingsBindFlags.DEFAULT);
             recognition_group.add_row(auto_stop);
             var pause = new SpinRow(_("Pause Before Stopping"), _("Seconds of silence"), 1, 30, 1,
@@ -143,7 +143,7 @@ namespace Singularity.SidebarPages {
             models_group.clear();
             if (!any_engine) {
                 models_group.add_row(new ActionRow(_("No Speech Engine Installed"),
-                    _("Install whisper.cpp or Vosk with your software manager to dictate."),
+                    _("Dictation requires whisper.cpp or Vosk."),
                     "dialog-information-symbolic"));
                 return;
             }
@@ -156,7 +156,7 @@ namespace Singularity.SidebarPages {
                 string title = model.name;
                 string subtitle = engine_name;
                 foreach (var info in catalog) {
-                    if (Path.get_basename(model.path) != info.file) continue;
+                    if (GLib.Path.get_basename(model.path) != info.file) continue;
                     title = info.name;
                     subtitle = "%s, %s".printf(engine_name, model_language(info.language));
                 }
@@ -244,7 +244,7 @@ namespace Singularity.SidebarPages {
                 var empty = new StatusPage();
                 empty.icon_name = "singularity-dictation";
                 empty.title = _("No Model List");
-                empty.description = _("This system does not provide a list of speech models to download.");
+                empty.description = _("This system provides no speech model list.");
                 groups_box.append(empty);
                 return;
             }
@@ -255,9 +255,9 @@ namespace Singularity.SidebarPages {
                 bool usable = engine == "whisper" ? whisper : vosk;
                 string title = engine == "whisper" ? "whisper.cpp" : "Vosk";
                 string description = engine == "whisper"
-                    ? _("Accurate, with punctuation. Larger models need a faster computer.")
-                    : _("Light and fast, shows words while you speak.");
-                if (!usable) description = _("Install %s to use these models.").printf(title);
+                    ? _("Accurate, with punctuation. Larger models require a faster computer.")
+                    : _("Light and fast, with live words.");
+                if (!usable) description = _("These models require %s.").printf(title);
                 var group = new PreferencesGroup(title, description);
                 bool any = false;
                 foreach (var info in catalog) {
@@ -268,7 +268,7 @@ namespace Singularity.SidebarPages {
                 if (any) groups_box.append(group);
             }
             var source = new PreferencesGroup(_("Where Models Come From"),
-                _("Models are downloaded from their upstream projects and checked against a known checksum before use."));
+                _("Downloaded from upstream projects and verified against a known checksum."));
             groups_box.append(source);
         }
 

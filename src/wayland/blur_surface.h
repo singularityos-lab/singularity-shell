@@ -1,8 +1,8 @@
 #ifndef BLUR_SURFACE_H
 #define BLUR_SURFACE_H
 
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 
-void singularity_surface_set_input_passthrough(GtkWidget *widget);
+void singularity_surface_set_input_passthrough(SitWidget *widget);
 
 #endif /* BLUR_SURFACE_H */

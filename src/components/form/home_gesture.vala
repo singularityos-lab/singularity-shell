@@ -59,7 +59,7 @@ namespace Singularity {
             NONE
         }
 
-        private Gdk.Monitor _monitor;
+        private Sit.Monitor _monitor;
         private Mode _mode = Mode.IDLE;
         private AppSystem.Window? _active = null;
         private Graphene.Rect _rect;
@@ -79,7 +79,7 @@ namespace Singularity {
         public signal void home_reached();
         public signal void recents_requested();
 
-        public HomeGesture(Gdk.Monitor monitor) {
+        public HomeGesture(Sit.Monitor monitor) {
             _monitor = monitor;
         }
 

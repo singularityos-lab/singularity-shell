@@ -74,7 +74,7 @@ namespace Singularity {
         public Area build() {
             var a = new Area(Areas.APPS, area_label(Areas.APPS), "view-app-grid-symbolic");
             a.add(new Option("open", _("Open Apps"), OptionKind.STRUCTURED)
-                .with_subtitle(_("Opened when the profile starts and closed when it ends")));
+                .with_subtitle(""));
             a.add(new Option("close", _("Close Apps"), OptionKind.STRUCTURED)
                 .with_subtitle(_("Apps with unsaved work stay open")));
             var running = new Option("running", _("Open Now"), OptionKind.STRUCTURED);

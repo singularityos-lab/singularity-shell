@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 
 namespace Singularity {
@@ -7,7 +7,7 @@ namespace Singularity {
         private AppSystem app_system;
         private string folder_id;
         private int icon_size;
-        private Gtk.Image[] preview_images;
+        private Sit.Image[] preview_images;
         private Label name_label;
         private Button btn;
 
@@ -46,9 +46,9 @@ namespace Singularity {
             comp.column_spacing = gap;
             comp.row_spacing = gap;
 
-            preview_images = new Gtk.Image[4];
+            preview_images = new Sit.Image[4];
             for (int i = 0; i < 4; i++) {
-                preview_images[i] = new Gtk.Image();
+                preview_images[i] = new Sit.Image();
                 preview_images[i].pixel_size = mini;
                 preview_images[i].icon_name = "application-x-executable-symbolic";
                 comp.attach(preview_images[i], i % 2, i / 2, 1, 1);
@@ -68,7 +68,7 @@ namespace Singularity {
             btn.clicked.connect(() => this.clicked(folder_id));
 
             // Drop target: accept app IDs dropped onto this folder
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.drop.connect((val, x, y) => {
                 string? app_id = val.get_string();
                 if (app_id != null) drop_app(folder_id, app_id);
@@ -76,19 +76,19 @@ namespace Singularity {
             });
             drop.enter.connect((x, y) => {
                 btn.add_css_class("drag-over");
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => btn.remove_css_class("drag-over"));
             btn.add_controller(drop);
 
             // Drag source: drag the folder itself (folder: prefix)
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             drag.prepare.connect((x, y) => {
-                return new Gdk.ContentProvider.for_value("folder:" + folder_id);
+                return new Sit.ContentProvider.for_value("folder:" + folder_id);
             });
             drag.drag_begin.connect((d) => {
-                var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = IconTheme.get_for_display(Sit.Display.get_default());
                 var p = theme.lookup_icon("folder", null, 48, 1, TextDirection.NONE, 0);
                 if (p != null) drag.set_icon(p, 24, 24);
             });
@@ -108,7 +108,7 @@ namespace Singularity {
             name_label.label = get_folder_name();
             var folder = app_system.get_folder(folder_id);
             if (folder == null) return;
-            var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = IconTheme.get_for_display(Sit.Display.get_default());
             for (int i = 0; i < 4; i++) {
                 if (i < folder.app_ids.length) {
                     var app = app_system.get_app_info(folder.app_ids[i]);

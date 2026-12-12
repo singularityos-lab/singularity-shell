@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -21,26 +21,26 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = "preferences-system-notifications";
                 missing.title = _("Notification Settings Unavailable");
-                missing.description = _("The notification settings schema is not installed on this system.");
+                missing.description = _("The notification settings schema is missing.");
                 add_widget(missing);
                 return;
             }
 
             focus_group = new PreferencesGroup(_("Focus"),
-                _("Silence notifications while you work, sleep or play. Silenced notifications wait quietly in the notification centre."));
+                _("Silenced notifications wait in the notification centre."));
             add_group(focus_group);
 
             var history = new PreferencesGroup(_("Notification Centre"));
             history.add_row(retention_row());
-            var sounds = new SwitchRow(_("Sounds"), _("Play a sound for apps that allow it"));
+            var sounds = new SwitchRow(_("Sounds"), _("For apps that allow it"));
             store.settings.bind("sounds-enabled", sounds.switch_btn, "active", SettingsBindFlags.DEFAULT);
             history.add_row(sounds);
-            var lock_row = new SwitchRow(_("Show on Lock Screen"), _("Each app chooses whether its content is shown"));
+            var lock_row = new SwitchRow(_("Show on Lock Screen"), "");
             store.settings.bind("lock-screen-enabled", lock_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             history.add_row(lock_row);
             if (store.settings.settings_schema.has_key("sound-on-active-device")) {
                 var where = new SwitchRow(_("Sound Only Where You Are"),
-                    _("Stay silent here while you use another of your devices nearby"));
+                    _("Silent here while you use another device nearby"));
                 store.settings.bind("sound-on-active-device", where.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 history.add_row(where);
             }
@@ -48,7 +48,7 @@ namespace Singularity.SidebarPages {
 
             if (store.settings.settings_schema.has_key("digest-times")) {
                 summary = new PreferencesGroup(_("Scheduled Summary"),
-                    _("Apps set to the summary wait quietly in the notification centre and are announced together at these times."));
+                    _("Notifications from apps set to the summary wait in the notification centre until these times."));
                 add_group(summary);
                 rebuild_summary();
                 ulong sh = store.settings.changed["digest-times"].connect(() => {
@@ -69,7 +69,7 @@ namespace Singularity.SidebarPages {
             }
 
             apps_group = new PreferencesGroup(_("Apps"),
-                _("Apps appear here once they send a notification."));
+                "");
             add_group(apps_group);
 
             var focus = FocusManager.get_default();
@@ -148,7 +148,7 @@ namespace Singularity.SidebarPages {
             }
             var row = new SelectionRow.with_options(_("Keep History"), options,
                 store.settings.get_int("history-retention-days").to_string());
-            row.subtitle = _("Notifications stay in the centre after a restart for this long");
+            row.subtitle = _("Kept across restarts for this long");
             row.selected.connect((id) => store.settings.set_int("history-retention-days", int.parse(id)));
             ulong h = store.settings.changed["history-retention-days"].connect(() => {
                 row.current_value = store.settings.get_int("history-retention-days").to_string();
@@ -169,7 +169,7 @@ namespace Singularity.SidebarPages {
             if (mode.while_presenting) parts += _("when presenting");
             if (mode.while_fullscreen) parts += _("in full screen");
             if (parts.length == 0) return _("Off");
-            return _("Off, turns on by itself: %s").printf(string.joinv(", ", parts));
+            return _("Off, turns on automatically: %s").printf(string.joinv(", ", parts));
         }
 
         private void rebuild_focus() {
@@ -191,7 +191,7 @@ namespace Singularity.SidebarPages {
                 focus_group.add_row(row);
             }
             var profiles_row = new ActionRow(_("Profiles"),
-                _("Work, Evening, Game, Presentation, Sleep and your own, each with who can disturb you"), "focus-custom-symbolic");
+                _("Work, Evening, Game, Presentation, Sleep and your own"), "focus-custom-symbolic");
             profiles_row.activatable = true;
             profiles_row.add_suffix(chevron());
             profiles_row.activated.connect(() => view.navigate_to("profiles"));
@@ -219,7 +219,7 @@ namespace Singularity.SidebarPages {
             string[] keys = store.known_apps();
             if (keys.length == 0) {
                 var empty = new ActionRow(_("No Apps Yet"),
-                    _("Apps that send notifications show up here, each with its own settings."),
+                    "",
                     "preferences-system-notifications-symbolic");
                 apps_group.add_row(empty);
                 return;
@@ -266,13 +266,13 @@ namespace Singularity.SidebarPages {
             var s = store.for_app(key);
 
             var delivery = new PreferencesGroup(_("Delivery"));
-            var allow = new SwitchRow(_("Allow Notifications"), _("Turned off, the app cannot notify you at all"));
+            var allow = new SwitchRow(_("Allow Notifications"), "");
             s.bind("enabled", allow.switch_btn, "active", SettingsBindFlags.DEFAULT);
             delivery.add_row(allow);
-            var banners = new SwitchRow(_("Banners"), _("Show a banner on screen when a notification arrives"));
+            var banners = new SwitchRow(_("Banners"), "");
             s.bind("show-banners", banners.switch_btn, "active", SettingsBindFlags.DEFAULT);
             delivery.add_row(banners);
-            var sounds = new SwitchRow(_("Sounds"), _("Play a sound when a notification arrives"));
+            var sounds = new SwitchRow(_("Sounds"), "");
             s.bind("sounds", sounds.switch_btn, "active", SettingsBindFlags.DEFAULT);
             delivery.add_row(sounds);
             bool extended = s.settings_schema.has_key("delivery");
@@ -280,21 +280,21 @@ namespace Singularity.SidebarPages {
                 delivery.add_row(choice(s, "delivery", _("When"),
                     { "immediate", "summary" },
                     { _("Right Away"), _("In the Scheduled Summary") },
-                    { _("Every notification is announced when it arrives"),
-                      _("Notifications wait quietly and are announced at the summary times, urgent ones still come through") }));
+                    { "",
+                      _("Held until summary times, urgent ones come through") }));
             }
             add_group(delivery);
 
             PreferencesGroup? alerts = null;
             if (extended) {
                 alerts = new PreferencesGroup(_("Alerts"),
-                    _("Notifications that do not alert still reach the notification centre, quietly."));
+                    _("Notifications that do not alert still reach the notification centre."));
                 alerts.add_row(choice(s, "alert-when", _("Alert For"),
                     { "always", "matching" },
                     { _("Every Notification"), _("Only Matching Words") },
-                    { _("Each notification shows a banner and plays a sound"),
-                      _("Only notifications that contain one of your words alert you") }));
-                var name = new SwitchRow(_("My Name"), _("Notifications that mention %s alert you").printf(Environment.get_real_name()));
+                    { "",
+                      _("Only notifications containing your words alert") }));
+                var name = new SwitchRow(_("My Name"), _("Mentions of %s alert").printf(Environment.get_real_name()));
                 s.bind("alert-my-name", name.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 alerts.add_row(name);
                 var words = new EntryRow(_("Words"));
@@ -313,7 +313,7 @@ namespace Singularity.SidebarPages {
                 sync_rules(s, name, words);
 
                 var muted = new PreferencesGroup(_("Muted Conversations"),
-                    _("Mute a conversation from its notification in the notification centre."));
+                    _("Mute conversations from their notifications."));
                 add_group(muted);
                 fill_muted(s, muted);
                 s.changed["muted-threads"].connect(() => fill_muted(s, muted));
@@ -323,15 +323,15 @@ namespace Singularity.SidebarPages {
             more.add_row(choice(s, "lock-screen", _("Lock Screen"),
                 { "show", "hide-content", "hide" },
                 { _("Show Content"), _("Hide Content"), _("Do Not Show") },
-                { _("Title and text are visible while locked"), _("Only the app name is visible"), _("Nothing from this app while locked") }));
+                { "", _("App name only"), "" }));
             more.add_row(choice(s, "priority", _("Priority"),
                 { "normal", "time-sensitive" },
                 { _("Normal"), _("Time-Sensitive") },
-                { _("Waits while a Focus mode is on"), _("Comes through Focus modes that allow it") }));
+                { "", _("Through Focus modes that allow it") }));
             more.add_row(choice(s, "grouping", _("Grouping"),
                 { "app", "off" },
                 { _("Stack by App"), _("Off") },
-                { _("Notifications from this app share one stack"), _("Every notification is shown on its own") }));
+                { "", "" }));
             add_group(more);
 
             s.changed["enabled"].connect(() => sync_sensitivity(s, banners, sounds, more));

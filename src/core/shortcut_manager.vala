@@ -98,9 +98,9 @@ namespace Singularity {
 
         public static string label_for(string accel) {
             uint key;
-            Gdk.ModifierType mods;
-            if (Gtk.accelerator_parse(accel, out key, out mods) && key != 0) {
-                return Gtk.accelerator_get_label(key, mods);
+            Sit.ModifierType mods;
+            if (Sit.accelerator_parse(accel, out key, out mods) && key != 0) {
+                return Sit.accelerator_get_label(key, mods);
             }
             return accel;
         }
@@ -248,7 +248,7 @@ namespace Singularity {
                     write_labwc_rc_xml();
                 });
             }
-            Gtk.Settings.get_default().notify["gtk-enable-animations"].connect(() => {
+            Sit.Settings.get_default().notify["sit-enable-animations"].connect(() => {
                 write_labwc_rc_xml();
             });
             Singularity.Motion.get_default().changed.connect(() => {
@@ -919,7 +919,7 @@ namespace Singularity {
             string layout = wm_settings.get_string("button-layout");
 
             // 1. Apply immediately to all GTK4 windows in this process.
-            Gtk.Settings.get_default().gtk_decoration_layout = layout;
+            Sit.Settings.get_default().sit_decoration_layout = layout;
 
             // 1b. Persist to the per-user GTK settings.ini so external Wayland
             // GTK3/4 apps (which never read ~/.xsettingsd) pick up the same
@@ -1043,7 +1043,7 @@ namespace Singularity {
                 warning("ShortcutManager: no custom shortcut %s", id);
                 return;
             }
-            var context = Gdk.Display.get_default().get_app_launch_context();
+            var context = Sit.Display.get_default().get_app_launch_context();
             try {
                 if (k.is_app_action) {
                     var info = k.app_info();
@@ -1239,7 +1239,7 @@ namespace Singularity {
             void* handle = app_system.get_focused_window_handle();
             var win = handle != null ? app_system.get_window_by_handle(handle) : null;
             if (win == null) return;
-            var monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(handle);
+            var monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(handle);
             var target = app_system.get_workspaces_for_monitor(monitor).nth_data(index);
             if (target == null) return;
             app_system.move_window_to_workspace(win, target);
@@ -1415,7 +1415,7 @@ namespace Singularity {
                         continue;
                     if (ParentalEnforcer.get_default().hides(info.get_id())) continue;
                     try {
-                        info.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                        info.launch(null, Sit.Display.get_default().get_app_launch_context());
                         return true;
                     } catch (Error e) {
                         continue;
@@ -1486,7 +1486,7 @@ namespace Singularity {
         }
 
         public void show_on_screen() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             new Singularity.Shell.ShowOnDialog(app).present();
         }
 
@@ -1499,7 +1499,7 @@ namespace Singularity {
         }
 
         private void screenshot_tool_action() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var tool = ScreenshotTool.get_default(app);
             if (tool.visible) {
                 tool.close_dialog();
@@ -1512,13 +1512,13 @@ namespace Singularity {
         }
 
         private void screenshot_region_action() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (!ScreenshotTool.get_default(app).ensure_screenshots()) return;
             screenshot_interactive_action();
         }
 
         private void screenshot_window_action() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (!ScreenshotTool.get_default(app).ensure_screenshots()) return;
             var handle = AppSystem.get_default().get_focused_window_handle();
             if (handle != null) {
@@ -1529,14 +1529,14 @@ namespace Singularity {
         }
 
         public void capture_fullscreen() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (!ScreenshotTool.get_default(app).ensure_screenshots()) return;
             _screenshot_fullscreen();
         }
 
         public void capture_region(int x, int y, int width, int height) {
             if (width < 1 || height < 1) return;
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (!ScreenshotTool.get_default(app).ensure_screenshots()) return;
             string geometry = "%d,%d %dx%d".printf(x, y, width, height);
             _capture_geometry(geometry, "Region captured and copied to clipboard", false);

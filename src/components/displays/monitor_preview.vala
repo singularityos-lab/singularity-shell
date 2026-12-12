@@ -1,5 +1,4 @@
-using Gtk;
-using Gdk;
+using Sit;
 using Cairo;
 
 namespace Singularity.Shell {
@@ -40,12 +39,12 @@ namespace Singularity.Shell {
             display_manager = DisplayManager.get_default();
             display_manager.monitors_changed.connect(queue_draw);
             set_draw_func(draw_func);
-            var gesture_drag = new Gtk.GestureDrag();
+            var gesture_drag = new Sit.GestureDrag();
             gesture_drag.drag_begin.connect(on_drag_begin);
             gesture_drag.drag_update.connect(on_drag_update);
             gesture_drag.drag_end.connect(on_drag_end);
             add_controller(gesture_drag);
-            var gesture_click = new Gtk.GestureClick();
+            var gesture_click = new Sit.GestureClick();
             gesture_click.button = 1;
             gesture_click.pressed.connect(on_click_pressed);
             add_controller(gesture_click);
@@ -285,7 +284,7 @@ namespace Singularity.Shell {
             if (live) cr.set_source_rgba(1, 1, 1, 1);
             else cr.set_source_rgba(0.1, 0.1, 0.1, 1);
             cr.set_line_width(2.0);
-            cr.set_line_cap(LineCap.ROUND);
+            cr.set_line_cap(Cairo.LineCap.ROUND);
             double wy = cy + 5;
             for (int i = 1; i <= 2; i++) {
                 cr.arc(cx, wy, 4.5 * i, Math.PI * 1.25, Math.PI * 1.75);
@@ -293,7 +292,7 @@ namespace Singularity.Shell {
             }
             cr.arc(cx, wy, 1.6, 0, 2 * Math.PI);
             cr.fill();
-            cr.set_line_cap(LineCap.BUTT);
+            cr.set_line_cap(Cairo.LineCap.BUTT);
 
             var layout = create_pango_layout(r.name);
             var font = get_pango_context().get_font_description().copy();
@@ -373,7 +372,7 @@ namespace Singularity.Shell {
             remote_moved(r.id, r.output, r.side, r.start, r.end);
         }
 
-        private void on_drag_begin(Gtk.GestureDrag gesture, double start_x, double start_y) {
+        private void on_drag_begin(Sit.GestureDrag gesture, double start_x, double start_y) {
             _is_dragging = false;
             dragging_monitor = null;
             dragging_remote = remote_at(start_x, start_y);
@@ -408,7 +407,7 @@ namespace Singularity.Shell {
             }
         }
 
-        private void on_drag_update(Gtk.GestureDrag gesture, double offset_x, double offset_y) {
+        private void on_drag_update(Sit.GestureDrag gesture, double offset_x, double offset_y) {
             if (dragging_remote != null) {
                 if ((offset_x * offset_x + offset_y * offset_y) > 25.0) _is_dragging = true;
                 remote_drag_x = drag_start_x + offset_x;
@@ -428,7 +427,7 @@ namespace Singularity.Shell {
             }
         }
 
-        private void on_drag_end(Gtk.GestureDrag gesture, double offset_x, double offset_y) {
+        private void on_drag_end(Sit.GestureDrag gesture, double offset_x, double offset_y) {
             if (dragging_remote != null) {
                 var r = dragging_remote;
                 dragging_remote = null;
@@ -446,7 +445,7 @@ namespace Singularity.Shell {
             queue_draw();
         }
 
-        private void on_click_pressed(Gtk.GestureClick gesture, int n_press, double click_x, double click_y) {
+        private void on_click_pressed(Sit.GestureClick gesture, int n_press, double click_x, double click_y) {
             if (_is_dragging || remote_at(click_x, click_y) != null) return;
             unowned var monitors = display_manager.get_monitors();
             for (int i = (int)monitors.length() - 1; i >= 0; i--) {

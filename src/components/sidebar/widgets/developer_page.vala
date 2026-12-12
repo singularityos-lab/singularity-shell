@@ -1,5 +1,4 @@
-using Gtk;
-using Vte;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -44,8 +43,12 @@ namespace Singularity {
         private Label _total_mem_val;
         private Gee.HashMap<string, ProcLabels> _proc_labels_map;
 
-        /* Vte log terminal */
-        private Vte.Terminal? _terminal = null;
+        private const int LOG_TAIL_BYTES = 65536;
+        private const int LOG_MAX_LINES = 2000;
+        private TextView? _log_view = null;
+        private ScrolledWindow? _log_scroll = null;
+        private FileMonitor? _log_monitor = null;
+        private int64 _log_offset = 0;
 
         /* Signal handler IDs that must be disconnected on dispose */
         private ulong _sig_dbg_mode   = 0;
@@ -57,7 +60,7 @@ namespace Singularity {
         private uint _timer_id = 0;
 
         /* Optional per-display CSS provider for widget-border debug mode */
-        private Gtk.CssProvider? _border_css = null;
+        private Sit.CssProvider? _border_css = null;
 
         /* GSettings for tiling (kept alive as field) */
         private GLib.Settings _tiling_settings;
@@ -109,13 +112,13 @@ namespace Singularity {
             tools.compact = true;
             tools.app_icon_name = "applications-engineering";
             tools.title = _("Developer Tools");
-            tools.add_action ("application-x-executable", _("Settings Editor"), _("Browse and change every setting on the system"),
+            tools.add_action ("application-x-executable", _("Settings Editor"), "",
                 () => _view.open_subpage (new Singularity.SidebarPages.DevSettingsEditorPage (_view), "dev-settings-editor"));
-            tools.add_action ("network-workgroup", _("D-Bus Inspector"), _("Explore services, objects, properties and methods"),
+            tools.add_action ("network-workgroup", _("D-Bus Inspector"), _("Services, objects, properties and methods"),
                 () => _view.open_subpage (new Singularity.SidebarPages.DevDBusPage (_view), "dev-dbus"));
-            tools.add_action ("x-office-spreadsheet", _("Profiler"), _("Record which processes and threads use the processor"),
+            tools.add_action ("x-office-spreadsheet", _("Profiler"), _("Processor use by process and thread"),
                 () => _view.open_subpage (new Singularity.SidebarPages.DevProfilerPage (_view), "dev-profiler"));
-            tools.add_action ("singularity-account-generic", _("OAuth Clients"), _("See and override the Google and Microsoft clients used for online accounts"),
+            tools.add_action ("singularity-account-generic", _("OAuth Clients"), _("Google and Microsoft clients for online accounts"),
                 () => _view.open_subpage (new Singularity.SidebarPages.DevOAuthClientsPage (_view), "dev-oauth-clients"));
             add_widget (tools);
 
@@ -150,11 +153,11 @@ namespace Singularity {
             if (Singularity.Runtime.is_sinty_os ()) {
                 var boot_group = new PreferencesGroup (_("Bootloader"));
                 _unlock_switch = new SwitchRow (_("Allow bootloader unlock"),
-                    _("Lets the recovery environment unlock the bootloader. Unlocking erases all data and disables verified boot."));
+                    _("Recovery can unlock the bootloader. Unlocking erases all data and disables verified boot."));
                 _unlock_switch.switch_btn.notify["active"].connect (on_unlock_toggled);
                 boot_group.add_row (_unlock_switch);
                 _six_switch = new SwitchRow (_("Experimental SIX kernel"),
-                    _("Tries the new kernel at the next restart. If it does not start, the system returns to the current kernel on its own."));
+                    _("Runs the new kernel on trial at the next restart. If it fails, the current kernel returns."));
                 _six_switch.visible = false;
                 _six_switch.switch_btn.notify["active"].connect (on_six_toggled);
                 boot_group.add_row (_six_switch);
@@ -257,28 +260,28 @@ namespace Singularity {
                 "Inspect widget tree, CSS nodes and render tree",
                 "applications-engineering-symbolic");
             var inspector_btn = new Button.with_label (_("Open"));
-            inspector_btn.valign = Gtk.Align.CENTER;
+            inspector_btn.valign = Sit.Align.CENTER;
             inspector_btn.add_css_class ("pill");
             inspector_btn.clicked.connect (() => {
-                Gtk.Window.set_interactive_debugging (true);
+                Sit.Window.set_interactive_debugging (true);
             });
             inspector_row.add_suffix (inspector_btn);
             inspector_row.activated.connect (() => {
-                Gtk.Window.set_interactive_debugging (true);
+                Sit.Window.set_interactive_debugging (true);
             });
             gtk_group.add_row (inspector_row);
 
             var anim_switch = new SwitchRow (_("Enable Animations"),
                 "Toggle GTK animation system-wide");
-            anim_switch.active = Gtk.Settings.get_default ().gtk_enable_animations;
+            anim_switch.active = Sit.Settings.get_default ().sit_enable_animations;
             anim_switch.switch_btn.notify["active"].connect (() => {
-                Gtk.Settings.get_default ().gtk_enable_animations = anim_switch.switch_btn.active;
+                Sit.Settings.get_default ().sit_enable_animations = anim_switch.switch_btn.active;
             });
             gtk_group.add_row (anim_switch);
 
             var motion = Singularity.Motion.get_default ();
             var slow_switch = new SwitchRow (_("Slow Animations"),
-                _("Play every Singularity animation five times slower"));
+                _("Singularity animations at one fifth speed"));
             slow_switch.active = motion.duration_scale > 1.0;
             slow_switch.switch_btn.notify["active"].connect (() => {
                 double scale = slow_switch.switch_btn.active ? 5.0 : 1.0;
@@ -377,7 +380,7 @@ namespace Singularity {
                     "Trigger %s Corner".printf (corner_labels[i]),
                     null, corner_icons[i]);
                 var btn = new Button.with_label (_("Trigger"));
-                btn.valign = Gtk.Align.CENTER;
+                btn.valign = Sit.Align.CENTER;
                 btn.add_css_class ("pill");
                 btn.clicked.connect (() => {
                     DebugManager.get_default ().hot_corner_manager?.simulate_corner (idx);
@@ -463,7 +466,7 @@ namespace Singularity {
             var portal_status_row = make_kv_row ("Portal Backend Status", portal_status_val);
 
             var check_portal_btn = new Button.with_label (_("Check"));
-            check_portal_btn.valign = Gtk.Align.CENTER;
+            check_portal_btn.valign = Sit.Align.CENTER;
             check_portal_btn.add_css_class ("pill");
             check_portal_btn.clicked.connect (() => {
                 check_portal_status (portal_status_val);
@@ -475,7 +478,7 @@ namespace Singularity {
                 "Trigger a screenshot request via XDG Desktop Portal",
                 "camera-photo-symbolic");
             var screenshot_btn = new Button.with_label (_("Trigger"));
-            screenshot_btn.valign = Gtk.Align.CENTER;
+            screenshot_btn.valign = Sit.Align.CENTER;
             screenshot_btn.add_css_class ("pill");
             screenshot_btn.clicked.connect (() => {
                 ScreenshotPortal.get_default ().take_screenshot.begin (true);
@@ -487,7 +490,7 @@ namespace Singularity {
                 "Trigger the application selection dialog via XDG Portal",
                 "application-x-executable-symbolic");
             var chooser_btn = new Button.with_label (_("Trigger"));
-            chooser_btn.valign = Gtk.Align.CENTER;
+            chooser_btn.valign = Sit.Align.CENTER;
             chooser_btn.add_css_class ("pill");
             chooser_btn.clicked.connect (() => {
                 test_app_chooser.begin ();
@@ -507,7 +510,7 @@ namespace Singularity {
 
             var preview_row = new ActionRow (_("First Window"), null, "view-app-grid-symbolic");
             var preview_btn = new Button.with_label (_("Capture"));
-            preview_btn.valign = Gtk.Align.CENTER;
+            preview_btn.valign = Sit.Align.CENTER;
             preview_btn.add_css_class ("pill");
             preview_btn.clicked.connect (() => {
                 capture_window_preview (preview_image);
@@ -526,18 +529,18 @@ namespace Singularity {
 
             // Feed DebugManager log() calls into the terminal
             _sig_log = DebugManager.get_default ().log_message.connect ((module, level, msg) => {
-                if (_terminal != null)
-                    _terminal.feed ("[%s][%s] %s\r\n".printf (level, module, msg).data);
+                if (_log_view != null)
+                    append_log ("[%s][%s] %s\n".printf (level, module, msg));
             });
 
             var log_btns = new Box (Orientation.HORIZONTAL, 6);
-            log_btns.halign = Gtk.Align.END;
+            log_btns.halign = Sit.Align.END;
             log_btns.margin_end    = 8;
             log_btns.margin_top    = 4;
             log_btns.margin_bottom = 4;
             var clear_btn = new Button.with_label (_("Clear"));
             clear_btn.add_css_class ("pill");
-            clear_btn.clicked.connect (() => ensure_terminal (log_expander).reset (true, true));
+            clear_btn.clicked.connect (() => ensure_log_view (log_expander).buffer.text = "");
             var restart_log_btn = new Button.with_label (_("Restart Tail"));
             restart_log_btn.add_css_class ("pill");
             restart_log_btn.clicked.connect (() => start_tail (log_expander));
@@ -560,7 +563,7 @@ namespace Singularity {
             _shell_state_page.add_group (log_group);
 
             log_expander.notify["expanded"].connect (() => {
-                if (log_expander.expanded && _terminal == null)
+                if (log_expander.expanded && _log_view == null)
                     start_tail (log_expander);
             });
             update_live_labels ();
@@ -607,7 +610,7 @@ namespace Singularity {
                 options.add (option);
             }
             var live = new SelectionRow.with_options (_("This Session"), options, ff.preference);
-            live.subtitle = ff.forced ? _("Fixed by the session that started this shell") : _("Switch the running shell and watch it adapt");
+            live.subtitle = ff.forced ? _("Set by the session that started this shell") : "";
             live.sensitive = ff.configurable;
             live.selected.connect ((id) => ff.choose (id));
             ff.changed.connect (() => live.current_value = ff.preference);
@@ -618,7 +621,7 @@ namespace Singularity {
                 var row = new ActionRow (_("%s Preview").printf (form_factor_label (kind)),
                     _("Open a nested session at %s").printf (size.replace ("x", " × ")), null);
                 var open = new Button.with_label (_("Open"));
-                open.valign = Gtk.Align.CENTER;
+                open.valign = Sit.Align.CENTER;
                 open.clicked.connect (() => open_form_preview (kind, size));
                 row.add_suffix (open);
                 group.add_row (row);
@@ -636,9 +639,9 @@ namespace Singularity {
 
         private void add_pair_preview (PreferencesGroup group, FormFactorKind main, FormFactorKind second) {
             var row = new ActionRow (_("%s with %s").printf (form_factor_label (main), form_factor_label (second)),
-                _("Two screens, each behaving its own way"), null);
+                _("Two screens with different form factors"), null);
             var open = new Button.with_label (_("Open"));
-            open.valign = Gtk.Align.CENTER;
+            open.valign = Sit.Align.CENTER;
             open.clicked.connect (() => {
                 string sizes = "%s,%s".printf (preview_size (main), preview_size (second));
                 string title = _("%s with %s").printf (form_factor_label (main), form_factor_label (second));
@@ -682,7 +685,7 @@ namespace Singularity {
         private void add_modem_group () {
             if (!MobileNetwork.get_default ().supported) return;
             var group = new PreferencesGroup (_("Mobile Modem"));
-            var row = new ActionRow (_("Modem Recovery"), _("Restart, SIM slots, radio and logs"), "network-cellular-symbolic");
+            var row = new ActionRow (_("Modem Recovery"), "", "network-cellular-symbolic");
             row.activatable = true;
             row.add_suffix (Singularity.SidebarPages.PermissionRows.chevron ());
             row.activated.connect (() => _view.navigate_to (Singularity.SidebarPages.ModemPage.PAGE));
@@ -693,12 +696,12 @@ namespace Singularity {
         private void add_car_group () {
             var link = Singularity.Car.Link.get_default ();
             var group = new PreferencesGroup (_("Car Link"));
-            var open = new ActionRow (_("Car Settings"), _("Paired radios, trust and certificate"), "sinty-car-symbolic");
+            var open = new ActionRow (_("Car Settings"), "", "sinty-car-symbolic");
             open.activatable = true;
             open.add_suffix (Singularity.SidebarPages.PermissionRows.chevron ());
             open.activated.connect (() => _view.navigate_to (Singularity.SidebarPages.CarPage.PAGE));
             group.add_row (open);
-            var reset = new ActionRow (_("Reset Car Trust"), _("Forget every radio, remove an imported certificate and accept pairing again"), "edit-clear-all-symbolic");
+            var reset = new ActionRow (_("Reset Car Trust"), _("Forgets every radio and imported certificate"), "edit-clear-all-symbolic");
             reset.activatable = true;
             reset.activated.connect (() => reset_car.begin (link, reset));
             group.add_row (reset);
@@ -711,7 +714,7 @@ namespace Singularity {
                 foreach (var r in radios) yield link.forget_radio (r.fingerprint);
                 yield link.remove_certificate ();
                 yield link.use_trust_mode ("open");
-                row.subtitle = _("Done, the next radio asks to pair again");
+                row.subtitle = _("Done. The next radio asks to pair.");
             } catch (Error e) {
                 if (e is DBusError) DBusError.strip_remote_error (e);
                 row.subtitle = e.message;
@@ -749,7 +752,7 @@ namespace Singularity {
 
         private Label make_val_label (string text) {
             var lbl = new Label (text);
-            lbl.halign = Gtk.Align.END;
+            lbl.halign = Sit.Align.END;
             lbl.hexpand = true;
             lbl.add_css_class ("caption");
             return lbl;
@@ -823,16 +826,16 @@ namespace Singularity {
         private void toggle_widget_borders (bool on) {
             if (on) {
                 if (_border_css == null) {
-                    _border_css = new Gtk.CssProvider ();
+                    _border_css = new Sit.CssProvider ();
                     _border_css.load_from_string (
                         "* { box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55); }");
                 }
-                Gtk.StyleContext.add_provider_for_display (
-                    Gdk.Display.get_default (), _border_css,
-                    Gtk.STYLE_PROVIDER_PRIORITY_USER + 100);
+                Sit.StyleContext.add_provider_for_display (
+                    Sit.Display.get_default (), _border_css,
+                    Sit.STYLE_PROVIDER_PRIORITY_USER + 100);
             } else if (_border_css != null) {
-                Gtk.StyleContext.remove_provider_for_display (
-                    Gdk.Display.get_default (), _border_css);
+                Sit.StyleContext.remove_provider_for_display (
+                    Sit.Display.get_default (), _border_css);
             }
         }
 
@@ -930,46 +933,109 @@ namespace Singularity {
                 unowned uint8[] buf = (uint8[]) data;
                 buf.length = h * s;
                 var bytes   = new Bytes (buf);
-                var texture = new Gdk.MemoryTexture (
-                    w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, bytes, s);
+                var texture = new Sit.MemoryTexture (
+                    w, h, Sit.MemoryFormat.B8G8R8A8_PREMULTIPLIED, bytes, s);
                 target.set_paintable (texture);
             });
         }
 
         // Log tail
 
-        private Vte.Terminal ensure_terminal (ExpanderRow log_expander) {
-            if (_terminal != null)
-                return _terminal;
+        private TextView ensure_log_view (ExpanderRow log_expander) {
+            if (_log_view != null)
+                return _log_view;
 
-            _terminal = new Vte.Terminal ();
-            _terminal.set_size (80, 16);
-            _terminal.height_request = 220;
-            _terminal.vexpand = false;
-            _terminal.hexpand = true;
-            var bg = Gdk.RGBA (); bg.parse ("#1e1e1e");
-            var fg = Gdk.RGBA (); fg.parse ("#ffffff");
-            _terminal.set_color_background (bg);
-            _terminal.set_color_foreground (fg);
-            log_expander.add_row (_terminal);
-            return _terminal;
+            _log_view = new TextView ();
+            _log_view.editable = false;
+            _log_view.cursor_visible = false;
+            _log_view.monospace = true;
+            _log_view.wrap_mode = WrapMode.WORD_CHAR;
+            _log_view.top_margin = 8;
+            _log_view.bottom_margin = 8;
+            _log_view.left_margin = 10;
+            _log_view.right_margin = 10;
+            _log_scroll = new ScrolledWindow ();
+            _log_scroll.min_content_height = 220;
+            _log_scroll.max_content_height = 220;
+            _log_scroll.hexpand = true;
+            _log_scroll.vexpand = false;
+            _log_scroll.child = _log_view;
+            log_expander.add_row (_log_scroll);
+            return _log_view;
+        }
+
+        private void append_log (string text) {
+            if (_log_view == null)
+                return;
+            var buffer = _log_view.buffer;
+            TextIter end;
+            buffer.get_end_iter (out end);
+            buffer.insert (ref end, text, -1);
+            int excess = buffer.get_line_count () - LOG_MAX_LINES;
+            if (excess > 0) {
+                TextIter start, cut;
+                buffer.get_start_iter (out start);
+                buffer.get_iter_at_line (out cut, excess);
+                buffer.delete (ref start, ref cut);
+            }
+            if (_log_scroll != null) {
+                var adjustment = _log_scroll.vadjustment;
+                Idle.add (() => {
+                    adjustment.value = adjustment.upper - adjustment.page_size;
+                    return Source.REMOVE;
+                });
+            }
+        }
+
+        private void read_log_from (File file, int64 from) {
+            try {
+                var info = file.query_info (FileAttribute.STANDARD_SIZE, FileQueryInfoFlags.NONE);
+                int64 size = info.get_size ();
+                if (size < from)
+                    from = 0;
+                if (size == from) {
+                    _log_offset = size;
+                    return;
+                }
+                var stream = file.read ();
+                stream.seek (from, SeekType.SET);
+                var data = new uint8[size - from + 1];
+                size_t read = 0;
+                stream.read_all (data[0:size - from], out read);
+                stream.close ();
+                data[read] = 0;
+                _log_offset = from + (int64) read;
+                append_log (((string) data).make_valid ());
+            } catch (Error e) {
+                append_log ("Cannot read %s: %s\n".printf (file.get_path (), e.message));
+            }
         }
 
         private void start_tail (ExpanderRow log_expander) {
+            ensure_log_view (log_expander).buffer.text = "";
+            if (_log_monitor != null) {
+                _log_monitor.cancel ();
+                _log_monitor = null;
+            }
+            var file = File.new_for_path (LOG_FILE);
+            int64 start = 0;
             try {
-                var terminal = ensure_terminal (log_expander);
-                terminal.reset (true, true);
-                string[] argv = { "/usr/bin/tail", "-f", LOG_FILE };
-                terminal.spawn_async (PtyFlags.DEFAULT, null, argv, null,
-                    SpawnFlags.SEARCH_PATH, null, -1, null,
-                    (term, pid, err) => {
-                        if (err != null)
-                            terminal.feed (
-                                "Failed to start log tail: %s\r\n"
-                                .printf (err.message).data);
-                    });
+                var info = file.query_info (FileAttribute.STANDARD_SIZE, FileQueryInfoFlags.NONE);
+                start = int64.max (0, info.get_size () - LOG_TAIL_BYTES);
             } catch (Error e) {
-                warning ("Error starting tail: %s", e.message);
+                start = 0;
+            }
+            read_log_from (file, start);
+            try {
+                _log_monitor = file.monitor_file (FileMonitorFlags.WATCH_MOVES, null);
+                _log_monitor.changed.connect ((changed, other, kind) => {
+                    if (kind == FileMonitorEvent.CHANGES_DONE_HINT || kind == FileMonitorEvent.CHANGED)
+                        read_log_from (changed, _log_offset);
+                    else if (kind == FileMonitorEvent.CREATED)
+                        read_log_from (changed, 0);
+                });
+            } catch (Error e) {
+                warning ("Error watching %s: %s", LOG_FILE, e.message);
             }
         }
 
@@ -978,6 +1044,10 @@ namespace Singularity {
         protected override void dispose () {
             stop_update_timer ();
             stop_sdb_timer ();
+            if (_log_monitor != null) {
+                _log_monitor.cancel ();
+                _log_monitor = null;
+            }
             var dbg = DebugManager.get_default ();
             if (_sig_dbg_mode != 0) {
                 GLib.SignalHandler.disconnect (dbg, _sig_dbg_mode);
@@ -996,8 +1066,8 @@ namespace Singularity {
                 _sig_log = 0;
             }
             if (_border_css != null) {
-                Gtk.StyleContext.remove_provider_for_display (
-                    Gdk.Display.get_default (), _border_css);
+                Sit.StyleContext.remove_provider_for_display (
+                    Sit.Display.get_default (), _border_css);
                 _border_css = null;
             }
             base.dispose ();
@@ -1068,7 +1138,7 @@ namespace Singularity {
             } else {
                 set_unlock_switch (true);
                 show_unlock_error (
-                    _("Consent could not be revoked, so unlocking is still allowed. %s")
+                    _("Couldn't revoke consent, unlocking is still allowed. %s")
                         .printf (message));
             }
         }
@@ -1101,7 +1171,7 @@ namespace Singularity {
             _six_switch.switch_btn.active = state != "off";
             _six_guard = false;
             if (state == "ready") {
-                _six_switch.subtitle = _("The new kernel will be tried at the next restart. If it does not start, the system returns to the current kernel on its own.");
+                _six_switch.subtitle = _("The new kernel runs on trial at the next restart. If it fails, the current kernel returns.");
             } else if (state.has_prefix("downloading:")) {
                 _six_switch.subtitle = _("Downloading the new kernel, %s%%").printf(state.substring(12));
                 if (_six_poll == 0 && get_mapped ()) {
@@ -1112,9 +1182,9 @@ namespace Singularity {
                     });
                 }
             } else if (state == "waiting") {
-                _six_switch.subtitle = _("Downloaded. It is prepared once the latest system update has started successfully three times.");
+                _six_switch.subtitle = _("Downloaded. Prepared after the latest system update starts successfully three times.");
             } else {
-                _six_switch.subtitle = _("Tries the new kernel at the next restart. If it does not start, the system returns to the current kernel on its own.");
+                _six_switch.subtitle = _("Runs the new kernel on trial at the next restart. If it fails, the current kernel returns.");
             }
         }
 
@@ -1149,7 +1219,7 @@ namespace Singularity {
             } else {
                 set_unlock_switch (false);
                 show_unlock_error (
-                    _("The security service is not available, so the consent state cannot be confirmed."));
+                    _("The security service is unavailable, consent state unknown."));
             }
         }
 
@@ -1167,10 +1237,10 @@ namespace Singularity {
 
         private void build_sdb_ui () {
             _sdb_group = new PreferencesGroup (_("Debug bridge"));
-            _sdb_group.description = _("Lets a paired development machine connect over the network for a shell, file transfer and logs. Privileged actions still ask for approval one by one.");
+            _sdb_group.description = _("A paired development machine gets a shell, file transfer and logs over the network. Each privileged action needs approval.");
 
             _sdb_switch = new SwitchRow (_("Debug bridge"),
-                _("A host must be paired with a code shown on this screen before it can connect"));
+                _("Hosts connect only after pairing with a code from this screen"));
             _sdb_switch.switch_btn.notify["active"].connect (on_sdb_toggled);
             _sdb_group.add_row (_sdb_switch);
             add_group (_sdb_group);
@@ -1202,10 +1272,10 @@ namespace Singularity {
             _sdb_group.add_row (_sdb_device_row);
 
             _sdb_pair_row = new ActionRow (_("Pair a new host"),
-                _("Shows a code on this screen for a development machine to type"),
+                "",
                 "list-add-symbolic");
             _sdb_pair_btn = new Button.with_label (_("Start"));
-            _sdb_pair_btn.valign = Gtk.Align.CENTER;
+            _sdb_pair_btn.valign = Sit.Align.CENTER;
             _sdb_pair_btn.add_css_class ("pill");
             _sdb_pair_btn.clicked.connect (() => {
                 string message;
@@ -1213,7 +1283,7 @@ namespace Singularity {
                     show_sdb_error (null);
                     refresh_sdb_bridge ();
                 } else {
-                    show_sdb_error (_("Pairing could not be started. %s").printf (message));
+                    show_sdb_error (_("Couldn't start pairing. %s").printf (message));
                 }
             });
             _sdb_pair_row.add_suffix (_sdb_pair_btn);
@@ -1221,7 +1291,7 @@ namespace Singularity {
             _sdb_group.add_row (_sdb_pair_row);
 
             _sdb_auto_switch = new SwitchRow (_("Approve paired hosts without asking"),
-                _("Root shell, system writes and privileged ports from a paired host are allowed at once. A locked device still refuses a root shell."));
+                _("Allows root shell, system writes and privileged ports from paired hosts at once. A locked device still refuses a root shell."));
             _sdb_auto_switch.switch_btn.notify["active"].connect (() => {
                 if (_sdb_auto_guard) return;
                 apply_sdb_auto_approve.begin (_sdb_auto_switch.switch_btn.active);
@@ -1230,10 +1300,10 @@ namespace Singularity {
             _sdb_group.add_row (_sdb_auto_switch);
 
             _sdb_forget_row = new ActionRow (_("Remembered approvals"),
-                _("Answers given with Always or for this session"),
+                _("Always and session answers"),
                 "edit-clear-symbolic");
             var forget_btn = new Button.with_label (_("Forget"));
-            forget_btn.valign = Gtk.Align.CENTER;
+            forget_btn.valign = Sit.Align.CENTER;
             forget_btn.add_css_class ("pill");
             forget_btn.clicked.connect (() => forget_sdb_approvals.begin ());
             _sdb_forget_row.add_suffix (forget_btn);
@@ -1241,7 +1311,7 @@ namespace Singularity {
             _sdb_group.add_row (_sdb_forget_row);
 
             _sdb_pairing_group = new PreferencesGroup (_("Pairing request"));
-            _sdb_pairing_group.description = _("Type this code on the host. Before you do, check that the key fingerprint below is the same one the host is showing you. If it differs, do not pair.");
+            _sdb_pairing_group.description = _("Type this code on the host only if the key fingerprint below matches the one the host shows.");
             _sdb_pairing_group.visible = false;
 
             _sdb_pair_host = new Label ("");
@@ -1251,7 +1321,7 @@ namespace Singularity {
             _sdb_pair_host.visible = false;
 
             _sdb_code = new Label ("");
-            _sdb_code.halign = Gtk.Align.CENTER;
+            _sdb_code.halign = Sit.Align.CENTER;
             _sdb_code.selectable = true;
             _sdb_code.add_css_class ("large-title");
             _sdb_code.add_css_class ("monospace");
@@ -1263,7 +1333,7 @@ namespace Singularity {
             _sdb_expiry.add_css_class ("dim-label");
 
             _sdb_fp_caption = new Label (_("Host key fingerprint"));
-            _sdb_fp_caption.halign = Gtk.Align.CENTER;
+            _sdb_fp_caption.halign = Sit.Align.CENTER;
             _sdb_fp_caption.add_css_class ("heading");
 
             _sdb_fingerprint = new Label ("");
@@ -1281,7 +1351,7 @@ namespace Singularity {
             _sdb_attempts.visible = false;
 
             var cancel_btn = new Button.with_label (_("Cancel pairing"));
-            cancel_btn.halign = Gtk.Align.CENTER;
+            cancel_btn.halign = Sit.Align.CENTER;
             cancel_btn.add_css_class ("pill");
             cancel_btn.clicked.connect (() => {
                 string message;
@@ -1289,7 +1359,7 @@ namespace Singularity {
                     show_sdb_error (null);
                 } else {
                     show_sdb_error (
-                        _("Pairing could not be cancelled, so the code may still be accepted. %s")
+                        _("Couldn't cancel pairing, the code may still work. %s")
                             .printf (message));
                 }
                 refresh_sdb_bridge ();
@@ -1311,7 +1381,7 @@ namespace Singularity {
             add_group (_sdb_pairing_group);
 
             _sdb_hosts_group = new PreferencesGroup (_("Paired hosts"));
-            _sdb_hosts_group.description = _("Hosts allowed to connect to this device. Revoking a host takes effect at once and it must pair again from scratch.");
+            _sdb_hosts_group.description = _("Revoking takes effect at once. A revoked host must pair again.");
             _sdb_hosts_group.visible = false;
             add_group (_sdb_hosts_group);
         }
@@ -1332,8 +1402,8 @@ namespace Singularity {
 
             if (!answered) {
                 show_sdb_error (wanted
-                    ? _("The debug bridge could not be turned on. %s").printf (message)
-                    : _("The debug bridge could not be turned off, so it may still be listening. %s").printf (message));
+                    ? _("Couldn't turn on the debug bridge. %s").printf (message)
+                    : _("Couldn't turn off the debug bridge, it may still be listening. %s").printf (message));
                 yield refresh_sdb_state ();
                 return;
             }
@@ -1342,9 +1412,9 @@ namespace Singularity {
             if (ok && active == wanted) {
                 show_sdb_error (null);
             } else if (wanted) {
-                show_sdb_error (_("The debug bridge could not be turned on. %s").printf (message));
+                show_sdb_error (_("Couldn't turn on the debug bridge. %s").printf (message));
             } else {
-                show_sdb_error (_("The debug bridge could not be turned off and is still listening. %s").printf (message));
+                show_sdb_error (_("Couldn't turn off the debug bridge, it is still listening. %s").printf (message));
             }
             refresh_sdb_bridge ();
         }
@@ -1364,14 +1434,14 @@ namespace Singularity {
                 set_sdb_switch (false);
                 _sdb_switch.sensitive = false;
                 hide_sdb_bridge_ui ();
-                show_sdb_error (_("The debug bridge state could not be confirmed. %s It is shown as off because nothing was confirmed, not because it is known to be off.").printf (message));
+                show_sdb_error (_("Debug bridge state unknown. %s Shown as off because nothing was confirmed.").printf (message));
                 return;
             }
             if (!available) {
                 set_sdb_switch (false);
                 _sdb_switch.sensitive = false;
                 hide_sdb_bridge_ui ();
-                show_sdb_error (_("The debug bridge is not available on this device, so it cannot be turned on."));
+                show_sdb_error (_("No debug bridge on this device."));
                 return;
             }
 
@@ -1420,7 +1490,7 @@ namespace Singularity {
                     yield broker.set_sdb_auto_approve (enabled);
                     show_sdb_error (null);
                 } catch (GLib.Error e) {
-                    show_sdb_error (_("The approval setting could not be saved. %s").printf (e.message));
+                    show_sdb_error (_("Couldn't save the approval setting. %s").printf (e.message));
                 }
             }
             _sdb_auto_switch.sensitive = true;
@@ -1434,7 +1504,7 @@ namespace Singularity {
                 yield broker.reset_sdb_approvals ();
                 show_sdb_error (null);
             } catch (GLib.Error e) {
-                show_sdb_error (_("Remembered approvals could not be forgotten. %s").printf (e.message));
+                show_sdb_error (_("Couldn't forget remembered approvals. %s").printf (e.message));
             }
         }
 
@@ -1461,12 +1531,12 @@ namespace Singularity {
             if (pairing == null) {
                 _sdb_pair_row.visible = false;
                 _sdb_pairing_group.visible = false;
-                show_sdb_error (_("The debug bridge is running, but its pairing state could not be read, so no code is shown."));
+                show_sdb_error (_("The debug bridge is running, but its pairing state is unreadable. No code shown."));
             } else if (pairing.locked_out ()) {
                 _sdb_pair_row.visible = false;
                 _sdb_pairing_group.visible = false;
                 show_sdb_error (
-                    _("Too many wrong codes were entered. Pairing is blocked until %s.")
+                    _("Too many wrong codes. Pairing blocked until %s.")
                         .printf (pairing.locked_until_text ()));
             } else if (pairing.active && pairing.code != "") {
                 _sdb_pair_row.visible = false;
@@ -1490,14 +1560,14 @@ namespace Singularity {
                 } else if (has_host) {
                     _sdb_pair_host.visible = false;
                 } else {
-                    _sdb_pair_host.label = _("Waiting for a host to connect. The fingerprint appears once one does, and it must match before you type the code.");
+                    _sdb_pair_host.label = _("Waiting for a host. Type the code only if its fingerprint matches.");
                     _sdb_pair_host.visible = true;
                 }
 
                 if (pairing.attempts > 0) {
                     _sdb_attempts.label =
                         ngettext ("%d wrong code has been tried.",
-                                  "%d wrong codes have been tried.",
+                                  "%d wrong codes tried.",
                                   pairing.attempts).printf (pairing.attempts);
                     _sdb_attempts.add_css_class ("error");
                     _sdb_attempts.visible = true;
@@ -1519,7 +1589,7 @@ namespace Singularity {
                 _sdb_hosts_signature = "";
                 _sdb_hosts_group.clear ();
                 _sdb_hosts_group.add_row (new ActionRow (_("Paired hosts"),
-                    _("The list could not be read, so it is not shown. No host has been revoked."),
+                    _("Couldn't read the list. No host was revoked."),
                     "dialog-warning-symbolic"));
                 _sdb_hosts_group.visible = true;
                 return;
@@ -1541,7 +1611,7 @@ namespace Singularity {
             _sdb_hosts_group.clear ();
             if (hosts.size == 0) {
                 _sdb_hosts_group.add_row (new ActionRow (_("No paired hosts"),
-                    _("No development machine can connect to this device yet."),
+                    "",
                     "computer-symbolic"));
                 _sdb_hosts_group.visible = true;
                 return;
@@ -1562,7 +1632,7 @@ namespace Singularity {
                         refresh_sdb_hosts ();
                     } else {
                         show_sdb_error (
-                            _("%s was not revoked and can still connect. %s")
+                            _("%s is not revoked and can still connect. %s")
                                 .printf (entry.label, message));
                     }
                 });
@@ -1668,7 +1738,7 @@ namespace Singularity {
             var at = SdbAgent.parse_time (expires_at);
             if (at == null) return "";
             int64 left = at.difference (new DateTime.now_utc ()) / TimeSpan.SECOND;
-            if (left <= 0) return _("This code has expired. Start pairing again.");
+            if (left <= 0) return _("Code expired. Start pairing again.");
             if (left < 60)
                 return ngettext ("Expires in %d second.", "Expires in %d seconds.",
                                  (ulong) left).printf ((int) left);
@@ -1719,7 +1789,7 @@ namespace Singularity {
                 return true;
             } catch (GLib.Error e) {
                 warning ("SdbService: sdb_status failed: %s", e.message);
-                message = _("The security service is not available.");
+                message = _("The security service is unavailable.");
                 return false;
             }
         }
@@ -1738,11 +1808,11 @@ namespace Singularity {
                 ok = res;
                 active = act;
                 if (msg != null && msg != "") message = msg;
-                else if (!res) message = _("The request was refused.");
+                else if (!res) message = _("Request refused.");
                 return true;
             } catch (GLib.Error e) {
                 warning ("SdbService: set_sdb_enabled failed: %s", e.message);
-                message = _("The security service is not available.");
+                message = _("The security service is unavailable.");
                 return false;
             }
         }
@@ -1838,7 +1908,7 @@ namespace Singularity {
 
         private static string failure_message (Json.Object? obj) {
             if (obj == null)
-                return _("The debug bridge service sent a reply that could not be read.");
+                return _("Unreadable reply from the debug bridge service.");
             string err = member_string (obj, "error");
             if (err == "") err = member_string (obj, "message");
             if (err != "") return err;
@@ -1886,7 +1956,7 @@ namespace Singularity {
             int http_status;
             string? body = request ("POST", "/pairing/start", null, out http_status);
             if (body == null) {
-                message = _("The debug bridge service is not available.");
+                message = _("The debug bridge service is unavailable.");
                 return false;
             }
             var obj = parse_object (body);
@@ -1899,7 +1969,7 @@ namespace Singularity {
             int http_status;
             string? body = request ("POST", "/pairing/cancel", null, out http_status);
             if (body == null) {
-                message = _("The debug bridge service is not available.");
+                message = _("The debug bridge service is unavailable.");
                 return false;
             }
             var obj = parse_object (body);
@@ -1944,7 +2014,7 @@ namespace Singularity {
             string? body = request ("POST", "/hosts/revoke",
                 "{\"label\":%s}".printf (Json.to_string (node, false)), out http_status);
             if (body == null) {
-                message = _("The debug bridge service is not available.");
+                message = _("The debug bridge service is unavailable.");
                 return false;
             }
             var obj = parse_object (body);
@@ -1971,11 +2041,11 @@ namespace Singularity {
                 string msg;
                 yield broker.arm_bootloader_unlock (armed, pin, out ok, out msg);
                 if (msg != null && msg != "") message = msg;
-                else if (!ok) message = _("The request was refused.");
+                else if (!ok) message = _("Request refused.");
                 return ok;
             } catch (GLib.Error e) {
                 warning ("BootloaderConsent: arm_bootloader_unlock failed: %s", e.message);
-                message = _("The security service is not available.");
+                message = _("The security service is unavailable.");
                 return false;
             }
         }
@@ -2019,7 +2089,7 @@ namespace Singularity {
 
         private void build_ui () {
             var group = new PreferencesGroup (_("Confirm"));
-            group.description = _("A later unlock from recovery will erase all data on this device and disable verified boot. Enter your PIN to allow it.");
+            group.description = _("Unlocking from recovery erases all data and disables verified boot. Enter your PIN to allow it.");
             pin_row = new PasswordRow (_("PIN"));
             group.add_row (pin_row);
             add_group (group);
@@ -2038,7 +2108,7 @@ namespace Singularity {
             allow_btn = new Button.with_label (_("Allow"));
             allow_btn.add_css_class ("destructive-action");
             allow_btn.add_css_class ("pill");
-            allow_btn.halign = Gtk.Align.CENTER;
+            allow_btn.halign = Sit.Align.CENTER;
             allow_btn.margin_top = 8;
             allow_btn.clicked.connect (on_allow);
             add_widget (allow_btn);
@@ -2066,7 +2136,7 @@ namespace Singularity {
                 settings.set_boolean ("bootloader-unlock-allowed", true);
                 view.navigate_to ("developer");
             } else {
-                error_label.label = _("Unlocking was not allowed. %s").printf (message);
+                error_label.label = _("Unlocking not allowed. %s").printf (message);
                 error_label.visible = true;
                 pin_row.text = "";
                 allow_btn.sensitive = true;

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Accounts;
 
@@ -96,7 +96,7 @@ namespace Singularity.SidebarPages {
 
         private Widget build_capabilities() {
             var group = new PreferencesGroup(_("Use This Account For"),
-                _("Switched off items disappear from the apps; their offline copies stay until the account is removed."));
+                _("Offline copies of items turned off stay until you remove the account."));
             foreach (var cap in account.get_supported()) {
                 var row = new SwitchRow(cap.label(), capability_hint(cap), account.has_capability(cap));
                 row.icon_name = cap.icon_name();
@@ -115,7 +115,7 @@ namespace Singularity.SidebarPages {
                 group.add_row(row);
             }
             if (account.get_supported().length == 0) {
-                group.add_row(new ActionRow(_("Nothing to Use Yet"), _("This account offers nothing the apps can use."), "dialog-information-symbolic"));
+                group.add_row(new ActionRow(_("Nothing to Use Yet"), "", "dialog-information-symbolic"));
             }
             return group;
         }
@@ -126,8 +126,8 @@ namespace Singularity.SidebarPages {
             bool imap = account.get_endpoint("mail-api") == "imap";
             bool allowed = (account.get_endpoint("granted-scopes") ?? "").contains("IMAP.AccessAsUser.All");
             var row = new SwitchRow(_("Use IMAP and SMTP for Mail"),
-                imap ? _("Mail is read over IMAP and sent over SMTP")
-                    : allowed ? _("Already allowed for this account") : _("Asks you to sign in again to allow it"), imap);
+                imap ? ""
+                    : allowed ? _("Already allowed for this account") : _("Requires signing in again"), imap);
             row.icon_name = Capability.MAIL.icon_name();
             row.switch_btn.notify["active"].connect(() => {
                 if (row.active == (account.get_endpoint("mail-api") == "imap")) return;
@@ -157,7 +157,7 @@ namespace Singularity.SidebarPages {
                 case Capability.MUSIC: return _("In Music");
                 case Capability.VIDEOS: return _("In Videos");
                 case Capability.CHAT: return _("In Messages");
-                default: return _("Kept for apps that support notes");
+                default: return _("For apps that support notes");
             }
         }
 
@@ -196,7 +196,7 @@ namespace Singularity.SidebarPages {
                 status.visible = false;
                 group.add_row(status);
             } else {
-                var again = new ActionRow(_("Sign In Again…"), _("Opens the sign-in page in your browser"), "web-browser-symbolic");
+                var again = new ActionRow(_("Sign In Again…"), "", "web-browser-symbolic");
                 again.activatable = true;
                 again.activated.connect(() => start_reauth());
                 group.add_row(again);
@@ -208,7 +208,7 @@ namespace Singularity.SidebarPages {
             if (pass.text == "") return;
             update.sensitive = false;
             status.visible = true;
-            status.label = _("Checking the password…");
+            status.label = _("Checking password…");
             Manager.get_default().update_password.begin(account, pass.text, (obj, res) => {
                 try {
                     Manager.get_default().update_password.end(res);
@@ -223,13 +223,13 @@ namespace Singularity.SidebarPages {
 
         private Widget build_reauth() {
             var group = account.attention == "consent"
-                ? new PreferencesGroup(_("Permission Needed"), _("Sign in again and allow the new access the account asks for. Nothing else changes."))
+                ? new PreferencesGroup(_("Permission Needed"), _("Sign in again to allow the new access the account requests."))
                 : new PreferencesGroup(_("Sign-In Required"),
-                    _("The server no longer accepts the saved sign-in, so apps stopped syncing this account. Your offline copies are kept."));
+                    _("The server rejected the saved sign-in and syncing stopped. Offline copies remain."));
             if (account.auth == "password" && account.provider != "nextcloud") {
                 group.add_row(new ActionRow(_("Enter the Password Again"), _("Use New Password below"), "dialog-password-symbolic"));
             } else {
-                var row = new ActionRow(_("Sign In Again"), _("Opens the sign-in page in your browser"), "web-browser-symbolic");
+                var row = new ActionRow(_("Sign In Again"), "", "web-browser-symbolic");
                 var go = new Button.with_label(_("Sign In"));
                 go.add_css_class("suggested-action");
                 go.valign = Align.CENTER;
@@ -336,8 +336,8 @@ namespace Singularity.SidebarPages {
 
         private Widget build_remove() {
             var group = new PreferencesGroup(_("Remove Account"),
-                _("Removes the account, its saved sign-in and its offline copies from this computer. Nothing is deleted on the server."));
-            var row = new ActionRow(_("Remove Account"), _("Its mail, calendars, contacts, tasks and files disappear from your apps"), "user-trash-symbolic");
+                _("Deletes the sign-in and offline copies from this computer. Nothing changes on the server."));
+            var row = new ActionRow(_("Remove Account"), "", "user-trash-symbolic");
             var remove = new Button.with_label(_("Remove"));
             remove.add_css_class("destructive-action");
             remove.valign = Align.CENTER;

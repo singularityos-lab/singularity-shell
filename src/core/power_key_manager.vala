@@ -27,7 +27,7 @@ namespace Singularity {
                 var reply = yield bus.call_with_unix_fd_list("org.freedesktop.login1", "/org/freedesktop/login1",
                     "org.freedesktop.login1.Manager", "Inhibit",
                     new Variant("(ssss)", "handle-power-key:handle-suspend-key", "Singularity",
-                        _("The desktop decides what the power button does"), "block"),
+                        _("Set by the desktop"), "block"),
                     new VariantType("(h)"), DBusCallFlags.NONE, 3000, null, null, out out_fds);
                 int32 index;
                 reply.get("(h)", out index);
@@ -112,10 +112,10 @@ namespace Singularity {
         }
 
         private void ask() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             if (app == null) return;
             new PowerConfirmDialog(app, _("Power Off"), "system-shutdown-symbolic",
-                _("Your computer will turn off. Unsaved work in open apps may be lost."),
+                _("Unsaved work in open apps may be lost."),
                 _("Power Off"), () => SessionManager.get_default().shutdown()).open_dialog();
         }
     }

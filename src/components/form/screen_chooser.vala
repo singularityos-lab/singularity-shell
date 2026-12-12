@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ScreenChooser : Gtk.Window {
+    public class ScreenChooser : Sit.Window {
         private const uint LIFETIME_MS = 15000;
         private const uint TICK_MS = 50;
         private const int TILE_ICON = 64;
@@ -11,7 +11,7 @@ namespace Singularity {
         private const int COMPACT_WIDTH = 600;
         private const int EDGE = 8;
 
-        private unowned Gdk.Monitor _screen;
+        private unowned Sit.Monitor _screen;
         private ProgressBar _countdown;
         private Singularity.Animation.MotionBin _card;
         private uint _tick = 0;
@@ -22,23 +22,23 @@ namespace Singularity {
 
         public signal void finished();
 
-        public ScreenChooser(Gtk.Application app, Gdk.Monitor? host, Gdk.Monitor screen) {
+        public ScreenChooser(Sit.Application app, Sit.Monitor? host, Sit.Monitor screen) {
             Object(application: app);
             _screen = screen;
             init_for_window(this);
             if (host != null) set_monitor(this, host);
             set_namespace(this, "singularity-screen-chooser");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_margin(this, GtkLayerShell.Edge.TOP, 56);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_margin(this, Sit.LayerShell.Edge.TOP, 56);
             _compact = host != null && host.geometry.width < COMPACT_WIDTH;
             if (_compact) {
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-                set_margin(this, GtkLayerShell.Edge.LEFT, EDGE);
-                set_margin(this, GtkLayerShell.Edge.RIGHT, EDGE);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+                set_margin(this, Sit.LayerShell.Edge.LEFT, EDGE);
+                set_margin(this, Sit.LayerShell.Edge.RIGHT, EDGE);
             }
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("screen-chooser");
@@ -53,7 +53,7 @@ namespace Singularity {
             var title = new Label(_("%s Connected").printf(screen_name(screen)));
             title.add_css_class("title-3");
             title.xalign = 0;
-            var subtitle = new Label(_("Choose how this screen behaves. You can change it later in Displays."));
+            var subtitle = new Label(_("Also in Settings, Displays."));
             subtitle.add_css_class("dim-label");
             subtitle.wrap = true;
             subtitle.xalign = 0;
@@ -88,7 +88,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 dismiss();
                 return true;
             });
@@ -102,7 +102,7 @@ namespace Singularity {
             });
         }
 
-        private static string screen_name(Gdk.Monitor monitor) {
+        private static string screen_name(Sit.Monitor monitor) {
             string? model = monitor.get_model();
             if (model != null && model.strip() != "" && model.strip() != "Unknown") return model.strip();
             return monitor.get_connector() ?? _("Screen");

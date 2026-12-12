@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -9,14 +9,14 @@ namespace Singularity.SidebarPages {
         private Button clear_button;
 
         public CrashReportsGroup() {
-            base(_("Crash Reports"), _("What happens when an app quits unexpectedly. Nothing is ever sent anywhere."));
+            base(_("Crash Reports"), _("Crash reports never leave this computer."));
             var schema_source = SettingsSchemaSource.get_default();
             if (schema_source != null && schema_source.lookup("dev.sinty.desktop.crash", true) != null) {
                 settings = new GLib.Settings("dev.sinty.desktop.crash");
             }
 
             var toggle = new SwitchRow(_("Show Crash Reports"),
-                _("A notification with Reopen and Details"), settings == null || settings.get_boolean("enabled"));
+                _("Notify with Reopen and Details"), settings == null || settings.get_boolean("enabled"));
             if (settings != null) settings.bind("enabled", toggle.switch_btn, "active", SettingsBindFlags.DEFAULT);
             else toggle.sensitive = false;
             add_row(toggle);
@@ -25,7 +25,7 @@ namespace Singularity.SidebarPages {
             source_row.activatable = false;
             clear_button = new Button.with_label(_("Clear"));
             clear_button.valign = Align.CENTER;
-            clear_button.tooltip_text = _("Delete the saved crash reports of your apps");
+            clear_button.tooltip_text = _("Delete Crash Reports");
             clear_button.clicked.connect(() => {
                 int removed = Singularity.Crash.Reporter.get_default().clear_user_reports();
                 clear_button.sensitive = false;

@@ -4,13 +4,13 @@ namespace Singularity {
         public const double MAX_SCALE = 1.5;
         private const double RANGE = 2.5;
 
-        public Gtk.Box box { get; construct; }
+        public Sit.Box box { get; construct; }
         public GLib.Settings settings { get; construct; }
         public bool enabled { get; private set; default = false; }
 
         public signal void changed();
 
-        public DockMagnifier(Gtk.Box box, GLib.Settings settings) {
+        public DockMagnifier(Sit.Box box, GLib.Settings settings) {
             Object(box: box, settings: settings);
         }
 
@@ -21,7 +21,7 @@ namespace Singularity {
                 rest(true);
                 changed();
             });
-            var motion = new Gtk.EventControllerMotion();
+            var motion = new Sit.EventControllerMotion();
             motion.enter.connect((x, y) => track(x, y));
             motion.motion.connect((x, y) => track(x, y));
             motion.leave.connect(() => rest(false));
@@ -34,16 +34,16 @@ namespace Singularity {
             return (int) Math.ceil(size * (MAX_SCALE - 1.0)) + 4;
         }
 
-        public Singularity.Animation.MotionBin wrap(Gtk.Widget icon) {
-            var image = icon as Gtk.Image;
-            Gtk.Widget child = icon;
+        public Singularity.Animation.MotionBin wrap(Sit.Widget icon) {
+            var image = icon as Sit.Image;
+            Sit.Widget child = icon;
             if (image != null) {
                 var sharp = new DockSharpIcon(image, MAX_SCALE);
                 child = sharp;
             }
             var bin = new Singularity.Animation.MotionBin(child);
-            bin.halign = Gtk.Align.CENTER;
-            bin.valign = Gtk.Align.CENTER;
+            bin.halign = Sit.Align.CENTER;
+            bin.valign = Sit.Align.CENTER;
             if (child is DockSharpIcon) {
                 unowned Singularity.Animation.MotionBin bin_weak = bin;
                 bin.notify["scale"].connect(() => sync_sharp(bin_weak));
@@ -57,10 +57,10 @@ namespace Singularity {
             if (sharp != null) sharp.set_scale(double.max(bin.scale_x, bin.scale_y));
         }
 
-        private Singularity.Animation.MotionBin? bin_of(Gtk.Widget item) {
-            var button = item.get_data<Gtk.Button>("dock_button") ?? find_button(item);
+        private Singularity.Animation.MotionBin? bin_of(Sit.Widget item) {
+            var button = item.get_data<Sit.Button>("dock_button") ?? find_button(item);
             if (button == null) return null;
-            Gtk.Widget? child = button.get_child();
+            Sit.Widget? child = button.get_child();
             if (child == null) return null;
             var bin = child as Singularity.Animation.MotionBin;
             if (bin != null) return bin;
@@ -70,8 +70,8 @@ namespace Singularity {
             return bin;
         }
 
-        private static Gtk.Button? find_button(Gtk.Widget widget) {
-            var button = widget as Gtk.Button;
+        private static Sit.Button? find_button(Sit.Widget widget) {
+            var button = widget as Sit.Button;
             if (button != null) return button;
             for (var child = widget.get_first_child(); child != null; child = child.get_next_sibling()) {
                 var found = find_button(child);
@@ -96,7 +96,7 @@ namespace Singularity {
 
         private void track(double x, double y) {
             if (!enabled || settings.get_boolean("bar-layout-edit-mode")) return;
-            bool vertical = box.orientation == Gtk.Orientation.VERTICAL;
+            bool vertical = box.orientation == Sit.Orientation.VERTICAL;
             double cursor = vertical ? y : x;
             double size = double.max(1.0, Singularity.FormShell.dock_icon_size(settings, Singularity.FormFactor.monitor_of(box)));
             double range = size * RANGE;
@@ -142,7 +142,7 @@ namespace Singularity {
         }
 
         private void rest(bool instant) {
-            bool vertical = box.orientation == Gtk.Orientation.VERTICAL;
+            bool vertical = box.orientation == Sit.Orientation.VERTICAL;
             for (var item = box.get_first_child(); item != null; item = item.get_next_sibling()) {
                 var bin = bin_of(item);
                 if (bin == null) continue;

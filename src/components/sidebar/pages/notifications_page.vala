@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -10,7 +10,7 @@ namespace Singularity {
 
             var clear_btn = new Button.with_label(_("Clear All"));
             clear_btn.valign = Align.CENTER;
-            clear_btn.tooltip_text = _("Remove every notification from the history");
+            clear_btn.tooltip_text = _("Clear History");
             clear_btn.clicked.connect(() => {
                 SystemMonitor.get_default().notifications.clear_history();
             });

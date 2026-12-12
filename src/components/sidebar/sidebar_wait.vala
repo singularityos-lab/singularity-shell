@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -70,7 +70,7 @@ namespace Singularity {
             if (reveal) show (ticket);
         }
 
-        public static async File choose_file (Widget anchor, Gtk.FileDialog dialog, Gtk.Window? parent) throws Error {
+        public static async File choose_file (Widget anchor, Sit.FileDialog dialog, Sit.Window? parent) throws Error {
             var cancellable = new Cancellable ();
             var ticket = get_default ().begin (anchor, _("Waiting for Files"), "folder-symbolic", () => cancellable.cancel ());
             try {
@@ -83,7 +83,7 @@ namespace Singularity {
             }
         }
 
-        public static async File save_file (Widget anchor, Gtk.FileDialog dialog, Gtk.Window? parent) throws Error {
+        public static async File save_file (Widget anchor, Sit.FileDialog dialog, Sit.Window? parent) throws Error {
             var cancellable = new Cancellable ();
             var ticket = get_default ().begin (anchor, _("Waiting for Files"), "folder-symbolic", () => cancellable.cancel ());
             try {
@@ -117,7 +117,7 @@ namespace Singularity {
                 sidebar.restore_wait_state (ticket);
                 return;
             }
-            var window = root as Gtk.Window;
+            var window = root as Sit.Window;
             if (window != null) window.present ();
         }
     }
@@ -180,7 +180,7 @@ namespace Singularity {
             cancel.has_frame = false;
             cancel.add_css_class ("system-pill-button");
             cancel.tooltip_text = _("Cancel");
-            cancel.update_property (Gtk.AccessibleProperty.LABEL, _("Cancel"), -1);
+            cancel.update_property (Sit.AccessibleProperty.LABEL, _("Cancel"), -1);
             cancel.clicked.connect (() => SidebarWait.get_default ().cancel ());
             append (cancel);
             SidebarWait.get_default ().changed.connect (sync);
@@ -194,7 +194,7 @@ namespace Singularity {
             if (t == null) return;
             label.label = t.label;
             reveal_btn.tooltip_text = _("Show where this is waiting");
-            reveal_btn.update_property (Gtk.AccessibleProperty.LABEL, t.label, -1);
+            reveal_btn.update_property (Sit.AccessibleProperty.LABEL, t.label, -1);
         }
     }
 }

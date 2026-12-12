@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class ClipboardPopup : Gtk.Window {
+    public class ClipboardPopup : Sit.Window {
         private const int CARD_WIDTH = 360;
         private Box stage;
         private Singularity.Animation.MotionBin card_bin;
@@ -18,17 +18,17 @@ namespace Singularity {
         private uint _place_id = 0;
         private bool _closing = false;
 
-        public ClipboardPopup(Gtk.Application app) {
+        public ClipboardPopup(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-clipboard");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("clipboard-popup-window");
@@ -40,7 +40,7 @@ namespace Singularity {
 
             card = new Box(Orientation.VERTICAL, 8);
             card.add_css_class("clipboard-popup");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             card.width_request = CARD_WIDTH;
 
             var header = new Box(Orientation.HORIZONTAL, 8);
@@ -114,15 +114,15 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.set_propagation_phase(PropagationPhase.CAPTURE);
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     close_popup();
                     return true;
                 }
-                if (keyval == Gdk.Key.Down || keyval == Gdk.Key.Up) {
-                    move_selection(keyval == Gdk.Key.Down ? 1 : -1);
+                if (keyval == Sit.Key.Down || keyval == Sit.Key.Up) {
+                    move_selection(keyval == Sit.Key.Down ? 1 : -1);
                     return true;
                 }
-                if (keyval == Gdk.Key.Delete && search.text == "") {
+                if (keyval == Sit.Key.Delete && search.text == "") {
                     var row = list.get_selected_row();
                     if (row != null) ClipboardHistory.get_default().model.remove(row.get_data<uint>("entry-id"));
                     return true;
@@ -136,7 +136,7 @@ namespace Singularity {
                 int ox = 0;
                 int oy = 0;
                 var surface = get_surface();
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (surface != null && display != null) {
                     var monitor = display.get_monitor_at_surface(surface);
                     if (monitor != null) {
@@ -193,7 +193,7 @@ namespace Singularity {
             clear_btn.visible = history.enabled;
             if (!history.enabled) {
                 empty.title = _("Clipboard History Is Off");
-                empty.description = _("Turn it on to keep what you copy and paste it again later.");
+                empty.description = _("Keeps copied text and images for pasting later.");
                 var on = new Button.with_label(_("Turn On"));
                 on.add_css_class("pill");
                 on.add_css_class("suggested-action");
@@ -210,7 +210,7 @@ namespace Singularity {
             if (items.size == 0) {
                 bool searching = search.text.strip() != "";
                 empty.title = searching ? _("No Matches") : _("Nothing Copied Yet");
-                empty.description = searching ? _("Try other words.") : _("Text and images you copy show up here. Passwords are never kept.");
+                empty.description = searching ? "" : _("Passwords are never stored.");
                 empty.child = null;
                 body.visible_child_name = "empty";
                 return;
@@ -232,7 +232,7 @@ namespace Singularity {
             box.margin_end = 4;
             if (entry.is_image) {
                 try {
-                    var tex = Gdk.Texture.from_bytes(entry.data);
+                    var tex = Sit.Texture.from_bytes(entry.data);
                     var pic = new Image.from_paintable(tex);
                     pic.pixel_size = 72;
                     pic.hexpand = true;

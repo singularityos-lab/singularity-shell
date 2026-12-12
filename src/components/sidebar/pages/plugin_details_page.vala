@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Peas;
 using Singularity.Widgets;
 
@@ -77,7 +77,7 @@ namespace Singularity.SidebarPages {
         private void build_settings_section() {
             if (!manager.is_plugin_enabled(info.get_module_name())) {
                  var group = new PreferencesGroup(_("Status"));
-                 var row = new ActionRow(_("Plugin is disabled"));
+                 var row = new ActionRow(_("Plugin off"));
                  var btn = new Button.with_label(_("Enable"));
                  btn.valign = Align.CENTER;
                  btn.clicked.connect(() => {
@@ -92,7 +92,7 @@ namespace Singularity.SidebarPages {
 
             // Add Disable button
             var group_status = new PreferencesGroup(_("Status"));
-            var row_status = new ActionRow(_("Plugin is enabled"));
+            var row_status = new ActionRow(_("Plugin on"));
             var btn_disable = new Button.with_label(_("Disable"));
             btn_disable.valign = Align.CENTER;
             btn_disable.add_css_class("destructive-action");
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
                 add_group(group);
             } else {
                 var group = new PreferencesGroup(_("Settings"));
-                var row = new ActionRow(_("No settings available"));
+                var row = new ActionRow(_("No settings"));
                 group.add_row(row);
                 add_group(group);
             }

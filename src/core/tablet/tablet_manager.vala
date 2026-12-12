@@ -150,9 +150,9 @@ namespace Singularity.Tablet {
                 warning("tablet: invalid shortcut %s", text);
                 return;
             }
-            uint keysym = Gdk.keyval_from_name(key);
-            if (keysym == Gdk.Key.VoidSymbol || keysym == 0) keysym = Gdk.keyval_from_name(key.down());
-            if (keysym == Gdk.Key.VoidSymbol || keysym == 0) {
+            uint keysym = Sit.keyval_from_name(key);
+            if (keysym == Sit.Key.VoidSymbol || keysym == 0) keysym = Sit.keyval_from_name(key.down());
+            if (keysym == Sit.Key.VoidSymbol || keysym == 0) {
                 warning("tablet: unknown key %s", key);
                 return;
             }

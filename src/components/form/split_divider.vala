@@ -1,16 +1,16 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class SplitDivider : Gtk.Window {
+    public class SplitDivider : Sit.Window {
         private const int HANDLE = 36;
         private const double MIN_SHARE = 0.25;
         private const double DISMISS_SHARE = 0.14;
         private const double[] STOPS = { 1.0 / 3.0, 0.5, 2.0 / 3.0 };
 
-        private unowned Gdk.Monitor _monitor;
-        private Gdk.Rectangle _area;
+        private unowned Sit.Monitor _monitor;
+        private Sit.Rectangle _area;
         private void* _left = null;
         private void* _right = null;
         private int _gap = 0;
@@ -26,18 +26,18 @@ namespace Singularity {
 
         public signal void dismissed_side(void* gone, void* kept);
 
-        public SplitDivider(Gtk.Application app, Gdk.Monitor monitor, int top, int bottom) {
+        public SplitDivider(Sit.Application app, Sit.Monitor monitor, int top, int bottom) {
             Object(application: app);
             _monitor = monitor;
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-split-divider");
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
-            set_margin(this, GtkLayerShell.Edge.TOP, top);
-            set_margin(this, GtkLayerShell.Edge.BOTTOM, bottom);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_margin(this, Sit.LayerShell.Edge.TOP, top);
+            set_margin(this, Sit.LayerShell.Edge.BOTTOM, bottom);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("split-divider");
@@ -79,7 +79,7 @@ namespace Singularity {
             map.connect_after(() => update_input_region());
         }
 
-        public Gdk.Monitor monitor { get { return _monitor; } }
+        public Sit.Monitor monitor { get { return _monitor; } }
 
         public void track(void* left, void* right, int split, int gap) {
             if (_dragging) return;

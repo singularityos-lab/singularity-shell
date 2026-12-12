@@ -193,12 +193,12 @@ namespace Singularity {
         public async void run(string mode, string device) throws Error {
             try {
                 yield SystemService.call(service, object_path, mode == "install" ? "Install" : "Uninstall",
-                    new Variant("(s)", device), _("The driver installer is not available"));
+                    new Variant("(s)", device), _("The driver installer is unavailable"));
             } catch (IOError.PERMISSION_DENIED e) {
                 throw new IOError.CANCELLED(e.message);
             } catch (IOError.FAILED e) {
                 throw new IOError.FAILED(e.message != "" ? e.message
-                    : mode == "install" ? _("The driver could not be installed") : _("The driver could not be removed"));
+                    : mode == "install" ? _("Couldn't install the driver") : _("Couldn't remove the driver"));
             }
         }
     }

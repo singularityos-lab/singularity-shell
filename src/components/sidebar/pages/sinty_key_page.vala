@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.SintyKey;
 
@@ -22,19 +22,19 @@ namespace Singularity.SidebarPages {
             empty = new StatusPage();
             empty.icon_name = "sinty-key";
             empty.title = _("Insert a Drive");
-            empty.description = _("A Sinty Key keeps your files encrypted on a USB drive and opens them with your PIN on any Sinty OS computer.");
+            empty.description = _("Encrypted files on a USB drive, unlocked with your PIN on any Sinty OS computer.");
             add_widget(empty);
 
             running_group = new PreferencesGroup(_("This Computer"));
             bool guest = FileUtils.test("/run/sinty-key/guest", FileTest.EXISTS);
             running_group.add_row(key_row(_("Running from your Sinty Key"),
-                guest ? _("Open as a guest, nothing is kept on this computer") : _("Open, this computer is remembered"),
+                guest ? _("Guest session, nothing stays on this computer") : _("Open, computer remembered"),
                 guest ? "sinty-key-guest" : "sinty-key-open"));
             running_group.visible = guest || FileUtils.test("/run/sinty-key/portable", FileTest.EXISTS);
             add_group(running_group);
 
             rescue_group = new PreferencesGroup(_("Rescue This Computer"),
-                _("When this computer does not start, its files can be copied, its logs read and Sinty OS reinstalled from your Key."));
+                _("From your Key: copy files, read logs and reinstall Sinty OS on a computer that does not start."));
             rescue_group.visible = false;
             add_group(rescue_group);
             if (running_group.visible) refresh_rescue.begin();
@@ -42,12 +42,12 @@ namespace Singularity.SidebarPages {
             drives_group = new PreferencesGroup(_("Drives"));
             add_group(drives_group);
             trusted_group = new PreferencesGroup(_("Trusted Devices"),
-                _("Keys, screens and phones this computer trusts. A revoked Key opens here only with its recovery code."));
+                _("A revoked Key opens here only with its recovery code."));
             trusted_group.visible = false;
             add_group(trusted_group);
             refresh_trusted.begin();
             badge_group = new PreferencesGroup(_("Other Keys"),
-                _("A Sinty Key without an account here can open its own session on this computer. Its files stay on the Key, and nothing is left here when it is removed."));
+                _("Keys without an account here open their own session. Files stay on the Key, nothing stays here."));
             badge_group.visible = false;
             add_group(badge_group);
             refresh_badge.begin();
@@ -77,7 +77,7 @@ namespace Singularity.SidebarPages {
 
         public static string state_text(KeyInfo info) {
             switch (info.mode) {
-                case "trusted": return _("Open, this computer is remembered");
+                case "trusted": return _("Open, computer remembered");
                 case "guest": return _("Open as a guest");
             }
             return _("Locked");
@@ -158,8 +158,8 @@ namespace Singularity.SidebarPages {
             try {
                 if (key) yield Client.get_default().update_startup_key(device);
                 else yield Client.get_default().update_from_startup_key(device);
-                row.subtitle = key ? _("Updated. The Key starts the new version the next time it starts a computer.")
-                                   : _("Updated. Restart this computer to start the new version.");
+                row.subtitle = key ? _("Updated. The new version runs from the next start.")
+                                   : _("Updated. Restart to run the new version.");
                 update.visible = false;
             } catch (KeyError e) {
                 row.subtitle = e.message;
@@ -332,11 +332,11 @@ namespace Singularity.SidebarPages {
             var group = new PreferencesGroup(_("Choose a Kind of Key"),
                 _("Everything on %s is erased.").printf(drive.name));
             group.add_row(choice(view, drive, _("Key for Your Files"),
-                _("Your files encrypted with a PIN, opened on any Sinty OS computer"), "sinty-key-new", 0));
+                _("Encrypted files, unlocked with a PIN on any Sinty OS computer"), "sinty-key-new", 0));
             group.add_row(choice(view, drive, _("Startup Key"),
-                _("Sinty OS from this computer, started on any computer from the drive"), "sinty-key-startup", 1));
+                _("This computer's Sinty OS, bootable on any computer"), "sinty-key-startup", 1));
             group.add_row(choice(view, drive, _("Restore a Key"),
-                _("From a backup file and its recovery code"), "sinty-key-restore", 2));
+                "", "sinty-key-restore", 2));
             add_group(group);
         }
 
@@ -351,9 +351,9 @@ namespace Singularity.SidebarPages {
                         open_kind(view, drive, kind);
                         return;
                     }
-                    var app = GLib.Application.get_default() as Gtk.Application;
+                    var app = GLib.Application.get_default() as Sit.Application;
                     var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Use %s Anyway?").printf(drive.name), health.icon_name(),
-                        "%s\n\n%s".printf(health.explain(), _("A Key on this drive may stop working and take your files with it.")),
+                        "%s\n\n%s".printf(health.explain(), _("A Key on this drive may stop working and lose your files.")),
                         _("Use Anyway"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
                     dlg.response.connect((answer) => {
                         if (answer == ConfirmDialog.Response.PRIMARY) open_kind(view, drive, kind);
@@ -439,9 +439,9 @@ namespace Singularity.SidebarPages {
 
         private void describe() {
             if (foreign()) {
-            group.description = _("Sinty OS for %s is downloaded and copied to %s, which then starts those computers from USB. Everything on the drive is erased.").printf(arch_label(arch), drive.name);
+            group.description = _("Downloads Sinty OS for %s to %s, which then boots those computers from USB. Erases the drive.").printf(arch_label(arch), drive.name);
             } else {
-            group.description = _("Sinty OS from this computer is copied to %s, which then starts any computer that boots from USB. Everything on the drive is erased.").printf(drive.name);
+            group.description = _("Copies this computer's Sinty OS to %s, bootable on any computer from USB. Erases the drive.").printf(drive.name);
             }
         }
 
@@ -471,8 +471,8 @@ namespace Singularity.SidebarPages {
             if (arch_row != null) arch_row.sensitive = false;
             status.visible = true;
             status.label = foreign()
-            ? _("Downloading Sinty OS for %s. This takes a while, keep the drive connected…").printf(arch_label(arch))
-            : _("Copying Sinty OS. This takes a few minutes, keep the drive connected…");
+            ? _("Downloading Sinty OS for %s. Keep the drive connected…").printf(arch_label(arch))
+            : _("Copying Sinty OS. Keep the drive connected…");
             var ticket = SidebarWait.get_default().begin(this, _("Making a Startup Key"), "drive-removable-media-symbolic");
             progress_bar.fraction = 0;
             progress_row.subtitle = "";
@@ -488,7 +488,7 @@ namespace Singularity.SidebarPages {
             } else {
                 yield Client.get_default().make_bootable(drive.device);
             }
-            status.label = _("The Startup Key is ready. Start a computer from it to use Sinty OS.");
+            status.label = _("Startup Key ready.");
             } catch (KeyError e) {
             status.label = e.message;
             go.sensitive = true;
@@ -553,7 +553,7 @@ namespace Singularity.SidebarPages {
             base(_("Key for Your Files"));
             this.drive = drive;
             form = new PreferencesGroup(_("Choose a PIN"),
-                _("Everything on %s is erased. Files you put in its Data folder are encrypted.").printf(drive.name));
+                _("Erases %s. Files in its Data folder are encrypted.").printf(drive.name));
             pin = new PasswordRow(_("PIN"));
             again = new PasswordRow(_("Repeat PIN"));
             make = row_button(_("Make Key"), true);
@@ -570,11 +570,11 @@ namespace Singularity.SidebarPages {
         private async void create() {
             status.visible = true;
             if (pin.text.length < 4) {
-                status.label = _("The PIN needs at least 4 characters.");
+                status.label = _("At least 4 characters.");
                 return;
             }
             if (pin.text != again.text) {
-                status.label = _("The two PINs are different.");
+                status.label = _("The PINs differ.");
                 return;
             }
             make.sensitive = false;
@@ -603,7 +603,7 @@ namespace Singularity.SidebarPages {
 
     internal PreferencesGroup code_group(string code, Widget owner) {
         var group = new PreferencesGroup(_("Recovery Code"),
-            _("Write it down and keep it apart from the Key. It is the only way back in if you forget the PIN or lose the Key."));
+            _("Write it down and store it apart from the Key. It is the only way in without the PIN or the Key."));
         var row = new ActionRow(code, "", "dialog-password-symbolic");
         var copy = new Button.from_icon_name("edit-copy-symbolic");
         copy.add_css_class("flat");
@@ -630,7 +630,7 @@ namespace Singularity.SidebarPages {
             base(_("Restore a Sinty Key"));
             this.drive = drive;
             form = new PreferencesGroup(_("Restore from a Backup"),
-                _("Everything on %s is erased, then the files of the backup go into its Data folder. It becomes a new Key with a new PIN and a new recovery code.").printf(drive.name));
+                _("Erases %s and restores the backup into its Data folder, with a new PIN and recovery code.").printf(drive.name));
             file_row = new ActionRow(_("Backup File"), _("None chosen"), "document-open-symbolic");
             var choose = row_button(_("Choose…"), false);
             choose.clicked.connect(() => choose_file.begin());
@@ -653,7 +653,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void choose_file() {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Choose a Backup");
             try {
                 var file = yield SidebarWait.choose_file(this, dialog, null);
@@ -667,15 +667,15 @@ namespace Singularity.SidebarPages {
         private async void restore() {
             status.visible = true;
             if (source == null) {
-                status.label = _("Choose the backup file first.");
+                status.label = _("Choose a backup file.");
                 return;
             }
             if (pin.text.length < 4) {
-                status.label = _("The PIN needs at least 4 characters.");
+                status.label = _("At least 4 characters.");
                 return;
             }
             if (pin.text != again.text) {
-                status.label = _("The two PINs are different.");
+                status.label = _("The PINs differ.");
                 return;
             }
             go.sensitive = false;
@@ -710,20 +710,20 @@ namespace Singularity.SidebarPages {
         private bool strong = false;
 
         public SintyKeyDetailPage(SettingsView view, string drive) {
-            base(Path.get_basename(drive));
+            base(GLib.Path.get_basename(drive));
             this.drive = drive;
             state_group = new PreferencesGroup();
             computers_group = new PreferencesGroup(_("Remembered Computers"),
-                _("On these computers the Key is also sealed in the security chip, which blocks guessing the PIN and refuses older copies of the Key."));
+                _("On these computers the security chip also seals the Key, blocking PIN guessing and older copies."));
             security_group = new PreferencesGroup(_("Security Keys"),
-                _("With a FIDO2 security key the Key opens only when one of its security keys is plugged in and touched, together with the PIN. Register a spare and keep it apart. The recovery code still opens the Key without them."));
+                _("With a FIDO2 security key, unlocking requires the PIN and a touch on one of the Key's security keys. Register a spare and store it separately. The recovery code still unlocks the Key."));
             pin_group = new PreferencesGroup(_("Change PIN"));
             backup_group = new PreferencesGroup(_("Backup"),
-                _("The backup is one encrypted file that opens only with the recovery code. Keep it on another drive or online."));
+                _("One encrypted file, opened only with the recovery code. Store it on another drive or online."));
             recovery_group = new PreferencesGroup(_("Forgot the PIN?"),
-                _("Enter the recovery code you wrote down when the Key was made, then choose a new PIN."));
+                _("Enter the recovery code from when the Key was made, then a new PIN."));
             home_group = new PreferencesGroup(_("Your Home"),
-                _("Move your files and settings between this computer and the Key. They are encrypted again with the keys of the side they land on, and every file is checked before the original can be deleted."));
+                _("Moves files and settings between this computer and the Key, re-encrypted for the destination. Every file is verified before the original can be deleted."));
             home_group.visible = false;
             home_status = status_label();
             add_group(state_group);
@@ -755,7 +755,7 @@ namespace Singularity.SidebarPages {
             }
             if (info.unlocked) {
                 var row = key_row(SintyKeyPage.state_text(info),
-                    info.mode == "guest" ? _("Your files in the Data folder are available. This computer is not remembered, so the PIN is the only protection here.") : _("Your files in the Data folder are available."),
+                    info.mode == "guest" ? _("Data folder unlocked. This computer is not remembered, so only the PIN protects it.") : _("Data folder unlocked."),
                     info.mode == "guest" ? "sinty-key-guest" : "sinty-key-open");
                 var lock_btn = row_button(_("Lock"), false);
                 lock_btn.clicked.connect(() => lock_key.begin());
@@ -788,7 +788,7 @@ namespace Singularity.SidebarPages {
                 computers_group.add_row(row);
             }
             if (!here && info.unlocked) {
-                var row = new ActionRow(_("Remember This Computer"), _("Unlock here with the PIN alone, protected by this computer's security chip."), "computer-symbolic");
+                var row = new ActionRow(_("Remember This Computer"), _("PIN-only unlock here, protected by the security chip."), "computer-symbolic");
                 var remember = row_button(_("Remember"), false);
                 remember.clicked.connect(() => remember_computer.begin());
                 row.add_suffix(remember);
@@ -818,15 +818,15 @@ namespace Singularity.SidebarPages {
                 add_done_row(_("Your Home Is on This Computer"), "from-key", _("Delete from the Key"));
             } else {
                 add_move_row(_("Move Your Home to the Key"), "to-key", to_key == "copying",
-                    _("Take your files and settings to any Sinty OS computer."), _("Move"));
+                    "", _("Move"));
                 add_move_row(_("Bring Your Home from the Key"), "from-key", from_key == "copying",
-                    _("Copy the home kept on the Key into your account here."), _("Bring"));
+                    "", _("Bring"));
             }
             home_group.visible = true;
         }
 
         private void add_move_row(string title, string direction, bool stopped, string subtitle, string label) {
-            var row = new ActionRow(title, stopped ? _("Interrupted. It continues where it stopped.") : subtitle, "user-home-symbolic");
+            var row = new ActionRow(title, stopped ? _("Interrupted. Resumes where it stopped.") : subtitle, "user-home-symbolic");
             var go = row_button(stopped ? _("Continue") : label, false);
             go.clicked.connect(() => move_home.begin(direction, row, go));
             row.add_suffix(go);
@@ -834,7 +834,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void add_done_row(string title, string direction, string delete_label) {
-            var row = new ActionRow(title, _("Every file was copied and checked."), "user-home-symbolic");
+            var row = new ActionRow(title, _("Every file copied and verified."), "user-home-symbolic");
             var keep = row_button(_("Keep Both"), false);
             var del = row_button(delete_label, false);
             del.add_css_class("destructive-action");
@@ -844,8 +844,8 @@ namespace Singularity.SidebarPages {
                     confirm_delete = direction;
                     del.label = _("Delete Now");
                     home_say(direction == "to-key"
-                        ? _("The files are checked once more, then deleted from this computer. Sign out right after.")
-                        : _("The files are checked once more, then deleted from the Key."));
+                        ? _("Verifies again, then deletes from this computer. Sign out right after.")
+                        : _("Verifies again, then deletes from the Key."));
                     return;
                 }
                 confirm_delete = "";
@@ -881,7 +881,7 @@ namespace Singularity.SidebarPages {
             home_say(remove ? _("Checking and deleting…") : "");
             try {
                 yield Client.get_default().finish_move(drive, direction, remove);
-                home_say(remove && direction == "to-key" ? _("Your home now lives on the Key. Sign out of this computer.") : "");
+                home_say(remove && direction == "to-key" ? _("Your home is on the Key. Sign out of this computer.") : "");
             } catch (KeyError e) {
                 home_say(e.message);
             }
@@ -971,17 +971,17 @@ namespace Singularity.SidebarPages {
         private async void add_security_key(EntryRow name, PasswordRow key_pin, Label status, Button add) {
             status.visible = true;
             if (pin_cache == "") {
-                status.label = _("Unlock the Key with its PIN first.");
+                status.label = _("Unlock the Key first.");
                 return;
             }
             if (name.text.strip() == "") {
-                status.label = _("Give the security key a name.");
+                status.label = _("Name the security key.");
                 return;
             }
             add.sensitive = false;
             status.label = strong
-                ? _("Touch a security key of this Key, then touch the new one…")
-                : _("Plug in the security key and touch it when it blinks, up to two times…");
+                ? _("Touch a registered security key, then the new one…")
+                : _("Insert the security key and touch it when it blinks, up to twice…");
             try {
                 yield Client.get_default().add_security_key(drive, pin_cache, name.text.strip(), key_pin.text);
                 yield refresh();
@@ -993,7 +993,7 @@ namespace Singularity.SidebarPages {
 
         private async void remove_security_key(string id) {
             if (pin_cache == "") {
-                security_group.add_row(new ActionRow(_("Unlock the Key with its PIN first."), "", "dialog-warning-symbolic"));
+                security_group.add_row(new ActionRow(_("Unlock the Key first."), "", "dialog-warning-symbolic"));
                 return;
             }
             try {
@@ -1019,12 +1019,12 @@ namespace Singularity.SidebarPages {
             string secret = pin.text != "" ? pin.text : pin_cache;
             status.visible = true;
             if (secret == "") {
-                status.label = _("Enter the PIN of the Key.");
+                status.label = _("Enter the Key's PIN.");
                 return;
             }
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Save Backup");
-            dialog.initial_name = "%s.sintykey".printf(Path.get_basename(drive));
+            dialog.initial_name = "%s.sintykey".printf(GLib.Path.get_basename(drive));
             File? file = null;
             try {
                 file = yield SidebarWait.save_file(this, dialog, null);
@@ -1062,7 +1062,7 @@ namespace Singularity.SidebarPages {
         private async void change_pin(PasswordRow current, PasswordRow fresh, PasswordRow again, Label status) {
             status.visible = true;
             if (fresh.text != again.text) {
-                status.label = _("The two PINs are different.");
+                status.label = _("The PINs differ.");
                 return;
             }
             try {
@@ -1086,7 +1086,7 @@ namespace Singularity.SidebarPages {
             drop_button = row_button(_("Set PIN and Remove Security Keys"), false);
             drop_button.add_css_class("destructive-action");
             drop_button.visible = strong;
-            var drop_row = new ActionRow(_("Lost the Security Keys Too?"), _("The Key goes back to PIN and computer only."), "security-high-symbolic");
+            var drop_row = new ActionRow(_("Lost the Security Keys Too?"), _("The Key reverts to PIN and computer only."), "security-high-symbolic");
             drop_row.add_suffix(drop_button);
             drop_button.bind_property("visible", drop_row, "visible", BindingFlags.SYNC_CREATE);
             recovery_group.add_row(code);
@@ -1103,7 +1103,7 @@ namespace Singularity.SidebarPages {
                 if (drop) yield Client.get_default().recover_without_security_keys(drive, code.text, fresh.text);
                 else yield Client.get_default().recover(drive, code.text, fresh.text);
                 code.text = fresh.text = "";
-                status.label = _("New PIN set. Unlock the Key with it.");
+                status.label = _("New PIN set.");
                 yield refresh();
             } catch (KeyError e) {
                 status.label = e.message;

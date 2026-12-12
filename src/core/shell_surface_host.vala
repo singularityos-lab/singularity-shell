@@ -1,5 +1,5 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -10,16 +10,16 @@ namespace Singularity {
      * widget. This is how a plugin can replace e.g. the dock's look without
      * reimplementing the layer-shell plumbing.
      */
-    public class ShellSurfaceHost : Gtk.Window {
-        public ShellSurfaceHost(Gtk.Application app, ShellSurfaceProvider provider,
-                                Gdk.Monitor monitor) {
+    public class ShellSurfaceHost : Sit.Window {
+        public ShellSurfaceHost(Sit.Application app, ShellSurfaceProvider provider,
+                                Sit.Monitor monitor) {
             Object(application: app);
             add_css_class("singularity");
             add_css_class("singularity-shell");
 
             init_for_window(this);
-            GtkLayerShell.set_monitor(this, monitor);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_monitor(this, monitor);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
 
             apply_anchor(provider.anchor);
 
@@ -32,32 +32,32 @@ namespace Singularity {
         private void apply_anchor(ShellSurfaceAnchor a) {
             switch (a) {
                 case ShellSurfaceAnchor.BOTTOM:
-                    set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                    set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                     set_exclusive_zone(this, 0);
                     break;
                 case ShellSurfaceAnchor.TOP:
-                    set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                    set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                    set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                    set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
                     auto_exclusive_zone_enable(this);
                     break;
                 case ShellSurfaceAnchor.LEFT:
-                    set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                    set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                    set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                    set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                    set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                     set_exclusive_zone(this, 0);
                     break;
                 case ShellSurfaceAnchor.RIGHT:
-                    set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-                    set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                    set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+                    set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                    set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
                     set_exclusive_zone(this, 0);
                     break;
                 case ShellSurfaceAnchor.FULLSCREEN:
-                    set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                    set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-                    set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                    set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                    set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+                    set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                    set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
                     set_exclusive_zone(this, -1);
                     break;
             }

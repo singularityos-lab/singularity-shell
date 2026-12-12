@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Gee;
 using Singularity.Widgets;
@@ -29,7 +29,7 @@ namespace Singularity {
         private SelectionRow? decorations_side_row;
         private WallpaperPreviewWidget preview_widget;
         private FlowBox wallpaper_grid;
-        private Gtk.Box wallpaper_source_container;
+        private Sit.Box wallpaper_source_container;
         private string[] wallpaper_collection_roots;
 
         private Gee.ArrayList<WallpaperCollectionInfo> wallpaper_collections = new Gee.ArrayList<WallpaperCollectionInfo>();
@@ -100,7 +100,7 @@ namespace Singularity {
             return row;
         }
 
-        private void update_material_rows(Gtk.Widget[] effect_rows, Gtk.Widget[] liquid_rows) {
+        private void update_material_rows(Sit.Widget[] effect_rows, Sit.Widget[] liquid_rows) {
             string effect = settings.get_string("background-effect");
             foreach (var row in effect_rows) row.visible = effect != "disabled";
             foreach (var row in liquid_rows) row.visible = effect == "liquid";
@@ -150,10 +150,10 @@ namespace Singularity {
             if (safe_mode.active) {
                 var recovery_group = new PreferencesGroup(
                     _("Safe Mode"),
-                    _("The desktop recovered from repeated startup crashes. Your settings were not erased; optional startup features are temporarily inactive."));
+                    _("The desktop crashed repeatedly at startup. Settings are intact; optional startup features are off for this session."));
                 var recovery_row = new ActionRow(
                     _("Recovery session active"),
-                    safe_mode.reason + ". " + _("Click to report a crash on GitHub if this seems relevant."),
+                    safe_mode.reason + ". " + _("Report the crash on GitHub"),
                     "dialog-warning-symbolic");
                 recovery_row.activated.connect(() => {
                     try {
@@ -167,13 +167,13 @@ namespace Singularity {
                 recovery_group.add_row(recovery_row);
                 var restart_normal = new ActionRow(
                     _("Restart Normal Session"),
-                    _("Use your repaired settings on the next login"),
+                    _("Applies at the next login"),
                     "view-refresh-symbolic");
                 restart_normal.activated.connect(() => {
                     if (safe_mode.clear_marker()) {
                         SessionManager.get_default().logout();
                     } else {
-                        restart_normal.subtitle = _("Could not clear the Safe Mode marker; see the desktop log");
+                        restart_normal.subtitle = _("Couldn't clear the Safe Mode marker. Details in the desktop log.");
                     }
                 });
                 recovery_group.add_row(restart_normal);
@@ -210,12 +210,12 @@ namespace Singularity {
             var preview_group = new PreferencesGroup(_("Current Wallpaper"));
             var preview_widget = new WallpaperPreviewWidget();
             preview_widget.select_clicked.connect(() => {
-                var dialog = new Gtk.FileDialog();
+                var dialog = new Sit.FileDialog();
                 dialog.title = _("Select Wallpaper");
-                var images = new Gtk.FileFilter();
+                var images = new Sit.FileFilter();
                 images.name = _("Images");
-                images.add_pixbuf_formats();
-                var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+                images.add_image_formats();
+                var filters = new GLib.ListStore(typeof(Sit.FileFilter));
                 filters.append(images);
                 dialog.filters = filters;
                 dialog.default_filter = images;
@@ -223,7 +223,7 @@ namespace Singularity {
                     try {
                         var file = SidebarWait.choose_file.end(result);
                         set_wallpaper(file.get_uri());
-                    } catch (Gtk.DialogError.DISMISSED e) {
+                    } catch (Sit.DialogError.DISMISSED e) {
                         // The user dismissed the portal chooser.
                     } catch (Error e) {
                         warning("Wallpaper picker failed: %s", e.message);
@@ -238,14 +238,14 @@ namespace Singularity {
             var grid_group = new PreferencesGroup(_("Gallery"));
 
             wallpaper_collection_roots = compute_collection_roots();
-            wallpaper_source_container = new Gtk.Box(Orientation.VERTICAL, 0);
+            wallpaper_source_container = new Sit.Box(Orientation.VERTICAL, 0);
             var source_container_row = new PreferencesRow();
             source_container_row.set_child(wallpaper_source_container);
             grid_group.add_row(source_container_row);
             refresh_wallpaper_sources();
 
             var online_row = new ActionRow(_("Explore Wallpaper Sources"),
-                _("Browse sources enabled from Plugins"), "image-x-generic-symbolic");
+                _("Sources enabled in Plugins"), "image-x-generic-symbolic");
             online_row.activated.connect(() => {
                 view.navigate_to("wallpaper-browser");
             });
@@ -274,7 +274,7 @@ namespace Singularity {
             grid_group.add_row(grid_row);
 
             var rotate_row = new SwitchRow(_("Rotate Wallpapers"),
-                _("Automatically change the wallpaper on a timer"),
+                "",
                 rotation_state.get_rotate_enabled());
             grid_group.add_row(rotate_row);
 
@@ -295,7 +295,7 @@ namespace Singularity {
             // the overlay for the current wallpaper without waiting for the
             // next rotation cycle.
             var attribution_row = new SwitchRow(_("Show Wallpaper Info"),
-                _("Display title and photographer credit on the desktop background"),
+                _("Title and photographer on the desktop"),
                 settings.get_boolean("show-wallpaper-attribution"));
             grid_group.add_row(attribution_row);
             attribution_row.switch_btn.notify["active"].connect(() => {
@@ -324,7 +324,7 @@ namespace Singularity {
 
             if (settings.settings_schema.has_key("show-wallpaper-controls")) {
                 var controls_row = new SwitchRow(_("Wallpaper Controls in the Top Bar"),
-                    _("Previous, next, pause and favorite buttons for the wallpaper"),
+                    _("Previous, next, pause and favorite"),
                     settings.get_boolean("show-wallpaper-controls"));
                 settings.bind("show-wallpaper-controls", controls_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 grid_group.add_row(controls_row);
@@ -413,7 +413,7 @@ namespace Singularity {
             if (ArtistPackManager.get_default().is_available()) {
                 artist_pack_group = new PreferencesGroup(
                     _("Artist Packs"),
-                    _("Curated wallpaper packs, installed through the system package manager."));
+                    _("Installed through the system package manager."));
                 var artist_pack_refresh_btn = new Button.from_icon_name("view-refresh-symbolic");
                 artist_pack_refresh_btn.valign = Align.CENTER;
                 artist_pack_refresh_btn.tooltip_text = _("Refresh");
@@ -454,7 +454,7 @@ namespace Singularity {
                 bool shell_dark = _tm != "light";
                 bool app_dark = _tm == "dark";
                 string accent_name = settings.get_string("accent-color");
-                Gdk.RGBA ac = Gdk.RGBA();
+                Sit.RGBA ac = Sit.RGBA();
                 switch (accent_name) {
                     case "teal":   ac.parse("#2190a4"); break;
                     case "green":  ac.parse("#3a944a"); break;
@@ -621,7 +621,7 @@ namespace Singularity {
             var effect_row = new SelectionRow.with_options(
                 _("Background Effect"), effect_options,
                 settings.get_string("background-effect"));
-            effect_row.subtitle = _("Material behind transparent windows and desktop surfaces");
+            effect_row.subtitle = "";
             effect_row.selected.connect((mode) => {
                 if (settings.get_string("background-effect") != mode)
                     settings.set_string("background-effect", mode);
@@ -630,7 +630,7 @@ namespace Singularity {
 
             var transparency_row = new ActionRow(
                 _("Window Transparency"),
-                _("Amount of wallpaper visible through app windows"));
+                _("Wallpaper visible through app windows"));
             transparency_row.activatable = false;
             var transparency_scale = new Scale.with_range(
                 Orientation.HORIZONTAL, 0, 90, 1);
@@ -648,7 +648,7 @@ namespace Singularity {
 
             var blur_strength_row = new ActionRow(
                 _("Blur Strength"),
-                _("Amount of background blur used by the material"));
+                "");
             blur_strength_row.activatable = false;
             var blur_strength_scale = new Scale.with_range(
                 Orientation.HORIZONTAL, 0, 100, 1);
@@ -665,31 +665,31 @@ namespace Singularity {
             material_group.add_row(blur_strength_row);
 
             var card_transparency_row = material_scale_row(_("Menu and Card Transparency"),
-                _("Amount of wallpaper visible through menus, notifications and dialogs"), "card-transparency", 90);
+                _("Wallpaper visible through menus, notifications and dialogs"), "card-transparency", 90);
             material_group.add_row(card_transparency_row);
             var tint_row = material_scale_row(_("Tint"),
-                _("Amount of accent color in the material"), "glass-tint", 40);
+                "", "glass-tint", 40);
             material_group.add_row(tint_row);
             bool has_shell_tint = settings.settings_schema.has_key("shell-accent-tint");
             var shell_tint_row = new SwitchRow(_("Tint the Top Bar and Dock"),
-                _("Use the same accent tint on the top bar and the Dock"),
+                "",
                 has_shell_tint && settings.get_boolean("shell-accent-tint"));
             if (has_shell_tint) {
                 settings.bind("shell-accent-tint", shell_tint_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 material_group.add_row(shell_tint_row);
             }
             var vibrancy_row = material_scale_row(_("Vibrancy"),
-                _("Color saturation of what shows through"), "glass-vibrancy", 100);
+                _("Saturation of the backdrop"), "glass-vibrancy", 100);
             material_group.add_row(vibrancy_row);
             var refraction_row = material_scale_row(_("Refraction"),
-                _("How much the edge of liquid glass bends the backdrop"), "liquid-refraction", 100);
+                _("Backdrop bending at the edges"), "liquid-refraction", 100);
             material_group.add_row(refraction_row);
             var highlight_row = material_scale_row(_("Edge Light"),
-                _("Light caught by the rim of liquid glass"), "liquid-highlight", 100);
+                _("Highlight on the edges"), "liquid-highlight", 100);
             material_group.add_row(highlight_row);
 
-            Gtk.Widget[] effect_rows = { transparency_row, card_transparency_row, blur_strength_row, tint_row, shell_tint_row, vibrancy_row };
-            Gtk.Widget[] liquid_rows = { refraction_row, highlight_row };
+            Sit.Widget[] effect_rows = { transparency_row, card_transparency_row, blur_strength_row, tint_row, shell_tint_row, vibrancy_row };
+            Sit.Widget[] liquid_rows = { refraction_row, highlight_row };
             update_material_rows(effect_rows, liquid_rows);
             settings.changed["background-effect"].connect(() => {
                 update_material_rows(effect_rows, liquid_rows);
@@ -784,7 +784,7 @@ namespace Singularity {
                 var da = new DrawingArea();
                 da.set_size_request(24, 24);
                 da.set_draw_func((area, ctx, w, h) => {
-                    Gdk.RGBA c = Gdk.RGBA();
+                    Sit.RGBA c = Sit.RGBA();
                     if (color == "wallpaper") {
                         string uri = settings.get_string("background-picture-uri");
                         string dyn_hex = "#3584e4";
@@ -887,12 +887,12 @@ namespace Singularity {
             // Init HSV from stored value
             {
                 string stored = settings.get_string("custom-accent-color");
-                Gdk.RGBA ic = Gdk.RGBA();
+                Sit.RGBA ic = Sit.RGBA();
                 if (stored != "" && ic.parse(stored))
                     picker_rgb_to_hsv(ic.red, ic.green, ic.blue,
                                       out picker_h, out picker_s, out picker_v);
             }
-            custom_picker_row = new ExpanderRow(_("Custom Accent Color"), _("Pick a precise color"));
+            custom_picker_row = new ExpanderRow(_("Custom Accent Color"), "");
             custom_picker_row.expanded = (settings.get_string("accent-color") == "custom");
 
             var picker_pad = new Box(Orientation.VERTICAL, 8);
@@ -976,20 +976,20 @@ namespace Singularity {
             string current_sing_label = current_sing_theme == "" ? "Default" : current_sing_theme;
             var sing_row = new SelectionRow(_("Singularity Theme"),
                 sing_themes.to_array(), current_sing_label);
-            sing_row.subtitle = _("Visual style for Singularity apps");
+            sing_row.subtitle = "";
             sing_row.selected.connect((val) => {
                 settings.set_string("singularity-theme", val == "Default" ? "" : val);
             });
             app_themes_group.add_row(sing_row);
 
             // Theme Fine Tuning expander
-            var tuning_row = new ExpanderRow(_("Theme Fine Tuning"), _("Advanced GTK and Qt theme overrides"));
+            var tuning_row = new ExpanderRow(_("Theme Fine Tuning"), _("GTK and Qt theme overrides"));
             tuning_row.add_css_class("tuning-expander");
 
             // Use the Singularity GTK theme (generated from our tokens) for all
             // GTK apps, syncing the dark preference and locking manual overrides.
             var auto_gtk_row = new SwitchRow(_("Use Singularity Theme for GTK Apps"),
-                _("Theme GTK apps to match Singularity and lock manual overrides"),
+                _("Locks manual GTK theme overrides"),
                 settings.get_boolean("auto-gtk-theming"));
             tuning_row.add_row(auto_gtk_row);
 
@@ -1145,7 +1145,7 @@ namespace Singularity {
             });
             launcher_group.add_row(launcher_row);
             var reset_order_row = new ActionRow(_("Reset App Order"),
-                _("Sort apps and folders alphabetically again, keeping folders and widgets"));
+                _("Sorts apps and folders alphabetically. Folders and widgets stay."));
             var reset_order_btn = new Button.with_label(_("Reset"));
             reset_order_btn.valign = Align.CENTER;
             reset_order_btn.clicked.connect(() => reset_order_row.activated());
@@ -1156,20 +1156,20 @@ namespace Singularity {
             reset_order_row.confirmed.connect(() => AppSystem.get_default().reset_grid_order());
             launcher_group.add_row(reset_order_row);
 
-            var icons_row = new SwitchRow(_("Show Desktop Icons"), _("Display files from your desktop folder on screen"), settings.get_boolean("show-desktop-icons"));
+            var icons_row = new SwitchRow(_("Show Desktop Icons"), _("Files from the Desktop folder"), settings.get_boolean("show-desktop-icons"));
             icons_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("show-desktop-icons", icons_row.switch_btn.active);
             });
             app_group.add_row(icons_row);
 
             if (settings.settings_schema.has_key("animated-icons")) {
-                var animated_icons_row = new SwitchRow(_("Animated Icons"), _("Play short motions in app and desktop icons"), settings.get_boolean("animated-icons"));
+                var animated_icons_row = new SwitchRow(_("Animated Icons"), "", settings.get_boolean("animated-icons"));
                 settings.bind("animated-icons", animated_icons_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
                 app_group.add_row(animated_icons_row);
             }
 
             var panel_group = new PreferencesGroup(_("Top Panel"));
-            var battery_pct_row = new SwitchRow(_("Show Battery Percentage"), _("Display the charge percentage next to the battery icon"), settings.get_boolean("show-battery-percentage"));
+            var battery_pct_row = new SwitchRow(_("Show Battery Percentage"), "", settings.get_boolean("show-battery-percentage"));
             battery_pct_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("show-battery-percentage", battery_pct_row.switch_btn.active);
             });
@@ -1180,7 +1180,7 @@ namespace Singularity {
                 battery_pct_row.visible = pm.is_present;
             });
 
-            var global_menu_row = new SwitchRow(_("Global Menu"), _("Show app menus in the top panel; off shows each app's own menu bar (requires login again)"), settings.get_boolean("global-menu-enabled"));
+            var global_menu_row = new SwitchRow(_("Global Menu"), _("App menus in the top panel instead of each window. Applies at next login."), settings.get_boolean("global-menu-enabled"));
             global_menu_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("global-menu-enabled", global_menu_row.switch_btn.active);
             });
@@ -1190,7 +1190,7 @@ namespace Singularity {
             var settings_group = new PreferencesGroup(_("Settings"));
             var settings_window_row = new SwitchRow(
                 _("Open Settings in Window"),
-                _("Open Settings in a dedicated window instead of the sidebar"),
+                _("Instead of the sidebar"),
                 settings.get_boolean("settings-in-window")
             );
             settings_window_row.switch_btn.notify["active"].connect(() => {
@@ -1199,14 +1199,14 @@ namespace Singularity {
             settings_group.add_row(settings_window_row);
 
             var wm_group = new PreferencesGroup(_("Snap and Tiling"));
-            var rounded_row = new SwitchRow(_("Rounded Corners"), _("Round app window corners when not maximized or tiled"), settings.get_boolean("window-rounded-corners"));
+            var rounded_row = new SwitchRow(_("Rounded Corners"), _("Except maximized and tiled windows"), settings.get_boolean("window-rounded-corners"));
             rounded_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("window-rounded-corners", rounded_row.switch_btn.active);
             });
             style_group.add_row(rounded_row);
 
             var snap_row = new SwitchRow(_("Snap Layouts"),
-                _("Rest the pointer on the maximize button or drag a window to the top edge to pick a layout"),
+                _("Hover the maximize button or drag a window to the top edge"),
                 settings.get_boolean("snap-layouts"));
             snap_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("snap-layouts", snap_row.switch_btn.active);
@@ -1214,7 +1214,7 @@ namespace Singularity {
             wm_group.add_row(snap_row);
 
             var snap_assist_row = new SwitchRow(_("Suggest Windows After Snapping"),
-                _("Offer the other open windows to fill the rest of the layout"),
+                _("Fill the rest of the layout with other open windows"),
                 settings.get_boolean("snap-assist"));
             snap_assist_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("snap-assist", snap_assist_row.switch_btn.active);
@@ -1226,8 +1226,8 @@ namespace Singularity {
             wm_group.add_row(snap_assist_row);
 
             string tiling_description = safe_mode.active
-                ? _("Configured value is shown here, but tiling is inactive until you restart normally")
-                : _("Automatically arrange windows using the selected layout");
+                ? _("Inactive in Safe Mode")
+                : "";
             var tile_row = new SwitchRow(_("Tiling"), tiling_description,
                 settings.get_boolean("tiling-enabled"));
             tile_row.switch_btn.notify["active"].connect(() => {
@@ -1247,7 +1247,7 @@ namespace Singularity {
             wm_group.add_row(tiling_layout_row);
 
             var column_width_row = new SpinRow(_("Column Width"),
-                _("Percentage of the work area used by the focused scrolling column"),
+                _("Width of the focused column, as a percentage of the screen"),
                 35, 100, 5, settings.get_int("tiling-column-width"));
             column_width_row.spin_btn.value_changed.connect(() => {
                 settings.set_int("tiling-column-width",
@@ -1258,7 +1258,7 @@ namespace Singularity {
             wm_group.add_row(column_width_row);
 
             var tiling_gap_row = new SpinRow(_("Window Gap"),
-                _("Space between windows in scrolling tiling"),
+                "",
                 0, 64, 1, settings.get_int("tiling-gap"));
             tiling_gap_row.spin_btn.value_changed.connect(() => {
                 settings.set_int("tiling-gap",
@@ -1269,7 +1269,7 @@ namespace Singularity {
             wm_group.add_row(tiling_gap_row);
 
             var border_width_row = new SpinRow(_("Window Border Width"),
-                _("Accent-colored border thickness"),
+                "",
                 0, 8, 1, settings.get_int("window-border-width"));
             border_width_row.spin_btn.value_changed.connect(() => {
                 settings.set_int("window-border-width",
@@ -1290,13 +1290,13 @@ namespace Singularity {
                 tiling_gap_row.visible = column_width_row.visible;
             });
 
-            var ssd_row = new SwitchRow(_("Disable Client Side Decorations"), _("Force standard window titles (requires app restart)"), settings.get_boolean("force-ssd"));
+            var ssd_row = new SwitchRow(_("Disable Client Side Decorations"), _("Standard title bars. Applies when apps restart."), settings.get_boolean("force-ssd"));
             ssd_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("force-ssd", ssd_row.switch_btn.active);
             });
             style_group.add_row(ssd_row);
 
-            var legacy_row = new SwitchRow(_("Classic Titlebar"), _("Use a classic titlebar with inline buttons instead of floating hover controls (requires app restart)"), settings.get_boolean("legacy-titlebar"));
+            var legacy_row = new SwitchRow(_("Classic Titlebar"), _("Inline buttons instead of floating controls. Applies when apps restart."), settings.get_boolean("legacy-titlebar"));
             legacy_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("legacy-titlebar", legacy_row.switch_btn.active);
             });
@@ -1315,7 +1315,7 @@ namespace Singularity {
             }
 
             var ws_group = new PreferencesGroup(_("Behavior"));
-            var dyn_row = new SwitchRow(_("Dynamic Workspaces"), _("Automatically remove empty workspaces"), settings.get_boolean("dynamic-workspaces"));
+            var dyn_row = new SwitchRow(_("Dynamic Workspaces"), _("Removes empty workspaces"), settings.get_boolean("dynamic-workspaces"));
             dyn_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dynamic-workspaces", dyn_row.switch_btn.active);
             });
@@ -1327,31 +1327,31 @@ namespace Singularity {
             settings.bind("dynamic-workspaces", count_row, "visible", SettingsBindFlags.INVERT_BOOLEAN);
             ws_group.add_row(count_row);
             var per_monitor_row = new SwitchRow(_("Workspaces per Display"),
-                _("Each display switches its own workspaces"),
+                "",
                 settings.get_boolean("workspaces-per-monitor"));
             settings.bind("workspaces-per-monitor", per_monitor_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             ws_group.add_row(per_monitor_row);
             workspaces_page.add_group(ws_group);
             var dock_group = new PreferencesGroup(_("Visibility"));
-            var enabled_row = new SwitchRow(_("Enable Dock"), _("Show the dock"), settings.get_boolean("dock-enabled"));
+            var enabled_row = new SwitchRow(_("Enable Dock"), "", settings.get_boolean("dock-enabled"));
             enabled_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-enabled", enabled_row.switch_btn.active);
             });
             dock_group.add_row(enabled_row);
 
-            var vis_row = new SwitchRow(_("Always Visible"), _("Show dock on desktop"), settings.get_string("dock-visibility-mode") == "always");
+            var vis_row = new SwitchRow(_("Always Visible"), "", settings.get_string("dock-visibility-mode") == "always");
             vis_row.switch_btn.notify["active"].connect(() => {
                 settings.set_string("dock-visibility-mode", vis_row.switch_btn.active ? "always" : "overview-only");
             });
             dock_group.add_row(vis_row);
 
-            var autohide_row = new SwitchRow(_("Autohide"), _("Hide dock when not in use"), settings.get_boolean("dock-autohide"));
+            var autohide_row = new SwitchRow(_("Autohide"), "", settings.get_boolean("dock-autohide"));
             autohide_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-autohide", autohide_row.switch_btn.active);
             });
             dock_group.add_row(autohide_row);
 
-            var intelli_row = new SwitchRow(_("Hide if Maximized"), _("Hide dock when a window is maximized"), settings.get_boolean("dock-intellihide"));
+            var intelli_row = new SwitchRow(_("Hide if Maximized"), "", settings.get_boolean("dock-intellihide"));
             intelli_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-intellihide", intelli_row.switch_btn.active);
             });
@@ -1399,7 +1399,7 @@ namespace Singularity {
             var layout_group = new PreferencesGroup(_("Panel and Dock Items"));
             var layout_row = new ActionRow(
                 _("Layout"),
-                _("Arrange items directly on the desktop")
+                _("Arrange on the desktop")
             );
             var layout_button = new Button.with_label(_("Customize"));
             layout_button.add_css_class("pill");
@@ -1417,7 +1417,7 @@ namespace Singularity {
                 bool editing = !settings.get_boolean("bar-layout-edit-mode");
                 settings.set_boolean("bar-layout-edit-mode", editing);
                 if (editing) {
-                    var window = get_root() as Gtk.Window;
+                    var window = get_root() as Sit.Window;
                     window?.hide();
                 }
             });
@@ -1433,7 +1433,7 @@ namespace Singularity {
                 settings.set_string("dock-style", item.down());
             });
             dock_look_group.add_row(style_row);
-            var extended_row = new SwitchRow(_("Extended Taskbar Mode"), _("Show window titles (panel style only)"), settings.get_boolean("dock-extended-mode"));
+            var extended_row = new SwitchRow(_("Extended Taskbar Mode"), _("Window titles, panel style only"), settings.get_boolean("dock-extended-mode"));
             extended_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-extended-mode", extended_row.switch_btn.active);
             });
@@ -1442,12 +1442,12 @@ namespace Singularity {
             settings.changed["dock-style"].connect(() => {
                 extended_row.visible = settings.get_string("dock-style") == "panel";
             });
-            var previews_row = new SwitchRow(_("Window Previews on Hover"), _("Preview open windows when hovering an app"), settings.get_boolean("dock-window-previews"));
+            var previews_row = new SwitchRow(_("Window Previews on Hover"), "", settings.get_boolean("dock-window-previews"));
             previews_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-window-previews", previews_row.switch_btn.active);
             });
             dock_look_group.add_row(previews_row);
-            var fusion_row = new SwitchRow(_("Panel Fusion"), _("Merge top panel into dock"), settings.get_boolean("panel-fusion"));
+            var fusion_row = new SwitchRow(_("Panel Fusion"), _("Top panel merged into the dock"), settings.get_boolean("panel-fusion"));
             fusion_row.switch_btn.notify["active"].connect(() => {
                 bool active = fusion_row.switch_btn.active;
                 settings.set_boolean("panel-fusion", active);
@@ -1458,7 +1458,7 @@ namespace Singularity {
                     vis_row.subtitle = _("Forced visible by Panel Fusion");
                 } else {
                     vis_row.sensitive = true;
-                    vis_row.subtitle = _("Show dock on desktop");
+                    vis_row.subtitle = "";
                 }
             });
             if (settings.get_boolean("panel-fusion")) {
@@ -1466,7 +1466,7 @@ namespace Singularity {
                 vis_row.subtitle = _("Forced visible by Panel Fusion");
             }
             panel_group.add_row(fusion_row);
-            var flat_panel_row = new SwitchRow(_("Flat Panel"), _("Solid black background instead of transparent"), settings.get_boolean("panel-flat"));
+            var flat_panel_row = new SwitchRow(_("Flat Panel"), _("Solid black background"), settings.get_boolean("panel-flat"));
             flat_panel_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("panel-flat", flat_panel_row.switch_btn.active);
             });
@@ -1499,18 +1499,18 @@ namespace Singularity {
                 opacity_row.visible = settings.get_boolean("panel-flat");
             });
 
-            var dock_multi_row = new SwitchRow(_("Dock on All Monitors"), _("Show dock on every connected screen"), settings.get_boolean("dock-multi-monitor"));
+            var dock_multi_row = new SwitchRow(_("Dock on All Monitors"), "", settings.get_boolean("dock-multi-monitor"));
             dock_multi_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("dock-multi-monitor", dock_multi_row.switch_btn.active);
             });
             dock_group.add_row(dock_multi_row);
 
-            var panel_multi_row = new SwitchRow(_("Panel on All Monitors"), _("Show top bar on every connected screen"), settings.get_boolean("panel-multi-monitor"));
+            var panel_multi_row = new SwitchRow(_("Panel on All Monitors"), "", settings.get_boolean("panel-multi-monitor"));
             panel_multi_row.switch_btn.notify["active"].connect(() => {
                 settings.set_boolean("panel-multi-monitor", panel_multi_row.switch_btn.active);
             });
             panel_group.add_row(panel_multi_row);
-            var _disp = Gdk.Display.get_default();
+            var _disp = Sit.Display.get_default();
             if (_disp != null) {
                 var _mons = _disp.get_monitors();
                 bool multi = _mons.get_n_items() > 1;
@@ -1617,15 +1617,15 @@ namespace Singularity {
 
         private static void ensure_wallpaper_css() {
             if (wallpaper_css_loaded) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
 
             var provider = new CssProvider();
             provider.load_from_data(WALLPAPER_CSS.data);
-            Gtk.StyleContext.add_provider_for_display(
+            Sit.StyleContext.add_provider_for_display(
                 display,
                 provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                Sit.STYLE_PROVIDER_PRIORITY_APPLICATION
             );
             wallpaper_css_loaded = true;
         }
@@ -1684,7 +1684,7 @@ namespace Singularity {
         private void build_window_decorations_group() {
             if (wm_settings == null) return;
 
-            var decor_group = new PreferencesGroup(_("Window Decorations"), _("Configure titlebar buttons (restart required for SSD mode)"));
+            var decor_group = new PreferencesGroup(_("Window Decorations"), _("Server-side decorations apply after a restart"));
 
             var preview_row = new PreferencesRow();
             var preview_box = new Box(Orientation.VERTICAL, 0);
@@ -1736,9 +1736,9 @@ namespace Singularity {
             decorations_side_row = new SelectionRow(_("Buttons Side"), {_("Left"), _("Right")}, _("Right"));
             decor_group.add_row(decorations_side_row);
 
-            decorations_close_row = new SwitchRow(_("Close"), _("Show close button"), true);
-            decorations_min_row = new SwitchRow(_("Minimize"), _("Show minimize button"), false);
-            decorations_max_row = new SwitchRow(_("Maximize"), _("Show maximize button"), false);
+            decorations_close_row = new SwitchRow(_("Close"), "", true);
+            decorations_min_row = new SwitchRow(_("Minimize"), "", false);
+            decorations_max_row = new SwitchRow(_("Maximize"), "", false);
             decor_group.add_row(decorations_close_row);
             decor_group.add_row(decorations_min_row);
             decor_group.add_row(decorations_max_row);
@@ -2097,7 +2097,7 @@ namespace Singularity {
                 }
                 return () => {
                     if (pb != null && preview_widget != null)
-                        preview_widget.set_image(Gdk.Texture.for_pixbuf(pb));
+                        preview_widget.set_image(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }
@@ -2162,7 +2162,7 @@ namespace Singularity {
             foreach (var option in options) if (option.id == selected) found = true;
             if (!found && options.size > 0) selected = options[0].id;
             var row = new SelectionRow.with_options(_("Wallpaper Source"), options, selected);
-            row.subtitle = _("Choose the collection shown below");
+            row.subtitle = "";
             row.selected.connect((id) => {
                 rotation_state.set_selected_collection(id);
                 refresh_wallpaper_sources();
@@ -2171,7 +2171,7 @@ namespace Singularity {
             });
             var old = wallpaper_source_container.get_first_child();
             if (old != null) wallpaper_source_container.remove(old);
-            var source_box = new Gtk.Box(Orientation.HORIZONTAL, 6);
+            var source_box = new Sit.Box(Orientation.HORIZONTAL, 6);
             row.hexpand = true;
             source_box.append(row);
             var selected_collection = find_collection(selected);
@@ -2220,10 +2220,10 @@ namespace Singularity {
         }
 
         private void confirm_delete_pack(WallpaperCollectionInfo collection) {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app,
                 _("Delete “%s”?").printf(collection.name), "user-trash-symbolic",
-                _("This permanently deletes every photo in this wallpaper pack."),
+                _("Deletes every photo in the pack."),
                 _("Delete Pack"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dialog.response.connect((r) => {
                 if (r == ConfirmDialog.Response.PRIMARY) delete_pack(collection);
@@ -2259,7 +2259,7 @@ namespace Singularity {
             int gen = ++artist_pack_refresh_generation;
 
             artist_pack_group.clear();
-            var loading_row = new ActionRow(_("Loading..."));
+            var loading_row = new ActionRow(_("Loading…"));
             loading_row.activatable = false;
             artist_pack_group.add_row(loading_row);
 
@@ -2269,7 +2269,7 @@ namespace Singularity {
             } catch (Error e) {
                 if (gen != artist_pack_refresh_generation) return;
                 artist_pack_group.clear();
-                var error_row = new ActionRow(_("Could not list Artist Packs"), e.message, "dialog-error-symbolic");
+                var error_row = new ActionRow(_("Couldn't list Artist Packs"), e.message, "dialog-error-symbolic");
                 error_row.activatable = false;
                 artist_pack_group.add_row(error_row);
                 return;
@@ -2279,8 +2279,8 @@ namespace Singularity {
             artist_pack_group.clear();
             if (packs.size == 0) {
                 var empty_row = new ActionRow(
-                    _("No Artist Packs available"),
-                    _("None of the configured apt sources currently offer one, or none are configured."));
+                    _("No Artist Packs"),
+                    _("No configured apt source offers one."));
                 empty_row.activatable = false;
                 artist_pack_group.add_row(empty_row);
                 return;
@@ -2292,7 +2292,7 @@ namespace Singularity {
                 // A transaction started before this refresh is not yet in pack.installed.
                 bool installing = artist_packs_installing.contains(pack.package);
                 var install_btn = new Button.with_label(
-                    installing ? _("Installing...") : (pack.installed ? _("Installed") : _("Install")));
+                    installing ? _("Installing…") : (pack.installed ? _("Installed") : _("Install")));
                 install_btn.sensitive = !installing && !pack.installed;
                 string captured_package = pack.package;
                 string captured_source = pack.source;
@@ -2310,7 +2310,7 @@ namespace Singularity {
             // A refresh mid-install detaches btn's row, so relabel only if gen holds.
             int gen = artist_pack_refresh_generation;
             btn.sensitive = false;
-            btn.label = _("Installing...");
+            btn.label = _("Installing…");
             ArtistPackManager.get_default().install_async.begin(package, source, null, (obj, res) => {
                 artist_packs_installing.remove(package);
                 bool row_alive = (gen == artist_pack_refresh_generation);
@@ -2425,11 +2425,11 @@ namespace Singularity {
                 } catch (Error e) {
                 }
             }
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app,
                 _("Delete “%s”?").printf(name), "user-trash-symbolic",
-                dynamic ? _("This dynamic wallpaper and the images it brought with it will be permanently deleted.")
-                        : _("This photo will be permanently deleted."),
+                dynamic ? _("Deletes the dynamic wallpaper and its images.")
+                        : _("Deletes the photo."),
                 dynamic ? _("Delete Wallpaper") : _("Delete Photo"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dialog.response.connect((r) => {
                 if (r != ConfirmDialog.Response.PRIMARY) return;
@@ -2552,7 +2552,7 @@ namespace Singularity {
             string txt = picker_hex_entry.text.strip();
             if (!txt.has_prefix("#")) txt = "#" + txt;
             if (txt.length != 7) return;
-            Gdk.RGBA c = Gdk.RGBA();
+            Sit.RGBA c = Sit.RGBA();
             if (!c.parse(txt)) return;
             picker_rgb_to_hsv(c.red, c.green, c.blue, out picker_h, out picker_s, out picker_v);
             if (picker_sv_area  != null) picker_sv_area.queue_draw();
@@ -2609,7 +2609,7 @@ namespace Singularity {
                 var da = new DrawingArea();
                 da.set_size_request(24, 24);
                 da.set_draw_func((area, ctx, w, h) => {
-                    Gdk.RGBA c = Gdk.RGBA();
+                    Sit.RGBA c = Sit.RGBA();
                     if (!c.parse(swatch_hex)) return;
                     ctx.set_source_rgba(c.red, c.green, c.blue, 1.0);
                     ctx.arc(w / 2.0, h / 2.0, w / 2.0 - 2, 0, 2 * Math.PI);
@@ -2632,7 +2632,7 @@ namespace Singularity {
                     if (accent_colors_box != null) refresh_all_swatches(accent_colors_box);
                 });
                 var rc = new GestureClick();
-                rc.button = Gdk.BUTTON_SECONDARY;
+                rc.button = Sit.BUTTON_SECONDARY;
                 rc.pressed.connect((n, x, y) => {
                     remove_custom_color(swatch_hex);
                 });
@@ -2802,7 +2802,7 @@ namespace Singularity {
             append(license_link);
             var sep = new Separator(Orientation.HORIZONTAL);
             append(sep);
-            var btn = new Button.with_label(_("Select Picture..."));
+            var btn = new Button.with_label(_("Select Picture…"));
             btn.add_css_class("flat");
             btn.add_css_class("image-picker-button");
             btn.clicked.connect(() => select_clicked());
@@ -2811,7 +2811,7 @@ namespace Singularity {
             append(btn);
         }
 
-        public void set_image(Gdk.Paintable paintable) {
+        public void set_image(Sit.Paintable paintable) {
             preview_picture.set_paintable(paintable);
         }
 
@@ -3040,7 +3040,7 @@ namespace Singularity {
         // they fetched themselves, bypassing the local-file or remote-loader
         // path entirely. Safe to call multiple times; replaces any prior
         // paintable on the picture.
-        public void set_paintable(Gdk.Paintable? paintable) {
+        public void set_paintable(Sit.Paintable? paintable) {
             picture.set_paintable(paintable);
         }
 
@@ -3072,7 +3072,7 @@ namespace Singularity {
 
                 return () => {
                     if (pb != null)
-                        picture.set_paintable(Gdk.Texture.for_pixbuf(pb));
+                        picture.set_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }
@@ -3104,7 +3104,7 @@ namespace Singularity {
 
                 return () => {
                     if (pb != null)
-                        picture.set_paintable(Gdk.Texture.for_pixbuf(pb));
+                        picture.set_paintable(Singularity.Imaging.texture_from_pixbuf(pb));
                 };
             });
         }

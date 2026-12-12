@@ -1,8 +1,8 @@
 // singularity-region-picker: GTK4 layer shell region selector
 // Replaces slurp - uses NONE keyboard mode to avoid EXCLUSIVE zombie surfaces in labwc.
 // Output format: "x,y WxH" (grim-compatible), written to stdout.
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 class RegionPicker {
     private double sel_start_x = 0;
@@ -14,23 +14,23 @@ class RegionPicker {
     private MainLoop loop;
 
     public void run() {
-        Gtk.init();
+        Sit.init();
 
-        var display = Gdk.Display.get_default();
+        var display = Sit.Display.get_default();
         if (display == null) {
             stderr.printf("singularity-region-picker: cannot open display\n");
             Posix.exit(1);
         }
 
         // Transparent window CSS
-        var provider = new Gtk.CssProvider();
+        var provider = new Sit.CssProvider();
         provider.load_from_data("window { background-color: transparent; }".data);
-        Gtk.StyleContext.add_provider_for_display(
-            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        Sit.StyleContext.add_provider_for_display(
+            display, provider, Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
 
         var monitors = display.get_monitors();
         for (uint i = 0; i < monitors.get_n_items(); i++) {
-            var mon = (Gdk.Monitor)monitors.get_item(i);
+            var mon = (Sit.Monitor)monitors.get_item(i);
             var overlay = new SelectionOverlay(this, mon);
             overlays.append(overlay);
             overlay.present();
@@ -92,46 +92,46 @@ class RegionPicker {
     }
 }
 
-class SelectionOverlay : Gtk.Window {
+class SelectionOverlay : Sit.Window {
     private RegionPicker picker;
-    private Gdk.Rectangle geo;
+    private Sit.Rectangle geo;
     private DrawingArea da;
 
-    public SelectionOverlay(RegionPicker p, Gdk.Monitor mon) {
+    public SelectionOverlay(RegionPicker p, Sit.Monitor mon) {
         Object();
         picker = p;
         geo = mon.get_geometry();
 
-        GtkLayerShell.init_for_window(this);
-        GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-        GtkLayerShell.set_monitor(this, mon);
-        GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-        GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-        GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-        GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-        GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-        GtkLayerShell.set_exclusive_zone(this, -1);
+        Sit.LayerShell.init_for_window(this);
+        Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+        Sit.LayerShell.set_monitor(this, mon);
+        Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+        Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+        Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+        Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+        Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+        Sit.LayerShell.set_exclusive_zone(this, -1);
 
         da = new DrawingArea();
         da.set_draw_func(on_draw);
         da.hexpand = true;
         da.vexpand = true;
-        da.set_cursor(new Gdk.Cursor.from_name("crosshair", null));
+        da.set_cursor(new Sit.Cursor.from_name("crosshair", null));
         set_child(da);
 
         // Mouse input on the drawing area
-        var click = new Gtk.GestureClick();
+        var click = new Sit.GestureClick();
         click.set_button(1);
         click.pressed.connect((n, x, y) => picker.on_press(geo.x + x, geo.y + y));
         click.released.connect((n, x, y) => picker.on_release(geo.x + x, geo.y + y));
         da.add_controller(click);
 
-        var motion = new Gtk.EventControllerMotion();
+        var motion = new Sit.EventControllerMotion();
         motion.motion.connect((x, y) => picker.on_motion(geo.x + x, geo.y + y));
         da.add_controller(motion);
 
         // Right-click or middle-click to cancel
-        var cancel_click = new Gtk.GestureClick();
+        var cancel_click = new Sit.GestureClick();
         cancel_click.set_button(0); // all buttons
         cancel_click.pressed.connect((n, x, y) => {
             uint btn = cancel_click.get_current_button();

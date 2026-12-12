@@ -74,7 +74,7 @@ namespace Singularity {
         }
 
         public async string? switch_scheduler(bool active) {
-            if (bus == null) return _("The system service is not available.");
+            if (bus == null) return _("The system service is unavailable.");
             try {
                 yield bus.call(NAME, PATH, IFACE, "SetEnabled", new Variant("(b)", active), null,
                     DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, -1);

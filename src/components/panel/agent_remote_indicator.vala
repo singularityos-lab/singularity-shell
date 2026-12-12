@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class AgentRemoteIndicator : Gtk.Button {
+    public class AgentRemoteIndicator : Sit.Button {
         private const string NAME = "dev.sinty.Agent";
         private const string PATH = "/dev/sinty/Agent";
         private const string IFACE = "dev.sinty.Agent1";
@@ -73,7 +73,7 @@ namespace Singularity {
             device_label.label = device;
             string text = _("Sinty AI is controlled by %s. Click to stop it.").printf(device);
             tooltip_text = text;
-            update_property(Gtk.AccessibleProperty.LABEL, text, -1);
+            update_property(Sit.AccessibleProperty.LABEL, text, -1);
         }
     }
 }

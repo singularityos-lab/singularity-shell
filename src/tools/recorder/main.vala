@@ -169,12 +169,12 @@ namespace Singularity.Recorder {
         private async void start() {
             string[] absent = EncoderPlanner.missing(element_available, EncoderPlanner.base_elements());
             if (absent.length > 0) {
-                fail(_("Screen recording needs these GStreamer elements: %s").printf(string.joinv(", ", absent)));
+                fail(_("Screen recording requires these GStreamer elements: %s").printf(string.joinv(", ", absent)));
                 return;
             }
             plans = EncoderPlanner.usable(element_available, opt_encoder);
             if (plans.length == 0) {
-                fail(_("No video encoder is available. Install the GStreamer x264, OpenH264 or VPX plugin."));
+                fail(_("No video encoder. Requires the GStreamer x264, OpenH264 or VPX plugin."));
                 return;
             }
             with_audio = opt_audio;
@@ -203,7 +203,7 @@ namespace Singularity.Recorder {
                 }
             }
             if (source_id == null || source_id == "") {
-                fail(_("Could not find the screen or window to record."));
+                fail(_("Couldn't find the screen or window to record."));
                 return;
             }
 
@@ -258,11 +258,11 @@ namespace Singularity.Recorder {
 
         private string describe_portal_error(Error e) {
             if (e is DBusError.SERVICE_UNKNOWN || e is DBusError.NAME_HAS_NO_OWNER) {
-                return _("The Singularity portal is not running, so the screen cannot be captured.");
+                return _("The Singularity portal is not running.");
             }
             if (e is DBusError.UNKNOWN_METHOD || e is DBusError.UNKNOWN_OBJECT ||
                 e is DBusError.UNKNOWN_INTERFACE) {
-                return _("The installed Singularity portal is too old for screen recording. Update xdg-desktop-portal-singularity.");
+                return _("xdg-desktop-portal-singularity is too old for screen recording.");
             }
             DBusError.strip_remote_error(e);
             return e.message;
@@ -326,7 +326,7 @@ namespace Singularity.Recorder {
 
             bus_watch_id = pipeline.get_bus().add_watch(Priority.DEFAULT, on_bus_message);
             if (pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE) {
-                next_plan_or_fail(_("Could not start the %s encoder.").printf(plan.encoder));
+                next_plan_or_fail(_("Couldn't start the %s encoder.").printf(plan.encoder));
             }
         }
 
@@ -405,7 +405,7 @@ namespace Singularity.Recorder {
             if (with_audio) {
                 warning("recording with audio failed (%s), retrying without audio", reason);
                 with_audio = false;
-                emit("warning " + _("System audio could not be recorded."));
+                emit("warning " + _("Couldn't record system audio."));
                 start_pipeline();
                 return;
             }
@@ -416,7 +416,7 @@ namespace Singularity.Recorder {
                 start_pipeline();
                 return;
             }
-            fail(_("Could not start recording: %s").printf(reason));
+            fail(_("Couldn't start recording: %s").printf(reason));
         }
 
         private void request_stop() {
@@ -438,7 +438,7 @@ namespace Singularity.Recorder {
             release_capture();
             if (AtomicInt.get(ref encoded_frames) == 0 || out_path == null || !has_data(out_path)) {
                 discard_output();
-                fail(_("Nothing was recorded because the screen did not send any frames."));
+                fail(_("Nothing recorded, the screen sent no frames."));
                 return;
             }
             done = true;

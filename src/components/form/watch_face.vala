@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class WatchFace : Gtk.Window {
+    public class WatchFace : Sit.Window {
         private const int WATCH_ICON = 56;
         private const uint WATCH_APPS_PER_ROW = 3;
         private const double CARD_SHARE = 0.62;
@@ -15,7 +15,7 @@ namespace Singularity {
         private const int PREVIEW_SIZE = 132;
         private const int SWATCH_SIZE = 30;
 
-        private unowned Gdk.Monitor _monitor;
+        private unowned Sit.Monitor _monitor;
         private Stack _stack;
         private WatchFaceView _face;
         private FlowBox _apps;
@@ -47,16 +47,16 @@ namespace Singularity {
         public signal void pull_update(double dy);
         public signal void pull_end(double dy);
 
-        public WatchFace(Gtk.Application app, Gdk.Monitor monitor) {
+        public WatchFace(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             _monitor = monitor;
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-watch-face");
-            set_layer(this, GtkLayerShell.Layer.BOTTOM);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.BOTTOM);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("watch-face");
@@ -76,7 +76,7 @@ namespace Singularity {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 if (_stack.visible_child_name == "customize") show_picker();
                 else if (_stack.visible_child_name != "face") show_face();
                 else return false;
@@ -101,7 +101,7 @@ namespace Singularity {
             base.dispose();
         }
 
-        public Gdk.Monitor monitor { get { return _monitor; } }
+        public Sit.Monitor monitor { get { return _monitor; } }
 
         public override void size_allocate(int width, int height, int baseline) {
             base.size_allocate(width, height, baseline);
@@ -152,7 +152,7 @@ namespace Singularity {
             _face.hexpand = true;
             _face.vexpand = true;
             _face_motion = new Singularity.Animation.MotionBin(_face);
-            _face_motion.update_property(Gtk.AccessibleProperty.LABEL, _("Watch Face"), -1);
+            _face_motion.update_property(Sit.AccessibleProperty.LABEL, _("Watch Face"), -1);
 
             var tap = new GestureClick();
             tap.pressed.connect(() => _suppress_tap = false);
@@ -170,7 +170,7 @@ namespace Singularity {
             _face_motion.add_controller(hold);
 
             var context = new GestureClick();
-            context.button = Gdk.BUTTON_SECONDARY;
+            context.button = Sit.BUTTON_SECONDARY;
             context.pressed.connect(() => {
                 _suppress_tap = true;
                 show_picker();
@@ -315,7 +315,7 @@ namespace Singularity {
                 view.add_css_class("watch-picker-card");
                 var bin = new Singularity.Animation.MotionBin(view);
                 bin.set_data<WatchFaceView>("watch-view", view);
-                bin.update_property(Gtk.AccessibleProperty.LABEL, face.name, -1);
+                bin.update_property(Sit.AccessibleProperty.LABEL, face.name, -1);
                 int index = _card_ids.length;
                 var pick = new GestureClick();
                 pick.released.connect(() => {
@@ -407,7 +407,7 @@ namespace Singularity {
                     var toggle = new Switch();
                     toggle.active = value == "true";
                     toggle.valign = Align.CENTER;
-                    toggle.update_property(Gtk.AccessibleProperty.LABEL, option.label, -1);
+                    toggle.update_property(Sit.AccessibleProperty.LABEL, option.label, -1);
                     toggle.notify["active"].connect(() => store.set_value(face, option.key, toggle.active ? "true" : "false"));
                     row.append(label);
                     row.append(toggle);
@@ -468,7 +468,7 @@ namespace Singularity {
                 b.add_css_class("watch-swatch");
                 b.child = area;
                 b.tooltip_text = i < labels.length ? labels[i] : spec;
-                b.update_property(Gtk.AccessibleProperty.LABEL, b.tooltip_text, -1);
+                b.update_property(Sit.AccessibleProperty.LABEL, b.tooltip_text, -1);
                 if (spec == value) b.add_css_class("active");
                 b.clicked.connect(() => {
                     foreach (var other in buttons) {
@@ -499,7 +499,7 @@ namespace Singularity {
                 var child = new FlowBoxChild();
                 child.child = motion;
                 child.focusable = true;
-                child.update_property(Gtk.AccessibleProperty.LABEL, info.get_display_name(), -1);
+                child.update_property(Sit.AccessibleProperty.LABEL, info.get_display_name(), -1);
                 child.tooltip_text = info.get_display_name();
                 child.set_data<string>("watch-app", id);
                 _apps.append(child);

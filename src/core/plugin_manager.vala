@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Peas;
 using Gee;
 
@@ -214,7 +214,7 @@ namespace Singularity {
             }
         }
 
-        public Gtk.Widget? get_plugin_settings_widget(string module_name) {
+        public Sit.Widget? get_plugin_settings_widget(string module_name) {
             if (loaded_extensions.has_key(module_name)) {
                 return loaded_extensions.get(module_name).get_settings_widget();
             }

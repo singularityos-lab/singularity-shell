@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -28,7 +28,7 @@ namespace Singularity.SidebarPages {
         private static string status(PulseService service) {
             var settings = service.get_settings();
             if (settings == null || !settings.get_boolean("enabled")) return _("Off");
-            return _("On, hold Super and draw on the touchpad");
+            return _("On, Super and draw on the touchpad");
         }
 
         public PulsePage(SettingsView view) {
@@ -43,23 +43,23 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = ARTWORK;
                 missing.title = _("Pulse Gestures Unavailable");
-                missing.description = _("The Pulse settings schema is not installed on this system.");
+                missing.description = _("The Pulse settings schema is missing.");
                 add_widget(missing);
                 return;
             }
 
             var general = new PreferencesGroup(_("Drawing"),
-                _("Hold Super and draw on the touchpad. When the drawing matches one of your gestures, its action appears under it: lift your finger to run it. Scribble back and forth to cancel."));
-            var enabled = new SwitchRow(_("Draw Gestures"), _("Super and the touchpad draw instead of moving the pointer"));
+                _("Hold Super and draw on the touchpad. A matching gesture shows its action: lift the finger to run it, scribble to cancel."));
+            var enabled = new SwitchRow(_("Draw Gestures"), "");
             settings.bind("enabled", enabled.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(enabled);
-            var mouse = new SwitchRow(_("Draw With the Mouse"), _("Hold Super and the left button to draw instead of moving the window under the pointer"));
+            var mouse = new SwitchRow(_("Draw With the Mouse"), _("Super and the left button draw instead of moving the window"));
             settings.bind("mouse", mouse.switch_btn, "active", SettingsBindFlags.DEFAULT);
             general.add_row(mouse);
             general.add_row(tolerance_row(settings));
             if (!service.supported) {
                 var limited = new ActionRow(_("Not Available in This Session"),
-                    _("The compositor does not hand drawings to the desktop, so gestures can be recorded here but not used."),
+                    _("The compositor does not pass drawings to the desktop. Gestures can be recorded but not used."),
                     "dialog-warning-symbolic");
                 general.add_row(limited);
             }
@@ -99,11 +99,6 @@ namespace Singularity.SidebarPages {
             scale.set_value(settings.get_double("tolerance"));
             scale.value_changed.connect(() => settings.set_double("tolerance", scale.get_value()));
             box.append(scale);
-            var hint = new Label(_("How closely a drawing must follow the recorded gesture to run it"));
-            hint.add_css_class("dim-label");
-            hint.wrap = true;
-            hint.xalign = 0;
-            box.append(hint);
             row.set_child(box);
             return row;
         }
@@ -113,7 +108,7 @@ namespace Singularity.SidebarPages {
             var store = PulseService.get_default().store;
             if (store.gestures.size == 0) {
                 var empty = new ActionRow(_("No Gestures Yet"),
-                    _("Choose New Gesture, pick what it does and draw it"), null);
+                    "", null);
                 empty.activatable = false;
                 empty.sensitive = false;
                 gestures_group.add_row(empty);
@@ -195,7 +190,7 @@ namespace Singularity.SidebarPages {
 
             if (gesture != null) {
                 var manage = new PreferencesGroup(_("Remove"));
-                var remove = new ConfirmRow(_("Delete Gesture"), _("The drawing and its action are removed"), "user-trash-symbolic");
+                var remove = new ConfirmRow(_("Delete Gesture"), "", "user-trash-symbolic");
                 remove.confirm_label = _("Delete");
                 string id = gesture.id;
                 remove.confirmed.connect(() => {
@@ -234,7 +229,7 @@ namespace Singularity.SidebarPages {
 
         private PreferencesGroup build_pad(bool editing) {
             var group = new PreferencesGroup(_("Drawing"),
-                editing ? _("Draw again to replace the recorded shape, or leave it as it is.") : null);
+                editing ? _("Drawing again replaces the recorded shape.") : null);
             var row = new PreferencesRow();
             row.activatable = false;
             var box = new Box(Orientation.VERTICAL, 8);
@@ -292,7 +287,7 @@ namespace Singularity.SidebarPages {
             drawing.finish();
             if (Pulse.Recognizer.normalize(points) == null) {
                 drawing.reset();
-                pad_hint.label = _("Too short, draw a larger shape");
+                pad_hint.label = _("Too short");
                 pad_hint.visible = true;
                 drawn = false;
                 update_save();

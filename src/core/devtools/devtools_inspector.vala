@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -42,7 +42,7 @@ namespace Singularity {
             if (shown == 0) add_note (dest, "no tunable keys");
         }
 
-        public static void build_widget_tree (Box dest, Gtk.Application app) {
+        public static void build_widget_tree (Box dest, Sit.Application app) {
             var roots = new GLib.GenericArray<Widget> ();
             foreach (var win in app.get_windows ()) {
                 if (win.get_type ().name ().has_prefix ("SingularityDevtools")) continue;

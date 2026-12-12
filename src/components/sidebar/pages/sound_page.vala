@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -99,19 +99,19 @@ namespace Singularity {
             var media_group = new PreferencesGroup(_("Media"));
             var media_settings = new GLib.Settings("dev.sinty.desktop");
             var exclusive_row = new SwitchRow(_("One Player at a Time"),
-                _("Pause other media when something starts playing"),
+                "",
                 media_settings.get_boolean("media-exclusive-playback"));
             media_settings.bind("media-exclusive-playback", exclusive_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             media_group.add_row(exclusive_row);
             var mixer = AppAudio.get_default();
             var duck_row = new SwitchRow(_("Lower Other Sounds During Calls"),
-                _("Music and videos get quieter during calls and voice messages"), mixer.duck_for_voice);
+                _("Music and videos duck during calls and voice messages"), mixer.duck_for_voice);
             duck_row.switch_btn.notify["active"].connect(() => mixer.duck_for_voice = duck_row.switch_btn.active);
             media_group.add_row(duck_row);
             add_group(media_group);
 
             var recent_group = new PreferencesGroup(_("Recent Sounds"),
-                _("Apps that played sound in the last days, newest first."));
+                "");
             var recent_rows = new List<Widget>();
             update_recent(recent_group, ref recent_rows, mixer);
             ulong history_handler = mixer.history_changed.connect(() => update_recent(recent_group, ref recent_rows, mixer));
@@ -301,7 +301,7 @@ namespace Singularity {
             cap_line.append(cap);
             cap_line.append(value_label(cap));
             box.append(cap_line);
-            var hint = new Label(_("Kept for this app, also when it plays again or moves to another device."));
+            var hint = new Label(_("Per app, across sessions and devices."));
             hint.add_css_class("caption");
             hint.add_css_class("dim-label");
             hint.wrap = true;
@@ -332,7 +332,7 @@ namespace Singularity {
             unowned var inputs = audio.sink_inputs;
             if (inputs.length() == 0) {
                 var lbl_row = new PreferencesRow();
-                var lbl = new Label(_("No applications playing audio"));
+                var lbl = new Label(_("No Apps Playing Audio"));
                 lbl.add_css_class("dim-label");
                 lbl.margin_top = 12;
                 lbl.margin_bottom = 12;

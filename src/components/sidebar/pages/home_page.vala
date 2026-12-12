@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -32,14 +32,14 @@ namespace Singularity.SidebarPages {
             banner.visible = false;
             add_widget(banner);
 
-            assistant_group = new PreferencesGroup(_("Home Assistant"), _("Lights, locks, cameras, scenes and rooms of a Home Assistant server. Create a long-lived access token in its profile page."));
+            assistant_group = new PreferencesGroup(_("Home Assistant"), _("Lights, locks, cameras, scenes and rooms from Home Assistant. Requires a long-lived access token from its profile page."));
             add_group(assistant_group);
             address_row = new EntryRow(_("Address"));
             address_row.text = "http://homeassistant.local:8123";
             token_row = new PasswordRow(_("Access Token"));
             assistant_add = action_row(_("Connect"), () => add_assistant.begin());
 
-            matter_group = new PreferencesGroup(_("Matter"), _("Devices joined to the Matter controller of this home."));
+            matter_group = new PreferencesGroup(_("Matter"), "");
             add_group(matter_group);
             server_row = new EntryRow(_("Controller Address"));
             server_row.text = "ws://127.0.0.1:5580/ws";
@@ -190,7 +190,7 @@ namespace Singularity.SidebarPages {
             string address = address_row.text.strip();
             string token = token_row.text.strip();
             if (address == "" || token == "") {
-                banner.title = _("Enter the address of Home Assistant and an access token.");
+                banner.title = _("Enter the Home Assistant address and an access token.");
                 banner.visible = true;
                 return;
             }
@@ -224,7 +224,7 @@ namespace Singularity.SidebarPages {
             if (code == "" || bridge == null) return;
             banner.visible = false;
             set_busy(true);
-            code_add.subtitle = _("Joining the device, keep it close and powered");
+            code_add.subtitle = _("Joining. Keep the device close and powered.");
             try {
                 yield hub.commission(bridge, code);
                 code_row.text = "";

@@ -1,9 +1,9 @@
 using GLib;
-using Gdk;
+using Sit;
 
 namespace Singularity {
 
-    public delegate void PreviewReadyCallback(Gdk.Texture? texture);
+    public delegate void PreviewReadyCallback(Sit.Texture? texture);
 
     private class PreviewWaiter : Object {
         public PreviewReadyCallback cb;
@@ -55,14 +55,14 @@ namespace Singularity {
 
             Singularity.wayland_capture_preview(handle, (w, h, s, data) => {
                 pending.remove(key);
-                Gdk.Texture? result = null;
+                Sit.Texture? result = null;
                 if (data == null || w <= 0 || h <= 0 || s <= 0) {
                     warning("[PreviewCache] capture failed for key %s: w=%d h=%d s=%d data=%s", key, w, h, s, data == null ? "null" : "ok");
                 } else {
                     unowned uint8[] buf = (uint8[])data;
                     buf.length = h * s;
                     try {
-                        result = new Gdk.MemoryTexture(w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(buf), s);
+                        result = new Sit.MemoryTexture(w, h, Sit.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(buf), s);
                     } catch (Error e) {
                         result = null;
                     }

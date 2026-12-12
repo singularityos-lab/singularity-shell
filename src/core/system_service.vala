@@ -25,7 +25,7 @@ namespace Singularity {
                 string? remote = DBusError.get_remote_error(e);
                 DBusError.strip_remote_error(e);
                 if (remote == "org.freedesktop.DBus.Error.AccessDenied") {
-                    throw new IOError.PERMISSION_DENIED(_("The change was not authorized"));
+                    throw new IOError.PERMISSION_DENIED(_("Change not authorized"));
                 }
                 if (remote == "org.freedesktop.DBus.Error.ServiceUnknown") throw new IOError.NOT_FOUND(missing);
                 throw new IOError.FAILED(e.message);

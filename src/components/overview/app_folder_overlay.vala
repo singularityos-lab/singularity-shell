@@ -1,10 +1,10 @@
-using Gtk;
+using Sit;
 using GLib;
-using GtkLayerShell;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class AppFolderOverlay : Gtk.Window {
+    public class AppFolderOverlay : Sit.Window {
         private AppSystem app_system;
         private string folder_id;
         private FlowBox grid;
@@ -21,21 +21,21 @@ namespace Singularity {
         public LaunchCallback? on_app_launched;
         public signal void closed();
 
-        public AppFolderOverlay(Gtk.Application app, string folder_id) {
+        public AppFolderOverlay(Sit.Application app, string folder_id) {
             Object(application: app);
             this.folder_id = folder_id;
             app_system = AppSystem.get_default();
             desktop_settings = new GLib.Settings("dev.sinty.desktop");
 
             // Full-screen overlay (dims background)
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
             decorated = false;
             add_css_class("folder-overlay-window");
             add_css_class("folder-overlay-dimmer");
@@ -46,7 +46,7 @@ namespace Singularity {
             // buttons' own click gestures), so instead we hit-test here (#51).
             var bg_click = new GestureClick();
             bg_click.pressed.connect((n, x, y) => {
-                var picked = this.pick(x, y, Gtk.PickFlags.DEFAULT);
+                var picked = this.pick(x, y, Sit.PickFlags.DEFAULT);
                 for (var w = picked; w != null; w = w.get_parent()) {
                     if (w == card) return;
                 }
@@ -57,7 +57,7 @@ namespace Singularity {
             // Dropping an app onto the dim area (outside the card) takes it out
             // of the folder. The overlay is fullscreen, so there is no other
             // reachable drop target to drag an app out to (#51).
-            var bg_drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var bg_drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             bg_drop.drop.connect((val, x, y) => {
                 string? aid = val.get_string();
                 if (aid == null || aid.has_prefix("folder:")) return false;
@@ -107,7 +107,7 @@ namespace Singularity {
             populate();
 
             // Drop target: accept apps dragged into the folder
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.drop.connect((val, x, y) => {
                 string? app_id = val.get_string();
                 if (app_id == null || app_id.has_prefix("folder:")) return false;
@@ -121,7 +121,7 @@ namespace Singularity {
             var key = new EventControllerKey();
             key.set_propagation_phase(PropagationPhase.CAPTURE);
             key.key_pressed.connect((keyval, keycode, state) => {
-                if (keyval == Gdk.Key.Escape) {
+                if (keyval == Sit.Key.Escape) {
                     close_overlay();
                     return true; // consumed - does NOT propagate to overview
                 }
@@ -141,7 +141,7 @@ namespace Singularity {
                 Graphene.Rect bounds;
                 if (card.compute_bounds(this, out bounds)) {
                     Singularity.Style.BackgroundEffect.apply_shapes(this,
-                        new Gtk.Widget[] { card }, mode);
+                        new Sit.Widget[] { card }, mode);
                     return;
                 }
             }
@@ -208,7 +208,7 @@ namespace Singularity {
             var img = new Image();
             img.pixel_size = 72;
             if (icon is ThemedIcon) {
-                var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = IconTheme.get_for_display(Sit.Display.get_default());
                 bool set = false;
                 foreach (var name in ((ThemedIcon)icon).get_names()) {
                     if (theme.has_icon(name)) { img.icon_name = name; set = true; break; }
@@ -239,11 +239,11 @@ namespace Singularity {
 
             // Right-click: remove from folder
             var rc = new GestureClick();
-            rc.button = Gdk.BUTTON_SECONDARY;
+            rc.button = Sit.BUTTON_SECONDARY;
             rc.pressed.connect((n, x, y) => {
                 rc.set_state(EventSequenceState.CLAIMED);
                 var menu = new Singularity.Widgets.ContextMenu(btn);
-                Gdk.Rectangle rect = { (int)x, (int)y, 1, 1 };
+                Sit.Rectangle rect = { (int)x, (int)y, 1, 1 };
                 menu.set_pointing_to(rect);
                 string captured_app_id = app_id.dup();
                 string captured_folder_id = folder_id.dup();
@@ -261,14 +261,14 @@ namespace Singularity {
 
             // Drag source: drag app out of folder
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             string captured_id = app_id.dup();
             string captured_folder_id = folder_id.dup();
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(captured_id));
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(captured_id));
             drag.drag_begin.connect((d) => {
                 var gicon = app.get_icon();
                 if (gicon is ThemedIcon) {
-                    var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                    var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                     foreach (var name in ((ThemedIcon)gicon).get_names()) {
                         var p = theme.lookup_icon(name, null, 48, 1, TextDirection.NONE, 0);
                         if (p != null) { drag.set_icon(p, 24, 24); break; }

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Accounts;
 
@@ -202,10 +202,10 @@ namespace Singularity.SidebarPages {
                 case "exchange": build_exchange_form(); break;
                 case "imap": build_mail_form(); break;
                 case "proton": build_proton_form(); break;
-                case "caldav": build_server_form(_("CalDAV and CardDAV Server"), _("Enter the server address; calendars and address books are found automatically.")); break;
-                case "webdav": build_server_form(_("WebDAV Server"), _("Enter the full address of the folder to show in Files.")); break;
-                case "jellyfin": build_server_form(_("Jellyfin Server"), _("Music and Videos show your Jellyfin libraries and play them from the server.")); break;
-                case "subsonic": build_server_form(_("Navidrome or Subsonic Server"), _("Music shows your library and plays it from the server.")); break;
+                case "caldav": build_server_form(_("CalDAV and CardDAV Server"), _("Calendars and address books are detected from the server address.")); break;
+                case "webdav": build_server_form(_("WebDAV Server"), _("Full address of the folder to show in Files.")); break;
+                case "jellyfin": build_server_form(_("Jellyfin Server"), _("Music and Videos stream your Jellyfin libraries.")); break;
+                case "subsonic": build_server_form(_("Navidrome or Subsonic Server"), _("Music streams your library from the server.")); break;
                 case "listenbrainz": build_listenbrainz_form(); break;
                 case "spotify": build_spotify_form(); break;
                 default: build_server_form(name, ""); break;
@@ -220,7 +220,7 @@ namespace Singularity.SidebarPages {
 
         private void build_organization_form() {
             var group = new PreferencesGroup(_("Organization"),
-                _("Enter the sign-in address your organization gave you. You sign in on its page and may be asked to confirm on one of your devices; your password is never stored here."));
+                _("The sign-in address from your organization. Your password is never stored here."));
             server_row = new EntryRow(_("Sign-In Address"));
             server_row.text = "https://";
             server_row.entry_activated.connect(on_connect_clicked);
@@ -231,14 +231,14 @@ namespace Singularity.SidebarPages {
 
         private void build_nextcloud_form() {
             var group = new PreferencesGroup(_("Nextcloud Server"),
-                _("A sign-in window shows the Nextcloud page. Singularity receives an app password; your own password is never stored."));
+                _("Sign in on the Nextcloud page. Singularity stores an app password, never your own password."));
             server_row = new EntryRow(_("Server Address"));
             server_row.text = "https://";
             server_row.entry_activated.connect(on_connect_clicked);
             group.add_row(server_row);
             add_group_to_form(group);
             var manual = new PreferencesGroup(_("App Password"),
-                _("Optional. If your browser cannot reach the server, create an app password in Nextcloud, Settings, Security, and enter it here."));
+                _("Optional. Needed when the browser cannot reach the server: Nextcloud, Settings, Security."));
             var expander = new ExpanderRow(_("Sign In with an App Password"), null, "dialog-password-symbolic");
             user_row = new EntryRow(_("User Name"));
             expander.add_row(user_row);
@@ -267,12 +267,12 @@ namespace Singularity.SidebarPages {
 
         private void build_listenbrainz_form() {
             var group = new PreferencesGroup(_("ListenBrainz Token"),
-                _("Copy the user token from your ListenBrainz settings. Music then records what you listen to in your public history."));
+                _("The user token from your ListenBrainz settings. Music adds what you play to your public history."));
             pass_row = new PasswordRow(_("User Token"));
             pass_row.entry_activated.connect(on_connect_clicked);
             group.add_row(pass_row);
             add_group_to_form(group);
-            var advanced = new PreferencesGroup(_("Server"), _("Change it only for a self-hosted ListenBrainz."));
+            var advanced = new PreferencesGroup(_("Server"), _("For self-hosted ListenBrainz only."));
             server_row = new EntryRow(_("Server Address"));
             server_row.text = "https://api.listenbrainz.org";
             advanced.add_row(server_row);
@@ -281,12 +281,12 @@ namespace Singularity.SidebarPages {
 
         private void build_spotify_form() {
             var sign_in = new PreferencesGroup(_("Sign In"),
-                _("A sign-in window shows the Spotify page. Music then shows your library and controls playback on your Spotify devices; it never plays Spotify audio itself."));
+                _("Music shows your Spotify library and controls playback on your Spotify devices. It does not play Spotify audio."));
             sign_in.set_data<string>("kind", "sign-in");
             sign_in.add_row(new ActionRow(_("Access Requested"), _("Your saved music, playlists and playback on your devices"), "security-high-symbolic"));
             add_group_to_form(sign_in);
             var unconfigured = new PreferencesGroup(_("Client ID Needed"),
-                _("Spotify only lets each person connect with their own developer app. Create one on the Spotify developer dashboard with the redirect address http://127.0.0.1, then enter its client ID in Developer, OAuth Clients."));
+                _("Spotify requires your own developer app. Create one on the Spotify developer dashboard with the redirect address http://127.0.0.1, then enter its client ID in Developer, OAuth Clients."));
             unconfigured.set_data<string>("kind", "notice");
             var open = new ActionRow(_("OAuth Clients"), _("Enter your Spotify client ID"), "applications-engineering-symbolic");
             open.activatable = true;
@@ -298,16 +298,16 @@ namespace Singularity.SidebarPages {
 
         private void build_oauth_form(string id, string name) {
             var sign_in = new PreferencesGroup(_("Sign In"),
-                _("A sign-in window shows the %s page. Singularity never sees your password and renews its access by itself.").printf(name));
+                _("Sign in on the %s page. Singularity never sees your password.").printf(name));
             sign_in.set_data<string>("kind", "sign-in");
             sign_in.add_row(new ActionRow(_("Access Requested"), id == "google"
-                ? _("Mail, calendar, contacts, tasks and Drive; you choose what to use afterwards")
-                : _("Mail, calendar, contacts, To Do and OneDrive; you choose what to use afterwards"), "security-high-symbolic"));
+                ? _("Mail, calendar, contacts, tasks and Drive")
+                : _("Mail, calendar, contacts, To Do and OneDrive"), "security-high-symbolic"));
             add_group_to_form(sign_in);
 
             string notice = id == "google"
-                ? _("Signing in to Google through the browser is not available on this system. You can still add Gmail with an app password.")
-                : _("Signing in to Microsoft through the browser is not available on this system, and Microsoft does not accept app passwords for Outlook.com. Mail on an Exchange server in your organization can still be added.");
+                ? _("Browser sign-in to Google is unavailable on this system. Gmail works with an app password.")
+                : _("Browser sign-in to Microsoft is unavailable on this system, and Outlook.com rejects app passwords. Exchange accounts still work.");
             var unconfigured = new PreferencesGroup(_("Browser Sign-In Unavailable"), notice);
             unconfigured.set_data<string>("kind", "notice");
             if (id == "microsoft") {
@@ -320,7 +320,7 @@ namespace Singularity.SidebarPages {
 
             if (id == "google") {
                 var app_pw = new PreferencesGroup(_("Gmail with an App Password"),
-                    _("Create an app password in your Google account, Security, App passwords. It adds mail only; Google offers calendars, contacts, tasks and Drive only through browser sign-in."));
+                    _("Create it in your Google account, Security, App passwords. Mail only: calendars, contacts, tasks and Drive require browser sign-in."));
                 app_pw.set_data<string>("kind", "app-password");
                 email_row = new EmailRow(_("Gmail Address"));
                 app_pw.add_row(email_row);
@@ -352,7 +352,7 @@ namespace Singularity.SidebarPages {
 
         private void build_exchange_form() {
             var account = new PreferencesGroup(_("Exchange Account"),
-                _("The server is found from your address. Enter it only if that fails."));
+                _("Detected from your address when left empty."));
             email_row = new EmailRow(_("Email Address"));
             account.add_row(email_row);
             pass_row = new PasswordRow(_("Password"));
@@ -382,7 +382,7 @@ namespace Singularity.SidebarPages {
             account.add_row(pass_row);
             add_group_to_form(account);
 
-            var servers = new PreferencesGroup(_("Servers"), _("Add :port after the server name to use a port other than the standard one."));
+            var servers = new PreferencesGroup(_("Servers"), _("Add :port for a non-standard port."));
             imap_row = new EntryRow(_("Incoming (IMAP) Server"));
             servers.add_row(imap_row);
             smtp_row = new EntryRow(_("Outgoing (SMTP) Server"));
@@ -415,7 +415,7 @@ namespace Singularity.SidebarPages {
 
         private void build_proton_form() {
             var bridge = new PreferencesGroup(_("Proton Mail"),
-                _("Proton Mail reaches other apps through Proton Mail Bridge. Install it, sign in there, then copy the Bridge password it shows for your address. It is not your Proton password."));
+                _("Requires Proton Mail Bridge. Use the Bridge password it shows for your address, not your Proton password."));
             var get_bridge = new ActionRow(_("Get Proton Mail Bridge"), "proton.me/mail/bridge", "web-browser-symbolic");
             var open_icon = new Image.from_icon_name("send-to-symbolic");
             open_icon.add_css_class("dim-label");
@@ -430,7 +430,7 @@ namespace Singularity.SidebarPages {
             bridge.add_row(pass_row);
             add_group_to_form(bridge);
 
-            var ports = new PreferencesGroup(_("Bridge Ports"), _("Change these only if you changed them in Bridge."));
+            var ports = new PreferencesGroup(_("Bridge Ports"), _("Must match the ports set in Bridge."));
             imap_port_row = new EntryRow(_("IMAP Port"));
             imap_port_row.text = "1143";
             ports.add_row(imap_port_row);
@@ -440,7 +440,7 @@ namespace Singularity.SidebarPages {
             add_group_to_form(ports);
 
             var calendar = new PreferencesGroup(_("Proton Calendar"),
-                _("Optional. In Proton Calendar open Settings, Calendars, Share with anyone, and copy the link. Events appear read-only and update every 30 minutes."));
+                _("Optional. From Proton Calendar, Settings, Calendars, Share with anyone. Read-only, refreshed every 30 minutes."));
             calendar_link_row = new EntryRow(_("Calendar Link"));
             calendar.add_row(calendar_link_row);
             add_group_to_form(calendar);
@@ -548,7 +548,7 @@ namespace Singularity.SidebarPages {
                     return;
                 case "imap": {
                     if (!valid_address(email_row.text) || secret == "" || imap_row.text.strip() == "" || smtp_row.text.strip() == "") {
-                        error_label.label = _("Please fill in all fields");
+                        error_label.label = _("Fill in all fields");
                         return;
                     }
                     settings.insert("email", email_row.text.strip());
@@ -583,7 +583,7 @@ namespace Singularity.SidebarPages {
                     return;
                 default:
                     if (server_row.text.strip() == "" || user_row.text.strip() == "" || secret == "") {
-                        error_label.label = _("Please fill in all fields");
+                        error_label.label = _("Fill in all fields");
                         return;
                     }
                     settings.insert("server", server_row.text.strip());
@@ -641,7 +641,7 @@ namespace Singularity.SidebarPages {
                 } catch (Error e) {
                     string msg = AccountDetailPage.friendly(e);
                     error_label.label = msg.contains("127.0.0.1")
-                        ? _("Proton Mail Bridge is not running on this computer. Start Bridge, sign in, and try again.")
+                        ? _("Proton Mail Bridge is not running. Start it, sign in, and try again.")
                         : msg;
                     connect_btn.sensitive = true;
                     return;
@@ -653,8 +653,8 @@ namespace Singularity.SidebarPages {
                         Singularity.Calendar.CalendarManager.get_default(), _("Proton Calendar"), link);
                 } catch (Error e) {
                     error_label.label = wants_mail
-                        ? _("The mail account was added, but the calendar link did not work: %s").printf(e.message)
-                        : _("The calendar link did not work: %s").printf(e.message);
+                        ? _("Mail added. The calendar link failed: %s").printf(e.message)
+                        : _("The calendar link failed: %s").printf(e.message);
                     connect_btn.sensitive = true;
                     return;
                 }
@@ -668,7 +668,7 @@ namespace Singularity.SidebarPages {
 
         private async void start_browser_flow(string provider, HashTable<string, Variant> settings) {
             connect_btn.sensitive = false;
-            error_label.label = _("Starting the sign-in…");
+            error_label.label = _("Starting sign-in…");
             try {
                 string url;
                 flow_id = yield Manager.get_default().begin_sign_in(provider, settings, out url);
@@ -704,11 +704,11 @@ namespace Singularity.SidebarPages {
             waiting_box.append(provider_header(selected_provider, selected_name));
             var group = in_window
                 ? new PreferencesGroup(_("Sign-In Window"),
-                    _("Finish signing in in the window that opened. This page continues by itself."))
+                    _("Finish signing in in the sign-in window."))
                 : new PreferencesGroup(_("Waiting for Your Browser"),
-                    _("Finish signing in on the page that opened in your browser. This page continues by itself."));
+                    _("Finish signing in in your browser."));
             var spinner_row = new ActionRow(_("Waiting for %s").printf(selected_name),
-                in_window ? _("The window shows the real address of the sign-in page") : _("You can switch to the browser now"),
+                in_window ? "" : "",
                 in_window ? "dialog-password-symbolic" : "web-browser-symbolic");
             var spinner = new Spinner();
             spinner.spinning = true;
@@ -731,7 +731,7 @@ namespace Singularity.SidebarPages {
                 });
             }
             if (in_window) {
-                var external = new ActionRow(_("Open in Your Browser Instead"), _("Use this if the sign-in window does not work for you"), "web-browser-symbolic");
+                var external = new ActionRow(_("Open in Your Browser Instead"), "", "web-browser-symbolic");
                 external.activatable = true;
                 external.activated.connect(() => {
                     AccountDetailPage.open_browser(flow_url);
@@ -739,7 +739,7 @@ namespace Singularity.SidebarPages {
                 });
                 group.add_row(external);
             } else {
-                var again = new ActionRow(_("Open the Sign-In Page Again"), _("Use this if the browser did not open"), "view-refresh-symbolic");
+                var again = new ActionRow(_("Open the Sign-In Page Again"), "", "view-refresh-symbolic");
                 again.activatable = true;
                 again.activated.connect(() => AccountDetailPage.open_browser(flow_url));
                 group.add_row(again);
@@ -816,12 +816,12 @@ namespace Singularity.SidebarPages {
 
         public SignInPasteGroup(owned SignInFlowGetter flow) {
             base(_("Browser Shows an Error"),
-                _("If your browser shows an error page after you approve, copy its address here."));
+                _("If the browser shows an error after you approve, paste its address here."));
             this.flow = (owned) flow;
             address_row = new EntryRow(_("Address From Your Browser"));
             address_row.entry_activated.connect(submit);
             add_row(address_row);
-            var action = new ActionRow(_("Finish Signing In"), _("Uses the approval in that address"), null);
+            var action = new ActionRow(_("Finish Signing In"), "", null);
             go = new Button.with_label(_("Continue"));
             go.valign = Align.CENTER;
             go.clicked.connect(submit);

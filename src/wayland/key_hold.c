@@ -1,11 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "singularity-key-hold-unstable-v1-client-protocol.h"
@@ -88,13 +88,13 @@ singularity_key_hold_init(SingularityKeyHoldCallback callback, void *data)
 	if (hold.registry) {
 		return hold.manager != NULL;
 	}
-#ifdef GDK_WINDOWING_WAYLAND
-	GdkDisplay *gdk_display = gdk_display_get_default();
-	if (!gdk_display || !GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+#ifdef SIT_WINDOWING_WAYLAND
+	SitDisplay *sit_display = sit_display_get_default();
+	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
 		return 0;
 	}
-	hold.display = gdk_wayland_display_get_wl_display(
-		GDK_WAYLAND_DISPLAY(gdk_display));
+	hold.display = sit_wayland_display_get_wl_display(
+		SIT_WAYLAND_DISPLAY(sit_display));
 	hold.registry = wl_display_get_registry(hold.display);
 	wl_registry_add_listener(hold.registry, &registry_listener, NULL);
 	wl_display_roundtrip(hold.display);

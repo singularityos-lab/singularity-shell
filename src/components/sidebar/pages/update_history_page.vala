@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Updates;
 
@@ -18,7 +18,7 @@ namespace Singularity.SidebarPages {
             empty.compact = true;
             empty.icon_name = "document-open-recent";
             empty.title = _("No Updates Yet");
-            empty.description = _("Updates appear here after they are installed.");
+            empty.description = "";
             empty.visible = false;
             add_widget(empty);
 
@@ -33,7 +33,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void load() {
-            var provider = yield Backend.get_default();
+            var provider = yield Singularity.Updates.Backend.get_default();
             if (provider.has_history) {
                 try {
                     fill(system_group, yield provider.history());

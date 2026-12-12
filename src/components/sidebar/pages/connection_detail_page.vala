@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -160,7 +160,7 @@ namespace Singularity {
             gateway_entry.placeholder_text = "192.168.1.1";
             dns_entry = new EntryRow(_("DNS Servers"), "network-transmit-receive-symbolic");
             dns_entry.placeholder_text = "9.9.9.9, 1.1.1.1";
-            only_dns_row = new SwitchRow(_("Use Only These DNS Servers"), _("Ignore the ones offered by the network"),
+            only_dns_row = new SwitchRow(_("Use Only These DNS Servers"), _("Ignore servers from the network"),
                 conn.ipv4_ignore_auto_dns);
             group.add_row(address_entry);
             group.add_row(gateway_entry);
@@ -190,11 +190,11 @@ namespace Singularity {
 
             kind_row = new SelectionRow(_("Network Type"), { _("Home"), _("Public") },
                 conn.home_network ? _("Home") : _("Public"));
-            kind_row.subtitle = _("On a home network your devices can find each other and share updates. Work networks are recognised by your organisation.");
+            kind_row.subtitle = _("On home networks, devices discover each other and share updates. Your organization identifies work networks.");
             kind_row.icon_name = "network-workgroup-symbolic";
             group.add_row(kind_row);
 
-            metered_row = new SwitchRow(_("Limited Data Plan"), _("Hold back large downloads and updates on this network"),
+            metered_row = new SwitchRow(_("Limited Data Plan"), _("Pauses large downloads and updates"),
                 conn.metered);
             metered_row.icon_name = "network-cellular-symbolic";
             group.add_row(metered_row);
