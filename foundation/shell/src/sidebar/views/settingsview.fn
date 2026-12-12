@@ -1,11 +1,14 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
 import sit
 import sit.gio as gio
 import sit.glib
 import sit.gobject as gobject
+import sit.pango as pango
+import sit.peas as peas
 import std.text
 import texts
 
@@ -104,12 +107,49 @@ struct SettingsView {
         settingsShowPage(self, name)
     }
 
-    // Opens a page and asks to bring a setting with the given title to view.
+    // Reveals the matching setting on the page.
     fn RevealTitle(self, pageName String, title String) void {
         self.NavigateTo(pageName)
-        sinty.SetObjectText(self.Handle(), "settings-reveal-page", pageName)
-        sinty.SetObjectText(self.Handle(), "settings-reveal-title", title)
-        sinty.EmitObjectEvent(self.Handle(), "settings-reveal")
+        const entries = self.CachedSettingsEntries()
+        const wanted = texts.Lower(texts.Trim(title))
+        var index = 0
+        while index < entries.Len() {
+            const entry = col.At(entries, index)
+            if entry.PageName == pageName &&
+                texts.Lower(entry.Title) == wanted {
+                settingsHighlightEntry(self, entry, false)
+                return
+            }
+            index += 1
+        }
+    }
+
+    // Collects the search index, constructing pages that are not cached yet.
+    fn SettingsEntries(self) col.Vec<SettingsEntry> {
+        const pages = settingsSearchablePages()
+        var index = 0
+        while index < pages.Len() {
+            const name = pages.At(index)
+            if !settingsHasPage(self, name) { settingsBuildPage(self, name) }
+            index += 1
+        }
+        self.CachedSettingsEntries()
+    }
+
+    // Collects settings entries from pages that already have widgets.
+    fn CachedSettingsEntries(self) col.Vec<SettingsEntry> {
+        settingsCachedEntries(self)
+    }
+
+    // Warms the cache one unbuilt page per idle iteration.
+    fn WarmSearchIndex(self) void {
+        settingsWarmSearchIndex(self)
+    }
+
+    // Scrolls to a widget and marks it temporarily.
+    fn RevealWidget(self, page SettingsPage, target sit.Widget) void {
+        settingsHighlightWidget(sit.WidgetFrom(page.Root.Pointer(), false),
+            target, false)
     }
 
     // Opens the details of an app and returns to the given page on back.
@@ -130,6 +170,70 @@ struct SettingsView {
         const folded = settingsNumber(self, "settings-folded") != 0
         built.Page.AdaptiveBackButton.SetVisible(folded)
         self.OpenSubpage(built.Page, "app-details")
+    }
+
+    // Opens a plugin detail page with the live manager's settings widget.
+    fn OpenPluginDetails(
+        self,
+        info peas.PluginInfo,
+        enabled bool,
+        widget Option<sit.Widget>
+    ) void {
+        const stack = settingsStack(self)
+        match stack.GetChildByName("plugin-details") {
+            Some(previous): { stack.Remove(previous) }
+            None: {}
+        }
+        const owner = self.Handle()
+        const module = text.Copy(info.GetModuleName())
+        const toggle = fn() void capture(owner, $module, enabled) {
+            settingsTogglePlugin(owner, module, !enabled)
+        }
+        const page = NewPluginDetailsPage(info, enabled, widget,
+            settingsPluginBack(owner), $toggle)
+        self.OpenSubpage(page, "plugin-details")
+    }
+
+    // Sends plugin enable and disable requests to the live shell manager.
+    fn ConnectPluginToggle(self, $toggle fn(String, bool) void) void {
+        const owner = self.Handle()
+        sinty.OnObjectEvent(owner, "settings-plugin-toggle",
+            fn() void capture(owner, $toggle) {
+                const module = sinty.ObjectText(owner, "settings-plugin-module")
+                const enabled = sinty.ObjectNumber(owner,
+                    "settings-plugin-enabled", 0.0) != 0.0
+                toggle(module, enabled)
+            })
+    }
+
+    // Gives the search entry the focus.
+    fn FocusSearch(self) void {
+        const held = sinty.ObjectPointer(self.Handle(), "search")
+        sit.SearchEntryFrom(held, false).GrabFocus()
+    }
+
+    // Runs the handler when a page becomes visible in the stack.
+    fn ConnectPageShown(self, $shown fn(String) void) void {
+        const owner = self.Handle()
+        sinty.OnObjectEvent(owner, "settings-page-shown",
+            fn() void capture(owner, $shown) {
+                shown(sinty.ObjectText(owner, "settings-shown"))
+            })
+    }
+
+    // Gives the title of a page as the navigation shows it.
+    fn PageTitle(self, page String) String {
+        SettingsNavTitle(page)
+    }
+
+    // Gives the icon of a page as the navigation shows it.
+    fn PageIcon(self, page String) String {
+        SettingsPageIcon(page)
+    }
+
+    // Gives the pages of the navigation list.
+    fn AllPages(self) texts.List {
+        settingsNavPageList()
     }
 
     // Gives the title of a page as the navigation shows it.
@@ -159,8 +263,7 @@ fn SettingsViewHandle(pointer *void, full bool) SettingsView {
 // Tells whether a page is shown at the top level of the settings.
 fn settingsIsTopLevelPage(pageName String) bool {
     const pages = texts.Split("network apps users accounts displays region " +
-        "datetime " +
-        "desktop sound bluetooth printers keyboard tablet developer " +
+        "datetime desktop sound bluetooth printers keyboard tablet developer " +
         "connected-devices accessibility plugins performance agent " +
         "system power autostart notifications hub updates privacy " +
         "sharing wellbeing sinty-key profiles storage safety " +
@@ -189,6 +292,9 @@ fn NewSettingsView(
     const navBox = sit.NewBox(.Vertical, 8)
     navBox.AddCssClass("navigation-sidebar")
     navBox.SetVexpand(true)
+    if DesktopIsContainer() {
+        navBox.Append(NewSettingsContainerNotice())
+    }
     const search = sit.NewSearchEntry()
     search.SetPlaceholderText(i18n.Tr("Search Settings"))
     search.SetMarginBottom(8)
@@ -203,6 +309,7 @@ fn NewSettingsView(
     quick.SetMarginBottom(8)
     quick.AddCssClass("quick-settings-grid")
     navBox.Append(quick)
+
     const navList = sit.NewBox(.Vertical, 8)
     navBox.Append(navList)
     const splitBox = sit.NewBox(.Horizontal, 0)
@@ -220,10 +327,24 @@ fn NewSettingsView(
     sinty.SetObjectReference(owner, "nav-list", navList.Pointer())
     sinty.SetObjectNumber(owner, "settings-split", settingsFlag(splitMode))
     sinty.SetObjectNumber(owner, "settings-history-index", -1.0)
+    discard gobject.ConnectNotice(settingsStack.Pointer(),
+        "notify::visible-child-name", fn() void capture(owner) {
+            settingsRecordPageShown(SettingsViewHandle(owner, false))
+        })
+    if !splitMode {
+        sinty.SetObjectText(owner, "settings-page-home", "1")
+        settingsRecordPageShown(holder)
+    }
+    discard search.ConnectSearchChanged(fn() void capture(owner) {
+        settingsShowResults(owner)
+    })
+    discard root.ConnectRealize(fn() void capture(owner) {
+        settingsCaptureSearchKeys(owner)
+    })
     settingsRebuildNav(holder)
-    settingsBindExistingSearch(holder, settingsStack, search, results, navList)
+    settingsBindQuickUsage(holder)
+    settingsBindRegisteredTargets(holder)
     if splitMode { holder.NavigateTo("desktop") }
-    settingsRebuildQuick(holder)
     settingsWatchButtons(holder)
     holder
 }
@@ -298,6 +419,12 @@ fn settingsShowPage(holder SettingsView, pageName String) void {
         const main = sit.StackFrom(held, false)
         main.SetVisibleChildName("content")
     }
+}
+
+fn settingsRecordPageShown(holder SettingsView) void {
+    const owner = holder.Handle()
+    const pageName = holder.CurrentPageName()
+    if pageName == "" { return }
     sinty.SetObjectText(owner, "settings-shown", pageName)
     sinty.EmitObjectEvent(owner, "settings-page-shown")
     const history = texts.Split(sinty.ObjectText(owner, "settings-history"), 10)
@@ -327,6 +454,7 @@ fn settingsShowPage(holder SettingsView, pageName String) void {
 fn settingsRebuildNav(holder SettingsView) void {
     const held = sinty.ObjectPointer(holder.Handle(), "nav-list")
     const navList = sit.BoxFrom(held, false)
+    ClearBox(navList)
     const pages = settingsSortedNavPages()
     var index = 0
     while index < pages.Len() {
@@ -375,7 +503,7 @@ fn settingsConnectRow(holder SettingsView, row sit.Box, pageName String) void {
             discard npeaks
             discard x
             discard y
-            SettingsViewHandle(owner, false).NavigateTo(wanted)
+            settingsVisitPage(SettingsViewHandle(owner, false), wanted)
         })
     row.AddController(gesture)
 }
@@ -526,14 +654,36 @@ fn settingsPageIconTable() [76]String {
 // Gives the pages of the navigation list, in the order of the settings.
 fn settingsNavPageList() texts.List {
     var pages = texts.Split("network sharing apps autostart privacy users " +
-        "accounts " +
-        "displays region datetime desktop sound notifications " +
+        "accounts displays region datetime desktop sound notifications " +
         "profiles wellbeing safety bluetooth connected-devices " +
         "printers smart-home car keyboard tablet accessibility " +
         "plugins power performance updates storage system", 32)
-    const agent = "agent"
-    if AgentConfigured() { pages.Append($agent) }
+    if settingsDeveloperEnabled() { pages.Append("developer") }
+    if AgentAvailable() { pages.Append("agent") }
+    if settingsSintyKeyInstalled() { pages.Append("sinty-key") }
     pages
+}
+
+fn settingsDeveloperEnabled() bool {
+    match sinty.SafeSettings("dev.sinty.desktop") {
+        Some(settings): {
+            return gio.SettingsHasKey(settings, "developer-mode") &&
+                settings.GetBoolean("developer-mode")
+        }
+        None: { return false }
+    }
+}
+
+fn settingsSintyKeyInstalled() bool {
+    const folders = sinty.SystemDataDirs()
+    var index = 0
+    while index < folders.Len() {
+        const name = folders.At(index) +
+            "/dbus-1/system-services/dev.sinty.Key1.service"
+        if glib.FileTest(name, glib.FileTestExists()) { return true }
+        index += 1
+    }
+    false
 }
 
 // Creates a row of the navigation list that opens its page.
@@ -615,6 +765,7 @@ fn settingsBuildPage(holder SettingsView, pageName String) void {
     }
     if pageName == "plugins" {
         var built = NewPluginsPage(settingsHome(owner))
+        connectPluginCatalog(holder, built)
         settingsPlaceExistingPage(holder, pageName, &built.Page)
     }
     if pageName == "profiles" {
@@ -638,7 +789,17 @@ fn settingsBuildToolPage(holder SettingsView, pageName String) void {
     }
     if pageName == "wallpaper-browser" {
         var built = NewWallpaperProviderBrowserPage(settingsStack(holder))
+        built.OnImported(fn() void capture(owner) {
+            settingsNotifyWallpaperImported(SettingsViewHandle(owner, false))
+        })
         settingsPlaceExistingPage(holder, pageName, &built.Page)
+    }
+}
+
+fn settingsNotifyWallpaperImported(holder SettingsView) void {
+    match settingsStack(holder).GetChildByName("desktop") {
+        Some(page): { DesktopPageFrom(page.Pointer()).RefreshAfterImport() }
+        None: {}
     }
 }
 
@@ -646,6 +807,20 @@ fn settingsBuildToolPage(holder SettingsView, pageName String) void {
 fn settingsAppEvent(owner *void, name String) void {
     sinty.SetObjectText(owner, "settings-app-request", name)
     sinty.EmitObjectEvent(owner, "settings-app-request")
+}
+
+fn settingsPluginBack(owner *void) fn() void {
+    fn() void capture(owner) {
+        SettingsViewHandle(owner, false).NavigateTo("plugins")
+    }
+}
+
+fn settingsTogglePlugin(owner *void, module String, enabled bool) void {
+    sinty.SetObjectText(owner, "settings-plugin-module", module)
+    sinty.SetObjectNumber(owner, "settings-plugin-enabled",
+        settingsFlag(enabled))
+    sinty.EmitObjectEvent(owner, "settings-plugin-toggle")
+    SettingsViewHandle(owner, false).NavigateTo("plugins")
 }
 
 // Gives a fresh handler that returns to the list of the settings.
@@ -679,33 +854,82 @@ fn NewSettingsContainerNotice() sit.Box {
 fn NewSettingsQuickTile(owner *void, pageName String) sit.Button {
     const button = sit.NewButton()
     button.SetHexpand(true)
+    button.AddCssClass("quick-setting-tile")
     const wanted = text.Copy(pageName)
-    const box = sit.NewBox(.Horizontal, 6)
-    box.Append(sit.NewImageFromIconName(SettingsPageIcon(wanted)))
-    box.Append(sit.NewLabel(SettingsNavTitle(wanted)))
-    button.SetChild(sit.WidgetFrom(box.Pointer(), false))
+    const box = sit.NewBox(.Horizontal, 8)
+    const icon = sit.NewImageFromIconName(SettingsPageIcon(wanted))
+    icon.SetPixelSize(18)
+    box.Append(icon)
+    const title = sit.NewLabel(SettingsNavTitle(wanted))
+    title.SetHexpand(true)
+    title.SetXalign(0.0)
+    title.AddCssClass("tile-title")
+    box.Append(title)
+    button.SetChild(box)
     discard button.ConnectClicked(fn() void capture(owner, wanted) {
-        SettingsViewHandle(owner, false).NavigateTo(wanted)
+        settingsVisitPage(SettingsViewHandle(owner, false), wanted)
     })
     button
 }
 
-// Fills the quick grid with the pages the original shell offers first.
-fn settingsRebuildQuick(holder SettingsView) void {
-    const held = sinty.ObjectPointer(holder.Handle(), "quick")
-    const grid = sit.GridFrom(held, false)
-    const pages = texts.Split("network sound displays power", 32)
-    var column = 0
-    var row = 0
-    while column + row * 2 < pages.Len() {
-        const page = pages.At(column + row * 2)
-        const tile = NewSettingsQuickTile(holder.Handle(), page)
-        grid.Attach(sit.WidgetFrom(tile.Pointer(), false), column, row, 1, 1)
-        column += 1
-        if column == 2 {
-            column = 0
-            row += 1
+fn settingsVisitPage(holder SettingsView, pageName String) void {
+    holder.NavigateTo(pageName)
+    if !settingsIsTopLevelPage(pageName) { return }
+    const pointer = sinty.ObjectPointer(holder.Handle(), "settings-usage")
+    if isNull(pointer) { return }
+    settingsCountUse(gio.SettingsFrom(pointer, false), pageName)
+}
+
+fn settingsBindQuickUsage(holder SettingsView) void {
+    const owner = holder.Handle()
+    const resolved = sinty.SafeSettings("dev.sinty.desktop")
+    match $resolved {
+        Some(settings): {
+            sinty.SetObjectReference(owner, "settings-usage",
+                settings.Pointer())
+            discard sinty.WatchSetting(settings, "developer-mode",
+                fn() void capture(owner) {
+                    const holder = SettingsViewHandle(owner, false)
+                    settingsRebuildNav(holder)
+                    settingsRebuildQuick(holder)
+                })
+            discard sinty.WatchSetting(settings, "settings-page-usage",
+                fn() void capture(owner) {
+                    settingsRebuildQuick(SettingsViewHandle(owner, false))
+                })
         }
+        None: {}
+    }
+    settingsRebuildQuick(holder)
+}
+
+fn settingsReadQuickUsage(holder SettingsView) sinty.Variant {
+    const pointer = sinty.ObjectPointer(holder.Handle(), "settings-usage")
+    if !isNull(pointer) {
+        const settings = gio.SettingsFrom(pointer, false)
+        return GuardedSettingsValue(settings, "settings-page-usage", "a{si}")
+    }
+    var empty = sinty.NewVariantBuilder("a{si}")
+    empty.End()
+}
+
+fn settingsRebuildQuick(holder SettingsView) void {
+    const pointer = sinty.ObjectPointer(holder.Handle(), "quick")
+    const grid = sit.GridFrom(pointer, false)
+    const widget = sit.WidgetFrom(pointer, false)
+    while true {
+        match widget.GetFirstChild() {
+            Some(child): { grid.Remove(child) }
+            None: { break }
+        }
+    }
+    const pages = settingsQuickPages(settingsNavPageList(),
+        settingsReadQuickUsage(holder))
+    var index = 0
+    while index < pages.Len() {
+        const tile = NewSettingsQuickTile(holder.Handle(), pages.At(index))
+        grid.Attach(tile, index % 2, index / 2, 1, 1)
+        index += 1
     }
 }
 
@@ -827,8 +1051,103 @@ fn settingsMouseStep(owner *void) void {
     else { discard held.StepHistory(-1) }
 }
 
+// Shows the entries of the built pages that match the words typed.
+fn settingsShowResults(owner *void) void {
+    const holder = SettingsViewHandle(owner, false)
+    const results = sit.BoxFrom(sinty.ObjectPointer(owner, "results"), false)
+    const quick = sit.GridFrom(sinty.ObjectPointer(owner, "quick"), false)
+    ClearBox(results)
+    const typed = texts.Trim(searchText(owner))
+    const query = texts.Lower(typed)
+    results.SetVisible(query != "")
+    quick.SetVisible(query == "")
+    if query == "" { return }
+    const ranked = settingsRankedEntries(holder.SettingsEntries(), query)
+    var index = 0
+    while index < ranked.Len() {
+        const entry = col.At(ranked, index)
+        results.Append(settingsResultRow(owner, entry))
+        index += 1
+    }
+    if ranked.Len() == 0 { results.Append(settingsEmptyResults(owner)) }
+}
+
+fn settingsCaptureSearchKeys(owner *void) void {
+    const root = settingsWidget(owner, "root")
+    match root.GetRoot() {
+        Some(window): {
+            settingsSearch(owner).SetKeyCaptureWidget(
+                sit.WidgetFrom(window.Pointer(), false))
+        }
+        None: {}
+    }
+}
+
 // Gives the search entry of the view.
 fn settingsSearch(owner *void) sit.SearchEntry {
     const held = sinty.ObjectPointer(owner, "search")
     sit.SearchEntryFrom(held, false)
+}
+
+// Gives the words typed in the search entry.
+fn searchText(owner *void) String {
+    settingsSearch(owner).GetText()
+}
+
+fn settingsResultRow(owner *void, entry SettingsEntry) sit.Box {
+    const row = sit.NewBox(.Horizontal, 10)
+    row.AddCssClass("sidebar-row")
+    row.AddCssClass("settings-search-result")
+    const icon = sit.NewImageFromIconName(entry.IconName)
+    icon.SetPixelSize(18)
+    row.Append(icon)
+    const labels = sit.NewBox(.Vertical, 2)
+    labels.SetHexpand(true)
+    const title = sit.NewLabel(entry.Title)
+    title.SetHalign(.Start)
+    title.SetEllipsize(pango.EllipsizeMode.End)
+    labels.Append(title)
+    var location = text.Copy(entry.PageTitle)
+    if entry.Group != "" { location = location + " / " + entry.Group }
+    const path = sit.NewLabel(location)
+    path.AddCssClass("dim-label")
+    path.SetHalign(.Start)
+    path.SetEllipsize(pango.EllipsizeMode.End)
+    labels.Append(path)
+    row.Append(labels)
+    settingsConnectResult(owner, row, entry)
+    row
+}
+
+fn settingsConnectResult(owner *void, row sit.Box, entry SettingsEntry) void {
+    const target = entry.Clone()
+    const gesture = sit.NewGestureClick()
+    discard gesture.ConnectReleased(fn(npeaks i32, x f64, y f64) void
+        capture(owner, $target) {
+            discard npeaks
+            discard x
+            discard y
+            settingsSearch(owner).SetText("")
+            settingsOpenSearchEntry(SettingsViewHandle(owner, false), target)
+        })
+    row.AddController(gesture)
+}
+
+// Gives the page shown when no entry matches.
+fn settingsEmptyResults(owner *void) sit.Widget {
+    const advice = i18n.Tr("Try other words, or look through " +
+        "the list of settings.")
+    const icon = "edit-find-symbolic"
+    const empty = sinty.NewStatusPage(icon, i18n.Tr("No Results"), advice)
+    empty.SetCompact(true)
+    const clear = sit.NewButtonWithLabel(i18n.Tr("Clear Search"))
+    clear.AddCssClass("pill")
+    discard clear.ConnectClicked(fn() void capture(owner) {
+        const held = sinty.ObjectPointer(owner, "search")
+        const search = sit.SearchEntryFrom(held, false)
+        search.SetText("")
+        search.GrabFocus()
+    })
+    empty.Add(clear)
+    sit.WidgetFrom(empty.Root.Pointer(), false)
 }

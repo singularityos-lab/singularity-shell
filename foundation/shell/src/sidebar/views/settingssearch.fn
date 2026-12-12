@@ -1,0 +1,613 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.text
+import texts
+
+// Controls what selecting a settings result does.
+enum SettingsEntryKind {
+    // An interactive switch that can be read by the settings index.
+    Toggle
+    // A setting that opens another view or runs an action.
+    Launch
+    // A setting that is shown and highlighted.
+    Reveal
+}
+
+// A searchable page, group, row or action in SettingsView.
+struct SettingsEntry implements col.Cloner<SettingsEntry> {
+    // Identifier of the page to open.
+    PageName String
+    // Display title of the page.
+    PageTitle String
+    // Icon used for the page in search results.
+    IconName String
+    // Display title of the setting.
+    Title String
+    // Secondary text included in the search.
+    Subtitle String
+    // Display title of the containing preferences group.
+    Group String
+    // Widget to bring into view, if the entry has one.
+    Widget Option<sit.Widget>
+    // Owner of an explicitly registered action.
+    ActionTarget Option<sit.Widget>
+    // Event emitted to run the registered action.
+    ActionEvent String
+    // Named subpage opened by an explicit search entry.
+    Subpage String
+    // Behavior selected when the result is activated.
+    Kind SettingsEntryKind
+
+    // Copies the entry and retains its widgets.
+    fn Clone(self) SettingsEntry {
+        SettingsEntry {
+            PageName = text.Copy(self.PageName)
+            PageTitle = text.Copy(self.PageTitle)
+            IconName = text.Copy(self.IconName)
+            Title = text.Copy(self.Title)
+            Subtitle = text.Copy(self.Subtitle)
+            Group = text.Copy(self.Group)
+            Widget = settingsEntryWidget(self.Widget)
+            ActionTarget = settingsEntryWidget(self.ActionTarget)
+            ActionEvent = text.Copy(self.ActionEvent)
+            Subpage = text.Copy(self.Subpage)
+            Kind = self.Kind
+        }
+    }
+
+    // Returns the switch of a toggle result, when present.
+    fn Toggle(self) Option<sit.Switch> {
+        const target = settingsEntryWidget(self.Widget)
+        match $target {
+            Some(widget): sinty.RowSwitch(widget)
+            None: .None
+        }
+    }
+}
+
+fn settingsEntryWidget(widget Option<sit.Widget>) Option<sit.Widget> {
+    match widget {
+        Some(child): .Some(sit.WidgetFrom(child.Pointer(), false))
+        None: .None
+    }
+}
+
+fn settingsEntryKind(widget Option<sit.Widget>) SettingsEntryKind {
+    match widget {
+        Some(child): {
+            if sinty.RowKind(child) == "switch" { return .Toggle }
+            if sinty.RowHasAction(child) { return .Launch }
+        }
+        None: {}
+    }
+    .Reveal
+}
+
+fn settingsSearchRank(entry SettingsEntry, query String) i32 {
+    const title = texts.Lower(entry.Title)
+    if text.StartsWith(title, query) { return 0 }
+    if text.Contains(title, query) { return 1 }
+    if text.Contains(texts.Lower(entry.PageTitle), query) { return 2 }
+    3
+}
+
+fn settingsSearchMatches(entry SettingsEntry, query String) bool {
+    const combined = entry.Title + " " + entry.Subtitle + " " + entry.Group +
+        " " + entry.PageTitle
+    text.Contains(texts.Lower(combined), query)
+}
+
+fn settingsSearchIdentity(entry SettingsEntry) String {
+    entry.PageName + "|" + texts.Lower(entry.Title) + "|" +
+        texts.Lower(entry.Subtitle) + "|" + texts.Lower(entry.Group)
+}
+
+fn settingsSearchHidden(entry SettingsEntry) bool {
+    var current = settingsEntryWidget(entry.Widget)
+    while true {
+        match current {
+            Some(widget): {
+                if widget.HasCssClass("settings-page") { return false }
+                if !widget.GetVisible() { return true }
+                current = widget.GetParent()
+            }
+            None: { return false }
+        }
+    }
+    false
+}
+
+fn settingsNewEntry(
+    pageName String,
+    pageTitle String,
+    title String,
+    subtitle String,
+    group String,
+    widget Option<sit.Widget>
+) SettingsEntry {
+    SettingsEntry {
+        PageName = text.Copy(pageName)
+        PageTitle = text.Copy(pageTitle)
+        IconName = SettingsPageIcon(pageName)
+        Title = text.Copy(title)
+        Subtitle = text.Copy(subtitle)
+        Group = text.Copy(group)
+        Kind = settingsEntryKind(widget)
+        Widget = settingsEntryWidget(widget)
+        ActionTarget = .None
+        ActionEvent = ""
+        Subpage = ""
+    }
+}
+
+fn settingsCollectPageSearchItems(
+    pageName String,
+    pageTitle String,
+    content sit.Box,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const first = entries.Len()
+    var index = 0
+    const count = settingsContentGroupCount(content)
+    while index < count {
+        const pointer = sinty.ObjectPointer(content.Pointer(),
+            settingsGroupKey(index))
+        const widget = sit.WidgetFrom(pointer, false)
+        if sinty.IsPreferencesGroup(widget) {
+            settingsCollectSearchGroup(pageName, pageTitle,
+                sinty.PreferencesGroupFrom(pointer), &entries)
+        }
+        index += 1
+    }
+    settingsCollectWelcomeSearchItems(pageName, pageTitle, content, &entries)
+    settingsCollectExplicitSearchItems(pageName, pageTitle, content, &entries)
+    settingsCollectSearchActions(pageName, pageTitle, content, first, &entries)
+    if !settingsSearchHasTitle(entries, first, pageTitle) {
+        entries.Push(settingsNewEntry(pageName, pageTitle, pageTitle, "", "",
+                .None))
+    }
+}
+
+fn settingsContentGroupCount(content sit.Box) i32 {
+    const count = i32.From(sinty.ObjectNumber(content.Pointer(),
+            "settings-groups", 0.0)) else { return 0 }
+    count
+}
+
+fn settingsSearchHasTitle(
+    entries col.Vec<SettingsEntry>,
+    start i32,
+    title String
+) bool {
+    const lowered = texts.Lower(title)
+    var index = start
+    while index < entries.Len() {
+        const entry = col.At(entries, index)
+        if texts.Lower(entry.Title) == lowered { return true }
+        index += 1
+    }
+    false
+}
+
+fn settingsCollectSearchGroup(
+    pageName String,
+    pageTitle String,
+    group sinty.PreferencesGroup,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const heading = group.Title()
+    if heading != "" && texts.Lower(heading) != texts.Lower(pageTitle) {
+        const widget = sit.WidgetFrom(group.Root.Pointer(), false)
+        entries.Push(settingsNewEntry(pageName, pageTitle, heading,
+                group.Description(), "", .Some(widget)))
+    }
+    var index = 0
+    while index < group.RowCount() {
+        const widget = group.RowAt(index)
+        const maybe = settingsSearchRow(pageName, pageTitle, heading, widget)
+        match $maybe {
+            Some(found): { entries.Push($found) }
+            None: {}
+        }
+        index += 1
+    }
+}
+
+fn settingsSearchRow(
+    pageName String,
+    pageTitle String,
+    heading String,
+    widget sit.Widget
+) Option<SettingsEntry> {
+    const pointer = widget.Pointer()
+    if sinty.ObjectNumber(pointer, "settings-search-skip", 0.0) != 0.0 {
+        return .None
+    }
+    var title = sinty.ObjectText(pointer, "settings-title")
+    var detail = sinty.ObjectText(pointer, "settings-subtitle")
+    if sinty.IsActionRow(widget) {
+        const row = sinty.ActionRowFrom(pointer)
+        title = row.Title()
+        detail = row.Subtitle()
+    }
+    if title == "" { return .None }
+    const child = sit.WidgetFrom(pointer, false)
+    .Some(settingsNewEntry(pageName, pageTitle, title, detail, heading,
+            .Some(child)))
+}
+
+fn settingsCollectWelcomeSearchItems(
+    pageName String,
+    pageTitle String,
+    content sit.Box,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const widget = sit.WidgetFrom(content.Pointer(), false)
+    var child = widget.GetFirstChild()
+    while true {
+        match child {
+            Some(current): {
+                if sinty.IsWelcomePage(current) {
+                    const welcome = sinty.WelcomePageFrom(current.Pointer())
+                    settingsCollectWelcomeSearchActions(pageName, pageTitle,
+                        welcome, &entries)
+                }
+                child = current.GetNextSibling()
+            }
+            None: { break }
+        }
+    }
+}
+
+fn settingsCollectWelcomeSearchActions(
+    pageName String,
+    pageTitle String,
+    welcome sinty.WelcomePage,
+    &entries col.Vec<SettingsEntry>
+) void {
+    var index = 0
+    while index < welcome.ActionCount() {
+        const root = sit.WidgetFrom(welcome.Root.Pointer(), false)
+        var entry = settingsNewEntry(pageName, pageTitle,
+            welcome.ActionLabel(index), welcome.ActionDescription(index),
+            welcome.Title(), .Some(root))
+        entry.Kind = .Launch
+        const owner = sit.WidgetFrom(welcome.Root.Pointer(), false)
+        entry.ActionTarget = .Some(owner)
+        entry.ActionEvent = sinty.WelcomeActionKey(index)
+        entries.Push($entry)
+        index += 1
+    }
+}
+
+fn settingsIndexExplicitKey(index i32) String {
+    "settings-explicit-entry-" + format.I64(i64.From(index))
+}
+
+fn settingsCollectExplicitSearchItems(
+    pageName String,
+    pageTitle String,
+    content sit.Box,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const owner = content.Pointer()
+    var index = 0
+    while true {
+        const key = settingsIndexExplicitKey(index)
+        const title = sinty.ObjectText(owner, key + "-title")
+        if title == "" { break }
+        var entry = settingsNewEntry(pageName, pageTitle, title,
+            sinty.ObjectText(owner, key + "-subtitle"), "", .None)
+        entry.Subpage = sinty.ObjectText(owner, key + "-subpage")
+        entries.Push($entry)
+        index += 1
+    }
+}
+
+fn settingsCollectSearchActions(
+    pageName String,
+    pageTitle String,
+    content sit.Box,
+    first i32,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const owner = content.Pointer()
+    var index = 0
+    while true {
+        const key = settingsActionKey(index)
+        const title = sinty.ObjectText(owner, key + "-title")
+        if title == "" { break }
+        const row = settingsSearchActionRow(entries, first, title)
+        if row >= 0 {
+            var entry = entries.RemoveAt(row)
+            match entry.Kind {
+                Toggle: {}
+                Launch: { settingsAttachSearchAction(&entry, content, key) }
+                Reveal: { settingsAttachSearchAction(&entry, content, key) }
+            }
+            entries.Insert(row, $entry)
+        } else {
+            var entry = settingsNewEntry(pageName, pageTitle, title,
+                sinty.ObjectText(owner, key + "-subtitle"), "", .None)
+            settingsAttachSearchAction(&entry, content, key)
+            entries.Push($entry)
+        }
+        index += 1
+    }
+}
+
+fn settingsSearchActionRow(
+    entries col.Vec<SettingsEntry>,
+    first i32,
+    title String
+) i32 {
+    const wanted = texts.Lower(title)
+    var index = entries.Len() - 1
+    while index >= first {
+        const entry = col.At(entries, index)
+        if texts.Lower(entry.Title) == wanted &&
+            settingsIsSearchActionRow(entry) {
+            return index
+        }
+        index -= 1
+    }
+    - 1
+}
+
+fn settingsIsSearchActionRow(entry SettingsEntry) bool {
+    match settingsEntryWidget(entry.Widget) {
+        Some(widget): sinty.IsActionRow(widget)
+        None: false
+    }
+}
+
+fn settingsAttachSearchAction(
+    &entry SettingsEntry,
+    content sit.Box,
+    key String
+) void {
+    entry.Kind = .Launch
+    entry.ActionTarget = .Some(sit.WidgetFrom(content.Pointer(), false))
+    entry.ActionEvent = text.Copy(key)
+}
+
+fn settingsSearchablePages() texts.List {
+    var pages = texts.Split("network network-wifi network-wired network-vpn " +
+        "network-dynamic network-hotspot sharing apps autostart privacy " +
+        "users accounts displays region datetime desktop sound notifications " +
+        "hub profiles wellbeing safety bluetooth connected-devices printers " +
+        "smart-home car keyboard pulse tablet developer accessibility " +
+        "plugins power performance agent updates system sinty-key sinty-core " +
+        "storage", 32)
+    if MobileNetworkSupported() { pages.Append("network-mobile") }
+    pages
+}
+
+fn settingsCachedEntries(holder SettingsView) col.Vec<SettingsEntry> {
+    var entries = col.NewVec<SettingsEntry>()
+    const stack = settingsStack(holder)
+    settingsCollectRegisteredTargets(stack, &entries)
+    const pages = settingsSearchablePages()
+    var index = 0
+    while index < pages.Len() {
+        const name = pages.At(index)
+        match stack.GetChildByName(name) {
+            Some(root): { settingsCollectCachedPage(root, name, &entries) }
+            None: {}
+        }
+        index += 1
+    }
+    entries
+}
+
+fn settingsCollectRegisteredTargets(
+    stack sit.Stack,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const owner = stack.Pointer()
+    const pageTitle = i18n.Tr("Settings")
+    var index = 0
+    while true {
+        const key = settingsRegisteredTargetKey(index)
+        const title = sinty.ObjectText(owner, key + "-title")
+        if title == "" { break }
+        const subtitle = sinty.ObjectText(owner, key + "-subtitle")
+        var entry = settingsNewEntry("", pageTitle, title, subtitle, "", .None)
+        entry.Kind = .Launch
+        entry.ActionTarget = .Some(sit.WidgetFrom(owner, false))
+        entry.ActionEvent = key
+        entries.Push($entry)
+        index += 1
+    }
+}
+
+fn settingsCollectCachedPage(
+    root sit.Widget,
+    name String,
+    &entries col.Vec<SettingsEntry>
+) void {
+    const owner = root.Pointer()
+    const pointer = sinty.ObjectPointer(owner, "settings-index-content")
+    if isNull(pointer) { return }
+    const title = sinty.ObjectText(owner, "settings-index-title")
+    settingsCollectPageSearchItems(name, title, sit.BoxFrom(pointer, false),
+        &entries)
+}
+
+fn settingsRankedEntries(
+    entries col.Vec<SettingsEntry>,
+    query String
+) col.Vec<SettingsEntry> {
+    var ranked = col.NewVec<SettingsEntry>()
+    var seen = texts.NewList()
+    var rank = 0
+    while rank < 4 && ranked.Len() < 12 {
+        settingsAppendRank(entries, query, rank, &seen, &ranked)
+        rank += 1
+    }
+    ranked
+}
+
+fn settingsAppendRank(
+    entries col.Vec<SettingsEntry>,
+    query String,
+    rank i32,
+    &seen texts.List,
+    &ranked col.Vec<SettingsEntry>
+) void {
+    var index = 0
+    while index < entries.Len() && ranked.Len() < 12 {
+        const entry = col.At(entries, index)
+        index += 1
+        if settingsSearchRank(entry, query) != rank ||
+            !settingsSearchMatches(entry, query) ||
+            settingsSearchHidden(entry) {
+            continue
+        }
+        const key = settingsSearchIdentity(entry)
+        if seen.Contains(key) { continue }
+        seen.Append($key)
+        ranked.Push($entry)
+    }
+}
+
+fn settingsOpenSearchEntry(holder SettingsView, entry SettingsEntry) void {
+    if entry.PageName != "" { holder.NavigateTo(entry.PageName) }
+    if entry.Subpage != "" {
+        holder.NavigateTo(entry.Subpage)
+        return
+    }
+    match settingsEntryWidget(entry.ActionTarget) {
+        Some(target): {
+            sinty.EmitObjectEvent(target.Pointer(), entry.ActionEvent)
+            return
+        }
+        None: {}
+    }
+    const activate = match entry.Kind {
+        Launch: true
+        Toggle: false
+        Reveal: false
+    }
+    settingsHighlightEntry(holder, entry, activate)
+}
+
+fn settingsHighlightEntry(
+    holder SettingsView,
+    entry SettingsEntry,
+    activate bool
+) void {
+    const widget = settingsEntryWidget(entry.Widget)
+    match $widget {
+        Some(target): {
+            match settingsStack(holder).GetChildByName(entry.PageName) {
+                Some(root): { settingsHighlightWidget(root, target, activate) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+}
+
+fn settingsHighlightWidget(
+    root sit.Widget,
+    target sit.Widget,
+    activate bool
+) void {
+    const owner = root.Pointer()
+    const contents = sinty.ObjectPointer(owner, "settings-index-content")
+    const scroller = sinty.ObjectPointer(owner, "settings-index-scroller")
+    if isNull(contents) || isNull(scroller) { return }
+    const reference = sit.WidgetFrom(contents, false)
+    const scroll = sit.ScrolledWindowFrom(scroller, false)
+    const retained = sit.WidgetFrom(target.Pointer(), false)
+    const state = gio.NewCancellable()
+    const signal = fn() bool
+    capture($reference, $scroll, $retained, $state, activate) {
+        settingsRevealWhenReady(reference, scroll, retained, state, activate)
+    }
+    discard glib.TimeoutAddFull(0, 100, $signal)
+}
+
+fn settingsRevealWhenReady(
+    reference sit.Widget,
+    scroll sit.ScrolledWindow,
+    target sit.Widget,
+    state gio.Cancellable,
+    activate bool
+) bool {
+    const pointer = state.Pointer()
+    const attempts = sinty.ObjectNumber(pointer, "attempts", 0.0) + 1.0
+    sinty.SetObjectNumber(pointer, "attempts", attempts)
+    if !settingsScrollTo(reference, scroll, target) && attempts < 20.0 {
+        return true
+    }
+    const retained = sit.WidgetFrom(target.Pointer(), false)
+    target.AddCssClass("settings-highlight")
+    discard glib.TimeoutAddFull(0, 1600, fn() bool capture($retained) {
+        retained.RemoveCssClass("settings-highlight")
+        false
+    })
+    if activate && sinty.IsActionRow(target) {
+        sinty.ActionRowFrom(target.Pointer()).Activate()
+    }
+    false
+}
+
+fn settingsScrollTo(
+    reference sit.Widget,
+    scroll sit.ScrolledWindow,
+    target sit.Widget
+) bool {
+    if !target.GetMapped() { return false }
+    const area = match sinty.WidgetBounds(target, reference) {
+        Some(found): found
+        None: { return false }
+    }
+    const adjust = scroll.GetVadjustment()
+    const size = adjust.GetPageSize()
+    const bottom = adjust.GetUpper()
+    if size <= 0.0 || bottom < area.Y { return false }
+    const low = adjust.GetLower()
+    const high = bottom - size
+    var offset = area.Y - 24.0
+    if offset < low { offset = low }
+    if offset > high { offset = high }
+    adjust.SetValue(offset)
+    true
+}
+
+fn settingsWarmSearchIndex(holder SettingsView) void {
+    const owner = holder.Handle()
+    if sinty.ObjectHas(owner, "settings-warming-index") { return }
+    sinty.SetObjectNumber(owner, "settings-warming-index", 0.0)
+    const retained = SettingsViewHandle(owner, false)
+    discard glib.IdleAddFull(300, fn() bool capture($retained) {
+        settingsWarmNextPage(retained)
+    })
+}
+
+fn settingsWarmNextPage(holder SettingsView) bool {
+    const owner = holder.Handle()
+    const raw = sinty.ObjectNumber(owner, "settings-warming-index", 0.0)
+    const start = i32.From(raw) else { return false }
+    var index = start
+    const pages = settingsSearchablePages()
+    while index < pages.Len() {
+        const name = pages.At(index)
+        index += 1
+        if settingsHasPage(holder, name) { continue }
+        settingsBuildPage(holder, name)
+        sinty.SetObjectNumber(owner, "settings-warming-index", f64.From(index))
+        return true
+    }
+    sinty.ForgetObjectData(owner, "settings-warming-index")
+    false
+}
