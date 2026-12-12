@@ -1,0 +1,683 @@
+package shell
+
+import sinty
+import sinty.i18n as i18n
+import sinty.services as services
+import sinty.json
+import sit
+import sit.glib as glib
+import std.format
+import std.json as tree
+import std.text as text
+import texts
+
+// Exit code requesting an in-place shell reload after a live update.
+fn UpdateIndicatorReloadExitCode() i32 {
+    79
+}
+
+fn updateIndicatorSocketPath() String {
+    "/run/updated.sock"
+}
+
+fn updateIndicatorPollSeconds() u32 {
+    5
+}
+
+fn updateIndicatorRetrySeconds() u32 {
+    1
+}
+
+fn updateIndicatorAbsentMaxSeconds() u32 {
+    60
+}
+
+fn updateIndicatorHexDigit(nibble u64) String {
+    const idx = nibble % 16
+    texts.Slice("0123456789ABCDEF", idx, idx + 1)
+}
+
+fn updateIndicatorEscapeUri(value String) String {
+    var out = ""
+    const length = text.ByteLen(value)
+    var i u64 = 0
+    while i < length {
+        const c = texts.ByteAt(value, i)
+        const unreserved = (c >= 65 && c <= 90) ||
+            (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) ||
+            c == 45 || c == 95 || c == 46 || c == 126
+        if unreserved {
+            out = out + texts.Slice(value, i, i + 1)
+        } else {
+            out = out + "%" + updateIndicatorHexDigit((c / 16) % 16) +
+                updateIndicatorHexDigit(c % 16)
+        }
+        i += 1
+    }
+    out
+}
+
+// Builds the updated status endpoint path with optional long-poll tag.
+fn UpdateIndicatorStatusPath(tag String) String {
+    if tag == "" return "/status"
+    "/status?wait=" + updateIndicatorEscapeUri(tag)
+}
+
+// Computes exponential backoff in seconds while the update agent is absent.
+fn UpdateIndicatorAbsentBackoff(previous u32) u32 {
+    if previous == 0 return updateIndicatorRetrySeconds()
+    const doubled = previous * 2
+    const cap = updateIndicatorAbsentMaxSeconds()
+    if doubled > cap return cap
+    doubled
+}
+
+// Returns the polling interval in seconds for the current availability/state.
+fn UpdateIndicatorPollInterval(agentAvailable bool, state String) u32 {
+    if !agentAvailable || state == "downloading" {
+        return updateIndicatorRetrySeconds()
+    }
+    updateIndicatorPollSeconds()
+}
+
+// Validates a 64-character lowercase hex download consent token.
+fn UpdateIndicatorValidConsentToken(token String) bool {
+    if text.ByteLen(token) != 64 return false
+    var i u64 = 0
+    while i < 64 {
+        const c = texts.ByteAt(token, i)
+        const ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok return false
+        i += 1
+    }
+    true
+}
+
+fn updateIndicatorContains(haystack String, needle String) bool {
+    const hLen = text.ByteLen(haystack)
+    const nLen = text.ByteLen(needle)
+    if nLen == 0 return true
+    if nLen > hLen return false
+    var i u64 = 0
+    while i + nLen <= hLen {
+        var matched = true
+        var j u64 = 0
+        while j < nLen {
+            if texts.ByteAt(haystack, i + j) != texts.ByteAt(needle, j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched return true
+        i += 1
+    }
+    false
+}
+
+// Formats the human-readable update version string matching Vala rules.
+fn UpdateIndicatorFormatVersion(
+    latest String,
+    productName String,
+    productVersion String,
+    productBuild String
+) String {
+    var label = texts.Trim(productName)
+    const version = texts.Trim(productVersion)
+    const build = texts.Trim(productBuild)
+    const hasMeta = label != "" || version != "" || build != ""
+    if version != "" && !updateIndicatorContains(label, version) {
+        label = if label == "" {
+            text.Copy(version)
+        } else {
+            label + " " + version
+        }
+    }
+    if build != "" {
+        label = if label == "" {
+            i18n.Fill1(i18n.Tr("Build %s"), build)
+        } else {
+            i18n.Fill2(i18n.Tr("%s (Build %s)"), label, build)
+        }
+    }
+    if !hasMeta {
+        label = texts.Trim(latest)
+    }
+    if label != "" return label
+    i18n.Tr("system update")
+}
+
+// Formats the ready-state tooltip for a given live update class and version.
+fn UpdateIndicatorReadyTooltip(liveClass String, version String) String {
+    if liveClass == "reload" {
+        return i18n.Fill1(
+            i18n.Tr("Update ready: apply %s now"),
+            version
+        )
+    }
+    if liveClass == "relogin" {
+        return i18n.Fill1(
+            i18n.Tr("Update ready: log out and back in to apply %s"),
+            version
+        )
+    }
+    if liveClass == "silent" {
+        return i18n.Fill1(i18n.Tr("Applying %s"), version)
+    }
+    i18n.Fill1(i18n.Tr("Update ready: restart to apply %s"), version)
+}
+
+// Formats the error-state tooltip matching UpdateIndicator.format_error.
+fn UpdateIndicatorFormatError(err String) String {
+    const detail = texts.Trim(err)
+    if detail == "" {
+        return i18n.Tr("Update failed. Click to try again.")
+    }
+    i18n.Fill1(i18n.Tr("Update failed: %s. Click to try again."), detail)
+}
+
+fn updateIndicatorU32(value f64) u32 {
+    match u32.From(value) {
+        Ok(v): v
+        Err(_): 0
+    }
+}
+
+fn updateIndicatorI32(value f64) i32 {
+    match i32.From(value) {
+        Ok(v): v
+        Err(_): 0
+    }
+}
+
+fn updateIndicatorDisplayVersion(ptr *void) String {
+    UpdateIndicatorFormatVersion(
+        sinty.ObjectText(ptr, "upd-latest"),
+        sinty.ObjectText(ptr, "upd-product-name"),
+        sinty.ObjectText(ptr, "upd-product-version"),
+        sinty.ObjectText(ptr, "upd-product-build")
+    )
+}
+
+fn updateIndicatorRender(ptr *void) void {
+    const btn = sit.ButtonFrom(ptr, false)
+    const state = sinty.ObjectText(ptr, "upd-state")
+    const version = updateIndicatorDisplayVersion(ptr)
+    if state == "available" {
+        btn.SetTooltipText(i18n.Fill1(i18n.Tr("Download %s"), version))
+        btn.SetVisible(true)
+        return
+    }
+    if state == "downloading" {
+        const pct = updateIndicatorI32(
+            sinty.ObjectNumber(ptr, "upd-percent", 0.0)
+        )
+        btn.SetTooltipText(
+            i18n.Fill2(
+                i18n.Tr("Downloading %s: %d%%"),
+                version,
+                format.I32(pct)
+            )
+        )
+        btn.SetVisible(true)
+        return
+    }
+    if state == "ready" {
+        const liveClass = sinty.ObjectText(ptr, "upd-live-class")
+        btn.SetTooltipText(UpdateIndicatorReadyTooltip(liveClass, version))
+        btn.SetVisible(true)
+        return
+    }
+    if state == "error" {
+        const err = sinty.ObjectText(ptr, "upd-error")
+        btn.SetTooltipText(UpdateIndicatorFormatError(err))
+        btn.SetVisible(true)
+        return
+    }
+    if state == "checking" {
+        btn.SetTooltipText(i18n.Tr("Checking for updates"))
+        btn.SetVisible(true)
+        return
+    }
+    btn.SetVisible(false)
+}
+
+fn updateIndicatorStopTimer(ptr *void) void {
+    const pollId = updateIndicatorU32(
+        sinty.ObjectNumber(ptr, "upd-poll-id", 0.0)
+    )
+    if pollId != 0 {
+        discard glib.SourceRemove(pollId)
+        sinty.SetObjectNumber(ptr, "upd-poll-id", 0.0)
+    }
+    sinty.SetObjectNumber(ptr, "upd-interval", 0.0)
+}
+
+fn updateIndicatorArm(ptr *void, secs u32) void {
+    const prevId = updateIndicatorU32(
+        sinty.ObjectNumber(ptr, "upd-poll-id", 0.0)
+    )
+    if prevId != 0 {
+        discard glib.SourceRemove(prevId)
+    }
+    sinty.SetObjectNumber(ptr, "upd-interval", f64.From(secs))
+    const nextId = glib.TimeoutAddSecondsFull(
+        200,
+        secs,
+        fn() bool capture(ptr) {
+            if sinty.ObjectNumber(ptr, "upd-live", 0.0) == 0.0 {
+                sinty.SetObjectNumber(ptr, "upd-poll-id", 0.0)
+                return false
+            }
+            updateIndicatorPoll(ptr)
+            const avail = sinty.ObjectNumber(ptr, "upd-avail", 0.0) != 0.0
+            const st = sinty.ObjectText(ptr, "upd-state")
+            const want = UpdateIndicatorPollInterval(avail, st)
+            const cur = updateIndicatorU32(
+                sinty.ObjectNumber(ptr, "upd-interval", 0.0)
+            )
+            if want != cur {
+                sinty.SetObjectNumber(ptr, "upd-poll-id", 0.0)
+                updateIndicatorArm(ptr, want)
+                return false
+            }
+            true
+        }
+    )
+    sinty.SetObjectNumber(ptr, "upd-poll-id", f64.From(nextId))
+}
+
+fn updateIndicatorWaitForAgent(ptr *void) void {
+    updateIndicatorStopTimer(ptr)
+    if sinty.ObjectNumber(ptr, "upd-watching-sock", 0.0) == 0.0 {
+        const ok = sinty.WatchPathOn(
+            ptr,
+            "upd-sock",
+            updateIndicatorSocketPath(),
+            false,
+            fn(
+                name String,
+                other String,
+                event sinty.FileEvent
+            ) void capture(ptr) {
+                discard name
+                discard other
+                if sinty.FileEventArrived(event) {
+                    sinty.SetObjectNumber(ptr, "upd-absent-secs", 0.0)
+                    updateIndicatorPoll(ptr)
+                }
+            }
+        )
+        if ok {
+            sinty.SetObjectNumber(ptr, "upd-watching-sock", 1.0)
+        }
+    }
+    const prev = updateIndicatorU32(
+        sinty.ObjectNumber(ptr, "upd-absent-secs", 0.0)
+    )
+    const next = UpdateIndicatorAbsentBackoff(prev)
+    sinty.SetObjectNumber(ptr, "upd-absent-secs", f64.From(next))
+    const timerId = glib.TimeoutAddSecondsFull(
+        200,
+        next,
+        fn() bool capture(ptr) {
+            sinty.SetObjectNumber(ptr, "upd-poll-id", 0.0)
+            if sinty.ObjectNumber(ptr, "upd-live", 0.0) != 0.0 {
+                updateIndicatorPoll(ptr)
+            }
+            false
+        }
+    )
+    sinty.SetObjectNumber(ptr, "upd-poll-id", f64.From(timerId))
+}
+
+fn updateIndicatorAdjustInterval(ptr *void) void {
+    if sinty.ObjectNumber(ptr, "upd-live", 0.0) == 0.0 return
+    const avail = sinty.ObjectNumber(ptr, "upd-avail", 0.0) != 0.0
+    if !avail {
+        updateIndicatorWaitForAgent(ptr)
+        return
+    }
+    sinty.SetObjectNumber(ptr, "upd-absent-secs", 0.0)
+    if sinty.ObjectNumber(ptr, "upd-watching-sock", 0.0) != 0.0 {
+        sinty.ForgetWatch(ptr, "upd-sock")
+        sinty.SetObjectNumber(ptr, "upd-watching-sock", 0.0)
+    }
+    if sinty.ObjectText(ptr, "upd-tag") != "" {
+        updateIndicatorStopTimer(ptr)
+        const idle = glib.IdleAddFull(200, fn() bool capture(ptr) {
+            sinty.SetObjectNumber(ptr, "upd-poll-id", 0.0)
+            updateIndicatorPoll(ptr)
+            false
+        })
+        sinty.SetObjectNumber(ptr, "upd-poll-id", f64.From(idle))
+        return
+    }
+    const st = sinty.ObjectText(ptr, "upd-state")
+    const want = UpdateIndicatorPollInterval(true, st)
+    const cur = updateIndicatorU32(
+        sinty.ObjectNumber(ptr, "upd-interval", 0.0)
+    )
+    if want != cur {
+        updateIndicatorArm(ptr, want)
+    }
+}
+
+fn updateIndicatorLiveClass(&status tree.Object) String {
+    const liveValue = match json.TakeObject(&status, "live") {
+        Some(found): found
+        None: { return "" }
+    }
+    var live = $liveValue
+    if !json.TakeBool(&live, "eligible", false) return ""
+    const kind = json.TakeText(&live, "class", "")
+    if kind == "silent" || kind == "reload" || kind == "relogin" return kind
+    ""
+}
+
+fn updateIndicatorApplyStatus(ptr *void, body String) bool {
+    const parsed = tree.Parse(body) else { return false }
+    match parsed {
+        Object(fields): {
+            var status = fields
+            const current = json.TakeText(&status, "state", "idle")
+            const latest = json.TakeText(&status, "latest", "")
+            const failed = sinty.ObjectText(ptr, "upd-live-failed")
+            const kind = if latest != "" && latest == failed {
+                ""
+            } else { updateIndicatorLiveClass(&status) }
+            const token = json.TakeText(&status, "consent_token", "")
+            sinty.SetObjectText(ptr, "upd-state", current)
+            sinty.SetObjectText(ptr, "upd-latest", latest)
+            sinty.SetObjectText(ptr, "upd-product-name",
+                json.TakeText(&status, "product_name", ""))
+            sinty.SetObjectText(ptr, "upd-product-version",
+                json.TakeText(&status, "product_version", ""))
+            sinty.SetObjectText(ptr, "upd-product-build",
+                json.TakeText(&status, "product_build", ""))
+            sinty.SetObjectText(ptr, "upd-error",
+                json.TakeText(&status, "error", ""))
+            sinty.SetObjectNumber(ptr, "upd-percent",
+                f64.From(json.TakeInt(&status, "percent", 0)))
+            const tag = json.TakeText(&status, "tag", "")
+            sinty.SetObjectText(ptr, "upd-tag", tag)
+            sinty.SetObjectText(ptr, "upd-live-class", kind)
+            if UpdateIndicatorValidConsentToken(token) {
+                sinty.SetObjectText(ptr, "upd-consent-token", token)
+            } else { sinty.ForgetObjectData(ptr, "upd-consent-token") }
+            sinty.SetObjectNumber(ptr, "upd-avail", 1.0)
+            updateIndicatorRender(ptr)
+            updateIndicatorAdjustInterval(ptr)
+            if current == "ready" && kind == "silent" {
+                updateIndicatorRunApplyLive(
+                    ptr, fn(ok bool) void { discard ok }
+                )
+            }
+            true
+        }
+        _: false
+    }
+}
+
+fn updateIndicatorPollFailed(ptr *void) void {
+    sinty.SetObjectText(ptr, "upd-tag", "")
+    sinty.SetObjectNumber(ptr, "upd-avail", 0.0)
+    sit.ButtonFrom(ptr, false).SetVisible(false)
+    updateIndicatorAdjustInterval(ptr)
+}
+
+fn updateIndicatorPoll(ptr *void) void {
+    if sinty.ObjectNumber(ptr, "upd-live", 0.0) == 0.0 return
+    if sinty.ObjectNumber(ptr, "upd-polling", 0.0) != 0.0 return
+    sinty.SetObjectNumber(ptr, "upd-polling", 1.0)
+    const request = sinty.ObjectNumber(ptr, "upd-request", 0.0) + 1.0
+    sinty.SetObjectNumber(ptr, "upd-request", request)
+    const tag = sinty.ObjectText(ptr, "upd-tag")
+    const wait u32 = if tag == "" { 2 } else { 330 }
+    const button = sit.ButtonFrom(ptr, false)
+    services.UpdatedRequest("GET", UpdateIndicatorStatusPath(tag), wait,
+        fn(reply Result<String, String>) void capture(button, request) {
+            const owner = button.Pointer()
+            if sinty.ObjectNumber(owner, "upd-live", 0.0) == 0.0 return
+            if sinty.ObjectNumber(owner, "upd-request", 0.0) != request return
+            sinty.SetObjectNumber(owner, "upd-polling", 0.0)
+            const body = reply else {
+                updateIndicatorPollFailed(owner)
+                return
+            }
+            if !updateIndicatorApplyStatus(owner, body) {
+                updateIndicatorPollFailed(owner)
+            }
+        })
+}
+
+fn updateIndicatorRefresh(ptr *void) void {
+    sinty.SetObjectText(ptr, "upd-tag", "")
+    sinty.SetObjectNumber(ptr, "upd-polling", 0.0)
+    updateIndicatorPoll(ptr)
+}
+
+fn updateIndicatorStartDownload(ptr *void) void {
+    const token = sinty.ObjectText(ptr, "upd-consent-token")
+    if !UpdateIndicatorValidConsentToken(token) {
+        updateIndicatorRefresh(ptr)
+        return
+    }
+    sinty.SetObjectText(ptr, "upd-state", "downloading")
+    sinty.SetObjectNumber(ptr, "upd-percent", 0.0)
+    updateIndicatorRender(ptr)
+    updateIndicatorAdjustInterval(ptr)
+    const button = sit.ButtonFrom(ptr, false)
+    services.UpdatedRequest("POST", "/download?token=" + token, 2,
+        fn(reply Result<String, String>) void capture(button) {
+            discard reply
+            updateIndicatorRefresh(button.Pointer())
+        })
+}
+
+fn updateIndicatorRetryCheck(ptr *void) void {
+    sinty.SetObjectText(ptr, "upd-state", "checking")
+    updateIndicatorRender(ptr)
+    const button = sit.ButtonFrom(ptr, false)
+    match services.UpdateProviderCurrent() {
+        Some(provider): {
+            if provider.Kind() == "image" {
+                provider.Check(fn(problem String) void capture(button) {
+                    discard problem
+                    updateIndicatorRefresh(button.Pointer())
+                })
+                return
+            }
+        }
+        None: {}
+    }
+    services.UpdatedRequest("GET", "/check", 2,
+        fn(reply Result<String, String>) void capture(button) {
+            discard reply
+            updateIndicatorRefresh(button.Pointer())
+        })
+}
+
+fn updateIndicatorRunApplyLive(ptr *void, $done fn(bool) void) void {
+    const active = sinty.ObjectNumber(ptr, "upd-live", 0.0) != 0.0
+    const applying = sinty.ObjectNumber(ptr, "upd-applying-live", 0.0) != 0.0
+    const state = sinty.ObjectText(ptr, "upd-state")
+    const kind = sinty.ObjectText(ptr, "upd-live-class")
+    if !active || applying || state != "ready" || kind == "" {
+        done(false)
+        return
+    }
+    sinty.SetObjectNumber(ptr, "upd-applying-live", 1.0)
+    const button = sit.ButtonFrom(ptr, false)
+    services.UpdatedRequest("POST", "/apply-live", 300,
+        fn(reply Result<String, String>) void capture(button, kind, $done) {
+            const owner = button.Pointer()
+            sinty.SetObjectNumber(owner, "upd-applying-live", 0.0)
+            if sinty.ObjectNumber(owner, "upd-live", 0.0) == 0.0 {
+                done(false)
+                return
+            }
+            match reply {
+                Ok(body): {
+                    discard body
+                    updateIndicatorRefresh(owner)
+                    if kind == "reload" {
+                        sinty.EmitObjectEvent(owner, "upd-reload-needed")
+                    }
+                    done(true)
+                }
+                Err(problem): {
+                    discard problem
+                    const latest = sinty.ObjectText(owner, "upd-latest")
+                    sinty.SetObjectText(owner, "upd-live-failed", latest)
+                    sinty.SetObjectText(owner, "upd-live-class", "")
+                    updateIndicatorRender(owner)
+                    updateIndicatorRefresh(owner)
+                    done(false)
+                }
+            }
+        })
+}
+
+fn updateIndicatorHandleClick(ptr *void) void {
+    const st = sinty.ObjectText(ptr, "upd-state")
+    if st == "available" {
+        updateIndicatorStartDownload(ptr)
+        return
+    }
+    if st == "ready" {
+        const version = updateIndicatorDisplayVersion(ptr)
+        const liveClass = sinty.ObjectText(ptr, "upd-live-class")
+        if liveClass == "reload" || liveClass == "relogin" {
+            sinty.EmitObjectText(
+                ptr,
+                "upd-live-requested",
+                version + "\n" + liveClass
+            )
+        } else {
+            sinty.EmitObjectText(ptr, "upd-restart-requested", version)
+        }
+        return
+    }
+    if st == "error" {
+        updateIndicatorRetryCheck(ptr)
+    }
+}
+
+// Dock indicator button tracking system update state and live/restart prompts.
+struct UpdateIndicator {
+    // Underlying dock button widget.
+    Button sit.Button
+
+    // Stops polling timers, socket file watches and D-Bus subscriptions.
+    fn Stop(&self) void {
+        const ptr = self.Button.Pointer()
+        sinty.SetObjectNumber(ptr, "upd-live", 0.0)
+        updateIndicatorStopTimer(ptr)
+        if sinty.ObjectNumber(ptr, "upd-watching-sock", 0.0) != 0.0 {
+            sinty.ForgetWatch(ptr, "upd-sock")
+            sinty.SetObjectNumber(ptr, "upd-watching-sock", 0.0)
+        }
+    }
+
+    // Attempts to apply an eligible live update and reports success to done.
+    fn ApplyLive(&self, $done fn(bool) void) void {
+        updateIndicatorRunApplyLive(self.Button.Pointer(), $done)
+    }
+
+    // Schedules or triggers a reboot update when an update is ready.
+    fn ApplyUpdate(&self) void {
+        const ptr = self.Button.Pointer()
+        if sinty.ObjectNumber(ptr, "upd-live", 0.0) == 0.0 return
+        if sinty.ObjectText(ptr, "upd-state") != "ready" return
+        services.UpdatedRequest("POST", "/reboot", 2,
+            fn(reply Result<String, String>) void { discard reply })
+    }
+
+    // Registers a handler called when the user clicks to restart for an update.
+    fn OnRestartRequested(&self, $handler fn(String) void) void {
+        sinty.OnObjectText(
+            self.Button.Pointer(),
+            "upd-restart-requested",
+            $handler
+        )
+    }
+
+    // Registers a handler called when a live reload or relogin update is ready.
+    fn OnLiveRequested(&self, $handler fn(String, String) void) void {
+        sinty.OnObjectText(
+            self.Button.Pointer(),
+            "upd-live-requested",
+            fn(payload String) void capture($handler) {
+                var sep u64 = 0
+                var found = false
+                const length = text.ByteLen(payload)
+                var i u64 = 0
+                while i < length {
+                    if texts.ByteAt(payload, i) == 10 {
+                        sep = i
+                        found = true
+                        break
+                    }
+                    i += 1
+                }
+                if !found {
+                    handler(payload, "")
+                    return
+                }
+                const version = texts.Slice(payload, 0, sep)
+                const liveClass = texts.Slice(payload, sep + 1, length)
+                handler(version, liveClass)
+            }
+        )
+    }
+
+    // Registers a handler called when an applied live update requires reload.
+    fn OnReloadNeeded(&self, $handler fn() void) void {
+        sinty.OnObjectEvent(
+            self.Button.Pointer(),
+            "upd-reload-needed",
+            $handler
+        )
+    }
+}
+
+// Creates a dock UpdateIndicator button sized for iconSize pixels.
+fn NewUpdateIndicator(iconSize i32) UpdateIndicator {
+    const button = sit.NewButton()
+    button.AddCssClass("dock-update-indicator")
+    button.AddCssClass("dock-item")
+    button.AddCssClass("flat")
+    button.SetHasFrame(false)
+    button.SetSizeRequest(iconSize + 4, iconSize + 4)
+
+    const overlay = sit.NewOverlay()
+    const logo = sit.NewImageFromIconName("sinty")
+    logo.SetPixelSize(iconSize)
+    overlay.SetChild(logo)
+
+    const badge = sit.NewImageFromIconName("dev.sinty.installer")
+    const scaledBadge = (iconSize * 11) / 24
+    const badgeSize = if scaledBadge > 14 { scaledBadge } else { 14 }
+    badge.SetPixelSize(badgeSize)
+    badge.SetHalign(.End)
+    badge.SetValign(.End)
+    overlay.AddOverlay(badge)
+    button.SetChild(overlay)
+    button.SetVisible(false)
+
+    const ptr = button.Pointer()
+    sinty.SetObjectText(ptr, "upd-state", "idle")
+    sinty.SetObjectNumber(ptr, "upd-live", 1.0)
+    discard button.ConnectClicked(
+        fn() void capture(ptr) {
+            updateIndicatorHandleClick(ptr)
+        }
+    )
+    services.UpdateProviderDefault(fn(provider services.UpdateProvider) void {
+        discard provider
+    })
+    updateIndicatorPoll(ptr)
+    UpdateIndicator { Button = button }
+}

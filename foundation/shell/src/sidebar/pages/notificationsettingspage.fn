@@ -1,61 +1,454 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.parse
+import std.text
+import texts
 
-// Notification Settings page (Focus modes, sounds, lock screen, per-app rules).
+// Holds the notification preferences page.
 struct NotificationSettingsPage {
-    // Underlying SettingsPage container.
+    // The settings-page frame.
     Page SettingsPage
-    // Notification sounds toggle row.
-    SoundsRow SettingsSwitchRow
-    // Lock-screen notifications toggle row.
-    LockScreenRow SettingsSwitchRow
-    // Dynamic list of Focus mode rows.
-    FocusBox sit.Box
-    // Dynamic list of per-app notification rows.
-    AppsBox sit.Box
 }
 
-// Constructs the NotificationSettingsPage with initial sound and lock state.
-fn NewNotificationSettingsPage(
-    soundsEnabled bool,
-    showOnLock bool,
-    $onBack fn() void
-) NotificationSettingsPage {
-    const page = NewSettingsPage(i18n.Tr("Notifications"), $onBack)
+fn notificationChevron() sit.Image {
+    const icon = sit.NewImageFromIconName("go-next-symbolic")
+    icon.SetPixelSize(12)
+    icon.AddCssClass("dim-label")
+    icon.SetValign(.Center)
+    icon
+}
 
-    const focus = sinty.NewPreferencesGroup(i18n.Tr("Focus"))
-    const focusBox = sit.NewBox(.Vertical, 4)
-    focus.AddRow(focusBox)
-    page.AddGroup(focus)
-
-    const center = sinty.NewPreferencesGroup(i18n.Tr("Notification Centre"))
-    const soundsRow = NewSettingsSwitchRow(
+fn addNotificationHistoryPreferences(
+    page SettingsPage,
+    settings gio.Settings
+) void {
+    const history = sinty.NewPreferencesGroup(i18n.Tr("Notification Centre"))
+    var days = col.NewVec<sinty.AppSettingOption>()
+    days.Push(notificationChoiceOption("0", "Until Restart", ""))
+    days.Push(notificationChoiceOption("1", "1 Day", ""))
+    days.Push(notificationChoiceOption("7", "1 Week", ""))
+    days.Push(notificationChoiceOption("30", "1 Month", ""))
+    const key = "history-retention-days"
+    const retention = sinty.NewOptionsSelectionRow(
+        i18n.Tr("Keep History"),
+        days,
+        format.I32(settings.GetInt(key)))
+    const row = retention.Row()
+    sinty.ActionRowFrom(row.Pointer()).SetSubtitle(
+        i18n.Tr(
+            "Notifications stay in the centre after a restart for this long"
+        ))
+    const pointer = settings.Pointer()
+    retention.OnSelected(fn(id String) void capture(pointer) {
+        const value = parse.I32(id) else { return }
+        discard gio.SettingsFrom(
+            pointer,
+            false
+        ).SetInt("history-retention-days", value)
+    })
+    const retained = row.Pointer()
+    watchNotificationSetting(
+        settings,
+        row,
+        key,
+        fn() void capture(pointer, retained) {
+            const value = gio.SettingsFrom(
+                pointer,
+                false
+            ).GetInt("history-retention-days")
+            sinty.SelectionRowFrom(retained).SetCurrentValue(format.I32(value))
+        })
+    history.AddRow(row)
+    const sounds = notificationSwitch(
+        settings,
+        "sounds-enabled",
         i18n.Tr("Sounds"),
-        i18n.Tr("Play a sound for apps that allow it"),
-        soundsEnabled
-    )
-    const lockRow = NewSettingsSwitchRow(
+        i18n.Tr("Play a sound for apps that allow it"))
+    history.AddRow(sounds.Action.Row)
+    const lock = notificationSwitch(
+        settings,
+        "lock-screen-enabled",
         i18n.Tr("Show on Lock Screen"),
-        i18n.Tr("Each app chooses whether its content is shown"),
-        showOnLock
-    )
-    center.AddRow(soundsRow.Row.Row)
-    center.AddRow(lockRow.Row.Row)
-    page.AddGroup(center)
-
-    const apps = sinty.NewPreferencesGroup(i18n.Tr("Applications"))
-    const appsBox = sit.NewBox(.Vertical, 4)
-    apps.AddRow(appsBox)
-    page.AddGroup(apps)
-
-    NotificationSettingsPage {
-        Page = page
-        SoundsRow = soundsRow
-        LockScreenRow = lockRow
-        FocusBox = focusBox
-        AppsBox = appsBox
+        i18n.Tr("Each app chooses whether its content is shown"))
+    history.AddRow(lock.Action.Row)
+    if gio.SettingsHasKey(settings, "sound-on-active-device") {
+        const active = notificationSwitch(settings, "sound-on-active-device",
+            i18n.Tr("Sound Only Where You Are"),
+            i18n.Tr(
+                "Stay silent here while you use another of your devices nearby"
+            ))
+        history.AddRow(active.Action.Row)
     }
+    page.AddGroup(history)
+}
+
+fn fillNotificationSummary(
+    group sinty.PreferencesGroup,
+    settings gio.Settings
+) void {
+    group.Clear()
+    const values = sinty.SettingsStrings(settings, "digest-times")
+    const pointer = settings.Pointer()
+    var index = 0
+    while index < values.Len() {
+        const position = index
+        index += 1
+        const title = texts.Replace(
+            i18n.Tr("Summary %d"),
+            "%d",
+            format.I32(index)
+        )
+        const row = sinty.NewActionRow(title, "")
+        const picker = sinty.NewTimePicker(values.At(position))
+        picker.Root.SetValign(.Center)
+        const pickerPtr = picker.Root.Pointer()
+        picker.OnChanged(fn() void capture(pointer, pickerPtr, position) {
+            const current = gio.SettingsFrom(pointer, false)
+            var times = sinty.SettingsStrings(current, "digest-times")
+            if position >= times.Len() return
+            times.Set(position, sinty.TimePickerFrom(pickerPtr).Time())
+            sinty.SetSettingsStrings(current, "digest-times", times)
+        })
+        row.AddSuffix(picker.Root)
+        const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+        remove.SetHasFrame(false)
+        remove.SetValign(.Center)
+        remove.SetTooltipText(i18n.Tr("Remove"))
+        discard remove.ConnectClicked(fn() void capture(pointer, position) {
+            const current = gio.SettingsFrom(pointer, false)
+            const times = sinty.SettingsStrings(current, "digest-times")
+            var kept = texts.NewList()
+            var at = 0
+            while at < times.Len() {
+                if at != position { kept.Append(times.At(at)) }
+                at += 1
+            }
+            sinty.SetSettingsStrings(current, "digest-times", kept)
+        })
+        row.AddSuffix(remove)
+        group.AddRow(row.Row)
+    }
+    if values.Len() < 6 {
+        const add = sinty.NewActionRow(i18n.Tr("Add a Summary"), "")
+        add.SetIconName("list-add-symbolic")
+        add.Row.SetActivatable(true)
+        add.OnActivated(fn() void capture(pointer) {
+            const current = gio.SettingsFrom(pointer, false)
+            var times = sinty.SettingsStrings(current, "digest-times")
+            if times.Len() >= 6 return
+            times.Append("08:00")
+            sinty.SetSettingsStrings(current, "digest-times", times)
+        })
+        group.AddRow(add.Row)
+    }
+    sinty.SetObjectNumber(
+        group.Root.Pointer(),
+        "notifications-summary-count",
+        f64.From(values.Len())
+    )
+}
+
+fn addNotificationSummary(page SettingsPage, settings gio.Settings) void {
+    if !gio.SettingsHasKey(settings, "digest-times") return
+    const group = sinty.NewDescribedPreferencesGroup(
+        i18n.Tr("Scheduled Summary"),
+        i18n.Tr(
+            "Apps set to the summary wait quietly in the " +
+            "notification centre and are announced together at " +
+            "these times."))
+    page.AddGroup(group)
+    fillNotificationSummary(group, settings)
+    const groupPointer = group.Root.Pointer()
+    const settingsPointer = settings.Pointer()
+    watchNotificationSetting(settings, group.Root, "digest-times", fn() void
+        capture(groupPointer, settingsPointer) {
+            const current = gio.SettingsFrom(settingsPointer, false)
+            const count = sinty.SettingsStrings(current, "digest-times").Len()
+            const shown = sinty.ObjectNumber(
+                groupPointer,
+                "notifications-summary-count",
+                0.0
+            )
+            if f64.From(count) != shown {
+                fillNotificationSummary(
+                    sinty.PreferencesGroupFrom(groupPointer),
+                    current
+                )
+            }
+        }
+    )
+}
+
+fn notificationModeSummary(mode FocusMode, status sinty.Variant) String {
+    if status.LookupText("mode-id", "") == mode.Id {
+        return notificationFocusReasonLabel(status.LookupText("reason", ""))
+    }
+    var count = 0
+    var index = 0
+    while index < mode.Schedules.Len() {
+        if col.At(mode.Schedules, index).Enabled { count += 1 }
+        index += 1
+    }
+    var parts = texts.NewList()
+    if count > 0 {
+        const label = i18n.TrN("%d schedule", "%d schedules", count)
+        parts.Append(texts.Replace(label, "%d", format.I32(count)))
+    }
+    if mode.WhilePresenting { parts.Append(i18n.Tr("when presenting")) }
+    if mode.WhileFullscreen { parts.Append(i18n.Tr("in full screen")) }
+    if parts.Len() == 0 return i18n.Tr("Off")
+    texts.Replace(
+        i18n.Tr("Off, turns on by itself: %s"),
+        "%s",
+        texts.Join(parts, ", ")
+    )
+}
+
+fn openNotificationFocusMode(viewPointer *void, id String) void {
+    const mode = match loadShellFocusModes().Find(id) {
+        Some(found): found
+        None: { return }
+    }
+    const entry = NewFocusModePage(SettingsViewHandle(viewPointer, false), mode)
+    SettingsViewHandle(viewPointer, false).OpenSubpage(entry.Page, "focus-mode")
+}
+
+fn fillNotificationFocusGroup(
+    group sinty.PreferencesGroup,
+    viewPointer *void,
+    status sinty.Variant
+) void {
+    group.Clear()
+    const modes = loadShellFocusModes()
+    match modes.Find(FocusDoNotDisturb()) {
+        Some(mode): {
+            const row = sinty.NewActionRow(
+                notificationFocusDisplayName(mode),
+                notificationModeSummary(mode, status)
+            )
+            row.SetIconName(mode.IconName)
+            row.Row.SetActivatable(true)
+            if status.LookupText("mode-id", "") == mode.Id {
+                const on = sit.NewLabel(i18n.Tr("On"))
+                on.AddCssClass("focus-on-label")
+                on.SetValign(.Center)
+                row.AddSuffix(on)
+            }
+            row.AddSuffix(notificationChevron())
+            row.OnActivated(fn() void capture(viewPointer) {
+                openNotificationFocusMode(viewPointer, FocusDoNotDisturb())
+            })
+            group.AddRow(row.Row)
+        }
+        None: {}
+    }
+    const profiles = sinty.NewActionRow(i18n.Tr("Profiles"),
+        i18n.Tr(
+            "Work, Evening, Game, Presentation, Sleep and your " +
+            "own, each with who can disturb you"))
+    profiles.SetIconName("focus-custom-symbolic")
+    profiles.Row.SetActivatable(true)
+    profiles.AddSuffix(notificationChevron())
+    profiles.OnActivated(fn() void capture(viewPointer) {
+        SettingsViewHandle(viewPointer, false).NavigateTo("profiles")
+    })
+    group.AddRow(profiles.Row)
+}
+
+fn notificationAppSummary(policy AppNotificationPolicy) String {
+    if !policy.Allowed return i18n.Tr("Off")
+    var parts = texts.NewList()
+    if policy.Banners { parts.Append(i18n.Tr("Banners")) }
+    if policy.Sounds { parts.Append(i18n.Tr("Sounds")) }
+    if policy.TimeSensitive() { parts.Append(i18n.Tr("Time-sensitive")) }
+    if parts.Len() == 0 return i18n.Tr("Notification centre only")
+    texts.Join(parts, ", ")
+}
+
+fn notificationCatalog() DesktopAppCatalog {
+    ScanDesktopApplications(fn(id String) bool { discard id false })
+}
+
+fn sortNotificationAppKeys(&apps texts.List, catalog DesktopAppCatalog) void {
+    var index = 1
+    while index < apps.Len() {
+        const key = apps.At(index)
+        const label = NotificationAppDisplayName(catalog, key)
+        var cursor = index
+        while cursor > 0 {
+            const before = apps.At(cursor - 1)
+            if glib.Utf8Collate(
+                NotificationAppDisplayName(catalog, before),
+                label
+            ) <= 0 { break }
+            apps.Set(cursor, $before)
+            cursor -= 1
+        }
+        apps.Set(cursor, $key)
+        index += 1
+    }
+}
+
+fn fillNotificationApps(group sinty.PreferencesGroup, viewPointer *void) void {
+    group.Clear()
+    const catalog = notificationCatalog()
+    var apps = KnownNotificationApps()
+    sortNotificationAppKeys(&apps, catalog)
+    if apps.Len() == 0 {
+        const empty = sinty.NewActionRow(i18n.Tr("No Apps Yet"),
+            i18n.Tr(
+                "Apps that send notifications show up here, each with " +
+                "its own settings."))
+        empty.SetIconName("preferences-system-notifications-symbolic")
+        group.AddRow(empty.Row)
+        return
+    }
+    var index = 0
+    while index < apps.Len() {
+        const key = apps.At(index)
+        index += 1
+        const row = sinty.NewActionRow(NotificationAppDisplayName(catalog, key),
+            notificationAppSummary(LoadAppNotificationPolicy(key)))
+        row.Row.SetActivatable(true)
+        const image = sit.NewImageFromIconName("application-x-executable")
+        image.SetPixelSize(24)
+        image.SetMarginEnd(8)
+        match NotificationAppIcon(catalog, key) {
+            Some(found): image.SetFromGicon(found)
+            None: {}
+        }
+        row.AddPrefix(image)
+        row.AddSuffix(notificationChevron())
+        const appKey = text.Copy(key)
+        row.OnActivated(fn() void capture(viewPointer, $appKey) {
+            const details = NewNotificationAppPage(
+                SettingsViewHandle(viewPointer, false),
+                notificationCatalog(),
+                appKey
+            )
+            SettingsViewHandle(
+                viewPointer,
+                false
+            ).OpenSubpage(details, "notification-app")
+        })
+        match openAppNotificationSettings(key) {
+            Some(settings): {
+                const ptr = settings.Pointer()
+                const target = row.Row.Pointer()
+                watchNotificationSetting(
+                    settings,
+                    row.Row,
+                    "",
+                    fn() void capture(ptr, target) {
+                        const policy = readAppNotificationPolicy(
+                            gio.SettingsFrom(ptr, false)
+                        )
+                        sinty.ActionRowFrom(target).SetSubtitle(
+                            notificationAppSummary(policy)
+                        )
+                    })
+            }
+            None: {}
+        }
+        group.AddRow(row.Row)
+    }
+}
+
+fn addNotificationHub(page SettingsPage, viewPointer *void) void {
+    const kind = sinty.FormFactorCurrent()
+    if !sinty.FormFactorKindEquals(
+        kind,
+        .Phone
+    ) && !sinty.FormFactorKindEquals(kind, .Tablet) {
+        return
+    }
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Hub"))
+    const row = sinty.NewActionRow(
+        i18n.Tr("Hub"),
+        i18n.Tr("Messages, mail and calls in one list")
+    )
+    row.SetIconName("mail-inbox-symbolic")
+    row.Row.SetActivatable(true)
+    row.AddSuffix(notificationChevron())
+    row.OnActivated(fn() void capture(viewPointer) {
+        SettingsViewHandle(viewPointer, false).NavigateTo("hub")
+    })
+    group.AddRow(row.Row)
+    page.AddGroup(group)
+}
+
+// Builds notification preferences for the settings view.
+fn NewNotificationSettingsPage(
+    settingsView SettingsView
+) NotificationSettingsPage {
+    const viewPointer = settingsView.Handle()
+    var page = NewSettingsPage(
+        i18n.Tr("Notifications"),
+        fn() void capture(viewPointer) {
+            SettingsViewHandle(viewPointer, false).GoHome()
+        })
+    const settings = match NotificationSettings() {
+        Some(found): found
+        None: {
+            const missing = sinty.NewStatusPage(
+                "preferences-system-notifications",
+                i18n.Tr("Notification Settings Unavailable"),
+                i18n.Tr(
+                    "The notification settings schema is not " +
+                    "installed on this system."
+                ))
+            page.AddWidget(missing.Root)
+            return NotificationSettingsPage { Page = page }
+        }
+    }
+    const focus = sinty.NewDescribedPreferencesGroup(i18n.Tr("Focus"),
+        i18n.Tr(
+            "Silence notifications while you work, sleep or play. " +
+            "Silenced notifications wait quietly in the " +
+            "notification centre."))
+    page.AddGroup(focus)
+    fillNotificationFocusGroup(focus, viewPointer, sinty.VariantTuple0())
+    const focusPointer = focus.Root.Pointer()
+    watchNotificationFocus(
+        focus.Root,
+        fn(status sinty.Variant) void capture(focusPointer, viewPointer) {
+            fillNotificationFocusGroup(
+                sinty.PreferencesGroupFrom(focusPointer),
+                viewPointer,
+                status
+            )
+        })
+    addNotificationHistoryPreferences(page, settings)
+    addNotificationSummary(page, settings)
+    addNotificationHub(page, viewPointer)
+    const apps = sinty.NewDescribedPreferencesGroup(i18n.Tr("Apps"),
+        i18n.Tr("Apps appear here once they send a notification."))
+    page.AddGroup(apps)
+    const group = apps.Root.Pointer()
+    watchNotificationSetting(
+        settings,
+        apps.Root,
+        "known-applications",
+        fn() void capture(group, viewPointer) {
+            fillNotificationApps(sinty.PreferencesGroupFrom(group), viewPointer)
+        })
+    fillNotificationApps(apps, viewPointer)
+    const dnd = loadShellFocusModes().Find(FocusDoNotDisturb())
+    match dnd {
+        Some(mode): page.AddSearchAction(
+            notificationFocusDisplayName(mode),
+            i18n.Tr("Focus mode"),
+            fn() void capture(
+                viewPointer
+            ) { openNotificationFocusMode(viewPointer, FocusDoNotDisturb()) })
+        None: {}
+    }
+    NotificationSettingsPage { Page = page }
 }

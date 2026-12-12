@@ -1,0 +1,617 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.collections
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+fn desktopScreenshotReadyCode() u64 { 84 }
+
+fn emitScreenshotReady(
+    emitter sinty.Emitter, file String, message String, output String
+) void {
+    const item = gio.NewCancellable()
+    const pointer = item.Pointer()
+    sinty.SetObjectText(pointer, "value", file)
+    sinty.SetObjectText(pointer, "message", message)
+    sinty.SetObjectText(pointer, "output", output)
+    emitter.EmitWith(desktopScreenshotReadyCode(), item)
+}
+
+extern c fn screenshotBusUniqueName(bus *void) *const u8
+as g_dbus_connection_get_unique_name
+
+fn screenshotWindowArea(windows AppWindows, focused String) String {
+    if !windows.Windows().Contains(focused) return ""
+    var x = 0
+    var y = 0
+    var width = 0
+    var height = 0
+    var maximized = 0
+    var fullscreen = 0
+
+    // SAFETY: the live toplevel writes into these local numeric fields.
+    unsafe {
+        if screenshotWindowGeometry(nativeWindowHandle(focused),
+            addressOf(x), addressOf(y), addressOf(width), addressOf(height),
+            addressOf(maximized), addressOf(fullscreen), null<**u8>()) == 0 {
+            return ""
+        }
+    }
+    if width <= 0 || height <= 0 return ""
+    format.I32(x) + "," + format.I32(y) + " " + format.I32(width) + "x" +
+        format.I32(height)
+}
+
+fn screenshotLocalFile() String {
+    const directory = glib.GetUserRuntimeDir()
+    if directory == "" return ""
+    path.Join(directory, "singularity-capture-" + glib.UuidStringRandom() + ".png")
+}
+
+fn captureLocalScreenshot(
+    geometry String,
+    connector String,
+    cursor bool,
+    $done fn(String) void
+) bool {
+    if geometry == "" && connector == "" return false
+    const helper = screenshotCompanion("singularity-screenshot")
+    const file = screenshotLocalFile()
+    if helper == "" || file == "" return false
+    var argv = collections.NewQueue<String>()
+    argv.Enqueue(helper)
+    if cursor { argv.Enqueue("-c") }
+    if geometry != "" {
+        argv.Enqueue("-g")
+        argv.Enqueue(text.Copy(geometry))
+    } else {
+        argv.Enqueue("-o")
+        argv.Enqueue(text.Copy(connector))
+    }
+    argv.Enqueue(text.Copy(file))
+    const result = glib.SpawnWatched(
+        $argv,
+        fn(status i32) void capture($file, $done) {
+            if status == 0 && glib.FileTest(file, glib.FileTestExists()) {
+                done(file)
+                return
+            }
+            removeLocalScreenshot(file)
+            done("")
+        }
+    ) else { return false }
+    discard result
+    true
+}
+
+fn removeLocalScreenshot(file String) void {
+    const directory = glib.GetUserRuntimeDir()
+    if directory == "" return
+    if text.StartsWith(file, directory + "/singularity-capture-") &&
+        !text.Contains(shortcutSuffix(file, text.ByteLen(directory) + 1), "/") {
+        discard fs.RemoveFile(file)
+    }
+}
+
+fn screenshotPortalName() String { "org.freedesktop.portal.Desktop" }
+fn screenshotPortalPath() String { "/org/freedesktop/portal/desktop" }
+fn screenshotPortalRequest() String { "org.freedesktop.portal.Request" }
+
+fn screenshotReplyPath(bus sinty.Bus, token String) String {
+    var unique = ""
+    // SAFETY: the connection still owns its unique name.
+    unsafe { unique = glib.TextFromPointer(screenshotBusUniqueName(bus.Pointer())) }
+    if unique == "" return ""
+    const sender = texts.Replace(texts.Replace(unique, ":", ""), ".", "_")
+    screenshotPortalPath() + "/request/" + sender + "/" + token
+}
+
+fn screenshotSourceId(state *void, name String) u32 {
+    const id = u32.From(sinty.ObjectNumber(state, name, 0.0)) else { return 0 }
+    id
+}
+
+fn clearScreenshotRequest(bus sinty.Bus, state *void, close bool) void {
+    const subscription = screenshotSourceId(state, "screenshot-subscription")
+    bus.Unsubscribe(subscription)
+    sinty.SetObjectNumber(state, "screenshot-subscription", 0.0)
+    const timer = screenshotSourceId(state, "screenshot-timeout")
+    if timer != 0 { discard glib.SourceRemove(timer) }
+    sinty.SetObjectNumber(state, "screenshot-timeout", 0.0)
+    const target = sinty.ObjectText(state, "screenshot-request")
+    sinty.SetObjectText(state, "screenshot-request", "")
+    if close && target != "" {
+        bus.CallWith(screenshotPortalName(), target, screenshotPortalRequest(),
+            "Close", sinty.VariantTuple0(), 1, 2000,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            }
+        )
+    }
+}
+
+fn screenshotResponse(
+    bus sinty.Bus, state *void, emitter sinty.Emitter,
+    request String, response sinty.Variant
+) void {
+    if sinty.ObjectText(state, "screenshot-request") != request return
+    const message = sinty.ObjectText(state, "screenshot-message")
+    const output = sinty.ObjectText(state, "screenshot-output")
+    clearScreenshotRequest(bus, state, false)
+    if !response.Is("(ua{sv})") return
+    const status = response.At(0).Uint32()
+    if status == 1 return
+    if status != 0 {
+        emitter.Emit(desktopCaptureUnavailableCode())
+        return
+    }
+    const uri = response.At(1).LookupText("uri", "")
+    if !text.StartsWith(uri, "file:") return
+    const file = sinty.PathFromUri(uri)
+    if file != "" {
+        emitScreenshotReady(emitter, file, message, output)
+    }
+}
+
+fn subscribeScreenshotResponse(
+    bus sinty.Bus, state gio.Cancellable, request String, emitter sinty.Emitter
+) void {
+    const pointer = state.Pointer()
+    bus.Unsubscribe(screenshotSourceId(pointer, "screenshot-subscription"))
+    const retained = gio.CancellableFrom(pointer, false)
+    const expected = text.Copy(request)
+    const subscription = bus.Subscribe(
+        screenshotPortalName(), screenshotPortalRequest(), "Response", request,
+        "", fn(sender String, response sinty.Variant) void capture(
+            bus, $retained, $expected, emitter
+        ) {
+            discard sender
+            screenshotResponse(bus, retained.Pointer(), emitter, expected, response)
+        }
+    )
+    sinty.SetObjectText(pointer, "screenshot-request", request)
+    sinty.SetObjectNumber(pointer, "screenshot-subscription",
+        f64.From(subscription))
+}
+
+struct DesktopScreenshots {
+    state gio.Cancellable
+    thumbnail ScreenshotThumbnail
+    source String
+
+    fn Request(self, interactive bool, emitter sinty.Emitter) void {
+        self.RequestOnOutput(interactive, "", emitter)
+    }
+
+    fn RequestOnOutput(
+        self, interactive bool, output String, emitter sinty.Emitter
+    ) void {
+        const pointer = self.state.Pointer()
+        if sinty.ObjectText(pointer, "screenshot-request") != "" return
+        if shellPromptLocked() return
+        match sinty.SessionBus() {
+            Some(bus): {
+                const token = "singularity_" +
+                    texts.Replace(glib.UuidStringRandom(), "-", "_")
+                const request = screenshotReplyPath(bus, token)
+                if request == "" return
+                var message = i18n.Tr("Saved and copied to clipboard")
+                if interactive {
+                    message = i18n.Tr("Region saved and copied to clipboard")
+                }
+                sinty.SetObjectText(pointer, "screenshot-message", message)
+                sinty.SetObjectText(pointer, "screenshot-output", output)
+                subscribeScreenshotResponse(bus, self.state, request, emitter)
+                self.Query(bus, request, token, emitter, interactive)
+            }
+            None: emitter.Emit(desktopCaptureUnavailableCode())
+        }
+    }
+
+    fn RequestWindow(self, windows AppWindows, emitter sinty.Emitter) void {
+        self.RequestWindowKey(windows, windows.Focused(), emitter)
+    }
+
+    fn RequestWindowKey(
+        self, windows AppWindows, target String, emitter sinty.Emitter
+    ) void {
+        const geometry = screenshotWindowArea(windows, target)
+        const output = match windows.Monitor(target) {
+            Some(monitor): monitor.GetConnector()
+            None: ""
+        }
+        self.RequestLocalWindow(geometry, output, emitter)
+    }
+
+    fn RequestLocalWindow(
+        self, geometry String, output String, emitter sinty.Emitter
+    ) void {
+        if shellPromptLocked() return
+        const destination = text.Copy(output)
+        if !captureLocalScreenshot(
+            geometry, "", false, fn(file String) void capture(emitter, $destination) {
+                if file == "" {
+                    emitter.Emit(desktopCaptureUnavailableCode())
+                    return
+                }
+                emitScreenshotReady(emitter, file,
+                    i18n.Tr("Window captured and copied to clipboard"), destination)
+            }
+        ) {
+            self.RequestOnOutput(false, output, emitter)
+        }
+    }
+
+    fn Query(
+        self, bus sinty.Bus, request String, token String, emitter sinty.Emitter,
+        interactive bool
+    ) void {
+        const pointer = self.state.Pointer()
+        const retained = gio.CancellableFrom(pointer, false)
+        const timer = glib.TimeoutAddSecondsFull(0, 120,
+            fn() bool capture(bus, $retained) {
+                sinty.SetObjectNumber(retained.Pointer(), "screenshot-timeout", 0.0)
+                clearScreenshotRequest(bus, retained.Pointer(), true)
+                false
+            }
+        )
+        sinty.SetObjectNumber(pointer, "screenshot-timeout", f64.From(timer))
+        var options = sinty.NewVariantBuilder("a{sv}")
+        options.AddEntry("handle_token", sinty.VariantText(token))
+        options.AddEntry("modal", sinty.VariantBool(true))
+        options.AddEntry("interactive", sinty.VariantBool(interactive))
+        const original = text.Copy(request)
+        const call = gio.CancellableFrom(pointer, false)
+        bus.CallWith(screenshotPortalName(), screenshotPortalPath(),
+            "org.freedesktop.portal.Screenshot", "Screenshot",
+            sinty.VariantTuple2(sinty.VariantText(""), options.End()), 0, 10000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(
+                bus, $call, $original, emitter
+            ) {
+                if sinty.ObjectText(call.Pointer(), "screenshot-request") !=
+                    original { return }
+                match reply {
+                    Some(found): {
+                        if !found.Is("(o)") return
+                        const actual = found.At(0).Text()
+                        if actual != original {
+                            subscribeScreenshotResponse(bus, call, actual, emitter)
+                        }
+                    }
+                    None: {
+                        clearScreenshotRequest(bus, call.Pointer(), false)
+                        warning("Screenshot: " + problem)
+                        emitter.Emit(desktopCaptureUnavailableCode())
+                    }
+                }
+            }
+        )
+    }
+
+    fn Show(
+        &self,
+        app sit.Application,
+        file String,
+        message String,
+        monitor Option<display.Monitor>
+    ) void {
+        if shellPromptLocked() {
+            removeLocalScreenshot(file)
+            return
+        }
+        if self.source != file { removeLocalScreenshot(self.source) }
+        copyScreenshot(file)
+        flashScreenshot(app, monitor)
+        const saved = saveScreenshotFile(file)
+        if saved != "" {
+            self.source = ""
+            self.thumbnail.ShowFor(saved, message, monitor)
+            removeLocalScreenshot(file)
+            return
+        }
+        self.source = text.Copy(file)
+        self.thumbnail.ShowFor(file, message, monitor)
+    }
+
+    fn Stop(&self) void {
+        self.thumbnail.Dismiss()
+        removeLocalScreenshot(self.source)
+        self.source = ""
+        match sinty.SessionBus() {
+            Some(bus): clearScreenshotRequest(bus, self.state.Pointer(), true)
+            None: {}
+        }
+        self.thumbnail.Window.Destroy()
+    }
+}
+
+fn saveScreenshotFile(file String) String {
+    if file == "" return ""
+    const base = glib.GetUserSpecialDir(.DirectoryPictures)
+    if base == "" return ""
+    const pictures = path.Join(base, "Screenshots")
+    if glib.MkdirWithParents(pictures, 448) != 0 return ""
+    const date = glib.FormatLocalTime(glib.LocalNow(), "%Y-%m-%d %H-%M-%S")
+    const stem = "Screenshot from " + date
+    var target = path.Join(pictures, stem + ".png")
+    if glib.FileTest(target, glib.FileTestExists()) {
+        target = path.Join(pictures, stem + " " + glib.UuidStringRandom() + ".png")
+    }
+    match fs.CopyFile(file, target) {
+        Ok: target
+        Err(problem): {
+            discard problem
+            warning("Screenshot: could not save the capture")
+            ""
+        }
+    }
+}
+
+fn screenshotFileUri(file String) String {
+    const uri = glib.FilenameToUri(file, "") else { return "" }
+    uri
+}
+
+fn openScreenshotUri(uri String) void {
+    if uri == "" return
+    const context = gio.NewAppLaunchContext()
+    match gio.LaunchDefaultForUri(uri, context) {
+        Ok(opened): { discard opened }
+        Err(problem): { warning(problem.Message) }
+    }
+}
+
+fn screenshotUris(uri String) sinty.Variant {
+    var files = texts.NewList()
+    files.Append(text.Copy(uri))
+    sinty.VariantStrings(files)
+}
+
+fn showScreenshotInFiles(file String, uri String) void {
+    const parent = screenshotFileUri(path.Parent(file))
+    match sinty.SessionBus() {
+        Some(bus): {
+            const fallback = text.Copy(parent)
+            const args = sinty.VariantTuple2(
+                screenshotUris(uri), sinty.VariantText("")
+            )
+            bus.CallWith(
+                "org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1",
+                "ShowItems",
+                args,
+                0,
+                5000,
+                fn(reply Option<sinty.Variant>, problem String) void capture(
+                    $fallback
+                ) {
+                    discard reply
+                    if problem != "" { openScreenshotUri(fallback) }
+                }
+            )
+        }
+        None: openScreenshotUri(parent)
+    }
+}
+
+fn shareScreenshot(uri String) void {
+    match sinty.SessionBus() {
+        Some(bus): askFilesToShare(bus, uri, true)
+        None: {}
+    }
+}
+
+fn askFilesToShare(bus sinty.Bus, uri String, allowLaunch bool) void {
+    var parameters = sinty.NewVariantBuilder("av")
+    parameters.Add(sinty.VariantBoxed(screenshotUris(uri)))
+    var platform = sinty.NewVariantBuilder("a{sv}")
+    const args = sinty.VariantTuple3(
+        sinty.VariantText("share-files"), parameters.End(), platform.End()
+    )
+    const shareUri = text.Copy(uri)
+    bus.CallWith(
+        "dev.sinty.files", "/dev/sinty/files", "org.freedesktop.Application",
+        "ActivateAction", args, 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            bus, $shareUri, allowLaunch
+        ) {
+            discard reply
+            if problem == "" return
+            const name = services.RemoteErrorName(problem)
+            if allowLaunch && (
+                name == "org.freedesktop.DBus.Error.ServiceUnknown" ||
+                name == "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ) {
+                launchFilesForShare(bus, shareUri)
+                return
+            }
+            warning(problem)
+        }
+    )
+}
+
+fn stopFilesShareWatch(bus sinty.Bus, state *void) void {
+    const subscription = screenshotSourceId(state, "share-watch")
+    if subscription != 0 { bus.Unsubscribe(subscription) }
+    const timer = screenshotSourceId(state, "share-timeout")
+    if timer != 0 { discard glib.SourceRemove(timer) }
+}
+
+fn completeFilesShare(bus sinty.Bus, state *void) void {
+    if sinty.ObjectHas(state, "share-finished") return
+    const uri = sinty.ObjectText(state, "share-uri")
+    sinty.SetObjectText(state, "share-finished", "1")
+    stopFilesShareWatch(bus, state)
+    if uri != "" && !shellPromptLocked() { askFilesToShare(bus, uri, false) }
+}
+
+fn launchFilesForShare(bus sinty.Bus, uri String) void {
+    if shellPromptLocked() return
+    const desktop = match gio.DesktopAppInfoNew("dev.sinty.files.desktop") {
+        Some(found): found
+        None: { return }
+    }
+    const owner = gio.NewCancellable()
+    const pointer = owner.Pointer()
+    sinty.SetObjectText(pointer, "share-uri", uri)
+    const watched = gio.CancellableFrom(pointer, false)
+    const subscription = bus.WatchName("dev.sinty.files",
+        fn(present bool) void capture(bus, $watched) {
+            if present { completeFilesShare(bus, watched.Pointer()) }
+        })
+    sinty.SetObjectNumber(pointer, "share-watch", f64.From(subscription))
+    const ticking = gio.CancellableFrom(pointer, false)
+    const timer = glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(bus, $ticking) {
+        const state = ticking.Pointer()
+        sinty.SetObjectNumber(state, "share-timeout", 0.0)
+        sinty.SetObjectText(state, "share-finished", "1")
+        stopFilesShareWatch(bus, state)
+        false
+    })
+    sinty.SetObjectNumber(pointer, "share-timeout", f64.From(timer))
+    if !launchDesktopEntry(gio.AppInfoFrom(desktop.Pointer(), false), "") {
+        stopFilesShareWatch(bus, pointer)
+        return
+    }
+    const queried = gio.CancellableFrom(pointer, false)
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "GetNameOwner",
+        sinty.VariantTuple1(sinty.VariantText("dev.sinty.files")), 1000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(bus, $queried) {
+            discard problem
+            match reply {
+                Some(found): {
+                    if found.Is("(s)") { completeFilesShare(bus, queried.Pointer()) }
+                }
+                None: {}
+            }
+        })
+}
+
+fn openScreenshotMarkup(file String) void {
+    const helper = screenshotCompanion("singularity-markup")
+    if helper == "" return
+    var words = collections.NewQueue<String>()
+    words.Enqueue(text.Copy(helper))
+    words.Enqueue("--in-place")
+    words.Enqueue(text.Copy(file))
+    match glib.SpawnWatched($words, fn(status i32) void {
+        if status != 0 { warning("Screenshot: Markup failed") }
+    }) {
+        Ok(pid): { discard pid }
+        Err(problem): { warning(problem) }
+    }
+}
+
+fn trashScreenshot(file String) void {
+    const item = gio.FileNewForPath(file)
+    var problem = pointerNull()
+    // SAFETY: the file and error slot live until the call completes.
+    unsafe {
+        discard trashDesktopIconFile(
+            item.Pointer(), null<*void>(), addressOf(problem)
+        )
+    }
+    if !isNull(problem) { warning(glib.ErrorFrom(problem).Message) }
+}
+
+fn copyScreenshot(file String) void {
+    const texture = display.NewTextureFromFilename(file) else { return }
+    match display.DisplayGetDefault() {
+        Some(current): display.ClipboardSetTexture(current.GetClipboard(),
+            texture)
+        None: {}
+    }
+}
+
+fn runScreenshotAction(file String, actionName String) void {
+    if file == "" || shellPromptLocked() return
+    if actionName == "copy" {
+        copyScreenshot(file)
+        return
+    }
+    if actionName == "trash" {
+        trashScreenshot(file)
+        return
+    }
+    if actionName == "markup" || actionName == "default" {
+        openScreenshotMarkup(file)
+        return
+    }
+    const uri = screenshotFileUri(file)
+    if uri == "" return
+    if actionName == "open" { openScreenshotUri(uri) }
+    if actionName == "show" { showScreenshotInFiles(file, uri) }
+    if actionName == "share" { shareScreenshot(uri) }
+}
+
+fn flashScreenshot(app sit.Application, monitor Option<display.Monitor>) void {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    window.SetDecorated(false)
+    window.AddCssClass("screen-flash")
+    const fill = sit.NewBox(.Horizontal, 0)
+    fill.SetHexpand(true)
+    fill.SetVexpand(true)
+    fill.AddCssClass("screen-flash-fill")
+    window.SetChild(fill)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    match monitor {
+        Some(found): sit.LayerSetMonitor(window, found)
+        None: {}
+    }
+    window.Present()
+    const retained = sit.WindowFrom(window.Pointer(), false)
+    discard glib.TimeoutAddFull(0, 350, fn() bool capture($retained) {
+        retained.Close()
+        false
+    })
+}
+
+fn installScreenshotFlashCss() void {
+    const screen = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return }
+    }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(
+        "@keyframes screen-flash-out {" +
+        "0% { opacity: 0.75; } 60% { opacity: 0.55; } 100% { opacity: 0; }}" +
+        ".screen-flash { background: transparent; }" +
+        ".screen-flash-fill { background: white; " +
+        "animation: screen-flash-out 0.28s ease-out forwards; }"
+    )
+    sit.StyleContextAddProviderForDisplay(screen, provider, 600)
+}
+
+fn NewDesktopScreenshots(app sit.Application) DesktopScreenshots {
+    installScreenshotFlashCss()
+    const thumbnail = NewScreenshotThumbnail(app)
+    thumbnail.OnActionRequested(fn(file String, label String) void {
+        runScreenshotAction(file, label)
+    })
+    DesktopScreenshots {
+        state = gio.NewCancellable()
+        thumbnail = thumbnail
+        source = ""
+    }
+}

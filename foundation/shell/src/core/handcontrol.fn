@@ -1,0 +1,118 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.text
+
+fn desktopHandControlCode() u64 { 198 }
+
+fn handControlBinary() String {
+    const configured = glib.Getenv("SINGULARITY_HAND_CONTROL")
+    if configured != "" {
+        if text.StartsWith(configured, "/") {
+            if glib.FileTest(configured, glib.FileTestIsExecutable()) return configured
+            return ""
+        }
+        return glib.FindProgramInPath(configured)
+    }
+    screenshotCompanion("singularity-hand-control")
+}
+
+fn DesktopHandControlAvailable() bool { handControlBinary() != "" }
+
+fn handControlCommand(mode String) void {
+    const binary = handControlBinary()
+    if binary == "" return
+    var words = collections.NewList<String>()
+    words.PushFront(text.Copy(mode))
+    words.PushFront($binary)
+    const native = glib.NewCTextListOf($words)
+    var error = pointerNull()
+    // SAFETY: the subprocess copies the arguments and returns a reference.
+    unsafe {
+        const child = spawnDesktopSubprocess(native.Pointer(), 40, addressOf(error))
+        if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
+        if !isNull(child) { gobject.Unref(child) }
+    }
+}
+
+fn CalibrateDesktopHandControl() void {
+    if !DefaultSafeMode().Allows(.HandControl) || shellPromptLocked() return
+    handControlCommand("--calibrate")
+}
+
+struct DesktopHandControl {
+    state gio.Cancellable
+
+    fn Sync(self, settings gio.Settings, emitter sinty.Emitter) void {
+        if !DefaultSafeMode().Allows(.HandControl) {
+            self.Stop(true)
+            return
+        }
+        if !notificationSettingBool(settings, "hand-control-enabled", false) {
+            self.Stop(false)
+            return
+        }
+        const carrier = self.state.Pointer()
+        if sinty.ObjectHas(carrier, "hand-control-child") return
+        const program = handControlBinary()
+        if program == "" return
+        var command = collections.NewList<String>()
+        command.PushFront($program)
+        const vector = glib.NewCTextListOf($command)
+        var problem = pointerNull()
+        var raw = pointerNull()
+        // SAFETY: the subprocess copies the native argument vector.
+        unsafe { raw = spawnDesktopSubprocess(vector.Pointer(), 8, addressOf(problem)) }
+        if !isNull(problem) { warning(glib.ErrorFrom(problem).Message) }
+        if isNull(raw) return
+        const child = gobject.ObjectFrom(raw, true)
+        sinty.SetObjectReference(carrier, "hand-control-child", child.Pointer())
+        const state = gio.CancellableFrom(carrier, false)
+        const started = glib.GetMonotonicTime()
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(process *void, result *void) void capture($state, emitter, started) {
+                var error = pointerNull()
+                var successful = false
+                // SAFETY: the wait result belongs to this process.
+                unsafe { successful = recorderWaitResult(process, result, addressOf(error)) != 0 &&
+                        recorderSuccessful(process) != 0 }
+                if !isNull(error) { discard glib.ErrorFrom(error) }
+                const owner = state.Pointer()
+                if sinty.ObjectPointer(owner, "hand-control-child") != process return
+                sinty.ForgetObjectData(owner, "hand-control-child")
+                if successful && glib.GetMonotonicTime() - started <= 1000000 return
+                discard glib.TimeoutAddSecondsFull(0, 1, fn() bool capture(emitter) {
+                        emitter.Emit(desktopHandControlCode())
+                        false
+                    })
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        // SAFETY: GIO retains the process until the wait callback finishes.
+        unsafe { waitRecorder(child.Pointer(), null<*void>(), native.Function, native.Data) }
+    }
+
+    fn Stop(self, force bool) void {
+        const carrier = self.state.Pointer()
+        const child = sinty.ObjectPointer(carrier, "hand-control-child")
+        if isNull(child) return
+        if force || !DesktopHandControlAvailable() {
+            // SAFETY: the carrier retains only the child it started.
+            unsafe { recorderForceExit(child) }
+        } else { handControlCommand("--quit") }
+        sinty.ForgetObjectData(carrier, "hand-control-child")
+    }
+}
+
+fn StartDesktopHandControl(settings gio.Settings, emitter sinty.Emitter) DesktopHandControl {
+    const state = gio.NewCancellable()
+    if gio.SettingsHasKey(settings, "hand-control-enabled") {
+        discard gobject.ConnectNotice(settings.Pointer(), "changed::hand-control-enabled",
+            emitter.Handler(desktopHandControlCode()))
+        emitter.Emit(desktopHandControlCode())
+    }
+    DesktopHandControl { state = state }
+}

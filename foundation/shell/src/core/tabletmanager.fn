@@ -1,0 +1,218 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.parse
+import std.path
+import std.text
+import texts
+
+fn desktopTabletReloadCode() u64 { 161 }
+fn desktopTabletWatchCode() u64 { 162 }
+
+fn tabletStateFile() String {
+    var socket = "wayland-0"
+    match environmentValue("WAYLAND_DISPLAY") {
+        Some(value): {
+            if value != "" && !text.Contains(value, "/") { socket = value }
+        }
+        None: {}
+    }
+    path.Join(glib.GetUserRuntimeDir(), "labwc/tablets-" + socket + ".ini")
+}
+
+fn tabletStateNumber(file glib.KeyFile, group String, key String) f64 {
+    const value = file.GetString(group, key) else { return 0.0 }
+    const number = parse.F64(value) else { return 0.0 }
+    number
+}
+
+fn tabletSourceArea(data String) TabletArea {
+    const file = glib.NewKeyFile()
+    const loaded = file.LoadFromData(data, 0) else { return NewTabletArea(0, 0, 0, 0) }
+    discard loaded
+    var groups = file.GetGroups()
+    while !groups.IsEmpty() {
+        const group = match groups.PopFront() {
+            Some(optionValue): optionValue
+            None: { break }
+        }
+        if !text.StartsWith(group, "Tablet ") continue
+        return NewTabletArea(0, 0, tabletStateNumber(file, group, "WidthMm"),
+            tabletStateNumber(file, group, "HeightMm"))
+    }
+    NewTabletArea(0, 0, 0, 0)
+}
+
+fn tabletOutputArea(manager DisplayManager, output String) TabletArea {
+    const heads = manager.Heads()
+    var found = false
+    var left = 0
+    var top = 0
+    var right = 0
+    var bottom = 0
+    var index = 0
+    while index < heads.Len() {
+        const id = heads.At(index)
+        index += 1
+        if !manager.Enabled(id) || (output != "" && manager.Connector(id) != output) {
+            continue
+        }
+        const mode = match manager.CurrentMode(id) {
+            Some(found): found
+            None: { continue }
+        }
+        const owner = manager.carrier.Pointer()
+        var scale = shellHeadScale(owner, id)
+        if scale <= 0.0 { scale = 1.0 }
+        var width = sinty.RoundToInt(f64.From(mode.Width) / scale)
+        var height = sinty.RoundToInt(f64.From(mode.Height) / scale)
+        if manager.Transform(id) % 2 == 1 {
+            const swap = width
+            width = height
+            height = swap
+        }
+        const x = shellHeadInteger(owner, "display-x", id)
+        const y = shellHeadInteger(owner, "display-y", id)
+        if !found {
+            left = x top = y right = x + width bottom = y + height
+            found = true
+            continue
+        }
+        left = numeric.MinInt(left, x)
+        top = numeric.MinInt(top, y)
+        right = numeric.MaxInt(right, x + width)
+        bottom = numeric.MaxInt(bottom, y + height)
+    }
+    NewTabletArea(0, 0, f64.From(right - left), f64.From(bottom - top))
+}
+
+fn tabletMapSetting(settings gio.Settings, key String) col.Map<String> {
+    const value = GuardedSettingsValue(settings, key, "a{ss}")
+    var bindings = col.NewMap<String>()
+    var index = 0
+    while index < value.Len() {
+        const pair = value.At(index)
+        index += 1
+        bindings.Set(pair.At(0).Text(), pair.At(1).Text())
+    }
+    bindings
+}
+
+struct DesktopTablet {
+    state gio.Cancellable
+    file String
+    raw String
+    source TabletArea
+    reload u32
+
+    fn Schedule(&self, runtime sinty.Runtime) void {
+        if self.reload == 0 { self.reload = runtime.After(150, desktopTabletReloadCode()) }
+    }
+
+    fn Read(&self) bool {
+        self.reload = 0
+        const data = match fs.ReadTextSync(self.file, 524288) {
+            Ok(value): value
+            Err(problem): {
+                discard problem
+                ""
+            }
+        }
+        if data == self.raw return false
+        self.source = tabletSourceArea(data)
+        self.raw = data
+        true
+    }
+
+    fn Configuration(self, settings gio.Settings, monitors DisplayManager,
+        command String) String {
+        if !gio.SettingsHasKey(settings, "tablet-output") return ""
+        var input = NewTabletRcInput()
+        input.Output = settings.GetString("tablet-output")
+        input.LeftHanded = notificationSettingBool(settings, "tablet-left-handed", false)
+        input.MouseMode = notificationSettingBool(settings, "tablet-mouse-mode", false)
+        input.Command = text.Copy(command)
+        input.Stylus = tabletMapSetting(settings, "tablet-stylus-buttons")
+        input.Pad = tabletMapSetting(settings, "tablet-pad-buttons")
+        const curve = GuardedSettingsValue(settings, "tablet-pressure-curve", "(dddd)")
+        if curve.Is("(dddd)") {
+            input.Curve = PressureCurve { X1 = curve.At(0).Double()
+                Y1 = curve.At(1).Double() X2 = curve.At(2).Double()
+                Y2 = curve.At(3).Double() }
+        }
+        const keeping = notificationSettingBool(settings, "tablet-keep-aspect", false)
+        const custom = notificationSettingBool(settings, "tablet-area-custom", false)
+        if (keeping || custom) && self.source.Width > 0.0 && self.source.Height > 0.0 {
+            const current = GuardedSettingsValue(settings, "tablet-area", "(dddd)")
+            var area = NewTabletArea(0, 0, self.source.Width, self.source.Height)
+            if current.Is("(dddd)") {
+                area = NewTabletArea(current.At(0).Double(), current.At(1).Double(),
+                    current.At(2).Double(), current.At(3).Double())
+            }
+            const bounds = tabletOutputArea(monitors, input.Output)
+            input.Area = .Some(ActiveTabletArea(self.source.Width, self.source.Height,
+                    custom, area, keeping, bounds.Width, bounds.Height))
+        }
+        BuildTabletRc(input)
+    }
+
+    fn Stop(self) void {
+        if self.reload != 0 { discard glib.SourceRemove(self.reload) }
+        sinty.ForgetWatch(self.state.Pointer(), "tablet-device")
+    }
+}
+
+fn StartDesktopTablet(emitter sinty.Emitter) DesktopTablet {
+    const carrier = gio.NewCancellable()
+    const file = tabletStateFile()
+    discard sinty.WatchPathOn(carrier.Pointer(), "tablet-device", file, false,
+        fn(name String, other String, change sinty.FileEvent) void capture(emitter) {
+            discard name
+            discard other
+            discard change
+            emitter.Emit(desktopTabletWatchCode())
+        })
+    var result = DesktopTablet { state = carrier file = file raw = ""
+        source = NewTabletArea(0, 0, 0, 0) reload = 0 }
+    discard result.Read()
+    result
+}
+
+fn sendTabletShortcut(value String) void {
+    const shortcut = match ParseTabletShortcut(value) {
+        Some(optionValue): optionValue
+        None: { return }
+    }
+    var keysym = display.KeyvalFromName(shortcut.Key)
+    if keysym == 0 || keysym == 16777215 {
+        keysym = display.KeyvalFromName(texts.Lower(shortcut.Key))
+    }
+    if keysym == 0 || keysym == 16777215 return
+    // SAFETY: the keysym and modifier mask belong to the desktop input session.
+    unsafe { discard formPressKeysym(keysym, shortcut.Modifiers) }
+}
+
+fn replaceTabletRc(config String, block String) String {
+    if block == "" return text.Copy(config)
+    const start = texts.Cut(config, "  <tablet ")
+    if start.Found {
+        const end = texts.Cut(start.After, "  </tablet>\n")
+        if end.Found {
+            const tool = texts.Cut(end.After, "  <tabletTool ")
+            if tool.Found {
+                const tail = texts.Cut(tool.After, "/>\n")
+                if tail.Found return start.Before + block + tool.Before + tail.After
+            }
+            return start.Before + block + end.After
+        }
+    }
+    const end = texts.Cut(config, "</labwc_config>")
+    if end.Found return end.Before + block + "</labwc_config>" + end.After
+    text.Copy(config)
+}

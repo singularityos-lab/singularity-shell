@@ -1,0 +1,364 @@
+package shell
+
+import linux
+import sinty
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+extern c fn appToplevelPid(window *void, pid *i32, source *u32) i32
+as singularity_process_info_get_pid
+
+extern c fn appScopeResumeWatch(
+    callback extern c fn(*void, *void) void, state *void
+) i32 as singularity_process_info_watch_resume
+
+export c var scopeResumeOwner usize as shell_scope_resume_owner = 0
+
+fn desktopScopeOpenedCode() u64 { 106 }
+fn desktopScopeResumeCode() u64 { 107 }
+fn desktopScopeChangedCode() u64 { 108 }
+fn desktopScopePruneCode() u64 { 109 }
+
+fn appPausePath() String { "/dev/sinty/Shell/AppPause" }
+fn appPauseInterface() String { "dev.sinty.Shell.AppPause" }
+
+fn appScopeName(app String) String {
+    var id = text.Copy(app)
+    if text.EndsWith(id, ".desktop") {
+        id = texts.Slice(id, 0, text.ByteLen(id) - 8)
+    }
+    var name = ""
+    var index u64 = 0
+    while index < text.ByteLen(id) {
+        const rune = texts.RuneAt(id, index)
+        const code = rune.Code
+        if rune.Width == 0 break
+        const ascii = (code >= 48 && code <= 57) ||
+            (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+            code == 45 || code == 46 || code == 95
+        if ascii { name += texts.Slice(id, index, index + 1) }
+        else { name += "_" }
+        index += rune.Width
+        if text.ByteLen(name) >= 240 { break }
+    }
+    if name == "" { name = "unknown" }
+    "app-" + name + ".scope"
+}
+
+fn writeCgroupValue(file String, value String) bool {
+    const fd = linux.OpenToWrite(file) else { return false }
+    const result = linux.WriteAll(fd, bytes.FromText(value))
+    linux.CloseDescriptor(fd)
+    match result {
+        Ok: true
+        Err(problem): {
+            discard problem
+            false
+        }
+    }
+}
+
+fn appScopeValue(path String, key String) u64 {
+    const payload = fs.ReadTextSync(path, 65536) else { return 0 }
+    if key == "" return unsignedOf(texts.Trim(payload))
+    const prefix = key + " "
+    const lines = texts.Lines(payload)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, prefix) {
+            return unsignedOf(texts.Trim(shortcutSuffix(line, text.ByteLen(prefix))))
+        }
+    }
+    0
+}
+
+fn appScopeSession(procs ProcessTerminator) String {
+    const path = match procs.CgroupOf(selfPid()) {
+        Some(found): found
+        None: { return "" }
+    }
+    if !text.StartsWith(path, "/") || path == "/" return ""
+    const parent = glib.PathGetDirname(path)
+    if glib.PathGetBasename(parent) != "user-" + format.U32(linux.UserId()) +
+        ".slice" { return "" }
+    const fd = linux.OpenDirectory(procs.CgroupRoot + parent) else { return "" }
+    const status = linux.DescriptorStatus(fd)
+    linux.CloseDescriptor(fd)
+    match status {
+        Ok(info): {
+            if info.User != linux.UserId() return ""
+        }
+        Err(problem): {
+            discard problem
+            return ""
+        }
+    }
+    const limit = linux.OpenToWrite(procs.CgroupRoot + parent + "/cgroup.procs")
+    else { return "" }
+    linux.CloseDescriptor(limit)
+    path
+}
+
+fn appWindowPid(window *void) i32 {
+    if isNull(window) return 0
+    var pid = 0
+    var provider u32 = 0
+    // SAFETY: the live toplevel belongs to the desktop Wayland thread.
+    unsafe {
+        if appToplevelPid(window, addressOf(pid), addressOf(provider)) == 0 {
+            return 0
+        }
+    }
+    pid
+}
+
+struct AppPause {
+    procs ProcessTerminator
+    session String
+    slice String
+    carrier gio.Cancellable
+
+    fn Available(self) bool {
+        self.session != ""
+    }
+
+    fn Location(self, app String) String {
+        if !self.Available() || app == "" return ""
+        self.procs.CgroupRoot + self.slice + "/" + appScopeName(app)
+    }
+
+    fn isSessionMember(self, pid i32) bool {
+        if !self.procs.MaySignal(pid) return false
+        match self.procs.CgroupOf(pid) {
+            Some(path): path == self.session
+            None: false
+        }
+    }
+
+    fn Place(self, windows AppWindows, key String) void {
+        if !self.Available() || !windows.Windows().Contains(key) return
+        const app = windows.AppId(key)
+        const directory = self.Location(app)
+        if directory == "" return
+        const pid = appWindowPid(nativeWindowHandle(key))
+        if !self.isSessionMember(pid) return
+        const started = self.procs.StartTime(pid)
+        if started == 0 return
+        if !glib.FileTest(directory, glib.FileTestIsDir()) {
+            match linux.MakeDirectory(directory, 493) {
+                Ok: {}
+                Err(error): {
+                    match error {
+                        Exists: {}
+                        _: { return }
+                    }
+                }
+            }
+        }
+        const file = directory + "/cgroup.procs"
+        const processes = system.DirectoryNames(self.procs.ProcRoot)
+        var descendants = texts.NewList()
+        descendants.Append(format.I32(pid))
+        var cursor = 0
+        while cursor < descendants.Len() {
+            const parent = descendants.At(cursor)
+            cursor += 1
+            var index = 0
+            while index < processes.Len() {
+                const child = processes.At(index)
+                index += 1
+                const value = signedOf(child)
+                if value <= 1 || descendants.Contains(child) continue
+                if format.I32(self.procs.parentOf(value)) == parent &&
+                    self.isSessionMember(value) {
+                    descendants.Append(text.Copy(child))
+                }
+            }
+        }
+        if self.procs.StartTime(pid) != started return
+        cursor = 0
+        while cursor < descendants.Len() {
+            const member = descendants.At(cursor)
+            cursor += 1
+            if !self.isSessionMember(signedOf(member)) continue
+            discard writeCgroupValue(file, member)
+        }
+        sinty.SetObjectText(self.carrier.Pointer(), appScopeName(app), app)
+    }
+
+    fn IsPaused(self, app String) bool {
+        const directory = self.Location(app)
+        directory != "" && appScopeValue(directory + "/cgroup.events", "frozen") == 1
+    }
+
+    // Reports whether this application's scope has live processes to pause.
+    fn CanPause(self, app String) bool {
+        const directory = self.Location(app)
+        directory != "" &&
+            appScopeValue(directory + "/cgroup.events", "populated") == 1
+    }
+
+    fn Change(self, app String, freeze bool) bool {
+        const directory = self.Location(app)
+        if directory == "" || self.IsPaused(app) == freeze return false
+        if appScopeValue(directory + "/cgroup.events", "populated") == 0 {
+            return false
+        }
+        var state = "0"
+        if freeze { state = "1" }
+        if !writeCgroupValue(directory + "/cgroup.freeze", state) return false
+        match sinty.SessionBus() {
+            Some(bus): bus.Emit(appPausePath(), appPauseInterface(), "Changed",
+                sinty.VariantTuple2(sinty.VariantText(app), sinty.VariantBool(freeze)))
+            None: {}
+        }
+        true
+    }
+
+    fn ScopeNames(self) texts.List {
+        if !self.Available() return texts.NewList()
+        system.DirectoryNames(self.procs.CgroupRoot + self.slice)
+    }
+
+    fn ScopeId(self, name String) String {
+        if !text.StartsWith(name, "app-") || !text.EndsWith(name, ".scope") {
+            return ""
+        }
+        const saved = sinty.ObjectText(self.carrier.Pointer(), name)
+        if saved != "" return saved
+        texts.Slice(name, 4, text.ByteLen(name) - 6)
+    }
+
+    fn Prune(self) void {
+        const entries = self.ScopeNames()
+        var at = 0
+        while at < entries.Len() {
+            const name = entries.At(at)
+            at += 1
+            if self.ScopeId(name) == "" continue
+            const dir = self.procs.CgroupRoot + self.slice + "/" + name
+            if appScopeValue(dir + "/cgroup.events", "populated") != 0 continue
+            discard linux.RemoveEmptyDirectory(dir)
+            sinty.ForgetObjectData(self.carrier.Pointer(), name)
+        }
+    }
+
+    fn List(self) sinty.Variant {
+        var listed = sinty.NewVariantBuilder("aa{sv}")
+        const entries = self.ScopeNames()
+        var at = 0
+        while at < entries.Len() {
+            const name = entries.At(at)
+            at += 1
+            const app = self.ScopeId(name)
+            if app == "" continue
+            const directory = self.procs.CgroupRoot + self.slice + "/" + name
+            var row = sinty.NewVariantBuilder("a{sv}")
+            row.AddEntry("app-id", sinty.VariantText(app))
+            row.AddEntry("paused", sinty.VariantBool(appScopeValue(
+                        directory + "/cgroup.events", "frozen") == 1))
+            row.AddEntry("cpu-usec", sinty.VariantUint64(appScopeValue(
+                        directory + "/cpu.stat", "usage_usec")))
+            row.AddEntry("memory", sinty.VariantUint64(appScopeValue(
+                        directory + "/memory.current", "")))
+            row.AddEntry("swapped", sinty.VariantUint64(appScopeValue(
+                        directory + "/memory.swap.current", "")))
+            listed.Add(row.End())
+        }
+        sinty.VariantTuple1(listed.End())
+    }
+
+    fn Stop(self) void {
+        // SAFETY: callbacks ignore the cleared owner after shutdown.
+        unsafe { scopeResumeOwner = 0 }
+    }
+}
+
+extern c fn desktopResumeScopeFromWayland(handle *void, owner *void) void
+as shell_desktop_scope_resume {
+    // SAFETY: only the current living watcher may emit this event.
+    unsafe {
+        if pointerAddress(owner) != scopeResumeOwner || isNull(owner) return
+        sinty.EmitObjectText(owner, "desktop-scope-resume", windowKey(handle))
+    }
+}
+
+fn StartAppPause(emitter sinty.Emitter) AppPause {
+    const procs = NewProcessTerminator()
+    const carrier = gio.NewCancellable()
+    const session = appScopeSession(procs)
+    var slice = ""
+    if session != "" {
+        slice = glib.PathGetDirname(session)
+        const owner = carrier.Pointer()
+        sinty.OnObjectText(owner, "desktop-scope-resume",
+            fn(key String) void capture(emitter) {
+                desktopTextEvent(emitter, desktopScopeResumeCode(), key)
+            })
+        // SAFETY: the carrier lives until shutdown on the Wayland thread.
+        unsafe {
+            scopeResumeOwner = pointerAddress(owner)
+            discard appScopeResumeWatch(desktopResumeScopeFromWayland, owner)
+        }
+    }
+    AppPause { procs = procs session = text.Copy(session) slice = slice
+        carrier = carrier }
+}
+
+fn ExportAppPause(
+    pause AppPause, emitter sinty.Emitter
+) Option<own sinty.Export> {
+    const xml = "<node><interface name='dev.sinty.Shell.AppPause'>" +
+        "<property name='Available' type='b' access='read'/>" +
+        "<method name='ListApps'><arg type='aa{sv}' direction='out'/></method>" +
+        "<method name='Pause'><arg type='s'/><arg type='b' " +
+        "direction='out'/></method><method name='Resume'><arg type='s'/>" +
+        "<arg type='b' direction='out'/></method>" +
+        "<signal name='Changed'><arg type='s'/><arg type='b'/></signal>" +
+        "</interface></node>"
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const procs = NewProcessTerminator()
+    const state = AppPause {
+        procs = procs session = text.Copy(pause.session)
+        slice = text.Copy(pause.slice)
+        carrier = gio.CancellableFrom(pause.carrier.Pointer(), false)
+    }
+    const handle = bus.Export(appPausePath(), xml, appPauseInterface(),
+        fn(call sinty.Invocation, args sinty.Variant) void capture($state, emitter) {
+            if call.Method == "ListApps" {
+                call.Return(state.List())
+                return
+            }
+            if call.Method == "Get" && args.Is("(ss)") &&
+                args.At(0).Text() == appPauseInterface() &&
+                args.At(1).Text() == "Available" {
+                call.Return(sinty.VariantTuple1(
+                        sinty.VariantBoxed(sinty.VariantBool(state.Available()))))
+                return
+            }
+            if (call.Method == "Pause" || call.Method == "Resume") &&
+                args.Is("(s)") {
+                const changed = state.Change(args.At(0).Text(), call.Method == "Pause")
+                if changed { emitter.Emit(desktopScopeChangedCode()) }
+                call.Return(sinty.VariantTuple1(sinty.VariantBool(changed)))
+                return
+            }
+            call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+        }
+    ) else problem {
+        warning("App pause: " + problem)
+        return .None
+    }
+    .Some($handle)
+}

@@ -1,33 +1,717 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.print as print
 import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.collections
+import std.format as format
+import std.text
+import std.time
+import texts
 
-// Configured Printers management page with Add Printer navigation.
+// Clickable list row displaying a configured printer card and status.
+struct PrinterListRow {
+    // Underlying PreferencesRow widget.
+    Row sinty.PreferencesRow
+    // Embedded PrinterCard showing icon, name, status and ink bars.
+    Card print.PrinterCard
+
+    // Registers a handler called when the row is clicked or activated.
+    fn OnActivated(self, $handler fn() void) void {
+        sinty.OnObjectEvent(self.Row.Row.Pointer(), "row-activated", $handler)
+    }
+
+    // Refreshes the card and search metadata from an updated Printer.
+    fn Update(self, printer print.Printer) void {
+        self.Card.Update(printer)
+        const ptr = self.Row.Row.Pointer()
+        sinty.SetObjectText(ptr, "settings-title", printer.DisplayName())
+        sinty.SetObjectText(ptr, "settings-subtitle", printer.StatusText())
+    }
+}
+
+// Constructs a PrinterListRow for the given Printer.
+fn NewPrinterListRow(printer print.Printer) PrinterListRow {
+    const row = sinty.NewPreferencesRow()
+    const box = sit.NewBox(.Horizontal, 12)
+    box.SetMarginTop(10)
+    box.SetMarginBottom(10)
+    box.SetMarginStart(12)
+    box.SetMarginEnd(12)
+    const card = print.NewPrinterCard(printer, 48)
+    card.Root.SetHexpand(true)
+    box.Append(card.Root)
+    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+    chevron.SetPixelSize(12)
+    chevron.AddCssClass("dim-label")
+    chevron.SetValign(.Center)
+    box.Append(chevron)
+    row.Row.SetChild(box)
+    row.Row.SetActivatable(true)
+    const ptr = row.Row.Pointer()
+    sinty.SetObjectText(ptr, "settings-title", printer.DisplayName())
+    sinty.SetObjectText(ptr, "settings-subtitle", printer.StatusText())
+    const gesture = sit.NewGestureClick()
+    discard gesture.ConnectReleased(
+        fn(presses i32, x f64, y f64) void capture(ptr) {
+            discard presses
+            discard x
+            discard y
+            sinty.EmitObjectEvent(ptr, "row-activated")
+        }
+    )
+    row.Row.AddController(gesture)
+    discard row.Row.ConnectActivate(fn() void capture(ptr) {
+        sinty.EmitObjectEvent(ptr, "row-activated")
+    })
+    PrinterListRow { Row = row Card = card }
+}
+
+fn printersUiState() *void {
+    match gio.ApplicationGetDefault() {
+        Some(app): {
+            const appPtr = app.Pointer()
+            const existing = sinty.ObjectPointer(
+                appPtr,
+                "singularity-printers-ui"
+            )
+            if !isNull(existing) return existing
+            const st = sinty.NewStateObject().Pointer()
+            sinty.SetObjectPointer(
+                appPtr,
+                "singularity-printers-ui",
+                gobject.Ref(st)
+            )
+            st
+        }
+        None: sinty.NewStateObject().Pointer()
+    }
+}
+
+// Probes IPP reachability for stuck queues and marks offline-report when down.
+fn PrintersUiMarkReachability(&p print.Printer) void {
+    const uri = text.Copy(p.DeviceUri)
+    if p.Offline() ||
+        (!text.StartsWith(uri, "ipp://") && !text.StartsWith(uri, "ipps://")) {
+        return
+    }
+    if p.State != 4 || p.StateMessage == "" return
+    const st = printersUiState()
+    if sinty.ObjectText(st, "unreach-" + uri) == "1" {
+        p.Reasons.Push("offline-report")
+    }
+    const now = time.Now().Unix()
+    const last = match u64.From(
+        sinty.ObjectNumber(st, "reach-at-" + uri, 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    if sinty.ObjectText(st, "probing-" + uri) == "1" ||
+        (last > 0 && now >= last && now - last < 20) {
+        return
+    }
+    sinty.SetObjectText(st, "probing-" + uri, "1")
+    const nowNum = match f64.From(now) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0.0
+        }
+    }
+    sinty.SetObjectNumber(st, "reach-at-" + uri, nowNum)
+    const uriCopy = text.Copy(uri)
+    discard sinty.RunWithResult<bool>(
+        fn() bool capture($uriCopy) {
+            match print.ProbeDevice(uriCopy) {
+                Ok(_): true
+                Err(err): match err.Kind {
+                    Unreachable: false
+                    _: true
+                }
+            }
+        },
+        fn(ok bool) void capture(st, $uri) {
+            sinty.SetObjectText(st, "unreach-" + uri, if ok { "" } else { "1" })
+            sinty.SetObjectText(st, "probing-" + uri, "")
+        }
+    )
+}
+
+// Formats a PrintError into a user-facing message.
+fn PrintersUiErrorText(err print.PrintError) String {
+    match err.Kind {
+        NotAuthorized: {
+            const detail = texts.Trim(err.Message)
+            if detail != "" {
+                return i18n.Fill1(
+                    i18n.Tr("Only administrators can change printers. %s"),
+                    detail
+                )
+            }
+            i18n.Tr("Only administrators can change printers.")
+        }
+        Unreachable: i18n.Tr(
+            "The print service does not answer. Check that it is running, " +
+            "then try again."
+        )
+        _: text.Copy(err.Message)
+    }
+}
+
+// Returns a short heading for a PrintError.
+fn PrintersUiErrorTitle(err print.PrintError) String {
+    match err.Kind {
+        NotAuthorized: i18n.Tr("Not Allowed")
+        Unreachable: i18n.Tr("Print Service Unavailable")
+        _: i18n.Tr("Something Went Wrong")
+    }
+}
+
+// Populates ink/toner markers on printer with a 60-second device cache.
+fn PrintersUiFillMarkers(
+    printer print.Printer,
+    $done fn(print.Printer) void
+) void {
+    if printer.Markers.Len() > 0 || printer.DeviceUri == "" {
+        done(printer)
+        return
+    }
+    const st = printersUiState()
+    const uri = text.Copy(printer.DeviceUri)
+    const now = time.Now().Unix()
+    const last = match u64.From(
+        sinty.ObjectNumber(st, "mk-at-" + uri, 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    if last > 0 && now >= last && now - last < 60 {
+        done(printer)
+        return
+    }
+    const nowNum = match f64.From(now) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0.0
+        }
+    }
+    sinty.SetObjectNumber(st, "mk-at-" + uri, nowNum)
+    const pCopy = printer.Clone()
+    discard sinty.RunWithResult<print.Printer>(
+        fn() print.Printer capture($pCopy) {
+            var updated = pCopy.Clone()
+            print.FillMarkers(&updated)
+            updated
+        },
+        fn(filled print.Printer) void capture($done) {
+            done(filled)
+        }
+    )
+}
+
+// Opens the standalone print queue window for printerName.
+fn PrintersUiOpenQueue(printerName String) void {
+    const nameCopy = text.Copy(printerName)
+    match sinty.SessionBus() {
+        Some(bus): {
+            var av = sinty.NewVariantBuilder("av")
+            var vb = sinty.NewVariantBuilder("v")
+            vb.Add(sinty.VariantText(printerName))
+            av.Add(vb.End())
+            var emptyBuilder = sinty.NewVariantBuilder("a{sv}")
+            const emptyDict = emptyBuilder.End()
+            bus.Call(
+                "dev.sinty.Printers",
+                "/dev/sinty/Printers",
+                "org.gtk.Actions",
+                "Activate",
+                sinty.VariantTuple3(
+                    sinty.VariantText("open-queue"),
+                    av.End(),
+                    emptyDict
+                ),
+                10000,
+                fn(reply Option<sinty.Variant>, problem String) void
+                capture($nameCopy) {
+                    discard reply
+                    if problem != "" {
+                        printersUiSpawnQueue(nameCopy)
+                    }
+                }
+            )
+        }
+        None: printersUiSpawnQueue(nameCopy)
+    }
+}
+
+fn printersUiSpawnQueue(printerName String) void {
+    const exe = glib.FindProgramInPath("singularity-printers")
+    if exe == "" {
+        glib.Warning(
+            "Singularity",
+            "printers: the Printers app is not installed"
+        )
+        return
+    }
+    var argv = collections.NewQueue<String>()
+    argv.Enqueue($exe)
+    var qFlag = "--queue"
+    argv.Enqueue($qFlag)
+    var pArg = text.Copy(printerName)
+    argv.Enqueue($pArg)
+    // Queue window spawns detached; exit status is not needed.
+    discard glib.SpawnWatched($argv, fn(status i32) void { discard status })
+}
+
+// Formats a Unix job timestamp as HH:MM when today, or localized date.
+fn PrintersUiJobTime(when i64) String {
+    if when <= 0 return ""
+    const t = glib.LocalTimeAt(when)
+    const now = glib.LocalNow()
+    if t.Year == now.Year && t.Month == now.Month && t.Day == now.Day {
+        return glib.FormatLocalTime(t, "%H:%M")
+    }
+    glib.FormatLocalTime(t, "%x")
+}
+
+// Builds a localized one-line status summary for a print job.
+fn PrintersUiJobSummary(job print.JobInfo, blocked String) String {
+    var parts = texts.NewList()
+    if blocked != "" && !print.JobFinished(job.State) {
+        parts.Append(i18n.Fill1(i18n.Tr("Waiting: %s"), blocked))
+    } else {
+        match job.State {
+            Processing: {
+                if job.PagesTotal > 0 {
+                    const donePages = if job.PagesDone > 1 {
+                        job.PagesDone
+                    } else {
+                        1
+                    }
+                    parts.Append(
+                        i18n.Fill2(
+                            i18n.Tr("Printing page %d of %d"),
+                            format.I32(donePages),
+                            format.I32(job.PagesTotal)
+                        )
+                    )
+                } else {
+                    parts.Append(print.JobStateLabel(job.State))
+                }
+            }
+            _: parts.Append(print.JobStateLabel(job.State))
+        }
+    }
+    match job.State {
+        Aborted: {
+            if job.StateMessage != "" {
+                parts.Append(text.Copy(job.StateMessage))
+            }
+        }
+        Completed: {
+            if job.PagesDone > 0 {
+                parts.Append(
+                    i18n.Fill1(
+                        i18n.TrN("%d page", "%d pages", job.PagesDone),
+                        format.I32(job.PagesDone)
+                    )
+                )
+            }
+        }
+        _: {}
+    }
+    const stamp = if print.JobFinished(job.State) && job.Completed > 0 {
+        job.Completed
+    } else {
+        job.Created
+    }
+    const when = PrintersUiJobTime(stamp)
+    if when != "" {
+        parts.Append($when)
+    }
+    if job.User != "" && job.User != glib.GetUserName() {
+        parts.Append(text.Copy(job.User))
+    }
+    texts.Join(parts, ", ")
+}
+
+// Returns the symbolic icon name representing a job's state.
+fn PrintersUiJobIcon(job print.JobInfo) String {
+    match job.State {
+        Completed: "emblem-ok-symbolic"
+        Aborted: "dialog-error-symbolic"
+        Canceled: "action-unavailable-symbolic"
+        Held: "media-playback-pause-symbolic"
+        Stopped: "dialog-warning-symbolic"
+        _: "document-print-symbolic"
+    }
+}
+
+// Creates a flat circular icon button with tooltip for job actions.
+fn PrintersUiRoundButton(iconName String, tooltip String) sit.Button {
+    const btn = sit.NewButtonFromIconName(iconName)
+    btn.AddCssClass("flat")
+    btn.AddCssClass("circular")
+    btn.SetValign(.Center)
+    btn.SetTooltipText(tooltip)
+    btn
+}
+
+// Configured Printers management page with discovery, queue links and details.
 struct PrintersPage {
     // Underlying SettingsPage container.
     Page SettingsPage
-    // Dynamic list of configured printer queues.
-    PrintersBox sit.Box
+    // Error banner for printer operations.
+    Banner sinty.Banner
+    // Unavailable status page when the print service is unreachable.
+    Unavailable sinty.StatusPage
+    // Empty-state welcome page when no printers are configured.
+    Welcome sinty.WelcomePage
+    // PreferencesGroup listing configured printer queues.
+    PrintersGroup sinty.PreferencesGroup
+    // Header Add Printer button.
+    AddButton sit.Button
+
+    // Displays a backend error in the page banner.
+    fn ShowError(self, err print.PrintError) void {
+        self.Banner.SetTitle(PrintersUiErrorText(err))
+        self.Banner.Root.SetVisible(true)
+    }
+
+    // Refreshes the configured printers list and supply markers.
+    fn Refresh(self) void {
+        printersPageRefresh(self.Page.Root.Pointer())
+    }
 }
 
-// Constructs the PrintersPage wired to Add Printer callback.
-fn NewPrintersPage($onBack fn() void, $onAddPrinter fn() void) PrintersPage {
-    const page = NewSettingsPage(i18n.Tr("Printers"), $onBack)
+fn printersCanAdd(backend print.PrinterBackend) bool {
+    backend.Can(.AddUri) || backend.Can(.AddDiscovered)
+}
 
-    const group = sinty.NewPreferencesGroup(i18n.Tr("Printers"))
-    const box = sit.NewBox(.Vertical, 4)
-    group.AddRow(box)
-    group.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Add Printer"),
-            i18n.Tr("Find nearby printers or enter an address"),
-            "list-add-symbolic",
-            $onAddPrinter
-        ).Row
+fn printersStopRefresh(root *void) void {
+    const id = match u32.From(
+        sinty.ObjectNumber(root, "pp-refresh-id", 0.0)
+    ) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            0
+        }
+    }
+    if id != 0 {
+        discard glib.SourceRemove(id)
+        sinty.SetObjectNumber(root, "pp-refresh-id", 0.0)
+    }
+}
+
+fn printersPageFromRoot(root *void) PrintersPage {
+    const page = SettingsPageFrom(root)
+    PrintersPage {
+        Page = page
+        Banner = sinty.BannerFrom(sinty.ObjectPointer(root, "pp-banner"))
+        Unavailable = sinty.NewStatusPage("printer", "", "")
+        Welcome = sinty.WelcomePageFrom(
+            sinty.ObjectPointer(root, "pp-welcome")
+        )
+        PrintersGroup = sinty.PreferencesGroupFrom(
+            sinty.ObjectPointer(root, "pp-group")
+        )
+        AddButton = sit.ButtonFrom(sinty.ObjectPointer(root, "pp-add"), false)
+    }
+}
+
+fn printersOpenAdd(root *void, address bool) void {
+    const sv = SettingsViewHandle(sinty.ObjectPointer(root, "pp-view"), false)
+    const sub = NewAddPrinterPage(sv, address)
+    sv.OpenSubpage(sub.Page, "add-printer")
+}
+
+fn printersOpenDetail(root *void, name String) void {
+    const sv = SettingsViewHandle(sinty.ObjectPointer(root, "pp-view"), false)
+    const sub = NewPrinterDetailPage(sv, name)
+    sv.OpenSubpage(sub.Page, "printer-detail")
+}
+
+fn printersPageRefresh(root *void) void {
+    if sinty.ObjectText(root, "pp-loading") == "1" return
+    sinty.SetObjectText(root, "pp-loading", "1")
+    const anchor = sit.WidgetFrom(root, false)
+    discard sinty.RunWithResult<
+    Result<col.Vec<print.Printer>, print.PrintError>
+    >(
+        fn() Result<col.Vec<print.Printer>, print.PrintError> {
+            const listing = spawn print.ListPrinters()
+            const printers = $listing.wait() else error {
+                return .Err(error)
+            }
+            var enriched = col.NewVec<print.Printer>()
+            var i = 0
+            while i < printers.Len() {
+                var printer = col.At(printers, i)
+                print.FillMarkers(&printer)
+                PrintersUiMarkReachability(&printer)
+                enriched.Push($printer)
+                i += 1
+            }
+            .Ok(enriched)
+        },
+        fn(outcome Result<col.Vec<print.Printer>, print.PrintError>) void
+        capture($anchor) {
+            const root = anchor.Pointer()
+            sinty.SetObjectText(root, "pp-loading", "")
+            const page = printersPageFromRoot(root)
+            const backend = print.DefaultPrinterBackend()
+            match outcome {
+                Ok(list): {
+                    page.Unavailable.Root.SetVisible(false)
+                    page.Welcome.Root.SetVisible(list.Len() == 0)
+                    page.PrintersGroup.Root.SetVisible(list.Len() > 0)
+                    page.AddButton.SetVisible(
+                        printersCanAdd(backend) && list.Len() > 0
+                    )
+                    var names = texts.NewList()
+                    var i = 0
+                    while i < list.Len() {
+                        names.Append(text.Copy(col.At(list, i).Name))
+                        i += 1
+                    }
+                    const sig = texts.Join(names, "\n")
+                    const prevSig = sinty.ObjectText(root, "pp-order")
+                    if sig != prevSig {
+                        sinty.SetObjectText(root, "pp-order", sig)
+                        page.PrintersGroup.Clear()
+                        var j = 0
+                        while j < list.Len() {
+                            const p = col.At(list, j)
+                            const pName = text.Copy(p.Name)
+                            const row = NewPrinterListRow(p)
+                            sinty.SetObjectPointer(
+                                root,
+                                "pp-row-" + pName,
+                                row.Row.Row.Pointer()
+                            )
+                            sinty.SetObjectPointer(
+                                root,
+                                "pp-card-" + pName,
+                                row.Card.Root.Pointer()
+                            )
+                            page.PrintersGroup.AddRow(row.Row.Row)
+                            row.OnActivated(fn() void capture(root, $pName) {
+                                    printersOpenDetail(root, pName)
+                                })
+                            j += 1
+                        }
+                    } else {
+                        var j = 0
+                        while j < list.Len() {
+                            const p = col.At(list, j)
+                            const rowPtr = sinty.ObjectPointer(
+                                root,
+                                "pp-row-" + p.Name
+                            )
+                            const cardPtr = sinty.ObjectPointer(
+                                root,
+                                "pp-card-" + p.Name
+                            )
+                            if !isNull(rowPtr) && !isNull(cardPtr) {
+                                const row = PrinterListRow {
+                                    Row = sinty.PreferencesRowOf(
+                                        sit.WidgetFrom(rowPtr, false)
+                                    )
+                                    Card = print.PrinterCardFrom(cardPtr)
+                                }
+                                row.Update(p)
+                            }
+                            j += 1
+                        }
+                    }
+                    return
+                }
+                Err(problem): {
+                    sit.WidgetFrom(
+                        sinty.ObjectPointer(root, "pp-unavail"),
+                        false
+                    ).SetVisible(true)
+                    page.Welcome.Root.SetVisible(false)
+                    page.PrintersGroup.Root.SetVisible(false)
+                    page.AddButton.SetVisible(false)
+                    discard problem
+                }
+            }
+        }
     )
-    page.AddGroup(group)
+}
 
-    PrintersPage { Page = page PrintersBox = box }
+// Constructs the PrintersPage wired to SettingsView.
+fn NewPrintersPage(settingsView SettingsView) PrintersPage {
+    const viewRef = settingsView.Handle()
+    var page = NewSettingsPage(i18n.Tr("Printers"), fn() void capture(viewRef) {
+        SettingsViewHandle(viewRef, false).GoHome()
+    })
+    const root = page.Root.Pointer()
+    const backend = print.DefaultPrinterBackend()
+
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(true)
+    page.Header.Append(spacer)
+
+    const addBtn = sit.NewButton()
+    const addBox = sit.NewBox(.Horizontal, 6)
+    addBox.Append(sit.NewImageFromIconName("list-add-symbolic"))
+    addBox.Append(sit.NewLabel(i18n.Tr("Add Printer...")))
+    addBtn.SetChild(addBox)
+    addBtn.SetValign(.Center)
+    addBtn.SetTooltipText(
+        i18n.Tr("Add a printer from your network or by its address")
+    )
+    addBtn.SetVisible(printersCanAdd(backend))
+    discard addBtn.ConnectClicked(fn() void capture(root) {
+        printersOpenAdd(root, false)
+    })
+    page.Header.Append(addBtn)
+
+    const banner = sinty.NewBanner("", .Error)
+    banner.SetIconName("dialog-warning-symbolic")
+    banner.Root.SetMarginTop(12)
+    banner.Root.SetVisible(false)
+    page.AddWidget(banner.Root)
+
+    const unavailable = sinty.NewStatusPage(
+        "printer",
+        i18n.Tr("Print Service Unavailable"),
+        ""
+    )
+    unavailable.Root.SetVisible(false)
+    const retry = sit.NewButtonWithLabel(i18n.Tr("Try Again"))
+    retry.AddCssClass("pill")
+    retry.SetHalign(.Center)
+    discard retry.ConnectClicked(fn() void capture(root) {
+        printersPageRefresh(root)
+    })
+    unavailable.Root.Append(retry)
+    page.AddWidget(unavailable.Root)
+
+    const welcome = sinty.NewWelcomePage(
+        "dev.sinty.Printers",
+        i18n.Tr("No Printers Yet"),
+        i18n.Tr(
+            "Add a printer to print from every app. Modern printers work " +
+            "without installing drivers."
+        )
+    )
+    welcome.SetSection(true)
+    welcome.SetEmbedded(true)
+    welcome.SetCompact(true)
+    welcome.SetState(true)
+    if backend.Can(.AddDiscovered) {
+        welcome.AddAction(
+            "printer-network",
+            i18n.Tr("Add a Nearby Printer"),
+            i18n.Tr("Printers on your network or connected by cable"),
+            fn() void capture(root) {
+                printersOpenAdd(root, false)
+            }
+        )
+    }
+    if backend.Can(.AddUri) {
+        welcome.AddAction(
+            "printer",
+            i18n.Tr("Add by Address"),
+            i18n.Tr("Enter the address or host name of a network printer"),
+            fn() void capture(root) {
+                printersOpenAdd(root, true)
+            }
+        )
+    }
+    welcome.Root.SetVisible(false)
+    page.AddWidget(welcome.Root)
+
+    const printersGroup = sinty.NewPreferencesGroup(i18n.Tr("Your Printers"))
+    printersGroup.SetDescription(
+        i18n.Tr(
+            "Select a printer to see its supplies, waiting documents and " +
+            "options."
+        )
+    )
+    printersGroup.Root.SetVisible(false)
+    page.AddGroup(printersGroup)
+
+    if printersCanAdd(backend) {
+        page.AddSearchEntry(
+            "printers",
+            i18n.Tr("Add Printer"),
+            i18n.Tr("Printer, scanner, IPP, AirPrint, network printer"),
+            "add-printer"
+        )
+    }
+    page.AddSearchEntry(
+        "printers",
+        i18n.Tr("Printer Supplies and Queues"),
+        i18n.Tr("Ink, toner, paper, documents waiting, cancel printing"),
+        ""
+    )
+
+    sinty.SetObjectPointer(root, "pp-view", viewRef)
+    sinty.SetObjectPointer(root, "pp-banner", banner.Root.Pointer())
+    sinty.SetObjectPointer(root, "pp-unavail", unavailable.Root.Pointer())
+    sinty.SetObjectPointer(root, "pp-welcome", welcome.Root.Pointer())
+    sinty.SetObjectPointer(root, "pp-group", printersGroup.Root.Pointer())
+    sinty.SetObjectPointer(root, "pp-add", addBtn.Pointer())
+
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        printersPageRefresh(root)
+        const prev = match u32.From(
+            sinty.ObjectNumber(root, "pp-refresh-id", 0.0)
+        ) {
+            Ok(v): v
+            Err(err): {
+                discard err
+                0
+            }
+        }
+        if prev == 0 {
+            const id = glib.TimeoutAddSecondsFull(
+                0,
+                3,
+                fn() bool capture(root) {
+                    printersPageRefresh(root)
+                    true
+                })
+            sinty.SetObjectNumber(root, "pp-refresh-id", f64.From(id))
+        }
+    })
+    discard page.Root.ConnectUnmap(fn() void capture(root) {
+        printersStopRefresh(root)
+    })
+    const changed = backend.ConnectPrintersChanged(fn() void capture(root) {
+        printersPageRefresh(root)
+    })
+    discard gobject.ConnectBare(root, "destroy", fn() void
+        capture(root, changed) {
+            print.DefaultPrinterBackend().DisconnectPrintersChanged(changed)
+            printersStopRefresh(root)
+        }
+    )
+
+    PrintersPage {
+        Page = page
+        Banner = banner
+        Unavailable = unavailable
+        Welcome = welcome
+        PrintersGroup = printersGroup
+        AddButton = addBtn
+    }
 }

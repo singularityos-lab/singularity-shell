@@ -1,0 +1,415 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+fn desktopPanelLayoutCode() u64 { 112 }
+fn desktopPanelMoveCode() u64 { 113 }
+fn desktopCalendarCode() u64 { 114 }
+fn desktopWallpaperPageCode() u64 { 115 }
+
+fn styleDesktopWindow(window sit.Window, kind String) void {
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass(kind)
+}
+
+fn panelItems() [9]String {
+    ["overview", "workspaces", "tiling-position", "app-title",
+        "global-menu", "system", "notifications", "clock", "wallpaper"]
+}
+
+fn panelLayoutKey(section BarSection) String {
+    match section {
+        Left: "panel-layout-left"
+        Center: "panel-layout-center"
+        Right: "panel-layout-right"
+    }
+}
+
+fn readDesktopPanelLayout(settings gio.Settings) BarLayout {
+    var allowed = texts.NewList()
+    for item in panelItems() {
+        if item == "wallpaper" &&
+            !settings.GetBoolean("show-wallpaper-controls") { continue }
+        allowed.Append(text.Copy(item))
+    }
+    const left = GuardedSettingsValue(settings, panelLayoutKey(.Left), "as")
+    const center = GuardedSettingsValue(settings, panelLayoutKey(.Center), "as")
+    const right = GuardedSettingsValue(settings, panelLayoutKey(.Right), "as")
+    NewBarLayout(allowed,
+        texts.Split("overview workspaces app-title global-menu", 32),
+        texts.Split("tiling-position", 32),
+        texts.Split("system notifications clock wallpaper", 32),
+        left.Strings(), center.Strings(), right.Strings())
+}
+
+extern c fn delayPanelSettings(settings *void) void as g_settings_delay
+extern c fn applyPanelSettings(settings *void) void as g_settings_apply
+
+fn saveDesktopPanelLayout(layout BarLayout) void {
+    const settings = gio.NewSettings(desktopIdentifier())
+    const sections [3]BarSection = [.Left, .Center, .Right]
+    // SAFETY: this live settings handle is private to the transaction.
+    unsafe { delayPanelSettings(settings.Pointer()) }
+    for section in sections {
+        const key = panelLayoutKey(section)
+        if !gio.SettingsHasKey(settings, key) continue
+        const data = sinty.VariantStrings(layout.Items(section))
+        discard gio.SetSettingsValue(settings, key, data.Pointer())
+    }
+    // SAFETY: the live settings handle applies the three staged sections.
+    unsafe { applyPanelSettings(settings.Pointer()) }
+}
+
+fn retainPanelMonitor(
+    monitor Option<display.Monitor>
+) Option<display.Monitor> {
+    match monitor {
+        Some(output): .Some(display.MonitorFrom(output.Pointer(), false))
+        None: .None
+    }
+}
+
+fn panelFocusOnMonitor(monitor Option<display.Monitor>, windows AppWindows)
+String {
+    const focused = windows.Focused()
+    match monitor {
+        Some(output): {
+            if windows.Connector(focused) != output.GetConnector() return ""
+        }
+        None: {}
+    }
+    focused
+}
+
+struct desktopPanel {
+    Window sit.Window
+    title sit.Label
+    clock sit.Label
+    workspaces sit.Button
+    Menu sit.PopoverMenuBar
+    Privacy sit.Button
+    BluetoothIndicator sit.Box
+    BluetoothIcon sit.Image
+    sections [3]sit.Box
+    pluginSections [4]sit.Box
+    items [9]sit.Widget
+    layout BarLayout
+    monitor Option<display.Monitor>
+
+    fn Refresh(self, windows AppWindows) void {
+        self.RefreshBluetooth()
+        const key = panelFocusOnMonitor(self.monitor, windows)
+        const connector = dockMonitorName(self.monitor)
+        self.title.SetText(windows.Title(key))
+        self.clock.SetText(glib.FormatLocalTime(glib.LocalNow(), "%a %H:%M"))
+        const list = windows.Workspaces()
+        var at = 0
+        while at < list.Len() {
+            const id = list.At(at)
+            at += 1
+            if !windows.WorkspaceActive(id) continue
+            const output = windows.WorkspaceConnector(id)
+            if connector != "" && output != "" && connector != output continue
+            self.workspaces.SetLabel(windows.WorkspaceName(id))
+            break
+        }
+        self.Window.SetVisible(!windows.Fullscreen(key))
+    }
+
+    fn RefreshBluetooth(self) void {
+        const device = match desktopBluetoothConnectedDevice() {
+            Some(found): found
+            None: {
+                self.BluetoothIndicator.SetVisible(false)
+                return
+            }
+        }
+        self.BluetoothIcon.SetFromIconName(desktopBluetoothIcon(device.At(1).Text()))
+        self.BluetoothIndicator.SetTooltipText(device.At(0).Text())
+        self.BluetoothIndicator.SetVisible(true)
+        const application = desktopApplicationPointer()
+        if isNull(application) return
+        const calls = sinty.ObjectPointer(application, "desktop-calls")
+        if !isNull(calls) && sinty.ObjectHas(calls, "voice-active") {
+            self.BluetoothIndicator.AddCssClass("calling")
+        } else { self.BluetoothIndicator.RemoveCssClass("calling") }
+    }
+
+    fn Arrange(&self, settings gio.Settings, emitter sinty.Emitter) void {
+        self.layout = readDesktopPanelLayout(settings)
+        for widget in self.items {
+            match widget.GetParent() {
+                Some(parent): sit.BoxFrom(parent.Pointer(), false).Remove(widget)
+                None: {}
+            }
+        }
+        for area in self.sections { clearRecentsBox(area) }
+        const form = sinty.FormFactorAt(self.monitor)
+        const desktop = sinty.FormFactorKindEquals(form, .Desktop)
+        const phone = sinty.FormFactorKindEquals(form, .Phone)
+        const editing = settings.GetBoolean("bar-layout-edit-mode") && !phone
+        const indexes [3]BarSection = [.Left, .Center, .Right]
+        var section usize = 0
+        while section < 3 {
+            self.Section(section, indexes[section], desktop, phone, editing, emitter)
+            if section == 2 { self.sections[section].Prepend(self.pluginSections[section]) }
+            else { self.sections[section].Append(self.pluginSections[section]) }
+            section += 1
+        }
+    }
+
+    fn Section(self, index usize, section BarSection, desktop bool, phone bool,
+        editing bool, emitter sinty.Emitter) void {
+        const area = sit.BoxFrom(self.sections[index].Pointer(), false)
+        var order = self.layout.Items(section)
+        if phone {
+            order = texts.NewList()
+            if index == 0 { order.Append("clock") }
+            if index == 2 { order = texts.Split("notifications system", 32) }
+        }
+        if editing { area.AddCssClass("bar-layout-edit-section") }
+        else { area.RemoveCssClass("bar-layout-edit-section") }
+        var position = 0
+        while position < order.Len() {
+            const id = order.At(position)
+            position += 1
+            if !desktop && (id == "global-menu" || id == "workspaces" ||
+                id == "tiling-position") {
+                continue
+            }
+            const ids = panelItems()
+            var at usize = 0
+            while at < len(ids) {
+                if ids[at] == id { break }
+                at += 1
+            }
+            if at >= len(ids) continue
+            if editing {
+                const group = sit.NewBox(.Horizontal, 3)
+                const move = sit.NewButtonFromIconName("list-drag-handle-symbolic")
+                move.SetTooltipText(i18n.Tr("Move panel item"))
+                move.SetHasFrame(false)
+                discard sinty.AttachDragSource(move, "shell-panel-item", id,
+                    "panel-layout-dragged")
+                group.Append(move)
+                group.Append(self.items[at])
+                area.Append(group)
+            } else {
+                area.Append(self.items[at])
+            }
+        }
+        if editing && order.Len() == 0 {
+            const hint = sit.NewLabel(i18n.Tr("Move items here"))
+            hint.AddCssClass("dim-label")
+            area.Append(hint)
+        }
+    }
+
+    fn Move(
+        &self, value String, settings gio.Settings, emitter sinty.Emitter
+    ) void {
+        if !settings.GetBoolean("bar-layout-edit-mode") return
+        const args = match sinty.ParseVariant("(sii)", value) {
+            Some(found): found
+            None: { return }
+        }
+        const target = args.At(1).Int32()
+        const sections [3]BarSection = [.Left, .Center, .Right]
+        if target < 0 || target >= 3 return
+        const destination = usize.From(target) else { return }
+        if self.layout.Move(args.At(0).Text(), sections[destination],
+            args.At(2).Int32()) {
+            saveDesktopPanelLayout(self.layout)
+            self.Arrange(settings, emitter)
+        }
+    }
+}
+
+fn panelIconButton(icon String, title String, code u64, emitter sinty.Emitter)
+sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.SetTooltipText(i18n.Tr(title))
+    button.SetHasFrame(false)
+    button.AddCssClass("system-pill-button")
+    discard button.ConnectClicked(emitter.Handler(code))
+    button
+}
+
+fn panelDropColumn(area sit.Box, index i32, emitter sinty.Emitter) void {
+    const pointer = area.Pointer()
+    discard sinty.AttachDropTarget(area, "shell-panel-item",
+        fn(x f64, y f64) void { discard x discard y },
+        fn() void {},
+        fn(item String, x f64, y f64) bool capture(emitter, pointer, index) {
+            discard y
+            const column = sit.BoxFrom(pointer, false)
+            if !column.HasCssClass("bar-layout-edit-section") return false
+            var child = column.GetFirstChild()
+            var left = 0.0
+            var position = 0
+            while true {
+                match child {
+                    Some(widget): {
+                        const width = f64.From(widget.GetAllocatedWidth())
+                        if x < left + width / 2.0 { break }
+                        left += width + 6.0
+                        position += 1
+                        child = widget.GetNextSibling()
+                    }
+                    None: { break }
+                }
+            }
+            const args = sinty.VariantTuple3(sinty.VariantText(item),
+                sinty.VariantInt32(index), sinty.VariantInt32(position))
+            desktopTextEvent(emitter, desktopPanelMoveCode(), args.Print())
+            true
+        })
+}
+
+fn buildDesktopPanel(app sit.Application, settings gio.Settings, nearby NearbyBridge,
+    emitter sinty.Emitter, monitor Option<display.Monitor>) desktopPanel {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-panel")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerAutoExclusiveZoneEnable(window)
+    styleDesktopWindow(window, "panel-window")
+    match monitor {
+        Some(output): sit.LayerSetMonitor(window, output)
+        None: {}
+    }
+    sinty.FormFactorApplyCssClass(window, monitor)
+    const row = sit.NewCenterBox()
+    row.AddCssClass("panel")
+    row.SetSizeRequest(-1, 32)
+    const left = sit.NewBox(.Horizontal, 6)
+    const center = sit.NewBox(.Horizontal, 6)
+    const right = sit.NewBox(.Horizontal, 6)
+    row.SetStartWidget(left)
+    row.SetCenterWidget(center)
+    row.SetEndWidget(right)
+    panelDropColumn(left, 0, emitter)
+    panelDropColumn(center, 1, emitter)
+    panelDropColumn(right, 2, emitter)
+
+    const title = sit.NewLabel("")
+    title.AddCssClass("app-title")
+    title.SetMaxWidthChars(42)
+    const clock = sit.NewLabel("")
+    const clockItems = sit.NewBox(.Horizontal, 4)
+    const suffix = sit.NewBox(.Horizontal, 4)
+    const calendar = sit.NewButton()
+    calendar.SetHasFrame(false)
+    calendar.SetChild(clock)
+    discard calendar.ConnectClicked(
+        panelSidebarHandler(window, desktopCalendarCode(), emitter)
+    )
+    clockItems.Append(calendar)
+    clockItems.Append(suffix)
+    const control = sit.NewButtonFromIconName("preferences-system-symbolic")
+    control.SetHasFrame(false)
+    control.AddCssClass("system-pill-button")
+    control.SetTooltipText(i18n.Tr("Control Center"))
+    discard control.ConnectClicked(
+        panelSidebarHandler(window, openSidebarCode(), emitter)
+    )
+    const system = sit.NewBox(.Horizontal, 2)
+    const privacy = panelIconButton("security-high-symbolic", "Device usage",
+        desktopPrivacyOpenCode(), emitter)
+    privacy.SetVisible(false)
+    system.Append(buildNearbyIndicator(nearby))
+    system.Append(privacy)
+    const bluetoothIcon = sit.NewImageFromIconName("bluetooth-active-symbolic")
+    bluetoothIcon.SetPixelSize(16)
+    const bluetooth = sit.NewBox(.Horizontal, 0)
+    bluetooth.AddCssClass("bt-indicator")
+    bluetooth.Append(bluetoothIcon)
+    bluetooth.SetVisible(false)
+    system.Append(bluetooth)
+    system.Append(control)
+    const launch = panelIconButton("view-app-grid-symbolic", "Applications",
+        desktopLauncherCode(), emitter)
+    const workspaces = sit.NewButtonWithLabel(i18n.Tr("Workspaces"))
+    workspaces.SetHasFrame(false)
+    discard workspaces.ConnectClicked(emitter.Handler(desktopOverviewCode()))
+    const tiling = panelIconButton("view-grid-symbolic", "Window layout",
+        desktopOverviewCode(), emitter)
+    const menu = sit.NewPopoverMenuBarFromModel(gio.NewMenu())
+    menu.SetVisible(false)
+    const native = buildDesktopSystemMenu(emitter)
+    const both = sit.NewBox(.Horizontal, 2)
+    both.Append(native)
+    both.Append(menu)
+    const notifications = sit.NewButtonFromIconName(
+        "preferences-system-notifications-symbolic"
+    )
+    notifications.SetHasFrame(false)
+    notifications.AddCssClass("system-pill-button")
+    notifications.SetTooltipText(i18n.Tr("Notifications"))
+    discard notifications.ConnectClicked(
+        panelSidebarHandler(window, openNotificationsCode(), emitter)
+    )
+    const wallpaper = panelIconButton("preferences-desktop-wallpaper-symbolic",
+        "Background", desktopWallpaperPageCode(), emitter)
+    window.SetChild(row)
+    wireSidebarPull(window, window, 10.0)
+    var panel = desktopPanel {
+        Window = window
+        title = sit.LabelFrom(title.Pointer(), false)
+        clock = clock
+        workspaces = sit.ButtonFrom(workspaces.Pointer(), false)
+        Menu = menu Privacy = privacy sections = [left, center, right]
+        BluetoothIndicator = bluetooth BluetoothIcon = bluetoothIcon
+        pluginSections = [sit.NewBox(.Horizontal, 6), sit.NewBox(.Horizontal, 6),
+            sit.NewBox(.Horizontal, 6), suffix]
+        items = [sit.WidgetFrom(launch.Pointer(), false),
+            sit.WidgetFrom(workspaces.Pointer(), false),
+            sit.WidgetFrom(tiling.Pointer(), false),
+            sit.WidgetFrom(title.Pointer(), false),
+            sit.WidgetFrom(both.Pointer(), false),
+            sit.WidgetFrom(system.Pointer(), false),
+            sit.WidgetFrom(notifications.Pointer(), false),
+            sit.WidgetFrom(clockItems.Pointer(), false),
+            sit.WidgetFrom(wallpaper.Pointer(), false)]
+        layout = readDesktopPanelLayout(settings) monitor = retainPanelMonitor(monitor)
+    }
+    panel.Arrange(settings, emitter)
+    panel
+}
+
+fn watchDesktopPanelSettings(settings gio.Settings, emitter sinty.Emitter) void {
+    for key in ["panel-layout-left", "panel-layout-center", "panel-layout-right",
+        "bar-layout-edit-mode", "show-wallpaper-controls", "form-factor"] {
+        discard gobject.ConnectNotice(settings.Pointer(), "changed::" + key,
+            emitter.Handler(desktopPanelLayoutCode()))
+    }
+    discard sinty.FormFactorDefault().OnChanged(
+        fn(previous sinty.FormFactorKind) void capture(emitter) {
+            discard previous
+            emitter.Emit(desktopPanelLayoutCode())
+        })
+}
+
+methods desktopPanel {
+    fn UseMonitor(&self, target Option<display.Monitor>) void {
+        match target {
+            Some(output): sit.LayerSetMonitor(self.Window, output)
+            None: {}
+        }
+        self.monitor = retainPanelMonitor(target)
+        sinty.FormFactorApplyCssClass(self.Window, target)
+    }
+}

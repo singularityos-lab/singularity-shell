@@ -1,0 +1,407 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+
+fn desktopPulseBeginCode() u64 { 163 }
+fn desktopPulseMotionCode() u64 { 164 }
+fn desktopPulseEndCode() u64 { 165 }
+fn desktopPulseReloadCode() u64 { 166 }
+fn desktopPulseConfigureCode() u64 { 167 }
+
+extern c fn pulseInitialize(
+    begin extern c fn(u32, *void) void,
+    motion extern c fn(f64, f64, *void) void,
+    end extern c fn(u32, *void) void, state *void
+) i32 as singularity_pulse_stroke_init
+
+extern c fn pulseConfigure(active i32, trigger u32, sources u32) void
+as singularity_pulse_stroke_configure
+
+extern c fn pulseTrigger(settings *void, key *const u8) i32 as g_settings_get_enum
+
+export c var pulseStateAddress usize as shell_pulse_state_address = 0
+
+fn pulseAlive(state *void) bool {
+    // SAFETY: this is called only by the Wayland event loop.
+    unsafe { return pulseStateAddress != 0 && pointerAddress(state) == pulseStateAddress }
+}
+
+extern c fn pulseInputBegin(source u32, state *void) void as shell_pulse_begin {
+    discard source
+    if pulseAlive(state) { sinty.EmitObjectEvent(state, "pulse-begin") }
+}
+
+extern c fn pulseInputMotion(x f64, y f64, state *void) void as shell_pulse_motion {
+    if !pulseAlive(state) return
+    const data = sinty.VariantTuple2(sinty.VariantDouble(x), sinty.VariantDouble(y))
+    sinty.EmitObjectText(state, "pulse-motion", data.Print())
+}
+
+extern c fn pulseInputEnd(reason u32, state *void) void as shell_pulse_end {
+    if pulseAlive(state) { sinty.EmitObjectText(state, "pulse-end", format.U32(reason)) }
+}
+
+struct PulseAxis {
+    anchor f64
+    extreme f64
+    direction i32
+    reversals [4]i64
+
+    fn Observe(&self, value f64, now i64) bool {
+        if self.direction == 0 {
+            if numeric.Abs(value - self.anchor) < 22.0 return false
+            self.direction = -1
+            if value > self.anchor { self.direction = 1 }
+            self.extreme = value
+            return false
+        }
+        const further = (self.direction > 0 && value > self.extreme) ||
+            (self.direction < 0 && value < self.extreme)
+        if further {
+            self.extreme = value
+            return false
+        }
+        if numeric.Abs(self.extreme - value) < 22.0 ||
+            numeric.Abs(self.extreme - self.anchor) < 22.0 { return false }
+        self.anchor = self.extreme
+        self.extreme = value
+        self.direction = -self.direction
+        self.reversals = [self.reversals[1], self.reversals[2], self.reversals[3], now]
+        self.reversals[0] > 0 && now - self.reversals[0] <= 900
+    }
+}
+
+fn newPulseAxis() PulseAxis {
+    PulseAxis { anchor = 0.0 extreme = 0.0 direction = 0 reversals = [0, 0, 0, 0] }
+}
+
+fn pulseTrace(points col.Vec<PulsePoint>) String {
+    var path = sinty.NewVariantBuilder("a(dd)")
+    var index = 0
+    while index < points.Len() {
+        const point = col.At(points, index)
+        index += 1
+        path.Add(sinty.VariantTuple2(sinty.VariantDouble(point.x),
+                sinty.VariantDouble(point.y)))
+    }
+    path.End().Print()
+}
+
+fn drawPulseTrail(state gio.Cancellable, canvas sinty.Canvas,
+    width i32, height i32) void {
+    const trace = sinty.ObjectText(state.Pointer(), "stroke-display")
+    const points = match sinty.ParseVariant("a(dd)", trace) {
+        Some(found): found
+        None: { return }
+    }
+    if points.Len() < 2 return
+    const initial = points.At(0)
+    var left = initial.At(0).Double()
+    var right = left
+    var top = initial.At(1).Double()
+    var bottom = top
+    var index = 1
+    while index < points.Len() {
+        const point = points.At(index)
+        index += 1
+        const x = point.At(0).Double()
+        const y = point.At(1).Double()
+        left = numeric.Min(left, x)
+        right = numeric.Max(right, x)
+        top = numeric.Min(top, y)
+        bottom = numeric.Max(bottom, y)
+    }
+    const across = f64.From(width)
+    const down = f64.From(height)
+    const scale = numeric.Min((across - 34.0) / numeric.Max(1.0, right - left),
+        (down - 34.0) / numeric.Max(1.0, bottom - top))
+    if scale <= 0.0 return
+    const x0 = (across - (right + left) * scale) / 2.0
+    const y0 = (down - (bottom + top) * scale) / 2.0
+    canvas.MoveTo(initial.At(0).Double() * scale + x0,
+        initial.At(1).Double() * scale + y0)
+    index = 1
+    while index < points.Len() {
+        const point = points.At(index)
+        index += 1
+        canvas.LineTo(point.At(0).Double() * scale + x0,
+            point.At(1).Double() * scale + y0)
+    }
+    canvas.SetColor(0.25, 0.66, 0.98, 1.0)
+    canvas.SetLineWidth(4.0)
+    canvas.RoundJoins()
+    canvas.Stroke()
+}
+
+fn activateShellProfile(id String, source String) void {
+    const profiles = sinty.ProfilesClientDefault()
+    if !profiles.Available() || id == "" return
+    if profiles.ActiveProfile() == id {
+        profiles.Deactivate(fn(failure String) void {
+            if failure != "" { warning(failure) }
+        })
+        return
+    }
+    profiles.Activate(id, source, fn(failure String) void {
+        if failure != "" { warning(failure) }
+    })
+}
+
+struct PulseControl {
+    state gio.Cancellable
+
+    fn Pointer(self) *void { self.state.Pointer() }
+
+    fn Record(self, active bool) void {
+        const owner = self.Pointer()
+        if active { sinty.SetObjectText(owner, "pulse-recording", "1") }
+        else { sinty.ForgetObjectData(owner, "pulse-recording") }
+        sinty.EmitObjectEvent(owner, "pulse-configure")
+    }
+
+    fn OnRecorded(self, $recorded fn(String) void) void {
+        sinty.OnObjectText(self.Pointer(), "pulse-recorded", $recorded)
+    }
+
+    fn SaveGesture(self, name String, kind String, target String, label String,
+        input String) bool {
+        discard self
+        if name == "" || target == "" return false
+        if kind != "app" && kind != "shortcut" && kind != "mode" return false
+        const raw = match sinty.ParseVariant("a(dd)", input) {
+            Some(found): found
+            None: { return false }
+        }
+        if raw.Len() > 4096 return false
+        var points = col.NewVec<PulsePoint>()
+        var index = 0
+        while index < raw.Len() {
+            const point = raw.At(index)
+            index += 1
+            points.Push(PulsePoint { x = point.At(0).Double() y = point.At(1).Double() })
+        }
+        const sample = match pulseNormalize(points) {
+            Some(optionValue): optionValue
+            None: { return false }
+        }
+        const file = pulseGestureFile()
+        var all = readPulseGestures(file)
+        var samples = col.NewVec<PulseSample>()
+        samples.Push(sample)
+        all.Push(PulseGesture { id = glib.UuidStringRandom() name = text.Copy(name)
+            kind = text.Copy(kind) target = text.Copy(target) label = text.Copy(label)
+            samples = samples })
+        savePulseGestures(file, all)
+    }
+}
+
+fn PulseControlFrom(pointer *void) PulseControl {
+    PulseControl { state = gio.CancellableFrom(pointer, false) }
+}
+
+struct DesktopPulse {
+    control PulseControl
+    trail sit.Widget
+    overlay PulseOverlay
+    gestures col.Vec<PulseGesture>
+    points col.Vec<PulsePoint>
+    settings Option<gio.Settings>
+    supported bool
+    active bool
+    cancelled bool
+    across PulseAxis
+    down PulseAxis
+    x f64
+    y f64
+    lastMatch i64
+    watches [3]u64
+
+    fn Reload(&self) void { self.gestures = readPulseGestures(pulseGestureFile()) }
+
+    fn recording(self) bool {
+        sinty.ObjectHas(self.control.Pointer(), "pulse-recording")
+    }
+
+    fn Configure(self) void {
+        if !self.supported return
+        const settings = self.settings else { return }
+        const record = self.recording()
+        var enabled = 0
+        if record || settings.GetBoolean("enabled") { enabled = 1 }
+        const key = glib.NewCText("trigger")
+        var sources u32 = 1
+        if notificationSettingBool(settings, "mouse", true) { sources = 3 }
+        // SAFETY: this is an installed desktop settings schema on the Wayland thread.
+        unsafe {
+            const selected = pulseTrigger(settings.Pointer(), key.Pointer())
+            const trigger = u32.From(selected) else { return }
+            pulseConfigure(enabled, trigger, sources)
+        }
+    }
+
+    fn Begin(&self) void {
+        self.active = true
+        self.cancelled = false
+        self.across = newPulseAxis()
+        self.down = newPulseAxis()
+        self.x = 0.0 self.y = 0.0 self.lastMatch = 0
+        self.points.Clear()
+        self.points.Push(PulsePoint { x = 0.0 y = 0.0 })
+        const state = self.control.Pointer()
+        sinty.ForgetObjectData(state, "stroke-display")
+        self.overlay.Begin(self.recording(), false, "", fn() void {})
+    }
+
+    fn Recognize(self) Option<PulseGesture> {
+        var tolerance = 0.5
+        match self.settings {
+            Some(prefs): {
+                if gio.SettingsHasKey(prefs, "tolerance") {
+                    tolerance = prefs.GetDouble("tolerance")
+                }
+            }
+            None: {}
+        }
+        recognizePulse(self.points, self.gestures, tolerance)
+    }
+
+    fn Move(&self, data String) void {
+        if !self.active || self.points.Len() >= 4096 return
+        const next = match sinty.ParseVariant("(dd)", data) {
+            Some(found): found
+            None: { return }
+        }
+        self.x += next.At(0).Double()
+        self.y += next.At(1).Double()
+        self.points.Push(PulsePoint { x = self.x y = self.y })
+        if self.recording() return
+        const now = glib.GetMonotonicTime() / 1000
+        const across = self.across.Observe(self.x, now)
+        const down = self.down.Observe(self.y, now)
+        if across || down { self.cancelled = true }
+        if now - self.lastMatch < 20 return
+        self.lastMatch = now
+        var title = ""
+        if !self.cancelled {
+            match self.Recognize() {
+                Some(gesture): { title = gesture.Title() }
+                None: {}
+            }
+        }
+        sinty.SetObjectText(self.control.Pointer(), "stroke-display", pulseTrace(self.points))
+        sit.QueueDraw(self.trail.Pointer())
+        self.overlay.Refresh(false, self.cancelled, title)
+    }
+
+    fn End(&self, halted bool, catalog DesktopAppCatalog, emitter sinty.Emitter) void {
+        if !self.active return
+        self.active = false
+        if self.recording() {
+            if !halted { sinty.EmitObjectText(self.control.Pointer(), "pulse-recorded",
+                    pulseTrace(self.points)) }
+            return
+        }
+        const cancelled = self.cancelled || halted
+        var recognized = false
+        if !cancelled {
+            match self.Recognize() {
+                Some(gesture): {
+                    recognized = true
+                    match Option.Some((gesture.kind) + "") {
+                        Some("app"): { discard launchDesktopId(catalog, gesture.target, "") }
+                        Some("shortcut"): desktopTextEvent(emitter, desktopShortcutCode(), gesture.target)
+                        Some("mode"): activateShellProfile(gesture.target, "shortcut")
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        const state = self.control.state
+        self.overlay.End(false, recognized, cancelled, fn(delay i32) void {
+            discard delay
+        }, fn() void capture(state) {
+                sinty.ForgetObjectData(state.Pointer(), "stroke-display")
+            })
+    }
+
+    fn Stop(&self) void {
+        if self.supported {
+            // SAFETY: no callbacks can reach the released carrier after this.
+            unsafe {
+                pulseConfigure(0, 0, 0)
+                pulseStateAddress = 0
+            }
+        }
+        match self.settings {
+            Some(prefs): {
+                for id in self.watches {
+                    if id != 0 { gobject.Disconnect(prefs.Pointer(), id) }
+                }
+            }
+            None: {}
+        }
+        sinty.ForgetWatch(self.control.Pointer(), "pulse-store")
+        self.overlay.CancelHide()
+        if self.overlay.cardTick != 0 { discard glib.SourceRemove(self.overlay.cardTick) }
+        self.overlay.Window.Destroy()
+    }
+}
+
+fn StartDesktopPulse(app sit.Application, emitter sinty.Emitter) DesktopPulse {
+    const state = gio.NewCancellable()
+    const owner = state.Pointer()
+    const trail = sinty.NewDrawingArea(fn(canvas sinty.Canvas, width i32, height i32) void
+        capture(state) { drawPulseTrail(state, canvas, width, height) })
+    const schema = "dev.sinty.desktop.pulse"
+    var settings Option<gio.Settings> = .None
+    var watches [3]u64 = [0, 0, 0]
+    if gio.SchemaHasKey(schema, "enabled") {
+        const prefs = gio.NewSettings(schema)
+        const keys = ["enabled", "trigger", "mouse"]
+        var index = 0
+        while index < 3 {
+            watches[index] = gobject.ConnectNotice(prefs.Pointer(),
+                "changed::" + keys[index], emitter.Handler(desktopPulseConfigureCode()))
+            index += 1
+        }
+        settings = .Some(prefs)
+    }
+    sinty.OnObjectEvent(owner, "pulse-configure", emitter.Handler(desktopPulseConfigureCode()))
+    sinty.OnObjectEvent(owner, "pulse-begin", emitter.Handler(desktopPulseBeginCode()))
+    sinty.OnObjectText(owner, "pulse-motion", fn(value String) void capture(emitter) {
+        desktopTextEvent(emitter, desktopPulseMotionCode(), value)
+    })
+    sinty.OnObjectText(owner, "pulse-end", fn(value String) void capture(emitter) {
+        desktopTextEvent(emitter, desktopPulseEndCode(), value)
+    })
+    discard sinty.WatchPathOn(owner, "pulse-store", pulseGestureFile(), false,
+        fn(name String, other String, change sinty.FileEvent) void capture(emitter) {
+            discard name
+            discard other
+            discard change
+            emitter.Emit(desktopPulseReloadCode())
+        })
+    var supported = false
+    // SAFETY: runDesktop keeps the carrier until DesktopPulse.Stop.
+    unsafe {
+        pulseStateAddress = pointerAddress(owner)
+        supported = pulseInitialize(pulseInputBegin, pulseInputMotion, pulseInputEnd, owner) != 0
+    }
+    const pulse = DesktopPulse { control = PulseControl { state = state }
+        trail = trail overlay = NewPulseOverlay(app, trail)
+        gestures = readPulseGestures(pulseGestureFile()) points = col.NewVec<PulsePoint>()
+        settings = settings supported = supported active = false cancelled = false
+        across = newPulseAxis() down = newPulseAxis()
+        x = 0.0 y = 0.0 lastMatch = 0 watches = watches }
+    pulse.Configure()
+    pulse
+}

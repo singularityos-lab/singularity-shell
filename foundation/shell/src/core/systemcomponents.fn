@@ -1,0 +1,292 @@
+package shell
+
+import sinty.collections as col
+import sinty.system as system
+import sit.glib
+import std.bytes
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+extern c fn listShellWaylandGlobals() *u8 as singularity_wayland_list_globals
+
+struct ShellCapability implements col.Cloner<ShellCapability> {
+    Label String
+    Available bool
+    Required bool
+
+    fn Clone(self) ShellCapability {
+        ShellCapability { Label = text.Copy(self.Label) Available = self.Available
+            Required = self.Required }
+    }
+}
+
+struct ShellSystemComponent implements col.Cloner<ShellSystemComponent> {
+    Name String
+    Version String
+    License String
+    Capabilities col.Vec<ShellCapability>
+    Warning bool
+
+    fn Clone(self) ShellSystemComponent {
+        ShellSystemComponent { Name = text.Copy(self.Name) Version = text.Copy(self.Version)
+            License = text.Copy(self.License) Capabilities = col.CloneVec(self.Capabilities)
+            Warning = self.Warning }
+    }
+}
+
+fn systemComponentBytes(name String) Option<own bytes.Bytes> {
+    var binary = text.Copy(name)
+    if !text.StartsWith(name, "/") { binary = glib.FindProgramInPath(name) }
+    if binary == "" || !glib.FileTest(binary, glib.FileTestIsRegular()) return .None
+    const raw = fs.ReadBytesSync(binary, 33554432) else { return .None }
+    .Some($raw)
+}
+
+fn systemComponentAscii(data bytes.Bytes, start u64, till u64) String {
+    var out = ""
+    var index = start
+    while index < till {
+        const value = data.At(index) else { return "" }
+        const code = u32.From(value) else { return "" }
+        out += glib.UnicharToUtf8(code)
+        index += 1
+    }
+    out
+}
+
+fn componentVersionParts(value String) i32 {
+    const parts = texts.Split(value, 46)
+    if parts.Len() < 2 || parts.Len() > 3 return 0
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        const size = text.ByteLen(part)
+        if size == 0 || size > 4 return 0
+        var at u64 = 0
+        while at < size {
+            const byte = texts.ByteAt(part, at)
+            at += 1
+            if byte < 48 || byte > 57 return 0
+        }
+    }
+    parts.Len()
+}
+
+fn shellEmbeddedVersion(data bytes.Bytes, twoParts bool) String {
+    const length = data.Len() else { return "" }
+    var index u64 = 0
+    var start u64 = 0
+    var two = ""
+    var count = 0
+    while index < length {
+        const value = data.At(index) else { break }
+        if value == 0 || value < 32 || value >= 127 {
+            if value == 0 && index - start >= 3 && index - start <= 14 {
+                const candidate = systemComponentAscii(data, start, index)
+                const parts = componentVersionParts(candidate)
+                if parts == 3 return candidate
+                if parts == 2 { count += 1 two = candidate }
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    if twoParts && count == 1 return two
+    ""
+}
+
+fn prefixInDirectory(folder String, prefix String) bool {
+    const entries = system.DirectoryNames(folder)
+    var index = 0
+    while index < entries.Len() {
+        const value = entries.At(index)
+        index += 1
+        if text.StartsWith(value, prefix) return true
+    }
+    false
+}
+
+fn installedLibrary(prefix String) bool {
+    for directory in ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu", "/opt/local/lib"] {
+        if prefixInDirectory(directory, prefix) return true
+    }
+    false
+}
+
+fn installedComponent(present bool) String {
+    if present return "Installed"
+    "Not installed"
+}
+
+fn findVulkanManifest() bool {
+    for folder in ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"] {
+        const names = system.DirectoryNames(folder)
+        var at = 0
+        while at < names.Len() {
+            const item = names.At(at)
+            at += 1
+            if text.EndsWith(item, ".json") return true
+        }
+    }
+    false
+}
+
+fn addSystemCapability(&caps col.Vec<ShellCapability>, label String, passed bool, required bool) void {
+    caps.Push(ShellCapability { Label = text.Copy(label) Available = passed Required = required })
+}
+
+fn shellComponentCaps(name String) col.Vec<ShellCapability> {
+    var capabilities = col.NewVec<ShellCapability>()
+    match Option.Some((name) + "") {
+        Some("labwc"): {
+            addSystemCapability(&capabilities, "XWayland support",
+                glib.Getenv("DISPLAY") != "", true)
+            addSystemCapability(&capabilities, "SVG icon rendering (rsvg)",
+                installedLibrary("librsvg-2.so"), false)
+            addSystemCapability(&capabilities, "Desktop/icon lookup (libsfdo)",
+                installedLibrary("libsfdo"), false)
+        }
+        Some("wlroots"): {
+            addSystemCapability(&capabilities, "DRM / KMS device",
+                prefixInDirectory("/dev/dri", "card"), true)
+            addSystemCapability(&capabilities, "GPU render node",
+                prefixInDirectory("/dev/dri", "renderD"), true)
+        }
+        Some("Vulkan loader"): {
+            addSystemCapability(&capabilities, "Vulkan ICD installed", findVulkanManifest(), true)
+            addSystemCapability(&capabilities, "GPU render node",
+                prefixInDirectory("/dev/dri", "renderD"), true)
+        }
+        Some("Xwayland"): {
+            addSystemCapability(&capabilities, "X11 display socket",
+                glib.Getenv("DISPLAY") != "" || prefixInDirectory("/tmp/.X11-unix", "X"), false)
+        }
+        _: {}
+    }
+    capabilities
+}
+
+fn shellSystemRow(name String, license String, version String,
+    capabilities col.Vec<ShellCapability>) ShellSystemComponent {
+    var warn = false
+    var index = 0
+    while index < capabilities.Len() {
+        const cap = col.At(capabilities, index)
+        index += 1
+        if cap.Required && !cap.Available { warn = true break }
+    }
+    ShellSystemComponent { Name = text.Copy(name) Version = text.Copy(version)
+        License = text.Copy(license) Capabilities = capabilities Warning = warn }
+}
+
+fn shellProtocolInventory() ShellSystemComponent {
+    var advertised = ""
+    // SAFETY: the Wayland registry snapshot transfers a GLib string.
+    unsafe { advertised = glib.TextFromFull(listShellWaylandGlobals()) }
+    const names = texts.Lines(advertised)
+    var capabilities = col.NewVec<ShellCapability>()
+    var active = 0
+    for proto in [
+        "zwlr_layer_shell_v1|Panel and dock surfaces (layer-shell)|1",
+        "zwlr_foreign_toplevel_manager_v1|Taskbar and dock (foreign-toplevel management)|1",
+        "ext_workspace_manager_v1|Workspaces|1",
+        "zsingularity_preview_manager_v1|Window previews|1",
+        "zsingularity_tiling_manager_v1|Tiling and snapping|1",
+        "zwlr_output_manager_v1|Display configuration|1",
+        "ext_session_lock_manager_v1|Lock screen|1",
+        "zwlr_screencopy_manager_v1|Screenshots|1",
+        "ext_image_copy_capture_manager_v1|Screen casting|1",
+        "zsingularity_blur_manager_v1|Background blur|0",
+        "zwlr_gamma_control_manager_v1|Night light (gamma control)|0"
+    ] {
+        const fields = texts.Split(proto, 124)
+        const found = names.Contains(fields.At(0))
+        if found { active += 1 }
+        addSystemCapability(&capabilities, fields.At(1), found, fields.At(2) == "1")
+    }
+    shellSystemRow("Wayland protocols", "MIT OR Singularity",
+        format.I32(active) + " / " + format.I32(capabilities.Len()) + " active", capabilities)
+}
+
+fn CollectShellSystemComponents() col.Vec<ShellSystemComponent> {
+    var components = col.NewVec<ShellSystemComponent>()
+    for entry in [
+        "labwc|GPL-2.0-only|labwc",
+        "wlroots|MIT|libwlroots",
+        "Wayland|MIT|libwayland-server.so",
+        "Xwayland|MIT|Xwayland",
+        "Vulkan loader|Apache-2.0|libvulkan.so",
+        "libinput|MIT|libinput.so",
+        "libxkbcommon|MIT|libxkbcommon.so",
+        "pixman|MIT|libpixman-1.so",
+        "libdecor|MIT|libdecor-0.so",
+        "libliftoff|MIT|libliftoff.so",
+        "SIT|LGPL-2.1-or-later|libsit",
+        "GLib|LGPL-2.1-or-later|libglib-2.0.so",
+        "Pango|LGPL-2.1-or-later|libpango-1.0.so",
+        "Cairo|LGPL-2.1-or-later|libcairo.so",
+        "gdk-pixbuf|LGPL-2.1-or-later|libgdk_pixbuf-2.0.so",
+        "VTE|LGPL-3.0-or-later|libvte-2.91-gtk4.so",
+        "GtkSourceView|LGPL-2.1-or-later|libgtksourceview-5.so",
+        "libpeas|LGPL-2.1-or-later|libpeas-2.so",
+        "json-glib|LGPL-2.1-or-later|libjson-glib-1.0.so",
+        "libgee|LGPL-2.1-or-later|libgee-0.8.so",
+        "libsoup|LGPL-2.0-or-later|libsoup-3.0.so",
+        "D-Bus|AFL-2.1 OR GPL-2.0+|dbus-daemon",
+        "PipeWire|MIT|pipewire",
+        "WirePlumber|MIT|wireplumber",
+        "xdg-desktop-portal|LGPL-2.1-or-later|/usr/libexec/xdg-desktop-portal",
+        "polkit|LGPL-2.0-or-later|pkaction",
+        "NetworkManager|GPL-2.0-or-later|NetworkManager",
+        "BlueZ|GPL-2.0-or-later|bluetoothctl"
+    ] {
+        const fields = texts.Split(entry, 124)
+        const name = fields.At(0)
+        const probe = fields.At(2)
+        var version = "Not installed"
+        if text.StartsWith(probe, "lib") { version = installedComponent(installedLibrary(probe)) }
+        else {
+            match systemComponentBytes(probe) {
+                Some(program): {
+                    version = shellEmbeddedVersion(program, name == "BlueZ")
+                    if version == "" { version = "Installed" }
+                }
+                None: {}
+            }
+        }
+        components.Push(shellSystemRow(name, fields.At(1), version, shellComponentCaps(name)))
+    }
+    components.Push(shellProtocolInventory())
+    components
+}
+
+fn ShellSystemComponentsMarkdown(components col.Vec<ShellSystemComponent>) String {
+    var report = "## Singularity system components\n\n"
+    report += "| Component | Version | License |\n|-----------|---------|---------|\n"
+    var caps = ""
+    var at = 0
+    while at < components.Len() {
+        const row = col.At(components, at)
+        at += 1
+        report += "| " + row.Name + " | " + row.Version + " | " + row.License + " |\n"
+        if row.Capabilities.Len() == 0 continue
+        caps += "- **" + row.Name + "**\n"
+        var index = 0
+        while index < row.Capabilities.Len() {
+            const item = col.At(row.Capabilities, index)
+            index += 1
+            var mark = "Missing"
+            if item.Available { mark = "Available" }
+            caps += "  - " + mark + ": " + item.Label
+            if item.Required && !item.Available { caps += " (required)" }
+            caps += "\n"
+        }
+    }
+    if caps != "" { report += "\n### Capabilities\n\n" + caps }
+    report
+}

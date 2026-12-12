@@ -1,0 +1,240 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.numeric
+import sit.gio as gio
+import sit.glib
+import std.bytes
+
+extern c fn openDictationWave(file *const u8, flags i32, mode i32) i32
+as g_open
+extern c fn closeDictationWave(fd i32, problem *void) i32 as g_close
+extern c fn readDictationWave(fd i32, buffer *void, size usize, offset i64)
+isize as pread
+extern c fn dictationSquareRoot(value f64) f64 as sqrt
+
+struct dictationDetector {
+    floor f64
+    speech i64
+    silence i64
+    heardSpeech bool
+
+    fn Feed(&self, pcm bytes.Bytes) f64 {
+        const length = pcm.Len() else { return 0.0 }
+        const samples = length / 2
+        if samples == 0 return 0.0
+        var index u64 = 0
+        var squares = 0.0
+        while index < samples {
+            const word = i32.From(wavWord(pcm, index * 2, 2))
+            else { return 0.0 }
+            const value = if word >= 32768 { word - 65536 } else { word }
+            const sample = f64.From(value)
+            squares += sample * sample
+            index += 1
+        }
+        const mean = f64.From(samples) else { return 0.0 }
+        var rms = 0.0
+        // SAFETY: the nonempty PCM chunk produces a nonnegative mean.
+        unsafe { rms = dictationSquareRoot(squares / mean) }
+        if self.floor < 0.0 || rms < self.floor { self.floor = rms }
+        else { self.floor = self.floor * 0.995 + rms * 0.005 }
+        const limit = numeric.Max(500.0, self.floor * 3.0)
+        const elapsed = i64.From(samples / 16) else { return 0.0 }
+        if rms >= limit {
+            self.speech += elapsed
+            self.silence = 0
+            if self.speech >= 120 { self.heardSpeech = true }
+        } else {
+            self.silence += elapsed
+            if self.silence > 300 { self.speech = 0 }
+        }
+        numeric.Min(1.0, rms / 6000.0)
+    }
+}
+
+// Prepares the block that carries one piece of sound to the chunk event.
+fn dictationOpenChunk(owner *void) bool {
+    // SAFETY: the block is allocated here and freed with the session.
+    unsafe {
+        const block = allocateDesktopNativeMemory(usize.From(dictationChunkBytes()))
+        if isNull(block) return false
+        setDictationState(owner, "dictation-chunk", pointerAddress(block))
+    }
+    setDictationState(owner, "dictation-chunk-length", 0)
+    true
+}
+
+fn dictationCloseChunk(owner *void) void {
+    const held = dictationState(owner, "dictation-chunk")
+    if held != 0 {
+        // SAFETY: the block was allocated by dictationOpenChunk.
+        unsafe {
+            freeDesktopNativeMemory(pointerFromAddress<*void>(held))
+        }
+    }
+    sinty.ForgetObjectData(owner, "dictation-chunk")
+    sinty.ForgetObjectData(owner, "dictation-chunk-length")
+}
+
+// Copies a piece of sound into the chunk block and raises the chunk event.
+fn dictationPublishChunk(owner *void, source *const u8, count u64) bool {
+    const held = dictationState(owner, "dictation-chunk")
+    if held == 0 || count == 0 || count > dictationChunkBytes() return false
+    // SAFETY: the source holds count bytes and the block holds a full piece.
+    unsafe {
+        const sound = bytes.CopyFromRaw(source, count) else {
+            return false
+        }
+        match sound.CopyToRaw(pointerFromAddress<*u8>(held), count) {
+            Ok: {}
+            Err(error): {
+                discard error
+                return false
+            }
+        }
+    }
+    setDictationState(owner, "dictation-chunk-length", count)
+    sinty.EmitObjectEvent(owner, "dictation-chunk")
+    true
+}
+
+// Reads the sound a recorder writes to its standard output, a tenth of a
+// second at a time, until the capture stops.
+fn dictationReadCapture(state gio.Cancellable) void {
+    const owner = state.Pointer()
+    const child = sinty.ObjectPointer(owner, "dictation-recorder")
+    if isNull(child) return
+    var stream = dictationNull()
+    var buffer = dictationNull()
+    // SAFETY: the recorder of this session is live and owns its pipes.
+    unsafe { stream = recorderStdout(child) }
+    const held = dictationState(owner, "dictation-read-block")
+    if held == 0 return
+    const guard = gio.CancellableFrom(state.Pointer(), false)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture($guard) {
+            const owner = guard.Pointer()
+            const held = dictationState(owner, "dictation-read-block")
+            if held == 0 return
+            // SAFETY: the block stays allocated until the capture stops.
+            unsafe { buffer = pointerFromAddress<*void>(held) }
+            var problem = dictationNull()
+            var count isize = 0
+            // SAFETY: this completes the one read started below.
+            unsafe {
+                count = dictationReadResult(process, reply, addressOf(problem))
+            }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            if inputNumber(owner, "dictation-stage") != 1 return
+            if count <= 0 {
+                sinty.SetObjectText(owner, "dictation-text",
+                    i18n.Tr("The microphone stopped"))
+                sinty.EmitObjectEvent(owner, "dictation-failed")
+                return
+            }
+            const filled = u64.From(count) else {
+                return
+            }
+            // SAFETY: the read filled count bytes of the block.
+            unsafe {
+                dictationPublishChunk(owner, pointerCast<*const u8>(buffer),
+                    filled)
+            }
+            dictationReadCapture(guard)
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: the recorder owns the pipe until it exits.
+    unsafe {
+        dictationReadChunk(stream, buffer, usize.From(dictationChunkBytes()),
+            0, dictationNull(), native.Function, native.Data)
+    }
+}
+
+// Prepares the block the recorder reads into.
+fn dictationOpenReadBlock(owner *void) bool {
+    // SAFETY: the block is allocated here and freed with the session.
+    unsafe {
+        const block = allocateDesktopNativeMemory(usize.From(dictationChunkBytes()))
+        if isNull(block) return false
+        setDictationState(owner, "dictation-read-block", pointerAddress(block))
+    }
+    true
+}
+
+fn dictationCloseReadBlock(owner *void) void {
+    const held = dictationState(owner, "dictation-read-block")
+    if held != 0 {
+        // SAFETY: the block was allocated by dictationOpenReadBlock.
+        unsafe {
+            freeDesktopNativeMemory(pointerFromAddress<*void>(held))
+        }
+    }
+    sinty.ForgetObjectData(owner, "dictation-read-block")
+}
+
+// Keeps a recording read from a file: its sound, then silence, is handed
+// to the chunk event a tenth of a second at a time.
+fn dictationStartFile(state gio.Cancellable, sound bytes.Bytes) bool {
+    const owner = state.Pointer()
+    const length = sound.Len() else {
+        return false
+    }
+    // SAFETY: the copy is allocated here and freed with the session.
+    unsafe {
+        const block = allocateDesktopNativeMemory(usize.From(length + 3200))
+        if isNull(block) return false
+        match sound.CopyToRaw(pointerCast<*u8>(block), length) {
+            Ok: {}
+            Err(error): {
+                discard error
+                return false
+            }
+        }
+        setDictationState(owner, "dictation-file-sound", pointerAddress(block))
+    }
+    setDictationState(owner, "dictation-file-length", length)
+    setDictationState(owner, "dictation-file-position", 0)
+    const guard = gio.CancellableFrom(state.Pointer(), false)
+    const timer = glib.TimeoutAddFull(0, 100,
+        fn() bool capture($guard) {
+            dictationPlayFile(guard)
+        })
+    sinty.SetObjectNumber(owner, "dictation-file-timer", f64.From(timer))
+    true
+}
+
+fn dictationPlayFile(state gio.Cancellable) bool {
+    const owner = state.Pointer()
+    if inputNumber(owner, "dictation-stage") != 1 return false
+    const held = dictationState(owner, "dictation-file-sound")
+    const length = dictationState(owner, "dictation-file-length")
+    const position = dictationState(owner, "dictation-file-position")
+    const count = dictationChunkBytes()
+    // SAFETY: the block holds the whole recording followed by silence.
+    unsafe {
+        if !dictationPublishChunk(owner,
+            pointerFromAddress<*const u8>(held + position), count) {
+            return false
+        }
+    }
+    setDictationState(owner, "dictation-file-position", position + count)
+    true
+}
+
+fn dictationStopFile(owner *void) void {
+    const timer = inputNumber(owner, "dictation-file-timer")
+    if timer != 0 { discard glib.SourceRemove(timer) }
+    sinty.ForgetObjectData(owner, "dictation-file-timer")
+    const held = dictationState(owner, "dictation-file-sound")
+    if held != 0 {
+        // SAFETY: the block was allocated by dictationStartFile.
+        unsafe {
+            freeDesktopNativeMemory(pointerFromAddress<*void>(held))
+        }
+    }
+    sinty.ForgetObjectData(owner, "dictation-file-sound")
+    sinty.ForgetObjectData(owner, "dictation-file-length")
+    sinty.ForgetObjectData(owner, "dictation-file-position")
+}

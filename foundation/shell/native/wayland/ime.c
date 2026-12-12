@@ -418,9 +418,8 @@ gboolean singularity_ime_active(void) {
 
 void singularity_ime_preedit(const char *text, int cursor_begin, int cursor_end) {
     if (input_method == NULL || !current.active) return;
-    if (text != NULL && *text != '\0') {
-        zwp_input_method_v2_set_preedit_string(input_method, text, cursor_begin, cursor_end);
-    }
+    if (text == NULL) text = "";
+    zwp_input_method_v2_set_preedit_string(input_method, text, cursor_begin, cursor_end);
     zwp_input_method_v2_commit(input_method, serial);
     wl_display_flush(display);
 }

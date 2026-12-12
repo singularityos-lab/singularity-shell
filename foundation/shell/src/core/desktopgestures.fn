@@ -1,0 +1,172 @@
+package shell
+
+import sinty
+import sinty.numeric as numeric
+import sit
+import sit.gio as gio
+import std.format
+import std.parse
+import texts
+
+fn desktopGestureCode() u64 { 69 }
+
+extern c fn watchDesktopGestures(
+    callback extern c fn(u32, u32, u32, f64, f64, i32, i32, *void) void,
+    owner *void
+) void as singularity_wayland_set_desktop_gesture_callback
+
+extern c fn desktopWindowCloseProgress(window *void, progress f64) void
+as singularity_wayland_set_close_gesture_progress
+
+extern c fn desktopGesture(
+    phase u32, fingers u32, direction u32, dx f64, dy f64,
+    cancelled i32, committed i32, owner *void
+) void as shell_desktop_gesture {
+    if !activeAppWindows(owner) return
+    const payload = format.U32(phase) + " " + format.U32(fingers) + " " +
+        format.U32(direction) + " " + format.I32(sinty.RoundToInt(dx)) +
+        " " + format.I32(sinty.RoundToInt(dy)) + " " + format.I32(cancelled) +
+        " " + format.I32(committed)
+    sinty.EmitObjectText(owner, "shell-desktop-gesture", payload)
+}
+
+fn StartDesktopGestures(windows AppWindows, emitter sinty.Emitter) void {
+    // SAFETY: the tracker guards callbacks until shell shutdown.
+    unsafe { watchDesktopGestures(desktopGesture, windows.carrier.Pointer()) }
+    windows.OnChange(
+        "shell-desktop-gesture", fn(value String) void capture(emitter) {
+            desktopTextEvent(emitter, desktopGestureCode(), value)
+        }
+    )
+}
+
+fn workspaceGestureSwitch(windows AppWindows, step i32) void {
+    const key = windows.Focused()
+    const active = windows.ActiveWorkspace(windows.Connector(key))
+    const after = windows.Workspaces()
+    const group = workspaceGroup(active)
+    var seen = texts.NewList()
+    var index = 0
+    while index < after.Len() {
+        const candidate = after.At(index)
+        if workspaceGroup(candidate) == group { seen.Append($candidate) }
+        index += 1
+    }
+    const position = seen.Find(active)
+    if position < 0 || seen.Len() < 2 return
+    const target = (position + seen.Len() + step) % seen.Len()
+    windows.ActivateWorkspace(seen.At(target))
+}
+
+struct DesktopGestures {
+    horizontal bool
+    offset f64
+    lastDx i32
+    closing String
+    lastDy i32
+
+    fn Scroll(
+        &self, phase i32, dx i32, cancelled bool, windows AppWindows,
+        &tiling TilingManager
+    ) void {
+        if phase == 0 {
+            self.horizontal = tiling.scrolling && tiling.layout.columns.Len() > 0
+            self.offset = tiling.layout.offset
+            self.lastDx = 0
+            return
+        }
+        if !self.horizontal return
+        if phase == 1 {
+            self.lastDx = dx
+            tiling.layout.offset = self.offset - f64.From(dx)
+            tiling.layout.ClampOffset()
+            tiling.place("", false)
+            return
+        }
+        if phase != 2 return
+        self.horizontal = false
+        if !cancelled && (self.lastDx >= 48 || self.lastDx <= -48) {
+            var step = -1
+            if self.lastDx < 0 { step = 1 }
+            if tiling.FocusAdjacent(windows, step) return
+        }
+        tiling.layout.offset = self.offset
+        tiling.place("", tilingAnimate())
+    }
+
+    fn CloseSwipe(
+        &self, phase i32, dy i32, cancelled bool, committed bool,
+        windows AppWindows
+    ) void {
+        if phase == 0 {
+            self.closing = windows.Focused()
+            self.lastDy = 0
+            return
+        }
+        if self.closing == "" || !windows.Windows().Contains(self.closing) return
+        if phase == 1 {
+            self.lastDy = dy
+            const amount = numeric.Clamp(-f64.From(dy) / 72.0, 0.0, 1.0)
+            // SAFETY: the closing key belongs to a tracked live toplevel.
+            unsafe { desktopWindowCloseProgress(nativeWindowHandle(self.closing),
+                    amount) }
+            return
+        }
+        if phase != 2 return
+        const window = replace self.closing with ""
+        // SAFETY: reset the compositor's effect on the tracked toplevel.
+        unsafe { desktopWindowCloseProgress(nativeWindowHandle(window), 0.0) }
+        if !cancelled && (committed || self.lastDy <= -72) { windows.Close(window) }
+    }
+
+    fn Handle(
+        &self, value String, app sit.Application, settings gio.Settings,
+        windows AppWindows, &tiling TilingManager, &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview, emitter sinty.Emitter
+    ) void {
+        const fields = texts.Split(value, 32)
+        if fields.Len() != 7 return
+        const phase = parse.I32(fields.At(0)) else { return }
+        const fingers = parse.I32(fields.At(1)) else { return }
+        const direction = parse.I32(fields.At(2)) else { return }
+        const dx = parse.I32(fields.At(3)) else { return }
+        const dy = parse.I32(fields.At(4)) else { return }
+        const cancelled = fields.At(5) != "0"
+        const committed = fields.At(6) != "0"
+        const mode = dockSettingsString(settings, "gesture-fingers", "both")
+        const allowed = notificationSettingBool(settings, "gestures-enabled",
+            true) && ((mode == "both" && (fingers == 3 || fingers == 4)) ||
+            mode == format.I32(fingers))
+        const x = direction == 1 || direction == 2
+        if fingers == 3 && x && !overview.Visible() {
+            if tiling.scrolling { self.Scroll(phase, dx, cancelled, windows, &tiling) }
+            return
+        }
+        if fingers == 3 && direction == 4 && !allowed && tiling.scrolling {
+            self.CloseSwipe(phase, dy, cancelled, committed, windows)
+            return
+        }
+        if !allowed || phase != 2 || cancelled || !committed return
+        if x {
+            var step = 1
+            if direction == 2 { step = -1 }
+            workspaceGestureSwitch(windows, step)
+            return
+        }
+        if overview.Visible() {
+            overview.Close()
+            return
+        }
+        if direction == 4 {
+            if launcher.Window.GetVisible() { launcher.Hide() }
+            else { overview.Open(app, windows, emitter) }
+        }
+        if direction == 3 { launcher.Toggle(false, emitter) }
+    }
+}
+
+fn NewDesktopGestures() DesktopGestures {
+    DesktopGestures {
+        horizontal = false offset = 0.0 lastDx = 0 closing = "" lastDy = 0
+    }
+}

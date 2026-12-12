@@ -1,0 +1,321 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+fn oneTimeCodePath() String { "/dev/sinty/OneTimeCodes" }
+fn oneTimeCodeName() String { "dev.sinty.OneTimeCodes" }
+fn oneTimeCodeInterface() String { "dev.sinty.OneTimeCodes1" }
+fn oneTimeCodeListType() String { "a(uusssssx)" }
+fn oneTimeCodeUsedCode() u64 { 103 }
+
+fn oneTimeCodeSettings() Option<gio.Settings> {
+    const schema = notificationSoundSchema()
+    if !gio.SchemaHasKey(schema, "one-time-codes") return .None
+    .Some(gio.NewSettings(schema))
+}
+
+fn oneTimeCodeSource(key String, desktop String) String {
+    var id = text.Copy(desktop)
+    if id == "" { id = text.Copy(key) }
+    const app = desktopPolicyAppId(id)
+    if app == "dev.sinty.messages" return "messages"
+    if app == "dev.sinty.lettere" return "mail"
+    if text.StartsWith(app, "dev.sinty.nearby") return "phone"
+    if app == "" return ""
+    if !text.EndsWith(id, ".desktop") { id += ".desktop" }
+    match gio.DesktopAppInfoNew(id) {
+        Some(info): {
+            if gio.DesktopAppInfoGetBoolean(info, "X-Sinty-One-Time-Codes") {
+                return "apps"
+            }
+        }
+        None: {}
+    }
+    ""
+}
+
+fn oneTimeCodesAt(state *void) sinty.Variant {
+    const saved = sinty.ObjectText(state, "one-time-codes")
+    match sinty.ParseVariant(oneTimeCodeListType(), saved) {
+        Some(list): list
+        None: {
+            var empty = sinty.NewVariantBuilder(oneTimeCodeListType())
+            empty.End()
+        }
+    }
+}
+
+fn oneTimeCodesEmit(state *void, bus sinty.Bus, entries sinty.Variant) void {
+    const next = entries.Print()
+    if sinty.ObjectText(state, "one-time-codes") == next return
+    sinty.SetObjectText(state, "one-time-codes", next)
+    sinty.EmitObjectEvent(state, "one-time-changed")
+    bus.Emit(oneTimeCodePath(), oneTimeCodeInterface(), "Changed",
+        sinty.VariantTuple0())
+}
+
+fn oneTimeCodesUpdate(state *void, bus sinty.Bus, id u32, notification u32,
+    entry Option<sinty.Variant>) void {
+    var kept = sinty.NewVariantBuilder(oneTimeCodeListType())
+    var count = 0
+    match entry {
+        Some(item): {
+            kept.Add(item)
+            count = 1
+        }
+        None: {}
+    }
+    const now = glib.GetRealTime() / 1000000
+    const entries = oneTimeCodesAt(state)
+    var index = 0
+    while index < entries.Len() && count < 5 {
+        const item = entries.At(index)
+        index += 1
+        if id != 0 && item.At(0).Uint32() == id continue
+        if notification != 0 && item.At(1).Uint32() == notification continue
+        if item.At(7).Int64() <= now continue
+        kept.Add(item)
+        count += 1
+    }
+    oneTimeCodesEmit(state, bus, kept.End())
+}
+
+struct DesktopOneTimeCodes {
+    state gio.Cancellable
+    bus sinty.Bus
+    registration own sinty.Export
+    ownerId u32
+    settings gio.Settings
+    settingChange u64
+    expiry u32
+
+    fn Offer(
+        self, id u32, key String, desktop String, title String, body String,
+        hints sinty.Variant
+    ) Option<sinty.OneTimeCode> {
+        if !self.settings.GetBoolean("one-time-codes") return .None
+        const source = oneTimeCodeSource(key, desktop)
+        const sources = GuardedSettingsValue(self.settings, "one-time-code-sources",
+            "as").Strings()
+        if source == "" || !sources.Contains(source) return .None
+        const category = hints.LookupText("category", "")
+        if notificationHintBool(hints, "x-sinty-spam") ||
+            category == "x-sinty.spam" || text.EndsWith(category, ".spam") ||
+            text.EndsWith(category, ".junk") { return .None }
+        const message = hints.LookupText("x-sinty-message-text", body)
+        match sinty.FindOneTimeCode(title, message, "") {
+            Some(code): {
+                self.Hold(id, key, desktop, title, code, hints)
+                return .Some($code)
+            }
+            None: { return .None }
+        }
+    }
+
+    fn Hold(
+        self, notification u32, key String, desktop String, title String,
+        code sinty.OneTimeCode, hints sinty.Variant
+    ) void {
+        const state = self.state.Pointer()
+        const idValue = u32.From(sinty.ObjectNumber(state, "one-time-next", 1.0))
+        else { return }
+        var id = $idValue
+        if id == 0 { id = 1 }
+        sinty.SetObjectNumber(state, "one-time-next", f64.From(id + 1))
+        var app = text.Copy(desktop)
+        if app == "" { app = text.Copy(key) }
+        var serviceHandle = text.Copy(code.Service)
+        if serviceHandle == "" { serviceHandle = code.Mask(title) }
+        var row = sinty.NewVariantBuilder("(uusssssx)")
+        row.Add(sinty.VariantUint32(id))
+        row.Add(sinty.VariantUint32(notification))
+        row.Add(sinty.VariantText(code.Code))
+        row.Add(sinty.VariantText(serviceHandle))
+        row.Add(sinty.VariantText(code.Domain))
+        row.Add(sinty.VariantText(app))
+        row.Add(sinty.VariantText(hints.LookupText("x-sinty-message-id", "")))
+        row.Add(sinty.VariantInt64(glib.GetRealTime() / 1000000 + 600))
+        oneTimeCodesUpdate(state, self.bus, 0, notification, .Some(row.End()))
+    }
+
+    fn Holds(self, value String) bool {
+        const tidy = texts.Replace(texts.Replace(texts.Trim(value), " ", ""),
+            "-", "")
+        if tidy == "" return false
+        const rows = oneTimeCodesAt(self.state.Pointer())
+        const now = glib.GetRealTime() / 1000000
+        var index = 0
+        while index < rows.Len() {
+            const row = rows.At(index)
+            index += 1
+            if row.At(7).Int64() > now && row.At(2).Text() == tidy return true
+        }
+        false
+    }
+
+    fn UseFromIme(self, id u32, emitter sinty.Emitter) void {
+        const owner = self.state.Pointer()
+        const rows = oneTimeCodesAt(owner)
+        var index = 0
+        while index < rows.Len() {
+            const row = rows.At(index)
+            index += 1
+            if row.At(0).Uint32() != id ||
+                row.At(7).Int64() <= glib.GetRealTime() / 1000000 { continue }
+            oneTimeCodesUpdate(owner, self.bus, id, 0, .None)
+            if self.settings.GetBoolean("one-time-code-delete-used") {
+                oneTimeCodeUsed(row, self.bus, emitter)
+            }
+            return
+        }
+    }
+
+    fn Stop(self) void {
+        if self.expiry != 0 { discard glib.SourceRemove(self.expiry) }
+        if self.settingChange != 0 {
+            gobject.Disconnect(self.settings.Pointer(), self.settingChange)
+        }
+        releaseShellBusName(self.ownerId)
+    }
+}
+
+fn sendLatestOneTimeCode(
+    call sinty.Invocation, rows sinty.Variant
+) void {
+    var result = sinty.NewVariantBuilder("(bussssx)")
+    const found = rows.Len() != 0
+    result.Add(sinty.VariantBool(found))
+    if found {
+        const first = rows.At(0)
+        result.Add(first.At(0))
+        result.Add(first.At(2))
+        result.Add(first.At(3))
+        result.Add(first.At(4))
+        result.Add(first.At(5))
+        result.Add(first.At(7))
+    } else {
+        result.Add(sinty.VariantUint32(0))
+        var index = 0
+        while index < 4 {
+            result.Add(sinty.VariantText(""))
+            index += 1
+        }
+        result.Add(sinty.VariantInt64(0))
+    }
+    call.Return(result.End())
+}
+
+fn oneTimeCodeUsed(row sinty.Variant, bus sinty.Bus, emitter sinty.Emitter) void {
+    desktopTextEvent(emitter, oneTimeCodeUsedCode(), row.At(1).Print())
+    const app = row.At(5).Text()
+    const message = row.At(6).Text()
+    if message == "" || !validGtkBusName(app) return
+    const path = AppAccelsObjectPath(app)
+    if !validGtkObjectPath(path) return
+    var args = sinty.NewVariantBuilder("(sava{sv})")
+    args.Add(sinty.VariantText("delete-one-time-code"))
+    var parameter = sinty.NewVariantBuilder("av")
+    parameter.Add(sinty.VariantBoxed(sinty.VariantText(message)))
+    args.Add(parameter.End())
+    var context = sinty.NewVariantBuilder("a{sv}")
+    args.Add(context.End())
+    bus.CallWith(app, path, "org.freedesktop.Application", "ActivateAction",
+        args.End(), 1, 2000, fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn oneTimeCodesMethod(
+    state *void, bus sinty.Bus, call sinty.Invocation, args sinty.Variant,
+    settings gio.Settings, emitter sinty.Emitter
+) void {
+    oneTimeCodesUpdate(state, bus, 0, 0, .None)
+    const rows = oneTimeCodesAt(state)
+    if call.Method == "Latest" {
+        sendLatestOneTimeCode(call, rows)
+        return
+    }
+    if call.Method == "Present" {
+        sinty.SetObjectNumber(state, "one-time-presented",
+            f64.From(glib.GetMonotonicTime()))
+        call.ReturnEmpty()
+        return
+    }
+    if (call.Method == "Use" || call.Method == "Forget") && args.Is("(u)") {
+        const id = args.At(0).Uint32()
+        var index = 0
+        while index < rows.Len() {
+            const item = rows.At(index)
+            index += 1
+            if item.At(0).Uint32() != id continue
+            oneTimeCodesUpdate(state, bus, id, 0, .None)
+            if call.Method == "Use" &&
+                settings.GetBoolean("one-time-code-delete-used") {
+                oneTimeCodeUsed(item, bus, emitter)
+            }
+            break
+        }
+        call.ReturnEmpty()
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+fn StartDesktopOneTimeCodes(emitter sinty.Emitter) Option<own DesktopOneTimeCodes> {
+    const settings = match oneTimeCodeSettings() {
+        Some(found): found
+        None: { return .None }
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const state = gio.NewCancellable()
+    const hold = state.Pointer()
+    const prefs = gio.SettingsFrom(settings.Pointer(), false)
+    const document = "<node><interface name='dev.sinty.OneTimeCodes1'>" +
+        "<signal name='Changed'/><method name='Latest'>" +
+        "<arg type='b' direction='out'/><arg type='u' direction='out'/>" +
+        "<arg type='s' direction='out'/><arg type='s' direction='out'/>" +
+        "<arg type='s' direction='out'/><arg type='s' direction='out'/>" +
+        "<arg type='x' direction='out'/></method><method name='Present'/>" +
+        "<method name='Use'><arg type='u'/></method>" +
+        "<method name='Forget'><arg type='u'/></method></interface></node>"
+    const registration = bus.Export(oneTimeCodePath(), document,
+        oneTimeCodeInterface(),
+        fn(call sinty.Invocation, args sinty.Variant) void
+        capture(hold, bus, $prefs, emitter) {
+            oneTimeCodesMethod(hold, bus, call, args, prefs, emitter)
+        }
+    ) else problem {
+        warning("One-time codes: " + problem)
+        return .None
+    }
+    const name = bus.OwnName(oneTimeCodeName())
+    const control = gio.SettingsFrom(settings.Pointer(), false)
+    const changed = gobject.ConnectNotice(settings.Pointer(),
+        "changed::one-time-codes",
+        fn() void capture(hold, bus, $control) {
+            if control.GetBoolean("one-time-codes") return
+            var empty = sinty.NewVariantBuilder(oneTimeCodeListType())
+            oneTimeCodesEmit(hold, bus, empty.End())
+        }
+    )
+    const expiry = glib.TimeoutAddSecondsFull(0, 15, fn() bool
+        capture(hold, bus) {
+            oneTimeCodesUpdate(hold, bus, 0, 0, .None)
+            true
+        })
+    const serviceHandle = DesktopOneTimeCodes {
+        state = $state bus = bus registration = $registration
+        ownerId = name settings = $settings settingChange = changed
+        expiry = expiry
+    }
+    .Some($serviceHandle)
+}

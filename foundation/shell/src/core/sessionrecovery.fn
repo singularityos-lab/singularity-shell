@@ -1,0 +1,335 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.system
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.json as json
+import std.path
+import std.text
+
+fn desktopRecoveryPromptCode() u64 { 87 }
+fn desktopRecoveryConfirmCode() u64 { 88 }
+fn desktopRecoveryWindowCode() u64 { 89 }
+fn desktopRecoveryTimeoutCode() u64 { 90 }
+fn desktopRecoveryPlaceCode() u64 { 91 }
+
+fn sessionRecoveryPath() String {
+    path.Join(path.Join(glib.GetUserStateDir(), "singularity"), "session.json")
+}
+
+struct DesktopRecoveryEntry implements col.Cloner<DesktopRecoveryEntry> {
+    pageView SessionRestoreEntry
+    x i32
+    y i32
+    fullscreen bool
+
+    fn Clone(self) DesktopRecoveryEntry {
+        DesktopRecoveryEntry {
+            pageView = self.pageView.Clone() x = self.x y = self.y
+            fullscreen = self.fullscreen
+        }
+    }
+}
+
+fn readSessionCoordinate(&object json.Object, key String) i32 {
+    match object.Take(key) {
+        Some(value): {
+            const found = i32.From(sjson.IntOf(value)) else { return 0 }
+            return found
+        }
+        None: { return 0 }
+    }
+}
+
+fn recoveryEntry(
+    &object json.Object, catalog DesktopAppCatalog
+) Option<DesktopRecoveryEntry> {
+    const id = memberText(&object, "app_id", "")
+    if id == "" return .None
+    const name = memberText(&object, "name", id)
+    const title = memberText(&object, "title", "")
+    const x = readSessionCoordinate(&object, "x")
+    const y = readSessionCoordinate(&object, "y")
+    const width = readSessionCoordinate(&object, "w")
+    const height = readSessionCoordinate(&object, "h")
+    const monitor = memberText(&object, "monitor", "")
+    const maximized = memberBool(&object, "maximized", false)
+    const fullscreen = memberBool(&object, "fullscreen", false)
+    match catalog.Resolve(id) {
+        Some(info): {
+            var icon = "application-x-executable"
+            if appInfoIsDesktop(info) {
+                const value = gio.DesktopAppInfoGetString(info, "Icon")
+                if value != "" { icon = value }
+            }
+            return .Some(DesktopRecoveryEntry {
+                pageView = SessionRestoreEntry {
+                    AppId = info.GetId() Name = name Title = title IconName = icon
+                    Monitor = monitor Width = width Height = height
+                    Maximized = maximized Selected = true
+                }
+                x = x y = y fullscreen = fullscreen
+            })
+        }
+        None: { return .None }
+    }
+}
+
+fn readDesktopRecovery(catalog DesktopAppCatalog) col.Vec<DesktopRecoveryEntry> {
+    var found = col.NewVec<DesktopRecoveryEntry>()
+    const content = fs.ReadTextSync(sessionRecoveryPath(), 8388608)
+    else { return found }
+    const root = json.Parse(content) else { return found }
+    match root {
+        Object(fields): {
+            var object = fields
+            match object.Take("entries") {
+                Some(value): {
+                    match value {
+                        Array(list): {
+                            var entries = list
+                            while entries.Len() > 0 && found.Len() < 512 {
+                                match entries.PopFront() {
+                                    Some(entry): {
+                                        match entry {
+                                            Object(fields): {
+                                                var item = fields
+                                                match recoveryEntry(&item, catalog) {
+                                                    Some(saved): found.Push($saved)
+                                                    None: {}
+                                                }
+                                            }
+                                            _: {}
+                                        }
+                                    }
+                                    None: { break }
+                                }
+                            }
+                        }
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        _: {}
+    }
+    found
+}
+
+fn recoveryGeometry(window String) DesktopRecoveryEntry {
+    var x = 0
+    var y = 0
+    var width = 0
+    var height = 0
+    var maximized = 0
+    var fullscreen = 0
+    var connector = bytePointerNull()
+    var monitor = ""
+    // SAFETY: the tracker owns the handle and the connector is returned owned.
+    unsafe {
+        discard screenshotWindowGeometry(nativeWindowHandle(window),
+            addressOf(x), addressOf(y), addressOf(width), addressOf(height),
+            addressOf(maximized), addressOf(fullscreen), addressOf(connector))
+        if !isNull(connector) { monitor = glib.TextFromFull(connector) }
+    }
+    DesktopRecoveryEntry {
+        pageView = SessionRestoreEntry {
+            AppId = "" Name = "" Title = "" IconName = "" Monitor = monitor
+            Width = width Height = height Maximized = maximized != 0
+            Selected = true
+        }
+        x = x y = y fullscreen = fullscreen != 0
+    }
+}
+
+fn saveDesktopRecovery(windows AppWindows, catalog DesktopAppCatalog) void {
+    if !DefaultSafeMode().Allows(.SessionRestore) return
+    const file = sessionRecoveryPath()
+    if glib.MkdirWithParents(glib.PathGetDirname(file), 448) != 0 return
+    const entries = windows.Windows()
+    var writer = sjson.NewWriter(true)
+    writer.BeginObject()
+    writeText(&writer, "captured_at",
+        glib.FormatLocalTime(glib.LocalNow(), "%Y-%m-%dT%H:%M:%S%z"))
+    writer.SetMemberName("entries")
+    writer.BeginArray()
+    var index = 0
+    while index < entries.Len() {
+        const key = entries.At(index)
+        index += 1
+        const id = windows.AppId(key)
+        if id == "" || text.StartsWith(id, desktopIdentifier()) continue
+        match catalog.Resolve(id) {
+            Some(info): {
+                if !appInfoIsDesktop(info) continue
+                const geometry = recoveryGeometry(key)
+                writer.BeginObject()
+                writeText(&writer, "app_id", info.GetId())
+                writeText(&writer, "name", info.GetDisplayName())
+                writeText(&writer, "title", windows.Title(key))
+                writeText(&writer, "monitor", geometry.pageView.Monitor)
+                writeFlag(&writer, "maximized", geometry.pageView.Maximized)
+                writeFlag(&writer, "fullscreen", geometry.fullscreen)
+                writer.SetMemberName("x")
+                writer.AddIntValue(i64.From(geometry.x))
+                writer.SetMemberName("y")
+                writer.AddIntValue(i64.From(geometry.y))
+                writer.SetMemberName("w")
+                writer.AddIntValue(i64.From(geometry.pageView.Width))
+                writer.SetMemberName("h")
+                writer.AddIntValue(i64.From(geometry.pageView.Height))
+                writer.EndObject()
+            }
+            None: {}
+        }
+    }
+    writer.EndArray()
+    writer.EndObject()
+    const storage = system.NewDurableFile(file, 384)
+    storage.Write(writer.Text())
+    storage.Flush()
+}
+
+fn restoreRowSelected(row sit.Widget) bool {
+    match row.GetLastChild() {
+        Some(child): {
+            const button = sit.CheckButtonFrom(child.Pointer(), false)
+            return button.GetActive()
+        }
+        None: { return false }
+    }
+}
+
+struct DesktopRecovery {
+    dialog Option<SessionRestoreDialog>
+    pending col.Vec<DesktopRecoveryEntry>
+    placement col.Map<DesktopRecoveryEntry>
+    timer u32
+
+    fn Offer(
+        &self, app sit.Application, catalog DesktopAppCatalog, emitter sinty.Emitter
+    ) void {
+        if desktopSessionRestart() || !DefaultSafeMode().Allows(.SessionRestore) {
+            return
+        }
+        const entries = readDesktopRecovery(catalog)
+        if entries.Len() == 0 return
+        var rows = col.NewVec<SessionRestoreEntry>()
+        var index = 0
+        while index < entries.Len() {
+            rows.Push(col.At(entries, index).pageView)
+            index += 1
+        }
+        self.pending = entries
+        const dialog = NewSessionRestoreDialog(app, rows,
+            emitter.Handler(desktopRecoveryConfirmCode()))
+        dialog.Open()
+        self.dialog = .Some(dialog)
+    }
+
+    fn Confirm(
+        &self, catalog DesktopAppCatalog, runtime sinty.Runtime
+    ) void {
+        var selected = col.NewVec<DesktopRecoveryEntry>()
+        match self.dialog {
+            Some(dialog): {
+                var next = dialog.ListBox.GetFirstChild()
+                var index = 0
+                while index < self.pending.Len() {
+                    match next {
+                        Some(row): {
+                            const entry = col.At(self.pending, index)
+                            if restoreRowSelected(row) &&
+                                launchDesktopId(catalog, entry.pageView.AppId, "") {
+                                selected.Push(entry)
+                            }
+                            next = row.GetNextSibling()
+                        }
+                        None: { break }
+                    }
+                    index += 1
+                }
+                dialog.Close()
+            }
+            None: {}
+        }
+        self.pending = $selected
+        discard fs.RemoveFile(sessionRecoveryPath())
+        if self.pending.Len() > 0 {
+            self.timer = runtime.After(20000, desktopRecoveryTimeoutCode())
+        }
+    }
+
+    fn Opened(
+        &self, windows AppWindows, catalog DesktopAppCatalog, key String,
+        runtime sinty.Runtime
+    ) void {
+        if self.timer == 0 || !windows.Windows().Contains(key) return
+        const id = dockResolveId(catalog, windows.AppId(key))
+        var index = 0
+        while index < self.pending.Len() {
+            const entry = col.At(self.pending, index)
+            if entry.pageView.AppId == id {
+                discard self.pending.RemoveAt(index)
+                self.placement.Set(key, entry)
+                const emitter = runtime.Emitter()
+                const window = text.Copy(key)
+                discard glib.TimeoutAddFull(0, 120,
+                    fn() bool capture(emitter, $window) {
+                        desktopTextEvent(emitter, desktopRecoveryPlaceCode(), window)
+                        false
+                    }
+                )
+                return
+            }
+            index += 1
+        }
+    }
+
+    fn Place(&self, windows AppWindows, key String) void {
+        match col.Get(self.placement, key) {
+            Some(entry): {
+                discard self.placement.Remove(key)
+                if !windows.Windows().Contains(key) return
+                const width = entry.pageView.Width
+                const height = entry.pageView.Height
+                if width > 0 && height > 0 && width <= 16384 && height <= 16384 {
+                    // SAFETY: the newly mapped toplevel is still tracked.
+                    unsafe {
+                        positionWaylandToplevel(nativeWindowHandle(key),
+                            entry.x, entry.y, width, height)
+                    }
+                }
+                if entry.pageView.Maximized { windows.SetMaximized(key, true) }
+            }
+            None: {}
+        }
+    }
+
+    fn Expire(&self) void {
+        self.timer = 0
+        self.pending.Clear()
+    }
+
+    fn Stop(&self) void {
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        match self.dialog {
+            Some(dialog): dialog.Window.Destroy()
+            None: {}
+        }
+    }
+}
+
+fn NewDesktopRecovery() DesktopRecovery {
+    DesktopRecovery {
+        dialog = .None pending = col.NewVec<DesktopRecoveryEntry>()
+        placement = col.NewMap<DesktopRecoveryEntry>() timer = 0
+    }
+}

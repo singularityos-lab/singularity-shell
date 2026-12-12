@@ -1,0 +1,273 @@
+package shell
+
+import keyfile
+import sinty
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.text
+import texts
+
+fn desktopOpenAppCode() u64 { 133 }
+fn desktopKioskCode() u64 { 230 }
+fn desktopKioskRetryCode() u64 { 231 }
+
+fn startDesktopProcess(words texts.List) bool {
+    if words.Len() == 0 return false
+    var arguments = collections.NewList<String>()
+    var index = words.Len()
+    while index > 0 {
+        index -= 1
+        arguments.PushFront(words.At(index))
+    }
+    const vector = glib.NewCTextListOf($arguments)
+    // SAFETY: the vector is live and the subprocess reference is transferred.
+    unsafe {
+        var problem = null<*void>()
+        const child = spawnDesktopSubprocess(vector.Pointer(), 0,
+            addressOf(problem))
+        if !isNull(problem) {
+            warning(glib.ErrorFrom(problem).Message)
+        }
+        if isNull(child) return false
+        gobject.Unref(child)
+        return true
+    }
+}
+
+fn launchDesktopCommand(command String) bool {
+    const words = sinty.ShellSplit(texts.Trim(command))
+    if words.Len() == 0 return false
+    const policy = ReadDesktopLaunchPolicy()
+    if !policy.PermitsProgram(words.At(0)) return false
+    startDesktopProcess(words)
+}
+
+fn launchDesktopEntry(app gio.AppInfo, actionName String) bool {
+    const policy = ReadDesktopLaunchPolicy()
+    if !policy.Visible(app.GetId()) return false
+    markDesktopAppLaunching(app.GetId())
+    match display.DisplayGetDefault() {
+        Some(current): {
+            const displayContext = current.GetAppLaunchContext()
+            const context = gio.AppLaunchContextFrom(displayContext.Pointer(),
+                false)
+            if actionName != "" {
+                if !appInfoIsDesktop(app) return false
+                gio.DesktopAppInfoLaunchAction(app, actionName, context)
+                return true
+            }
+            if appInfoIsDesktop(app) && desktopCrashLaunchEnabled() {
+                return launchObservedDesktopEntry(app, context.Pointer())
+            }
+            const result = gio.AppInfoLaunch(app, context) else problem {
+                warning(problem.Message)
+                return false
+            }
+            return result
+        }
+        None: { return false }
+    }
+}
+
+fn desktopNewWindowAction(app gio.AppInfo) String {
+    if !appInfoIsDesktop(app) return ""
+    const source = gio.DesktopAppInfoGetFilename(app)
+    if source == "" return ""
+    const entry = keyfile.Open(source, keyfile.NoFlags()) else { return "" }
+    const names = entry.StringList("Desktop Entry", "Actions") else { return "" }
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if name == "" continue
+        const group = "Desktop Action " + name
+        const label = match entry.LocaleString(group, "Name") {
+            Ok(value): value
+            Err(_): ""
+        }
+        if text.Contains(texts.Lower(name), "new-window") ||
+            text.Contains(texts.Lower(label), "new window") {
+            if gio.DesktopAppInfoHasAction(app, name) return name + ""
+        }
+    }
+    ""
+}
+
+fn launchDesktopNewWindow(catalog DesktopAppCatalog, id String) bool {
+    match catalog.Resolve(id) {
+        Some(app): launchDesktopEntry(app, desktopNewWindowAction(app))
+        None: false
+    }
+}
+
+fn launchDesktopId(catalog DesktopAppCatalog, id String, actionName String) bool {
+    match catalog.Resolve(id) {
+        Some(app): launchDesktopEntry(app, actionName)
+        None: false
+    }
+}
+
+fn launchDesktopTerminal() void {
+    const candidates = [
+        "singularity-leafs", "singularity-terminal", "kgx", "gnome-terminal",
+        "alacritty", "foot", "kitty", "xterm"
+    ]
+    for candidate in candidates {
+        const program = glib.FindProgramInPath(candidate)
+        if program != "" && launchDesktopCommand(program) return
+    }
+    discard launchDesktopCommand("flatpak run com.raggesilver.BlackBox")
+}
+
+fn loadDesktopAppCatalog() DesktopAppCatalog {
+    const policy = ReadDesktopLaunchPolicy()
+    ScanDesktopApplications(fn(id String) bool capture(policy) {
+        !policy.Visible(id)
+    })
+}
+
+extern c fn desktopAppMonitor() *void as g_app_info_monitor_get
+
+fn desktopAppMonitorObject() gobject.Object {
+    // SAFETY: GIO returns the monitor with a reference owned by this caller.
+    unsafe { return gobject.ObjectFrom(desktopAppMonitor(), true) }
+}
+
+fn WatchDesktopApps(emitter sinty.Emitter) gobject.Object {
+    const monitor = desktopAppMonitorObject()
+    discard gobject.ConnectBare(monitor.Pointer(), "changed",
+        emitter.Handler(desktopAppCatalogCode()))
+    monitor
+}
+
+fn enforceDesktopApplications(
+    catalog DesktopAppCatalog,
+    windows AppWindows,
+    policy DesktopLaunchPolicy
+) bool {
+    if policy.kiosk == "" && policy.blocked.Len() == 0 return false
+    const keys = windows.Windows()
+    var index = 0
+    var kioskRunning = false
+    while index < keys.Len() {
+        const key = keys.At(index)
+        index += 1
+        const raw = windows.AppId(key)
+        const id = dockResolveId(catalog, raw)
+        if !policy.Visible(raw) || !policy.Visible(id) {
+            windows.Close(key)
+            continue
+        }
+        if policy.kiosk != "" {
+            kioskRunning = true
+            if !windows.Maximized(key) { windows.SetMaximized(key, true) }
+        }
+    }
+    kioskRunning
+}
+
+struct DesktopKiosk {
+    state gio.Cancellable
+    appId String
+    started i64
+    retry u32
+    backoff u32
+
+    fn Stop(&self) void {
+        if self.retry != 0 { discard glib.SourceRemove(self.retry) }
+        self.retry = 0
+    }
+
+    fn schedule(&self, runtime sinty.Runtime) void {
+        if self.retry != 0 return
+        if glib.GetMonotonicTime() - self.started > 60000000 {
+            self.backoff = 1
+        }
+        self.retry = runtime.After(self.backoff * 1000, desktopKioskRetryCode())
+        if self.backoff < 15 { self.backoff *= 2 }
+        else { self.backoff = 30 }
+    }
+
+    fn Reconcile(
+        &self,
+        catalog DesktopAppCatalog,
+        windows AppWindows,
+        runtime sinty.Runtime,
+        retrying bool
+    ) void {
+        if retrying { self.retry = 0 }
+        const policy = ReadDesktopLaunchPolicy()
+        const window = enforceDesktopApplications(catalog, windows, policy)
+        const owner = self.state.Pointer()
+        const changed = self.appId != policy.kiosk
+        if changed {
+            self.Stop()
+            self.appId = text.Copy(policy.kiosk)
+            self.backoff = 1
+            sinty.SetObjectNumber(owner, "children", 0.0)
+            const serial = sinty.ObjectNumber(owner, "serial", 0.0) + 1.0
+            sinty.SetObjectNumber(owner, "serial", serial)
+        }
+        if self.appId == "" || window return
+        if sinty.ObjectNumber(owner, "children", 0.0) > 0.0 return
+        if changed || retrying {
+            self.launch(catalog, runtime)
+            return
+        }
+        self.schedule(runtime)
+    }
+
+    fn launch(&self, catalog DesktopAppCatalog, runtime sinty.Runtime) void {
+        const info = match catalog.Resolve(self.appId) {
+            Some(found): found
+            None: { return }
+        }
+        const id = info.GetId()
+        if !ReadDesktopLaunchPolicy().Visible(id) return
+        if !appInfoIsDesktop(info) return
+        const screen = match display.DisplayGetDefault() {
+            Some(found): found
+            None: { return }
+        }
+        const context = screen.GetAppLaunchContext()
+        const emitter = runtime.Emitter()
+        const state = gio.CancellableFrom(self.state.Pointer(), false)
+        const serial = sinty.ObjectNumber(state.Pointer(), "serial", 0.0)
+        const executable = info.GetExecutable()
+        self.started = glib.GetMonotonicTime()
+        markDesktopAppLaunching(id)
+        if launchManagedDesktopEntry(info, context.Pointer(),
+            fn(child i32) void capture($state, emitter, serial, id, executable) {
+                const owner = state.Pointer()
+                const count = sinty.ObjectNumber(owner, "children", 0.0)
+                sinty.SetObjectNumber(owner, "children", count + 1.0)
+                const marker = gio.CancellableFrom(owner, false)
+                watchManagedDesktopChild(child,
+                    fn(pid i32, status i32) void
+                    capture($marker, emitter, serial, id, executable) {
+                        observeDesktopAppExit(pid, status, id, executable)
+                        const owner = marker.Pointer()
+                        if sinty.ObjectNumber(owner, "serial", 0.0) != serial {
+                            return
+                        }
+                        const count = sinty.ObjectNumber(owner, "children", 0.0)
+                        sinty.SetObjectNumber(owner, "children", count - 1.0)
+                        emitter.Emit(desktopKioskCode())
+                    })
+            }) { return }
+        self.schedule(runtime)
+    }
+}
+
+fn NewDesktopKiosk() DesktopKiosk {
+    DesktopKiosk {
+        state = gio.NewCancellable()
+        appId = ""
+        started = 0
+        retry = 0
+        backoff = 1
+    }
+}

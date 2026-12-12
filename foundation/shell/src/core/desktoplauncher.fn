@@ -1,0 +1,566 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.display
+import sit.glib
+import std.format
+import sit.gio as gio
+import std.text
+import texts
+
+fn desktopLauncherQueryCode() u64 { 29 }
+fn desktopLauncherSubmitCode() u64 { 30 }
+fn desktopLauncherPickCode() u64 { 31 }
+fn desktopLauncherCode() u64 { 32 }
+fn desktopShortcutCode() u64 { 33 }
+
+fn desktopTextEvent(emitter sinty.Emitter, code u64, value String) void {
+    const item = gio.NewCancellable()
+    sinty.SetObjectText(item.Pointer(), "value", value)
+    emitter.EmitWith(code, item)
+}
+
+struct DesktopLauncher {
+    Window sit.Window
+    Entry sit.Entry
+    Results sit.Box
+    Empty sit.Label
+    catalog DesktopAppCatalog
+    first String
+    commands bool
+    folders AppFolders
+    folder String
+    settingsIndex SettingsView
+    searchId u64
+    searchTimer glib.Cell
+
+    fn Hide(self) void {
+        self.CancelSearch()
+        self.Window.SetVisible(false)
+    }
+
+    fn CancelSearch(self) void {
+        sinty.SetObjectText(self.Window.Pointer(), remoteSearchTag(), "")
+        const timer = self.searchTimer.Ref()
+        const source = timer.Get()
+        if source != 0 {
+            discard glib.SourceRemove(source)
+            timer.Set(0)
+        }
+    }
+
+    fn Toggle(&self, commands bool, emitter sinty.Emitter) void {
+        if self.Window.GetVisible() && self.commands == commands {
+            self.Hide()
+            return
+        }
+        self.commands = commands
+        self.folder = ""
+        self.catalog = loadDesktopAppCatalog()
+        self.Entry.SetText("")
+        if commands {
+            self.Entry.SetPlaceholderText(i18n.Tr("Enter a command"))
+        } else {
+            self.Entry.SetPlaceholderText(i18n.Tr("Search apps and settings"))
+        }
+        self.Filter(emitter)
+        self.Window.Present()
+        discard self.Entry.GrabFocus()
+    }
+
+    fn Filter(&self, emitter sinty.Emitter) void {
+        self.CancelSearch()
+        self.searchId += 1
+        clearRecentsBox(self.Results)
+        self.first = ""
+        self.Empty.SetVisible(false)
+        if self.commands return
+        const query = texts.Lower(texts.Trim(self.Entry.GetText()))
+        if self.folder != "" {
+            match self.folders.Find(self.folder) {
+                Some(folder): {
+                    self.ShowFolder(folder, query, emitter)
+                    return
+                }
+                None: { self.folder = "" }
+            }
+        }
+        if query != "" {
+            const calculated = launcherMathValue(query)
+            if calculated != "" {
+                self.AppendSearchHit(calculated, i18n.Tr("Result of") + " " + query,
+                    "accessories-calculator-symbolic", "math:" + calculated, emitter)
+            }
+        }
+        var shown = texts.NewList()
+        if query == "" {
+            const order = self.folders.GridOrder()
+            const members = self.folders.Members()
+            var index = 0
+            while index < order.Len() {
+                const item = order.At(index)
+                index += 1
+                if shown.Contains(item) continue
+                if text.StartsWith(item, "folder:") {
+                    self.ShowFolderLink(shortcutSuffix(item, 7), emitter)
+                } else {
+                    if !members.Contains(item) {
+                        self.ShowApplication(item, query, "", emitter)
+                    }
+                }
+                shown.Append(text.Copy(item))
+            }
+            const folders = self.folders.Ids()
+            index = 0
+            while index < folders.Len() {
+                const id = folders.At(index)
+                index += 1
+                if !shown.Contains("folder:" + id) {
+                    self.ShowFolderLink(id, emitter)
+                }
+            }
+            index = 0
+            while index < members.Len() {
+                shown.Append(members.At(index))
+                index += 1
+            }
+        }
+        var index = 0
+        while index < self.catalog.Len() {
+            match self.catalog.At(index) {
+                Some(info): {
+                    const id = info.GetId()
+                    if !shown.Contains(id) {
+                        self.AppendApp(info, query, "", emitter)
+                    }
+                }
+                None: {}
+            }
+            index += 1
+        }
+        if text.ByteLen(query) >= 2 {
+            self.AppendSettingsHits(query, emitter)
+            const timer = self.searchTimer.Ref()
+            const tag = format.U64(self.searchId)
+            const typed = texts.Trim(self.Entry.GetText())
+            const window = sit.WindowFrom(self.Window.Pointer(), false)
+            sinty.SetObjectText(window.Pointer(), remoteSearchTag(), tag)
+            const source = glib.TimeoutAddFull(0, 120,
+                fn() bool capture(timer, tag, typed, emitter, $window) {
+                    timer.Set(0)
+                    searchLauncherProviders(typed, tag, emitter, window)
+                    launchFileSearch(typed, tag, emitter)
+                    searchLauncherScripts(typed, tag, emitter)
+                    false
+                })
+            timer.Set(source)
+        }
+        self.Empty.SetVisible(self.first == "")
+    }
+
+    fn ProviderHits(&self, encoded String, remote bool, emitter sinty.Emitter) void {
+        if !self.Window.GetVisible() || self.commands || self.folder != "" return
+        const signature = if remote { "(sa(ssssa{sv}a(sss)))" } else { "(sa(ssss))" }
+        const result = match sinty.ParseVariant(signature, encoded) {
+            Some(found): found
+            None: { return }
+        }
+        if result.At(0).Text() != format.U64(self.searchId) return
+        const rows = result.At(1)
+        var at = 0
+        while at < rows.Len() {
+            const row = rows.At(at)
+            at += 1
+            if remote {
+                self.AppendRemoteSearchHit(row, emitter)
+            } else {
+                self.AppendSearchHit(
+                    row.At(0).Text(), row.At(1).Text(), row.At(2).Text(),
+                    row.At(3).Text(), emitter
+                )
+            }
+            self.Empty.SetVisible(false)
+        }
+    }
+
+    fn AppendRemoteSearchHit(&self, result sinty.Variant,
+        emitter sinty.Emitter) void {
+        const id = "remote:" + result.At(3).Text()
+        const metadata = result.At(4)
+        const actions = result.At(5)
+        const icon = match metadata.Lookup("icon") {
+            Some(encoded): remoteSearchIcon(encoded)
+            None: .None
+        }
+        const button = launcherSearchHitButton(
+            result.At(0).Text(), result.At(1).Text(), result.At(2).Text(),
+            icon, id, emitter
+        )
+        if self.first == "" { self.first = text.Copy(id) }
+        const row = sit.NewBox(.Horizontal, 4)
+        button.SetHexpand(true)
+        row.Append(button)
+        match remoteSearchPreview(metadata) {
+            Some(preview): {
+                preview.AddCssClass("search-result-preview")
+                preview.SetValign(.Center)
+                row.Append(preview)
+            }
+            None: {}
+        }
+        if actions.Len() == 0 {
+            self.Results.Append(row)
+            return
+        }
+        const extra = sit.NewBox(.Horizontal, 4)
+        extra.AddCssClass("search-result-actions")
+        extra.SetValign(.Center)
+        var index = 0
+        while index < actions.Len() {
+            const item = actions.At(index)
+            index += 1
+            const label = item.At(0).Text()
+            const icon = item.At(1).Text()
+            const choice = if icon == "" { sit.NewButtonWithLabel(label) }
+            else { sit.NewButtonFromIconName(icon) }
+            choice.AddCssClass("flat")
+            choice.AddCssClass("search-result-action")
+            choice.SetTooltipText(label)
+            const target = "remote:" + item.At(2).Text()
+            discard choice.ConnectClicked(fn() void capture(emitter, $target) {
+                desktopTextEvent(emitter, desktopLauncherPickCode(), target)
+            })
+            extra.Append(choice)
+        }
+        row.Append(extra)
+        self.Results.Append(row)
+    }
+
+    fn AppendSearchHit(&self, name String, summary String, icon String, id String,
+        emitter sinty.Emitter) void {
+        const button = launcherSearchHitButton(name, summary, icon, .None,
+            id, emitter)
+        self.Results.Append(button)
+        if self.first == "" { self.first = text.Copy(id) }
+    }
+
+    fn AppendSettingsHits(&self, query String, emitter sinty.Emitter) void {
+        const entries = self.settingsIndex.CachedSettingsEntries()
+        var count = 0
+        var index = 0
+        while index < entries.Len() && count < 10 {
+            const entry = col.At(entries, index)
+            index += 1
+            const title = texts.Lower(entry.Title)
+            const subtitle = texts.Lower(entry.Subtitle)
+            if !text.Contains(title, query) && !text.Contains(subtitle, query) continue
+            const target = "setting:" + entry.PageName + "#" + entry.Title
+            self.AppendSearchHit(entry.Title, entry.PageTitle, entry.IconName, target,
+                emitter)
+            count += 1
+        }
+    }
+
+    fn ShowFolderLink(&self, id String, emitter sinty.Emitter) void {
+        match self.folders.Find(id) {
+            Some(folder): {
+                const button = sit.NewButtonWithLabel(folder.Name)
+                button.AddCssClass("launcher-folder")
+                const key = "folder:" + id
+                if self.first == "" { self.first = text.Copy(key) }
+                const destination = text.Copy(key)
+                discard button.ConnectClicked(fn() void capture(emitter, $key) {
+                    desktopTextEvent(emitter, desktopLauncherPickCode(), key)
+                })
+                launcherFolderTarget(button, destination, emitter)
+                self.Results.Append(button)
+            }
+            None: {}
+        }
+    }
+
+    fn ShowFolder(&self, folder AppFolder, query String, emitter sinty.Emitter) void {
+        const controls = sit.NewBox(.Horizontal, 6)
+        const back = sit.NewButtonWithLabel(i18n.Tr("Back"))
+        discard back.ConnectClicked(fn() void capture(emitter) {
+            desktopTextEvent(emitter, desktopFolderEditCode(), "back")
+        })
+        controls.Append(back)
+        const title = sit.NewEntry()
+        title.SetText(folder.Name)
+        title.SetHexpand(true)
+        const pointer = title.Pointer()
+        discard title.ConnectActivate(fn() void capture(emitter, pointer) {
+            const name = sit.EntryFrom(pointer, false).GetText()
+            desktopTextEvent(emitter, desktopFolderEditCode(), "rename:" + name)
+        })
+        controls.Append(title)
+        addDockMenuButton(controls, emitter, i18n.Tr("Dissolve Folder"),
+            "dissolve", desktopFolderEditCode())
+        self.Results.Append(controls)
+        var index = 0
+        while index < folder.Apps.Len() {
+            const id = text.Copy(self.folder)
+            self.ShowApplication(folder.Apps.At(index), query, id, emitter)
+            index += 1
+        }
+        self.Empty.SetVisible(self.first == "")
+    }
+
+    fn ShowApplication(&self, id String, query String, folder String,
+        emitter sinty.Emitter) void {
+        match self.catalog.Resolve(id) {
+            Some(info): self.AppendApp(info, query, folder, emitter)
+            None: {}
+        }
+    }
+
+    fn AppendApp(&self, info gio.AppInfo, query String, folder String,
+        emitter sinty.Emitter) void {
+        if !info.ShouldShow() return
+        const id = info.GetId()
+        if query != "" && !text.Contains(texts.Lower(info.GetDisplayName()), query) &&
+            !text.Contains(texts.Lower(id), query) { return }
+        if self.first == "" { self.first = text.Copy(id) }
+        const button = launcherApplicationButton(info)
+        const chosen = text.Copy(id)
+        discard button.ConnectClicked(fn() void capture(emitter, $chosen) {
+            desktopTextEvent(emitter, desktopLauncherPickCode(), chosen)
+        })
+        if folder != "" {
+            const row = sit.NewBox(.Horizontal, 6)
+            button.SetHexpand(true)
+            row.Append(button)
+            addDockMenuButton(row, emitter, i18n.Tr("Remove from Folder"),
+                "remove:" + id, desktopFolderEditCode())
+            self.Results.Append(row)
+            return
+        }
+        if query == "" {
+            discard sinty.AttachDragSource(button, "shell-launcher-app", id,
+                "launcher-app-dragged")
+            launcherFolderTarget(button, id, emitter)
+        }
+        self.Results.Append(button)
+    }
+
+    fn Drop(&self, data String, emitter sinty.Emitter) void {
+        const payload = match sinty.ParseVariant("(ss)", data) {
+            Some(found): found
+            None: { return }
+        }
+        const app = payload.At(0).Text()
+        const target = payload.At(1).Text()
+        if app == target || self.folders.Members().Contains(app) return
+        match self.catalog.Resolve(app) {
+            None: { return }
+            Some(info): { if !info.ShouldShow() return }
+        }
+        if text.StartsWith(target, "folder:") {
+            self.folders.AddApp(shortcutSuffix(target, 7), app)
+        } else {
+            match self.catalog.Resolve(target) {
+                Some(info): {
+                    if !info.ShouldShow() return
+                    discard self.folders.Create(i18n.Tr("New Folder"),
+                        target, app)
+                }
+                None: { return }
+            }
+        }
+        self.Filter(emitter)
+    }
+
+    fn EditFolder(&self, data String, emitter sinty.Emitter) void {
+        if self.folder == "" return
+        if data == "back" || data == "dissolve" {
+            if data == "dissolve" { self.folders.Remove(self.folder) }
+            self.folder = ""
+            self.Entry.SetText("")
+        }
+        if text.StartsWith(data, "rename:") {
+            const name = texts.Trim(shortcutSuffix(data, 7))
+            if name != "" { self.folders.Rename(self.folder, name) }
+        }
+        if text.StartsWith(data, "remove:") {
+            self.folders.RemoveApp(self.folder, shortcutSuffix(data, 7))
+        }
+        self.Filter(emitter)
+    }
+
+    fn Submit(&self, emitter sinty.Emitter) void {
+        if self.commands {
+            if launchDesktopCommand(self.Entry.GetText()) { self.Hide() }
+            return
+        }
+        const first = text.Copy(self.first)
+        self.Pick(first, emitter)
+    }
+
+    fn Pick(&self, id String, emitter sinty.Emitter) void {
+        if text.StartsWith(id, "file:") {
+            if openLauncherFile(shortcutSuffix(id, 5)) { self.Hide() }
+            return
+        }
+        if text.StartsWith(id, "script:") {
+            const command = shortcutSuffix(id, 7)
+            if text.StartsWith(command, "cmd:") &&
+                launchDesktopCommand(shortcutSuffix(command, 4)) { self.Hide() }
+            return
+        }
+        if text.StartsWith(id, "remote:") {
+            if activateLauncherRemote(shortcutSuffix(id, 7)) { self.Hide() }
+            return
+        }
+        if text.StartsWith(id, "math:") {
+            match display.DisplayGetDefault() {
+                Some(current): {
+                    display.ClipboardSetText(current.GetClipboard(), shortcutSuffix(id, 5))
+                    self.Hide()
+                }
+                None: {}
+            }
+            return
+        }
+        if text.StartsWith(id, "setting:") {
+            desktopTextEvent(emitter, shellOpenSettingsCode(), shortcutSuffix(id, 8))
+            self.Hide()
+            return
+        }
+        if text.StartsWith(id, "folder:") {
+            self.folder = shortcutSuffix(id, 7)
+            self.Entry.SetText("")
+            self.Filter(emitter)
+            return
+        }
+        if id != "" && launchDesktopId(self.catalog, id, "") { self.Hide() }
+    }
+}
+
+fn launcherApplicationButton(info gio.AppInfo) sit.Button {
+    const row = sit.NewBox(.Horizontal, 12)
+    match info.GetIcon() {
+        Some(icon): {
+            const image = sit.NewImageFromGicon(icon)
+            image.SetPixelSize(32)
+            row.Append(image)
+        }
+        None: {
+            const image = sit.NewImageFromIconName("application-x-executable")
+            image.SetPixelSize(32)
+            row.Append(image)
+        }
+    }
+    const label = sit.NewLabel(info.GetDisplayName())
+    label.SetXalign(0.0)
+    label.SetHexpand(true)
+    row.Append(label)
+    const button = sit.NewButton()
+    button.SetChild(row)
+    button.AddCssClass("flat")
+    button.AddCssClass("launcher-app")
+    button
+}
+
+fn launcherSearchHitButton(name String, summary String, icon String,
+    supplied Option<gio.Icon>, id String, emitter sinty.Emitter) sit.Button {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.AddCssClass("launcher-app")
+    const row = sit.NewBox(.Horizontal, 12)
+    const image = sit.NewImageFromIconName(icon)
+    match supplied {
+        Some(found): image.SetFromGicon(found)
+        None: {}
+    }
+    image.SetPixelSize(28)
+    row.Append(image)
+    const labels = sit.NewBox(.Vertical, 0)
+    const title = sit.NewLabel(name)
+    title.SetXalign(0.0)
+    labels.Append(title)
+    if summary != "" {
+        const detail = sit.NewLabel(summary)
+        detail.SetXalign(0.0)
+        detail.SetEllipsize(.End)
+        detail.SetMaxWidthChars(56)
+        detail.AddCssClass("dim-label")
+        labels.Append(detail)
+    }
+    row.Append(labels)
+    button.SetChild(row)
+    const target = text.Copy(id)
+    discard button.ConnectClicked(fn() void capture(emitter, target) {
+        desktopTextEvent(emitter, desktopLauncherPickCode(), target)
+    })
+    button
+}
+
+fn NewDesktopLauncher(app sit.Application, settingsIndex SettingsView,
+    emitter sinty.Emitter) DesktopLauncher {
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-launcher")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    styleDesktopWindow(window, "launcher-window")
+    const root = sit.NewBox(.Vertical, 12)
+    root.AddCssClass("launcher")
+    root.SetSizeRequest(520, -1)
+
+    const entry = sit.NewEntry()
+    entry.AddCssClass("launcher-search")
+    entry.SetPlaceholderText(i18n.Tr("Search apps and settings"))
+    discard entry.ConnectChanged(emitter.Handler(desktopLauncherQueryCode()))
+    discard entry.ConnectActivate(emitter.Handler(desktopLauncherSubmitCode()))
+    root.Append(entry)
+
+    const results = sit.NewBox(.Vertical, 4)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetMaxContentHeight(420)
+    scroll.SetChild(results)
+    root.Append(scroll)
+
+    const empty = sit.NewLabel(i18n.Tr("No results found"))
+    empty.AddCssClass("dim-label")
+    empty.SetVisible(false)
+    root.Append(empty)
+
+    window.SetChild(root)
+    window.SetVisible(false)
+    DesktopLauncher {
+        Window = window Entry = entry Results = results Empty = empty
+        catalog = loadDesktopAppCatalog() first = "" commands = false
+        folders = NewAppFolders(gio.NewSettings(desktopIdentifier())) folder = ""
+        settingsIndex = SettingsViewHandle(settingsIndex.Handle(), false)
+        searchId = 0 searchTimer = glib.NewCell()
+    }
+}
+
+fn desktopFolderDropCode() u64 { 104 }
+fn desktopFolderEditCode() u64 { 105 }
+
+fn launcherFolderTarget(
+    button sit.Button, target String, emitter sinty.Emitter
+) void {
+    const destination = text.Copy(target)
+    discard sinty.AttachDropTarget(button, "shell-launcher-app",
+        fn(x f64, y f64) void { discard x discard y },
+        fn() void {},
+        fn(source String, x f64, y f64) bool capture(emitter, $destination) {
+            discard x
+            discard y
+            if source == destination return false
+            const event = sinty.VariantTuple2(sinty.VariantText(source),
+                sinty.VariantText(destination))
+            desktopTextEvent(emitter, desktopFolderDropCode(), event.Print())
+            true
+        }
+    )
+}

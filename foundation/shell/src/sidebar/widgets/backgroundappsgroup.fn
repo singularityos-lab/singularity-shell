@@ -1,73 +1,134 @@
 package shell
 
 import sinty
-import sinty.collections as col
 import sinty.i18n
+import sinty.services
 import sit
-import std.text
+import sit.gio as gio
+import std.collections
 
-// Snapshot of a headless background application reported by the portal.
-struct BackgroundAppEntry implements col.Cloner<BackgroundAppEntry> {
-    // Application identifier.
-    AppId String
-    // Human-readable application name.
-    DisplayName String
-    // Optional status message reported by the app.
-    Message String
-    // Icon name representing the app.
-    IconName String
+fn syncSystemBackgroundApps(root *void) void {
+    const group = sinty.ObjectPointer(root, "system-background-apps")
+    if isNull(group) return
+    const hide = sinty.ObjectHas(root, "system-shade-form") ||
+        sinty.ObjectHas(root, "quick-settings-editing")
+    sinty.SetObjectNumber(group, "background-suppressed",
+        if hide { 1.0 } else { 0.0 })
+    const found = sinty.ObjectNumber(group, "background-found", 0.0) != 0.0
+    sit.WidgetFrom(group, false).SetVisible(found && !hide)
+}
 
-    // Returns a deep copy of this BackgroundAppEntry.
-    fn Clone(self) BackgroundAppEntry {
-        BackgroundAppEntry {
-            AppId = text.Copy(self.AppId)
-            DisplayName = text.Copy(self.DisplayName)
-            Message = text.Copy(self.Message)
-            IconName = text.Copy(self.IconName)
+fn setBackgroundAppIdentity(
+    row sinty.ActionRow,
+    icon sit.Image,
+    appId String
+) void {
+    match gio.DesktopAppInfoNew(appId + ".desktop") {
+        Some(found): {
+            row.SetTitle(found.GetDisplayName())
+            const info = gio.AppInfoFrom(found.Pointer(), false)
+            match info.GetIcon() {
+                Some(gicon): { icon.SetFromGicon(gicon) }
+                None: {}
+            }
         }
+        None: {}
     }
 }
 
-// Preferences group listing background apps with per-app Stop buttons.
-struct BackgroundAppsGroup {
-    // Root vertical group container.
-    Root sit.Box
-    // Dynamic list of background application rows.
-    ListBox sit.Box
-
-    // Rebuilds the list of background apps and hides the group when empty.
-    fn Rebuild(
-        self,
-        apps col.Vec<BackgroundAppEntry>,
-        onStopButton fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.ListBox)
-        var i = 0
-        while i < apps.Len() {
-            const app = col.At(apps, i)
-            const row = sinty.NewActionRow(app.DisplayName, app.Message)
-            const stopBtn = sit.NewButtonWithLabel(i18n.Tr("Stop"))
-            stopBtn.SetValign(.Center)
-            onStopButton(app.AppId, sit.ButtonFrom(stopBtn.Pointer(), false))
-            row.AddSuffix(stopBtn)
-            self.ListBox.Append(row.Row)
-            i += 1
-        }
-        self.Root.SetVisible(apps.Len() > 0)
-    }
+fn addBackgroundAppRow(
+    group sinty.PreferencesGroup,
+    bus sinty.Bus,
+    $app services.BackgroundApp
+) void {
+    const row = sinty.NewActionRow(app.AppId, app.Message)
+    row.Row.SetActivatable(false)
+    const icon = sit.NewImageFromIconName("application-x-executable")
+    icon.SetPixelSize(24)
+    icon.SetMarginEnd(12)
+    setBackgroundAppIdentity(row, icon, app.AppId)
+    row.AddPrefix(icon)
+    const stop = sit.NewButtonWithLabel(i18n.Tr("Stop"))
+    stop.SetValign(.Center)
+    const button = stop.Pointer()
+    const owner = group.Root.Pointer()
+    discard stop.ConnectClicked(fn() void capture(bus, button, owner, $app) {
+        sit.ButtonFrom(button, false).SetSensitive(false)
+        const live = sit.BoxFrom(owner, false)
+        services.StopBackgroundApp(bus, app, fn(stopped bool) void
+            capture(bus, $live) {
+                discard stopped
+                refreshBackgroundApps(bus, live.Pointer())
+            }
+        )
+    })
+    row.AddSuffix(stop)
+    group.AddRow(row.Row)
 }
 
-// Constructs a hidden-by-default BackgroundAppsGroup.
-fn NewBackgroundAppsGroup() BackgroundAppsGroup {
-    const root = sit.NewBox(.Vertical, 6)
-    root.AddCssClass("preferences-group")
-    root.AddCssClass("background-apps-group")
-    const title = sit.NewLabel(i18n.Tr("Background Apps"))
-    title.AddCssClass("heading")
-    title.SetHalign(.Start)
-    root.Append(title)
-    const listBox = sit.NewBox(.Vertical, 4)
-    root.Append(listBox)
-    root.SetVisible(false)
-    BackgroundAppsGroup { Root = root ListBox = listBox }
+fn rebuildBackgroundApps(
+    group sinty.PreferencesGroup,
+    bus sinty.Bus,
+    $reply Option<own collections.Queue<services.BackgroundApp>>
+) void {
+    group.Clear()
+    var found = false
+    match $reply {
+        Some(available): {
+            var apps = available
+            while true {
+                match apps.Dequeue() {
+                    Some(app): {
+                        addBackgroundAppRow(group, bus, $app)
+                        found = true
+                    }
+                    None: { break }
+                }
+            }
+        }
+        None: {}
+    }
+    const root = group.Root.Pointer()
+    sinty.SetObjectNumber(root, "background-found",
+        if found { 1.0 } else { 0.0 })
+    const hide = sinty.ObjectNumber(root, "background-suppressed", 0.0) != 0.0
+    group.Root.SetVisible(found && !hide)
+}
+
+fn refreshBackgroundApps(bus sinty.Bus, root *void) void {
+    const hold = sit.BoxFrom(root, false)
+    services.ReadBackgroundApps(
+        bus,
+        fn($reply Option<own collections.Queue<services.BackgroundApp>>) void
+        capture(bus, $hold) {
+            rebuildBackgroundApps(
+                sinty.PreferencesGroupFrom(hold.Pointer()), bus, $reply
+            )
+        }
+    )
+}
+
+fn addSystemBackgroundApps(root *void, content sit.Box) void {
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Background Apps"))
+    group.SetDescription(i18n.Tr("Running with no open windows."))
+    group.Root.AddCssClass("background-apps-group")
+    group.Root.SetMarginTop(10)
+    group.Root.SetVisible(false)
+    content.Append(group.Root)
+    const owner = group.Root.Pointer()
+    sinty.SetObjectPointer(root, "system-background-apps", owner)
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const watches = services.WatchBackgroundApps(bus, fn() void
+        capture(bus, owner) {
+            refreshBackgroundApps(bus, owner)
+        }
+    )
+    discard group.Root.ConnectDestroy(fn() void capture(bus, watches) {
+        bus.Unsubscribe(watches[0])
+        bus.Unsubscribe(watches[1])
+    })
+    refreshBackgroundApps(bus, owner)
 }

@@ -1,0 +1,113 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.parse
+import texts
+
+extern c fn requestShellCursorPosition() i32
+as singularity_wayland_request_cursor_position
+
+extern c fn watchShellCursorPosition(
+    callback extern c fn(i32, i32, *void) void,
+    owner *void
+) void as singularity_wayland_set_cursor_position_callback
+
+export c var cursorRequestAddress usize as shell_cursor_request_address = 0
+
+extern c fn shellCursorPositionArrived(
+    x i32,
+    y i32,
+    owner *void
+) void as shell_cursor_position_arrived {
+    // SAFETY: the desktop thread owns the cursor request and callback.
+    unsafe {
+        if isNull(owner) || pointerAddress(owner) != cursorRequestAddress return
+    }
+    if sinty.ObjectNumber(owner, "cursor-position-pending", 0.0) == 0.0 return
+    sinty.SetObjectNumber(owner, "cursor-position-pending", 0.0)
+    sinty.EmitObjectText(
+        owner, "cursor-position-arrived", format.I32(x) + "," + format.I32(y)
+    )
+}
+
+fn requestCursorPosition(owner *void) bool {
+    if sinty.ObjectNumber(owner, "cursor-position-pending", 0.0) != 0.0 {
+        return true
+    }
+    const previous = sinty.ObjectNumber(owner, "cursor-position-id", 0.0)
+    const generation = previous + 1.0
+    sinty.SetObjectNumber(owner, "cursor-position-id", generation)
+    sinty.SetObjectNumber(owner, "cursor-position-pending", 1.0)
+    // SAFETY: the shell owns the compositor connection.
+    unsafe {
+        if requestShellCursorPosition() == 0 {
+            sinty.SetObjectNumber(owner, "cursor-position-pending", 0.0)
+            return false
+        }
+    }
+    const retained = gobject.Own(owner, false)
+    discard glib.TimeoutAddFull(
+        0, 500,
+        fn() bool capture(retained, generation) {
+            if sinty.ObjectNumber(retained, "cursor-position-id", 0.0) ==
+                generation
+            {
+                sinty.SetObjectNumber(
+                    retained, "cursor-position-pending", 0.0
+                )
+            }
+            gobject.Unref(retained)
+            false
+        }
+    )
+    true
+}
+
+// Tracks one cursor position request through the compositor.
+struct CursorPositionRequest {
+    carrier gio.Cancellable
+
+    // Coalesces repeat requests while waiting for the compositor.
+    fn Request(self) bool {
+        requestCursorPosition(self.carrier.Pointer())
+    }
+
+    // Runs the handler when a requested compositor position arrives.
+    fn OnReceived(self, $handler fn(i32, i32) void) void {
+        sinty.OnObjectText(
+            self.carrier.Pointer(),
+            "cursor-position-arrived",
+            fn(value String) void capture($handler) {
+                const parts = texts.Split(value, 44)
+                const x = parse.I32(parts.At(0)) else { return }
+                const y = parse.I32(parts.At(1)) else { return }
+                handler(x, y)
+            }
+        )
+    }
+
+    fn drop(&self) void {
+        // SAFETY: the desktop thread owns the native callback target.
+        unsafe {
+            if pointerAddress(self.carrier.Pointer()) == cursorRequestAddress {
+                cursorRequestAddress = 0
+            }
+        }
+    }
+}
+
+// Binds the cursor request controller to the existing Wayland connection.
+fn NewCursorPositionRequest() CursorPositionRequest {
+    const carrier = gio.NewCancellable()
+    const owner = carrier.Pointer()
+    // SAFETY: the registered pointer is checked before callback use.
+    unsafe {
+        cursorRequestAddress = pointerAddress(owner)
+        watchShellCursorPosition(shellCursorPositionArrived, owner)
+    }
+    CursorPositionRequest { carrier = carrier }
+}

@@ -1,83 +1,428 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.glib
+import sit.gobject as gobject
+import std.bytes
+import std.path
 import std.text
+import texts
 
-// Focus Mode editor page (activation, name, allowed people/apps, schedules).
+// Holds the editor for a saved Focus mode.
 struct FocusModePage {
-    // Underlying SettingsPage container.
+    // The settings-page frame.
     Page SettingsPage
-    // Toggle activating this focus mode immediately.
-    TurnOnRow SettingsSwitchRow
-    // Editable focus mode display name.
-    NameRow sinty.EntryRow
-    // Allow time-sensitive notifications exception toggle.
-    TimeSensitiveRow SettingsSwitchRow
-    // Dynamic list of allowed people.
-    PeopleBox sit.Box
-    // Dynamic list of allowed apps.
-    AppsBox sit.Box
-    // Dynamic list of automatic schedules.
-    SchedulesBox sit.Box
-    // Focus mode identifier.
-    ModeId String
 }
 
-// Constructs a FocusModePage for modeId.
-fn NewFocusModePage(
-    modeId String,
-    modeName String,
-    active bool,
-    allowTimeSensitive bool,
-    $onBack fn() void
-) FocusModePage {
-    const page = NewSettingsPage(modeName, $onBack)
+fn saveNotificationFocusModes(modes FocusModeSet) bool {
+    const file = focusModesPath()
+    if glib.MkdirWithParents(path.Parent(file), 448) != 0 {
+        glib.Warning("", "focus: could not create the modes directory")
+        return false
+    }
+    const data = bytes.FromText(modes.ToData())
+    match glib.FileSetContents(
+        file,
+        data,
+        glib.FileSetContentsFlagsConsistent(),
+        384
+    ) {
+        Ok: { return true }
+        Err(problem): glib.Warning(
+            "",
+            "focus: could not save modes: " + problem.Message
+        )
+    }
+    false
+}
 
+fn updateNotificationFocusMode(id String, modify fn(&FocusMode) void) bool {
+    var modes = loadShellFocusModes()
+    const index = modes.IndexOf(id)
+    if index < 0 return false
+    var mode = col.At(modes.Modes, index)
+    modify(&mode)
+    modes.Modes.Put(index, $mode)
+    saveNotificationFocusModes(modes)
+}
+
+fn focusModeAt(owner *void) String {
+    sinty.ObjectText(owner, "focus-edit-id")
+}
+
+fn focusRemoveButton() sit.Button {
+    const button = sit.NewButtonFromIconName("list-remove-symbolic")
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.SetValign(.Center)
+    button.SetTooltipText(i18n.Tr("Remove"))
+    button
+}
+
+fn focusAddRow(title String, subtitle String) sinty.ActionRow {
+    const row = sinty.NewActionRow(i18n.Tr(title), i18n.Tr(subtitle))
+    row.SetIconName("list-add-symbolic")
+    row.Row.SetActivatable(true)
+    row.AddSuffix(notificationChevron())
+    row
+}
+
+fn focusAppIcon(catalog DesktopAppCatalog, key String) sit.Image {
+    const icon = sit.NewImageFromIconName("application-x-executable")
+    icon.SetPixelSize(24)
+    icon.SetMarginEnd(8)
+    match NotificationAppIcon(catalog, key) {
+        Some(found): icon.SetFromGicon(found)
+        None: {}
+    }
+    icon
+}
+
+fn fillFocusPeople(owner *void, viewPointer *void, mode FocusMode) void {
+    const group = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(owner, "focus-edit-people")
+    )
+    group.Clear()
+    var index = 0
+    while index < mode.AllowedPeople.Len() {
+        const person = col.At(mode.AllowedPeople, index)
+        index += 1
+        var handles = texts.NewList()
+        var handle = 0
+        while handle < person.Handles.Len() {
+            handles.Append(col.TextAt(person.Handles, handle))
+            handle += 1
+        }
+        const row = sinty.NewActionRow(person.Name, texts.Join(handles, ", "))
+        row.SetIconName("avatar-default-symbolic")
+        const remove = focusRemoveButton()
+        const name = text.Copy(person.Name)
+        discard remove.ConnectClicked(
+            fn() void capture(owner, viewPointer, $name) {
+                const changed = updateNotificationFocusMode(
+                    focusModeAt(owner),
+                    fn(&item FocusMode) void capture($name) {
+                        var cursor = 0
+                        while cursor < item.AllowedPeople.Len() {
+                            if col.At(item.AllowedPeople, cursor).Name == name {
+                                discard item.AllowedPeople.RemoveAt(cursor)
+                                return
+                            }
+                            cursor += 1
+                        }
+                    })
+                if changed { fillFocusModeLists(owner, viewPointer) }
+            })
+        row.AddSuffix(remove)
+        group.AddRow(row.Row)
+    }
+    const add = focusAddRow(
+        "Add People" + glib.UnicharToUtf8(8230),
+        "Pick from your contacts"
+    )
+    add.OnActivated(fn() void capture(viewPointer, owner) {
+        const page = NewFocusPeoplePage(
+            SettingsViewHandle(viewPointer, false),
+            focusModeAt(owner)
+        )
+        SettingsViewHandle(viewPointer, false).OpenSubpage(page, "focus-people")
+    })
+    group.AddRow(add.Row)
+}
+
+fn fillFocusApps(owner *void, viewPointer *void, mode FocusMode) void {
+    const group = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(owner, "focus-edit-apps")
+    )
+    const catalog = notificationCatalog()
+    group.Clear()
+    var index = 0
+    while index < mode.AllowedApps.Len() {
+        const key = col.TextAt(mode.AllowedApps, index)
+        index += 1
+        const row = sinty.NewActionRow(
+            NotificationAppDisplayName(catalog, key),
+            ""
+        )
+        row.AddPrefix(focusAppIcon(catalog, key))
+        const remove = focusRemoveButton()
+        discard remove.ConnectClicked(
+            fn() void capture(owner, viewPointer, $key) {
+                if updateNotificationFocusMode(
+                    focusModeAt(owner),
+                    fn(&item FocusMode) void capture($key) {
+                        var cursor = 0
+                        while cursor < item.AllowedApps.Len() {
+                            if col.TextAt(item.AllowedApps, cursor) == key {
+                                discard item.AllowedApps.RemoveAt(cursor)
+                                return
+                            }
+                            cursor += 1
+                        }
+                    }) { fillFocusModeLists(owner, viewPointer) }
+            })
+        row.AddSuffix(remove)
+        group.AddRow(row.Row)
+    }
+    const add = focusAddRow(
+        "Add Apps" + glib.UnicharToUtf8(8230),
+        "Pick apps that may notify you"
+    )
+    add.OnActivated(fn() void capture(viewPointer, owner) {
+        const page = NewFocusAppsPage(
+            SettingsViewHandle(viewPointer, false),
+            focusModeAt(owner)
+        )
+        SettingsViewHandle(viewPointer, false).OpenSubpage(page, "focus-apps")
+    })
+    group.AddRow(add.Row)
+}
+
+fn fillFocusSchedules(owner *void, viewPointer *void, mode FocusMode) void {
+    const group = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(owner, "focus-edit-schedules")
+    )
+    group.Clear()
+    var index = 0
+    while index < mode.Schedules.Len() {
+        const position = index
+        index += 1
+        const schedule = col.At(mode.Schedules, position)
+        const row = sinty.NewActionRow(
+            notificationScheduleTitle(schedule),
+            notificationScheduleDays(schedule.Days)
+        )
+        row.SetIconName("preferences-system-time-symbolic")
+        row.Row.SetActivatable(true)
+        const toggle = sit.NewSwitch()
+        toggle.SetValign(.Center)
+        toggle.SetActive(schedule.Enabled)
+        toggle.SetTooltipText(i18n.Tr("Use this schedule"))
+        const widget = toggle.Pointer()
+        discard gobject.ConnectNotice(
+            toggle.Pointer(),
+            "notify::active",
+            fn() void capture(owner, widget, position) {
+                const enabled = sit.SwitchFrom(widget, false).GetActive()
+                discard updateNotificationFocusMode(
+                    focusModeAt(owner),
+                    fn(&item FocusMode) void capture(position, enabled) {
+                        if position >= item.Schedules.Len() return
+                        var edited = col.At(item.Schedules, position)
+                        edited.Enabled = enabled
+                        item.Schedules.Put(position, $edited)
+                    })
+            })
+        row.AddSuffix(toggle)
+        row.AddSuffix(notificationChevron())
+        row.OnActivated(fn() void capture(owner, viewPointer, position) {
+            openNotificationSchedule(viewPointer, focusModeAt(owner), position)
+        })
+        group.AddRow(row.Row)
+    }
+    const add = focusAddRow(
+        "Add Schedule" + glib.UnicharToUtf8(8230),
+        "Pick days and hours"
+    )
+    add.OnActivated(fn() void capture(owner, viewPointer) {
+        openNotificationSchedule(viewPointer, focusModeAt(owner), -1)
+    })
+    group.AddRow(add.Row)
+}
+
+fn fillFocusModeLists(owner *void, viewPointer *void) void {
+    const mode = match loadShellFocusModes().Find(focusModeAt(owner)) {
+        Some(found): found
+        None: { return }
+    }
+    fillFocusPeople(owner, viewPointer, mode)
+    fillFocusApps(owner, viewPointer, mode)
+    fillFocusSchedules(owner, viewPointer, mode)
+}
+
+fn focusModeSwitch(
+    owner *void,
+    title String,
+    subtitle String,
+    active bool,
+    $write fn(&FocusMode, bool) void
+) sinty.SwitchRow {
+    const row = sinty.NewSwitchRow(i18n.Tr(title), i18n.Tr(subtitle), active)
+    const pointer = row.Switch.Pointer()
+    discard gobject.ConnectNotice(
+        row.Switch.Pointer(),
+        "notify::active",
+        fn() void capture(owner, pointer, $write) {
+            const enabled = sit.SwitchFrom(pointer, false).GetActive()
+            discard updateNotificationFocusMode(
+                focusModeAt(owner),
+                fn(&item FocusMode) void capture(write, enabled) {
+                    write(&item, enabled)
+                })
+        })
+    row
+}
+
+fn observeFocusModeStatus(owner *void, row sinty.SwitchRow) void {
+    const toggle = row.Switch.Pointer()
+    const actionRow = row.Action.Row.Pointer()
+    discard gobject.ConnectNotice(
+        toggle,
+        "notify::active",
+        fn() void capture(owner, toggle) {
+            if sinty.ObjectHas(owner, "focus-edit-syncing") return
+            const id = focusModeAt(owner)
+            if sit.SwitchFrom(toggle, false).GetActive() {
+                setNotificationFocus(id, 0)
+            } else {
+                const active = notificationFocusStatus(owner).LookupText(
+                    "mode-id",
+                    ""
+                )
+                if active == id {
+                    setNotificationFocus("", 0)
+                }
+            }
+        })
+    watchNotificationFocus(
+        sit.WidgetFrom(owner, false),
+        fn(status sinty.Variant) void capture(owner, toggle, actionRow) {
+            const activeMode = status.LookupText("mode-id", "")
+            const active = activeMode == focusModeAt(owner)
+            const reason = status.LookupText("reason", "")
+            const subtitle = if active &&
+                reason != "manual" { notificationFocusReasonLabel(reason) }
+            else { i18n.Tr("Stays on until you turn it off") }
+            sinty.SetObjectText(owner, "focus-edit-syncing", "1")
+            sit.SwitchFrom(toggle, false).SetActive(active)
+            sinty.ActionRowFrom(actionRow).SetSubtitle(subtitle)
+            sinty.ForgetObjectData(owner, "focus-edit-syncing")
+        })
+}
+
+fn removeNotificationFocusMode(id String) bool {
+    var modes = loadShellFocusModes()
+    const index = modes.IndexOf(id)
+    if index < 0 || col.At(modes.Modes, index).Builtin return false
+    discard modes.Modes.RemoveAt(index)
+    if !saveNotificationFocusModes(modes) return false
+    match NotificationSettings() {
+        Some(settings): {
+            if settings.GetString("focus-mode") == id {
+                discard settings.SetString("focus-mode", FocusDoNotDisturb())
+            }
+        }
+        None: {}
+    }
+    true
+}
+
+// Builds the editor for a saved Focus mode.
+fn NewFocusModePage(settingsView SettingsView, mode FocusMode) FocusModePage {
+    const viewPointer = settingsView.Handle()
+    const page = NewSettingsPage(
+        notificationFocusDisplayName(mode),
+        fn() void capture(viewPointer) {
+            SettingsViewHandle(viewPointer, false).NavigateTo("notifications")
+        })
+    page.BackButton.SetVisible(true)
+    const owner = page.Root.Pointer()
+    sinty.SetObjectText(owner, "focus-edit-id", mode.Id)
     const status = sinty.NewPreferencesGroup(i18n.Tr("Status"))
-    const onRow = NewSettingsSwitchRow(
+    const on = sinty.NewSwitchRow(
         i18n.Tr("Turn On Now"),
         i18n.Tr("Stays on until you turn it off"),
-        active
+        false
     )
-    const nameRow = sinty.NewEntryRow(i18n.Tr("Name"), modeName)
-    status.AddRow(onRow.Row.Row)
-    status.AddRow(nameRow.Row)
-    page.AddGroup(status)
-
-    const exceptions = sinty.NewPreferencesGroup(i18n.Tr("Exceptions"))
-    const tsRow = NewSettingsSwitchRow(
-        i18n.Tr("Time-Sensitive Notifications"),
-        i18n.Tr("Allow urgent alerts to break through"),
-        allowTimeSensitive
-    )
-    exceptions.AddRow(tsRow.Row.Row)
-    page.AddGroup(exceptions)
-
-    const people = sinty.NewPreferencesGroup(i18n.Tr("Allowed People"))
-    const peopleBox = sit.NewBox(.Vertical, 4)
-    people.AddRow(peopleBox)
-    page.AddGroup(people)
-
-    const apps = sinty.NewPreferencesGroup(i18n.Tr("Allowed Apps"))
-    const appsBox = sit.NewBox(.Vertical, 4)
-    apps.AddRow(appsBox)
-    page.AddGroup(apps)
-
-    const sched = sinty.NewPreferencesGroup(i18n.Tr("Schedules"))
-    const schedBox = sit.NewBox(.Vertical, 4)
-    sched.AddRow(schedBox)
-    page.AddGroup(sched)
-
-    FocusModePage {
-        Page = page
-        TurnOnRow = onRow
-        NameRow = nameRow
-        TimeSensitiveRow = tsRow
-        PeopleBox = peopleBox
-        AppsBox = appsBox
-        SchedulesBox = schedBox
-        ModeId = text.Copy(modeId)
+    status.AddRow(on.Action.Row)
+    observeFocusModeStatus(owner, on)
+    if !mode.Builtin {
+        const name = sinty.NewEntryRow(i18n.Tr("Name"), mode.Name)
+        const pointer = name.Row.Pointer()
+        name.OnChanged(fn() void capture(owner, pointer) {
+            const label = texts.Trim(sinty.EntryRowFrom(pointer).Text())
+            if label == "" return
+            discard updateNotificationFocusMode(
+                focusModeAt(owner),
+                fn(&item FocusMode) void capture($label) {
+                    item.Name = text.Copy(label)
+                })
+        })
+        status.AddRow(name.Row)
     }
+    page.AddGroup(status)
+    const people = sinty.NewDescribedPreferencesGroup(i18n.Tr("Allowed People"),
+        i18n.Tr("Notifications that name these contacts still come through."))
+    page.AddGroup(people)
+    sinty.SetObjectPointer(owner, "focus-edit-people", people.Root.Pointer())
+    const apps = sinty.NewDescribedPreferencesGroup(i18n.Tr("Allowed Apps"),
+        i18n.Tr("These apps can always notify you in this mode."))
+    page.AddGroup(apps)
+    sinty.SetObjectPointer(owner, "focus-edit-apps", apps.Root.Pointer())
+    const exceptions = sinty.NewPreferencesGroup(i18n.Tr("Exceptions"))
+    const sensitive = focusModeSwitch(owner, "Time-Sensitive Notifications",
+        "Apps set to time-sensitive in Notifications come through",
+        mode.AllowTimeSensitive,
+
+
+
+        fn(
+            &item FocusMode,
+            active bool
+        ) void { item.AllowTimeSensitive = active })
+    exceptions.AddRow(sensitive.Action.Row)
+    page.AddGroup(exceptions)
+    const schedules = sinty.NewDescribedPreferencesGroup(i18n.Tr("Schedules"),
+        i18n.Tr("The mode turns on and off by itself at these times."))
+    page.AddGroup(schedules)
+    sinty.SetObjectPointer(
+        owner,
+        "focus-edit-schedules",
+        schedules.Root.Pointer()
+    )
+    const triggers = sinty.NewPreferencesGroup(i18n.Tr("Turn On Automatically"))
+    const presenting = focusModeSwitch(
+        owner,
+        "While Presenting or Sharing the Screen",
+        "When an app shares your screen or starts a presentation",
+        mode.WhilePresenting,
+
+
+
+        fn(&item FocusMode, active bool) void { item.WhilePresenting = active })
+    triggers.AddRow(presenting.Action.Row)
+    const fullscreen = focusModeSwitch(
+        owner,
+        "While a Full-Screen App or Game Runs",
+        "Videos, games and other apps that fill the screen",
+        mode.WhileFullscreen,
+
+
+
+        fn(&item FocusMode, active bool) void { item.WhileFullscreen = active })
+    triggers.AddRow(fullscreen.Action.Row)
+    page.AddGroup(triggers)
+    if !mode.Builtin {
+        const danger = sinty.NewPreferencesGroup(i18n.Tr("Remove"))
+        const remove = sinty.NewConfirmRow(i18n.Tr("Remove Focus Mode"),
+            i18n.Tr(
+                "Its people, apps and schedules are removed too"
+            ), "user-trash-symbolic")
+        remove.SetConfirmLabel(i18n.Tr("Remove"))
+        remove.OnConfirmed(fn() void capture(owner, viewPointer) {
+            if removeNotificationFocusMode(focusModeAt(owner)) {
+                SettingsViewHandle(
+                    viewPointer,
+                    false
+                ).NavigateTo("notifications")
+            }
+        })
+        danger.AddRow(remove.Action.Row)
+        page.AddGroup(danger)
+    }
+    fillFocusModeLists(owner, viewPointer)
+    FocusModePage { Page = page }
 }

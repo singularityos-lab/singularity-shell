@@ -1,0 +1,1058 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.collections
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+extern c fn dictationBytes(data *u8, size usize) *void as g_bytes_new_take
+extern c fn freeDictationBytes(data *void) void as g_bytes_unref
+extern c fn getDictationBytes(data *void, size *usize) *const u8 as g_bytes_get_data
+extern c fn dictateCommunicate(child *void, input *void, cancel *void,
+    done extern c fn(*void, *void, *void) void, data *void) void
+as g_subprocess_communicate_async
+extern c fn dictateFinish(child *void, reply *void, stdout **void, stderr **void,
+    error **void) i32 as g_subprocess_communicate_finish
+
+struct dictationEngine {
+    program String
+    model String
+    args texts.List
+    stream bool
+}
+
+fn dictationSetting(settings gio.Settings, key String, fallback String) String {
+    if !gio.SettingsHasKey(settings, key) return text.Copy(fallback)
+    const value = settings.GetString(key)
+    if value == "" return text.Copy(fallback)
+    value
+}
+
+fn dictationModel(kind String, selected String) String {
+    const models = InstalledSpeechModels()
+    var index = 0
+    var first = ""
+    while index < models.Len() {
+        const model = col.At(models, index)
+        index += 1
+        if model.Engine != kind continue
+        if model.Path == selected || model.Name == selected {
+            return text.Copy(model.Path)
+        }
+        if first == "" { first = text.Copy(model.Path) }
+    }
+    first
+}
+
+fn locateDictationEngine(settings gio.Settings) Option<dictationEngine> {
+    const choice = dictationSetting(settings, "dictation-engine", "auto")
+    const command = dictationSetting(settings, "dictation-command", "")
+    if choice == "command" || (choice == "auto" && command != "") {
+        const args = sinty.ShellSplit(command)
+        if args.Len() == 0 return .None
+        return .Some(dictationEngine { program = args.At(0) model = ""
+            args = args stream = true })
+    }
+    const selected = dictationSetting(settings, "dictation-model", "")
+    if choice == "whisper" || choice == "auto" {
+        for name in ["whisper-cli", "whisper-cpp", "whisper.cpp"] {
+            const program = screenshotCompanion(name)
+            if program == "" continue
+            const model = dictationModel("whisper", selected)
+            if model != "" {
+                return .Some(dictationEngine { program = program model = model
+                    args = texts.NewList() stream = false })
+            }
+            break
+        }
+    }
+    if choice != "vosk" && choice != "auto" return .None
+    const helper = screenshotCompanion("singularity-dictation-vosk")
+    if helper == "" return .None
+    const model = dictationModel("vosk", selected)
+    if model == "" return .None
+    var args = texts.NewList()
+    args.Append(text.Copy(helper))
+    args.Append("--model")
+    args.Append(text.Copy(model))
+    args.Append("--rate")
+    args.Append("16000")
+    .Some(dictationEngine { program = helper model = model args = args stream = true })
+}
+
+fn wavWord(data bytes.Bytes, at u64, size u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < size {
+        const part = data.At(at + index) else { return 0 }
+        value = value | (part << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn dictationPcm(file String) Option<own bytes.Bytes> {
+    const data = fs.ReadBytesSync(file, 33554432) else { return .None }
+    const length = data.Len() else { return .None }
+    if length < 44 || wavWord(data, 0, 4) != 1179011410 ||
+        wavWord(data, 8, 4) != 1163280727 { return .None }
+    var at u64 = 12
+    var channels u64 = 0
+    var rate u64 = 0
+    var start u64 = 0
+    var size u64 = 0
+    while at + 8 <= length {
+        const kind = wavWord(data, at, 4)
+        const amount = wavWord(data, at + 4, 4)
+        const chunk = at + 8
+        if chunk + amount > length return .None
+        if kind == 544501094 && amount >= 16 {
+            if wavWord(data, chunk, 2) != 1 || wavWord(data, chunk + 14, 2) != 16 {
+                return .None
+            }
+            channels = wavWord(data, chunk + 2, 2)
+            rate = wavWord(data, chunk + 4, 4)
+        }
+        if kind == 1635017060 && start == 0 {
+            start = chunk
+            size = amount
+        }
+        at = chunk + amount + amount % 2
+    }
+    if start == 0 || channels == 0 || channels > 8 || rate < 8000 || rate > 192000 {
+        return .None
+    }
+    if rate == 16000 && channels == 1 {
+        const pcm = data.Slice(start, start + size - size % 2) else { return .None }
+        return .Some($pcm)
+    }
+    const frames = size / (channels * 2)
+    const sampled = frames * 16000 / rate
+    const outputValue = bytes.NewBuilder(sampled * 2) else { return .None }
+    var output = $outputValue
+    var index u64 = 0
+    while index < sampled {
+        const base = start + (index * rate / 16000) * channels * 2
+        var sample i64 = 0
+        var channel u64 = 0
+        while channel < channels {
+            const raw = wavWord(data, base + channel * 2, 2)
+            const word = i64.From(raw) else { return .None }
+            if word >= 32768 { sample += word - 65536 }
+            else { sample += word }
+            channel += 1
+        }
+        const count = i64.From(channels) else { return .None }
+        var encoded = sample / count
+        if encoded < 0 { encoded += 65536 }
+        const unsigned = u64.From(encoded) else { return .None }
+        output.WriteByte(unsigned & 255) else { return .None }
+        output.WriteByte(unsigned >> 8) else { return .None }
+        index += 1
+    }
+    const pcm = output.Finish() else { return .None }
+    .Some($pcm)
+}
+
+fn dictationArguments(engine dictationEngine, file String, language String)
+own collections.List<String> {
+    var args = collections.NewList<String>()
+    if engine.stream {
+        var index = engine.args.Len()
+        while index > 0 {
+            index -= 1
+            args.PushFront(texts.Replace(engine.args.At(index), "%l", language))
+        }
+        return $args
+    }
+    for value in ["-np", "-nt", text.Copy(language), "-l", text.Copy(file),
+        "-f", text.Copy(engine.model), "-m", text.Copy(engine.program)] {
+        args.PushFront(text.Copy(value))
+    }
+    $args
+}
+
+fn dictationText(output String, stream bool, $partial fn(String) void) String {
+    const rows = texts.Lines(output)
+    var result = texts.NewList()
+    var at = 0
+    while at < rows.Len() {
+        const line = texts.Trim(rows.At(at))
+        at += 1
+        if line == "" || line == "-" continue
+        if !stream { result.Append($line) continue }
+        const value = json.Parse(line) else { continue }
+        match $value {
+            Object(fields): {
+                var object = fields
+                const lineText = sjson.TakeText(&object, "text", "")
+                if lineText != "" { result.Append($lineText) continue }
+                const draft = sjson.TakeText(&object, "partial", "")
+                if draft != "" { partial($draft) }
+            }
+            _: {}
+        }
+    }
+    texts.Join(result, " ")
+}
+
+fn dictationInput(file String) *void {
+    const pcm = match dictationPcm(file) {
+        Some(found): found
+        None: { return dictationNull() }
+    }
+    const length = pcm.Len() else { return dictationNull() }
+    if length == 0 return dictationNull()
+    const capacity = usize.From(length) else { return dictationNull() }
+    // SAFETY: the owned allocation transfers to GBytes after the copy.
+    unsafe {
+        const raw = allocateDesktopNativeMemory(capacity)
+        pcm.CopyToRaw(pointerCast<*u8>(raw), length) else {
+            freeDesktopNativeMemory(raw)
+            return dictationNull()
+        }
+        return dictationBytes(pointerCast<*u8>(raw), capacity)
+    }
+}
+
+fn transcribeDictationFile(engine dictationEngine, file String, language String,
+    $partial fn(String) void, $done fn(String, String) void) void {
+    var input = dictationNull()
+    var flags u32 = 36
+    if engine.stream {
+        input = dictationInput(file)
+        if isNull(input) {
+            done("", i18n.Tr("The audio file is not a 16-bit PCM WAV file"))
+            return
+        }
+        flags = flags | 1
+    }
+    const vector = glib.NewCTextListOf(dictationArguments(engine, file, language))
+    var error = dictationNull()
+    var raw = dictationNull()
+    // SAFETY: the subprocess constructor copies the argument vector.
+    unsafe { raw = spawnDesktopSubprocess(vector.Pointer(), flags, addressOf(error)) }
+    if !isNull(error) {
+        const failure = glib.ErrorFrom(error)
+        const problem = failure.Message
+        if !isNull(input) {
+            // SAFETY: the input block was allocated by dictationInput.
+            unsafe { freeDictationBytes(input) }
+        }
+        done("", problem)
+        return
+    }
+    if isNull(raw) {
+        if !isNull(input) {
+            // SAFETY: the input block was allocated by dictationInput.
+            unsafe { freeDictationBytes(input) }
+        }
+        done("", i18n.Tr("Could not start the speech engine"))
+        return
+    }
+    const child = gobject.ObjectFrom(raw, true)
+    const keep = gobject.ObjectFrom(raw, false)
+    const state = gio.NewCancellable()
+    const timer = glib.TimeoutAddSecondsFull(0, 120, fn() bool capture(keep, state) {
+        sinty.SetObjectText(state.Pointer(), "dictation-timeout", "1")
+        // SAFETY: this timer holds a reference to its speech engine child.
+        unsafe { recorderForceExit(keep.Pointer()) }
+        false
+    })
+    var stream = false
+    if engine.stream { stream = true }
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture(state, timer, stream, $partial, $done) {
+            if !sinty.ObjectHas(state.Pointer(), "dictation-timeout") {
+                discard glib.SourceRemove(timer)
+            }
+            var output = dictationNull()
+            var problem = dictationNull()
+            var ok = false
+            // SAFETY: finish consumes the result and transfers the output.
+            unsafe { ok = dictateFinish(process, reply, addressOf(output),
+                    null<**void>(), addressOf(problem)) != 0 && recorderSuccessful(process) != 0 }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            var transcript = ""
+            if !isNull(output) {
+                var count usize = 0
+                // SAFETY: GBytes stays live while its text is copied.
+                unsafe {
+                    const data = getDictationBytes(output, addressOf(count))
+                    if ok && count <= 524288 {
+                        match bytes.CopyFromRaw(data, u64.From(count)) {
+                            Ok(written): {
+                                match written.Text() {
+                                    Ok(value): { transcript = value }
+                                    Err(error): { discard error }
+                                }
+                            }
+                            Err(problem): { discard problem }
+                        }
+                    }
+                    freeDictationBytes(output)
+                }
+            }
+            if !ok { done("", i18n.Tr("The speech engine stopped unexpectedly")) return }
+            done(dictationText(transcript, stream, $partial), "")
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GIO refs the input and owns the completion until it replies.
+    unsafe {
+        dictateCommunicate(child.Pointer(), input, dictationNull(), native.Function, native.Data)
+        if !isNull(input) { freeDictationBytes(input) }
+    }
+}
+
+extern c fn dictationStdin(child *void) *void as g_subprocess_get_stdin_pipe
+extern c fn dictationWriteAll(stream *void, buffer *void, count usize,
+    priority i32, stop *void, done extern c fn(*void, *void, *void) void,
+    data *void) void as g_output_stream_write_all_async
+extern c fn dictationWriteResult(stream *void, reply *void, written *usize,
+    problem **void) i32 as g_output_stream_write_all_finish
+extern c fn dictationCloseInput(stream *void, priority i32, stop *void,
+    done extern c fn(*void, *void, *void) void, data *void) void
+as g_output_stream_close_async
+extern c fn dictationCloseResult(stream *void, reply *void, problem **void) i32
+as g_output_stream_close_finish
+extern c fn dictationReadChunk(stream *void, buffer *void, count usize,
+    priority i32, stop *void, done extern c fn(*void, *void, *void) void,
+    data *void) void as g_input_stream_read_async
+extern c fn dictationReadResult(stream *void, reply *void, problem **void) isize
+as g_input_stream_read_finish
+extern c fn dictationStopProcess(child *void, number i32) void
+as g_subprocess_send_signal
+extern c fn dictationResize(memory *void, size usize) *void as g_realloc
+extern c fn dictationDropProcess(object *void) void as g_object_unref
+
+fn dictationPartialBytes() u64 { 48000 }
+fn dictationMinimumBytes() u64 { 16000 }
+fn dictationChunkBytes() u64 { 3200 }
+
+struct dictationReply {
+    // Tells whether the process exited well.
+    Ok bool
+    // Holds the standard output.
+    Text String
+}
+
+// Reads the output of a finished speech engine process.
+fn dictationOutput(process *void, reply *void) dictationReply {
+    var output = dictationNull()
+    var problem = dictationNull()
+    var ok = false
+    // SAFETY: finish consumes the result and transfers the output.
+    unsafe {
+        ok = dictateFinish(process, reply, addressOf(output),
+            null<**void>(), addressOf(problem)) != 0 &&
+            recorderSuccessful(process) != 0
+    }
+    if !isNull(problem) { discard glib.ErrorFrom(problem) }
+    var transcript = ""
+    if !isNull(output) {
+        var count usize = 0
+        // SAFETY: GBytes stays live while its text is copied.
+        unsafe {
+            const data = getDictationBytes(output, addressOf(count))
+            if ok && count <= 524288 {
+                const copied = bytes.CopyFromRaw(data, u64.From(count))
+                match copied {
+                    Ok(written): {
+                        match written.Text() {
+                            Ok(value): { transcript = value }
+                            Err(error): { discard error }
+                        }
+                    }
+                    Err(error): { discard error }
+                }
+            }
+            freeDictationBytes(output)
+        }
+    }
+    dictationReply { Ok = ok Text = transcript }
+}
+
+fn dictationWord(slot usize, index usize) usize {
+    // SAFETY: the slot is live memory holding at least index + 1 words.
+    unsafe {
+        return *(pointerFromAddress<*usize>(slot) + index)
+    }
+}
+
+fn setDictationWord(slot usize, index usize, value u64) void {
+    // SAFETY: the slot is live memory holding at least index + 1 words.
+    unsafe {
+        *(pointerFromAddress<*usize>(slot) + index) = usize.From(value)
+    }
+}
+
+// Reads a word of session state kept on the dictation owner.
+fn dictationState(owner *void, key String) usize {
+    const stored = sinty.ObjectNumber(owner, key, 0.0)
+    const value = usize.From(stored) else {
+        return 0
+    }
+    value
+}
+
+fn setDictationState(owner *void, key String, value usize) void {
+    sinty.SetObjectNumber(owner, key, f64.From(value))
+}
+
+// Announces a result of the live engine: the text is kept on the owner and
+// the named event is raised.
+fn dictationEmit(owner *void, event String, value String) void {
+    sinty.SetObjectText(owner, "dictation-text", value)
+    sinty.EmitObjectEvent(owner, event)
+}
+
+fn dictationSessionEngine(owner *void) dictationEngine {
+    var args = texts.NewList()
+    const stream = dictationState(owner, "dictation-stream") != 0
+    if stream {
+        args = sinty.ShellSplit(sinty.ObjectText(owner, "dictation-command"))
+    }
+    dictationEngine {
+        program = sinty.ObjectText(owner, "dictation-engine-program")
+        model = sinty.ObjectText(owner, "dictation-engine-model")
+        args = args
+        stream = stream
+    }
+}
+
+// Starts the live engine of a session and tells whether it runs.
+fn dictationEngineStart(owner *void, engine dictationEngine, language String) bool {
+    sinty.SetObjectText(owner, "dictation-language", language)
+    if engine.stream {
+        const vector = glib.NewCTextListOf(dictationArguments(engine, "", language))
+        var error = dictationNull()
+        var raw = dictationNull()
+        // SAFETY: the subprocess constructor copies the argument vector.
+        unsafe {
+            raw = spawnDesktopSubprocess(vector.Pointer(), 37, addressOf(error))
+        }
+        if !isNull(error) { discard glib.ErrorFrom(error) }
+        if isNull(raw) return false
+        sinty.SetObjectReference(owner, "dictation-child", raw)
+        var input = dictationNull()
+        var output = dictationNull()
+        // SAFETY: the child is live and owns both pipes until it exits.
+        unsafe {
+            input = dictationStdin(raw)
+            output = recorderStdout(raw)
+        }
+        setDictationState(owner, "dictation-input", pointerAddress(input))
+        setDictationState(owner, "dictation-reader", pointerAddress(recorderLineReader(output)))
+        setDictationState(owner, "dictation-writing", 0)
+        setDictationState(owner, "dictation-closing", 0)
+        setDictationState(owner, "dictation-cancelled", 0)
+        streamDictationRead(gio.CancellableFrom(owner, false))
+        return true
+    }
+    const work = dictationDirectory()
+    if work == "" return false
+    sinty.SetObjectText(owner, "dictation-work", work)
+    // SAFETY: the slot holds eleven zeroed words for the life of the session.
+    unsafe {
+        const slot = pointerCast<*usize>(glib.ZeroedMemory(88))
+        setDictationState(owner, "dictation-whisper", pointerAddress(slot))
+        setDictationWord(pointerAddress(slot), 10, 1)
+    }
+    true
+}
+
+// Hands recorded sound to the live engine of a session.
+fn dictationFeed(owner *void, pcm bytes.Bytes) void {
+    if dictationState(owner, "dictation-stream") != 0 {
+        dictationQueue(owner, pcm)
+        if dictationState(owner, "dictation-writing") == 0 {
+            streamDictationWrite(gio.CancellableFrom(owner, false))
+        }
+        return
+    }
+    whisperFeed(owner, pcm)
+}
+
+// Reports a pause in the speech to the live engine of a session.
+fn dictationPause(owner *void) void {
+    if dictationState(owner, "dictation-stream") != 0 return
+    whisperPause(owner)
+}
+
+// Asks the live engine to transcribe what is left and finish.
+fn dictationFinish(owner *void) void {
+    if dictationState(owner, "dictation-stream") != 0 {
+        streamDictationFinish(gio.CancellableFrom(owner, false))
+        return
+    }
+    whisperFinish(owner)
+}
+
+// Stops the live engine at once, dropping anything not transcribed yet.
+fn dictationCancel(owner *void) void {
+    const stream = dictationState(owner, "dictation-stream") != 0
+    if stream {
+        setDictationState(owner, "dictation-cancelled", 1)
+    }
+    if !stream {
+        const slot = dictationState(owner, "dictation-whisper")
+        if slot != 0 { setDictationWord(slot, 3, 1) }
+    }
+    const names = ["dictation-child", "dictation-model-child"]
+    for name in names {
+        const child = sinty.ObjectPointer(owner, name)
+        if !isNull(child) {
+            // SAFETY: only the speech engine of this session is stopped.
+            unsafe { recorderForceExit(child) }
+            sinty.ForgetObjectData(owner, name)
+        }
+    }
+}
+
+// Releases the memory a finished or cancelled session still holds.
+fn dictationRelease(owner *void) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    if slot != 0 {
+        const held = dictationWord(slot, 7)
+        if held != 0 {
+            // SAFETY: the buffer came from g_malloc through this session.
+            unsafe { freeDesktopNativeMemory(pointerFromAddress<*void>(held)) }
+        }
+        // SAFETY: the slot came from g_malloc0 through this session.
+        unsafe { glib.FreeMemory(pointerFromAddress<*void>(usize.From(slot))) }
+        sinty.ForgetObjectData(owner, "dictation-whisper")
+    }
+    var node = dictationState(owner, "dictation-queue-head")
+    while node != 0 {
+        const held = dictationWord(node, 1)
+        const next = dictationWord(node, 0)
+        // SAFETY: every queued block came from g_malloc through this session.
+        unsafe {
+            freeDesktopNativeMemory(pointerFromAddress<*void>(held))
+            glib.FreeMemory(pointerFromAddress<*void>(usize.From(node)))
+        }
+        node = next
+    }
+    sinty.ForgetObjectData(owner, "dictation-queue-head")
+    sinty.ForgetObjectData(owner, "dictation-queue-tail")
+    const work = sinty.ObjectText(owner, "dictation-work")
+    if work != "" {
+        for name in ["segment-0.wav", "segment-1.wav", "segment-2.wav",
+            "segment-3.wav"] {
+            discard fs.RemoveFile(path.Join(work, name))
+        }
+        discard glib.Rmdir(work)
+        sinty.ForgetObjectData(owner, "dictation-work")
+    }
+}
+
+fn dictationQueue(owner *void, pcm bytes.Bytes) void {
+    const length = pcm.Len() else {
+        return
+    }
+    // SAFETY: the slot holds three words and the copy holds length bytes.
+    unsafe {
+        const slot = pointerCast<*usize>(glib.ZeroedMemory(24))
+        const copy = allocateDesktopNativeMemory(usize.From(length))
+        if isNull(copy) {
+            glib.FreeMemory(pointerCast<*void>(slot))
+            return
+        }
+        pcm.CopyToRaw(pointerCast<*u8>(copy), length) else {
+            freeDesktopNativeMemory(copy)
+            glib.FreeMemory(pointerCast<*void>(slot))
+            return
+        }
+        *(slot + 1) = pointerAddress(copy)
+        *(slot + 2) = length
+        const tail = usize.From(dictationState(owner, "dictation-queue-tail"))
+        if tail != 0 {
+            *(pointerFromAddress<*usize>(tail)) = pointerAddress(slot)
+        }
+        if tail == 0 {
+            setDictationState(owner, "dictation-queue-head", pointerAddress(slot))
+        }
+        setDictationState(owner, "dictation-queue-tail", pointerAddress(slot))
+    }
+}
+
+fn streamDictationWrite(state gio.Cancellable) void {
+    const owner = state.Pointer()
+    const node = dictationState(owner, "dictation-queue-head")
+    const cancelled = dictationState(owner, "dictation-cancelled") != 0
+    if node == 0 || cancelled {
+        setDictationState(owner, "dictation-writing", 0)
+        if dictationState(owner, "dictation-closing") != 0 && !cancelled {
+            streamDictationClose(state)
+        }
+        return
+    }
+    setDictationState(owner, "dictation-writing", 1)
+    const next = dictationWord(node, 0)
+    setDictationState(owner, "dictation-queue-head", next)
+    if next == 0 { setDictationState(owner, "dictation-queue-tail", 0) }
+    const stream = dictationState(owner, "dictation-input")
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture(state, node) {
+            const owner = state.Pointer()
+            var written usize = 0
+            var problem = dictationNull()
+            // SAFETY: this completes the one write started below.
+            unsafe {
+                discard dictationWriteResult(process, reply, addressOf(written),
+                    addressOf(problem))
+            }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            streamDictationDropBlock(node)
+            if dictationState(owner, "dictation-cancelled") != 0 {
+                setDictationState(owner, "dictation-writing", 0)
+                return
+            }
+            if !isNull(problem) {
+                setDictationState(owner, "dictation-writing", 0)
+                dictationEmit(owner, "dictation-failed",
+                    i18n.Tr("The speech engine stopped unexpectedly"))
+                return
+            }
+            streamDictationWrite(state)
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    const count = usize.From(dictationWord(node, 2))
+    // SAFETY: the queued block stays allocated until the write completes.
+    unsafe {
+        dictationWriteAll(pointerFromAddress<*void>(usize.From(stream)),
+            pointerFromAddress<*void>(usize.From(dictationWord(node, 1))),
+            count, 0, dictationNull(), native.Function, native.Data)
+    }
+}
+
+fn streamDictationDropBlock(node u64) void {
+    // SAFETY: the block and its copy came from g_malloc through the queue.
+    unsafe {
+        freeDesktopNativeMemory(pointerFromAddress<*void>(usize.From(dictationWord(
+                        usize.From(node), 1))))
+        glib.FreeMemory(pointerFromAddress<*void>(usize.From(node)))
+    }
+}
+
+fn streamDictationClose(state gio.Cancellable) void {
+    const stream = dictationState(state.Pointer(), "dictation-input")
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture(state) {
+            var problem = dictationNull()
+            // SAFETY: this completes the one close started below.
+            unsafe {
+                discard dictationCloseResult(process, reply, addressOf(problem))
+            }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: the child owns the pipe until it exits.
+    unsafe {
+        dictationCloseInput(pointerFromAddress<*void>(usize.From(stream)), 0,
+            dictationNull(), native.Function, native.Data)
+    }
+}
+
+fn streamDictationFinish(state gio.Cancellable) void {
+    const owner = state.Pointer()
+    if dictationState(owner, "dictation-closing") != 0 return
+    if dictationState(owner, "dictation-cancelled") != 0 return
+    setDictationState(owner, "dictation-closing", 1)
+    if dictationState(owner, "dictation-writing") == 0 {
+        streamDictationClose(state)
+    }
+}
+
+fn streamDictationRead(state gio.Cancellable) void {
+    const reader = dictationState(state.Pointer(), "dictation-reader")
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture(state) {
+            const owner = state.Pointer()
+            var length usize = 0
+            var problem = dictationNull()
+            var line = bytePointerNull()
+            // SAFETY: this completes the one read started below.
+            unsafe {
+                line = recorderLineResult(process, reply, addressOf(length),
+                    addressOf(problem))
+            }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            if dictationState(owner, "dictation-cancelled") != 0 {
+                streamDictationDropLine(line)
+                return
+            }
+            if isNull(line) {
+                streamDictationEnded(state)
+                return
+            }
+            const spoken = glib.TextFromPointer(line)
+            streamDictationDropLine(line)
+            const draft = fn(value String) void capture(state) {
+                    dictationEmit(state.Pointer(), "dictation-partial", value)
+                }
+            const closed = dictationText(spoken, true, $draft)
+            if closed != "" {
+                dictationEmit(owner, "dictation-segment", closed)
+            }
+            streamDictationRead(state)
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: the reader belongs to the live child of this session.
+    unsafe {
+        recorderNextLine(pointerFromAddress<*void>(usize.From(reader)), 0,
+            dictationNull(), native.Function, native.Data)
+    }
+}
+
+fn streamDictationDropLine(line *u8) void {
+    if isNull(line) return
+    // SAFETY: read_line hands over a g_malloc string.
+    unsafe { freeDesktopNativeMemory(pointerCast<*void>(line)) }
+}
+
+fn streamDictationEnded(state gio.Cancellable) void {
+    const owner = state.Pointer()
+    const child = sinty.ObjectPointer(owner, "dictation-child")
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void capture(state) {
+            const owner = state.Pointer()
+            var problem = dictationNull()
+            var ok = false
+            // SAFETY: this completes the one wait started below.
+            unsafe {
+                ok = recorderWaitResult(process, reply, addressOf(problem)) != 0
+            }
+            if !isNull(problem) { discard glib.ErrorFrom(problem) }
+            if dictationState(owner, "dictation-cancelled") != 0 return
+            if dictationState(owner, "dictation-closing") != 0 && ok {
+                dictationEmit(owner, "dictation-finished", "")
+                return
+            }
+            dictationEmit(owner, "dictation-failed",
+                i18n.Tr("The speech engine stopped unexpectedly"))
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GIO owns the async wait and retains the process until it exits.
+    unsafe {
+        waitRecorder(child, dictationNull(), native.Function, native.Data)
+    }
+}
+
+fn dictationLittleEndian(value u64) own bytes.Bytes {
+    const opened = bytes.NewBuilder(4) else error {
+        discard error
+        return bytes.FromText("")
+    }
+    var made = opened
+    var shift u64 = 0
+    while shift < 32 {
+        match made.WriteByte((value >> shift) & 255) {
+            Ok: {}
+            Err(error): {
+                discard error
+                return bytes.FromText("")
+            }
+        }
+        shift += 8
+    }
+    const built = made.Finish() else error {
+        discard error
+        return bytes.FromText("")
+    }
+    $built
+}
+
+fn dictationLittleByte(value u64, at u64) u64 {
+    (value >> (at * 8)) & 255
+}
+
+
+// Gives one byte of the WAV header of a mono 16 bit 16 kHz image holding
+// length bytes of sound.
+fn dictationHeaderByte(at u64, length u64) u64 {
+    if at < 4 { return texts.ByteAt("RIFF", at) }
+    if at < 8 { return dictationLittleByte(36 + length, at - 4) }
+    if at < 16 { return texts.ByteAt("WAVEfmt ", at - 8) }
+    if at < 20 { return dictationLittleByte(16, at - 16) }
+    if at < 22 { return dictationLittleByte(1, at - 20) }
+    if at < 24 { return dictationLittleByte(1, at - 22) }
+    if at < 28 { return dictationLittleByte(16000, at - 24) }
+    if at < 32 { return dictationLittleByte(32000, at - 28) }
+    if at < 34 { return dictationLittleByte(2, at - 32) }
+    if at < 36 { return dictationLittleByte(16, at - 34) }
+    if at < 40 { return texts.ByteAt("data", at - 36) }
+    dictationLittleByte(length, at - 40)
+}
+
+// Wraps mono 16 bit 16 kHz sound in a WAV file image, for an engine that
+// reads files.
+fn dictationWav(pcm bytes.Bytes) own bytes.Bytes {
+    const length = pcm.Len() else error {
+        discard error
+        return bytes.FromText("")
+    }
+    const opened = bytes.NewBuilder(44 + length) else error {
+        discard error
+        return bytes.FromText("")
+    }
+    var made = opened
+    var at u64 = 0
+    while at < 44 {
+        const byte = made.WriteByte(dictationHeaderByte(at, length))
+        match byte {
+            Ok: {}
+            Err(error): {
+                discard error
+                return bytes.FromText("")
+            }
+        }
+        at += 1
+    }
+    match made.Write(pcm) {
+        Ok: {}
+        Err(error): {
+            discard error
+            return bytes.FromText("")
+        }
+    }
+    const built = made.Finish() else error {
+        discard error
+        return bytes.FromText("")
+    }
+    $built
+}
+
+fn whisperFeed(owner *void, pcm bytes.Bytes) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    if slot == 0 return
+    if dictationWord(slot, 2) != 0 || dictationWord(slot, 3) != 0 return
+    const size = pcm.Len() else {
+        return
+    }
+    whisperAppend(slot, pcm, size)
+    const since = dictationWord(slot, 0) + size
+    setDictationWord(slot, 0, since)
+    const live = dictationWord(slot, 10) != 0
+    const idle = dictationWord(slot, 1) == 0
+    if live && idle && since >= dictationPartialBytes() &&
+        dictationWord(slot, 8) >= dictationMinimumBytes() {
+        whisperRun(owner, false)
+    }
+}
+
+fn whisperAppend(slot u64, pcm bytes.Bytes, size u64) void {
+    var held = dictationWord(slot, 8)
+    var capacity = dictationWord(slot, 9)
+    var memory = dictationWord(slot, 7)
+    if held + size > capacity {
+        var wanted = capacity * 2
+        if wanted < 65536 { wanted = 65536 }
+        if wanted < held + size { wanted = held + size }
+        // SAFETY: the buffer came from g_malloc0 and grows before its copy.
+        unsafe {
+            const grown = dictationResize(
+                pointerFromAddress<*void>(usize.From(memory)),
+                usize.From(wanted)
+            )
+            if isNull(grown) return
+            memory = pointerAddress(grown)
+        }
+        capacity = wanted
+        setDictationWord(slot, 7, memory)
+        setDictationWord(slot, 9, capacity)
+    }
+    // SAFETY: the buffer holds capacity bytes and the source holds size.
+    unsafe {
+        match pcm.CopyToRaw(
+            pointerFromAddress<*u8>(usize.From(memory + held)), size
+        ) {
+            Ok: {}
+            Err(error): { discard error }
+        }
+    }
+    setDictationWord(slot, 8, held + size)
+}
+
+fn whisperPause(owner *void) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    if slot == 0 return
+    if dictationWord(slot, 2) != 0 || dictationWord(slot, 3) != 0 return
+    if dictationWord(slot, 8) < dictationMinimumBytes() return
+    if dictationWord(slot, 1) != 0 {
+        setDictationWord(slot, 4, 1)
+        return
+    }
+    whisperRun(owner, true)
+}
+
+fn whisperFinish(owner *void) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    if slot == 0 return
+    if dictationWord(slot, 2) != 0 || dictationWord(slot, 3) != 0 return
+    setDictationWord(slot, 2, 1)
+    if dictationWord(slot, 1) != 0 return
+    whisperConclude(owner)
+}
+
+fn whisperConclude(owner *void) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    if dictationWord(slot, 8) >= dictationMinimumBytes() {
+        whisperRun(owner, true)
+        return
+    }
+    dictationEmit(owner, "dictation-finished", "")
+}
+
+// Runs the file based engine on the sound buffered so far. A final run
+// empties the buffer and closes a segment; any other only previews.
+fn whisperRun(owner *void, finalSegment bool) void {
+    const slot = dictationState(owner, "dictation-whisper")
+    setDictationWord(slot, 1, 1)
+    setDictationWord(slot, 0, 0)
+    const held = dictationWord(slot, 8)
+    const pcm = match whisperBuffer(slot, held) {
+        Some(found): found
+        None: {
+            setDictationWord(slot, 1, 0)
+            dictationEmit(owner, "dictation-failed",
+                i18n.Tr("The speech engine stopped unexpectedly"))
+            return
+        }
+    }
+    const mine = dictationWord(slot, 5)
+    if finalSegment {
+        setDictationWord(slot, 8, 0)
+        setDictationWord(slot, 5, mine + 1)
+    }
+    const number = dictationWord(slot, 6)
+    setDictationWord(slot, 6, number + 1)
+    const work = sinty.ObjectText(owner, "dictation-work")
+    const name = path.Join(work, "segment-" +
+        texts.FormatUnsigned(number % 4, 10) + ".wav")
+    const written = glib.FileSetContents(name, dictationWav(pcm), 0, 384)
+    match written {
+        Ok: {}
+        Err(error): {
+            discard error
+        }
+    }
+    const engine = dictationSessionEngine(owner)
+    const vector = glib.NewCTextListOf(dictationArguments(engine, name,
+            sinty.ObjectText(owner, "dictation-language")))
+    var problem = dictationNull()
+    var raw = dictationNull()
+    // SAFETY: the subprocess constructor copies the argument vector.
+    unsafe {
+        raw = spawnDesktopSubprocess(vector.Pointer(), 36, addressOf(problem))
+    }
+    if !isNull(problem) { discard glib.ErrorFrom(problem) }
+    if isNull(raw) {
+        setDictationWord(slot, 1, 0)
+        discard fs.RemoveFile(name)
+        dictationEmit(owner, "dictation-failed",
+            i18n.Tr("The speech engine stopped unexpectedly"))
+        return
+    }
+    sinty.SetObjectReference(owner, "dictation-model-child", raw)
+    const child = gobject.ObjectFrom(raw, true)
+    const state = gio.CancellableFrom(owner, false)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(process *void, reply *void) void
+        capture(state, finalSegment, mine, name) {
+            const owner = state.Pointer()
+            const slot = dictationState(owner, "dictation-whisper")
+            const answer = dictationOutput(process, reply)
+            discard fs.RemoveFile(name)
+            sinty.ForgetObjectData(owner, "dictation-model-child")
+            if slot == 0 return
+            setDictationWord(slot, 1, 0)
+            if dictationWord(slot, 3) != 0 return
+            if !answer.Ok {
+                dictationEmit(owner, "dictation-failed",
+                    i18n.Tr("The speech engine stopped unexpectedly"))
+                return
+            }
+            const transcript = dictationText(answer.Text, false,
+                fn(draft String) void capture(state) {
+                    dictationEmit(state.Pointer(), "dictation-partial", draft)
+                })
+            whisperHeard(state, finalSegment, mine, transcript)
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GIO owns the request and retains the child until it replies.
+    unsafe {
+        dictateCommunicate(child.Pointer(), dictationNull(), dictationNull(),
+            native.Function, native.Data)
+    }
+}
+
+// Applies the outcome of a file based engine run, as the Vala engine did:
+// a final run closes a segment, any other previews only while the buffer
+// still belongs to the same generation.
+fn whisperHeard(state gio.Cancellable, finalSegment bool, mine u64, transcript String)
+void {
+    const owner = state.Pointer()
+    const slot = dictationState(owner, "dictation-whisper")
+    if finalSegment {
+        if transcript != "" {
+            dictationEmit(owner, "dictation-segment", transcript)
+        }
+    }
+    if dictationWord(slot, 5) == mine && transcript != "" {
+        dictationEmit(owner, "dictation-partial", transcript)
+    }
+    if dictationWord(slot, 4) != 0 {
+        setDictationWord(slot, 4, 0)
+        if dictationWord(slot, 8) >= dictationMinimumBytes() {
+            whisperRun(owner, true)
+            return
+        }
+    }
+    if dictationWord(slot, 2) != 0 {
+        if dictationWord(slot, 8) >= dictationMinimumBytes() {
+            whisperRun(owner, true)
+        } else {
+            dictationEmit(owner, "dictation-finished", "")
+        }
+        return
+    }
+    const live = dictationWord(slot, 10) != 0
+    const due = dictationWord(slot, 0) >= dictationPartialBytes()
+    if live && due && dictationWord(slot, 8) >= dictationMinimumBytes() {
+        whisperRun(owner, false)
+    }
+}
+
+fn whisperBuffer(slot u64, held u64) Option<own bytes.Bytes> {
+    // SAFETY: the slot buffer holds held bytes of sound.
+    unsafe {
+        const copied = bytes.CopyFromRaw(
+            pointerFromAddress<*const u8>(usize.From(dictationWord(slot, 7))),
+            held
+        )
+        match copied {
+            Ok(sound): { return .Some(sound) }
+            Err(error): { discard error }
+        }
+    }
+    .None
+}
+
+// Gives the null pointer used for optional native handles.
+fn dictationNull() *void {
+    // SAFETY: a null pointer is a valid value of a raw pointer.
+    unsafe {
+        return null<*void>()
+    }
+}

@@ -1,0 +1,483 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sit
+import sit.glib
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn focusContactField(line String) i32 {
+    var at u64 = 0
+    var quoted = false
+    while at < text.ByteLen(line) {
+        const byte = texts.ByteAt(line, at)
+        if byte == 34 { quoted = !quoted }
+        if byte == 58 &&
+            !quoted { const position = i32.From(at) else { return -1 }
+            return position }
+        at += 1
+    }
+    - 1
+}
+
+fn focusContactText(line String, start u64) String {
+    texts.Trim(calendarIcsText(texts.Slice(line, start, text.ByteLen(line))))
+}
+
+fn appendFocusContact(
+    &contacts col.Vec<FocusPerson>,
+    &seen texts.List,
+    fullName String,
+    emails texts.List,
+    phones texts.List
+) void {
+    var name = text.Copy(fullName)
+    if name == "" {
+        if emails.Len() > 0 { name = emails.At(0) }
+        else { name = phones.At(0) }
+    }
+    if name == "" return
+    const normalized = glib.Utf8Strdown(name, -1)
+    if seen.Contains(normalized) return
+    seen.Append($normalized)
+    var handles = col.NewVec<String>()
+    var index = 0
+    while index < emails.Len() {
+        handles.Push(emails.At(index))
+        index += 1
+    }
+    index = 0
+    while index < phones.Len() {
+        handles.Push(phones.At(index))
+        index += 1
+    }
+    const person = NewFocusPerson(name, $handles)
+    contacts.Push($person)
+}
+
+struct focusContactProperty {
+    Key String
+    Value String
+}
+
+fn readFocusContactProperty(line String) Option<focusContactProperty> {
+    const colon = focusContactField(line)
+    if colon <= 0 return .None
+    const separator = u64.From(colon) else { return .None }
+    const before = texts.Slice(line, 0, separator)
+    const header = texts.Split(before, 59).At(0)
+    const fields = texts.Split(header, 46)
+    const key = glib.Utf8Strup(fields.At(fields.Len() - 1), -1)
+    .Some(focusContactProperty {
+        Key = key
+        Value = focusContactText(line, separator + 1)
+    })
+}
+
+fn collectFocusContactProperty(
+    &name String,
+    &emails texts.List,
+    &phones texts.List,
+    needsName bool,
+    property focusContactProperty
+) void {
+    if property.Value == "" return
+    if property.Key == "FN" && needsName {
+        name = text.Copy(property.Value)
+    }
+    if property.Key == "EMAIL" { emails.Append(text.Copy(property.Value)) }
+    if property.Key == "TEL" { phones.Append(text.Copy(property.Value)) }
+}
+
+fn appendFocusVCards(
+    &contacts col.Vec<FocusPerson>,
+    &seen texts.List,
+    data String
+) void {
+    const lines = calendarIcsLines(data)
+    var depth = 0
+    var name = ""
+    var emails = texts.NewList()
+    var phones = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const property = match readFocusContactProperty(line) {
+            Some(found): found
+            None: { continue }
+        }
+        if property.Key == "BEGIN" {
+            if depth == 0 && property.Value != "VCARD" continue
+            depth += 1
+            continue
+        }
+        if property.Key == "END" && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                appendFocusContact(&contacts, &seen, name, emails, phones)
+                name = ""
+                emails = texts.NewList()
+                phones = texts.NewList()
+            }
+            continue
+        }
+        if depth != 1 continue
+        const needsName = name == ""
+        collectFocusContactProperty(
+            &name,
+            &emails,
+            &phones,
+            needsName,
+            property
+        )
+    }
+}
+
+fn appendLocalFocusContacts(
+    &contacts col.Vec<FocusPerson>,
+    &seen texts.List
+) void {
+    const folder = path.Join(glib.GetUserDataDir(), "singularity/contacts")
+    const opened = fs.OpenDir(folder) else { return }
+    var entries = $opened
+    while true {
+        const step = entries.Next() else { break }
+        const name = match step {
+            Some(found): found
+            None: { break }
+        }
+        if !text.EndsWith(name, ".vcf") continue
+        const body = fs.ReadTextSync(
+            path.Join(folder, name),
+            8388608
+        ) else { continue }
+        appendFocusVCards(&contacts, &seen, body)
+    }
+}
+
+fn readFocusContactsMirror(
+    &contacts col.Vec<FocusPerson>,
+    &seen texts.List,
+    file String
+) void {
+    const data = fs.ReadTextSync(file, 8388608) else { return }
+    const parsed = json.Parse(data) else { return }
+    match parsed {
+        Object(fields): {
+            var object = fields
+            const values = match sjson.TakeArray(&object, "items") {
+                Some(found): found
+                None: { return }
+            }
+            var items = values
+            while true {
+                const next = match items.PopFront() {
+                    Some(found): found
+                    None: { break }
+                }
+                match next {
+                    Object(fields): {
+                        var item = fields
+                        if historyMemberText(
+                            &item,
+                            "state",
+                            ""
+                        ) == "deleted" {
+                            continue
+                        }
+                        appendFocusVCards(
+                            &contacts,
+                            &seen,
+                            historyMemberText(&item, "data", "")
+                        )
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+}
+
+fn focusContactAccountEnabled(account sinty.Variant, key String) bool {
+    match account.Lookup(key) {
+        Some(value): value.Is("as") && value.Strings().Contains("contacts")
+        None: false
+    }
+}
+
+fn appendAccountFocusContacts(
+    &contacts col.Vec<FocusPerson>,
+    &seen texts.List,
+    accounts sinty.Variant
+) void {
+    const root = path.Join(glib.GetUserDataDir(), "singularity/accounts")
+    var index = 0
+    while index < accounts.Len() {
+        const account = accounts.At(index)
+        index += 1
+        if !focusContactAccountEnabled(
+            account,
+            "enabled"
+        ) || !focusContactAccountEnabled(account, "capabilities") {
+            continue
+        }
+        const id = account.LookupText("id", "")
+        if id == "" || id == "." || id == ".." ||
+            id != glib.PathGetBasename(id) {
+            continue
+        }
+        const folder = path.Join(path.Join(root, id), "contacts")
+        const content = fs.ReadTextSync(
+            path.Join(folder, "collections.json"),
+            2097152
+        ) else { continue }
+        const parsed = json.Parse(content) else { continue }
+        match parsed {
+            Array(values): {
+                var rows = values
+                while true {
+                    const next = match rows.PopFront() {
+                        Some(found): found
+                        None: { break }
+                    }
+                    match next {
+                        Object(fields): {
+                            var row = fields
+                            const remote = historyMemberText(&row, "id", "")
+                            if remote == "" continue
+                            const hash = glib.ComputeChecksumForString(
+                                .Sha1,
+                                remote
+                            )
+                            if text.ByteLen(hash) != 40 continue
+                            readFocusContactsMirror(
+                                &contacts,
+                                &seen,
+                                path.Join(folder, hash + ".json")
+                            )
+                        }
+                        _: {}
+                    }
+                }
+            }
+            _: {}
+        }
+    }
+}
+
+fn storeFocusContacts(owner *void, accounts sinty.Variant) void {
+    var people = col.NewVec<FocusPerson>()
+    var seen = texts.NewList()
+    appendLocalFocusContacts(&people, &seen)
+    if accounts.Is("aa{sv}") {
+        appendAccountFocusContacts(&people, &seen, accounts)
+    }
+    people.Sort(
+        fn(
+            a FocusPerson,
+            b FocusPerson
+        ) i32 { glib.Utf8Collate(a.Name, b.Name) }
+    )
+    var list = sinty.NewVariantBuilder("a(sas)")
+    var index = 0
+    while index < people.Len() {
+        const person = col.At(people, index)
+        index += 1
+        var handles = texts.NewList()
+        var cursor = 0
+        while cursor < person.Handles.Len() {
+            handles.Append(col.TextAt(person.Handles, cursor))
+            cursor += 1
+        }
+        list.Add(
+            sinty.VariantTuple2(
+                sinty.VariantText(person.Name),
+                sinty.VariantStrings(handles)
+            )
+        )
+    }
+    sinty.SetObjectVariant(owner, "focus-edit-contacts", list.End())
+    fillFocusContactChoices(owner)
+}
+
+fn chooseFocusContact(
+    id String,
+    name String,
+    values texts.List,
+    checked bool
+) void {
+    const label = text.Copy(name)
+    var handles = col.NewVec<String>()
+    var index = 0
+    while index < values.Len() {
+        handles.Push(values.At(index))
+        index += 1
+    }
+    discard updateNotificationFocusMode(
+        id,
+        fn(&mode FocusMode) void capture($label, $handles, checked) {
+            var cursor = 0
+            while cursor < mode.AllowedPeople.Len() {
+                if col.At(mode.AllowedPeople, cursor).Name == label {
+                    if !checked { discard mode.AllowedPeople.RemoveAt(cursor) }
+                    return
+                }
+                cursor += 1
+            }
+            if checked {
+                const copied = col.CloneTexts(handles)
+                const person = NewFocusPerson(label, $copied)
+                mode.AllowedPeople.Push($person)
+            }
+        })
+}
+
+fn addFocusContactChoice(
+    group sinty.PreferencesGroup,
+    mode FocusMode,
+    name String,
+    handles texts.List
+) void {
+    const row = sinty.NewActionRow(name, texts.Join(handles, ", "))
+    row.SetIconName("avatar-default-symbolic")
+    row.Row.SetActivatable(true)
+    const check = sit.NewCheckButton()
+    check.SetValign(.Center)
+    var index = 0
+    while index < mode.AllowedPeople.Len() {
+        if col.At(mode.AllowedPeople, index).Name == name {
+            check.SetActive(true) break
+        }
+        index += 1
+    }
+    const pointer = check.Pointer()
+    const modeId = text.Copy(mode.Id)
+    const person = text.Copy(name)
+    const copy = copyTextList(handles)
+    discard check.ConnectToggled(
+        fn() void capture(pointer, $modeId, $person, $copy) {
+            chooseFocusContact(
+                modeId,
+                person,
+                copy,
+                sit.CheckButtonFrom(pointer, false).GetActive()
+            )
+        })
+    row.AddSuffix(check)
+    row.OnActivated(fn() void capture(pointer) {
+        const current = sit.CheckButtonFrom(pointer, false)
+        current.SetActive(!current.GetActive())
+    })
+    group.AddRow(row.Row)
+}
+
+fn fillFocusContactChoices(owner *void) void {
+    const group = sinty.PreferencesGroupFrom(
+        sinty.ObjectPointer(owner, "focus-contact-group")
+    )
+    group.Clear()
+    const mode = match loadShellFocusModes().Find(focusModeAt(owner)) {
+        Some(found): found
+        None: { return }
+    }
+    const rows = match sinty.ObjectVariant(owner, "focus-edit-contacts") {
+        Some(found): found
+        None: { return }
+    }
+    const entry = sit.SearchEntryFrom(
+        sinty.ObjectPointer(owner, "focus-contact-search"),
+        false
+    )
+    const filter = glib.Utf8Strdown(texts.Trim(entry.GetText()), -1)
+    var shown = 0
+    var index = 0
+    while index < rows.Len() && shown < 60 {
+        const person = rows.At(index)
+        index += 1
+        const name = person.At(0).Text()
+        const handles = person.At(1).Strings()
+        if filter != "" && !text.Contains(glib.Utf8Strdown(name, -1), filter) &&
+            !text.Contains(
+            glib.Utf8Strdown(texts.Join(handles, " "), -1),
+            filter
+        ) { continue }
+        addFocusContactChoice(group, mode, name, handles)
+        shown += 1
+    }
+    if shown == 0 {
+        const title = if rows.Len() == 0 { i18n.Tr(
+                "No Contacts"
+            ) } else { i18n.Tr("No Matches") }
+        const detail = if rows.Len() == 0 {
+            i18n.Tr(
+                "Add people in the Contacts app or " +
+                "connect an account with contacts."
+            )
+        } else { i18n.Tr("Try another name or address.") }
+        const row = sinty.NewActionRow(title, detail)
+        row.SetIconName("avatar-default-symbolic")
+        group.AddRow(row.Row)
+    }
+}
+
+// Builds the contact picker for a Focus mode.
+fn NewFocusPeoplePage(settingsView SettingsView, id String) SettingsPage {
+    const viewPointer = settingsView.Handle()
+    const modeId = text.Copy(id)
+    const page = NewSettingsPage(
+        i18n.Tr("Add People"),
+        fn() void capture(viewPointer, $modeId) {
+            openNotificationFocusMode(viewPointer, modeId)
+        })
+    page.BackButton.SetVisible(true)
+    const owner = page.Root.Pointer()
+    sinty.SetObjectText(owner, "focus-edit-id", id)
+    const search = sinty.NewSearchEntry(i18n.Tr("Search Contacts"))
+    search.Root.SetMarginTop(12)
+    page.AddWidget(search.Root)
+    const group = sinty.NewDescribedPreferencesGroup(
+        i18n.Tr("Contacts"),
+        i18n.Tr("From Contacts and your online accounts.")
+    )
+    page.AddGroup(group)
+    sinty.SetObjectPointer(
+        owner,
+        "focus-contact-search",
+        search.Entry.Pointer()
+    )
+    sinty.SetObjectPointer(owner, "focus-contact-group", group.Root.Pointer())
+    discard search.Entry.ConnectSearchChanged(
+        fn() void capture(owner) { fillFocusContactChoices(owner) }
+    )
+    match sinty.SessionBus() {
+        Some(bus): {
+            const kept = sit.BoxFrom(owner, false)
+            bus.CallWith(
+                desktopOnlineAccounts(),
+                desktopOnlineAccountsPath(),
+                desktopOnlineAccounts(),
+                "ListAccounts",
+                sinty.VariantTuple0(), 0, 2000, fn(
+                    reply Option<sinty.Variant>,
+                    problem String
+                ) void capture($kept) {
+                    discard problem
+                    const accounts = match reply {
+                        Some(found): found.At(0)
+                        None: sinty.VariantTuple0()
+                    }
+                    storeFocusContacts(kept.Pointer(), accounts)
+                })
+        }
+        None: storeFocusContacts(owner, sinty.VariantTuple0())
+    }
+    page
+}

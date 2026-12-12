@@ -1,0 +1,605 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.numeric as numeric
+import sinty.system
+import sit
+import sit.display
+import sit.gio as gio
+import sit.gobject
+import std.format
+import std.text
+import texts
+
+fn desktopDockAppCode() u64 { 50 }
+fn desktopDockPinCode() u64 { 51 }
+fn desktopDockNewCode() u64 { 52 }
+fn desktopDockCloseCode() u64 { 53 }
+fn desktopAppCatalogCode() u64 { 54 }
+fn desktopDockPauseCode() u64 { 224 }
+fn desktopDockResumeCode() u64 { 225 }
+
+fn dockResolveId(catalog DesktopAppCatalog, raw String) String {
+    match catalog.Resolve(raw) {
+        Some(info): info.GetId()
+        None: text.Copy(raw)
+    }
+}
+
+fn dockWindowsForApp(
+    windows AppWindows, catalog DesktopAppCatalog, id String
+) texts.List {
+    const known = windows.Recent()
+    const active = windows.ActiveWindows()
+    var matches = texts.NewList()
+    var next = 0
+    while next < known.Len() {
+        const key = known.At(next)
+        next += 1
+        const current = dockResolveId(catalog, windows.AppId(key))
+        if current == id {
+            if active.Contains(key) { matches = matches.WithAt(0, $key) }
+            else { matches.Append($key) }
+        }
+    }
+    matches
+}
+
+fn dockSettingsString(settings gio.Settings, key String, fallback String) String {
+    if !gio.SettingsHasKey(settings, key) return text.Copy(fallback)
+    settings.GetString(key)
+}
+
+fn dockMonitorName(monitor Option<display.Monitor>) String {
+    match monitor {
+        Some(found): found.GetConnector()
+        None: ""
+    }
+}
+
+struct desktopDock {
+    Window sit.Window
+    app sit.Application
+    container sit.Box
+    motion sinty.MotionBin
+    entries sit.Box
+    updates sit.Box
+    reveal DockReveal
+    update Option<UpdateIndicator>
+    updateSize i32
+    updateVisible u64
+    primary bool
+    snapshot String
+    position String
+    monitor Option<display.Monitor>
+
+    fn UseMonitor(&self, monitor Option<display.Monitor>) void {
+        const held Option<display.Monitor> = match monitor {
+            Some(output): {
+                sit.LayerSetMonitor(self.Window, output)
+                sit.LayerSetMonitor(self.reveal.Window, output)
+                .Some(display.MonitorFrom(output.Pointer(), false))
+            }
+            None: .None
+        }
+        self.monitor = held
+        self.snapshot = ""
+    }
+
+    fn align(&self, settings gio.Settings, position String) void {
+        const alignment = dockSettingsString(settings, "dock-alignment", "center")
+        const bottom = position != "left" && position != "right"
+        sit.LayerSetAnchor(self.Window, .Bottom, bottom ||
+            (!bottom && alignment == "end"))
+        sit.LayerSetAnchor(self.Window, .Top, !bottom && alignment == "start")
+        sit.LayerSetAnchor(self.Window, .Left, position == "left" ||
+            (bottom && alignment == "start"))
+        sit.LayerSetAnchor(self.Window, .Right, position == "right" ||
+            (bottom && alignment == "end"))
+        const orientation = if bottom { sit.Orientation.Horizontal }
+        else { sit.Orientation.Vertical }
+        self.container.SetOrientation(orientation)
+        self.entries.SetOrientation(orientation)
+        const gap = numeric.ClampInt(tilingSetting(settings, "dock-gap", 0), 0, 64)
+        sit.LayerSetMargin(self.Window, .Bottom, gap)
+        sit.LayerSetMargin(self.Window, .Left, gap)
+        sit.LayerSetMargin(self.Window, .Right, gap)
+    }
+
+    fn UpdateIndicatorSize(&self, size i32) void {
+        if !self.primary || !system.IsSintyOs() || self.updateSize == size return
+        self.StopUpdate()
+        clearRecentsBox(self.updates)
+        const indicator = buildDockUpdateIndicator(self.app, size)
+        const button = indicator.Button.Pointer()
+        const wrapper = self.updates.Pointer()
+        self.updates.SetVisible(indicator.Button.GetVisible())
+        self.updateVisible = gobject.ConnectNotice(button, "notify::visible",
+            fn() void capture(button, wrapper) {
+                const visible = sit.ButtonFrom(button, false).GetVisible()
+                sit.BoxFrom(wrapper, false).SetVisible(visible)
+            })
+        self.updates.Append(indicator.Button)
+        self.update = .Some(indicator)
+        self.updateSize = size
+    }
+
+    fn StopUpdate(&self) void {
+        const current = replace self.update with .None
+        var indicator = match $current {
+            Some(found): found
+            None: { return }
+        }
+        if self.updateVisible != 0 {
+            gobject.Disconnect(indicator.Button.Pointer(), self.updateVisible)
+            self.updateVisible = 0
+        }
+        indicator.Stop()
+        self.updateSize = 0
+    }
+
+    fn Stop(&self) void {
+        self.StopUpdate()
+        self.SetUnavailable()
+    }
+
+    fn SetUnavailable(self) void {
+        const pointer = self.Window.Pointer()
+        sinty.ForgetObjectData(pointer, "dock-hide-pending")
+        sinty.CancelMotion(self.motion, "translate-x")
+        sinty.CancelMotion(self.motion, "translate-y")
+        sinty.CancelMotion(self.motion, "opacity")
+        self.motion.SetTranslateX(0.0)
+        self.motion.SetTranslateY(0.0)
+        self.motion.Widget.SetOpacity(1.0)
+        self.reveal.Show(false)
+        self.syncReservation(false, self.position)
+        self.Window.SetVisible(false)
+    }
+
+    fn syncSlide(self, hidden bool, position String) void {
+        const pointer = self.Window.Pointer()
+        const wasHidden = sinty.ObjectHas(pointer, "dock-hide-pending")
+        if hidden == wasHidden {
+            if !hidden && !self.Window.GetVisible() { self.Window.Present() }
+            return
+        }
+        sinty.CancelMotion(self.motion, "translate-x")
+        sinty.CancelMotion(self.motion, "translate-y")
+        sinty.CancelMotion(self.motion, "opacity")
+        if hidden {
+            sinty.SetObjectText(pointer, "dock-hide-pending", "1")
+        } else {
+            sinty.ForgetObjectData(pointer, "dock-hide-pending")
+            if !self.Window.GetVisible() { self.Window.Present() }
+        }
+        const animation = dockSlide(self.motion, self.Window, position, hidden)
+        if !hidden return
+        match animation.State() {
+            Finished: {
+                self.Window.SetVisible(false)
+                return
+            }
+            _: {}
+        }
+        const window = sit.WindowFrom(self.Window.Pointer(), false)
+        animation.OnDone(fn() void capture($window) {
+            if sinty.ObjectHas(window.Pointer(), "dock-hide-pending") {
+                window.SetVisible(false)
+            }
+        })
+    }
+
+    fn syncReservation(self, reserve bool, position String) void {
+        var zone = 0
+        if reserve {
+            var size = self.Window.GetHeight()
+            if position == "left" || position == "right" {
+                size = self.Window.GetWidth()
+            }
+            zone = numeric.MaxInt(0, size - 4)
+        }
+        if sit.LayerGetExclusiveZone(self.Window) != zone {
+            sit.LayerSetExclusiveZone(self.Window, zone)
+        }
+    }
+
+    fn Refresh(
+        &self, windows AppWindows, catalog DesktopAppCatalog,
+        settings gio.Settings, pause AppPause, emitter sinty.Emitter,
+        overviewActive bool
+    ) void {
+        const pins = PinnedApplications(settings)
+        const output = dockMonitorName(self.monitor)
+        const focus = windows.Focused()
+        const pointer = self.Window.Pointer()
+        const wasOverview = sinty.ObjectHas(pointer, "dock-in-overview")
+        if overviewActive && !wasOverview {
+            sinty.SetObjectText(pointer, "dock-in-overview", "1")
+        }
+        if !overviewActive && wasOverview {
+            sinty.ForgetObjectData(pointer, "dock-in-overview")
+        }
+        const overview = dockDiagnosticFlag(
+            self.Window, "overview_active", overviewActive)
+        const connector = windows.Connector(focus)
+        const onOutput = output == "" || connector == output ||
+            (connector == "" && self.primary)
+        const fullscreen = onOutput && windows.Fullscreen(focus) &&
+            !windows.Minimized(focus)
+        var running = windows.RunningApplications(catalog)
+        if output != "" && notificationSettingBool(settings, "dock-multi-monitor", false) {
+            running = dockApplicationsForOutput(windows, catalog, output)
+        }
+        const position = dockSettingsString(settings, "dock-position", "bottom")
+        const align = dockSettingsString(settings, "dock-alignment", "center")
+        const size = numeric.ClampInt(tilingSetting(settings, "dock-icon-size",
+                32), 16, 96)
+        self.UpdateIndicatorSize(size)
+        const visibility = dockDiagnosticVisibility(self.Window, settings)
+        var enabled = true
+        if gio.SettingsHasKey(settings, "dock-enabled") {
+            enabled = settings.GetBoolean("dock-enabled")
+        }
+        const editing = notificationSettingBool(
+            settings, "bar-layout-edit-mode", false
+        )
+        const scrolling = DefaultSafeMode().Allows(.Tiling) &&
+            notificationSettingBool(settings, "tiling-enabled", false) &&
+            dockSettingsString(settings, "tiling-layout", "") == "scrolling"
+        const permitted = self.primary || !scrolling
+        const visible = permitted && (editing ||
+            (enabled && visibility != "never" &&
+                (visibility != "overview-only" || overview)))
+        const automatic = dockShouldHide(self.Window, windows, settings,
+            output, self.primary, overview)
+        const hidden = visible && !editing &&
+            dockDiagnosticFlag(self.Window, "hidden", automatic)
+        const background = !editing &&
+            dockDiagnosticFlag(self.Window, "hidden_for_fullscreen", fullscreen)
+        const layer = if background { sit.LayerShellLayer.Background }
+        else { sit.LayerShellLayer.Overlay }
+        const layerUnchanged = match sit.LayerGetLayer(self.Window) {
+            Background: background
+            Overlay: !background
+            _: false
+        }
+        if !layerUnchanged {
+            sit.LayerSetLayer(self.Window, layer)
+            if !background { self.Window.SetVisible(false) }
+        }
+        if self.position != position { self.reveal.Align(position) }
+        if visible {
+            self.syncSlide(hidden, position)
+            self.reveal.Show(hidden && !background)
+        } else {
+            self.SetUnavailable()
+        }
+        const autohide = dockDiagnosticFlag(self.Window, "autohide",
+            notificationSettingBool(settings, "dock-autohide", false))
+        const intellihide = dockDiagnosticFlag(self.Window, "intellihide",
+            notificationSettingBool(settings, "dock-intellihide", false))
+        const reserve = visible && !hidden && !background && enabled &&
+            (scrolling || (visibility == "always" &&
+                !autohide && !intellihide))
+        self.syncReservation(reserve, position)
+        const current = texts.Join(pins, " ") + "|" + texts.Join(running, " ") +
+            "|" + position + "|" + align + "|" + format.I32(size) +
+            "|" + windows.AppId(windows.Focused()) +
+            "|" + format.I32(tilingSetting(settings, "dock-gap", 0))
+        if current == self.snapshot return
+        self.snapshot = text.Copy(current)
+        self.position = text.Copy(position)
+        self.align(settings, position)
+        clearRecentsBox(self.entries)
+        var added = texts.NewList()
+        var at = 0
+        while at < pins.Len() {
+            const id = dockResolveId(catalog, pins.At(at))
+            at += 1
+            if added.Contains(id) continue
+            self.entries.Append(dockApplicationButton(
+                    self.Window, windows, catalog, id, true, pause,
+                    size, emitter
+                ))
+            added.Append($id)
+        }
+        at = 0
+        while at < running.Len() {
+            const id = running.At(at)
+            at += 1
+            if added.Contains(id) continue
+            self.entries.Append(dockApplicationButton(
+                    self.Window, windows, catalog, id, false, pause,
+                    size, emitter
+                ))
+            added.Append($id)
+        }
+    }
+}
+
+fn addDockMenuButton(
+    list sit.Box, emitter sinty.Emitter, name String, id String, code u64
+) void {
+    const button = sit.NewButtonWithLabel(name)
+    button.AddCssClass("flat")
+    const value = text.Copy(id)
+    discard button.ConnectClicked(fn() void capture(emitter, $value, code) {
+        desktopTextEvent(emitter, code, value)
+    })
+    list.Append(button)
+}
+
+fn dockApplicationMenu(
+    window sit.Window,
+    button sit.Button,
+    id String,
+    pinned bool,
+    running bool,
+    pause AppPause,
+    emitter sinty.Emitter
+) void {
+    const popover = sit.NewPopover()
+    popover.AddCssClass("dock-folder-popover")
+    const list = sit.NewBox(.Vertical, 0)
+    if running {
+        addDockMenuButton(list, emitter, i18n.Tr("New Window"), id,
+            desktopDockNewCode())
+    } else {
+        addDockMenuButton(list, emitter, i18n.Tr("Open"), id,
+            desktopDockAppCode())
+    }
+    if pinned {
+        addDockMenuButton(list, emitter, i18n.Tr("Remove from Dock"), id,
+            desktopDockPinCode())
+    } else {
+        addDockMenuButton(list, emitter, i18n.Tr("Keep in Dock"), id,
+            desktopDockPinCode())
+    }
+    if running {
+        if pause.IsPaused(id) {
+            addDockMenuButton(list, emitter, i18n.Tr("Resume"), id,
+                desktopDockResumeCode())
+        } else {
+            if pause.CanPause(id) {
+                addDockMenuButton(list, emitter, i18n.Tr("Pause"), id,
+                    desktopDockPauseCode())
+            }
+        }
+        addDockMenuButton(list, emitter, i18n.Tr("Quit"), id,
+            desktopDockCloseCode())
+    }
+    popover.SetChild(list)
+    popover.SetParent(button)
+    const dock = window.Pointer()
+    const menuId = text.Copy(id)
+    discard gobject.ConnectBareAfter(popover.Pointer(), "map",
+        fn() void capture(dock, $menuId, emitter) {
+            sinty.SetObjectText(dock, "dock-menu-open", menuId)
+            emitter.Emit(refreshDesktopCode())
+        })
+    const closedId = text.Copy(id)
+    discard gobject.ConnectBareAfter(popover.Pointer(), "unmap",
+        fn() void capture(dock, $closedId, emitter) {
+            if sinty.ObjectText(dock, "dock-menu-open") != closedId return
+            sinty.ForgetObjectData(dock, "dock-menu-open")
+            dockRevealGrace(dock, emitter, 150)
+        })
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    const parent = popover.Pointer()
+    discard click.ConnectPressed(fn(count i32, x f64, y f64) void capture(parent) {
+        discard count
+        discard x
+        discard y
+        const menu = sit.PopoverFrom(parent, false)
+        menu.Popup()
+    })
+    button.AddController(click)
+}
+
+fn dockApplicationButton(
+    window sit.Window, windows AppWindows, catalog DesktopAppCatalog, id String,
+    pinned bool, pause AppPause, size i32, emitter sinty.Emitter
+) sit.Button {
+    const button = sit.NewButton()
+    const box = sit.NewBox(.Vertical, 0)
+    button.AddCssClass("dock-item")
+    if pause.IsPaused(id) { button.AddCssClass("paused") }
+    const image = sit.NewImageFromIconName("application-x-executable")
+    image.SetPixelSize(size)
+    var label = text.Copy(id)
+    match catalog.Lookup(id) {
+        Some(info): {
+            label = info.GetDisplayName()
+            match info.GetIcon() {
+                Some(icon): { image.SetFromGicon(icon) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    box.Append(image)
+    const handles = dockWindowsForApp(windows, catalog, id)
+    if handles.Len() > 0 {
+        const dot = sit.NewBox(.Horizontal, 0)
+        dot.AddCssClass("dock-indicator-dot")
+        box.Append(dot)
+    }
+    if handles.Contains(windows.Focused()) { button.AddCssClass("focused") }
+    button.SetTooltipText(label)
+    button.SetHasFrame(false)
+    button.SetChild(box)
+    const value = text.Copy(id)
+    discard button.ConnectClicked(fn() void capture(emitter, $value) {
+        desktopTextEvent(emitter, desktopDockAppCode(), value)
+    })
+    dockApplicationMenu(window, button, id, pinned, handles.Len() > 0,
+        pause, emitter)
+    button
+}
+
+fn buildDockUpdateIndicator(app sit.Application, size i32) UpdateIndicator {
+    var indicator = NewUpdateIndicator(size)
+    const pointer = indicator.Button.Pointer()
+    const application = app.Pointer()
+    indicator.OnRestartRequested(fn(version String) void
+        capture(application, pointer) {
+            const app = sit.ApplicationFrom(application, false)
+            const button = sit.ButtonFrom(pointer, false)
+            const confirm = NewPowerConfirmDialog(app, version, "sinty",
+                i18n.Tr("Update verified. Restarting closes your session."),
+                i18n.Tr("Restart Now"), false,
+                fn() void capture($button) {
+                    const handle = sit.ButtonFrom(button.Pointer(), false)
+                    var update = UpdateIndicator { Button = handle }
+                    update.ApplyUpdate()
+                })
+            confirm.Open()
+        })
+    indicator.OnLiveRequested(fn(version String, kind String) void
+        capture(application, pointer) {
+            const app = sit.ApplicationFrom(application, false)
+            const button = sit.ButtonFrom(pointer, false)
+            const relogin = kind == "relogin"
+            const message = if relogin {
+                i18n.Tr("Log out and back in to finish updating.")
+            } else {
+                i18n.Tr("Applying restarts parts of the desktop. Apps stay open.")
+            }
+            const title = if relogin { i18n.Tr("Log Out") }
+            else { i18n.Tr("Apply Now") }
+            const confirm = NewPowerConfirmDialog(app, version, "sinty",
+                message, title, relogin, fn() void capture($button, relogin) {
+                    if relogin {
+                        desktopLogout()
+                        return
+                    }
+                    const handle = sit.ButtonFrom(button.Pointer(), false)
+                    var update = UpdateIndicator { Button = handle }
+                    update.ApplyLive(fn(ok bool) void { discard ok })
+                })
+            confirm.Open()
+        })
+    indicator.OnReloadNeeded(fn() void { RequestDesktopUpdateReload() })
+    indicator
+}
+
+fn buildDesktopDock(
+    app sit.Application, primary bool, emitter sinty.Emitter
+) desktopDock {
+    const surface = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(surface.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-dock")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetExclusiveZone(window, 0)
+    styleDesktopWindow(window, "dock-window")
+    const container = sit.NewBox(.Horizontal, 6)
+    container.AddCssClass("dock-box")
+    container.AddCssClass("dock-container")
+    const entries = sit.NewBox(.Horizontal, 6)
+    const updates = sit.NewBox(.Horizontal, 0)
+    updates.AddCssClass("dock-item-wrapper")
+    updates.SetVisible(false)
+    container.Append(entries)
+    container.Append(updates)
+    const motion = sinty.NewMotionBin(container)
+    window.SetChild(motion.Widget)
+    const pointer = window.Pointer()
+    discard gobject.ConnectBareAfter(pointer, "map",
+        fn() void capture(pointer, emitter) {
+            const native = sit.NativeFrom(pointer, false)
+            const surface = match native.GetSurface() {
+                Some(found): found
+                None: { return }
+            }
+            if sinty.ObjectHas(surface.Pointer(), "dock-layout-watch") return
+            sinty.SetObjectText(surface.Pointer(), "dock-layout-watch", "1")
+            discard surface.ConnectLayout(fn(width i32, height i32) void
+                capture(emitter) {
+                    discard width
+                    discard height
+                    emitter.Emit(refreshDesktopCode())
+                })
+            emitter.Emit(refreshDesktopCode())
+        })
+    const reveal = NewDockReveal(app, window, emitter)
+    desktopDock {
+        Window = window
+        app = sit.ApplicationFrom(app.Pointer(), false)
+        container = container
+        motion = motion
+        entries = entries updates = updates update = .None updateSize = 0
+        updateVisible = 0 reveal = reveal
+        primary = primary snapshot = "" position = "bottom" monitor = .None }
+}
+
+fn connectDesktopDockSettings(settings gio.Settings, emitter sinty.Emitter) void {
+    const keys = ["pinned-apps", "dock-position", "dock-alignment", "dock-gap",
+        "dock-enabled", "dock-visibility-mode", "dock-icon-size",
+        "dock-autohide", "dock-intellihide", "bar-layout-edit-mode",
+        "tiling-enabled", "tiling-layout"]
+    for key in keys {
+        if gio.SettingsHasKey(settings, key) {
+            discard gobject.ConnectNotice(
+                settings.Pointer(), "changed::" + key,
+                emitter.Handler(refreshDesktopCode())
+            )
+        }
+    }
+}
+
+fn handleDesktopDock(
+    code u64, id String, windows AppWindows,
+    catalog DesktopAppCatalog, settings gio.Settings
+) void {
+    if id == "" return
+    if code == desktopDockPinCode() {
+        if IsApplicationPinned(settings, catalog, id) {
+            UnpinApplication(settings, catalog, id)
+        } else {
+            InsertPinnedApplication(settings, catalog, id,
+                PinnedApplications(settings).Len())
+        }
+        return
+    }
+    const keys = dockWindowsForApp(windows, catalog, id)
+    if code == desktopDockCloseCode() {
+        var index = 0
+        while index < keys.Len() {
+            windows.Close(keys.At(index))
+            index += 1
+        }
+        return
+    }
+    if code == desktopDockNewCode() {
+        discard launchDesktopNewWindow(catalog, id)
+        return
+    }
+    if keys.Len() == 0 {
+        discard launchDesktopId(catalog, id, "")
+        return
+    }
+    const focused = keys.Find(windows.Focused())
+    const key = keys.At((focused + 1) % keys.Len())
+    if windows.Minimized(key) { windows.SetMinimized(key, false) }
+    windows.Activate(key)
+}
+
+fn dockApplicationsForOutput(windows AppWindows, catalog DesktopAppCatalog,
+    output String) texts.List {
+    const keys = windows.Windows()
+    var ids = texts.NewList()
+    var index = 0
+    while index < keys.Len() {
+        const key = keys.At(index)
+        index += 1
+        if windows.Connector(key) != output continue
+        const id = dockResolveId(catalog, windows.AppId(key))
+        if id != "" && !ids.Contains(id) { ids.Append($id) }
+    }
+    ids
+}

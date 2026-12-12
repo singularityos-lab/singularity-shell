@@ -1,0 +1,134 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import std.collections
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+import xdg
+
+fn fillCrashMetadata(&report CrashReport, app gio.AppInfo) void {
+    report.AppId = app.GetId()
+    report.AppName = app.GetDisplayName()
+    if !appInfoIsDesktop(app) return
+    report.BugUrl = SanitizeCrashUrl(gio.DesktopAppInfoGetString(app, "X-Singularity-Bug-Tracker"))
+    if report.BugUrl == "" {
+        report.BugUrl = SanitizeCrashUrl(gio.DesktopAppInfoGetString(app, "X-Bug-Tracker"))
+    }
+    const version = texts.Trim(gio.DesktopAppInfoGetString(app, "X-AppVersion"))
+    if version != "" { report.AppVersion = version }
+    const id = CrashAppIdFromDesktopPath(report.AppId)
+    if id == "" || id != glib.PathGetBasename(id) return
+    const base = xdg.DataDirectories().WithAt(0, glib.GetUserDataDir())
+    var index = 0
+    while index < base.Len() {
+        const directory = base.At(index)
+        index += 1
+        for folder in ["metainfo", "appdata"] {
+            for suffix in [".metainfo.xml", ".appdata.xml"] {
+                const file = path.Join(path.Join(directory, folder), id + suffix)
+                const raw = fs.ReadTextSync(file, 2097152) else { continue }
+                const latest = MetainfoVersion(raw)
+                if latest != "" { report.AppVersion = latest }
+                const bug = MetainfoBugUrl(raw)
+                if bug != "" { report.BugUrl = bug }
+                return
+            }
+        }
+    }
+}
+
+fn gdbCrashArgs(bin String, executable String, dump String) own collections.List<String> {
+    var args = collections.NewList<String>()
+    for value in [text.Copy(dump), "-c", text.Copy(executable), "-e", "thread apply all bt",
+        "-ex", "set pagination off", "-ex", "set debuginfod enabled off", "-iex",
+        "set auto-load off", "-iex", "-nx", "-batch", text.Copy(bin)] {
+        args.PushFront(text.Copy(value))
+    }
+    $args
+}
+
+fn elfCrashTrace(executable String, dump String, limit u32, $done fn(String, String) void) void {
+    const stack = glib.FindProgramInPath("eu-stack")
+    if stack == "" { done("", "") return }
+    var args = collections.NewList<String>()
+    args.PushFront("--executable=" + executable)
+    args.PushFront("--core=" + dump)
+    args.PushFront("-s")
+    args.PushFront("-m")
+    args.PushFront($stack)
+    captureDesktopTextResult($args, limit, 1048576,
+        fn(success bool, data String) void capture($done) {
+            if !success || !text.Contains(data, "#0") { done("", "") return }
+            done(TrimCrashBacktrace(data, DefaultCrashBacktraceLines()), "eu-stack")
+        })
+}
+
+fn journalCrashTrace(pid i32, limit u32, $done fn(String, String) void) void {
+    const journal = glib.FindProgramInPath("journalctl")
+    if journal == "" { done("", "") return }
+    var args = collections.NewList<String>()
+    args.PushFront("COREDUMP_PID=" + format.I32(pid))
+    args.PushFront("SYSLOG_IDENTIFIER=systemd-coredump")
+    args.PushFront("-b")
+    args.PushFront("-n")
+    args.PushFront("10")
+    args.PushFront("-o")
+    args.PushFront("cat")
+    args.PushFront("--no-pager")
+    args.PushFront($journal)
+    captureDesktopTextResult($args, limit, 1048576,
+        fn(success bool, data String) void capture(pid, $done) {
+            if !success { done("", "") return }
+            var messages = texts.NewList()
+            messages.Append(text.Copy(data))
+            const trace = CoredumpStackFromJournal(messages, pid)
+            if trace == "" { done("", "") return }
+            done(TrimCrashBacktrace(trace, DefaultCrashBacktraceLines()), "systemd-coredump")
+        })
+}
+
+fn crashSymbolize(report CrashReport, config CrashConfig, $done fn(String, String) void) void {
+    if report.Backtrace != "" {
+        done(report.Backtrace, report.BacktraceTool)
+        return
+    }
+    const millis = u32.From(i64.From(config.BacktraceTimeout) * 1000)
+    else { done("", "") return }
+    if crashSourceRank(report.Source) == crashSourceRank(.Coredumpctl) {
+        journalCrashTrace(report.Pid, millis, $done)
+        return
+    }
+    const dump = text.Copy(report.CorePath)
+    if !text.StartsWith(dump, "/") || !text.StartsWith(report.Executable, "/") ||
+        !glib.FileTest(dump, glib.FileTestIsRegular()) ||
+        glib.FileTest(dump, glib.FileTestIsSymlink()) {
+        done("", "")
+        return
+    }
+    const choice = text.Copy(config.BacktraceTool)
+    const debug = glib.FindProgramInPath("gdb")
+    if debug == "" || (choice != "auto" && choice != "gdb") {
+        if choice == "auto" || choice == "eu-stack" { elfCrashTrace(report.Executable, dump, millis, $done) }
+        else { done("", "") }
+        return
+    }
+    const executable = text.Copy(report.Executable)
+    captureDesktopTextResult(gdbCrashArgs(debug, executable, dump), millis, 1048576,
+        fn(ok bool, data String) void capture(choice, executable, dump, millis, var $done) {
+            if ok && text.Contains(data, "#0") {
+                done(TrimCrashBacktrace(data, DefaultCrashBacktraceLines()), "gdb")
+                return
+            }
+            if choice != "auto" { done("", "") return }
+            const finish = replace done with fn(trace String, tool String) void {
+                    discard trace
+                    discard tool
+                }
+            elfCrashTrace(executable, dump, millis, $finish)
+        })
+}

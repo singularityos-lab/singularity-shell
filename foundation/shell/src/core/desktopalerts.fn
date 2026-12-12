@@ -1,0 +1,446 @@
+package shell
+
+import linux
+import sinty
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.path
+import std.text
+import texts
+
+fn desktopAlertPost(state gio.Cancellable, app String, icon String,
+    title String, body String, target String, critical bool) void {
+    var actions = texts.NewList()
+    actions.Append("default")
+    actions.Append(i18n.Tr("Open Settings"))
+    const urgency = if critical { "2" } else { "" }
+    desktopAlertActions(state, app, icon, title, body, target, "", urgency,
+        actions)
+}
+
+fn desktopAlertActions(state gio.Cancellable, app String, icon String, title String,
+    body String, target String, device String, urgency String, actions texts.List) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    if urgency != "" {
+        match sinty.ParseVariant("y", urgency) {
+            Some(value): hints.AddEntry("urgency", value)
+            None: {}
+        }
+    }
+    var args = sinty.NewVariantBuilder("(susssasa{sv}i)")
+    args.Add(sinty.VariantText(app))
+    args.Add(sinty.VariantUint32(0))
+    args.Add(sinty.VariantText(icon))
+    args.Add(sinty.VariantText(title))
+    args.Add(sinty.VariantText(body))
+    args.Add(sinty.VariantStrings(actions))
+    args.Add(hints.End())
+    args.Add(sinty.VariantInt32(-1))
+    const page = text.Copy(target)
+    const disk = text.Copy(device)
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    bus.Call("org.freedesktop.Notifications", notificationsPath(),
+        notificationsInterface(), "Notify", args.End(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained, page, disk) {
+            discard problem
+            const result = match reply {
+                Some(available): available.Copy()
+                None: { return }
+            }
+            if !result.Is("(u)") return
+            const id = format.U32(result.At(0).Uint32())
+            sinty.SetObjectText(retained.Pointer(), "alert-" + id, page)
+            if disk != "" { sinty.SetObjectText(retained.Pointer(), "disk-alert-" + id, disk) }
+        })
+}
+
+fn desktopOnlineAccounts() String { "dev.sinty.Accounts" }
+fn desktopOnlineAccountsPath() String { "/dev/sinty/Accounts" }
+
+fn postAccountWarnings(state gio.Cancellable, rows sinty.Variant) void {
+    const owner = state.Pointer()
+    const previous = texts.Lines(sinty.ObjectText(owner, "unhealthy-accounts"))
+    var warned = texts.NewList()
+    var index = 0
+    while index < rows.Len() {
+        const row = rows.At(index)
+        index += 1
+        const id = row.LookupText("id", "")
+        const cause = row.LookupText("attention", "")
+        if id == "" || cause == "" || warned.Contains(id) continue
+        if previous.Contains(id) {
+            warned.Append(text.Copy(id))
+            continue
+        }
+        if cause == "consent" continue
+        warned.Append(text.Copy(id))
+        const provider = row.LookupText("provider-name", "")
+        const name = row.LookupText("display-name", "")
+        const iconName = row.LookupText("icon", "")
+        const icon = if iconName == "" { "singularity-account-generic" }
+        else { text.Copy(iconName) }
+        const title = i18n.Fill1(i18n.Tr("Sign In to %s Again"), provider)
+        const bodyTemplate = i18n.Tr(
+            "%s no longer accepts the saved sign-in. Apps cannot use this " +
+            "account until you sign in again."
+        )
+        const body = i18n.Fill1(bodyTemplate, name)
+        desktopAlertPost(state, i18n.Tr("Online Accounts"), icon,
+            title, body, "accounts", false)
+    }
+    sinty.SetObjectText(owner, "unhealthy-accounts", texts.Join(warned, "\n"))
+}
+
+fn refreshDesktopAccounts(state gio.Cancellable, bus sinty.Bus) void {
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    bus.CallWith(desktopOnlineAccounts(), desktopOnlineAccountsPath(),
+        desktopOnlineAccounts(), "ListAccounts", sinty.VariantTuple0(), 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained) {
+            discard problem
+            const result = match reply {
+                Some(available): available.Copy()
+                None: { return }
+            }
+            const rows = result.At(0)
+            if rows.Is("aa{sv}") { postAccountWarnings(retained, rows) }
+        })
+}
+
+fn desktopKeyName() String { "dev.sinty.Key1" }
+fn desktopKeyPath() String { "/dev/sinty/Key1" }
+
+fn SintyKeyClientInstalled() bool {
+    const dirs = sinty.SystemDataDirs()
+    const serviceHandle = "dbus-1/system-services/" + desktopKeyName() + ".service"
+    var index = 0
+    while index < dirs.Len() {
+        const file = path.Join(dirs.At(index), serviceHandle)
+        if glib.FileTest(file, glib.FileTestExists()) return true
+        index += 1
+    }
+    false
+}
+
+fn desktopKeyRow(rows sinty.Variant, device String) Option<sinty.Variant> {
+    var index = 0
+    while index < rows.Len() {
+        const item = rows.At(index)
+        index += 1
+        if item.At(0).Text() == device return .Some(item)
+    }
+    .None
+}
+
+fn applyDesktopKeys(state gio.Cancellable, rows sinty.Variant) void {
+    if !rows.Is("a(ssss)") return
+    const owner = state.Pointer()
+    const payload = rows.Print()
+    const older = sinty.ObjectText(owner, "sinty-key-present")
+    sinty.SetObjectText(owner, "sinty-key-present", payload)
+    if older != payload { sinty.EmitObjectEvent(owner, "sinty-key-owners-changed") }
+    const previous = match sinty.ParseVariant("a(ssss)", older) {
+        Some(found): found
+        None: { return }
+    }
+    var index = 0
+    while index < rows.Len() {
+        const row = rows.At(index)
+        index += 1
+        const device = row.At(0).Text()
+        match desktopKeyRow(previous, device) {
+            Some(found): { discard found continue }
+            None: {}
+        }
+        const value = row.At(3).Text()
+        if value == "locked" {
+            desktopAlertPost(state, "Sinty Key", "sinty-key-locked",
+                i18n.Tr("Sinty Key Connected"), i18n.Tr("Unlock it with its PIN."),
+                "sinty-key", false)
+        }
+        if value == "copy" {
+            desktopAlertPost(state, "Sinty Key", "sinty-key-copy",
+                i18n.Tr("Older Sinty Key"),
+                i18n.Tr("Open this copy with its recovery code."), "sinty-key", false)
+        }
+    }
+    index = 0
+    while index < previous.Len() {
+        const row = previous.At(index)
+        index += 1
+        const status = row.At(3).Text()
+        if status == "locked" || status == "copy" continue
+        match desktopKeyRow(rows, row.At(0).Text()) {
+            Some(found): { discard found continue }
+            None: {}
+        }
+        desktopAlertPost(state, "Sinty Key", "sinty-key-locked",
+            i18n.Tr("Sinty Key Locked"), i18n.Tr("Removed, data locked."),
+            "sinty-key", false)
+        if row.At(2).Text() == glib.GetUserName() { shortcutLockScreen() }
+    }
+}
+
+fn readDesktopKeys(state gio.Cancellable, bus sinty.Bus) void {
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    bus.CallWith(desktopKeyName(), desktopKeyPath(), "org.freedesktop.DBus.Properties",
+        "Get", sinty.VariantTuple2(sinty.VariantText(desktopKeyName()),
+            sinty.VariantText("Present")), 4, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained) {
+            discard problem
+            const value = match reply {
+                Some(available): available.Copy()
+                None: { return }
+            }
+            applyDesktopKeys(retained, value.At(0).Unboxed())
+        })
+}
+
+fn diskHealthName() String { "dev.sinty.DiskHealth" }
+fn diskHealthPath() String { "/dev/sinty/DiskHealth" }
+fn diskHealthInterface() String { "dev.sinty.DiskHealth1" }
+
+fn diskHealthReason(reason String) String {
+    match Option.Some((reason) + "") {
+        Some("fake-capacity"): i18n.Tr(
+            "It reports more space than it really has, files written past " +
+            "that point are lost."
+        )
+        Some("smart-failing"): i18n.Tr("The drive itself reports that it is failing.")
+        Some("smart-worn"): i18n.Tr("The drive reports damaged areas.")
+        Some("unreadable"): i18n.Tr("Some parts of the drive could not be read back.")
+        Some("read-only"): i18n.Tr(
+            "Files could no longer be saved, so the drive was switched " +
+            "to read only."
+        )
+        Some("check-failed"): i18n.Tr(
+            "A check of a Startup Key, a Key backup or a backup on this " +
+            "drive failed."
+        )
+        Some("io-error"): i18n.Tr("Reading or writing failed several times.")
+        Some("timeout"): i18n.Tr("The drive stopped answering several times.")
+        Some("reset"): i18n.Tr(
+            "The drive disconnected and reconnected by itself several times."
+        )
+        Some("slow-writes"): i18n.Tr("Saving files became much slower than usual.")
+        _: text.Copy(reason)
+    }
+}
+
+fn showDiskHealthAlert(state gio.Cancellable, row sinty.Variant, keyDevice bool) void {
+    const condition = row.At(5).Text()
+    if condition != "worn" && condition != "failing" return
+    var name = row.At(2).Text()
+    if name == "" { name = i18n.Tr("A USB drive") }
+    const critical = condition == "failing"
+    const titleTemplate = if critical { i18n.Tr("%s Is Failing") }
+    else { i18n.Tr("%s Is Wearing Out") }
+    const title = i18n.Fill1(titleTemplate, name)
+    const urgency = if critical { "2" } else { "1" }
+    const icon = if critical { "dialog-error-symbolic" } else { "dialog-warning-symbolic" }
+    const reasons = row.At(6).Strings()
+    var details = texts.NewList()
+    var at = 0
+    while at < reasons.Len() {
+        details.Append(diskHealthReason(reasons.At(at)))
+        at += 1
+    }
+    const device = row.At(1).Text()
+    const actions = diskHealthButtons(device, keyDevice)
+    desktopAlertActions(state, i18n.Tr("Storage"), icon, title,
+        texts.Join(details, "
+"), "storage", device, urgency, actions)
+}
+
+fn announceDesktopDrive(state gio.Cancellable, bus sinty.Bus, row sinty.Variant) void {
+    const device = row.At(1).Text()
+    if device == "" || !SystemServiceAvailable(desktopKeyName()) {
+        showDiskHealthAlert(state, row, false)
+        return
+    }
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    const drive = row.Copy()
+    bus.CallWith(desktopKeyName(), desktopKeyPath(), desktopKeyName(), "Drives",
+        sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained, $drive, $device) {
+            discard problem
+            var hasKey = false
+            match reply {
+                Some(found): {
+                    if found.Is("(a(sstsbb))") { hasKey = keyServiceHasDrive(found.At(0), device) }
+                }
+                None: {}
+            }
+            showDiskHealthAlert(retained, drive, hasKey)
+        })
+}
+
+fn readDiskHealthAlert(state gio.Cancellable, bus sinty.Bus, key String) void {
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    const requested = text.Copy(key)
+    bus.CallWith(diskHealthName(), diskHealthPath(), diskHealthInterface(), "Drives",
+        sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained, $requested, bus) {
+            discard problem
+            const result = match reply {
+                Some(available): available.Copy()
+                None: { return }
+            }
+            const rows = result.At(0)
+            if !rows.Is("a(sssstsasxt)") return
+            var at = 0
+            while at < rows.Len() {
+                const row = rows.At(at)
+                at += 1
+                if row.At(0).Text() == requested {
+                    announceDesktopDrive(retained, bus, row)
+                    return
+                }
+            }
+        })
+}
+
+struct DesktopAlerts {
+    state gio.Cancellable
+    session Option<sinty.Bus>
+    system Option<sinty.Bus>
+    accountEvents u32
+    accountOwner u32
+    noticeAction u32
+    noticeClosed u32
+    keyEvents u32
+    keyOwner u32
+    badge u32
+    drive u32
+
+    fn Stop(self) void {
+        match self.session {
+            Some(bus): {
+                bus.Unsubscribe(self.accountEvents)
+                bus.Unsubscribe(self.accountOwner)
+                bus.Unsubscribe(self.noticeAction)
+                bus.Unsubscribe(self.noticeClosed)
+            }
+            None: {}
+        }
+        match self.system {
+            Some(bus): {
+                bus.Unsubscribe(self.keyEvents)
+                bus.Unsubscribe(self.keyOwner)
+                bus.Unsubscribe(self.badge)
+                bus.Unsubscribe(self.drive)
+                if linux.UserId() == 61000 {
+                    discard bus.CallSyncWith(desktopKeyName(), desktopKeyPath(),
+                        desktopKeyName(), "EndBadge", sinty.VariantTuple0(), 4, 1000)
+                }
+            }
+            None: {}
+        }
+    }
+}
+
+fn StartDesktopAlerts(emitter sinty.Emitter) DesktopAlerts {
+    const state = gio.NewCancellable()
+    var alerts = DesktopAlerts {
+        state = gio.CancellableFrom(state.Pointer(), false)
+        session = sinty.SessionBus()
+        system = sinty.SystemBus() accountEvents = 0 accountOwner = 0
+        noticeAction = 0 noticeClosed = 0 keyEvents = 0 keyOwner = 0 badge = 0 drive = 0 }
+    match alerts.session {
+        Some(bus): {
+            alerts.accountEvents = bus.Subscribe(desktopOnlineAccounts(),
+                desktopOnlineAccounts(), "", desktopOnlineAccountsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state, bus) {
+                    discard sender
+                    discard values
+                    refreshDesktopAccounts(state, bus)
+                })
+            alerts.accountOwner = bus.WatchName(desktopOnlineAccounts(),
+                fn(present bool) void capture(state, bus) {
+                    if present { refreshDesktopAccounts(state, bus) }
+                })
+            alerts.noticeAction = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "ActionInvoked", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state, emitter) {
+                    discard sender
+                    if !values.Is("(us)") return
+                    const id = format.U32(values.At(0).Uint32())
+                    const actionName = values.At(1).Text()
+                    const device = sinty.ObjectText(state.Pointer(), "disk-alert-" + id)
+                    if device != "" {
+                        actDiskHealthAlert(device, actionName, emitter)
+                        return
+                    }
+                    if actionName != "default" return
+                    const target = sinty.ObjectText(state.Pointer(), "alert-" + id)
+                    if target != "" { desktopTextEvent(emitter, shellOpenSettingsCode(), target) }
+                })
+            alerts.noticeClosed = bus.Subscribe("org.freedesktop.Notifications",
+                notificationsInterface(), "NotificationClosed", notificationsPath(), "",
+                fn(sender String, values sinty.Variant) void capture(state) {
+                    discard sender
+                    if !values.Is("(uu)") return
+                    const id = format.U32(values.At(0).Uint32())
+                    sinty.ForgetObjectData(state.Pointer(), "alert-" + id)
+                    sinty.ForgetObjectData(state.Pointer(), "disk-alert-" + id)
+                })
+            refreshDesktopAccounts(state, bus)
+        }
+        None: {}
+    }
+    match alerts.system {
+        Some(bus): startDesktopSystemAlerts(&alerts, bus)
+        None: {}
+    }
+    if glib.FileTest("/run/sinty-key/guest", glib.FileTestExists()) {
+        desktopAlertPost(state, "Sinty Key", "sinty-key-guest", i18n.Tr("Guest Mode"),
+            i18n.Tr("Files stay on the Key. Nothing stays on this computer."),
+            "sinty-key", false)
+    }
+    alerts
+}
+
+fn startDesktopSystemAlerts(&alerts DesktopAlerts, bus sinty.Bus) void {
+    const state = gio.CancellableFrom(alerts.state.Pointer(), false)
+    alerts.drive = bus.Subscribe(diskHealthName(), diskHealthInterface(), "Changed",
+        diskHealthPath(), "", fn(sender String, values sinty.Variant) void capture(state, bus) {
+            discard sender
+            if values.Is("(ssasb)") && values.At(3).Bool() {
+                readDiskHealthAlert(state, bus, values.At(0).Text())
+            }
+        })
+    alerts.keyEvents = bus.Subscribe(desktopKeyName(), "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", desktopKeyPath(), desktopKeyName(),
+        fn(sender String, values sinty.Variant) void capture(state, bus) {
+            discard sender
+            match values.At(1).Lookup("Present") {
+                Some(rows): applyDesktopKeys(state, rows)
+                None: {
+                    if values.At(2).Strings().Contains("Present") { readDesktopKeys(state, bus) }
+                }
+            }
+        })
+    alerts.keyOwner = bus.WatchName(desktopKeyName(), fn(present bool) void capture(state, bus) {
+        sinty.ForgetObjectData(state.Pointer(), "sinty-key-present")
+        sinty.EmitObjectEvent(state.Pointer(), "sinty-key-owners-changed")
+        if present { readDesktopKeys(state, bus) }
+    })
+    if linux.UserId() == 61000 {
+        alerts.badge = bus.Subscribe(desktopKeyName(), desktopKeyName(), "BadgeKeyRemoved",
+            desktopKeyPath(), "", fn(sender String, values sinty.Variant) void capture(state) {
+                discard sender
+                discard values
+                desktopAlertPost(state, "Sinty Key", "sinty-key-locked",
+                    i18n.Tr("Sinty Key Removed"),
+                    i18n.Tr("Reinsert the Key within two minutes and enter its PIN."),
+                    "sinty-key", true)
+                shortcutLockScreen()
+            })
+    }
+    readDesktopKeys(state, bus)
+}

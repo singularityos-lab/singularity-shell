@@ -1,0 +1,475 @@
+package shell
+
+import sinty
+import sinty.system
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.format
+import std.fs
+import std.path
+import std.parse
+import std.text
+import texts
+
+fn clipboardContentsCode() u64 { 34 }
+fn clipboardSearchCode() u64 { 35 }
+fn clipboardActivateCode() u64 { 36 }
+fn clipboardClearCode() u64 { 37 }
+fn clipboardPinCode() u64 { 38 }
+fn clipboardRemoveCode() u64 { 39 }
+fn clipboardEnableCode() u64 { 40 }
+fn clipboardSaveCode() u64 { 41 }
+fn clipboardCursorCode() u64 { 42 }
+fn clipboardSettingsCode() u64 { 43 }
+fn clipboardToggleCode() u64 { 44 }
+
+fn clipboardSchema() String { "dev.sinty.desktop.clipboard" }
+
+extern c fn watchDesktopClipboard(
+    callback extern c fn(*const u8, *void, i32, *void) void,
+    owner *void
+) i32 as singularity_clipboard_watch_start
+
+extern c fn clipboardSetNative(mime *const u8, data *void) i32
+as singularity_clipboard_set
+
+extern c fn clipboardPasteNative() i32 as singularity_clipboard_send_paste
+
+extern c fn clipboardRefBytes(data *void) *void as g_bytes_ref
+
+extern c fn clipboardReadBytes(data *void, size *usize) *const u8
+as g_bytes_get_data
+
+
+
+export c var clipboardWatchAddress usize as shell_clipboard_watch_address = 0
+
+extern c fn clipboardSelection(
+    mime *const u8, data *void, sensitive i32, owner *void
+) void as shell_clipboard_selection {
+    if sensitive != 0 || isNull(data) || isNull(mime) return
+    // SAFETY: the owner is live only while it is the active watcher.
+    unsafe {
+        if isNull(owner) || pointerAddress(owner) != clipboardWatchAddress return
+        const kind = glib.TextFromPointer(mime)
+        const key = glib.NewCText("singularity-shell-clipboard-bytes")
+        setDesktopObjectDataFull(owner, key.Pointer(), clipboardRefBytes(data),
+            unrefDesktopBytes)
+        sinty.EmitObjectText(owner, "shell-clipboard-selection", kind)
+    }
+}
+
+fn sendClipboardContents(
+    emitter sinty.Emitter, mime String, data glib.NativeBytes
+) void {
+    const event = gio.NewCancellable()
+    const key = glib.NewCText("singularity-shell-clipboard-bytes")
+    // SAFETY: the event releases its clipboard byte reference when dropped.
+    unsafe {
+        setDesktopObjectDataFull(event.Pointer(), key.Pointer(),
+            clipboardRefBytes(data.Pointer()), unrefDesktopBytes)
+    }
+    sinty.SetObjectText(event.Pointer(), "clipboard-mime", mime)
+    emitter.EmitWith(clipboardContentsCode(), event)
+}
+
+fn queueClipboardFallback(clipboard display.Clipboard, emitter sinty.Emitter) void {
+    const formats = clipboard.GetFormats()
+    if formats.ContainMimeType("x-kde-passwordManagerHint") return
+    const cancel = gio.NewCancellable()
+    if formats.ContainGtype(display.TextureType()) {
+        clipboard.ReadTextureAsync(cancel,
+            fn(object gobject.Object, result gio.AsyncResult) void capture(emitter) {
+                const clipboard = display.ClipboardFrom(object.Pointer(), false)
+                const value = clipboard.ReadTextureFinish(result) else { return }
+                const data = match $value {
+                    Some(texture): {
+                        const encoded = display.TextureSaveToPngBytes(texture)
+                        else { return }
+                        encoded
+                    }
+                    None: { return }
+                }
+                const native = glib.NewNativeBytes(data) else { return }
+                sendClipboardContents(emitter, "image/png", native)
+            }
+        )
+        return
+    }
+    clipboard.ReadTextAsync(cancel,
+        fn(object gobject.Object, result gio.AsyncResult) void capture(emitter) {
+            const clipboard = display.ClipboardFrom(object.Pointer(), false)
+            const value = clipboard.ReadTextFinish(result) else { return }
+            if value == "" return
+            const native = glib.NewNativeBytes(bytes.FromText(value))
+            else { return }
+            sendClipboardContents(emitter, clipboardTextMime(), native)
+        }
+    )
+}
+
+fn clipboardPaste() void {
+    // SAFETY: the compositor request is made on the desktop thread.
+    unsafe { discard clipboardPasteNative() }
+}
+
+fn clipboardSetEntry(entry ClipboardEntry, watch bool) bool {
+    if watch {
+        const data = glib.NewNativeBytes(entry.Data) else { return false }
+        const mime = glib.NewCText(entry.Mime)
+        // SAFETY: the native call retains the bytes for the selection source.
+        unsafe {
+            if clipboardSetNative(mime.Pointer(), data.Pointer()) != 0 {
+                return true
+            }
+        }
+    }
+    match display.DisplayGetDefault() {
+        Some(current): {
+            const clipboard = current.GetClipboard()
+            if !entry.IsImage() {
+                display.ClipboardSetText(clipboard, entry.Text())
+                return true
+            }
+            const data = glib.NewNativeBytes(entry.Data) else { return false }
+            const texture = display.NewTextureFromNativeBytes(data)
+            else { return false }
+            display.ClipboardSetTexture(clipboard, texture)
+            return true
+        }
+        None: { return false }
+    }
+}
+
+fn clipboardPinLabel(handles ClipboardRowHandles, emitter sinty.Emitter) void {
+    const id = handles.EntryId
+    const pin = handles.Pin.Pointer()
+    discard handles.Pin.ConnectToggled(
+        fn() void capture(emitter, id, pin) {
+            const button = sit.ToggleButtonFrom(pin, false)
+            var state = "0"
+            if button.GetActive() { state = "1" }
+            desktopTextEvent(emitter, clipboardPinCode(),
+                format.U32(id) + " " + state)
+        }
+    )
+    discard handles.Remove.ConnectClicked(fn() void capture(emitter, id) {
+        desktopTextEvent(emitter, clipboardRemoveCode(), format.U32(id))
+    })
+}
+
+struct ClipboardHistory {
+    model ClipboardModel
+    popup ClipboardPopup
+    cursor CursorPositionRequest
+    watch bool
+    carrier gio.Cancellable
+    fallback Option<display.Clipboard>
+    fallbackSignal u64
+    directory String
+    pinned system.DurableFile
+    preferences Option<gio.Settings>
+    pending u32
+    dirty bool
+
+    fn Enabled(self) bool {
+        discard self
+        if !gio.SchemaHasKey(clipboardSchema(), "history-enabled") return true
+        gio.NewSettings(clipboardSchema()).GetBoolean("history-enabled")
+    }
+
+    fn Rebuild(&self, emitter sinty.Emitter) void {
+        if !self.popup.Window.GetVisible() return
+        const enabled = self.Enabled()
+        self.popup.Rebuild(
+            &self.model, enabled, emitter.Handler(clipboardEnableCode()),
+            fn(handles ClipboardRowHandles) void capture(emitter) {
+                clipboardPinLabel(handles, emitter)
+            }
+        )
+    }
+
+    fn Toggle(&self, emitter sinty.Emitter) void {
+        const pointer = self.cursor.carrier.Pointer()
+        const enabled = self.Enabled()
+        self.popup.Toggle(
+            &self.model, enabled, emitter.Handler(clipboardEnableCode()),
+            fn(handles ClipboardRowHandles) void capture(emitter) {
+                clipboardPinLabel(handles, emitter)
+            },
+            fn() void capture(pointer) {
+                discard requestCursorPosition(pointer)
+            },
+            fn(window sit.Window) void { window.SetVisible(false) }
+        )
+    }
+
+    fn Receive(&self, event *void, notifications NotificationManager,
+        nearby NearbyBridge, emitter sinty.Emitter
+    ) void {
+        if !self.Enabled() return
+        const mime = sinty.ObjectText(event, "clipboard-mime")
+        const block = sinty.ObjectPointer(event, "shell-clipboard-bytes")
+        if isNull(block) return
+        var size usize = 0
+        // SAFETY: the event owns the immutable bytes until it is consumed.
+        unsafe {
+            const pointer = clipboardReadBytes(block, addressOf(size))
+            if isNull(pointer) || size == 0 return
+            const data = bytes.CopyFromRaw(pointer, u64.From(size))
+            else { return }
+            if IsTextMime(mime) {
+                const value = texts.MadeValid(untilZero(data))
+                if notifications.HoldsCode(value) return
+                nearby.SendClipboard(value)
+            }
+            discard self.model.Add(mime, $data, glib.GetRealTime())
+        }
+        self.Rebuild(emitter)
+    }
+
+    fn ReceiveNearby(&self, value String, nearby NearbyBridge,
+        notifications NotificationManager, emitter sinty.Emitter) void {
+        if value == "" || notifications.HoldsCode(value) return
+        nearby.Remember(value)
+        const now = glib.GetRealTime()
+        const item = newClipboardEntry(0, clipboardTextMime(),
+            bytes.FromText(value), now)
+        if !clipboardSetEntry(item, self.watch) return
+        if self.Enabled() {
+            discard self.model.Add(clipboardTextMime(), bytes.FromText(value), now)
+            self.Rebuild(emitter)
+        }
+    }
+
+    fn Changed(&self, runtime sinty.Runtime) void {
+        self.dirty = true
+        if self.pending != 0 return
+        self.pending = runtime.After(500, clipboardSaveCode())
+    }
+
+    fn Save(&self) void {
+        self.pending = 0
+        if !self.dirty return
+        self.dirty = false
+        if glib.MkdirWithParents(self.directory, 448) != 0 return
+        self.pinned.Write(self.model.PinnedToJson(self.directory))
+    }
+
+    fn Pick(&self, row i32) void {
+        const id = self.popup.EntryIdAt(row)
+        match self.model.Find(id) {
+            Some(entry): {
+                if !clipboardSetEntry(entry, self.watch) return
+                var paste = true
+                if gio.SchemaHasKey(clipboardSchema(), "paste-on-select") {
+                    const settings = gio.NewSettings(clipboardSchema())
+                    paste = settings.GetBoolean("paste-on-select")
+                }
+                self.popup.ClosePopup(fn(window sit.Window) void capture(paste) {
+                    window.SetVisible(false)
+                    if paste { clipboardPaste() }
+                })
+            }
+            None: {}
+        }
+    }
+
+    fn Stop(&self) void {
+        // SAFETY: native callbacks ignore the cleared owner after shutdown.
+        unsafe { clipboardWatchAddress = 0 }
+        const fallback = replace self.fallback with .None
+        match $fallback {
+            Some(current): {
+                if self.fallbackSignal != 0 {
+                    gobject.Disconnect(
+                        current.Pointer(), self.fallbackSignal)
+                }
+            }
+            None: {}
+        }
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.Save()
+        self.pinned.Flush()
+        self.popup.Window.Destroy()
+    }
+}
+
+fn watchShellClipboard(
+    carrier gio.Cancellable, emitter sinty.Emitter
+) bool {
+    const owner = carrier.Pointer()
+    sinty.OnObjectText(owner, "shell-clipboard-selection",
+        fn(mime String) void capture(owner, emitter) {
+            const block = sinty.ObjectPointer(owner, "shell-clipboard-bytes")
+            if isNull(block) return
+            // SAFETY: the watch owner holds its own reference until consumed.
+            unsafe {
+                const copy = glib.NativeBytesFromFull(clipboardRefBytes(block))
+                sendClipboardContents(emitter, mime, copy)
+                const key = glib.NewCText("singularity-shell-clipboard-bytes")
+                setDesktopObjectDataFull(owner, key.Pointer(), null<*void>(),
+                    unrefDesktopBytes)
+            }
+        }
+    )
+    // SAFETY: this carrier is held by ClipboardHistory through shutdown.
+    unsafe {
+        clipboardWatchAddress = pointerAddress(owner)
+        return watchDesktopClipboard(clipboardSelection, owner) != 0
+    }
+}
+
+fn clipboardPreferences(emitter sinty.Emitter) Option<gio.Settings> {
+    if !gio.SchemaHasKey(clipboardSchema(), "history-enabled") return .None
+    const settings = gio.NewSettings(clipboardSchema())
+    const keys = ["history-enabled", "history-limit"]
+    for key in keys {
+        if gio.SettingsHasKey(settings, key) {
+            discard gobject.ConnectNotice(
+                settings.Pointer(), "changed::" + key,
+                emitter.Handler(clipboardSettingsCode())
+            )
+        }
+    }
+    .Some(settings)
+}
+
+fn NewClipboardHistory(
+    app sit.Application, settings gio.Settings, emitter sinty.Emitter
+) ClipboardHistory {
+    const directory = path.Join(path.Join(glib.GetUserDataDir(), "singularity"),
+        "clipboard")
+    const file = path.Join(directory, "pinned.json")
+    const preferences = clipboardPreferences(emitter)
+    var legacy Option<gio.Settings> = .None
+    if gio.SchemaHasKey(clipboardSchema(), "history-enabled") {
+        legacy = .Some(gio.NewSettings(clipboardSchema()))
+    }
+    discard RunClipboardPluginMigration(settings, legacy, directory)
+    var model = NewClipboardModel()
+    match fs.ReadTextSync(file, 16777216) {
+        Ok(data): { model.LoadPinned(data, directory) }
+        Err(problem): { discard problem }
+    }
+    const carrier = gio.NewCancellable()
+    const watching = watchShellClipboard(carrier, emitter)
+    var fallback Option<display.Clipboard> = .None
+    var signal u64 = 0
+    if !watching {
+        match display.DisplayGetDefault() {
+            Some(current): {
+                const clipboard = current.GetClipboard()
+                const pointer = clipboard.Pointer()
+                signal = clipboard.ConnectChanged(fn() void capture(pointer, emitter) {
+                    const active = display.ClipboardFrom(pointer, false)
+                    queueClipboardFallback(active, emitter)
+                })
+                fallback = .Some(clipboard)
+            }
+            None: {}
+        }
+    }
+    const popup = NewClipboardPopup(
+        app, emitter.Handler(clipboardClearCode()),
+        emitter.Handler(clipboardSearchCode()),
+        fn(row i32) void capture(emitter) {
+            desktopTextEvent(emitter, clipboardActivateCode(), format.I32(row))
+        }
+    )
+    const cursor = NewCursorPositionRequest()
+    cursor.OnReceived(fn(x i32, y i32) void capture(emitter) {
+        desktopTextEvent(emitter, clipboardCursorCode(),
+            format.I32(x) + " " + format.I32(y))
+    })
+    var history = ClipboardHistory {
+        model = model popup = popup cursor = cursor watch = watching
+        carrier = carrier fallback = fallback fallbackSignal = signal
+        directory = directory pinned = system.NewDurableFile(file, 384)
+        preferences = preferences pending = 0 dirty = false
+    }
+    history.SyncSettings()
+    history
+}
+
+methods ClipboardHistory {
+    fn Handle(
+        &self, code u64, event *void, notifications NotificationManager,
+        nearby NearbyBridge,
+        runtime sinty.Runtime
+    ) void {
+        const emitter = runtime.Emitter()
+        if code == clipboardToggleCode() {
+            self.Toggle(emitter)
+            return
+        }
+        if code == clipboardContentsCode() && !isNull(event) {
+            self.Receive(event, notifications, nearby, emitter)
+            return
+        }
+        if code == clipboardSaveCode() {
+            self.Save()
+            return
+        }
+        if code == clipboardSearchCode() {
+            self.Rebuild(emitter)
+            return
+        }
+        if code == clipboardClearCode() {
+            self.model.Clear(false)
+            self.Changed(runtime)
+            self.Rebuild(emitter)
+            return
+        }
+        if code == clipboardEnableCode() {
+            if gio.SchemaHasKey(clipboardSchema(), "history-enabled") {
+                const settings = gio.NewSettings(clipboardSchema())
+                discard settings.SetBoolean("history-enabled", true)
+            }
+            self.Rebuild(emitter)
+            return
+        }
+        if code == clipboardSettingsCode() {
+            self.SyncSettings()
+            self.Rebuild(emitter)
+            return
+        }
+        if isNull(event) return
+        const value = sinty.ObjectText(event, "value")
+        if code == clipboardActivateCode() {
+            const row = parse.I32(value) else { return }
+            self.Pick(row)
+            return
+        }
+        const tokens = texts.Split(value, 32)
+        if code == clipboardCursorCode() {
+            const x = parse.I32(tokens.At(0)) else { return }
+            const y = parse.I32(tokens.At(1)) else { return }
+            self.popup.NotePointer(f64.From(x), f64.From(y))
+            self.popup.PlaceCard()
+            return
+        }
+        const wide = parse.U64(tokens.At(0)) else { return }
+        const id = u32.From(wide) else { return }
+        if code == clipboardPinCode() {
+            self.model.SetPinned(id, tokens.At(1) == "1")
+        }
+        if code == clipboardRemoveCode() { self.model.Remove(id) }
+        self.Changed(runtime)
+        self.Rebuild(emitter)
+    }
+
+    fn SyncSettings(&self) void {
+        if gio.SchemaHasKey(clipboardSchema(), "history-limit") {
+            const prefs = gio.NewSettings(clipboardSchema())
+            self.model.Limit = prefs.GetInt("history-limit")
+            if self.model.Limit < 5 { self.model.Limit = 5 }
+            self.model.trim()
+        }
+        if !self.Enabled() { self.model.Clear(true) }
+    }
+}

@@ -1,0 +1,357 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.system as system
+import sit
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.parse
+import texts
+
+extern c fn setShellOskLayout(layout *const u8, variant *const u8) i32
+as singularity_osk_set_layout
+
+extern c fn pressShellOskKey(key u32, modifiers u32) void
+as singularity_osk_press
+
+extern c fn shellOskKeyLabel(key u32, shifted i32) *u8
+as singularity_osk_label
+
+fn desktopKeyboardUpdateCode() u64 { 135 }
+fn desktopKeyboardInputCode() u64 { 136 }
+
+fn screenKeyboardName() String { "dev.sinty.ScreenKeyboard" }
+fn screenKeyboardPath() String { "/dev/sinty/ScreenKeyboard" }
+
+fn keyboardRows() [4]String {
+    ["2 3 4 5 6 7 8 9 10 11 12 13 14",
+        "16 17 18 19 20 21 22 23 24 25 26 27",
+        "30 31 32 33 34 35 36 37 38 39 40 28",
+        "42 44 45 46 47 48 49 50 51 52 53 57 1"]
+}
+
+fn keyboardButtonName(code u32) String {
+    "screen-key:" + format.U32(code)
+}
+
+fn keyboardLabel(code u32, shifted bool) String {
+    if code == 42 return i18n.Tr("Shift")
+    if code == 14 return i18n.Tr("Backspace")
+    if code == 28 return i18n.Tr("Enter")
+    if code == 57 return i18n.Tr("Space")
+    if code == 1 return i18n.Tr("Hide")
+    var shift = 0
+    if shifted { shift = 1 }
+    // SAFETY: the native keyboard transfers its UTF-8 label.
+    unsafe { return glib.TextFromFull(shellOskKeyLabel(code, shift)) }
+}
+
+fn updateKeyboardLabels(owner *void, shifted bool) void {
+    for row in keyboardRows() {
+        const keys = texts.Split(row, 32)
+        var at = 0
+        while at < keys.Len() {
+            const code = parse.U32(keys.At(at)) else { at += 1 continue }
+            at += 1
+            const pointer = sinty.ObjectPointer(owner, keyboardButtonName(code))
+            if !isNull(pointer) {
+                sit.ButtonFrom(pointer, false).SetLabel(keyboardLabel(code, shifted))
+            }
+        }
+    }
+}
+
+fn setupScreenKeyboardLayout(settings gio.Settings) bool {
+    const chosen = system.EffectiveKeyboardLayout(settings.GetString("xkb-layout"),
+        settings.GetString("xkb-variant"))
+    const layout = glib.NewCText(chosen.Before)
+    const variant = glib.NewCText(chosen.After)
+    // SAFETY: the keyboard uses the live layout names only during setup.
+    unsafe { return setShellOskLayout(layout.Pointer(), variant.Pointer()) != 0 }
+}
+
+fn screenKeyboardRemote(
+    state *void, bus sinty.Bus, call sinty.Invocation, args sinty.Variant,
+    emitter sinty.Emitter
+) void {
+    const area = sinty.ObjectPointer(state, "keyboard-window")
+    const window = sit.WindowFrom(area, false)
+    const label = sit.LabelFrom(sinty.ObjectPointer(state, "keyboard-preview"), false)
+    const remote = sinty.ObjectText(state, "keyboard-client")
+    if (remote != "" && remote != call.Sender) || shellPromptLocked() {
+        call.Fail("org.freedesktop.DBus.Error.AccessDenied",
+            "The screen keyboard is unavailable to this caller")
+        return
+    }
+    if call.Method == "Open" && args.Is("(si)") {
+        if remote == "" {
+            sinty.SetObjectText(state, "keyboard-client", call.Sender)
+            const watch = bus.WatchName(call.Sender, fn(alive bool) void
+                capture(emitter) {
+                    if !alive { desktopTextEvent(emitter, desktopKeyboardInputCode(), "close") }
+                })
+            sinty.SetObjectNumber(state, "keyboard-client-watch", f64.From(watch))
+        }
+        label.SetText(args.At(0).Text())
+        label.SetVisible(true)
+        window.Present()
+        call.ReturnEmpty()
+        return
+    }
+    if remote == "" {
+        call.Fail("org.freedesktop.DBus.Error.AccessDenied",
+            "Open the keyboard before controlling it")
+        return
+    }
+    if call.Method == "SetText" && args.Is("(si)") {
+        label.SetText(args.At(0).Text())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Navigate" && args.Is("(s)") {
+        updateKeyboardSelection(state, args.At(0).Text())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Activate" {
+        desktopTextEvent(emitter, desktopKeyboardInputCode(),
+            format.U32(selectedKeyboardKey(state)))
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Close" {
+        desktopTextEvent(emitter, desktopKeyboardInputCode(), "close")
+        call.ReturnEmpty()
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+fn selectedKeyboardKey(owner *void) u32 {
+    const rows = keyboardRows()
+    const row = inputNumber(owner, "keyboard-row")
+    const index = inputNumber(owner, "keyboard-column")
+    const keys = texts.Split(rows[row], 32)
+    const key = parse.U32(keys.At(index)) else { return 16 }
+    key
+}
+
+fn updateKeyboardSelection(owner *void, direction String) void {
+    const old = sinty.ObjectPointer(owner, keyboardButtonName(selectedKeyboardKey(owner)))
+    if !isNull(old) { sit.ButtonFrom(old, false).RemoveCssClass("keyboard-highlight") }
+    const rows = keyboardRows()
+    var row = inputNumber(owner, "keyboard-row")
+    var index = inputNumber(owner, "keyboard-column")
+    if direction == "up" && row > 0 { row -= 1 }
+    if direction == "down" && row < 3 { row += 1 }
+    const keys = texts.Split(rows[row], 32)
+    if direction == "left" && index > 0 { index -= 1 }
+    if direction == "right" { index += 1 }
+    if index >= keys.Len() { index = keys.Len() - 1 }
+    sinty.SetObjectNumber(owner, "keyboard-row", f64.From(row))
+    sinty.SetObjectNumber(owner, "keyboard-column", f64.From(index))
+    const button = sinty.ObjectPointer(owner, keyboardButtonName(selectedKeyboardKey(owner)))
+    if !isNull(button) { sit.ButtonFrom(button, false).AddCssClass("keyboard-highlight") }
+}
+
+struct DesktopScreenKeyboard {
+    state gio.Cancellable
+    window sit.Window
+    preview sit.Label
+    otp sit.Button
+    bus Option<sinty.Bus>
+    serviceHandle Option<own sinty.Export>
+    name u32
+    ready bool
+    shifted bool
+    standalone bool
+
+    fn Sync(&self, settings gio.Settings, input DesktopInputMethod) void {
+        const owner = self.state.Pointer()
+        const client = sinty.ObjectText(owner, "keyboard-client")
+        if client != "" return
+        const options = settings.GetBoolean("screen-keyboard-enabled")
+        const mode = sinty.FormFactorKindIsTouchFirst(sinty.FormFactorCurrent())
+        const isActive = inputNumber(input.state.Pointer(), "ime-active") != 0
+        const show = self.ready && (self.standalone || options || mode) && isActive &&
+            !sinty.ObjectHas(owner, "keyboard-dismissed")
+        if !isActive { sinty.ForgetObjectData(owner, "keyboard-dismissed") }
+        self.otp.SetVisible(false)
+        if show {
+            match imeFieldOtp(input.state.Pointer()) {
+                Some(row): {
+                    self.otp.SetLabel(imeOtpLabel(row))
+                    self.otp.SetVisible(true)
+                }
+                None: {}
+            }
+        }
+        self.window.SetVisible(show)
+    }
+
+    fn Layout(&self, settings gio.Settings, input DesktopInputMethod) void {
+        self.ready = setupScreenKeyboardLayout(settings)
+        if self.ready { updateKeyboardLabels(self.state.Pointer(), self.shifted) }
+        self.Sync(settings, input)
+    }
+
+    fn Close(self, accepted bool) void {
+        const owner = self.state.Pointer()
+        self.window.SetVisible(false)
+        self.preview.SetText("")
+        self.preview.SetVisible(false)
+        self.otp.SetVisible(false)
+        if sinty.ObjectText(owner, "keyboard-client") == "" return
+        sinty.ForgetObjectData(owner, "keyboard-client")
+        const watch = u32.From(sinty.ObjectNumber(owner, "keyboard-client-watch",
+                0.0)) else { return }
+        sinty.ForgetObjectData(owner, "keyboard-client-watch")
+        match self.bus {
+            Some(bus): {
+                if watch != 0 { bus.Unsubscribe(watch) }
+                bus.Emit(screenKeyboardPath(), screenKeyboardName(), "Closed",
+                    sinty.VariantTuple1(sinty.VariantBool(accepted)))
+            }
+            None: {}
+        }
+    }
+
+    fn Input(&self, value String) void {
+        if value == "close" || value == "1" {
+            sinty.SetObjectText(self.state.Pointer(), "keyboard-dismissed", "1")
+            self.Close(false)
+            return
+        }
+        if !self.ready || shellPromptLocked() return
+        const code = parse.U32(value) else { return }
+        if code == 42 {
+            self.shifted = !self.shifted
+            updateKeyboardLabels(self.state.Pointer(), self.shifted)
+            return
+        }
+        var modifier u32 = 0
+        if self.shifted { modifier = 1 }
+        // SAFETY: this is a physical key from the active shell keyboard.
+        unsafe { pressShellOskKey(code, modifier) }
+        if self.shifted {
+            self.shifted = false
+            updateKeyboardLabels(self.state.Pointer(), false)
+        }
+        if code == 28 &&
+            sinty.ObjectText(self.state.Pointer(), "keyboard-client") != "" {
+            self.Close(true)
+        }
+    }
+
+    fn Stop(self) void {
+        self.Close(false)
+        if self.name != 0 {
+            releaseShellBusName(self.name)
+        }
+        self.window.Destroy()
+    }
+}
+
+fn exportScreenKeyboard(
+    bus sinty.Bus, state *void, emitter sinty.Emitter
+) Option<own sinty.Export> {
+    const xml = "<node><interface name='dev.sinty.ScreenKeyboard'>" +
+        "<method name='Open'><arg type='s'/><arg type='i'/></method>" +
+        "<method name='SetText'><arg type='s'/><arg type='i'/></method>" +
+        "<method name='Navigate'><arg type='s'/></method><method name='Activate'/>" +
+        "<method name='Close'/><signal name='Closed'><arg type='b'/></signal>" +
+        "</interface></node>"
+    const serviceHandle = bus.Export(screenKeyboardPath(), xml, screenKeyboardName(),
+        fn(call sinty.Invocation, args sinty.Variant) void capture(state, bus, emitter) {
+            screenKeyboardRemote(state, bus, call, args, emitter)
+        }) else problem {
+        warning("Screen keyboard: " + problem)
+        return .None
+    }
+    .Some($serviceHandle)
+}
+
+fn StartDesktopScreenKeyboard(
+    app sit.Application, settings gio.Settings, emitter sinty.Emitter,
+    standalone bool
+) DesktopScreenKeyboard {
+    const state = gio.NewCancellable()
+    const owner = state.Pointer()
+    const widget = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(widget.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-screen-keyboard")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerAutoExclusiveZoneEnable(window)
+    styleDesktopWindow(window, "on-screen-keyboard")
+    const keys = sit.NewBox(.Vertical, 6)
+    const preview = sit.NewLabel("")
+    preview.SetWrap(true)
+    preview.SetMaxWidthChars(60)
+    preview.SetVisible(false)
+    keys.Append(preview)
+    const otp = sit.NewButton()
+    otp.SetVisible(false)
+    otp.SetCanFocus(false)
+    discard otp.ConnectClicked(fn() void capture(emitter) {
+        desktopTextEvent(emitter, desktopKeyboardInputCode(), "otp")
+    })
+    keys.Append(otp)
+    sinty.SetObjectPointer(owner, "keyboard-window", window.Pointer())
+    sinty.SetObjectPointer(owner, "keyboard-preview", preview.Pointer())
+    const ready = setupScreenKeyboardLayout(settings)
+    for row in keyboardRows() {
+        const area = sit.NewBox(.Horizontal, 6)
+        area.SetHomogeneous(true)
+        const codes = texts.Split(row, 32)
+        var at = 0
+        while at < codes.Len() {
+            const value = codes.At(at)
+            at += 1
+            const code = parse.U32(value) else { continue }
+            const button = sit.NewButtonWithLabel(keyboardLabel(code, false))
+            button.SetCanFocus(false)
+            button.AddCssClass("osk-key")
+            const id = keyboardButtonName(code)
+            sinty.SetObjectPointer(owner, id, button.Pointer())
+            const selected = text.Copy(value)
+            discard button.ConnectClicked(fn() void capture(emitter, $selected) {
+                desktopTextEvent(emitter, desktopKeyboardInputCode(), selected)
+            })
+            area.Append(button)
+        }
+        keys.Append(area)
+    }
+    window.SetChild(keys)
+    const bus Option<sinty.Bus> = if standalone {
+        .None
+    } else {
+        sinty.SessionBus()
+    }
+    var name u32 = 0
+    const serviceHandle = match bus {
+        Some(found): {
+            name = found.OwnName(screenKeyboardName())
+            exportScreenKeyboard(found, owner, emitter)
+        }
+        None: .None
+    }
+    DesktopScreenKeyboard {
+        state = state
+        window = window
+        preview = preview
+        otp = otp
+        bus = bus
+        serviceHandle = $serviceHandle
+        name = name
+        ready = ready
+        shifted = false
+        standalone = standalone
+    }
+}

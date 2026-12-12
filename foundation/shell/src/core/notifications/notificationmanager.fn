@@ -1,0 +1,368 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib
+import std.text
+
+extern c fn notificationVariantByte(value *void) u8 as g_variant_get_byte
+
+fn notificationReadByte(value sinty.Variant) u8 {
+    // SAFETY: callers check that the live variant has byte type.
+    unsafe { return notificationVariantByte(value.Pointer()) }
+}
+
+struct notificationCallTime implements col.Cloner<notificationCallTime> {
+    seconds i64
+
+    // Returns a copy of the call time.
+    fn Clone(self) notificationCallTime {
+        notificationCallTime { seconds = self.seconds }
+    }
+}
+
+fn notificationSettingInt(key String, fallback i32) i32 {
+    const id = notificationSoundSchema()
+    if !gio.SchemaHasKey(id, key) return fallback
+    gio.NewSettings(id).GetInt(key)
+}
+
+fn notificationRetentionDays() i32 {
+    notificationSettingInt("history-retention-days", 0)
+}
+
+fn notificationHistoryLimit() i32 {
+    const suggested = notificationSettingInt(
+        "history-limit", NotificationHistoryDefaultLimit()
+    )
+    if suggested > 0 return suggested
+    NotificationHistoryDefaultLimit()
+}
+
+fn notificationHintText(hints sinty.Variant, key String) Option<String> {
+    const value = hints.LookupText(key, "")
+    if value == "" return .None
+    .Some(value)
+}
+
+fn notificationHintBool(hints sinty.Variant, key String) bool {
+    match hints.Lookup(key) {
+        Some(value): {
+            if value.Is("b") return value.Bool()
+            if value.Is("y") return notificationReadByte(value) != 0
+            if value.Is("i") return value.Int32() != 0
+            return false
+        }
+        None: { return false }
+    }
+}
+
+fn notificationUrgency(hints sinty.Variant) u8 {
+    match hints.Lookup("urgency") {
+        Some(value): {
+            if value.Is("y") return notificationReadByte(value)
+        }
+        None: {}
+    }
+    1
+}
+
+fn incomingNotification(
+    id u32, arguments sinty.Variant, key String, desktop String,
+    facts NotificationFacts, policy AppNotificationPolicy,
+    decision NotificationDecision
+) Notification {
+    const hints = arguments.At(6)
+    const listed = arguments.At(5).Strings()
+    var actions = col.NewVec<String>()
+    var index = 0
+    while index < listed.Len() {
+        actions.Push(listed.At(index))
+        index += 1
+    }
+    var item = NewNotification(
+        id, arguments.At(0).Text(), facts.Summary, facts.Body,
+        notificationIcon(arguments.At(2).Text(), hints, id), $actions
+    )
+    item.AppKey = text.Copy(key)
+    item.DesktopEntry = text.Copy(desktop)
+    item.Silenced = decision.Silenced
+    item.Held = decision.Held
+    item.QuietReason = text.Copy(decision.QuietReason)
+    item.Thread = text.Copy(facts.Thread)
+    item.TimeSensitive = decision.TimeSensitive
+    item.LockScreen = text.Copy(decision.LockScreen)
+    item.Grouping = text.Copy(policy.Grouping)
+    item.ReplyPlaceholder = hints.LookupText("x-kde-reply-placeholder-text", "")
+    item.ReplySubmit = hints.LookupText("x-kde-reply-submit-button-text", "")
+    item
+}
+
+// Decides whether a newly accepted notification needs a banner or sound.
+struct NotificationDelivery {
+    // The accepted notification.
+    Item Notification
+    // Whether the shell should present a banner.
+    ShowBanner bool
+    // Whether the send requested a banner timeout in milliseconds.
+    Timeout i32
+    Critical bool
+}
+
+// Owns the live history and the private persistent notification file.
+struct NotificationManager {
+    history col.Vec<Notification>
+    file NotificationHistoryFile
+    sound NotificationSound
+    calls col.Map<notificationCallTime>
+    codes Option<own DesktopOneTimeCodes>
+    nextId u32
+    dirty bool
+    // Emitted whenever the history visible to the shell changes.
+    HistoryChanged sinty.Signal
+
+    // Returns the current notification history, newest first.
+    fn History(self) col.Vec<Notification> {
+        col.CloneVec(self.history)
+    }
+
+    fn Count(self) i32 {
+        self.history.Len()
+    }
+
+    fn HoldsCode(self, value String) bool {
+        match self.codes {
+            Some(serviceHandle): serviceHandle.Holds(value)
+            None: false
+        }
+    }
+
+    fn StopCodes(self) void {
+        match self.codes {
+            Some(serviceHandle): serviceHandle.Stop()
+            None: {}
+        }
+    }
+
+    // Returns the next identifier for the session bus server.
+    fn NextId(self) u32 {
+        self.nextId
+    }
+
+    fn indexOf(self, id u32) i32 {
+        var index = 0
+        while index < self.history.Len() {
+            if col.At(self.history, index).Id == id return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Finds a stored notification by ID.
+    fn Find(self, id u32) Option<Notification> {
+        const index = self.indexOf(id)
+        if index < 0 return .None
+        .Some(col.At(self.history, index))
+    }
+
+    // Removes an entry and marks the history for persistence.
+    fn Remove(&self, id u32) bool {
+        const index = self.indexOf(id)
+        if index < 0 return false
+        discard self.history.RemoveAt(index)
+        self.dirty = true
+        self.HistoryChanged.Emit()
+        true
+    }
+
+    // Clears stored history and returns the live entries to close.
+    fn Clear(&self) col.Vec<u32> {
+        var closed = col.NewVec<u32>()
+        var index = 0
+        while index < self.history.Len() {
+            const item = col.At(self.history, index)
+            if !item.Restored {
+                closed.Push(item.Id)
+            }
+            index += 1
+        }
+        self.history.Clear()
+        self.dirty = true
+        self.HistoryChanged.Emit()
+        closed
+    }
+
+    // Applies the configured age and length limits to the stored history.
+    fn Prune(&self) bool {
+        const kept = PruneNotifications(
+            self.history, notificationRetentionDays(),
+            glib.GetRealTime(), notificationHistoryLimit()
+        )
+        if kept.Len() == self.history.Len() return false
+        self.history = $kept
+        self.dirty = true
+        self.HistoryChanged.Emit()
+        true
+    }
+
+    // Writes the history when a queued save becomes due.
+    fn Save(&self) void {
+        if !self.dirty return
+        var entries = col.NewVec<Notification>()
+        if notificationRetentionDays() > 0 {
+            entries = self.History()
+        }
+        self.file.Save(entries, self.nextId)
+        self.file.ClearIcons(entries)
+        self.dirty = false
+    }
+
+    // Flushes the persistent history before the shell shuts down.
+    fn Flush(&self) void {
+        self.Save()
+        self.file.Flush()
+    }
+
+    fn repeatedCall(&self, key String) bool {
+        const now = glib.GetMonotonicTime() / 1000000
+        var stale = col.NewVec<String>()
+        self.calls.Each(
+            fn(caller String, last notificationCallTime) void capture(&stale, now) {
+                if now - last.seconds > 180 {
+                    stale.Push(text.Copy(caller))
+                }
+            }
+        )
+        var index = 0
+        while index < stale.Len() {
+            discard self.calls.Remove(col.TextAt(stale, index))
+            index += 1
+        }
+        const repeated = self.calls.Has(key)
+        self.calls.Set(key, notificationCallTime { seconds = now })
+        repeated
+    }
+
+    // Accepts a notification using the current focus mode and sound state.
+    fn Receive(
+        &self,
+        id u32,
+        arguments sinty.Variant,
+        focus Option<FocusMode>,
+        muted bool
+    ) Option<NotificationDelivery> {
+        if !arguments.Is("(susssasa{sv}i)") return .None
+        if id >= self.nextId {
+            self.nextId = id + 1
+            if self.nextId == 0 { self.nextId = 1 }
+            self.dirty = true
+        }
+        const name = arguments.At(0).Text()
+        const hints = arguments.At(6)
+        const desktop = hints.LookupText("desktop-entry", "")
+        const key = NotificationAppKeyFor(name,
+            notificationHintText(hints, "desktop-entry"))
+        const policy = LoadAppNotificationPolicy(key)
+        var facts = NewNotificationFacts()
+        facts.AppKey = text.Copy(key)
+        facts.Summary = arguments.At(3).Text()
+        facts.Body = arguments.At(4).Text()
+        var secret Option<sinty.OneTimeCode> = .None
+        match self.codes {
+            Some(serviceHandle): {
+                secret = serviceHandle.Offer(id, key, desktop, facts.Summary,
+                    facts.Body, hints)
+            }
+            None: {}
+        }
+        match secret {
+            Some(found): {
+                facts.Summary = found.Mask(facts.Summary)
+                facts.Body = found.Mask(facts.Body)
+            }
+            None: {}
+        }
+        facts.Urgency = notificationUrgency(hints)
+        facts.SuppressSound = notificationHintBool(hints, "suppress-sound")
+        facts.Transient = notificationHintBool(hints, "transient")
+        facts.Muted = muted
+        facts.Thread = NotificationThreadOf(
+            facts.Summary, notificationHintText(hints, "x-sinty-thread")
+        )
+        if NotificationIsCall(notificationHintText(hints, "category")) {
+            facts.RepeatedCall = self.repeatedCall(key + "\n" + facts.Summary)
+        }
+        const decision = NotificationDecide(policy, focus, facts)
+        RememberNotificationApp(key, name, arguments.At(2).Text())
+        if !decision.Store && !decision.Banner return .None
+        var item = incomingNotification(
+            id, arguments, key, desktop, facts, policy, decision
+        )
+        match secret {
+            Some(found): {
+                item.AppName = found.Mask(item.AppName)
+                item.Thread = found.Mask(item.Thread)
+                item.ReplyPlaceholder = found.Mask(item.ReplyPlaceholder)
+            }
+            None: {}
+        }
+        const old = self.indexOf(id)
+        if old >= 0 {
+            discard self.history.RemoveAt(old)
+        }
+        if decision.Store {
+            self.history.Insert(0, item.Clone())
+            const limit = notificationHistoryLimit()
+            while self.history.Len() > limit {
+                discard self.history.RemoveAt(self.history.Len() - 1)
+            }
+        }
+        if old >= 0 || decision.Store {
+            self.dirty = true
+            self.HistoryChanged.Emit()
+        }
+        if decision.Sound {
+            self.sound.Play(hints)
+        }
+        .Some(NotificationDelivery {
+            Item = item ShowBanner = decision.Banner
+            Timeout = arguments.At(7).Int32() Critical = facts.Urgency >= 2
+        })
+    }
+}
+
+// Restores the history and its identifier counter.
+fn NewNotificationManager(emitter sinty.Emitter) NotificationManager {
+    const file = NewNotificationHistoryFile(NotificationHistoryDefaultPath())
+    var items = col.NewVec<Notification>()
+    var next = file.LoadNextId()
+    if next == 0 {
+        next = 1
+    }
+    const retention = notificationRetentionDays()
+    if retention > 0 {
+        items = PruneNotifications(
+            file.Load(), retention, glib.GetRealTime(),
+            notificationHistoryLimit()
+        )
+        var index = 0
+        while index < items.Len() {
+            const id = col.At(items, index).Id
+            if id >= next {
+                next = id + 1
+            }
+            index += 1
+        }
+    }
+    NotificationManager {
+        history = items
+        file = file
+        sound = NewNotificationSound()
+        calls = col.NewMap<notificationCallTime>()
+        codes = StartDesktopOneTimeCodes(emitter)
+        nextId = next
+        dirty = retention <= 0
+        HistoryChanged = sinty.NewSignal()
+    }
+}

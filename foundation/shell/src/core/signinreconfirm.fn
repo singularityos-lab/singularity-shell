@@ -1,0 +1,236 @@
+package shell
+
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.text
+
+extern c fn signInHelperExited(child *void) i32 as g_subprocess_get_if_exited
+extern c fn signInHelperStatus(child *void) i32 as g_subprocess_get_exit_status
+
+fn clearSignInReconfirm(
+    bus sinty.Bus, state gio.Cancellable, cancel bool
+) void {
+    const pointer = state.Pointer()
+    const flow = sinty.ObjectText(pointer, "flow")
+    const owner = sinty.ObjectText(pointer, "accounts-owner")
+    for key in ["finished", "owner-watch"] {
+        const stored = sinty.ObjectNumber(pointer, key, 0.0)
+        const handler = u32.From(stored) else { continue }
+        if handler != 0 { bus.Unsubscribe(handler) }
+    }
+    for key in ["flow", "accounts-owner", "finished", "owner-watch", "busy"] {
+        sinty.ForgetObjectData(pointer, key)
+    }
+    if cancel && flow != "" && owner != "" {
+        const path = desktopOnlineAccountsPath()
+        bus.CallWith(owner, path, desktopOnlineAccounts(),
+            "CancelSignIn",
+            sinty.VariantTuple1(sinty.VariantText(flow)),
+            1, 3000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
+}
+
+fn openReconfirmBrowser(url String) bool {
+    if !text.StartsWith(url, "https://") && !text.StartsWith(url, "http://") {
+        return false
+    }
+    const uri = glib.NewCText(url)
+    // SAFETY: GIO borrows the URI until it launches the configured browser.
+    unsafe {
+        return launchDesktopIconUri(
+            uri.Pointer(), null<*void>(), null<**void>()) != 0
+    }
+}
+
+fn launchReconfirmHelper(
+    bus sinty.Bus, state gio.Cancellable, helper String, flow String,
+    url String, provider String, icon String
+) bool {
+    var words = collections.NewList<String>()
+    for word in [icon, "--provider-icon", provider, "--provider-name", url,
+        "--url", flow, "--flow", helper] {
+        words.PushFront(text.Copy(word))
+    }
+    const vector = glib.NewCTextListOf($words)
+    var failure = pointerNull()
+    var process = pointerNull()
+    // SAFETY: the launcher copies the argument vector synchronously.
+    unsafe {
+        const args = vector.Pointer()
+        process = spawnDesktopSubprocess(args, 0, addressOf(failure))
+    }
+    if !isNull(failure) { discard glib.ErrorFrom(failure) }
+    if isNull(process) return false
+    const job = gobject.ObjectFrom(process, true)
+    const id = text.Copy(flow)
+    const waiting = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(child *void, reply *void) void capture(state, bus, id) {
+            var moved = false
+            var failure = pointerNull()
+            // SAFETY: the wait result and subprocess belong to this callback.
+            unsafe {
+                if recorderWaitResult(child, reply, addressOf(failure)) != 0 &&
+                    signInHelperExited(child) != 0 {
+                    moved = signInHelperStatus(child) == 3
+                }
+            }
+            if !isNull(failure) { discard glib.ErrorFrom(failure) }
+            if moved || sinty.ObjectText(state.Pointer(), "flow") != id return
+            clearSignInReconfirm(bus, state, true)
+        }, userData = 3)
+    const callback = $waiting.IntoNativeOnce()
+    // SAFETY: GIO retains the subprocess and calls the completion once.
+    unsafe { waitRecorder(job.Pointer(), null<*void>(),
+            callback.Function, callback.Data) }
+    true
+}
+
+fn startSignInReconfirm(
+    session sinty.Bus, agent String, state gio.Cancellable,
+    emitter sinty.Emitter
+) void {
+    if agent == "" || sinty.ObjectHas(state.Pointer(), "busy") return
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const owner = bus.NameOwner(desktopOnlineAccounts())
+    if owner == "" return
+    sinty.SetObjectText(state.Pointer(), "busy", "1")
+    sinty.SetObjectText(state.Pointer(), "accounts-owner", owner)
+    bus.CallWith(owner, desktopOnlineAccountsPath(), desktopOnlineAccounts(),
+        "ListAccounts", sinty.VariantTuple0(), 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture(session, agent, state, bus, owner, emitter) {
+            discard problem
+            if !sinty.ObjectHas(state.Pointer(), "busy") return
+            const result = match reply {
+                Some(available): available
+                None: {
+                    clearSignInReconfirm(bus, state, false)
+                    return
+                }
+            }
+            if result.Is("(aa{sv})") {
+                const rows = result.At(0)
+                var index = 0
+                while index < rows.Len() {
+                    const account = rows.At(index)
+                    index += 1
+                    const provider = account.LookupText("provider", "")
+                    if provider != "sinty" continue
+                    const id = account.LookupText("id", "")
+                    if id == "" continue
+                    beginSignInReconfirm(session, agent, bus, owner, state,
+                        account, id, emitter)
+                    return
+                }
+            }
+            clearSignInReconfirm(bus, state, false)
+        })
+}
+
+fn beginSignInReconfirm(
+    session sinty.Bus, agent String, bus sinty.Bus, owner String,
+    state gio.Cancellable, account sinty.Variant, id String,
+    emitter sinty.Emitter
+) void {
+    var options = sinty.NewVariantBuilder("a{sv}")
+    options.AddEntry("account", sinty.VariantText(id))
+    options.AddEntry("acr", sinty.VariantText("sinty:2"))
+    const name = account.LookupText("display-name", "")
+    const icon = account.LookupText("icon", "")
+    bus.CallWith(owner, desktopOnlineAccountsPath(), desktopOnlineAccounts(),
+        "BeginSignIn", sinty.VariantTuple2(
+            sinty.VariantText("sinty"), options.End()), 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture(session, agent, bus, owner, state, name, icon, emitter) {
+            discard problem
+            const result = match reply {
+                Some(available): available
+                None: {
+                    clearSignInReconfirm(bus, state, false)
+                    return
+                }
+            }
+            if !result.Is("(ss)") {
+                clearSignInReconfirm(bus, state, false)
+                return
+            }
+            const flow = result.At(0).Text()
+            const url = result.At(1).Text()
+            if flow == "" {
+                clearSignInReconfirm(bus, state, false)
+                return
+            }
+            const pointer = state.Pointer()
+            sinty.SetObjectText(pointer, "flow", flow)
+            if !sinty.ObjectHas(pointer, "busy") {
+                sinty.SetObjectText(pointer, "accounts-owner", owner)
+                clearSignInReconfirm(bus, state, true)
+                return
+            }
+            waitForSignInReconfirm(
+                session, agent, bus, owner, state, emitter)
+            bus.CallWith(owner, desktopOnlineAccountsPath(),
+                desktopOnlineAccounts(), "GetSignInHelper",
+                sinty.VariantTuple0(), 0, 2000,
+                fn(helper Option<sinty.Variant>, failure String) void
+                capture(bus, state, flow, url, name, icon) {
+                    discard failure
+                    const pointer = state.Pointer()
+                    const active = sinty.ObjectText(pointer, "flow")
+                    if active != flow return
+                    match helper {
+                        Some(found): {
+                            const program = found.At(0).Text()
+                            if program != "" &&
+                                launchReconfirmHelper(bus, state,
+                                program, flow, url, name, icon) {
+                                return
+                            }
+                        }
+                        None: {}
+                    }
+                    if !openReconfirmBrowser(url) {
+                        clearSignInReconfirm(bus, state, true)
+                    }
+                })
+        })
+}
+
+fn waitForSignInReconfirm(
+    session sinty.Bus, agent String, bus sinty.Bus, owner String,
+    state gio.Cancellable, emitter sinty.Emitter
+) void {
+    const handler = bus.Subscribe(owner, desktopOnlineAccounts(),
+        "SignInFinished", desktopOnlineAccountsPath(), "",
+        fn(sender String, values sinty.Variant) void
+        capture(session, agent, bus, owner, state, emitter) {
+            if sender != owner || !values.Is("(sss)") return
+            const flow = sinty.ObjectText(state.Pointer(), "flow")
+            if flow == "" || values.At(0).Text() != flow return
+            const failed = values.At(2).Text() != ""
+            clearSignInReconfirm(bus, state, false)
+            if failed || session.NameOwner(signInAgent()) != agent return
+            session.CallWith(agent, signInPath(), signInAgent(), "Retry",
+                sinty.VariantTuple0(), 0, 60000,
+                fn(reply Option<sinty.Variant>, problem String) void
+                capture(emitter) {
+                    discard reply
+                    if problem != "" { warning("Sign-in retry failed") }
+                    emitter.Emit(desktopSignInRefreshCode())
+                })
+        })
+    sinty.SetObjectNumber(state.Pointer(), "finished", f64.From(handler))
+    const watch = bus.WatchName(owner, fn(up bool) void capture(bus, state) {
+        if !up { clearSignInReconfirm(bus, state, false) }
+    })
+    sinty.SetObjectNumber(state.Pointer(), "owner-watch", f64.From(watch))
+}

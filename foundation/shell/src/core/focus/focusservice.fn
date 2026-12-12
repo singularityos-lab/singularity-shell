@@ -1,0 +1,383 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
+import std.json as tree
+import std.path
+import std.text
+import texts
+
+fn desktopFocusCode() u64 { 131 }
+
+struct NotificationProfileFocus {
+    mode FocusMode
+    silences bool
+}
+
+fn notificationProfileFocus() Option<NotificationProfileFocus> {
+    const app = desktopApplicationPointer()
+    if isNull(app) return .None
+    const raw = sinty.ObjectText(app, "notification-profile-rules")
+    const parsed = tree.Parse(raw) else { return .None }
+    match parsed {
+        Object(fields): {
+            var rules = fields
+            const name = sinty.ObjectText(app, "notification-profile-name")
+            const title = if name == "" { i18n.Tr("Profile") } else { name + "" }
+            const silences = memberBool(&rules, "silence", true)
+            discard rules.Set("id", .Text("profile"))
+            discard rules.Set("name", .Text(title))
+            const mode = match FocusModeFromJson(&rules) {
+                Some(found): found
+                None: { return .None }
+            }
+            .Some(NotificationProfileFocus { mode = mode silences = silences })
+        }
+        _: .None
+    }
+}
+
+fn deactivateNotificationFocus(settings gio.Settings, state FocusState) void {
+    match state.Reason {
+        Profile: {
+            const client = sinty.ProfilesClientDefault()
+            if client.Available() {
+                client.Deactivate(fn(problem String) void {
+                    if problem != "" { warning("Profiles: " + problem) }
+                })
+            }
+        }
+        _: focusSetManual(settings, "", 0)
+    }
+}
+
+fn focusPath() String { "/dev/sinty/Focus" }
+fn focusServiceName() String { "dev.sinty.Focus" }
+fn focusInterface() String { "dev.sinty.Focus1" }
+
+fn focusModesPath() String {
+    path.Join(glib.GetUserConfigDir(), "singularity/focus-modes.json")
+}
+
+fn loadShellFocusModes() FocusModeSet {
+    const data = fs.ReadTextSync(focusModesPath(), 1048576)
+    else { return FocusModeSetDefaults() }
+    FocusModeSetFromData(data)
+}
+
+fn focusRememberedUntil() i64 {
+    const schema = notificationSoundSchema()
+    if !gio.SchemaHasKey(schema, "focus-until") return 0
+    const settings = gio.NewSettings(schema)
+    const value = GuardedSettingsValue(settings, "focus-until", "x")
+    value.Int64()
+}
+
+fn focusProperties(current Option<FocusMode>, cause FocusReason,
+    forBus bool) sinty.Variant {
+    var values = sinty.NewVariantBuilder("a{sv}")
+    var id = ""
+    var label = ""
+    var icon = ""
+    var until i64 = 0
+    const active = isPresent(current)
+    match current {
+        Some(mode): {
+            id = text.Copy(mode.Id)
+            label = text.Copy(mode.Name)
+            icon = text.Copy(mode.IconName)
+        }
+        None: {}
+    }
+    const reason = FocusReasonId(cause)
+    if reason == "manual" { until = focusRememberedUntil() }
+    if forBus {
+        values.AddEntry("Active", sinty.VariantBool(active))
+        values.AddEntry("ModeId", sinty.VariantText(id))
+        values.AddEntry("ModeName", sinty.VariantText(label))
+        values.AddEntry("IconName", sinty.VariantText(icon))
+        values.AddEntry("Reason", sinty.VariantText(reason))
+        values.AddEntry("Until", sinty.VariantInt64(until))
+    } else {
+        values.AddEntry("active", sinty.VariantBool(active))
+        values.AddEntry("mode-id", sinty.VariantText(id))
+        values.AddEntry("mode-name", sinty.VariantText(label))
+        values.AddEntry("icon-name", sinty.VariantText(icon))
+        values.AddEntry("reason", sinty.VariantText(reason))
+        values.AddEntry("until", sinty.VariantInt64(until))
+    }
+    values.End()
+}
+
+fn focusLeaseIds(state *void) texts.List {
+    texts.Lines(sinty.ObjectText(state, "focus-leases")).Without("")
+}
+
+fn focusDropLease(state *void, bus sinty.Bus, id String) void {
+    const key = "focus-lease:" + id
+    const watch = u32.From(sinty.ObjectNumber(state, key + ":watch", 0.0))
+    else { return }
+    sinty.ForgetObjectData(state, key)
+    sinty.ForgetObjectData(state, key + ":watch")
+    const remaining = focusLeaseIds(state).Without(id)
+    sinty.SetObjectText(state, "focus-leases", texts.Join(remaining, "\n"))
+    if watch != 0 { bus.Unsubscribe(watch) }
+}
+
+fn focusNewLease(state *void, bus sinty.Bus, owner String,
+    emitter sinty.Emitter) u32 {
+    const cookieValue = u32.From(sinty.ObjectNumber(state, "focus-next", 1.0))
+    else { return 0 }
+    var cookie = $cookieValue
+    if cookie == 0 { cookie = 1 }
+    sinty.SetObjectNumber(state, "focus-next", f64.From(cookie + 1))
+    const id = format.U32(cookie)
+    const key = "focus-lease:" + id
+    var names = focusLeaseIds(state)
+    names.Append(text.Copy(id))
+    sinty.SetObjectText(state, "focus-leases", texts.Join(names, "\n"))
+    sinty.SetObjectText(state, key, owner)
+    const watch = bus.WatchName(owner, fn(alive bool) void capture(state, bus,
+            $id, emitter) {
+            if alive return
+            focusDropLease(state, bus, id)
+            emitter.Emit(desktopFocusCode())
+        })
+    sinty.SetObjectNumber(state, key + ":watch", f64.From(watch))
+    emitter.Emit(desktopFocusCode())
+    cookie
+}
+
+fn focusSetManual(desktop gio.Settings, id String, minutes u32) void {
+    const schema = notificationSoundSchema()
+    if gio.SchemaHasKey(schema, "focus-mode") {
+        const prefs = gio.NewSettings(schema)
+        if id != "" { discard prefs.SetString("focus-mode", id) }
+        var end i64 = 0
+        if id != "" && minutes != 0 {
+            end = glib.GetRealTime() / 1000000 + i64.From(minutes) * 60
+        }
+        discard gio.SetSettingsValue(prefs, "focus-until",
+            sinty.VariantInt64(end).Pointer())
+    }
+    discard desktop.SetBoolean("do-not-disturb", id != "")
+}
+
+fn runFocusCall(
+    state *void, settings gio.Settings, bus sinty.Bus, call sinty.Invocation,
+    args sinty.Variant, emitter sinty.Emitter
+) void {
+    const presenting = focusLeaseIds(state).Len() != 0
+    const fullscreen = sinty.ObjectHas(state, "focus-fullscreen")
+    const focus = notificationFocus(settings, fullscreen, presenting)
+    if call.Method == "GetStatus" {
+        call.Return(sinty.VariantTuple1(focusProperties(focus.Mode, focus.Reason, false)))
+        return
+    }
+    if call.Method == "GetAll" && args.Is("(s)") &&
+        args.At(0).Text() == focusInterface() {
+        call.Return(sinty.VariantTuple1(focusProperties(focus.Mode, focus.Reason, true)))
+        return
+    }
+    if call.Method == "Get" && args.Is("(ss)") &&
+        args.At(0).Text() == focusInterface() {
+        match focusProperties(focus.Mode, focus.Reason, true).Lookup(args.At(1).Text()) {
+            Some(value): {
+                call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+                return
+            }
+            None: {}
+        }
+    }
+    if call.Method == "ListModes" {
+        const modes = loadShellFocusModes()
+        var ids = texts.NewList()
+        var names = texts.NewList()
+        var icons = texts.NewList()
+        var index = 0
+        while index < modes.Modes.Len() {
+            const item = col.At(modes.Modes, index)
+            index += 1
+            ids.Append(text.Copy(item.Id))
+            names.Append(text.Copy(item.Name))
+            icons.Append(text.Copy(item.IconName))
+        }
+        call.Return(sinty.VariantTuple3(sinty.VariantStrings(ids),
+                sinty.VariantStrings(names), sinty.VariantStrings(icons)))
+        return
+    }
+    if call.Method == "Activate" && args.Is("(su)") {
+        const mode = args.At(0).Text()
+        if loadShellFocusModes().IndexOf(mode) < 0 {
+            call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Unknown Focus mode")
+            return
+        }
+        focusSetManual(settings, mode, args.At(1).Uint32())
+        emitter.Emit(desktopFocusCode())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Deactivate" {
+        deactivateNotificationFocus(settings, focus)
+        emitter.Emit(desktopFocusCode())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "BeginPresenting" && args.Is("(s)") && call.Sender != "" {
+        const id = focusNewLease(state, bus, call.Sender, emitter)
+        call.Return(sinty.VariantTuple1(sinty.VariantUint32(id)))
+        return
+    }
+    if call.Method == "EndPresenting" && args.Is("(u)") {
+        const id = format.U32(args.At(0).Uint32())
+        const owner = sinty.ObjectText(state, "focus-lease:" + id)
+        if owner != "" && owner != call.Sender {
+            call.Fail("org.freedesktop.DBus.Error.AccessDenied",
+                "The presentation lease is not owned by this caller")
+            return
+        }
+        if owner != "" {
+            focusDropLease(state, bus, id)
+            emitter.Emit(desktopFocusCode())
+        }
+        call.ReturnEmpty()
+        return
+    }
+    call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+}
+
+fn focusDocument() String {
+    "<node><interface name='dev.sinty.Focus1'>" +
+        "<property name='Active' type='b' access='read'/>" +
+        "<property name='ModeId' type='s' access='read'/>" +
+        "<property name='ModeName' type='s' access='read'/>" +
+        "<property name='IconName' type='s' access='read'/>" +
+        "<property name='Reason' type='s' access='read'/>" +
+        "<property name='Until' type='x' access='read'/>" +
+        "<method name='GetStatus'><arg type='a{sv}' direction='out'/></method>" +
+        "<method name='ListModes'><arg type='as' direction='out'/>" +
+        "<arg type='as' direction='out'/><arg type='as' direction='out'/></method>" +
+        "<method name='Activate'><arg type='s'/><arg type='u'/></method>" +
+        "<method name='Deactivate'/><method name='BeginPresenting'><arg type='s'/>" +
+        "<arg type='u' direction='out'/></method>" +
+        "<method name='EndPresenting'><arg type='u'/></method>" +
+        "<signal name='StatusChanged'><arg type='a{sv}'/></signal></interface></node>"
+}
+
+struct DesktopFocus {
+    state gio.Cancellable
+    bus sinty.Bus
+    registration own sinty.Export
+    name u32
+    timer u32
+
+    fn Presenting(self) bool {
+        focusLeaseIds(self.state.Pointer()).Len() != 0
+    }
+
+    fn Refresh(self, settings gio.Settings, fullscreen bool) void {
+        const owner = self.state.Pointer()
+        if fullscreen { sinty.SetObjectText(owner, "focus-fullscreen", "1") }
+        else { sinty.ForgetObjectData(owner, "focus-fullscreen") }
+        const current = notificationFocus(settings, fullscreen, self.Presenting())
+        const props = focusProperties(current.Mode, current.Reason, true)
+        const marker = props.Print()
+        if sinty.ObjectText(owner, "focus-status") == marker return
+        sinty.SetObjectText(owner, "focus-status", marker)
+        self.bus.Emit(focusPath(), "org.freedesktop.DBus.Properties",
+            "PropertiesChanged", sinty.VariantTuple3(
+                sinty.VariantText(focusInterface()), props,
+                sinty.VariantStrings(texts.NewList())))
+        self.bus.Emit(focusPath(), focusInterface(), "StatusChanged",
+            sinty.VariantTuple1(focusProperties(current.Mode, current.Reason, false)))
+    }
+
+    fn Stop(self) void {
+        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
+        const owner = self.state.Pointer()
+        sinty.ForgetWatch(owner, "focus-modes")
+        const entries = focusLeaseIds(owner)
+        var at = 0
+        while at < entries.Len() {
+            focusDropLease(owner, self.bus, entries.At(at))
+            at += 1
+        }
+        releaseShellBusName(self.name)
+    }
+}
+
+fn watchDesktopFocusModes(owner *void, emitter sinty.Emitter) void {
+    const directory = path.Parent(focusModesPath())
+    if glib.MkdirWithParents(directory, 448) != 0 return
+    discard sinty.WatchPathOn(owner, "focus-modes", directory, true,
+        fn(name String, other String, event sinty.FileEvent) void
+        capture(emitter) {
+            if name != "focus-modes.json" && other != "focus-modes.json" {
+                return
+            }
+            const refresh = match event {
+                ChangesDone: true
+                Created: true
+                Deleted: true
+                Moved: true
+                Renamed: true
+                MovedIn: true
+                MovedOut: true
+                _: false
+            }
+            if refresh { emitter.Emit(desktopFocusCode()) }
+        })
+}
+
+fn watchDesktopFocusPreferences(owner *void, emitter sinty.Emitter) void {
+    const prefs = match sinty.SafeSettings(notificationSoundSchema()) {
+        Some(found): found
+        None: { return }
+    }
+    sinty.SetObjectReference(owner, "focus-prefs", prefs.Pointer())
+    for key in ["focus-mode", "focus-until"] {
+        if gio.SettingsHasKey(prefs, key) {
+            discard gobject.ConnectNotice(prefs.Pointer(), "changed::" + key,
+                emitter.Handler(desktopFocusCode()))
+        }
+    }
+}
+
+fn StartDesktopFocus(
+    settings gio.Settings, emitter sinty.Emitter
+) Option<DesktopFocus> {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const state = gio.NewCancellable()
+    const pointer = state.Pointer()
+    const prefs = gio.SettingsFrom(settings.Pointer(), false)
+    const registration = bus.Export(focusPath(), focusDocument(), focusInterface(),
+        fn(call sinty.Invocation, args sinty.Variant) void
+        capture(bus, pointer, $prefs, emitter) {
+            runFocusCall(pointer, prefs, bus, call, args, emitter)
+        }) else problem {
+        warning("Focus: " + problem)
+        return .None
+    }
+    discard gobject.ConnectNotice(settings.Pointer(), "changed::do-not-disturb",
+        emitter.Handler(desktopFocusCode()))
+    watchDesktopFocusModes(pointer, emitter)
+    watchDesktopFocusPreferences(pointer, emitter)
+    const timer = glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(emitter) {
+        emitter.Emit(desktopFocusCode())
+        true
+    })
+    const serviceHandle = DesktopFocus {
+        state = $state bus = bus registration = $registration
+        name = bus.OwnName(focusServiceName()) timer = timer
+    }
+    .Some($serviceHandle)
+}

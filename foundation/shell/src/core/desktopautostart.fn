@@ -1,0 +1,200 @@
+package shell
+
+import sinty
+import sinty.system
+import sit.gio as gio
+import sit.glib
+import std.path
+import std.text
+import texts
+
+fn autostartGroup() String { "Desktop Entry" }
+fn prefixAutostartDirectory() String { "/opt/local/etc/xdg/autostart" }
+
+fn autostartKey(file glib.KeyFile, key String, fallback String) String {
+    const value = file.GetString(autostartGroup(), key) else {
+        return text.Copy(fallback)
+    }
+    texts.Trim(value)
+}
+
+fn autostartStrings(file glib.KeyFile, key String) texts.List {
+    var found = texts.NewList()
+    match file.GetStringList(autostartGroup(), key) {
+        Ok(values): {
+            var rest = values
+            while !rest.IsEmpty() {
+                match rest.PopFront() {
+                    Some(value): { found.Append($value) }
+                    None: { break }
+                }
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    found
+}
+
+fn hasAutostartKey(file glib.KeyFile, key String) bool {
+    const found = file.HasKey(autostartGroup(), key) else { return false }
+    found
+}
+
+fn autostartEnvironment(name String, fallback String) String {
+    match environmentValue(name) {
+        Some(value): {
+            if value != "" return value
+            text.Copy(fallback)
+        }
+        None: text.Copy(fallback)
+    }
+}
+
+fn autostartCondition(value String) bool {
+    const line = texts.Trim(texts.Replace(value, "\t", " "))
+    const split = match text.Find(line, " ") {
+        Some(found): found
+        None: { return false }
+    }
+    const label = text.Slice(line, 0, split) else { return false }
+    const kind = texts.Lower(label)
+    const argument = texts.Trim(shortcutSuffix(line, split + 1))
+    if kind == "if-exists" || kind == "unless-exists" {
+        var file = text.Copy(argument)
+        if !text.StartsWith(file, "/") {
+            file = path.Join(glib.GetUserConfigDir(), file)
+        }
+        const exists = glib.FileTest(file, glib.FileTestExists())
+        if kind == "if-exists" return exists
+        return !exists
+    }
+    if kind != "gsettings" return false
+    const keys = texts.Split(argument, 32).Without("")
+    if keys.Len() != 2 || !gio.SchemaHasKey(keys.At(0), keys.At(1)) return false
+    const settings = gio.NewSettings(keys.At(0))
+    const stored = gio.SettingsValue(settings, keys.At(1))
+    const result = sinty.VariantFromFull(stored)
+    match result {
+        Some(found): { return found.Is("b") && found.Bool() }
+        None: { return false }
+    }
+}
+
+fn autostartCurrentDesktops() texts.List {
+    texts.Split(autostartEnvironment("XDG_CURRENT_DESKTOP", "Singularity"),
+        58).Without("")
+}
+
+fn autostartListsMatch(names texts.List, desktop texts.List) bool {
+    var index = 0
+    while index < names.Len() {
+        if desktop.Contains(names.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn autostartShouldLaunch(
+    file String, onlySingularity bool, desktop texts.List
+) bool {
+    const keys = glib.NewKeyFile()
+    keys.LoadFromFile(file, 0) else { return false }
+    if autostartKey(keys, "Type", "Application") != "Application" return false
+    if autostartKey(keys, "Hidden", "false") == "true" return false
+    const enabled = autostartKey(keys, "X-GNOME-Autostart-enabled", "true")
+    if enabled != "true" return false
+    if autostartKey(keys, "Exec", "") == "" return false
+    const tryExec = autostartKey(keys, "TryExec", "")
+    if tryExec != "" && glib.FindProgramInPath(tryExec) == "" return false
+    const only = autostartStrings(keys, "OnlyShowIn")
+    if onlySingularity && !only.Contains("Singularity") return false
+    if hasAutostartKey(keys, "OnlyShowIn") &&
+        !autostartListsMatch(only, desktop) { return false }
+    const excluded = autostartStrings(keys, "NotShowIn")
+    if autostartListsMatch(excluded, desktop) return false
+    const condition = "X-GNOME-AutostartCondition"
+    if !hasAutostartKey(keys, condition) return true
+    autostartCondition(autostartKey(keys, condition, ""))
+}
+
+fn autostartDirectory(
+    directory String, onlySingularity bool, desktop texts.List,
+    &seen texts.List, &launch texts.List
+) void {
+    const names = system.DirectoryNames(directory)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.EndsWith(name, ".desktop") || seen.Contains(name) continue
+        seen.Append(text.Copy(name))
+        const file = path.Join(directory, name)
+        if autostartShouldLaunch(file, onlySingularity, desktop) {
+            launch.Append($file)
+        }
+    }
+}
+
+fn desktopAutostartFiles() texts.List {
+    const current = autostartCurrentDesktops()
+    var seen = texts.NewList()
+    var launch = texts.NewList()
+    autostartDirectory(path.Join(glib.GetUserConfigDir(), "autostart"),
+        false, current, &seen, &launch)
+    const prefix = prefixAutostartDirectory()
+    autostartDirectory(prefix, false, current, &seen, &launch)
+    const directories = texts.Split(autostartEnvironment("XDG_CONFIG_DIRS",
+            "/etc/xdg"), 58).Without("")
+    var index = 0
+    while index < directories.Len() {
+        const directory = path.Join(directories.At(index), "autostart")
+        if directory != prefix {
+            autostartDirectory(directory, true, current, &seen, &launch)
+        }
+        index += 1
+    }
+    launch
+}
+
+fn desktopSessionRestart() bool {
+    match environmentValue("SINGULARITY_SHELL_RESTARTED") {
+        Some(value): {
+            discard value
+            true
+        }
+        None: false
+    }
+}
+
+fn startDesktopAutostart() void {
+    if desktopSessionRestart() || !DefaultSafeMode().Allows(.Autostart) return
+    const files = desktopAutostartFiles()
+    var index = 0
+    while index < files.Len() {
+        const file = files.At(index)
+        index += 1
+        match gio.DesktopAppInfoNewFromFilename(file) {
+            Some(info): {
+                if !launchDesktopEntry(info, "") {
+                    warning("Autostart did not launch " + file)
+                }
+            }
+            None: {}
+        }
+    }
+}
+
+fn startDesktopTour(settings gio.Settings) void {
+    if desktopSessionRestart() || !DefaultSafeMode().Allows(.Autostart) ||
+        !gio.SettingsHasKey(settings, "show-tour") ||
+        !settings.GetBoolean("show-tour") { return }
+    const info = match gio.DesktopAppInfoNew("dev.sinty.tour.desktop") {
+        Some(found): found
+        None: { return }
+    }
+    if !ReadDesktopLaunchPolicy().Visible(info.GetId()) return
+    discard settings.SetBoolean("show-tour", false)
+    if !launchDesktopEntry(info, "") {
+        warning("Tour did not launch " + info.GetId())
+    }
+}

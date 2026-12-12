@@ -1,0 +1,594 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.glib
+import std.text
+
+fn systemNetworkRemote(
+    objectPath String,
+    interfaceName String
+) services.Remote {
+    services.NewRemote(profileNetworkManager(), objectPath, interfaceName)
+}
+
+fn primaryNetworkRemote() services.Remote {
+    systemNetworkRemote(profileNetworkRoot(), profileNetworkManager())
+}
+
+fn networkObjectPath(values sinty.Variant, key String) String {
+    match values.Lookup(key) {
+        Some(value): {
+            const objectPath = value.Text()
+            if objectPath != "/" return objectPath
+            ""
+        }
+        None: ""
+    }
+}
+
+fn networkTile(root *void, id String) sit.Button {
+    sit.ButtonFrom(sinty.ObjectPointer(root, "qs-network-" + id), false)
+}
+
+fn networkTileError(problem String) void {
+    if problem != "" { glib.Warning("", "NetworkManager: " + problem) }
+}
+
+fn setSystemRadio(
+    bus sinty.Bus,
+    name String,
+    enabled bool,
+    $done fn(String) void
+) void {
+    services.SetProperty(
+        bus,
+        primaryNetworkRemote(),
+        name,
+        sinty.VariantBool(enabled),
+        $done
+    )
+}
+
+fn beginSystemWifiRequest(root *void, bus sinty.Bus) void {
+    const desired = sinty.ObjectHas(root, "qs-network-wifi-request")
+    sinty.SetObjectText(root, "qs-network-wifi-pending", "1")
+    const kept = sit.BoxFrom(root, false)
+    setSystemRadio(
+        bus,
+        "WirelessEnabled",
+        desired,
+        fn(problem String) void capture($kept, bus, desired) {
+            const owner = kept.Pointer()
+            const requested = sinty.ObjectHas(owner, "qs-network-wifi-request")
+            if problem == "" && requested != desired {
+                beginSystemWifiRequest(owner, bus)
+                return
+            }
+            networkTileError(problem)
+            sinty.ForgetObjectData(owner, "qs-network-wifi-pending")
+            refreshSystemNetwork(owner, bus)
+        })
+}
+
+fn toggleSystemWifi(root *void, bus sinty.Bus) void {
+    const pending = sinty.ObjectHas(root, "qs-network-wifi-pending")
+    const before = if pending { sinty.ObjectHas(
+            root,
+            "qs-network-wifi-request"
+        ) }
+    else { sinty.ObjectHas(root, "qs-network-wifi-enabled") }
+    if before { sinty.ForgetObjectData(root, "qs-network-wifi-request") }
+    else { sinty.SetObjectText(root, "qs-network-wifi-request", "1") }
+    if !pending { beginSystemWifiRequest(root, bus) }
+}
+
+fn networkSnapshotCurrent(root *void, generation f64) bool {
+    sinty.ObjectNumber(root, "qs-network-read", 0.0) == generation
+}
+
+fn systemWifiSignalIcon(strength u8) String {
+    if strength < 25 return "network-wireless-signal-weak-symbolic"
+    if strength < 50 return "network-wireless-signal-ok-symbolic"
+    if strength < 75 return "network-wireless-signal-good-symbolic"
+    "network-wireless-signal-excellent-symbolic"
+}
+
+fn updateSystemWifiSignal(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    device String,
+    name String
+) void {
+    const owner = sit.BoxFrom(root, false)
+    const label = text.Copy(name)
+    services.GetProperty(
+        bus,
+        systemNetworkRemote(device, profileWireless()),
+        "ActiveAccessPoint",
+        fn(
+            reply Option<sinty.Variant>
+        ) void capture($owner, bus, generation, $label) {
+            const root = owner.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            const access = match reply {
+                Some(found): found.Text()
+                None: ""
+            }
+            if access == "" || access == "/" return
+            const keep = sit.BoxFrom(root, false)
+            const title = text.Copy(label)
+            services.GetProperty(
+                bus,
+                systemNetworkRemote(access, profileAccessPoint()),
+                "Strength",
+                fn(
+                    signal Option<sinty.Variant>
+                ) void capture($keep, generation, $title) {
+                    const root = keep.Pointer()
+                    if !networkSnapshotCurrent(root, generation) return
+                    match signal {
+                        Some(value): syncSystemTile(
+                            networkTile(root, "wifi"),
+                            title,
+                            systemWifiSignalIcon(value.Byte()), 1, 2)
+                        None: {}
+                    }
+                })
+        })
+}
+
+fn updateSystemPrimaryNetwork(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    primary String
+) void {
+    if primary == "" return
+    const kept = sit.BoxFrom(root, false)
+    services.GetAllProperties(
+        bus,
+        systemNetworkRemote(
+            primary,
+            "org.freedesktop.NetworkManager.Connection.Active"
+        ),
+        fn(reply Option<sinty.Variant>) void capture($kept, bus, generation) {
+            const owner = kept.Pointer()
+            if !networkSnapshotCurrent(owner, generation) return
+            const values = match reply {
+                Some(found): found.Copy()
+                None: { return }
+            }
+            const wifi = values.LookupText("Type", "") == "802-11-wireless"
+            if wifi {
+                sinty.SetObjectText(owner, "qs-network-wifi-upstream", "1")
+            }
+            if !sinty.ObjectHas(owner, "qs-network-wifi-enabled") return
+            if !wifi {
+                syncSystemTile(
+                    networkTile(owner, "wifi"),
+                    "Connected",
+                    "network-wired-symbolic",
+                    1,
+                    2
+                )
+                return
+            }
+            const name = values.LookupText("Id", "")
+            syncSystemTile(
+                networkTile(owner, "wifi"),
+                name,
+                "network-wireless-connected-symbolic",
+                1,
+                2
+            )
+            match values.Lookup("Devices") {
+                Some(paths): {
+                    if paths.Len() > 0 {
+                        updateSystemWifiSignal(
+                            owner,
+                            bus,
+                            generation,
+                            paths.At(0).Text(),
+                            name
+                        )
+                    }
+                }
+                None: {}
+            }
+        })
+}
+
+fn findSystemWifiDevices(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    devices sinty.Variant,
+    index i32
+) void {
+    if index >= devices.Len() {
+        copySystemNetworkSnapshot(root, "first-wifi")
+        copySystemNetworkSnapshot(root, "free-wifi")
+        const exists = sinty.ObjectHas(root, "qs-network-first-wifi")
+        setSystemServiceTileAvailable(root, "wifi", exists)
+        setSystemServiceTileAvailable(root, "hotspot", exists)
+        return
+    }
+    const owner = sit.BoxFrom(root, false)
+    const path = text.Copy(devices.At(index).Text())
+    const remaining = devices.Copy()
+    services.GetAllProperties(
+        bus,
+        systemNetworkRemote(path, "org.freedesktop.NetworkManager.Device"),
+        fn(
+            reply Option<sinty.Variant>
+        ) void capture($owner, bus, generation, $remaining, index, $path) {
+            const root = owner.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            match reply {
+                Some(found): {
+                    const type = match found.Lookup("DeviceType") {
+                        Some(value): value.Uint32()
+                        None: 0
+                    }
+                    if type == 2 {
+                        if !sinty.ObjectHas(
+                            root,
+                            "qs-network-next-first-wifi"
+                        ) {
+                            sinty.SetObjectText(
+                                root,
+                                "qs-network-next-first-wifi",
+                                path
+                            )
+                        }
+                        if !sinty.ObjectHas(
+                            root,
+                            "qs-network-next-free-wifi"
+                        ) && networkObjectPath(
+                            found,
+                            "ActiveConnection"
+                        ) == "" {
+                            sinty.SetObjectText(
+                                root,
+                                "qs-network-next-free-wifi",
+                                path
+                            )
+                        }
+                    }
+                }
+                None: {}
+            }
+            findSystemWifiDevices(root, bus, generation, remaining, index + 1)
+        })
+}
+
+fn copySystemNetworkSnapshot(root *void, field String) void {
+    const key = "qs-network-" + field
+    const value = sinty.ObjectText(root, "qs-network-next-" + field)
+    if value == "" {
+        sinty.ForgetObjectData(root, key)
+    } else {
+        sinty.SetObjectText(root, key, value)
+    }
+}
+
+fn syncSystemVpn(root *void, name String, state u32) void {
+    if name == "" {
+        syncSystemTile(
+            networkTile(root, "vpn"),
+            i18n.Tr("Off"),
+            "network-vpn-symbolic",
+            0,
+            2
+        )
+        return
+    }
+    if state == 2 {
+        syncSystemTile(
+            networkTile(root, "vpn"),
+            name,
+            "network-vpn-symbolic",
+            1,
+            2
+        )
+        return
+    }
+    const icon = if state == 1 { "network-vpn-acquiring-symbolic" }
+    else { "network-vpn-no-route-symbolic" }
+    syncSystemTile(
+        networkTile(root, "vpn"),
+        i18n.Tr("Connecting" + glib.UnicharToUtf8(8230)),
+        icon,
+        0,
+        2
+    )
+}
+
+fn readSystemVpnState(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    path String,
+    name String,
+    fallback u32
+) void {
+    const owner = sit.BoxFrom(root, false)
+    const title = text.Copy(name)
+    const remote = systemNetworkRemote(
+        path, "org.freedesktop.NetworkManager.VPN.Connection"
+    )
+    services.GetProperty(
+        bus,
+        remote,
+        "VpnState",
+        fn(reply Option<sinty.Variant>) void
+        capture($owner, generation, $title, fallback) {
+            const root = owner.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            var state = fallback
+            match reply {
+                Some(found): {
+                    const value = found.Uint32()
+                    state = 1
+                    if value == 5 { state = 2 }
+                    if value == 6 || value == 7 { state = 0 }
+                }
+                None: {}
+            }
+            syncSystemVpn(root, title, state)
+        }
+    )
+}
+
+fn inspectSystemActiveNetworks(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    paths sinty.Variant,
+    index i32
+) void {
+    if index >= paths.Len() {
+        if !sinty.ObjectHas(root, "qs-network-vpn-seen") {
+            syncSystemVpn(root, "", 0)
+        }
+        copySystemNetworkSnapshot(root, "hotspot-active")
+        const active = sinty.ObjectHas(root, "qs-network-hotspot-active")
+        syncSystemBooleanTile(
+            networkTile(root, "hotspot"),
+            "network-wireless-hotspot-symbolic",
+            active
+        )
+        return
+    }
+    const path = text.Copy(paths.At(index).Text())
+    const remaining = paths.Copy()
+    const owner = sit.BoxFrom(root, false)
+    services.GetAllProperties(
+        bus,
+        systemNetworkRemote(
+            path,
+            "org.freedesktop.NetworkManager.Connection.Active"
+        ),
+        fn(
+            reply Option<sinty.Variant>
+        ) void capture($owner, bus, generation, $remaining, index, $path) {
+            const root = owner.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            match reply {
+                Some(values): {
+                    const tag = values.LookupText("Type", "")
+                    const name = values.LookupText("Id", "")
+                    if (
+                        tag == "vpn" || tag == "wireguard"
+                    ) && !sinty.ObjectHas(root, "qs-network-vpn-seen") {
+                        sinty.SetObjectText(root, "qs-network-vpn-seen", "1")
+                        const state = match values.Lookup("State") {
+                            Some(found): found.Uint32()
+                            None: 0
+                        }
+                        if tag == "vpn" {
+                            readSystemVpnState(root, bus, generation, path,
+                                name, state)
+                        } else {
+                            syncSystemVpn(root, name, state)
+                        }
+                    }
+                    if tag == "802-11-wireless" {
+                        const configuration = networkObjectPath(
+                            values,
+                            "Connection"
+                        )
+                        if configuration != "" {
+                            checkSystemHotspot(
+                                root,
+                                bus,
+                                generation,
+                                configuration,
+                                path,
+                                remaining,
+                                index
+                            )
+                            return
+                        }
+                    }
+                }
+                None: {}
+            }
+            inspectSystemActiveNetworks(
+                root,
+                bus,
+                generation,
+                remaining,
+                index + 1
+            )
+        })
+}
+
+fn applySystemNetworkSnapshot(
+    root *void,
+    bus sinty.Bus,
+    generation f64,
+    values sinty.Variant
+) void {
+    const wifi = values.LookupBool("WirelessEnabled", false)
+    const airplane = !wifi && !values.LookupBool("WwanEnabled", false)
+    if wifi { sinty.SetObjectText(root, "qs-network-wifi-enabled", "1") }
+    else { sinty.ForgetObjectData(root, "qs-network-wifi-enabled") }
+    if airplane { sinty.SetObjectText(root, "qs-network-airplane", "1") }
+    else { sinty.ForgetObjectData(root, "qs-network-airplane") }
+    syncSystemBooleanTile(
+        networkTile(root, "airplane-mode"),
+        "airplane-mode-symbolic",
+        airplane
+    )
+    if wifi {
+        syncSystemTile(
+            networkTile(root, "wifi"),
+            "Disconnected",
+            "network-wireless-offline-symbolic",
+            1,
+            2
+        )
+    } else {
+        syncSystemTile(
+            networkTile(root, "wifi"),
+            "Wi-Fi Disabled",
+            "network-wireless-disabled-symbolic",
+            0,
+            2
+        )
+    }
+    for key in ["qs-network-wifi-upstream", "qs-network-next-free-wifi",
+        "qs-network-next-first-wifi", "qs-network-vpn-seen",
+        "qs-network-next-hotspot-active"] {
+        sinty.ForgetObjectData(root, key)
+    }
+    match values.Lookup("Devices") {
+        Some(devices): findSystemWifiDevices(root, bus, generation, devices, 0)
+        None: {}
+    }
+    updateSystemPrimaryNetwork(
+        root,
+        bus,
+        generation,
+        networkObjectPath(values, "PrimaryConnection")
+    )
+    match values.Lookup("ActiveConnections") {
+        Some(paths): inspectSystemActiveNetworks(
+            root,
+            bus,
+            generation,
+            paths,
+            0
+        )
+        None: {}
+    }
+}
+
+fn refreshSystemNetwork(root *void, bus sinty.Bus) void {
+    const generation = sinty.ObjectNumber(root, "qs-network-read", 0.0) + 1.0
+    sinty.SetObjectNumber(root, "qs-network-read", generation)
+    const kept = sit.BoxFrom(root, false)
+    services.GetAllProperties(
+        bus,
+        primaryNetworkRemote(),
+        fn(reply Option<sinty.Variant>) void capture($kept, bus, generation) {
+            const root = kept.Pointer()
+            if !networkSnapshotCurrent(root, generation) return
+            match reply {
+                Some(found): applySystemNetworkSnapshot(
+                    root,
+                    bus,
+                    generation,
+                    found
+                )
+                None: {
+                    setSystemServiceTileAvailable(root, "wifi", false)
+                    setSystemServiceTileAvailable(root, "hotspot", false)
+                }
+            }
+        })
+}
+
+fn addSystemNetworkTile(
+    root *void,
+    id String,
+    label String,
+    icon String,
+    page String
+) sit.Button {
+    const tile = newSystemTileBody(label, icon)
+    const wrapper = systemTileWrap(root, tile, page)
+    registerSystemTile(root, id, wrapper, tile)
+    sinty.SetObjectPointer(root, "qs-network-" + id, tile.Pointer())
+    tile
+}
+
+fn addSystemNetworkTiles(root *void) void {
+    const wifi = addSystemNetworkTile(
+        root,
+        "wifi",
+        "Wi-Fi",
+        "network-wireless-symbolic",
+        "network-wifi"
+    )
+    const airplane = addSystemNetworkTile(
+        root,
+        "airplane-mode",
+        "Airplane Mode",
+        "airplane-mode-symbolic",
+        "network"
+    )
+    const vpn = addSystemNetworkTile(
+        root,
+        "vpn",
+        "VPN",
+        "network-vpn-symbolic",
+        "network-vpn"
+    )
+    const hotspot = addSystemNetworkTile(
+        root,
+        "hotspot",
+        "Hotspot",
+        "network-wireless-hotspot-symbolic",
+        "network-hotspot"
+    )
+    syncSystemBooleanTile(airplane, "airplane-mode-symbolic", false)
+    syncSystemTile(vpn, i18n.Tr("Off"), "network-vpn-symbolic", 0, 2)
+    setSystemServiceTileAvailable(root, "wifi", false)
+    setSystemServiceTileAvailable(root, "hotspot", false)
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    discard wifi.ConnectClicked(
+        fn() void capture(root, bus) { toggleSystemWifi(root, bus) }
+    )
+    discard airplane.ConnectClicked(fn() void capture(root, bus) {
+        const enabled = sinty.ObjectHas(root, "qs-network-airplane")
+        setSystemRadio(bus, "WirelessEnabled", enabled, networkTileError)
+        setSystemRadio(bus, "WwanEnabled", enabled, networkTileError)
+    })
+    discard hotspot.ConnectClicked(
+        fn() void capture(root, bus) { toggleSystemHotspot(root, bus) }
+    )
+    const properties = bus.Subscribe(
+        profileNetworkManager(),
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "",
+        "",
+        fn(sender String, payload sinty.Variant) void capture(root, bus) {
+            discard sender
+            discard payload
+            refreshSystemNetwork(root, bus)
+        })
+    discard wifi.ConnectDestroy(
+        fn() void capture(bus, properties) { bus.Unsubscribe(properties) }
+    )
+    refreshSystemNetwork(root, bus)
+}

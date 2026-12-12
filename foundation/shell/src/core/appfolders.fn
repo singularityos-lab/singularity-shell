@@ -1,0 +1,394 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+fn desktopResetGridCode() u64 { 214 }
+
+fn ResetDesktopGridOrder() void {
+    const app = desktopApplicationPointer()
+    if !isNull(app) { sinty.EmitObjectEvent(app, "desktop-reset-grid") }
+}
+
+struct gridSortEntry implements col.Cloner<gridSortEntry> {
+    id String
+    title String
+
+    fn Clone(self) gridSortEntry {
+        gridSortEntry { id = text.Copy(self.id) title = text.Copy(self.title) }
+    }
+}
+
+fn appendSortedGridEntries(
+    &order texts.List, $entries col.Vec<gridSortEntry>
+) void {
+    var pending = entries
+    pending.Sort(fn(left gridSortEntry, right gridSortEntry) i32 {
+        glib.Utf8Collate(left.title, right.title)
+    })
+    var index = 0
+    while index < pending.Len() {
+        order.Append(text.Copy(col.At(pending, index).id))
+        index += 1
+    }
+}
+
+// An application folder and the launchers displayed in it.
+struct AppFolder implements col.Cloner<AppFolder> {
+    // The persistent folder name shown in the grid.
+    Name String
+    // Desktop IDs in folder order.
+    Apps texts.List
+
+    // Returns a copy of the folder.
+    fn Clone(self) AppFolder {
+        AppFolder {
+            Name = text.Copy(self.Name)
+            Apps = self.Apps.Without("")
+        }
+    }
+}
+
+fn appFolderFromJson(id String, $content tree.Value) Option<AppFolder> {
+    match content {
+        Object(fields): {
+            var object = fields
+            const name = historyMemberText(&object, "name", id)
+            var apps = texts.NewList()
+            match object.Take("apps") {
+                Some(value): {
+                    match $value {
+                        Array(items): {
+                            var pending = items
+                            while true {
+                                match pending.PopFront() {
+                                    Some(entry): {
+                                        match sjson.TextOf(entry) {
+                                            Some(app): apps.Append(app + "")
+                                            None: {}
+                                        }
+                                    }
+                                    None: { break }
+                                }
+                            }
+                        }
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+            return .Some(AppFolder { Name = name Apps = apps })
+        }
+        _: { return .None }
+    }
+}
+
+fn readAppFolders(raw String) col.Map<AppFolder> {
+    var folders = col.NewMap<AppFolder>()
+    const parsed = tree.Parse(raw) else { return folders }
+    match parsed {
+        Object(fields): {
+            var object = fields
+            while true {
+                match object.PopFront() {
+                    Some(entry): {
+                        const tree.ObjectEntry {
+                            Key as id Value as value
+                        } = entry
+                        match appFolderFromJson(id, $value) {
+                            Some(folder): folders.Set(id, $folder)
+                            None: {}
+                        }
+                    }
+                    None: { break }
+                }
+            }
+        }
+        _: {}
+    }
+    folders
+}
+
+fn writeAppFolders(folders col.Map<AppFolder>) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    folders.Each(
+        fn(id String, folder AppFolder) void capture(&writer) {
+            writer.SetMemberName(id)
+            writer.BeginObject()
+            writer.SetMemberName("name")
+            writer.AddStringValue(folder.Name)
+            writer.SetMemberName("apps")
+            writer.BeginArray()
+            var index = 0
+            while index < folder.Apps.Len() {
+                writer.AddStringValue(folder.Apps.At(index))
+                index += 1
+            }
+            writer.EndArray()
+            writer.EndObject()
+        }
+    )
+    writer.EndObject()
+    writer.Text()
+}
+
+fn appGridOrder(settings gio.Settings) texts.List {
+    if !gio.SettingsHasKey(settings, "app-grid-order") return texts.NewList()
+    const value = sinty.VariantFromFull(
+        gio.SettingsValue(settings, "app-grid-order")
+    )
+    match value {
+        Some(found): found.Strings()
+        None: texts.NewList()
+    }
+}
+
+fn saveAppGridOrder(settings gio.Settings, order texts.List) void {
+    if !gio.SettingsHasKey(settings, "app-grid-order") return
+    const value = sinty.VariantStrings(order)
+    discard gio.SetSettingsValue(settings, "app-grid-order", value.Pointer())
+}
+
+fn appFolderMembers(folders col.Map<AppFolder>) texts.List {
+    var members = texts.NewList()
+    folders.Each(
+        fn(id String, folder AppFolder) void capture(&members) {
+            discard id
+            var index = 0
+            while index < folder.Apps.Len() {
+                members.Append(folder.Apps.At(index))
+                index += 1
+            }
+        }
+    )
+    members
+}
+
+fn sanitizeAppGrid(settings gio.Settings, folders col.Map<AppFolder>) void {
+    const members = appFolderMembers(folders)
+    if members.Len() == 0 return
+    const original = appGridOrder(settings)
+    var kept = texts.NewList()
+    var index = 0
+    while index < original.Len() {
+        const item = original.At(index)
+        index += 1
+        if !text.StartsWith(item, "folder:") && members.Contains(item) continue
+        kept.Append(item + "")
+    }
+    if kept.Len() != original.Len() {
+        saveAppGridOrder(settings, kept)
+    }
+}
+
+// Keeps application folders in the desktop's existing settings format.
+struct AppFolders {
+    settings gio.Settings
+    folders col.Map<AppFolder>
+    // Emitted after the folders or their order changes.
+    Changed sinty.Signal
+
+    // Returns the folder identified by its persistent ID.
+    fn Find(self, id String) Option<AppFolder> {
+        col.Get(self.folders, id)
+    }
+
+    // Returns the desktop grid's saved order.
+    fn GridOrder(self) texts.List {
+        appGridOrder(self.settings)
+    }
+
+    fn Ids(self) texts.List {
+        var ids = texts.NewList()
+        self.folders.Each(fn(id String, folder AppFolder) void capture(&ids) {
+            discard folder
+            ids.Append(text.Copy(id))
+        })
+        ids.Sorted()
+    }
+
+    fn Members(self) texts.List {
+        appFolderMembers(self.folders)
+    }
+
+    fn ResetOrder(&self, catalog DesktopAppCatalog) void {
+        const saved = self.GridOrder()
+        var order = texts.NewList()
+        var index = 0
+        while index < saved.Len() {
+            const item = saved.At(index)
+            index += 1
+            if text.StartsWith(item, "widget:") { order.Append($item) }
+        }
+        var groups = col.NewVec<gridSortEntry>()
+        self.folders.Each(fn(id String, folder AppFolder) void
+            capture(&groups) {
+                groups.Push(gridSortEntry {
+                    id = "folder:" + id
+                    title = text.Copy(folder.Name)
+                })
+            })
+        appendSortedGridEntries(&order, $groups)
+        const members = self.Members()
+        var apps = col.NewVec<gridSortEntry>()
+        index = 0
+        while index < catalog.Len() {
+            const next = catalog.At(index)
+            index += 1
+            const info = match next {
+                Some(available): available
+                None: { continue }
+            }
+            const id = info.GetId()
+            if id == "" || !info.ShouldShow() || members.Contains(id) continue
+            apps.Push(gridSortEntry {
+                id = id
+                title = glib.Utf8Casefold(info.GetDisplayName(), -1)
+            })
+        }
+        appendSortedGridEntries(&order, $apps)
+        saveAppGridOrder(self.settings, order)
+        self.Changed.Emit()
+    }
+
+    fn save(&self) void {
+        if gio.SettingsHasKey(self.settings, "app-folders") {
+            const contents = writeAppFolders(self.folders)
+            discard self.settings.SetString("app-folders", contents)
+        }
+        self.Changed.Emit()
+    }
+
+    // Creates a folder at the first launcher's place in the grid.
+    fn Create(&self, name String, first String, second String) String {
+        const id = "folder-" + format.I64(glib.GetRealTime())
+        const item = "folder:" + id
+        var apps = texts.NewList()
+        apps.Append(text.Copy(first))
+        apps.Append(text.Copy(second))
+        self.folders.Set(id, AppFolder { Name = text.Copy(name) Apps = apps })
+        var order = self.GridOrder().Without(second)
+        const found = order.Find(first)
+        if found < 0 {
+            order.Append(item + "")
+        } else {
+            order.Set(found, item + "")
+        }
+        saveAppGridOrder(self.settings, order)
+        self.save()
+        id
+    }
+
+    // Renames an existing folder.
+    fn Rename(&self, id String, name String) void {
+        match self.Find(id) {
+            Some(found): {
+                self.folders.Set(id, AppFolder {
+                    Name = text.Copy(name)
+                    Apps = found.Apps.Without("")
+                })
+                self.save()
+            }
+            None: {}
+        }
+    }
+
+    // Dissolves the folder, putting its apps back into the grid.
+    fn Remove(&self, id String) void {
+        const removed = self.folders.Remove(id)
+        match $removed {
+            Some(folder): {
+                const order = self.GridOrder()
+                const key = "folder:" + id
+                var next = texts.NewList()
+                var index = 0
+                while index < order.Len() {
+                    const item = order.At(index)
+                    index += 1
+                    if item != key {
+                        next.Append(item + "")
+                        continue
+                    }
+                    var member = 0
+                    while member < folder.Apps.Len() {
+                        next.Append(folder.Apps.At(member))
+                        member += 1
+                    }
+                }
+                saveAppGridOrder(self.settings, next)
+                self.save()
+            }
+            None: {}
+        }
+    }
+
+    // Moves a launcher from the grid into a folder.
+    fn AddApp(&self, id String, app String) void {
+        const found = self.Find(id)
+        match $found {
+            Some(folder): {
+                if folder.Apps.Contains(app) return
+                var apps = folder.Apps.Without("")
+                apps.Append(text.Copy(app))
+                self.folders.Set(id, AppFolder {
+                    Name = text.Copy(folder.Name) Apps = apps
+                })
+                saveAppGridOrder(self.settings, self.GridOrder().Without(app))
+                self.save()
+            }
+            None: {}
+        }
+    }
+
+    // Returns a launcher to the grid after its folder.
+    fn RemoveApp(&self, id String, app String) void {
+        const found = self.Find(id)
+        match $found {
+            Some(folder): {
+                if !folder.Apps.Contains(app) return
+                const remaining = folder.Apps.Without(app)
+                var order = self.GridOrder()
+                const item = "folder:" + id
+                const position = order.Find(item)
+                if position < 0 {
+                    order.Append(text.Copy(app))
+                } else {
+                    order = order.WithAt(position + 1, text.Copy(app))
+                }
+                if remaining.Len() == 0 {
+                    discard self.folders.Remove(id)
+                    order = order.Without(item)
+                } else {
+                    self.folders.Set(id, AppFolder {
+                        Name = text.Copy(folder.Name) Apps = remaining
+                    })
+                }
+                saveAppGridOrder(self.settings, order)
+                self.save()
+            }
+            None: {}
+        }
+    }
+}
+
+// Loads existing folders and removes duplicated loose grid entries.
+fn NewAppFolders($settings gio.Settings) AppFolders {
+    var folders = col.NewMap<AppFolder>()
+    if gio.SettingsHasKey(settings, "app-folders") {
+        folders = readAppFolders(settings.GetString("app-folders"))
+        sanitizeAppGrid(settings, folders)
+    }
+    AppFolders {
+        settings = $settings
+        folders = folders
+        Changed = sinty.NewSignal()
+    }
+}

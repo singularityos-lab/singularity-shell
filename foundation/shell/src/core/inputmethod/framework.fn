@@ -1,0 +1,771 @@
+package shell
+
+import sinty
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
+import std.parse
+import std.path
+import std.text
+import texts
+
+extern c fn setWaylandPreedit(value *const u8, begin i32, end i32) void
+as singularity_ime_preedit
+extern c fn waylandInputKeyForwarded(key u32) i32 as singularity_ime_key_forwarded
+extern c fn inputKeysymUnicode(symbol u32) u32 as singularity_keysym_to_unicode
+
+extern c fn newImeBus(address *const u8, flags u32, observer *void,
+    cancel *void, done extern c fn(*void, *void, *void) void, data *void)
+void as g_dbus_connection_new_for_address
+extern c fn finishImeBus(result *void, error **void) *void
+as g_dbus_connection_new_for_address_finish
+
+fn frameworkUsable(owner *void) bool {
+    inputActive(owner) && inputContext(owner) &&
+        inputNumber(owner, "ime-locked") == 0 &&
+        sinty.ObjectText(owner, "ime-engine-path") != ""
+}
+
+fn frameworkBus(owner *void) Option<sinty.Bus> {
+    const pointer = sinty.ObjectPointer(owner, "ime-engine-bus")
+    if isNull(pointer) return .None
+    .Some(sinty.Bus { pointer = gobject.Own(pointer, false) })
+}
+
+fn frameworkIds(owner *void) texts.List {
+    GuardedSettingsValue(inputSettings(owner), "input-method-engines", "as")
+    .Strings().Without("")
+}
+
+fn frameworkCall(owner *void, method String, args sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void) void {
+    const bus = match frameworkBus(owner) {
+        Some(found): found
+        None: {
+            done(.None, "Input method disconnected")
+            return
+        }
+    }
+    const route = sinty.ObjectText(owner, "ime-engine-path")
+    if route == "" {
+        done(.None, "Input context not created")
+        return
+    }
+    bus.CallWith(sinty.ObjectText(owner, "ime-engine-service"), route,
+        sinty.ObjectText(owner, "ime-engine-interface"), method, args, 0,
+        1500, $done)
+}
+
+fn frameworkSend(owner *void, method String, args sinty.Variant) void {
+    frameworkCall(owner, method, args,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn frameworkClear(owner *void) void {
+    sinty.SetObjectText(owner, "ime-engine-preedit", "")
+    const empty = glib.NewCText("")
+    // SAFETY: Wayland copies preedit on the compositor thread.
+    unsafe { setWaylandPreedit(empty.Pointer(), 0, 0) }
+    if sinty.ObjectText(owner, "ime-type") == "framework" { imeClose(owner) }
+}
+
+fn frameworkDisconnect(owner *void) void {
+    frameworkClear(owner)
+    match frameworkBus(owner) {
+        Some(bus): {
+            const ids = texts.Split(sinty.ObjectText(owner, "ime-engine-signals"), 32)
+            var index = 0
+            while index < ids.Len() {
+                match parse.U32(ids.At(index)) {
+                    Ok(id): bus.Unsubscribe(id)
+                    Err(problem): { discard problem }
+                }
+                index += 1
+            }
+            match parse.U64(sinty.ObjectText(owner, "ime-engine-closed")) {
+                Ok(watch): { if watch != 0 { gobject.Disconnect(bus.Pointer(), watch) } }
+                Err(problem): { discard problem }
+            }
+            const kind = sinty.ObjectText(owner, "ime-engine-kind")
+            if kind == "ibus" {
+                frameworkSend(owner, "Destroy", sinty.VariantTuple0())
+            }
+            if kind == "fcitx5" {
+                frameworkSend(owner, "DestroyIC", sinty.VariantTuple0())
+            }
+        }
+        None: {}
+    }
+    sinty.ForgetObjectData(owner, "ime-engine-bus")
+    for key in ["ime-engine-path", "ime-engine-signals", "ime-engine-kind",
+        "ime-engine-interface", "ime-engine-service"] {
+        sinty.SetObjectText(owner, key, "")
+    }
+    sinty.SetObjectText(owner, "ime-engine-closed", "")
+    imeGrab(owner)
+}
+
+fn frameworkCharByte(value String, count i32) u64 {
+    var at u64 = 0
+    var index = 0
+    while index < count && at < text.ByteLen(value) {
+        at += texts.RuneAt(value, at).Width
+        index += 1
+    }
+    at
+}
+
+fn frameworkCharCount(value String) u32 {
+    var at u64 = 0
+    var size u32 = 0
+    while at < text.ByteLen(value) {
+        at += texts.RuneAt(value, at).Width
+        size += 1
+    }
+    size
+}
+
+fn frameworkPreedit(owner *void, value String, cursor i32, byteOffset bool) void {
+    if !frameworkUsable(owner) return
+    var offset = cursor
+    if !byteOffset {
+        const character = i32.From(frameworkCharByte(value, cursor)) else { return }
+        offset = character
+    }
+    const limit = i32.From(text.ByteLen(value)) else { return }
+    if offset > limit { offset = limit }
+    if offset < 0 { offset = 0 }
+    const native = glib.NewCText(value)
+    // SAFETY: Wayland copies preedit and its cursor during this call.
+    unsafe { setWaylandPreedit(native.Pointer(), offset, offset) }
+    sinty.SetObjectText(owner, "ime-engine-preedit", value)
+}
+
+fn frameworkDelete(owner *void, offset i32, count u32) void {
+    if !frameworkUsable(owner) return
+    const before = imeBefore(owner)
+    const after = sinty.ObjectText(owner, "ime-after")
+    const at = i64.From(frameworkCharCount(before))
+    const start = at + i64.From(offset)
+    const end = start + i64.From(count)
+    if start > at || end < at return
+    var left u32 = 0
+    if start < 0 {
+        const entire = u32.From(text.ByteLen(before)) else { return }
+        left = entire
+    } else {
+        const position = i32.From(start) else { return }
+        const bytes = text.ByteLen(before) - frameworkCharByte(before, position)
+        const length = u32.From(bytes) else { return }
+        left = length
+    }
+    const extra = i32.From(end - at) else { return }
+    const right = u32.From(frameworkCharByte(after, extra)) else { return }
+    // SAFETY: deletion is restricted to the active field's byte bounds.
+    unsafe { replaceWaylandInputText(left, right, null<*const u8>()) }
+}
+
+fn frameworkIbusText(value sinty.Variant) String {
+    if value.Is("v") return frameworkIbusText(value.Unboxed())
+    if value.Is("s") return value.Text()
+    if value.Is("(sa{sv}sv)") && value.At(0).Text() == "IBusText" return value.At(2).Text()
+    ""
+}
+
+fn frameworkFormatted(items sinty.Variant) String {
+    var words = ""
+    var index = 0
+    while index < items.Len() && index < 256 {
+        words += items.At(index).At(0).Text()
+        index += 1
+    }
+    words
+}
+
+fn frameworkIbusTable(owner *void, parameters sinty.Variant) void {
+    if !parameters.At(1).Bool() { imeClose(owner) return }
+    var table = parameters.At(0)
+    while table.Is("v") { table = table.Unboxed() }
+    if table.Len() < 9 || table.At(0).Text() != "IBusLookupTable" return
+    var pageSize = table.At(2).Uint32()
+    if pageSize == 0 { pageSize = 5 }
+    const cursor = table.At(3).Uint32()
+    const start = i32.From(cursor / pageSize * pageSize) else { return }
+    const range = i32.From(pageSize) else { return }
+    const values = table.At(7)
+    if start >= values.Len() { imeClose(owner) return }
+    var items = texts.NewList()
+    var index = start
+    while index < values.Len() && index - start < range && index - start < 64 {
+        items.Append(frameworkIbusText(values.At(index)))
+        index += 1
+    }
+    const selected = i32.From(cursor % pageSize) else { return }
+    imeShow(owner, items, "framework", selected)
+}
+
+fn frameworkSignal(owner *void, name String, values sinty.Variant) void {
+    if !frameworkUsable(owner) return
+    const minimum = match Option.Some((name) + "") {
+        Some("Candidates"): 3
+        Some("UpdateClientSideUI"): 6
+        Some("UpdatePreeditText"): 3
+        Some("UpdatePreeditTextWithMode"): 3
+        Some("ForwardKey"): 3
+        Some("DeleteSurroundingText"): 2
+        Some("UpdateFormattedPreedit"): 2
+        Some("UpdateLookupTable"): 2
+        Some("Preedit"): 2
+        Some("HidePreeditText"): 0
+        Some("HideLookupTable"): 0
+        _: 1
+    }
+    if values.Len() < minimum return
+    if name == "UpdatePreeditTextWithMode" {
+        frameworkSignal(owner, "UpdatePreeditText", values)
+        return
+    }
+    if name == "ForwardKey" {
+        if values.At(2).Bool() return
+        frameworkSignal(owner, "ForwardKeyEvent", sinty.VariantTuple3(
+                values.At(0), sinty.VariantUint32(0), values.At(1)))
+        return
+    }
+    match Option.Some((name) + "") {
+        Some("Commit"): { imeApplyText(owner, "", values.At(0).Text()) imeClose(owner) }
+        Some("CommitString"): { imeApplyText(owner, "", values.At(0).Text()) imeClose(owner) }
+        Some("CommitText"): { imeApplyText(owner, "", frameworkIbusText(values.At(0))) imeClose(owner) }
+        Some("Preedit"): frameworkPreedit(owner, values.At(0).Text(), values.At(1).Int32(), false)
+        Some("UpdateFormattedPreedit"): frameworkPreedit(owner,
+            frameworkFormatted(values.At(0)), values.At(1).Int32(), true)
+        Some("UpdatePreeditText"): {
+            if !values.At(2).Bool() { frameworkPreedit(owner, "", 0, false) return }
+            const cursor = i32.From(values.At(1).Uint32()) else { return }
+            frameworkPreedit(owner, frameworkIbusText(values.At(0)), cursor, false)
+        }
+        Some("HidePreeditText"): frameworkPreedit(owner, "", 0, false)
+        Some("DeleteSurroundingText"): frameworkDelete(owner, values.At(0).Int32(), values.At(1).Uint32())
+        Some("Candidates"): imeShow(owner, values.At(0).Strings(), "framework", values.At(2).Int32())
+        Some("UpdateLookupTable"): frameworkIbusTable(owner, values)
+        Some("HideLookupTable"): imeClose(owner)
+        Some("UpdateClientSideUI"): {
+            const rows = values.At(4)
+            var items = texts.NewList()
+            var index = 0
+            while index < rows.Len() && index < 64 {
+                items.Append(rows.At(index).At(1).Text())
+                index += 1
+            }
+            imeShow(owner, items, "framework", values.At(5).Int32())
+        }
+        Some("ForwardKeyEvent"): {
+            const symbol = values.At(0).Uint32()
+            const key = values.At(1).Uint32()
+            if key != 0 {
+                // SAFETY: the compositor forwards this native key to the active client.
+                unsafe { forwardWaylandInputKey(key, 1) forwardWaylandInputKey(key, 0) }
+                return
+            }
+            var scalar u32 = 0
+            // SAFETY: this conversion copies a scalar from the keysym.
+            unsafe { scalar = inputKeysymUnicode(symbol) }
+            if scalar == 0 return
+            const character = glib.UnicharToUtf8(scalar)
+            if character != "" { imeApplyText(owner, "", character) }
+        }
+        _: {}
+    }
+}
+
+fn frameworkSurrounding(owner *void, value String, cursor u32) void {
+    if !frameworkUsable(owner) return
+    const method = sinty.ObjectText(owner, "ime-engine-kind")
+    if method == "sinty" {
+        frameworkSend(owner, "SetSurrounding", sinty.VariantTuple2(
+                sinty.VariantText(value), sinty.VariantUint32(cursor)))
+        return
+    }
+    if method == "fcitx5" {
+        frameworkSend(owner, "SetSurroundingText", sinty.VariantTuple3(
+                sinty.VariantText(value), sinty.VariantUint32(cursor), sinty.VariantUint32(cursor)))
+        return
+    }
+    var attrs = sinty.NewVariantBuilder("a{sv}")
+    var children = sinty.NewVariantBuilder("av")
+    var entry = sinty.NewVariantBuilder("(sa{sv}av)")
+    entry.Add(sinty.VariantText("IBusAttrList"))
+    entry.Add(attrs.End())
+    entry.Add(children.End())
+    var flags = sinty.NewVariantBuilder("a{sv}")
+    var body = sinty.NewVariantBuilder("(sa{sv}sv)")
+    body.Add(sinty.VariantText("IBusText"))
+    body.Add(flags.End())
+    body.Add(sinty.VariantText(value))
+    body.Add(sinty.VariantBoxed(entry.End()))
+    frameworkSend(owner, "SetSurroundingText", sinty.VariantTuple3(
+            sinty.VariantBoxed(body.End()), sinty.VariantUint32(cursor), sinty.VariantUint32(cursor)))
+}
+
+fn imeEngineGeneration(owner *void) f64 {
+    sinty.ObjectNumber(owner, "ime-engine-generation", 0.0)
+}
+
+fn imeEngineMatches(owner *void, generation f64) bool {
+    inputActive(owner) && imeEngineGeneration(owner) == generation
+}
+
+fn frameworkReady(owner *void, generation f64, result Option<sinty.Variant>,
+    problem String) void {
+    if !imeEngineMatches(owner, generation) return
+    match result {
+        Some(reply): {
+            discard reply
+            sinty.SetObjectNumber(owner, "ime-engine-ready", 1.0)
+            if frameworkUsable(owner) {
+                frameworkSend(owner, "FocusIn", sinty.VariantTuple0())
+            }
+            imeGrab(owner)
+            sinty.EmitObjectEvent(owner, "ime-context")
+        }
+        None: {
+            warning("Input method: " + problem)
+            frameworkDisconnect(owner)
+        }
+    }
+}
+
+fn frameworkSelect(owner *void, bus sinty.Bus, kind String, engine String,
+    generation f64) void {
+    const keep = gobject.ObjectFrom(owner, false)
+    const selection = sinty.VariantTuple1(sinty.VariantText(engine))
+    if kind == "sinty" {
+        frameworkCall(owner, "SelectEngine", selection,
+            fn(reply Option<sinty.Variant>, problem String) void capture(keep, generation) {
+                frameworkReady(keep.Pointer(), generation, reply, problem)
+            })
+        return
+    }
+    if kind == "fcitx5" {
+        bus.CallWith("org.fcitx.Fcitx5", "/controller", "org.fcitx.Fcitx.Controller1",
+            "SetCurrentIM", selection, 0, 3000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(keep, generation) {
+                frameworkReady(keep.Pointer(), generation, reply, problem)
+            })
+        return
+    }
+    bus.CallWith("org.freedesktop.IBus", "/org/freedesktop/IBus",
+        "org.freedesktop.IBus", "SetGlobalEngine", selection, 0, 3000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(keep, generation, engine) {
+            if !imeEngineMatches(keep.Pointer(), generation) return
+            match reply {
+                Some(ok): frameworkReady(keep.Pointer(), generation, .Some(ok), "")
+                None: {
+                    discard problem
+                    const next = gobject.ObjectFrom(keep.Pointer(), false)
+                    frameworkCall(keep.Pointer(), "SetEngine",
+                        sinty.VariantTuple1(sinty.VariantText(engine)),
+                        fn(result Option<sinty.Variant>, error String) void capture(next, generation) {
+                            frameworkReady(next.Pointer(), generation, result, error)
+                        })
+                }
+            }
+        })
+}
+
+fn bindFramework(owner *void, bus sinty.Bus, kind String, engine String, route String,
+    serviceHandle String, iface String, generation f64) void {
+    if !imeEngineMatches(owner, generation) return
+    sinty.SetObjectText(owner, "ime-engine-path", route)
+    sinty.SetObjectText(owner, "ime-engine-service", serviceHandle)
+    sinty.SetObjectText(owner, "ime-engine-interface", iface)
+    sinty.SetObjectText(owner, "ime-engine-kind", kind)
+    sinty.SetObjectReference(owner, "ime-engine-bus", bus.Pointer())
+    var signals = texts.NewList()
+    for signal in ["Commit", "CommitString", "CommitText", "Preedit",
+        "UpdateFormattedPreedit", "UpdatePreeditText", "UpdatePreeditTextWithMode",
+        "HidePreeditText", "Candidates", "UpdateLookupTable", "HideLookupTable",
+        "UpdateClientSideUI", "ForwardKey", "ForwardKeyEvent", "DeleteSurroundingText"] {
+        const name = text.Copy(signal)
+        const id = bus.Subscribe(serviceHandle, iface, name, route, "",
+            fn(sender String, values sinty.Variant) void capture(owner, name, generation) {
+                discard sender
+                if imeEngineMatches(owner, generation) { frameworkSignal(owner, name, values) }
+            })
+        signals.Append(format.U32(id))
+    }
+    if serviceHandle != "" {
+        const id = bus.WatchName(serviceHandle, fn(up bool) void capture(owner, generation) {
+            if !up && imeEngineMatches(owner, generation) { frameworkReconnect(owner) }
+        })
+        signals.Append(format.U32(id))
+    } else {
+        const id = gobject.ConnectNotice(bus.Pointer(), "notify::closed",
+            fn() void capture(owner, generation) {
+                if imeEngineMatches(owner, generation) { frameworkReconnect(owner) }
+            })
+        sinty.SetObjectText(owner, "ime-engine-closed", format.U64(id))
+    }
+    sinty.SetObjectText(owner, "ime-engine-signals", texts.Join(signals, " "))
+    if kind == "ibus" {
+        frameworkSend(owner, "SetCapabilities", sinty.VariantTuple1(sinty.VariantUint32(47)))
+        frameworkSend(owner, "FocusIn", sinty.VariantTuple0())
+    }
+    if kind == "fcitx5" {
+        frameworkSend(owner, "SetCapability",
+            sinty.VariantTuple1(sinty.VariantUint64(549755813970)))
+        frameworkSend(owner, "FocusIn", sinty.VariantTuple0())
+    }
+    frameworkSelect(owner, bus, kind, engine, generation)
+}
+
+fn openFrameworkContext(owner *void, bus sinty.Bus, kind String, engine String,
+    generation f64) void {
+    const state = gobject.ObjectFrom(owner, false)
+    if kind == "ibus" {
+        bus.CallWith("org.freedesktop.IBus", "/org/freedesktop/IBus",
+            "org.freedesktop.IBus", "CreateInputContext",
+            sinty.VariantTuple1(sinty.VariantText("singularity-desktop")), 0, 3000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(state, bus, engine, generation) {
+                if !imeEngineMatches(state.Pointer(), generation) return
+                const made = match reply {
+                    Some(available): available
+                    None: {
+                        warning("IBus: " + problem)
+                        return
+                    }
+                }
+                const route = made.At(0).Text()
+                if !text.StartsWith(route, "/") return
+                bindFramework(state.Pointer(), bus, "ibus", engine, route,
+                    "", "org.freedesktop.IBus.InputContext", generation)
+            })
+        return
+    }
+    if kind == "fcitx5" {
+        var items = sinty.NewVariantBuilder("a(ss)")
+        items.Add(sinty.VariantTuple2(sinty.VariantText("program"),
+                sinty.VariantText("singularity-desktop")))
+        items.Add(sinty.VariantTuple2(sinty.VariantText("display"), sinty.VariantText("wayland:")))
+        bus.CallWith("org.fcitx.Fcitx5", "/org/freedesktop/portal/inputmethod",
+            "org.fcitx.Fcitx.InputMethod1", "CreateInputContext",
+            sinty.VariantTuple1(items.End()), 0, 3000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(state, bus, engine, generation) {
+                if !imeEngineMatches(state.Pointer(), generation) return
+                const made = match reply {
+                    Some(available): available
+                    None: {
+                        warning("Fcitx: " + problem)
+                        return
+                    }
+                }
+                const route = made.At(0).Text()
+                if !text.StartsWith(route, "/") return
+                bindFramework(state.Pointer(), bus, "fcitx5", engine, route,
+                    "org.fcitx.Fcitx5", "org.fcitx.Fcitx.InputContext1", generation)
+            })
+        return
+    }
+    bindFramework(owner, bus, "sinty", engine, "/dev/sinty/Input1",
+        "dev.sinty.Input1", "dev.sinty.Input1", generation)
+}
+
+fn ibusAddress() String {
+    const fromEnv = glib.Getenv("IBUS_ADDRESS")
+    if fromEnv != "" return fromEnv
+    const dir = path.Join(glib.GetUserConfigDir(), "ibus/bus")
+    const names = system.DirectoryNames(dir).Sorted()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const file = path.Join(dir, name)
+        const data = fs.ReadTextSync(file, 8192) else { continue }
+        const lines = texts.Lines(data)
+        var at = 0
+        var address = ""
+        var pid = ""
+        while at < lines.Len() {
+            const line = lines.At(at)
+            at += 1
+            if text.StartsWith(line, "IBUS_ADDRESS=") {
+                address = texts.Trim(texts.Slice(line, 13, text.ByteLen(line)))
+            }
+            if text.StartsWith(line, "IBUS_DAEMON_PID=") {
+                pid = texts.Trim(texts.Slice(line, 16, text.ByteLen(line)))
+            }
+        }
+        const number = parse.I32(pid) else { continue }
+        if number <= 0 ||
+            !glib.FileTest("/proc/" + format.I32(number), glib.FileTestIsDir()) { continue }
+        if !text.StartsWith(address, "unix:") continue
+        return address
+    }
+    ""
+}
+
+fn openIbus(owner *void, address String, engine String, generation f64) void {
+    const state = gobject.ObjectFrom(owner, false)
+    const send = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(source *void, result *void) void capture(state, engine, generation) {
+            discard source
+            var error = pointerNull()
+            var raw = pointerNull()
+            // SAFETY: this callback owns the connection or error from GIO.
+            unsafe { raw = finishImeBus(result, addressOf(error)) }
+            if !isNull(error) { discard glib.ErrorFrom(error) }
+            if isNull(raw) return
+            const bus = sinty.Bus { pointer = raw }
+            if imeEngineMatches(state.Pointer(), generation) {
+                openFrameworkContext(state.Pointer(), bus, "ibus", engine, generation)
+            }
+        }, userData = 3)
+    const callback = $send.IntoNativeOnce()
+    const endpoint = glib.NewCText(address)
+    // SAFETY: GIO copies the endpoint and releases the one-shot callback.
+    unsafe { newImeBus(endpoint.Pointer(), 9, null<*void>(), null<*void>(),
+            callback.Function, callback.Data) }
+}
+
+fn startFrameworkConnection(owner *void, kind String, engine String, generation f64) void {
+    if kind == "sinty" {
+        const session = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        openFrameworkContext(owner, session, kind, engine, generation)
+        return
+    }
+    if kind == "ibus" {
+        const address = ibusAddress()
+        if address != "" { openIbus(owner, address, engine, generation) return }
+        const program = glib.FindProgramInPath("ibus-daemon")
+        if program == "" return
+        var args = texts.NewList()
+        args.Append(program)
+        args.Append("--panel=disable")
+        if glib.Getenv("DISPLAY") != "" { args.Append("--xim") }
+        if !startDesktopProcess(args) return
+    } else {
+        const session = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        if session.NameOwner("org.fcitx.Fcitx5") != "" {
+            openFrameworkContext(owner, session, kind, engine, generation)
+            return
+        }
+        const program = glib.FindProgramInPath("fcitx5")
+        if program == "" return
+        var args = texts.NewList()
+        args.Append(program)
+        args.Append("--disable=wayland,waylandim")
+        if !startDesktopProcess(args) return
+    }
+    const state = gobject.ObjectFrom(owner, false)
+    sinty.SetObjectNumber(owner, "ime-engine-retries", 0.0)
+    discard glib.TimeoutAddFull(0, 100,
+        fn() bool capture(state, kind, engine, generation) {
+            const current = state.Pointer()
+            if !imeEngineMatches(current, generation) return false
+            const tries = inputNumber(current, "ime-engine-retries") + 1
+            sinty.SetObjectNumber(current, "ime-engine-retries", f64.From(tries))
+            if kind == "ibus" {
+                const address = ibusAddress()
+                if address != "" { openIbus(current, address, engine, generation) return false }
+            } else {
+                const session = match sinty.SessionBus() {
+                    Some(found): found
+                    None: { return false }
+                }
+                if session.NameOwner("org.fcitx.Fcitx5") != "" {
+                    openFrameworkContext(current, session, kind, engine, generation)
+                    return false
+                }
+            }
+            tries < 80
+        })
+}
+
+fn selectInputFramework(owner *void, id String) void {
+    const next = imeEngineGeneration(owner) + 1.0
+    sinty.SetObjectNumber(owner, "ime-engine-generation", next)
+    sinty.SetObjectNumber(owner, "ime-engine-ready", 0.0)
+    frameworkDisconnect(owner)
+    sinty.SetObjectText(owner, "ime-engine-id", id)
+    if id == "" return
+    const parts = texts.Split(id, 58)
+    if parts.Len() != 2 || parts.At(1) == "" return
+    const kind = parts.At(0)
+    const settings = inputSettings(owner)
+    const wanted = GuardedSettingsValue(settings, "input-method-framework", "s").Text()
+    if wanted != "" && wanted != "auto" && wanted != kind return
+    if kind != "sinty" && kind != "ibus" && kind != "fcitx5" return
+    startFrameworkConnection(owner, kind, parts.At(1), next)
+}
+
+fn frameworkReconnect(owner *void) void {
+    const id = sinty.ObjectText(owner, "ime-engine-id")
+    const keep = gobject.ObjectFrom(owner, false)
+    const generation = imeEngineGeneration(owner)
+    discard glib.TimeoutAddFull(0, 250, fn() bool capture(id, keep, generation) {
+        const current = keep.Pointer()
+        if imeEngineMatches(current, generation) { selectInputFramework(current, id) }
+        false
+    })
+}
+
+fn cycleInputFramework(owner *void) bool {
+    const ids = frameworkIds(owner)
+    if ids.Len() == 0 return false
+    const selected = sinty.ObjectText(owner, "ime-engine-id")
+    var index = 0
+    if selected != "" {
+        while index < ids.Len() {
+            const found = ids.At(index) == selected
+            index += 1
+            if found break
+        }
+    }
+    var next = ""
+    if index < ids.Len() { next = ids.At(index) }
+    selectInputFramework(owner, next)
+    true
+}
+
+fn imeEngineModifierState(mods u32) u32 {
+    var state u32 = mods & 1
+    if (mods & 2) != 0 { state = state | 4 }
+    if (mods & 4) != 0 { state = state | 8 }
+    if (mods & 8) != 0 { state = state | 64 }
+    state
+}
+
+fn frameworkForward(key u32, pressed bool, handled bool) void {
+    if key == 0 return
+    // SAFETY: native forwarding tracks releases for keys delivered to this client.
+    unsafe {
+        if pressed {
+            if !handled { forwardWaylandInputKey(key, 1) }
+        } else {
+            if waylandInputKeyForwarded(key) != 0 { forwardWaylandInputKey(key, 0) }
+        }
+    }
+}
+
+fn frameworkKeyRequest(kind String, key u32, symbol u32, state u32,
+    pressed bool) sinty.Variant {
+    if kind == "ibus" {
+        var effective = state
+        if !pressed { effective = effective | 1073741824 }
+        return sinty.VariantTuple3(sinty.VariantUint32(symbol),
+            sinty.VariantUint32(key), sinty.VariantUint32(effective))
+    }
+    if kind == "sinty" {
+        var args = sinty.NewVariantBuilder("(uuub)")
+        args.Add(sinty.VariantUint32(symbol))
+        args.Add(sinty.VariantUint32(key))
+        args.Add(sinty.VariantUint32(state))
+        args.Add(sinty.VariantBool(!pressed))
+        return args.End()
+    }
+    var args = sinty.NewVariantBuilder("(uuubu)")
+    args.Add(sinty.VariantUint32(symbol))
+    args.Add(sinty.VariantUint32(key + 8))
+    args.Add(sinty.VariantUint32(state))
+    args.Add(sinty.VariantBool(!pressed))
+    const millis = (glib.GetMonotonicTime() / 1000) % 4294967296
+    var stamp u32 = 0
+    match u32.From(millis) {
+        Ok(value): { stamp = value }
+        Err(problem): { discard problem }
+    }
+    args.Add(sinty.VariantUint32(stamp))
+    args.End()
+}
+
+fn drainFrameworkKeys(owner *void) void {
+    if !inputActive(owner) return
+    const queue = sinty.ObjectText(owner, "ime-engine-keys")
+    const row = texts.Lines(queue).At(0)
+    if row == "" {
+        sinty.SetObjectNumber(owner, "ime-engine-draining", 0.0)
+        return
+    }
+    const length = text.ByteLen(row) + 1
+    sinty.SetObjectText(owner, "ime-engine-keys",
+        texts.Slice(queue, length, text.ByteLen(queue)))
+    const key = match sinty.ParseVariant("(uuub)", row) {
+        Some(found): found
+        None: {
+            sinty.SetObjectNumber(owner, "ime-engine-draining", 0.0)
+            return
+        }
+    }
+    const code = key.At(0).Uint32()
+    const pressed = key.At(3).Bool()
+    if !frameworkUsable(owner) || inputNumber(owner, "ime-engine-ready") == 0 {
+        if inputContext(owner) { frameworkForward(code, pressed, false) }
+        drainFrameworkKeys(owner)
+        return
+    }
+    const kind = sinty.ObjectText(owner, "ime-engine-kind")
+    const args = frameworkKeyRequest(kind, code, key.At(1).Uint32(),
+        key.At(2).Uint32(), pressed)
+    var method = "ProcessKeyEvent"
+    if kind == "sinty" { method = "ProcessKey" }
+    const state = gobject.ObjectFrom(owner, false)
+    const field = inputNumber(owner, "ime-field-generation")
+    frameworkCall(owner, method, args,
+        fn(reply Option<sinty.Variant>, problem String) void capture(state, code, pressed, field) {
+            discard problem
+            const current = state.Pointer()
+            if !inputActive(current) return
+            var handled = false
+            match reply {
+                Some(value): { if value.Is("(b)") { handled = value.At(0).Bool() } }
+                None: {}
+            }
+            if inputContext(current) && inputNumber(current, "ime-field-generation") == field {
+                frameworkForward(code, pressed, handled)
+            }
+            drainFrameworkKeys(current)
+        })
+}
+
+fn queueFrameworkKey(owner *void, key u32, symbol u32, pressed bool, mods u32) bool {
+    if !frameworkUsable(owner) && inputNumber(owner, "ime-engine-draining") == 0 return false
+    const queue = sinty.ObjectText(owner, "ime-engine-keys")
+    if text.ByteLen(queue) >= 16384 return false
+    var item = sinty.NewVariantBuilder("(uuub)")
+    item.Add(sinty.VariantUint32(key))
+    item.Add(sinty.VariantUint32(symbol))
+    item.Add(sinty.VariantUint32(imeEngineModifierState(mods)))
+    item.Add(sinty.VariantBool(pressed))
+    sinty.SetObjectText(owner, "ime-engine-keys", queue + item.End().Print() + "\n")
+    if inputNumber(owner, "ime-engine-draining") == 0 {
+        sinty.SetObjectNumber(owner, "ime-engine-draining", 1.0)
+        drainFrameworkKeys(owner)
+    }
+    true
+}
+
+fn frameworkPick(owner *void, index i32) bool {
+    if !frameworkUsable(owner) return false
+    if sinty.ObjectText(owner, "ime-engine-kind") == "ibus" {
+        if index < 0 || index > 9 return false
+        const symbolValue = u32.From(index + 49) else { return false }
+        var symbol = $symbolValue
+        if index == 9 { symbol = 48 }
+        return queueFrameworkKey(owner, 0, symbol, true, 0) &&
+            queueFrameworkKey(owner, 0, symbol, false, 0)
+    }
+    frameworkSend(owner, "SelectCandidate",
+        sinty.VariantTuple1(sinty.VariantInt32(index)))
+    true
+}

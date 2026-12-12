@@ -1,0 +1,610 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as numeric
+import sinty.network
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.json as tree
+import std.text
+import texts
+
+struct DesktopProfileAreas {
+    bus Option<sinty.Bus>
+    system Option<sinty.Bus>
+    systemWatches col.Vec<u32>
+    networkManager network.NetworkManagerWrapper
+    wifiStateWatch i32
+    wifiConnectionsWatch i32
+    stateArea sinty.ProfileArea
+    stateDevicesWatch *void
+    apps gio.Cancellable
+    areas col.Vec<sinty.ProfileArea>
+    exports own collections.List<own sinty.Export>
+    energyTimer u32
+    ownerWatch u32
+
+    fn Add(&self, area sinty.ProfileArea, $read fn(String) Option<String>,
+        $write fn(String, String) void) void {
+        const registered = match sinty.RegisterProfileArea(area, $read, $write,
+            fn(ready bool) void { discard ready }) {
+            Some(found): found
+            None: { return }
+        }
+        self.areas.Push(area)
+        self.exports.PushFront($registered)
+    }
+
+    fn Bound(&self, area sinty.ProfileArea) void {
+        self.Add(area, fn(key String) Option<String> {
+            discard key
+            .None
+        },
+            fn(key String, value String) void { discard key discard value })
+    }
+
+    fn RefreshWifi(self, app *void) void {
+        refreshProfileWifi(app, self.stateArea, self.networkManager)
+    }
+
+    fn CloseNetwork(&self) void {
+        self.networkManager.Close()
+    }
+
+    fn Stop(&self) void {
+        self.networkManager.DisconnectStateChanged(self.wifiStateWatch)
+        self.networkManager.DisconnectWifiConnectionsChanged(
+            self.wifiConnectionsWatch)
+        if self.energyTimer != 0 { discard glib.SourceRemove(self.energyTimer) }
+        if !isNull(self.stateDevicesWatch) {
+            gobject.Unref(self.stateDevicesWatch)
+            self.stateDevicesWatch = pointerNull()
+        }
+        match self.bus {
+            Some(bus): { if self.ownerWatch != 0 { bus.Unsubscribe(self.ownerWatch) } }
+            None: {}
+        }
+        match self.system {
+            Some(bus): {
+                while self.systemWatches.Len() > 0 {
+                    match self.systemWatches.Pop() {
+                        Some(watch): bus.Unsubscribe(watch)
+                        None: { break }
+                    }
+                }
+            }
+            None: {}
+        }
+        while self.areas.Len() != 0 {
+            match self.areas.Pop() {
+                Some(area): sinty.UnregisterProfileArea(area)
+                None: { break }
+            }
+        }
+    }
+}
+
+fn shellProfileArea(id String, icon String) sinty.ProfileArea {
+    sinty.NewProfileArea(id, sinty.ProfileAreaLabel(id), icon)
+}
+
+fn bindProfileSetting(area sinty.ProfileArea, settings gio.Settings, setting String,
+    key String, label String, kind String) void {
+    if !gio.SettingsHasKey(settings, setting) return
+    discard area.BindSetting(settings, setting, sinty.NewProfileOption(key, i18n.Tr(label), kind))
+}
+
+fn bindProfileChoices(area sinty.ProfileArea, settings gio.Settings, setting String,
+    key String, label String, options texts.List) void {
+    if !gio.SettingsHasKey(settings, setting) return
+    var choice = sinty.NewProfileOption(key, i18n.Tr(label), "choice")
+    var index = 0
+    while index < options.Len() {
+        const value = options.At(index)
+        index += 1
+        choice = choice.AddChoice(value, i18n.Tr(value))
+    }
+    discard area.BindSetting(settings, setting, choice)
+}
+
+fn profileAppearance(settings gio.Settings) sinty.ProfileArea {
+    const area = shellProfileArea(sinty.ProfileAreaAppearance(),
+        "preferences-desktop-appearance-symbolic")
+    bindProfileSetting(area, settings, "dark-mode", "dark-mode", "Dark Style", "boolean")
+    bindProfileChoices(area, settings, "accent-color", "accent", "Accent Colour",
+        texts.Split("blue teal green yellow orange red pink purple slate wallpaper", 32))
+    bindProfileSetting(area, settings, "background-picture-uri", "wallpaper", "Wallpaper", "text")
+    bindProfileChoices(area, settings, "background-effect", "background-effect", "Liquid Glass",
+        texts.Split("disabled glass liquid blur", 32))
+    bindProfileSetting(area, settings, "night-light-enabled", "night-light", "Night Light", "boolean")
+    bindProfileSetting(area, settings, "large-text", "large-text", "Large Text", "boolean")
+    const desktop = "org.gnome.desktop.interface"
+    if gio.SchemaHasKey(desktop, "text-scaling-factor") {
+        const preferences = gio.NewSettings(desktop)
+        const option = sinty.NewProfileOption("text-size", i18n.Tr("Text Size"), "number")
+        discard area.BindSetting(preferences, "text-scaling-factor", option.WithRange(0.8, 2.0))
+    }
+    area
+}
+
+fn profileDock(settings gio.Settings) sinty.ProfileArea {
+    const area = shellProfileArea(sinty.ProfileAreaDock(), "user-bookmarks-symbolic")
+    bindProfileSetting(area, settings, "dock-enabled", "enabled", "Show the Dock", "boolean")
+    bindProfileChoices(area, settings, "dock-position", "position", "Position",
+        texts.Split("bottom left right", 32))
+    bindProfileSetting(area, settings, "dock-autohide", "autohide", "Hide Automatically", "boolean")
+    bindProfileSetting(area, settings, "dock-magnification", "magnification", "Magnification", "boolean")
+    bindProfileSetting(area, settings, "pinned-apps", "pinned", "Pinned Apps", "structured")
+    if gio.SettingsHasKey(settings, "dock-icon-size") {
+        const option = sinty.NewProfileOption("icon-size", i18n.Tr("Icon Size"), "integer")
+        discard area.BindSetting(settings, "dock-icon-size", option.WithRange(24.0, 96.0))
+    }
+    area
+}
+
+fn profileBool(value bool) String { if value { "true" } else { "false" } }
+
+fn profileNumber(written String) Option<f64> {
+    match sinty.VariantFromJson(written, "d") {
+        Some(found): .Some(found.Double())
+        None: .None
+    }
+}
+
+fn profileChoice(written String) String {
+    const value = match sinty.VariantFromJson(written, "s") {
+        Some(optionValue): optionValue
+        None: { return "" }
+    }
+    value.Text()
+}
+
+fn profileJsonNumber(value f64) String {
+    sinty.VariantToJson(sinty.VariantDouble(value))
+}
+
+fn profileNotificationRules(written String) String {
+    const parsed = tree.Parse(written) else { return "null" }
+    match parsed {
+        Object(fields): {
+            var rules = fields
+            discard rules.Take("id")
+            discard rules.Take("name")
+            const icon = rules.Take("icon")
+            match icon {
+                Some(value): { discard rules.Set("icon", $value) }
+                None: {
+                    discard rules.Set("icon", .Text("notifications-disabled-symbolic"))
+                }
+            }
+            const encoded = tree.Stringify(.Object($rules)) else { return "null" }
+            encoded
+        }
+        _: "null"
+    }
+}
+
+fn refreshNotificationProfileName(app sit.Application, client sinty.ProfilesClient,
+    emitter sinty.Emitter) void {
+    const profileId = client.ActiveProfile()
+    if profileId == "" {
+        sinty.ForgetObjectData(app.Pointer(), "notification-profile-name")
+        emitter.Emit(desktopFocusCode())
+        return
+    }
+    const application = sit.ApplicationFrom(app.Pointer(), false)
+    client.Load(fn(profiles Option<sinty.ProfileSet>, problem String) void
+        capture($application, client, $profileId, emitter) {
+            discard problem
+            if client.ActiveProfile() != profileId return
+            match profiles {
+                Some(available): {
+                    const index = available.Find(profileId)
+                    if index < 0 return
+                    const selected = col.At(available.Profiles, index)
+                    const name = sinty.ProfileDisplayName(selected)
+                    sinty.SetObjectText(application.Pointer(),
+                        "notification-profile-name", name)
+                    emitter.Emit(desktopFocusCode())
+                }
+                None: {}
+            }
+        })
+}
+
+fn profileNotifications(
+    &areas DesktopProfileAreas, app sit.Application, emitter sinty.Emitter
+) void {
+    const area = shellProfileArea(sinty.ProfileAreaNotifications(),
+        "preferences-system-notifications-symbolic")
+    discard area.Add(sinty.NewProfileOption("rules", i18n.Tr("Who Can Reach You"), "structured"))
+    const reader = sit.ApplicationFrom(app.Pointer(), false)
+    const writer = sit.ApplicationFrom(app.Pointer(), false)
+    const watcher = sit.ApplicationFrom(app.Pointer(), false)
+    areas.Add(area,
+        fn(key String) Option<String> capture($reader) {
+            if key != "rules" return .None
+            const value = sinty.ObjectText(reader.Pointer(), "notification-profile-rules")
+            if value == "" return .Some("null")
+            .Some(value)
+        },
+        fn(key String, written String) void capture($writer, area, emitter) {
+            if key != "rules" return
+            const rules = profileNotificationRules(written)
+            if sinty.ObjectText(writer.Pointer(), "notification-profile-rules") == rules return
+            sinty.SetObjectText(writer.Pointer(), "notification-profile-rules", rules)
+            area.NotifyChanged(texts.Split("rules", 8))
+            emitter.Emit(desktopFocusCode())
+        })
+    const client = sinty.ProfilesClientDefault()
+    client.OnStatusChanged(fn() void capture($watcher, client, emitter) {
+        refreshNotificationProfileName(watcher, client, emitter)
+    })
+    refreshNotificationProfileName(app, client, emitter)
+}
+
+fn profileAgentStatus(reply sinty.Variant) String {
+    if !reply.Is("(s)") return ""
+    const parsed = tree.Parse(reply.At(0).Text()) else { return "" }
+    match parsed {
+        Object(fields): {
+            var status = fields
+            memberText(&status, "mode", "")
+        }
+        _: ""
+    }
+}
+
+fn updateProfileAgentMode(owner gio.Cancellable, area sinty.ProfileArea, mode String) void {
+    if sinty.ObjectText(owner.Pointer(), "mode") == mode return
+    sinty.SetObjectText(owner.Pointer(), "mode", mode)
+    area.NotifyChanged(texts.Split("mode", 8))
+}
+
+fn refreshProfileAgent(bus sinty.Bus, owner gio.Cancellable, area sinty.ProfileArea) void {
+    const pointer = owner.Pointer()
+    if sinty.ObjectHas(pointer, "mode-reading") ||
+        sinty.ObjectHas(pointer, "mode-writing") { return }
+    sinty.SetObjectText(pointer, "mode-reading", "1")
+    const retained = gio.CancellableFrom(owner.Pointer(), false)
+    bus.CallWith(agentBusName(), agentBusPath(), agentBusInterface(),
+        "GetStatus", sinty.VariantTuple0(), 1, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void
+        capture($retained, area) {
+            discard problem
+            const state = retained.Pointer()
+            const canUpdate = sinty.ObjectHas(state, "mode-reading")
+            sinty.ForgetObjectData(state, "mode-reading")
+            if !canUpdate || sinty.ObjectHas(state, "mode-writing") return
+            const mode = match reply {
+                Some(value): profileAgentStatus(value)
+                None: ""
+            }
+            updateProfileAgentMode(retained, area, mode)
+        })
+}
+
+fn profileAgent(&areas DesktopProfileAreas) void {
+    const area = shellProfileArea(sinty.ProfileAreaAgent(), "dialog-question-symbolic")
+    var option = sinty.NewProfileOption("mode",
+        i18n.Tr("What Sinty AI Can Do Alone"), "choice")
+    option = option.AddChoice("plan", i18n.Tr("Plan"))
+    option = option.AddChoice("ask", i18n.Tr("Ask First"))
+    option = option.AddChoice("auto", i18n.Tr("Automatic"))
+    option = option.AddChoice("autopilot", i18n.Tr("Autopilot"))
+    discard area.Add(option)
+    const bus = match areas.bus {
+        Some(found): found
+        None: {
+            areas.Bound(area)
+            return
+        }
+    }
+    const owner = gio.NewCancellable()
+    areas.Add(area,
+        fn(key String) Option<String> capture(bus, owner, area) {
+            if key != "mode" return .None
+            refreshProfileAgent(bus, owner, area)
+            const cached = sinty.ObjectText(owner.Pointer(), "mode")
+            if cached == "" return .None
+            .Some(sinty.VariantToJson(sinty.VariantText(cached)))
+        },
+        fn(key String, written String) void capture(bus, owner, area) {
+            if key != "mode" return
+            const mode = profileChoice(written)
+            if mode != "plan" && mode != "ask" && mode != "auto" && mode != "autopilot" return
+            sinty.ForgetObjectData(owner.Pointer(), "mode-reading")
+            sinty.SetObjectText(owner.Pointer(), "mode-writing", mode)
+            bus.CallWith(agentBusName(), agentBusPath(), agentBusInterface(),
+                "SetMode", sinty.VariantTuple1(sinty.VariantText(mode)), 1, 3000,
+                fn(reply Option<sinty.Variant>, problem String) void
+                capture(bus, owner, area, mode) {
+                    const pointer = owner.Pointer()
+                    if sinty.ObjectText(pointer, "mode-writing") != mode return
+                    sinty.ForgetObjectData(pointer, "mode-writing")
+                    if problem != "" { warning("Profiles: " + problem) }
+                    match reply {
+                        Some(value): { discard value
+                            updateProfileAgentMode(owner, area, mode)
+                        }
+                        None: refreshProfileAgent(bus, owner, area)
+                    }
+                })
+        })
+    refreshProfileAgent(bus, owner, area)
+}
+
+fn profileBrightness(&areas DesktopProfileAreas) void {
+    const area = shellProfileArea(sinty.ProfileAreaDisplay(), "display-brightness-symbolic")
+    const brightness = services.BrightnessManagerDefault()
+    const option = sinty.NewProfileOption("brightness", i18n.Tr("Brightness"), "integer")
+    discard area.Add(option.WithRange(0.0, 100.0))
+    areas.Add(area,
+        fn(key String) Option<String> capture(brightness) {
+            if key != "brightness" return .None
+            .Some(profileJsonNumber(brightness.Brightness()))
+        },
+        fn(key String, value String) void capture(brightness) {
+            if key != "brightness" return
+            const number = match profileNumber(value) {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            brightness.SetLevel(numeric.Clamp(number, 1.0, 100.0))
+        })
+    brightness.OnChanged(fn() void capture(area) {
+        area.NotifyChanged(texts.Split("brightness", 32))
+    })
+}
+
+fn defaultProfileAudio(devices col.Vec<services.AudioDevice>) String {
+    var index = 0
+    while index < devices.Len() {
+        const device = col.At(devices, index)
+        index += 1
+        if device.IsDefault return text.Copy(device.Name)
+    }
+    ""
+}
+
+fn profileAudioText(audio services.AudioManager, key String) Option<String> {
+    match Option.Some((key) + "") {
+        Some("output"): .Some(sinty.VariantToJson(sinty.VariantText(defaultProfileAudio(audio.Sinks()))))
+        Some("input"): .Some(sinty.VariantToJson(sinty.VariantText(defaultProfileAudio(audio.Sources()))))
+        Some("volume"): .Some(profileJsonNumber(audio.Volume()))
+        Some("muted"): .Some(profileBool(audio.IsMuted()))
+        Some("microphone-volume"): .Some(profileJsonNumber(audio.InputVolume()))
+        Some("microphone-muted"): .Some(profileBool(audio.InputMuted()))
+        _: .None
+    }
+}
+
+fn writeProfileAudio(audio services.AudioManager, key String, value String) void {
+    match Option.Some((key) + "") {
+        Some("output"): {
+            const name = profileChoice(value)
+            if name != "" { audio.SetDefaultSink(name) }
+        }
+        Some("input"): {
+            const name = profileChoice(value)
+            if name != "" { audio.SetDefaultSource(name) }
+        }
+        Some("volume"): {
+            const level = match profileNumber(value) {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            audio.UpdateVolume(numeric.Clamp(level, 0.0, 100.0))
+        }
+        Some("microphone-volume"): {
+            const level = match profileNumber(value) {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            audio.UpdateInputVolume(numeric.Clamp(level, 0.0, 100.0))
+        }
+        Some("muted"): {
+            const enabled = match sinty.VariantFromJson(value, "b") {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            if enabled.Bool() != audio.IsMuted() { audio.ToggleMute() }
+        }
+        Some("microphone-muted"): {
+            const enabled = match sinty.VariantFromJson(value, "b") {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            if enabled.Bool() != audio.InputMuted() { audio.ToggleInputMute() }
+        }
+        _: {}
+    }
+}
+
+fn profileAudio(&areas DesktopProfileAreas) void {
+    const area = shellProfileArea(sinty.ProfileAreaAudio(), "audio-volume-high-symbolic")
+    const audio = services.AudioManagerDefault()
+    discard area.Add(sinty.NewProfileOption("output", i18n.Tr("Sound Output"), "choice"))
+    discard area.Add(sinty.NewProfileOption("input", i18n.Tr("Microphone"), "choice"))
+    discard area.Add(sinty.NewProfileOption("volume", i18n.Tr("Volume"), "integer"))
+    discard area.Add(sinty.NewProfileOption("muted", i18n.Tr("Mute Sound"), "boolean"))
+    discard area.Add(sinty.NewProfileOption("microphone-volume", i18n.Tr("Microphone Volume"), "integer"))
+    discard area.Add(sinty.NewProfileOption("microphone-muted", i18n.Tr("Mute Microphone"), "boolean"))
+    areas.Add(area, fn(key String) Option<String> capture(audio) {
+        profileAudioText(audio, key)
+    }, fn(key String, value String) void capture(audio) {
+            writeProfileAudio(audio, key, value)
+        })
+    audio.OnStateChanged(fn() void capture(area) {
+        area.NotifyChanged(texts.Split("volume muted microphone-volume microphone-muted output input", 32))
+    })
+}
+
+fn registerProfileAgain(bus sinty.Bus, id String, path String) void {
+    bus.CallWith(sinty.ProfilesServiceName(), sinty.ProfilesServicePath(),
+        sinty.ProfilesServiceInterface(), "RegisterArea",
+        sinty.VariantTuple2(sinty.VariantText(id), sinty.VariantObjectPath(path)),
+        0, 5000, fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn refreshProfileEnergy(bus sinty.Bus, state gio.Cancellable, area sinty.ProfileArea) void {
+    const retained = gio.CancellableFrom(state.Pointer(), false)
+    services.ReadPowerProfile(bus, fn(reply services.PowerProfileState) void
+        capture($retained, area) {
+            if !reply.Available return
+            const pointer = retained.Pointer()
+            const current = sinty.ObjectText(pointer, "power-profile")
+            sinty.SetObjectText(pointer, "power-profile-daemon", reply.ServiceName)
+            if current == reply.ActiveProfile return
+            sinty.SetObjectText(pointer, "power-profile", reply.ActiveProfile)
+            area.NotifyChanged(texts.Split("mode", 32))
+        })
+}
+
+fn profileEnergy(&areas DesktopProfileAreas) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const area = shellProfileArea(sinty.ProfileAreaEnergy(), "power-profile-balanced-symbolic")
+    const state = gio.NewCancellable()
+    var option = sinty.NewProfileOption("mode", i18n.Tr("Energy Mode"), "choice")
+    option = option.AddChoice("power-saver", i18n.Tr("Power Saver"))
+    option = option.AddChoice("balanced", i18n.Tr("Balanced"))
+    option = option.AddChoice("performance", i18n.Tr("Performance"))
+    discard area.Add(option)
+    areas.Add(area, fn(key String) Option<String> capture(state) {
+        if key != "mode" return .None
+        const active = sinty.ObjectText(state.Pointer(), "power-profile")
+        if active == "" return .None
+        .Some(sinty.VariantToJson(sinty.VariantText(active)))
+    }, fn(key String, value String) void capture(state, bus, area) {
+            if key != "mode" return
+            const mode = profileChoice(value)
+            if mode != "power-saver" && mode != "balanced" && mode != "performance" return
+            const backend = sinty.ObjectText(state.Pointer(), "power-profile-daemon")
+            if backend == "" return
+            services.SetPowerProfile(bus, backend, mode, fn(problem String) void capture(state, bus, area) {
+                    if problem != "" { warning(problem) return }
+                    refreshProfileEnergy(bus, state, area)
+                })
+        })
+    refreshProfileEnergy(bus, state, area)
+    areas.energyTimer = glib.TimeoutAddSecondsFull(0, 10, fn() bool capture(state, bus, area) {
+        refreshProfileEnergy(bus, state, area)
+        true
+    })
+}
+
+fn profileKeepAwake(&areas DesktopProfileAreas, inhibitors Option<IdleInhibitors>,
+    emitter sinty.Emitter) void {
+    match inhibitors {
+        Some(active): bindProfileKeepAwake(&areas, active, emitter)
+        None: {}
+    }
+}
+
+fn bindProfileKeepAwake(&areas DesktopProfileAreas, active IdleInhibitors,
+    emitter sinty.Emitter) void {
+    const owner = gio.CancellableFrom(active.state.Pointer(), false)
+    const bus = active.bus
+    const area = shellProfileArea(sinty.ProfileAreaSystem(), "preferences-system-symbolic")
+    const enabled = sinty.NewProfileOption("keep-awake", i18n.Tr("Keep the Screen On"), "boolean")
+    discard area.Add(enabled.WithSubtitle(i18n.Tr("No dimming, locking or sleep")))
+    areas.Add(area, fn(key String) Option<String> capture(owner) {
+        if key != "keep-awake" return .None
+        .Some(profileBool(sinty.ObjectNumber(owner.Pointer(), "profile-inhibit-cookie", 0.0) != 0.0))
+    }, fn(key String, value String) void capture(owner, bus, emitter, area) {
+            if key != "keep-awake" return
+            const wanted = match sinty.VariantFromJson(value, "b") {
+                Some(optionValue): optionValue
+                None: { return }
+            }
+            const cookie = u32.From(sinty.ObjectNumber(owner.Pointer(), "profile-inhibit-cookie", 0.0))
+            else { return }
+            var active = cookie
+            if wanted.Bool() && cookie == 0 {
+                active = addIdleInhibitor(bus, owner.Pointer(), emitter, "singularity-profiles",
+                    "dev.sinty.settings", i18n.Tr("A profile keeps the screen on"), 12)
+            }
+            if !wanted.Bool() && cookie != 0 {
+                removeIdleInhibitors(bus, owner.Pointer(), emitter, "singularity-profiles", cookie)
+                active = 0
+            }
+            if active == cookie return
+            sinty.SetObjectNumber(owner.Pointer(), "profile-inhibit-cookie", f64.From(active))
+            area.NotifyChanged(texts.Split("keep-awake", 32))
+        })
+}
+
+fn StartDesktopProfileAreas(app sit.Application, settings gio.Settings, idle DesktopIdle,
+    windows AppWindows, alerts DesktopAlerts, emitter sinty.Emitter) DesktopProfileAreas {
+    const manager = network.NewNetworkManagerWrapper()
+    const stateWatch = manager.ConnectStateChanged(
+        emitter.Handler(desktopProfileWifiCode()))
+    const connectionsWatch = manager.ConnectWifiConnectionsChanged(
+        emitter.Handler(desktopProfileWifiCode()))
+    var shell = DesktopProfileAreas {
+        bus = sinty.SessionBus() system = sinty.SystemBus()
+        systemWatches = col.NewVec<u32>() apps = gio.NewCancellable()
+        networkManager = manager
+        wifiStateWatch = stateWatch
+        wifiConnectionsWatch = connectionsWatch
+        stateArea = shellProfileArea(sinty.ProfileAreaState(), "preferences-system-symbolic")
+        stateDevicesWatch = pointerNull()
+        areas = col.NewVec<sinty.ProfileArea>()
+        exports = collections.NewList<own sinty.Export>() energyTimer = 0 ownerWatch = 0
+    }
+    profileNotifications(&shell, app, emitter)
+    profileState(&shell, app, windows, alerts.state)
+    shell.RefreshWifi(app.Pointer())
+    profileAgent(&shell)
+    profileBluetooth(&shell)
+    profilePrinters(&shell)
+    shell.Bound(profileAppearance(settings))
+    shell.Bound(profileDock(settings))
+    const launcher = shellProfileArea(sinty.ProfileAreaLauncher(), "view-app-grid-symbolic")
+    bindProfileChoices(launcher, settings, "app-launcher-mode", "mode", "Launcher Style",
+        texts.Split("fullscreen menu", 32))
+    shell.Bound(launcher)
+    const widgets = shellProfileArea(sinty.ProfileAreaWidgets(), "view-restore-symbolic")
+    bindProfileSetting(widgets, settings, "overview-widgets", "layout", "Widgets", "structured")
+    shell.Bound(widgets)
+    profileBrightness(&shell)
+    profileAudio(&shell)
+    profileEnergy(&shell)
+    profileKeepAwake(&shell, idle.inhibitors, emitter)
+    shell.apps = registerProfileApps(&shell, windows, idle, emitter)
+    match shell.bus {
+        Some(bus): {
+            var active = sinty.NewVariantBuilder("a(so)")
+            shell.areas.Each(fn(index i32, area sinty.ProfileArea) void capture(&active) {
+                discard index
+                active.Add(sinty.VariantTuple2(sinty.VariantText(area.Info().Id),
+                        sinty.VariantObjectPath(area.ObjectPath())))
+            })
+            const all = active.End()
+            shell.ownerWatch = bus.WatchName(sinty.ProfilesServiceName(),
+                fn(up bool) void capture(bus, all) {
+                    if !up return
+                    var index = 0
+                    while index < all.Len() {
+                        const row = all.At(index)
+                        index += 1
+                        registerProfileAgain(bus, row.At(0).Text(), row.At(1).Text())
+                    }
+                })
+        }
+        None: {}
+    }
+    shell
+}

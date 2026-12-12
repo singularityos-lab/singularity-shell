@@ -1,0 +1,251 @@
+package shell
+
+import linux
+import sinty
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+extern c fn xsettingsLauncher(flags i32) *void as g_subprocess_launcher_new
+extern c fn xsettingsChildSetup(
+    launcher *void, setup extern c fn(*void) void, data *void, free *void
+) void as g_subprocess_launcher_set_child_setup
+extern c fn spawnXsettingsChild(launcher *void, args **u8, error **void) *void
+as g_subprocess_launcher_spawnv
+extern c fn xsettingsSignal(child *void, signal i32) void
+as g_subprocess_send_signal
+extern c fn xsettingsChildId(child *void) *const u8
+as g_subprocess_get_identifier
+
+fn desktopXSettingsDueCode() u64 { 137 }
+fn desktopXSettingsReloadCode() u64 { 138 }
+
+extern c fn protectXsettingsChild(data *void) void as shell_protect_xsettings {
+    discard data
+    discard linux.EndWithParent(15)
+}
+
+fn xsettingsQuoted(value String) String {
+    const slash = glib.UnicharToUtf8(92)
+    const quote = glib.UnicharToUtf8(34)
+    const escaped = texts.Replace(texts.Replace(value, slash, slash + slash),
+        quote, slash + quote)
+    const safe = texts.Replace(texts.Replace(escaped, glib.UnicharToUtf8(10), ""),
+        glib.UnicharToUtf8(13), "")
+    quote + safe + quote
+}
+
+fn xsettingsMerge(old String, wanted texts.List) String {
+    var output = ""
+    var seen = texts.NewList()
+    var index = 0
+    while index < wanted.Len() {
+        seen.Append(texts.Split(wanted.At(index), 32).At(0))
+        index += 1
+    }
+    const data = texts.Lines(old)
+    index = 0
+    while index < data.Len() {
+        const line = data.At(index)
+        index += 1
+        const first = texts.Split(texts.Replace(texts.Trim(line), "\t", " "), 32).At(0)
+        if first != "" && !seen.Contains(first) { output += line + "\n" }
+    }
+    output + texts.Join(wanted, "\n") + "\n"
+}
+
+fn xsettingsFields(settings gio.Settings) texts.List {
+    const desktop = "org.gnome.desktop.interface"
+    const normal = gio.NewSettings(desktop)
+    const cursor = dockSettingsString(settings, "cursor-theme",
+        normal.GetString("cursor-theme"))
+    const font = dockSettingsString(settings, "font-name",
+        normal.GetString("font-name"))
+    var icon = dockSettingsString(settings, "icon-theme", normal.GetString("icon-theme"))
+    if icon == "" { icon = normal.GetString("icon-theme") }
+    const menus = gio.SettingsHasKey(settings, "global-menu-enabled") &&
+        settings.GetBoolean("global-menu-enabled")
+    var interactive = "0"
+    if menus { interactive = "1" }
+    const scale = normal.GetDouble("text-scaling-factor")
+    const dpi = i32.From((96.0 * scale + 0.5) * 1024.0) else {
+        return texts.NewList()
+    }
+    var cursorSize = normal.GetInt("cursor-size")
+    if cursorSize <= 0 { cursorSize = 24 }
+    var fields = texts.NewList()
+    fields.Append("Gtk/FontName " + xsettingsQuoted(font))
+    fields.Append("Gtk/CursorThemeName " + xsettingsQuoted(cursor))
+    fields.Append("Gtk/CursorThemeSize " + format.I32(cursorSize))
+    fields.Append("Net/IconThemeName " + xsettingsQuoted(icon))
+    fields.Append("Gtk/ShellShowsMenubar " + interactive)
+    fields.Append("Xft/DPI " + format.I32(dpi))
+    if gio.SettingsHasKey(desktop, "font-antialiasing") {
+        const mode = normal.GetString("font-antialiasing")
+        var yes = "1"
+        if mode == "none" { yes = "0" }
+        fields.Append("Xft/Antialias " + yes)
+    }
+    if gio.SettingsHasKey(desktop, "font-hinting") {
+        const value = normal.GetString("font-hinting")
+        var yes = "1"
+        if value == "none" { yes = "0" }
+        fields.Append("Xft/Hinting " + yes)
+        fields.Append("Xft/HintStyle " + xsettingsQuoted("hint" + value))
+    }
+    if gio.SettingsHasKey(desktop, "font-rgba-order") {
+        var mode = normal.GetString("font-rgba-order")
+        if mode == "rgba" { mode = "rgb" }
+        fields.Append("Xft/RGBA " + xsettingsQuoted(mode))
+    }
+    fields
+}
+
+fn startXsettingsProcess(config String, executable String) *void {
+    var words = collections.NewList<String>()
+    words.PushFront(text.Copy(config))
+    words.PushFront("-c")
+    words.PushFront(text.Copy(executable))
+    const args = glib.NewCTextListOf($words)
+    // SAFETY: the launcher owns the hook and copies the argv vector on spawn.
+    unsafe {
+        const launcher = xsettingsLauncher(40)
+        xsettingsChildSetup(launcher, protectXsettingsChild, null<*void>(),
+            null<*void>())
+        var problem = null<*void>()
+        const child = spawnXsettingsChild(launcher,
+            args.Pointer(), addressOf(problem))
+        gobject.Unref(launcher)
+        if !isNull(problem) { warning("XSettings: " + glib.ErrorFrom(problem).Message) }
+        return child
+    }
+}
+
+struct DesktopXSettings {
+    state gio.Cancellable
+    config String
+    pidFile String
+    tries i32
+    lastStart i64
+    reload u32
+    retry u32
+
+    fn Start(&self, emitter sinty.Emitter) void {
+        const owner = self.state.Pointer()
+        if sinty.ObjectHas(owner, "xsettings-child") || self.tries >= 5 ||
+            glib.Getenv("DISPLAY") == "" { return }
+        const binary = glib.FindProgramInPath("xsettingsd")
+        if binary == "" return
+        const child = startXsettingsProcess(self.config, binary)
+        if isNull(child) return
+        self.lastStart = glib.GetMonotonicTime()
+        const where = text.Copy(self.pidFile)
+        const guard = gio.CancellableFrom(owner, false)
+        sinty.SetObjectReference(owner, "xsettings-child", child)
+        // SAFETY: the subprocess owns its ID until it has exited.
+        unsafe {
+            const id = glib.TextFromPointer(xsettingsChildId(child))
+            if id != "" && glib.MkdirWithParents(glib.PathGetDirname(where), 448) == 0 {
+                discard writeLabwcConfig(where, id + "\n",
+                    glib.FileSetContentsFlagsConsistent(), 384)
+            }
+        }
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(process *void, result *void) void capture($guard, $where, emitter) {
+                // SAFETY: this finishes the corresponding subprocess wait.
+                unsafe { discard recorderWaitResult(process, result, null<**void>()) }
+                const pointer = guard.Pointer()
+                if sinty.ObjectPointer(pointer, "xsettings-child") != process return
+                sinty.ForgetObjectData(pointer, "xsettings-child")
+                discard fs.RemoveFile(where)
+                if !sinty.ObjectHas(pointer, "xsettings-stop") {
+                    emitter.Emit(desktopXSettingsDueCode())
+                }
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        // SAFETY: GLib owns the wait callback until the process exits.
+        unsafe {
+            waitRecorder(child, null<*void>(), native.Function, native.Data)
+            gobject.Unref(child)
+        }
+    }
+
+    fn Update(&self, settings gio.Settings, runtime sinty.Runtime) void {
+        if !gio.SchemaHasKey("org.gnome.desktop.interface", "font-name") return
+        const fields = xsettingsFields(settings)
+        if fields.Len() == 0 return
+        var old = ""
+        match fs.ReadTextSync(self.config, 1048576) {
+            Ok(data): { old = data }
+            Err(problem): {
+                discard problem
+                if glib.FileTest(self.config, glib.FileTestExists()) return
+            }
+        }
+        const settingsText = xsettingsMerge(old, fields)
+        const changed = settingsText != old
+        if changed {
+            if !writeLabwcConfig(self.config, settingsText,
+                glib.FileSetContentsFlagsConsistent(), 384) { return }
+            self.tries = 0
+        }
+        if !sinty.ObjectHas(self.state.Pointer(), "xsettings-child") {
+            if self.retry == 0 { self.Start(runtime.Emitter()) }
+        } else {
+            if changed && self.reload == 0 {
+                self.reload = runtime.After(1200, desktopXSettingsReloadCode())
+            }
+        }
+    }
+
+    fn Exited(&self, runtime sinty.Runtime) void {
+        if self.reload != 0 { discard glib.SourceRemove(self.reload) }
+        self.reload = 0
+        if glib.GetMonotonicTime() - self.lastStart < 10000000 {
+            self.tries += 1
+        } else {
+            self.tries = 0
+        }
+        if self.tries >= 5 return
+        const delay = u32.From(500 << self.tries) else { return }
+        self.retry = runtime.After(delay, desktopXSettingsReloadCode())
+    }
+
+    fn Reload(&self, emitter sinty.Emitter) void {
+        self.reload = 0
+        self.retry = 0
+        const child = sinty.ObjectPointer(self.state.Pointer(), "xsettings-child")
+        if isNull(child) {
+            self.Start(emitter)
+            return
+        }
+        // SAFETY: the saved handle is the running child owned by the daemon.
+        unsafe { xsettingsSignal(child, 1) }
+    }
+
+    fn Stop(self) void {
+        if self.reload != 0 { discard glib.SourceRemove(self.reload) }
+        if self.retry != 0 { discard glib.SourceRemove(self.retry) }
+        const owner = self.state.Pointer()
+        sinty.SetObjectText(owner, "xsettings-stop", "1")
+        const child = sinty.ObjectPointer(owner, "xsettings-child")
+        if isNull(child) return
+        // SAFETY: only the process started by this shell is signaled.
+        unsafe { xsettingsSignal(child, 15) }
+    }
+}
+
+fn NewDesktopXSettings() DesktopXSettings {
+    DesktopXSettings {
+        state = gio.NewCancellable()
+        config = path.Join(glib.GetHomeDir(), ".xsettingsd")
+        pidFile = path.Join(glib.GetUserRuntimeDir(), "singularity/xsettingsd.pid")
+        tries = 0 lastStart = 0 reload = 0 retry = 0
+    }
+}

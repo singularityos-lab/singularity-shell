@@ -1,0 +1,256 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib
+import std.concurrent
+import std.path
+import std.text
+import texts
+
+fn desktopRotateWallpaperCode() u64 { 124 }
+fn desktopRotateScheduleCode() u64 { 125 }
+fn desktopRotateReadyCode() u64 { 126 }
+fn desktopRotateTickCode() u64 { 232 }
+
+extern c fn wallpaperImageInfo(
+    file *const u8, width *i32, height *i32
+) *void as gdk_pixbuf_get_file_info
+
+struct rotationImage implements col.Cloner<rotationImage> {
+    file String
+    width i32
+    height i32
+
+    fn Clone(self) rotationImage {
+        rotationImage { file = text.Copy(self.file)
+            width = self.width height = self.height }
+    }
+}
+
+fn readRotationImage(file String) Option<rotationImage> {
+    const name = glib.NewCText(file)
+    var width = 0
+    var height = 0
+    // SAFETY: the live file name and the size outputs are valid for the probe.
+    unsafe {
+        if isNull(wallpaperImageInfo(name.Pointer(), addressOf(width),
+                addressOf(height))) { return .None }
+    }
+    if width <= 0 || height <= 0 return .None
+    .Some(rotationImage { file = text.Copy(file) width = width height = height })
+}
+
+fn rotationDirectory(state WallpaperRotationState) String {
+    const collections = ParseWallpaperCollections(DefaultCollectionRoots())
+    if collections.Len() == 0 return ""
+    const wanted = state.SelectedCollection("")
+    var index = 0
+    while index < collections.Len() {
+        const collection = col.At(collections, index)
+        index += 1
+        if collection.Id == wanted { return text.Copy(collection.Dir) }
+    }
+    col.At(collections, 0).Dir
+}
+
+fn rotationFilter(
+    images col.Vec<rotationImage>, width i32, height i32, aspect f64
+) col.Vec<rotationImage> {
+    var preferred = col.NewVec<rotationImage>()
+    var index = 0
+    while index < images.Len() {
+        const image = col.At(images, index)
+        index += 1
+        if image.width < width || image.height < height continue
+        if aspect > 0.0 {
+            const ratio = f64.From(image.width) / f64.From(image.height)
+            const margin = aspect * 0.15
+            if ratio < aspect - margin || ratio > aspect + margin continue
+        }
+        preferred.Push($image)
+    }
+    preferred
+}
+
+fn rotationChoose(
+    images col.Vec<rotationImage>, current String, favorites texts.List
+) String {
+    var choices = texts.NewList()
+    var index = 0
+    while index < images.Len() {
+        const item = col.At(images, index)
+        index += 1
+        if item.file == current && images.Len() > 1 continue
+        choices.Append(text.Copy(item.file))
+        if favorites.Contains(item.file) {
+            choices.Append(text.Copy(item.file))
+            choices.Append(text.Copy(item.file))
+        }
+    }
+    if choices.Len() == 0 return ""
+    const pick = glib.RandomIntRange(0, choices.Len())
+    choices.At(pick)
+}
+
+fn scanRotationImages(
+    directory String, width i32, height i32, aspect f64, current String,
+    favorites texts.List
+) String {
+    if directory == "" return ""
+    const names = listFolder(directory)
+    var images = col.NewVec<rotationImage>()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.StartsWith(name, ".") continue
+        const file = path.Join(directory, name)
+        if IsDynamicPath(file) continue
+        match readRotationImage(file) {
+            Some(info): images.Push($info)
+            None: {}
+        }
+    }
+    const sized = rotationFilter(images, width, height, 0.0)
+    if sized.Len() == 0 return rotationChoose(images, current, favorites)
+    const matching = rotationFilter(sized, width, height, aspect)
+    if matching.Len() == 0 return rotationChoose(sized, current, favorites)
+    rotationChoose(matching, current, favorites)
+}
+
+struct WallpaperRotationResult {
+    request String
+    selected String
+    manual bool
+}
+
+struct DesktopWallpaperRotator {
+    state WallpaperRotationState
+    owner gio.Cancellable
+    pool own sinty.Async<WallpaperRotationResult>
+    tick u32
+    pending bool
+    automaticAllowed bool
+
+    fn Schedule(&self, emitter sinty.Emitter) void {
+        if self.tick != 0 { discard glib.SourceRemove(self.tick) }
+        self.tick = 0
+        if !self.automaticAllowed || !self.state.RotateEnabled() return
+        const seconds = u32.From(self.state.RotateIntervalSeconds())
+        else { return }
+        self.tick = glib.TimeoutAddSecondsFull(0, seconds, fn() bool
+            capture(emitter) {
+                emitter.Emit(desktopRotateTickCode())
+                false
+            })
+    }
+
+    fn Rotate(
+        &self, settings gio.Settings, emitter sinty.Emitter, manual bool
+    ) void {
+        if !manual { self.tick = 0 }
+        if self.pending return
+        if !manual && (!self.automaticAllowed || !self.state.RotateEnabled()) {
+            return
+        }
+        const directory = rotationDirectory(self.state)
+        if directory == "" {
+            self.Schedule(emitter)
+            return
+        }
+        const uri = settings.GetString("background-picture-uri")
+        const file = wallpaperDesktopFile(uri)
+        const width = tilingSetting(settings, "wallpaper-rotation-min-width", 1280)
+        const height = tilingSetting(settings, "wallpaper-rotation-min-height", 720)
+        var ratio = 0.0
+        if settings.GetBoolean("wallpaper-rotation-match-aspect") {
+            match sinty.FormFactorMainMonitor() {
+                Some(output): {
+                    const box = output.GetGeometry()
+                    if box.Height > 0 { ratio = f64.From(box.Width) / f64.From(box.Height) }
+                }
+                None: {}
+            }
+        }
+        var selectedFavorites = ""
+        if settings.GetBoolean("wallpaper-rotation-favor-favorites") {
+            selectedFavorites = texts.Join(loadWallpaperFavorites(
+                    .Some(gio.SettingsFrom(settings.Pointer(), false))), "\n")
+        }
+        self.pending = true
+        self.pool.Dispatch(.None, .Utility, sinty.NewAsyncWork<WallpaperRotationResult>(
+                fn(cancel concurrent.Cancellation)
+                Option<transferable fn(&WallpaperRotationResult) void>
+                capture($directory, $uri, $file, width, height, ratio,
+                    $selectedFavorites, manual) {
+                if cancel.IsRequested() return .None
+                const chosen = scanRotationImages(directory, width, height,
+                    ratio, file, texts.Lines(selectedFavorites).Without(""))
+                const request = text.Copy(uri)
+                return .Some(fn(&answer WallpaperRotationResult)
+                    void capture($request, $chosen, manual) {
+                        answer.request = text.Copy(request)
+                        answer.selected = text.Copy(chosen)
+                        answer.manual = manual
+                    })
+            }))
+    }
+
+    fn Apply(&self, settings gio.Settings, emitter sinty.Emitter) void {
+        self.pending = false
+        var selected = WallpaperRotationResult {
+            request = "" selected = "" manual = false
+        }
+        match self.pool.Next() {
+            Some(done): { done(&selected) }
+            None: {}
+        }
+        const eligible = selected.manual ||
+            (self.automaticAllowed && self.state.RotateEnabled())
+        if eligible && selected.selected != "" &&
+            selected.request == settings.GetString("background-picture-uri") {
+            match glib.FilenameToUri(selected.selected, "") {
+                Ok(uri): {
+                    discard settings.SetString("background-picture-uri", uri)
+                    if gio.SettingsHasKey(settings, "background-dynamic-uri") {
+                        discard settings.SetString("background-dynamic-uri", "")
+                    }
+                }
+                Err(problem): { discard problem }
+            }
+        }
+        self.Schedule(emitter)
+    }
+
+    fn Stop(self) void {
+        if self.tick != 0 { discard glib.SourceRemove(self.tick) }
+        sinty.ForgetWatch(self.owner.Pointer(), "wallpaper-rotation")
+    }
+}
+
+fn StartDesktopWallpaperRotator(emitter sinty.Emitter) DesktopWallpaperRotator {
+    const root = DefaultWallpaperRotationDirectory()
+    const owner = gio.NewCancellable()
+    const automatic = DefaultSafeMode().Allows(.Autostart)
+    if automatic && glib.MkdirWithParents(root, 448) == 0 {
+        discard sinty.WatchPathOn(owner.Pointer(), "wallpaper-rotation", root,
+            true, fn(name String, other String, event sinty.FileEvent) void
+            capture(emitter) {
+                discard event
+                if name == "rotate-enabled" || name == "rotate-interval" ||
+                    name == "collection" || other == "rotate-enabled" ||
+                    other == "rotate-interval" || other == "collection" {
+                    emitter.Emit(desktopRotateScheduleCode())
+                }
+            })
+    }
+    var rotator = DesktopWallpaperRotator {
+        state = NewWallpaperRotationState(root) owner = owner
+        pool = sinty.NewAsync<WallpaperRotationResult>(emitter, desktopRotateReadyCode())
+        tick = 0 pending = false automaticAllowed = automatic
+    }
+    rotator.Schedule(emitter)
+    rotator
+}

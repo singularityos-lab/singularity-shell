@@ -1,0 +1,201 @@
+package shell
+
+import sinty
+import sit
+import sit.glib
+import sit.gobject
+import std.concurrent
+
+fn desktopDispatchReadyCode() u64 { 217 }
+
+extern c fn desktopCancellableState(stop *void) i32
+as g_cancellable_is_cancelled
+
+@layout(c)
+struct DesktopDispatchRequest {
+    Command u32
+    Priority u32
+    Run usize
+    Data usize
+    Owner usize
+    Accepted i32
+}
+
+@concurrent.Transferable()
+struct DesktopDispatchCallback {
+    run usize
+    data usize
+    owner usize
+
+    fn Call(self, mode u32) void {
+        // SAFETY: this value owns the callback and its data.
+        unsafe {
+            const invoke = pointerFromAddress<extern c fn(u32, *void) void>(
+                self.run)
+            invoke(mode, pointerFromAddress<*void>(self.data))
+        }
+    }
+
+    fn Retain(self) DesktopDispatchCallback {
+        // SAFETY: this reference keeps the native payload alive.
+        unsafe {
+            const object = pointerFromAddress<*void>(self.owner)
+            return DesktopDispatchCallback {
+                run = self.run
+                data = self.data
+                owner = pointerAddress(gobject.Ref(object))
+            }
+        }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: every value owns one reference to the callback holder.
+        unsafe { gobject.Unref(pointerFromAddress<*void>(self.owner)) }
+    }
+}
+
+fn desktopDispatchWork($callback DesktopDispatchCallback) sinty.AsyncWork<u8> {
+    sinty.NewAsyncWork<u8>(fn(cancel concurrent.Cancellation)
+        Option<transferable fn(&u8) void> capture($callback) {
+            discard cancel
+            callback.Call(0)
+            const finished = callback.Retain()
+            .Some(fn(&state u8) void capture($finished) {
+                    discard state
+                    finished.Call(1)
+                })
+        })
+}
+
+fn desktopDispatchPriority(qos sinty.Qos) u32 {
+    match qos {
+        Interactive: 0
+        User: 1
+        Utility: 2
+        Background: 3
+    }
+}
+
+fn desktopDispatchQos(priority u32) sinty.Qos {
+    match Option.Some(priority) {
+        Some(0): .Interactive
+        Some(1): .User
+        Some(2): .Utility
+        _: .Background
+    }
+}
+
+fn StartDesktopDispatch(app *void, emitter sinty.Emitter) void {
+    var pool Option<sinty.Async<u8>> = .Some(
+        sinty.NewAsync<u8>(emitter, desktopDispatchReadyCode()))
+    sinty.OnObjectPointer(app, "desktop-page-dispatch",
+        fn(raw *void) void capture(var $pool) {
+            const held = replace pool with .None
+            var queue = match $held {
+                Some(found): found
+                None: { return }
+            }
+            // SAFETY: the emitter's checked descriptor lives for this call.
+            unsafe {
+                const request = pointerCast<*DesktopDispatchRequest>(raw)
+                const command = (*request).Command
+                if command == 2 {
+                    queue.Shutdown()
+                    return
+                }
+                if command == 1 {
+                    const result = queue.Next()
+                    pool = .Some($queue)
+                    match $result {
+                        Some(apply): {
+                            var state u8 = 0
+                            apply(&state)
+                        }
+                        None: {}
+                    }
+                    return
+                }
+                const owner = pointerFromAddress<*void>((*request).Owner)
+                const callback = DesktopDispatchCallback {
+                    run = (*request).Run
+                    data = (*request).Data
+                    owner = pointerAddress(gobject.Ref(owner))
+                }
+                (*request).Accepted = 1
+                const qos = desktopDispatchQos((*request).Priority)
+                const scope = concurrent.NewCancellationSource()
+                queue.Run(qos, scope.Token(), desktopDispatchWork($callback))
+                pool = .Some($queue)
+            }
+        })
+}
+
+fn DesktopDispatchControl(app *void, command u32) void {
+    var request = DesktopDispatchRequest {
+        Command = command Priority = 0 Run = 0 Data = 0 Owner = 0 Accepted = 0
+    }
+    // SAFETY: the object callback reads the descriptor synchronously.
+    unsafe {
+        sinty.EmitObjectPointer(app, "desktop-page-dispatch",
+            pointerCast<*void>(addressOf(request)))
+    }
+}
+
+fn DesktopDispatch(
+    owner sit.Widget, qos sinty.Qos,
+    $work transferable fn(concurrent.Cancellation)
+    Option<transferable fn() void>
+) void {
+    const app = desktopApplicationPointer()
+    if isNull(app) return
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    const widget = owner.Pointer()
+    const handler = owner.ConnectDestroy(fn() void capture($source) {
+        source.Cancel()
+    })
+    var pending Option<transferable fn() void> = .None
+    const workCallback = cCallback<extern c fn(u32, *void) void>(
+        fn(mode u32) void capture($work, $token, var $pending, widget, handler) {
+            if mode == 0 {
+                if !token.IsRequested() { pending = work(token) }
+                return
+            }
+            if token.IsRequested() return
+            gobject.Disconnect(widget, handler)
+            const ready = replace pending with .None
+            match $ready {
+                Some(apply): apply()
+                None: {}
+            }
+        }, userData = 2)
+    const native = $workCallback.IntoNative()
+    const holder = sinty.NewStateObject()
+    const key = glib.NewCText("desktop-dispatch-callback")
+    // SAFETY: the live holder owns the native callback until its last ref.
+    unsafe {
+        setDesktopObjectDataFull(holder.Pointer(), key.Pointer(), native.Data,
+            native.Destroy)
+    }
+    var request = DesktopDispatchRequest {
+        Command = 0
+        Priority = desktopDispatchPriority(qos)
+        Run = pointerAddress(native.Function)
+        Data = pointerAddress(native.Data)
+        Owner = pointerAddress(holder.Pointer())
+        Accepted = 0
+    }
+    // SAFETY: the request transfers its callback during this synchronous call.
+    unsafe {
+        sinty.EmitObjectPointer(app, "desktop-page-dispatch",
+            pointerCast<*void>(addressOf(request)))
+    }
+    if request.Accepted == 0 {
+        const callback = DesktopDispatchCallback {
+            run = request.Run
+            data = request.Data
+            owner = pointerAddress(gobject.Ref(holder.Pointer()))
+        }
+        callback.Call(1)
+    }
+}
