@@ -2,67 +2,571 @@ package shell
 
 import sinty
 import sinty.i18n
+import sinty.services as services
+import sit
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+import texts
 
-// Cellular Mobile Network settings subpage (radio, carrier, signal, VoLTE).
-struct MobilePage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Cellular radio power toggle row.
-    RadioRow SettingsSwitchRow
-    // Active carrier name value row.
-    CarrierRow SettingsValueRow
-    // Signal strength value row.
-    SignalRow SettingsValueRow
-    // VoLTE 4G calling status row.
-    VolteRow SettingsValueRow
+fn mobileBus() String { "org.freedesktop.ModemManager1" }
+fn mobilePath() String { "/org/freedesktop/ModemManager1/Modem/0" }
+fn mobileIface() String { "org.freedesktop.ModemManager1.Modem" }
+fn mobileDataPath() String { "/dev/sinty/Modem1/Network" }
+fn mobileDataIface() String { "dev.sinty.Modem1.Network" }
 
-    // Updates carrier, signal and VoLTE status labels.
-    fn SyncStatus(
-        self,
-        carrier String,
-        signalText String,
-        volteText String
-    ) void {
-        self.CarrierRow.ValueLabel.SetText(carrier)
-        self.SignalRow.ValueLabel.SetText(signalText)
-        self.VolteRow.ValueLabel.SetText(volteText)
+fn netU32(value u32) String { format.U64(u64.From(value)) }
+
+fn netDictionary(state *void, key String) sinty.Variant {
+    match sinty.ObjectVariant(state, key) {
+        Some(found): found
+        None: {
+            var empty = sinty.NewVariantBuilder("a{sv}")
+            empty.End()
+        }
     }
 }
 
-// Constructs the MobilePage with initial modem radio state.
-fn NewMobilePage(
-    radioEnabled bool,
-    carrier String,
-    signalText String,
-    volteText String,
-    $onBack fn() void
-) MobilePage {
-    const page = NewSettingsPage(i18n.Tr("Mobile Network"), $onBack)
-
-    const conn = sinty.NewPreferencesGroup(i18n.Tr("Connection"))
-    const radioRow = NewSettingsSwitchRow(
-        i18n.Tr("Mobile Network"),
-        i18n.Tr("Calls, messages and mobile data"),
-        radioEnabled
-    )
-    const carRow = NewSettingsValueRow(i18n.Tr("Carrier"), "", carrier)
-    const sigRow = NewSettingsValueRow(i18n.Tr("Signal"), "", signalText)
-    const volRow = NewSettingsValueRow(
-        i18n.Tr("Calls over 4G (VoLTE)"),
-        "",
-        volteText
-    )
-    conn.AddRow(radioRow.Row.Row)
-    conn.AddRow(carRow.Row.Row)
-    conn.AddRow(sigRow.Row.Row)
-    conn.AddRow(volRow.Row.Row)
-    page.AddGroup(conn)
-
-    MobilePage {
-        Page = page
-        RadioRow = radioRow
-        CarrierRow = carRow
-        SignalRow = sigRow
-        VolteRow = volRow
+fn netUint(values sinty.Variant, key String) u32 {
+    match values.Lookup(key) {
+        Some(found): if found.Is("u") { found.Uint32() } else { 0 }
+        None: 0
     }
+}
+
+fn mobileState(modem sinty.Variant) i32 {
+    match modem.Lookup("State") {
+        Some(found): found.Int32()
+        None: 0
+    }
+}
+
+fn mobileSummary(state *void) String {
+    if !sinty.ObjectHas(state, "modem") return i18n.Tr("Modem not responding")
+    const modem = netDictionary(state, "modem")
+    const gpp = netDictionary(state, "gpp")
+    const unlock = netUint(modem, "UnlockRequired")
+    if unlock == 2 return i18n.Tr("SIM PIN needed")
+    if unlock == 4 return i18n.Tr("SIM blocked")
+    const status = mobileState(modem)
+    if status == -1 && netUint(modem, "StateFailedReason") == 2 {
+        return i18n.Tr("No active SIM or eSIM")
+    }
+    if status == -1 return i18n.Tr("Could not connect")
+    if status == 1 return i18n.Tr("Starting")
+    if status == 3 return i18n.Tr("Off")
+    mobileRegistration(gpp)
+}
+
+fn mobileRegistration(gpp sinty.Variant) String {
+    const registration = netUint(gpp, "RegistrationState")
+    if registration == 3 return i18n.Tr("The network refused this SIM")
+    if registration != 1 && registration != 5 {
+        return i18n.Tr("Searching for a network")
+    }
+    var name = gpp.LookupText("OperatorName", "")
+    if name == "" { name = i18n.Tr("Connected") }
+    if registration == 5 return i18n.Fill1(i18n.Tr("%s, roaming"), name)
+    name
+}
+
+fn mobileGeneration(technology u32) String {
+    if (technology & 32768) != 0 return "5G"
+    if (technology & 16384) != 0 return "4G"
+    if (technology & 992) != 0 return "3G"
+    if technology != 0 return "2G"
+    ""
+}
+
+fn mobileOverview(row sinty.ActionRow) void {
+    row.Row.SetVisible(false)
+    mobileFollow(row.Row.Pointer(), "overview")
+}
+
+fn mobileFollow(state *void, kind String) void {
+    sinty.SetObjectText(state, "mobile-kind", kind)
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { mobileSync(state) return }
+    }
+    const change = bus.Subscribe(mobileBus(), "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", mobilePath(), "", fn(sender String,
+            args sinty.Variant) void capture(state) {
+            discard sender
+            discard args
+            mobileQueue(state)
+        })
+    const watch = bus.WatchName(mobileBus(),
+        fn(available bool) void capture(state) {
+        discard available
+        mobileQueue(state)
+    })
+    discard gobject.ConnectBare(state, "destroy", fn() void capture(change,
+        watch) {
+        match sinty.SystemBus() {
+            Some(systemBus): {
+                systemBus.Unsubscribe(change)
+                systemBus.Unsubscribe(watch)
+            }
+            None: {}
+        }
+    })
+    mobileSync(state)
+    mobileQueue(state)
+}
+
+fn mobileQueue(state *void) void {
+    if sinty.ObjectNumber(state, "mobile-queued", 0) != 0 return
+    sinty.SetObjectNumber(state, "mobile-queued", 1)
+    const hold = gobject.Ref(state)
+    discard glib.TimeoutAddFull(0, 150, fn() bool capture(hold) {
+        sinty.SetObjectNumber(hold, "mobile-queued", 0)
+        mobileRead(hold, 0)
+        false
+    })
+}
+
+fn mobileRead(state *void, step i32) void {
+    const kind = sinty.ObjectText(state, "mobile-kind")
+    if step == 5 || (step == 2 && kind != "mobile") {
+        mobileSync(state)
+        gobject.Unref(state)
+        return
+    }
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { gobject.Unref(state) return }
+    }
+    var key = "modem"
+    var requested = mobileIface()
+    if step == 1 { key = "gpp" requested = mobileIface() + ".Modem3gpp" }
+    if step == 2 { key = "voice" requested = mobileIface() + ".Voice" }
+    if step == 3 { key = "GetSettings" }
+    if step == 4 { key = "GetUsage" }
+    const path = if step < 3 { mobilePath() } else { mobileDataPath() }
+    const iface = if step < 3 {
+        "org.freedesktop.DBus.Properties"
+    } else {
+        mobileDataIface()
+    }
+    const method = if step < 3 { "GetAll" } else { text.Copy(key) }
+    const args = if step < 3 { sinty.VariantTuple1(sinty.VariantText(
+        requested)) }
+    else { sinty.VariantTuple0() }
+    bus.CallWith(mobileBus(), path, iface, method, args,
+        sinty.BusCallNoAutoStart(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(state,
+            step, $key) {
+            discard problem
+            match reply {
+                Some(values): {
+                    if step < 3 {
+                        sinty.SetObjectVariant(state, key, values.At(0))
+                    }
+                    else { sinty.SetObjectVariant(state, key, values) }
+                }
+                None: sinty.ForgetObjectData(state, key)
+            }
+            mobileRead(state, step + 1)
+        })
+}
+
+fn mobileSync(state *void) void {
+    const kind = sinty.ObjectText(state, "mobile-kind")
+    const available = sinty.ObjectHas(state, "modem")
+    if kind == "overview" {
+        const row = sinty.ActionRowFrom(state)
+        row.Row.SetVisible(available || glib.FileTest("/run/sinty/modem.conf",
+            glib.FileTestExists()))
+        row.SetSubtitle(mobileSummary(state))
+        return
+    }
+    const modem = netDictionary(state, "modem")
+    netRow(state, "carrier").SetSubtitle(mobileSummary(state))
+    if kind == "recovery" {
+        const revision = modem.LookupText("Revision", "")
+        netRow(state, "firmware").SetSubtitle(revision)
+        netRow(state, "firmware").Row.SetVisible(revision != "")
+        return
+    }
+    sinty.SetObjectNumber(state, "sync", 1)
+    const generation = mobileGeneration(netUint(modem, "AccessTechnologies"))
+    const strength = match modem.Lookup("SignalQuality") {
+        Some(found): found.At(0).Uint32()
+        None: 0
+    }
+    netRow(state, "signal").Row.SetVisible(generation != "")
+    netRow(state, "signal").SetSubtitle(generation + ", " + netU32(strength) +
+        "%")
+    const voice = netDictionary(state, "voice")
+    const calls = netRow(state, "calls")
+    match voice.Lookup("EmergencyOnly") {
+        Some(found): {
+            calls.Row.SetVisible(true)
+            calls.SetSubtitle(if found.Bool() { i18n.Tr(
+                "Emergency calls only") } else { i18n.Tr("Ready") })
+        }
+        None: calls.Row.SetVisible(false)
+    }
+    netSwitch(state, "Enable").SetActive(available && mobileState(modem) != 3)
+    netSwitch(state, "Enable").Action.Row.SetSensitive(available)
+    const lte = netSwitch(state, "SetCurrentModes")
+    match modem.Lookup("CurrentModes") {
+        Some(found): {
+            lte.Action.Row.SetVisible(true)
+            lte.SetActive(found.At(0).Uint32() == 8)
+        }
+        None: lte.Action.Row.SetVisible(false)
+    }
+    const usage = netRow(state, "usage")
+    match sinty.ObjectVariant(state, "GetUsage") {
+        Some(found): {
+            usage.Row.SetVisible(true)
+            usage.SetSubtitle(glib.FormatSize(found.At(0).Uint64() +
+                found.At(1).Uint64()))
+        }
+        None: usage.Row.SetVisible(false)
+    }
+    const data = netSwitch(state, "SetData")
+    const roaming = netSwitch(state, "SetRoaming")
+    const apn = netEntry(state, "apn")
+    const hasSettings = available && sinty.ObjectHas(state, "GetSettings")
+    data.Action.Row.SetSensitive(hasSettings)
+    roaming.Action.Row.SetSensitive(hasSettings)
+    apn.Row.SetSensitive(hasSettings)
+    match sinty.ObjectVariant(state, "GetSettings") {
+        Some(found): {
+            data.SetActive(found.At(0).Bool())
+            roaming.SetActive(found.At(1).Bool())
+            match apn.Row.GetFocusChild() {
+                Some(_): {}
+                None: apn.SetText(found.At(2).Text())
+            }
+        }
+        None: {}
+    }
+    const unlock = netUint(modem, "UnlockRequired")
+    const change = unlock == 1 && !(mobileState(modem) == -1 && netUint(modem,
+        "StateFailedReason") == 2)
+    netGroup(state, "lock").Root.SetVisible(unlock == 2 || unlock == 4 ||
+        change)
+    netEntry(state, "pin").Row.SetVisible(unlock == 2)
+    netEntry(state, "puk").Row.SetVisible(unlock == 4)
+    netEntry(state, "new-pin").Row.SetVisible(unlock == 4)
+    netRow(state, "unblock").Row.SetVisible(unlock == 4)
+    netEntry(state, "current").Row.SetVisible(change)
+    netEntry(state, "next").Row.SetVisible(change)
+    netRow(state, "change").Row.SetVisible(change)
+    sinty.SetObjectNumber(state, "sync", 0)
+}
+
+fn mobilePageBase(
+    holder SettingsView,
+    title String,
+    parent String
+) SettingsPage {
+    const page = netBack(holder.Handle(), title, parent)
+    const result = netAddGroup(page, "result", i18n.Tr("Last Action"))
+    const row = netAddRow(page.Root.Pointer(), result, "report", "", "", "")
+    sinty.SetObjectNumber(row.Row.Pointer(), "settings-search-skip", 1)
+    result.Root.SetVisible(false)
+    page
+}
+
+fn mobileReport(state *void, title String, detail String) void {
+    const row = netRow(state, "report")
+    row.SetTitle(title)
+    row.SetSubtitle(detail)
+    netGroup(state, "result").Root.SetVisible(true)
+    SettingsPageFrom(state).Scroller.GetVadjustment().SetValue(0)
+}
+
+fn mobileCall(
+    state *void,
+    target String,
+    method String,
+    args sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void
+) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { done(.None, i18n.Tr("Modem not responding")) return }
+    }
+    var name = mobileBus()
+    var path = mobilePath()
+    var iface = mobileIface()
+    if target == "network" { path = mobileDataPath() iface = mobileDataIface() }
+    if target == "gpp" { iface = mobileIface() + ".Modem3gpp" }
+    if target == "recovery" { iface = "dev.sinty.Modem1.Recovery" }
+    if target == "stack" {
+        name = "dev.sinty.Modem1"
+        path = "/dev/sinty/Modem1"
+        iface = "dev.sinty.Modem1.Stack"
+    }
+    if target == "esim" {
+        path = "/dev/sinty/Modem1/ESIM"
+        iface = "dev.sinty.Modem1.ESIM"
+    }
+    if target == "sim" {
+        const modem = netDictionary(state, "modem")
+        path = match modem.Lookup("Sim") {
+            Some(found): found.Text()
+            None: ""
+        }
+        if path == "" || path == "/" { done(.None, i18n.Tr("No SIM")) return }
+        iface = "org.freedesktop.ModemManager1.Sim"
+    }
+    bus.CallWith(name, path, iface, method, args, 2, 360000, $done)
+}
+
+fn mobileApply(
+    state *void,
+    busy *void,
+    target String,
+    method String,
+    args sinty.Variant,
+    message String
+) void {
+    sit.WidgetFrom(busy, false).SetSensitive(false)
+    if method != "ListProfiles" { mobileReport(state,
+        if method == "Scan" { i18n.Tr("Searching...") }
+            else { i18n.Tr("Working...") }, "") }
+    const hold = gobject.Ref(state)
+    const button = gobject.Ref(busy)
+    const operation = text.Copy(method)
+    const success = text.Copy(message)
+    mobileCall(state, target, method, args,
+        fn(reply Option<sinty.Variant>, problem String) void capture(hold,
+            button, $operation, $success) {
+            sit.WidgetFrom(button, false).SetSensitive(true)
+            match reply {
+                None: {
+                    var failure = i18n.Tr("Failed")
+                    if operation == "Scan" {
+                        failure = i18n.Tr("Search failed")
+                    }
+                    if operation == "ListProfiles" {
+                        failure = i18n.Tr("Couldn't read the eSIMs")
+                    }
+                    mobileReport(hold, failure,
+                        services.StripRemoteError(problem))
+                }
+                Some(values): {
+                    if success != "" { mobileReport(hold, success, "") }
+                    if operation == "GetIMEI" || operation == "GetEID" {
+                        sinty.ActionRowFrom(button).SetSubtitle(values.At(
+                            0).Text())
+                    }
+                    if operation == "Scan" {
+                        mobileOperators(hold, values.At(0))
+                    }
+                    if operation == "Request" { modemReply(hold, values) }
+                    if operation == "Diagnostics" {
+                        modemLogs(hold, values.At(0).Text(),
+                            success == i18n.Tr("Logs copied"))
+                    }
+                    if sinty.ObjectText(hold, "mobile-kind") == "esim" {
+                        esimAfter(hold, operation, values)
+                    }
+                }
+            }
+            if sinty.ObjectText(hold, "mobile-kind") != "esim" {
+                mobileQueue(hold)
+            }
+            gobject.Unref(button)
+            gobject.Unref(hold)
+        })
+}
+
+fn mobileCommand(
+    state *void,
+    group sinty.PreferencesGroup,
+    title String,
+    subtitle String,
+    icon String,
+    target String,
+    method String,
+    args sinty.Variant,
+    message String
+) void {
+    const row = netAddRow(state, group, "", title, subtitle, icon)
+    const button = row.Row.Pointer()
+    const destination = text.Copy(target)
+    const operation = text.Copy(method)
+    const success = text.Copy(message)
+    const params = args.Copy()
+    row.OnActivated(fn() void capture(state, button, $destination, $operation,
+        $success, $params) {
+        mobileApply(state, button, destination, operation, params, success)
+    })
+}
+
+fn mobileOperators(state *void, items sinty.Variant) void {
+    const group = netGroup(state, "operators")
+    group.Clear()
+    group.Root.SetVisible(true)
+    const name = netDictionary(state, "gpp").LookupText("OperatorName", "")
+    var i = 0
+    while i < items.Len() {
+        const item = items.At(i)
+        i += 1
+        const code = item.LookupText("operator-code", "")
+        if code == "" continue
+        const status = netUint(item, "status")
+        var detail = ""
+        if status == 2 { detail = i18n.Tr("In use") }
+        if status == 3 { detail = i18n.Tr("Not allowed for this SIM") }
+        mobileCommand(state, group,
+            if status == 2 && name != "" { text.Copy(name) } else { text.Copy(
+                code) },
+            detail, "network-cellular-symbolic", "gpp", "Register",
+            sinty.VariantTuple1(sinty.VariantText(code)),
+                i18n.Tr("Network chosen"))
+    }
+    if group.RowCount() == 0 {
+        discard netAddRow(state, group, "", i18n.Tr("No network found"), "", "")
+    }
+}
+
+fn mobileSwitch(
+    state *void,
+    group sinty.PreferencesGroup,
+    method String,
+    title String,
+    subtitle String
+) void {
+    const toggle = netAddSwitch(state, group, method, title, subtitle, false)
+    const operation = text.Copy(method)
+    const button = toggle.Action.Row.Pointer()
+    netOnSwitch(toggle, fn(active bool) void capture(state, button,
+        $operation) {
+        if sinty.ObjectNumber(state, "sync", 0) != 0 return
+        const target = if operation == "Enable" ||
+            operation == "SetCurrentModes" { "modem" }
+        else { "network" }
+        const args = if operation == "SetCurrentModes" {
+            sinty.VariantTuple1(sinty.VariantTuple2(
+                    sinty.VariantUint32(if active { 8 } else { 14 }),
+                    sinty.VariantUint32(if active { 0 } else { 8 })))
+        } else { sinty.VariantTuple1(sinty.VariantBool(active)) }
+        mobileApply(state, button, target, operation, args, i18n.Tr("Saved"))
+    })
+}
+
+fn mobileUnlock(state *void, blocked bool) void {
+    const first = netEntry(state, if blocked { "puk" } else { "current" })
+    const second = netEntry(state, if blocked { "new-pin" } else { "next" })
+    if first.Text() == "" || second.Text() == "" {
+        mobileReport(state,
+            if blocked { i18n.Tr("Enter the PUK and a new PIN") }
+            else { i18n.Tr("Enter the current PIN and a new one") }, "")
+        return
+    }
+    const row = netRow(state, if blocked { "unblock" } else { "change" })
+    mobileApply(state, row.Row.Pointer(), "sim",
+        if blocked { "SendPuk" } else { "ChangePin" },
+        sinty.VariantTuple2(sinty.VariantText(first.Text()),
+            sinty.VariantText(second.Text())),
+        if blocked { i18n.Tr("SIM unblocked") } else { i18n.Tr(
+            "SIM PIN changed") })
+    first.SetText("")
+    second.SetText("")
+}
+
+fn mobileSlot(
+    state *void,
+    group sinty.PreferencesGroup,
+    esim bool,
+    title String
+) void {
+    mobileCommand(state, group, title, "", "media-flash-symbolic", "recovery",
+        "SelectSlot",
+        sinty.VariantTuple1(sinty.VariantUint32(if esim { 1 } else { 0 })),
+        if esim { i18n.Tr("Switching to the eSIM, modem restarting") }
+        else { i18n.Tr("Switching to the SIM card, modem restarting") })
+}
+
+// Builds cellular, carrier and SIM settings.
+fn NewMobilePage(holder SettingsView) SettingsPage {
+    const page = mobilePageBase(holder, i18n.Tr("Mobile Network"), "network")
+    const state = page.Root.Pointer()
+    const connection = netAddGroup(page, "connection", i18n.Tr("Connection"))
+    discard netAddRow(state, connection, "carrier", i18n.Tr("Carrier"), "",
+        "network-cellular-symbolic")
+    discard netAddRow(state, connection, "signal", i18n.Tr("Signal"), "", "")
+    discard netAddRow(state, connection, "calls",
+        i18n.Tr("Calls over 4G (VoLTE)"), "", "")
+    mobileSwitch(state, connection, "Enable", i18n.Tr("Mobile Network"),
+        i18n.Tr("Calls, messages and data"))
+    const lock = netAddGroup(page, "lock", i18n.Tr("SIM Lock"))
+    const pin = netAddEntry(state, lock, "pin", i18n.Tr("SIM PIN"), "", true)
+    pin.OnEntryActivated(fn() void capture(state) {
+        const field = netEntry(state, "pin")
+        if field.Text() == "" return
+        mobileApply(state, field.Row.Pointer(), "sim", "SendPin",
+            sinty.VariantTuple1(sinty.VariantText(field.Text())),
+                i18n.Tr("SIM unlocked"))
+        field.SetText("")
+    })
+    discard netAddEntry(state, lock, "puk", i18n.Tr("PUK from Your Carrier"),
+        "", true)
+    const newPin = netAddEntry(state, lock, "new-pin", i18n.Tr("New SIM PIN"),
+        "", true)
+    newPin.OnEntryActivated(fn() void capture(state) { mobileUnlock(state,
+        true) })
+    const unblock = netAddRow(state, lock, "unblock", i18n.Tr("Unblock SIM"),
+        i18n.Tr("Too many wrong PUKs disable the SIM permanently"),
+            "dialog-password-symbolic")
+    unblock.OnActivated(fn() void capture(state) { mobileUnlock(state, true) })
+    discard netAddEntry(state, lock, "current", i18n.Tr("Current SIM PIN"), "",
+        true)
+    const nextPin = netAddEntry(state, lock, "next", i18n.Tr("New SIM PIN"), "",
+        true)
+    nextPin.OnEntryActivated(fn() void capture(state) { mobileUnlock(state,
+        false) })
+    const change = netAddRow(state, lock, "change", i18n.Tr("Change SIM PIN"),
+        i18n.Tr("Too many wrong PINs block the SIM"),
+            "dialog-password-symbolic")
+    change.OnActivated(fn() void capture(state) { mobileUnlock(state, false) })
+    const sims = netAddGroup(page, "sims", i18n.Tr("SIMs"))
+    discard netLink(holder.Handle(), state, sims, "network-esim",
+        i18n.Tr("eSIM"), "media-flash-symbolic")
+    mobileSlot(state, sims, true, i18n.Tr("Use the eSIM"))
+    mobileSlot(state, sims, false, i18n.Tr("Use the SIM Card"))
+    const choice = netAddGroup(page, "choice", i18n.Tr("Carrier Selection"))
+    mobileCommand(state, choice, i18n.Tr("Choose Automatically"), "",
+        "emblem-ok-symbolic",
+        "gpp", "Register", sinty.VariantTuple1(sinty.VariantText("")),
+            i18n.Tr("The modem chooses the network"))
+    mobileCommand(state, choice, i18n.Tr("Search Networks"),
+        i18n.Tr("Up to three minutes"),
+        "system-search-symbolic", "gpp", "Scan", sinty.VariantTuple0(),
+            i18n.Tr("Search finished"))
+    const operators = netAddGroup(page, "operators", i18n.Tr("Networks Found"))
+    operators.Root.SetVisible(false)
+    const data = netAddGroup(page, "data", i18n.Tr("Mobile Data"))
+    mobileSwitch(state, data, "SetData", i18n.Tr("Mobile Data"), "")
+    mobileSwitch(state, data, "SetRoaming", i18n.Tr("Data Roaming"),
+        i18n.Tr("Your carrier may charge for data abroad"))
+    mobileSwitch(state, data, "SetCurrentModes", i18n.Tr("4G Only"),
+        i18n.Tr("No signal without 4G coverage"))
+    discard netAddRow(state, data, "usage", i18n.Tr("Used This Month"), "", "")
+    const apn = netAddEntry(state, data, "apn", i18n.Tr("Access Point Name"),
+        "", false)
+    apn.Entry.SetPlaceholderText(i18n.Tr("Automatic"))
+    apn.OnEntryActivated(fn() void capture(state) {
+        const field = netEntry(state, "apn")
+        mobileApply(state, field.Row.Pointer(), "network", "SetAPN",
+            sinty.VariantTuple1(sinty.VariantText(texts.Trim(field.Text()))),
+                i18n.Tr("Access point saved"))
+    })
+    const device = netAddGroup(page, "device", i18n.Tr("Identifiers and Help"))
+    mobileCommand(state, device, i18n.Tr("IMEI"), i18n.Tr("Tap to show"),
+        "phone-symbolic",
+        "network", "GetIMEI", sinty.VariantTuple0(), i18n.Tr("IMEI shown"))
+    discard netLink(holder.Handle(), state, device, "dev-modem",
+        i18n.Tr("Modem Recovery"), "view-refresh-symbolic")
+    mobileFollow(state, "mobile")
+    page
 }

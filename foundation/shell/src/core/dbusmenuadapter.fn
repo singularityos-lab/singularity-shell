@@ -1,5 +1,7 @@
 package shell
 
+import sinty.wayland as compositor
+
 import sinty
 import sit
 import sit.gio as gio
@@ -11,43 +13,29 @@ import texts
 
 fn dbusMenuInterface() String { "com.canonical.dbusmenu" }
 
-extern c fn focusedXwaylandWindow() u32 as singularity_xwayland_active_window
-
-extern c fn newMenuItemAction(name *const u8, parameter *void) *void
-as g_simple_action_new
-
-extern c fn remoteGtkActions(
-    connection *void, name *const u8, path *const u8
-) *void as g_dbus_action_group_get
-
-extern c fn remoteGtkMenu(
-    connection *void, name *const u8, path *const u8
-) *void as g_dbus_menu_model_get
-
 fn gtkRemoteMenubar(
-    bar sit.PopoverMenuBar, bus sinty.Bus, name String,
-    path String, $empty fn() void
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    name String,
+    path String,
+    $empty fn() void
 ) void {
-    const destination = glib.NewCText(name)
-    const object = glib.NewCText(path)
-    var pointer = pointerNull()
-    // SAFETY: the live session connection returns an owned menu model.
-    unsafe { pointer = remoteGtkMenu(bus.Pointer(), destination.Pointer(),
-            object.Pointer()) }
-    if isNull(pointer) {
-        empty()
-        return
+    const model = match sinty.RemoteMenu(bus, name, path) {
+        Some(foundValue): $foundValue
+        None: {
+            empty()
+            return
+        }
     }
-    const model = gio.MenuModelFrom(pointer, true)
     const pageView = sit.PopoverMenuBarFrom(bar.Pointer(), false)
     const expected = menuRequestIdentity(bar)
+    globalMenuWatchModel(bar, model)
     discard gtkNativeMenuLength(model)
     discard glib.TimeoutAddFull(0, 100,
         fn() bool capture($model, $pageView, $expected, $empty) {
             if menuRequestIdentity(pageView) != expected return false
             if gtkNativeMenuLength(model) > 0 {
-                pageView.SetMenuModel(model)
-                pageView.SetVisible(true)
+                globalMenuPromote(pageView, model)
             } else {
                 empty()
             }
@@ -57,8 +45,7 @@ fn gtkRemoteMenubar(
 }
 
 fn gtkNativeMenuLength(model gio.MenuModel) i32 {
-    // SAFETY: the wrapper holds the live remote GMenuModel.
-    unsafe { return gtkNativeMenuItemCount(model.Pointer()) }
+    sinty.MenuCount(model)
 }
 
 fn menuRequestIdentity(bar sit.PopoverMenuBar) String {
@@ -90,21 +77,16 @@ fn dbusMenuClick(bus sinty.Bus, owner String, path String, id i32) void {
     )
 }
 
-fn newDesktopMenuAction(name String) gio.SimpleAction {
-    const native = glib.NewCText(name)
-    // SAFETY: the name is copied into the owned parameterless action.
-    unsafe {
-        const actionName = newMenuItemAction(native.Pointer(), null<*void>())
-        return gio.SimpleActionFrom(actionName, true)
-    }
-}
 
 fn dbusMenuItemAction(
-    bus sinty.Bus, address AppMenuAddress, group gio.SimpleActionGroup,
-    id i32, enabled bool
+    bus sinty.Bus,
+    address AppMenuAddress,
+    group gio.SimpleActionGroup,
+    id i32,
+    enabled bool
 ) String {
     const name = "item" + format.I32(id)
-    const actionName = newDesktopMenuAction(name)
+    const actionName = sinty.MenuAction(name)
     const owner = text.Copy(address.Sender)
     const path = text.Copy(address.Path)
     actionName.SetEnabled(enabled)
@@ -119,10 +101,14 @@ fn dbusMenuItemAction(
 }
 
 fn dbusMenuPrime(
-    bar sit.PopoverMenuBar, bus sinty.Bus, address AppMenuAddress, id i32
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    address AppMenuAddress,
+    id i32
 ) void {
     const label = format.I32(id)
-    var primed = texts.Split(sinty.ObjectText(bar.Pointer(), "dbus-menu-primed"),
+    var primed = texts.Split(sinty.ObjectText(bar.Pointer(),
+            "dbus-menu-primed"),
         32).Without("")
     if primed.Contains(label) || primed.Len() >= 128 return
     primed.Append($label)
@@ -153,13 +139,48 @@ fn dbusMenuPrime(
     )
 }
 
+fn appendDbusMenuChild(
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    address AppMenuAddress,
+    group gio.SimpleActionGroup,
+    menu gio.Menu,
+    section gio.Menu,
+    child sinty.Variant,
+    depth i32
+) void {
+    const options = child.At(1)
+    const label = options.LookupText("label", "")
+    if label == "" return
+    const id = child.At(0).Int32()
+    if depth == 0 || child.At(2).Len() != 0 ||
+        options.LookupText("children-display", "") == "submenu" {
+        dbusMenuPrime(bar, bus, address, id)
+        const submenu = dbusMenuChildren(bar, bus, address, group, child,
+            depth + 1)
+        if depth == 0 {
+            menu.AppendSubmenu(label, submenu)
+        } else {
+            section.AppendSubmenu(label, submenu)
+        }
+        return
+    }
+    if id < 0 return
+    const name = dbusMenuItemAction(bus, address, group, id,
+        options.LookupBool("enabled", true))
+    section.Append(label, name)
+}
+
 fn dbusMenuChildren(
-    bar sit.PopoverMenuBar, bus sinty.Bus, address AppMenuAddress,
-    group gio.SimpleActionGroup, node sinty.Variant, depth i32
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    address AppMenuAddress,
+    group gio.SimpleActionGroup,
+    node sinty.Variant,
+    depth i32
 ) gio.Menu {
     const menu = gio.NewMenu()
-    if depth >= 12 return menu
-    if !node.Is("(ia{sv}av)") return menu
+    if depth >= 12 || !node.Is("(ia{sv}av)") return menu
     const children = node.At(2)
     var section = gio.NewMenu()
     var sectioned = false
@@ -178,26 +199,18 @@ fn dbusMenuChildren(
             }
             continue
         }
-        const label = options.LookupText("label", "")
-        if label == "" continue
-        const id = child.At(0).Int32()
-        if depth == 0 || child.At(2).Len() != 0 ||
-            options.LookupText("children-display", "") == "submenu" {
-            dbusMenuPrime(bar, bus, address, id)
-            const submenu = dbusMenuChildren(bar, bus, address, group, child,
-                depth + 1)
-            if depth == 0 {
-                menu.AppendSubmenu(label, submenu)
-            } else {
-                section.AppendSubmenu(label, submenu)
-            }
-            continue
-        }
-        if id < 0 continue
-        const name = dbusMenuItemAction(bus, address, group, id,
-            options.LookupBool("enabled", true))
-        section.Append(label, name)
+        appendDbusMenuChild(bar, bus, address, group, menu, section,
+            child, depth)
     }
+    return finishDbusMenu($menu, $section, sectioned, depth)
+}
+
+fn finishDbusMenu(
+    $menu gio.Menu,
+    $section gio.Menu,
+    sectioned bool,
+    depth i32
+) gio.Menu {
     if sectioned && gtkMenuItemCount(section) > 0 {
         menu.AppendSection("", section)
     }
@@ -206,7 +219,9 @@ fn dbusMenuChildren(
 }
 
 fn refreshDbusMenu(
-    bar sit.PopoverMenuBar, bus sinty.Bus, address AppMenuAddress
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    address AppMenuAddress
 ) void {
     const expected = menuRequestIdentity(bar)
     const retained = sit.PopoverMenuBarFrom(bar.Pointer(), false)
@@ -223,44 +238,49 @@ fn refreshDbusMenu(
                 Some(layout): {
                     if !layout.Is("(u(ia{sv}av))") return
                     const group = gio.NewSimpleActionGroup()
-                    const menu = dbusMenuChildren(retained, bus, AppMenuAddress {
+                    const menu = dbusMenuChildren(retained, bus,
+                        AppMenuAddress {
                         Sender = text.Copy(owner) Path = text.Copy(path)
                     }, group, layout.At(1), 0)
-                    retained.InsertActionGroup("dbusmenu", group)
-                    retained.SetMenuModel(menu)
-                    retained.SetVisible(gtkMenuItemCount(menu) > 0)
+                    if sinty.ObjectText(retained.Pointer(),
+                        "menu-provider") == "gtk" {
+                        return
+                    }
+                    globalMenuGroup(retained, "dbusmenu", group)
+                    globalMenuMerge(retained, menu)
                 }
-                None: { retained.SetVisible(false) }
+                None: {}
             }
         }
     )
 }
 
 fn gtkGlobalActionGroup(
-    bar sit.PopoverMenuBar, bus sinty.Bus, name String,
-    path String, prefix String
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    name String,
+    path String,
+    prefix String
 ) void {
     if !validGtkBusName(name) || !validGtkObjectPath(path) return
-    const value = glib.NewCText(name)
-    const object = glib.NewCText(path)
-    // SAFETY: this live connection and path supply an owned remote group.
-    unsafe {
-        const pointer = remoteGtkActions(bus.Pointer(), value.Pointer(),
-            object.Pointer())
-        const group = gio.ActionGroupFrom(pointer, true)
-        bar.InsertActionGroup(prefix, group)
+    const group = match sinty.RemoteActionGroup(bus, name, path) {
+        Some(itemValue): $itemValue
+        None: { return }
     }
+    globalMenuGroup(bar, prefix, group)
 }
 
 fn showGtkGlobalMenu(
-    bar sit.PopoverMenuBar, bus sinty.Bus, name String
+    bar sit.PopoverMenuBar,
+    bus sinty.Bus,
+    name String
 ) void {
     const expected = menuRequestIdentity(bar)
     const retained = sit.PopoverMenuBarFrom(bar.Pointer(), false)
     const owner = text.Copy(name)
     const app = AppAccelsObjectPath(name)
     if !validGtkBusName(name) || !validGtkObjectPath(app) {
-        showAccessibleGlobalMenu(bar, name)
+        globalMenuAlternative(bar, bus, name)
         return
     }
     gtkGlobalActionGroup(bar, bus, name, app, "app")
@@ -276,23 +296,28 @@ fn showGtkGlobalMenu(
             if effective != "" { sender = effective }
             const destination = text.Copy(owner)
             const fallback = sit.PopoverMenuBarFrom(target.Pointer(), false)
-            gtkRemoteMenubar(retained, bus, sender, application + "/menus/menubar",
-                fn() void capture($fallback, $focus, $destination) {
-                    const pageView = sit.PopoverMenuBarFrom(fallback.Pointer(), false)
+            gtkRemoteMenubar(retained, bus, sender,
+                application + "/menus/menubar",
+                fn() void capture(bus, $fallback, $focus, $destination) {
+                    const pageView = sit.PopoverMenuBarFrom(fallback.Pointer(),
+                        false)
                     const observed = text.Copy(focus)
                     const application = text.Copy(destination)
                     BuildGtkActionMenu(destination,
                         fn(menu Option<gio.Menu>) void
-                        capture($pageView, $observed, $application) {
+                        capture(bus, $pageView, $observed, $application) {
                             if menuRequestIdentity(pageView) != observed return
+                            if sinty.ObjectText(pageView.Pointer(),
+                                "menu-provider") == "gtk" {
+                                return
+                            }
                             match menu {
                                 Some(model): {
-                                    pageView.SetMenuModel(model)
-                                    pageView.SetVisible(true)
+                                    globalMenuPromote(pageView, model)
                                 }
                                 None: {
-                                    pageView.SetVisible(false)
-                                    showAccessibleGlobalMenu(pageView, application)
+                                    globalMenuAlternative(pageView, bus,
+                                        application)
                                 }
                             }
                         }
@@ -304,13 +329,12 @@ fn showGtkGlobalMenu(
 }
 
 fn findGlobalMenu(
-    registrar Option<AppMenuRegistrar>, id String
+    registrar Option<AppMenuRegistrar>,
+    id String
 ) Option<AppMenuAddress> {
     match registrar {
         Some(known): {
-            var window u32 = 0
-            // SAFETY: XWayland is queried only on the desktop thread.
-            unsafe { window = focusedXwaylandWindow() }
+            const window = compositor.ActiveXwaylandWindow()
             if window != 0 {
                 match known.WindowMenu(window) {
                     Some(address): { return .Some(address) }
@@ -326,35 +350,49 @@ fn findGlobalMenu(
     }
 }
 
+// Tracks the active application's exported menu.
 struct GlobalMenu {
     bar sit.PopoverMenuBar
     bus Option<sinty.Bus>
     subscription u32
+    gtkSubscription u32
     lastFocus String
     revision u64
 
+    // Updates the menu for the focused window.
     fn Update(
-        &self, windows AppWindows, registrar Option<AppMenuRegistrar>
+        &self,
+        windows AppWindows,
+        registrar Option<AppMenuRegistrar>,
+        catalog DesktopAppCatalog
     ) void {
         const current = windows.Focused()
-        if self.lastFocus == current return
-        self.lastFocus = text.Copy(current)
-        self.bar.SetVisible(false)
-        self.bar.SetMenuModel(gio.NewMenu())
+        const id = windows.AppId(current)
+        const identity = current + ":" + id
+        if self.lastFocus == identity return
+        self.lastFocus = text.Copy(identity)
         self.revision += 1
-        sinty.SetObjectText(self.bar.Pointer(), "active-menu-window",
-            current + ":" + format.U64(self.revision))
-        sinty.SetObjectText(self.bar.Pointer(), "dbus-menu-primed", "")
+        self.Stop()
+        const pointer = self.bar.Pointer()
+        sinty.SetObjectText(pointer, "active-menu-window",
+            identity + ":" + format.U64(self.revision))
+        sinty.SetObjectText(pointer, "dbus-menu-primed", "")
+        sinty.SetObjectText(pointer, "menu-provider", "")
+        sinty.SetObjectText(pointer, "menu-sender", "")
+        if current == "" || id == "" {
+            globalMenuDesktop(self.bar)
+            return
+        }
+        const name = globalMenuFallback(self.bar, windows, catalog, current, id)
         match self.bus {
             Some(bus): {
-                bus.Unsubscribe(self.subscription)
-                self.subscription = 0
-                if current == "" return
-                const id = windows.AppId(current)
                 match findGlobalMenu(registrar, id) {
                     Some(address): { self.listen(bus, address) }
-                    None: { showGtkGlobalMenu(self.bar, bus, id) }
+                    None: {}
                 }
+                self.gtkSubscription = globalMenuWatchWindow(self.bar, bus,
+                    name)
+                showGtkGlobalMenu(self.bar, bus, name)
             }
             None: {}
         }
@@ -364,11 +402,12 @@ struct GlobalMenu {
     fn Reload(
         &self,
         windows AppWindows,
-        registrar Option<AppMenuRegistrar>
+        registrar Option<AppMenuRegistrar>,
+        catalog DesktopAppCatalog
     ) void {
         if windows.Focused() == "" return
         self.lastFocus = ""
-        self.Update(windows, registrar)
+        self.Update(windows, registrar, catalog)
     }
 
     fn listen(&self, bus sinty.Bus, address AppMenuAddress) void {
@@ -384,27 +423,40 @@ struct GlobalMenu {
                 discard from
                 discard parameters
                 if menuRequestIdentity(target) != expected return
+                if sinty.ObjectText(target.Pointer(),
+                    "menu-provider") != "dbusmenu" {
+                    return
+                }
                 refreshDbusMenu(target, bus, AppMenuAddress {
                     Sender = text.Copy(owner) Path = text.Copy(object)
                 })
             }
         )
-        refreshDbusMenu(self.bar, bus, address)
+        sinty.SetObjectText(self.bar.Pointer(), "menu-sender", address.Sender)
+        sinty.SetObjectText(self.bar.Pointer(), "menu-path", address.Path)
     }
 
+    // Releases the current menu and its bus subscriptions.
     fn Stop(&self) void {
         sinty.SetObjectText(self.bar.Pointer(), "active-menu-window", "")
+        globalMenuRelease(self.bar)
         match self.bus {
-            Some(bus): { bus.Unsubscribe(self.subscription) }
+            Some(bus): {
+                bus.Unsubscribe(self.subscription)
+                bus.Unsubscribe(self.gtkSubscription)
+            }
             None: {}
         }
         self.subscription = 0
+        self.gtkSubscription = 0
     }
 }
 
+// Creates a global menu for a panel.
 fn NewGlobalMenu(bar sit.PopoverMenuBar) GlobalMenu {
     GlobalMenu {
         bar = sit.PopoverMenuBarFrom(bar.Pointer(), false)
-        bus = sinty.SessionBus() subscription = 0 lastFocus = "" revision = 0
+        bus = sinty.SessionBus() subscription = 0 gtkSubscription = 0
+        lastFocus = "" revision = 0
     }
 }

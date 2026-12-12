@@ -1,0 +1,154 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit.gio as gio
+import std.collections
+import std.text
+import texts
+
+fn formHouseChange(method String, args sinty.Variant) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const remote = services.HomeHubRemote()
+    bus.Call(remote.Name, remote.Path, remote.Interface, method, args, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            if problem != "" {
+                const state = gio.NewCancellable()
+                formNotice(state.Pointer(), "house-error", i18n.Tr("Home"),
+                    problem,
+                    "", texts.NewList())
+            }
+        })
+}
+
+fn formSetDevice(id String, property String, value sinty.Variant) void {
+    if id == "" return
+    var attrs = sinty.NewVariantBuilder("a{sv}")
+    attrs.AddEntry(property, value)
+    formHouseChange("SetDevice", sinty.VariantTuple2(sinty.VariantText(id),
+        attrs.End()))
+}
+
+fn formUnlock(id String) void {
+    if shellPromptLocked() return
+    formSetDevice(id, "on", sinty.VariantBool(false))
+}
+
+fn formDoor(state *void, camera String, image String) void {
+    var name = ""
+    var snapshot = ""
+    var doorName = ""
+    sinty.SetObjectText(state, "door", "")
+    match sinty.ObjectVariant(state, "house") {
+        Some(reply): {
+            var room = ""
+            const rows = reply.At(1)
+            var index = 0
+            while index < rows.Len() {
+                const row = rows.At(index)
+                index += 1
+                if camera == "" || row.At(0).Text() != camera continue
+                name = row.At(1).Text()
+                room = row.At(2).Text()
+                snapshot = services.TextOf(row.At(4), "snapshot", "")
+                break
+            }
+            var house = services.HomeStateOf(reply)
+            var devices = collections.NewQueue<services.HomeDevice>()
+            while true {
+                match house.Devices.Dequeue() {
+                    Some(device): devices.Enqueue($device)
+                    None: { break }
+                }
+            }
+            match services.DoorFor($devices, room) {
+                Some(door): {
+                    sinty.SetObjectText(state, "door", door.Id)
+                    doorName = text.Copy(door.Name)
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const path = if image != "" { text.Copy(image) } else { snapshot }
+    const displays = sinty.ObjectPointer(state, "displays")
+    if !isNull(displays) {
+        sinty.SetObjectText(state, "camera-name", name)
+        sinty.SetObjectText(state, "image", path)
+        smartSend(state, "bell")
+        return
+    }
+    var actions = texts.NewList()
+    if doorName != "" {
+        actions.Append("unlock")
+        actions.Append(texts.Replace(i18n.Tr("Unlock %s"), "%s", doorName))
+    }
+    formNotice(state, "bell", i18n.Tr("Someone is at the door"), name, path,
+        actions)
+}
+
+fn formReadHouse(state *void, ring bool, camera String, image String) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const remote = services.HomeHubRemote()
+    const hold = gio.CancellableFrom(state, false)
+    const source = text.Copy(camera)
+    const path = text.Copy(image)
+    bus.Call(remote.Name, remote.Path, remote.Interface, "GetState",
+        sinty.VariantTuple0(), 10000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($hold,
+            ring, $source, $path) {
+            discard problem
+            const owner = hold.Pointer()
+            if sinty.ObjectHas(owner, "stopped") return
+            match reply {
+                Some(value): {
+                    if value.Is("(a(ss)a(ssssa{sv})a(sss))") {
+                        sinty.SetObjectVariant(owner, "house", value)
+                        const displays = sinty.ObjectPointer(owner, "displays")
+                        if !isNull(displays) { smartSend(owner, "fill") }
+                    }
+                }
+                None: sinty.ForgetObjectData(owner, "house")
+            }
+            if ring { formDoor(owner, source, path) }
+        })
+}
+
+fn formWatchHouse(state *void) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const remote = services.HomeHubRemote()
+    const changed = services.WatchSignal(bus, remote, "Changed",
+        fn(args sinty.Variant) void capture(state) {
+            discard args
+            if !isNull(sinty.ObjectPointer(state, "displays")) {
+                formReadHouse(state, false, "", "")
+            }
+        })
+    const ring = services.WatchSignal(bus, remote, "Doorbell",
+        fn(args sinty.Variant) void capture(state) {
+            if args.Is("(ss)") {
+                formReadHouse(state, true, args.At(0).Text(), args.At(1).Text())
+            }
+        })
+    sinty.OnObjectEvent(state, "stop", fn() void capture(changed, ring) {
+        match sinty.SystemBus() {
+            Some(current): {
+                current.Unsubscribe(changed)
+                current.Unsubscribe(ring)
+            }
+            None: {}
+        }
+    })
+}

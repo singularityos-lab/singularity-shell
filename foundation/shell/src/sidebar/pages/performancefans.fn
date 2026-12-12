@@ -1,0 +1,309 @@
+package shell
+
+import reals
+import sinty
+import sinty.i18n
+import sinty.numeric
+import sinty.services
+import sinty.system
+import sit
+import sit.gio
+import sit.glib
+import std.collections
+import std.format
+import texts
+
+fn perfFanKey(fan system.FanReading) String {
+    glib.PathGetBasename(fan.HwmonPath) + ":" + format.I32(fan.PwmChannel)
+}
+
+fn perfFanMode(fan system.FanReading, active String) String {
+    if active == "software" {
+        return i18n.Tr("Custom curve, from the fan control service")
+    }
+    if active == "hardware" {
+        return i18n.Tr("Custom curve, applied by the fan chip")
+    }
+    match fan.Mode() {
+        Automatic: i18n.Tr("Auto (firmware)")
+        Manual: i18n.Tr("Manual")
+        FullSpeed: i18n.Tr("Full speed")
+        Unknown: i18n.Tr("Speed control not reported")
+    }
+}
+
+fn perfDrawHistory(
+    state *void,
+    canvas sinty.Canvas,
+    width i32,
+    height i32
+) void {
+    const count = perfNumber(state, "samples")
+    if count < 2 return
+    const scale = sinty.ObjectNumber(state, "rpm-scale", 1000.0)
+    const w = f64.From(width)
+    const h = f64.From(height)
+    for kind in ["rpm", "heat"] {
+        const color = fanHistoryColor(sit.WidgetFrom(state, false),
+            kind == "heat")
+        canvas.SetColor(color.Red, color.Green, color.Blue, 1.0)
+        canvas.SetLineWidth(2.0)
+        const visible = numeric.MinInt(count, fanHistorySize())
+        var i = count - visible
+        var start = true
+        while i < count {
+            const key = kind + format.I32(i % fanHistorySize())
+            var value = sinty.ObjectNumber(state, key, 0.0)
+            if kind == "rpm" { value /= scale }
+            const x = w * (1.0 - f64.From(count - i - 1) / f64.From(
+                visible - 1))
+            const y = h * (1.0 - value)
+            if start { canvas.MoveTo(x, y) } else { canvas.LineTo(x, y) }
+            start = false
+            i += 1
+        }
+        canvas.RoundJoins()
+        if kind == "rpm" {
+            canvas.StrokePreserve()
+            canvas.LineTo(w, h)
+            canvas.LineTo(0.0, h)
+            canvas.ClosePath()
+            canvas.SetColor(color.Red, color.Green, color.Blue, 0.18)
+            canvas.Fill()
+        } else {
+            canvas.Stroke()
+        }
+    }
+}
+
+fn perfHistory(state *void, group sinty.PreferencesGroup) void {
+    const previous = sinty.ObjectPointer(state, "fan-history-row")
+    if isNull(previous) {
+        const graph = NewFanHistoryGraph()
+        const row = sinty.NewPreferencesRow()
+        row.Row.SetActivatable(false)
+        row.Row.SetChild(graph.Root)
+        sinty.SetObjectReference(state, "fan-history-row", row.Row.Pointer())
+        sinty.SetObjectPointer(state, "fan-history", graph.Root.Pointer())
+        group.AddRow(row.Row)
+    } else {
+        group.AddRow(sit.ListBoxRowFrom(previous, false))
+    }
+    perfValue(state, group, "profile", i18n.Tr("Fan Behavior"))
+}
+
+fn perfHistoryPush(state *void, rpm i32, temperature i32, heat f64) void {
+    fanHistoryFrom(sinty.ObjectPointer(state, "fan-history")).Push(rpm,
+        temperature, heat)
+    var i = 0
+    while i < perfNumber(state, "editor-count") {
+        const editor = sinty.ObjectPointer(state, "editor-" + format.I32(i))
+        sinty.SetObjectNumber(editor, "live", f64.From(temperature))
+        sit.WidgetFrom(editor, false).QueueDraw()
+        i += 1
+    }
+}
+
+fn perfFanRefresh(state *void) void {
+    var monitor = system.NewSensorMonitor()
+    monitor.GpuSampling = false
+    monitor.Refresh()
+    var fans = monitor.FanChannels()
+    const count = fans.Len()
+    var layout = ""
+    var keys = texts.NewList()
+    var rows = collections.NewQueue<system.FanReading>()
+    while fans.Len() > 0 {
+        const fan = match fans.Dequeue() { Some(found): found None: { break } }
+        layout += fan.HwmonPath + ":" + format.I32(fan.Channel) + ";"
+        const key = perfFanKey(fan)
+        if fan.PwmChannel > 0 && !keys.Contains(key) { keys.Append(key + "") }
+        rows.Enqueue($fan)
+    }
+    const group = displayGroup(state, "fans")
+    const changed = sinty.ObjectText(state, "layout") != layout
+    if changed {
+        sinty.ForgetObjectData(state, "fan-history")
+        sinty.ForgetObjectData(state, "fan-history-row")
+    }
+    const rebuild = !sinty.ObjectHas(state, "layout") || changed ||
+        sinty.ObjectHas(state, "refresh-controls")
+    if rebuild {
+        sinty.ForgetObjectData(state, "refresh-controls")
+        group.Clear()
+        sinty.SetObjectText(state, "layout", layout)
+        sinty.SetObjectNumber(state, "editor-count", 0.0)
+        if count == 0 {
+            const empty = sinty.NewActionRow(i18n.Tr("No fans reported"),
+                i18n.Tr("The firmware exposes no fans"))
+            empty.Row.SetActivatable(false)
+            group.AddRow(empty.Row)
+        }
+    }
+    if count == 0 return
+    const rpm = perfFanRows(state, group, count, rebuild, &rows, $keys)
+    var readings = monitor.Readings()
+    perfTemperatures(state, rpm, &readings)
+}
+
+fn perfFanRows(
+    state *void,
+    group sinty.PreferencesGroup,
+    count i32,
+    rebuild bool,
+    &rows collections.Queue<system.FanReading>,
+    $channels texts.List
+) i32 {
+    var keys = $channels
+    var rpm = 0
+    var firmware = false
+    var index = 0
+    var controls = collections.NewQueue<system.FanReading>()
+    while rows.Len() > 0 {
+        const fan = match rows.Dequeue() { Some(found): found None: { break } }
+        const key = perfFanKey(fan)
+        const channel = sinty.ObjectPointer(sinty.ObjectPointer(state,
+            "channels"), key)
+        var active = "firmware"
+        if !isNull(channel) { active = sinty.ObjectText(channel, "active") }
+        if active == "firmware" && fan.PwmEnable != 1 { firmware = true }
+        rpm = numeric.MaxInt(rpm, fan.Rpm)
+        index += 1
+        perfFanRow(state, group, count, rebuild, fan, active, index)
+        if rebuild && keys.Contains(key) {
+            keys = keys.Without(key)
+            controls.Enqueue($fan)
+        }
+    }
+    perfFanControls(state, group, rebuild, firmware, &controls)
+    rpm
+}
+
+fn perfFanRow(
+    state *void,
+    group sinty.PreferencesGroup,
+    count i32,
+    rebuild bool,
+    fan system.FanReading,
+    active String,
+    index i32
+) void {
+    const slot = format.I32(index)
+    if rebuild {
+        const title = if count == 1 { i18n.Tr("Fan") } else { i18n.Fill1(
+            i18n.Tr("Fan %d"), slot) }
+        const row = sinty.NewActionRow(title, "")
+        row.Row.SetActivatable(false)
+        row.Row.SetTooltipText(fan.Label)
+        const label = sit.NewLabel("")
+        label.AddCssClass("dim-label")
+        row.AddSuffix(label)
+        group.AddRow(row.Row)
+        sinty.SetObjectPointer(state, "fan-" + slot, row.Row.Pointer())
+        sinty.SetObjectPointer(state, "value-" + slot, label.Pointer())
+    }
+    displayAction(state, "fan-" + slot).SetSubtitle(perfFanMode(fan, active))
+    var detail = i18n.Fill1(i18n.Tr("%d RPM"), format.I32(fan.Rpm))
+    if fan.Pwm >= 0 {
+        detail += "   " + reals.Fixed(fan.PwmFraction() * 100.0, 0) + "%"
+    }
+    sit.LabelFrom(sinty.ObjectPointer(state, "value-" + slot),
+        false).SetText(detail)
+}
+
+fn perfFanControls(
+    state *void,
+    group sinty.PreferencesGroup,
+    rebuild bool,
+    firmware bool,
+    &controls collections.Queue<system.FanReading>
+) void {
+    if rebuild {
+        perfHistory(state, group)
+        const multiple = controls.Len() > 1
+        while controls.Len() > 0 {
+            const fan = match controls.Dequeue() { Some(
+                found): found None: { break } }
+            addPerfCurve(state, group, fan, multiple)
+        }
+    }
+    const profile = displayAction(state, "profile")
+    profile.Row.SetVisible(firmware &&
+        services.PowerProfilesManagerDefault().Available())
+    profile.SetSubtitle(i18n.Fill1(i18n.Tr("Follows the %s power profile"),
+            powerModeLabel(gio.NewSettings("dev.sinty.desktop"))))
+}
+
+fn perfTemperatures(
+    state *void,
+    rpm i32,
+    &readings collections.Queue<system.SensorReading>
+) void {
+    var temperature = -1
+    var heat = 0.0
+    var cpu = false
+    while readings.Len() > 0 {
+        const reading = match readings.Dequeue() { Some(
+            found): found None: { break } }
+        const processor = reading.Kind.Same(.Cpu)
+        if cpu && !processor continue
+        if (processor && !cpu) || reading.Millidegrees > temperature {
+            temperature = reading.Millidegrees
+            heat = reading.HeatFraction()
+            cpu = processor
+        }
+    }
+    perfHistoryPush(state, rpm, temperature, heat)
+}
+
+fn perfFanChannels(state *void) void {
+    if isNull(sinty.ObjectPointer(state, "system-bus")) return
+    const held = sit.BoxFrom(state, false)
+    services.ReadFanChannels(perfBus(state),
+        fn(
+            $reply Option<own collections.Queue<services.FanControlChannel>>
+        ) void capture($held) {
+            const owner = held.Pointer()
+            const store = gio.NewCancellable()
+            sinty.SetObjectReference(owner, "channels", store.Pointer())
+            match $reply {
+                Some(found): {
+                    var channels = $found
+                    sinty.SetObjectText(store.Pointer(), "available", "1")
+                    while channels.Len() > 0 {
+                        const channel = match channels.Dequeue() { Some(
+                            item): item None: { break } }
+                        perfStoreChannel(store.Pointer(), channel)
+                    }
+                }
+                None: {}
+            }
+            sinty.SetObjectText(owner, "refresh-controls", "1")
+            if held.GetMapped() { perfFanRefresh(owner) }
+        })
+}
+
+fn performanceFans(page SettingsPage) void {
+    const state = page.Root.Pointer()
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Speed and Temperature"))
+    page.AddGroup(group)
+    sinty.SetObjectPointer(state, "fans", group.Root.Pointer())
+    const store = gio.NewCancellable()
+    sinty.SetObjectReference(state, "channels", store.Pointer())
+    if perfAttachBus(state) {
+        const id = services.WatchFanChannels(perfBus(state),
+            fn() void capture(state) { perfFanChannels(state) })
+        discard page.Root.ConnectDestroy(fn() void capture(state,
+            id) { perfBus(state).Unsubscribe(id) })
+    }
+    discard page.Root.ConnectMap(fn() void capture(state) {
+        perfFanRefresh(state)
+        perfFanChannels(state)
+    })
+    const timer = glib.TimeoutAddSecondsFull(0, 2, fn() bool capture(state) {
+        if sit.WidgetFrom(state, false).GetMapped() { perfFanRefresh(state) }
+        true
+    })
+    discard page.Root.ConnectDestroy(fn() void capture(
+        timer) { discard glib.SourceRemove(timer) })
+}

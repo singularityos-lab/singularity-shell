@@ -1,0 +1,330 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.json
+import sinty.services
+import sinty.system
+import sit
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+fn devBroker(
+    method String,
+    params sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void
+) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { done(.None,
+            i18n.Tr("The security service is unavailable.")) return }
+    }
+    bus.Call(UshBrokerBusName(), UshBrokerObjectPath(), "dev.sinty.ush.Broker1",
+        method, params, -1, $done)
+    gobject.Unref(bus.Pointer())
+}
+
+fn devBrokerError(state *void, key String, problem String) void {
+    const label = devLabel(state, key)
+    label.SetText(services.StripRemoteError(problem))
+    label.SetVisible(problem != "")
+}
+
+fn devErrorLabel(page SettingsPage, key String) void {
+    const label = sit.NewLabel("")
+    label.SetWrap(true)
+    label.SetVisible(false)
+    label.AddCssClass("error")
+    label.SetMarginStart(16)
+    label.SetMarginEnd(16)
+    label.SetXalign(0.0)
+    page.AddWidget(label)
+    sinty.SetObjectPointer(page.Root.Pointer(), key, label.Pointer())
+}
+
+fn devSyncToggle(state *void, key String, active bool) void {
+    sinty.SetObjectText(state, "sync", "1")
+    sit.SwitchFrom(sinty.ObjectPointer(state, key), false).SetActive(active)
+    sinty.ForgetObjectData(state, "sync")
+}
+
+fn devSwitch(
+    state *void,
+    group sinty.PreferencesGroup,
+    key String,
+    title String,
+    detail String,
+    $changed fn(bool) void
+) void {
+    const row = NewSettingsSwitchRow(title, detail, false)
+    const pointer = row.Toggle.Pointer()
+    sinty.SetObjectPointer(state, key, pointer)
+    sinty.SetObjectPointer(state, key + "-row", row.Row.Row.Pointer())
+    group.AddRow(row.Row.Row)
+    discard gobject.ConnectNotice(pointer, "notify::active",
+        fn() void capture(state, pointer, $changed) {
+        if !sinty.ObjectHas(state, "sync") {
+            changed(sit.SwitchFrom(pointer, false).GetActive())
+        }
+    })
+}
+
+fn devDsh(state *void) void {
+    const held = sit.BoxFrom(state, false)
+    devBroker("DevShellStatus", sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held) {
+        discard problem
+        const result = match reply { Some(
+            found): found.Copy() None: { return } }
+        const root = held.Pointer()
+        const group = displayGroup(root, "dsh-group")
+        group.Clear()
+        group.Root.SetVisible(true)
+        const policy = result.At(0).Text()
+        if policy == "forbidden" {
+            discard coreRow(root, group, "forbidden",
+                i18n.Tr("Developer Shell"),
+                    i18n.Tr("Disabled by your device or organization policy"),
+                        "changes-prevent-symbolic")
+            return
+        }
+        devSwitch(root, group, "dsh", i18n.Tr("Developer Shell"),
+            "Run isolated developer containers (dsh) from the terminal",
+                fn(active bool) void capture(root) {
+                const retained = sit.BoxFrom(root, false)
+                displayWidget(root, "dsh-row").SetSensitive(false)
+                devBroker("SetDevShellEnabled",
+                    sinty.VariantTuple1(sinty.VariantBool(active)),
+                        fn(data Option<sinty.Variant>,
+                            error String) void capture($retained) {
+                        discard data
+                        if error != "" { warning(error) }
+                        devDsh(retained.Pointer())
+                    })
+            })
+        devSyncToggle(root, "dsh", result.At(1).Bool())
+        displayWidget(root, "dsh-row").SetSensitive(policy != "enabled")
+    })
+}
+
+fn devUnlockRequest(state *void, armed bool, pin String) void {
+    const held = sit.BoxFrom(state, false)
+    if armed { displayWidget(state, "allow").SetSensitive(false) }
+    else { displayWidget(state, "unlock-row").SetSensitive(false) }
+    devBroker("ArmBootloaderUnlock",
+        sinty.VariantTuple2(sinty.VariantBool(armed), sinty.VariantText(pin)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held,
+            armed) {
+            const root = held.Pointer()
+            var failure = problem + ""
+            var accepted = false
+            match reply {
+                Some(found): { accepted = found.At(0).Bool() failure = found.At(
+                    1).Text() }
+                None: {}
+            }
+            if failure == "" && !accepted {
+                failure = i18n.Tr("Request refused.")
+            }
+            if accepted {
+                discard gio.NewSettings("dev.sinty.desktop").SetBoolean(
+                    "bootloader-unlock-allowed", armed)
+            }
+            if armed {
+                displayWidget(root, "allow").SetSensitive(true)
+                coreEntry(root, "pin").SetText("")
+                if accepted {
+                    const owner = sinty.ObjectPointer(root, "owner")
+                    SettingsViewHandle(owner, false).NavigateTo("developer")
+                } else { devBrokerError(root, "boot-error",
+                    i18n.Fill1(i18n.Tr("Unlocking not allowed. %s"), failure)) }
+            } else {
+                displayWidget(root, "unlock-row").SetSensitive(true)
+                devSyncToggle(root, "unlock", !accepted)
+                devBrokerError(root, "boot-error",
+                    if accepted { "" } else { i18n.Fill1(i18n.Tr(
+                        "Couldn't revoke consent, unlocking is still " +
+                        "allowed. %s"), services.StripRemoteError(failure)) })
+            }
+        })
+}
+
+fn devConfirmUnlock(state *void) void {
+    if !displayWidget(state, "allow").GetSensitive() return
+    const code = coreEntry(state, "pin").Text()
+    if code == "" {
+        devBrokerError(state, "boot-error", i18n.Tr("Enter your PIN")) return
+    }
+    devBrokerError(state, "boot-error", "")
+    devUnlockRequest(state, true, code)
+}
+
+fn devUnlockPage(owner *void) SettingsPage {
+    const page = NewSettingsPage(i18n.Tr("Allow bootloader unlock"),
+        fn() void capture(owner) { SettingsViewHandle(owner,
+            false).NavigateTo("developer") })
+    const state = page.Root.Pointer()
+    sinty.SetObjectPointer(state, "owner", owner)
+    const group = sinty.NewDescribedPreferencesGroup(i18n.Tr("Confirm"),
+        i18n.Tr(
+            "Unlocking from recovery erases all data and disables verified " +
+            "boot. Enter your PIN to allow it."))
+    const pin = sinty.NewPasswordRow(i18n.Tr("PIN"), "")
+    group.AddRow(pin.Row)
+    page.AddGroup(group)
+    sinty.SetObjectPointer(state, "pin", pin.Row.Pointer())
+    devErrorLabel(page, "boot-error")
+    const button = storageButton(i18n.Tr("Allow"), false)
+    button.AddCssClass("destructive-action")
+    button.SetHalign(.Center)
+    button.SetMarginTop(8)
+    page.AddWidget(button)
+    sinty.SetObjectPointer(state, "allow", button.Pointer())
+    discard button.ConnectClicked(fn() void capture(state) { devConfirmUnlock(
+        state) })
+    pin.OnEntryActivated(fn() void capture(state) { devConfirmUnlock(state) })
+    discard page.Root.ConnectUnmap(fn() void capture(state) { coreEntry(state,
+        "pin").SetText("") })
+    page
+}
+
+fn devReadUnlock(state *void) void {
+    const held = sit.BoxFrom(state, false)
+    devBroker("BootloaderLockState", sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held) {
+        const root = held.Pointer()
+        const armed = match reply {
+            Some(data): data.At(1).Bool()
+            None: {
+                discard problem
+                devSyncToggle(root, "unlock", false)
+                devBrokerError(root, "boot-error",
+                    i18n.Tr(
+                        "The security service is unavailable, consent state " +
+                        "unknown."))
+                return
+            }
+        }
+        devSyncToggle(root, "unlock", armed)
+        discard gio.NewSettings("dev.sinty.desktop").SetBoolean(
+            "bootloader-unlock-allowed", armed)
+        devBrokerError(root, "boot-error", "")
+    })
+}
+
+fn devSixState(state *void, value String) void {
+    devSyncToggle(state, "six", value != "off")
+    var detail = i18n.Tr(
+        "Runs the new kernel on trial at the next restart. If it fails, the " +
+        "current kernel returns.")
+    if value == "ready" {
+        detail = i18n.Tr(
+            "The new kernel runs on trial at the next restart. If it fails, " +
+            "the current kernel returns.")
+    }
+    if value == "waiting" {
+        detail = i18n.Tr(
+            "Downloaded. Prepared after the latest system update starts " +
+            "successfully three times.")
+    }
+    if text.StartsWith(value, "downloading:") {
+        detail = i18n.Fill1(i18n.Tr("Downloading the new kernel, %s%%"),
+            texts.Cut(value, ":").After)
+        sinty.SetObjectText(state, "poll-six", "1")
+    } else { sinty.ForgetObjectData(state, "poll-six") }
+    displayAction(state, "six-row").SetSubtitle(detail)
+}
+
+fn devReadSix(state *void) void {
+    const held = sit.BoxFrom(state, false)
+    devBroker("SixStatus", sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held) {
+        discard problem
+        const root = held.Pointer()
+        const row = displayWidget(root, "six-row")
+        const result = match reply { Some(
+            found): found.Copy() None: { row.SetVisible(false) return } }
+        const value = result.At(1).Text()
+        row.SetVisible(result.At(0).Bool() && (value != "off" ||
+            sinty.ObjectHas(root, "canary")))
+        devSixState(root, value)
+    })
+}
+
+fn devSetSix(state *void, active bool) void {
+    displayWidget(state, "six-row").SetSensitive(false)
+    const held = sit.BoxFrom(state, false)
+    devBroker("SetSixEnabled", sinty.VariantTuple1(sinty.VariantBool(active)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held) {
+        const root = held.Pointer()
+        displayWidget(root, "six-row").SetSensitive(true)
+        match reply {
+            Some(found): {
+                devSixState(root, found.At(1).Text())
+                devBrokerError(root, "boot-error",
+                    if found.At(0).Bool() { "" } else { found.At(2).Text() })
+            }
+            None: { devBrokerError(root, "boot-error",
+                problem) devReadSix(root) }
+        }
+    })
+}
+
+fn devBrokerSetup(page SettingsPage, owner *void) void {
+    const state = page.Root.Pointer()
+    const shell = coreGroup(page, "dsh-group", i18n.Tr("Developer Shell"), "")
+    shell.Root.SetVisible(false)
+    devDsh(state)
+    if !system.IsSintyOs() return
+    const boot = sinty.NewPreferencesGroup(i18n.Tr("Bootloader"))
+    devSwitch(state, boot, "unlock", i18n.Tr("Allow bootloader unlock"),
+        i18n.Tr(
+            "Recovery can unlock the bootloader. Unlocking erases all data " +
+            "and disables verified boot."),
+            fn(active bool) void capture(state, owner) {
+        if active {
+            devSyncToggle(state, "unlock", false)
+            devBrokerError(state, "boot-error", "")
+            SettingsViewHandle(owner, false).OpenSubpage(devUnlockPage(owner),
+                "bootloader-unlock")
+        } else { devUnlockRequest(state, false, "") }
+    })
+    devSwitch(state, boot, "six", i18n.Tr("Experimental SIX kernel"), "",
+        fn(active bool) void capture(state) { devSetSix(state, active) })
+    displayWidget(state, "six-row").SetVisible(false)
+    page.AddGroup(boot)
+    devErrorLabel(page, "boot-error")
+    devSdbPage(page)
+    discard page.Root.ConnectMap(fn() void capture(state) {
+        devReadUnlock(state)
+        const held = sit.BoxFrom(state, false)
+        services.UpdatedRequest("GET", "/channel", 5, fn(reply Result<String,
+            String>) void capture($held) {
+                const root = held.Pointer()
+                sinty.ForgetObjectData(root, "canary")
+                match reply {
+                    Ok(data): {
+                        var object = services.UpdatedObject(data)
+                        if json.TakeText(&object, "channel",
+                            "stable") == "canary" {
+                            sinty.SetObjectText(root, "canary", "1")
+                        }
+                    }
+                    Err(problem): { discard problem }
+                }
+                devReadSix(root)
+            })
+    })
+    const timer = glib.TimeoutAddSecondsFull(0, 3, fn() bool capture(state) {
+        if sit.WidgetFrom(state, false).GetMapped() && sinty.ObjectHas(state,
+            "poll-six") {
+            devReadSix(state)
+        }
+        true
+    })
+    discard page.Root.ConnectDestroy(fn() void capture(
+        timer) { discard glib.SourceRemove(timer) })
+}

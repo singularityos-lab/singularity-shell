@@ -10,7 +10,6 @@ import sit
 import sit.gio as gio
 import sit.glib
 import std.collections
-import std.format
 import std.fs
 import std.json as json
 import std.path
@@ -21,6 +20,7 @@ fn desktopPrivacyTickCode() u64 { 156 }
 fn desktopPrivacyLocationCode() u64 { 157 }
 fn desktopPrivacyRevokedCode() u64 { 158 }
 
+// One recorded use of a privacy-sensitive resource.
 struct PrivacyTimelineEntry implements col.Cloner<PrivacyTimelineEntry> {
     app String
     category String
@@ -28,6 +28,7 @@ struct PrivacyTimelineEntry implements col.Cloner<PrivacyTimelineEntry> {
     started i64
     ended i64
 
+    // Copies the timeline entry.
     fn Clone(self) PrivacyTimelineEntry {
         PrivacyTimelineEntry { app = text.Copy(self.app)
             category = text.Copy(self.category) kind = text.Copy(self.kind)
@@ -75,7 +76,9 @@ fn loadPrivacyTimeline(&timeline DesktopPrivacy, data String) void {
                             None: { break }
                         }
                         const seconds = sjson.IntOf(field.Value)
-                        timeline.firstSeen.Set(field.Key, shellAppSeconds { value = seconds })
+                        timeline.firstSeen.Set(field.Key, shellAppSeconds {
+                            value = seconds
+                        })
                     }
                 }
                 _: {}
@@ -124,7 +127,8 @@ fn privacyLocationLookup(bus sinty.Bus, emitter sinty.Emitter) void {
                         const used = signedOfWide(row.Values.At(1))
                         if used <= 0 continue
                         entries.Add(sinty.VariantTuple2(
-                                sinty.VariantText(row.AppId), sinty.VariantInt64(used)))
+                                sinty.VariantText(row.AppId),
+                                    sinty.VariantInt64(used)))
                     }
                     desktopTextEvent(emitter, desktopPrivacyLocationCode(),
                         entries.End().Print())
@@ -153,12 +157,25 @@ fn permissionUsageNotice(items col.Vec<PrivacyTimelineEntry>) String {
         lines.Append(i18n.Tr("Camera") + ": " + texts.Join(cameras, ", "))
     }
     if microphones.Len() != 0 {
-        lines.Append(i18n.Tr("Microphone") + ": " + texts.Join(microphones, ", "))
+        lines.Append(i18n.Tr("Microphone") + ": " + texts.Join(microphones,
+            ", "))
     }
     texts.Join(lines, "\n")
 }
 
+// Maps a privacy client to its display name.
+struct PrivacyClientName implements col.Cloner<PrivacyClientName> {
+    label String
+
+    // Copies the client identity.
+    fn Clone(self) PrivacyClientName {
+        PrivacyClientName { label = text.Copy(self.label) }
+    }
+}
+
+// Tracks application access to privacy-sensitive resources.
 struct DesktopPrivacy {
+    names col.Map<PrivacyClientName>
     entries col.Vec<PrivacyTimelineEntry>
     firstSeen col.Map<shellAppSeconds>
     location col.Map<shellAppSeconds>
@@ -171,6 +188,7 @@ struct DesktopPrivacy {
     dirty bool
     turns i32
 
+    // Persists the privacy timeline.
     fn Save(&self) void {
         if !self.dirty return
         self.dirty = false
@@ -181,7 +199,8 @@ struct DesktopPrivacy {
         settingsIndexBool(&writer, "auto-revoke", self.autoRevoke)
         writer.SetMemberName("first-seen")
         writer.BeginObject()
-        self.firstSeen.Each(fn(name String, seen shellAppSeconds) void capture(&writer) {
+        self.firstSeen.Each(fn(name String,
+            seen shellAppSeconds) void capture(&writer) {
             writer.SetMemberName(name)
             writer.AddIntValue(seen.value)
         })
@@ -211,25 +230,56 @@ struct DesktopPrivacy {
         writer.EndObject()
         self.writer.Write(writer.Text())
         self.entries = $kept
+        self.PublishLog()
     }
 
-    fn SyncDevices(&self, encoded String, button sit.Button,
-        windows AppWindows, emitter sinty.Emitter) void {
-        const active = match sinty.ParseVariant("a(ss)", encoded) {
+    // Refreshes device access from the media graph.
+    fn SyncDevices(
+        &self,
+        encoded String,
+        button sit.Button,
+        windows AppWindows,
+        emitter sinty.Emitter
+    ) void {
+        const active = match sinty.ParseVariant("a(sss)", encoded) {
             Some(found): found
             None: { return }
         }
         const now = glib.GetRealTime()
-        var seen = texts.NewList()
+        const seen = self.seenClients(active)
+        var live = texts.NewList()
+        var ended = texts.NewList()
+        self.expireClients(seen, now, &live, &ended)
         var index = 0
         while index < active.Len() {
             const row = active.At(index)
             index += 1
-            seen.Append(row.At(1).Text() + "\n" + row.At(0).Text())
+            const app = row.At(0).Text()
+            const category = row.At(1).Text()
+            const key = category + "\n" + app
+            if live.Contains(key) continue
+            discard services.RecordPrivacyUsage(services.PrivacyUsagePath(),
+                app, category, now)
+            self.entries.Push(
+                PrivacyTimelineEntry { app = app category = category
+                kind = "use" started = now ended = 0 })
+            self.dirty = true
         }
-        var live = texts.NewList()
-        var ended = texts.NewList()
-        index = 0
+        if ended.Len() > 0 { self.Expire(windows, ended, emitter) }
+        const notice = permissionUsageNotice(self.entries)
+        button.SetTooltipText(notice)
+        button.SetVisible(notice != "")
+        self.Save()
+    }
+
+    fn expireClients(
+        &self,
+        seen texts.List,
+        now i64,
+        &live texts.List,
+        &ended texts.List
+    ) void {
+        var index = 0
         while index < self.entries.Len() {
             var item = col.At(self.entries, index)
             if item.ended == 0 {
@@ -244,25 +294,25 @@ struct DesktopPrivacy {
             }
             index += 1
         }
-        index = 0
+    }
+
+    fn seenClients(&self, active sinty.Variant) texts.List {
+        var seen = texts.NewList()
+        var index = 0
         while index < active.Len() {
             const row = active.At(index)
             index += 1
             const app = row.At(0).Text()
-            const category = row.At(1).Text()
-            const key = category + "\n" + app
-            if live.Contains(key) continue
-            self.entries.Push(PrivacyTimelineEntry { app = app category = category
-                kind = "use" started = now ended = 0 })
-            self.dirty = true
+            const label = row.At(2).Text()
+            if label != "" && !self.names.Has(app) {
+                self.names.Set(app, PrivacyClientName { label = label })
+            }
+            seen.Append(row.At(1).Text() + "\n" + app)
         }
-        if ended.Len() > 0 { self.Expire(windows, ended, emitter) }
-        const notice = permissionUsageNotice(self.entries)
-        button.SetTooltipText(notice)
-        button.SetVisible(notice != "")
-        self.Save()
+        seen
     }
 
+    // Refreshes location access for the current session.
     fn SyncLocation(&self, encoded String, emitter sinty.Emitter) void {
         const rows = match sinty.ParseVariant("a(sx)", encoded) {
             Some(found): found
@@ -277,6 +327,8 @@ struct DesktopPrivacy {
             const app = row.At(0).Text()
             const used = row.At(1).Int64()
             if used <= 0 || used > clock continue
+            discard services.RecordPrivacyUsage(services.PrivacyUsagePath(),
+                app, "location", real - (clock - used))
             const before = col.Get(self.location, app)
             self.location.Set(app, shellAppSeconds { value = used })
             const former = match before {
@@ -285,7 +337,8 @@ struct DesktopPrivacy {
             }
             if former.value == used continue
             const timestamp = real - (clock - used)
-            self.entries.Push(PrivacyTimelineEntry { app = app + "" category = "location"
+            self.entries.Push(PrivacyTimelineEntry { app = app +
+                "" category = "location"
                 kind = "use" started = timestamp ended = timestamp })
             self.dirty = true
             self.WithdrawOnce(app, "location", emitter)
@@ -293,10 +346,26 @@ struct DesktopPrivacy {
         self.Save()
     }
 
-    fn Revoked(&self, value String) void {
+    // Handles removal of a client's access.
+    fn Revoked(
+        &self,
+        value String,
+        notifications DesktopNotifications,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
         const result = match sinty.ParseVariant("(sss)", value) {
             Some(found): found
             None: { return }
+        }
+        if result.At(2).Text() == "unused" {
+            const name = globalMenuAppName(result.At(0).Text(), catalog)
+            const category = privacyCategoryTitle(result.At(1).Text())
+            postDesktopNotice(notifications, i18n.Tr("Privacy"),
+                i18n.Fill1(i18n.Tr("Permission Removed from %s"), name),
+                i18n.Fill1(i18n.Tr(
+                    "%s was unused for 30 days. It will ask again."), category),
+                "preferences-system-privacy-symbolic", emitter)
         }
         const now = glib.GetRealTime()
         self.entries.Push(PrivacyTimelineEntry { app = result.At(0).Text()
@@ -306,7 +375,10 @@ struct DesktopPrivacy {
         self.Save()
     }
 
+    // Disconnects privacy monitors.
     fn Stop(&self) void {
+        const app = desktopApplicationPointer()
+        if !isNull(app) { sinty.ForgetObjectData(app, "privacy-query") }
         discard glib.SourceRemove(self.tick)
         match self.bus {
             Some(bus): bus.Unsubscribe(self.locationWatch)
@@ -317,6 +389,7 @@ struct DesktopPrivacy {
     }
 }
 
+// Starts tracking application access for the session.
 fn StartDesktopPrivacy(emitter sinty.Emitter) DesktopPrivacy {
     const file = privacyTimelinePath()
     const state = gio.NewCancellable()
@@ -326,8 +399,10 @@ fn StartDesktopPrivacy(emitter sinty.Emitter) DesktopPrivacy {
             true
         })
     var privacy = DesktopPrivacy { entries = col.NewVec<PrivacyTimelineEntry>()
+        names = col.NewMap<PrivacyClientName>()
         state = state firstSeen = col.NewMap<shellAppSeconds>()
-        location = col.NewMap<shellAppSeconds>() writer = system.NewPrivateDurableFile(file)
+        location = col.NewMap<shellAppSeconds>()
+        writer = system.NewPrivateDurableFile(file)
         bus = sinty.SessionBus() tick = tick locationWatch = 0 autoRevoke = true
         dirty = false turns = 0 }
     match fs.ReadTextSync(file, 8388608) {
@@ -346,6 +421,11 @@ fn StartDesktopPrivacy(emitter sinty.Emitter) DesktopPrivacy {
         }
         None: {}
     }
+    const target = privacy.state.Pointer()
+    sinty.OnObjectText(target, "privacy-command",
+        fn(command String) void capture(emitter) {
+            desktopTextEvent(emitter, desktopPrivacySettingsCode(), command)
+        })
     pollPrivacyDeviceGraph(emitter)
     privacy
 }

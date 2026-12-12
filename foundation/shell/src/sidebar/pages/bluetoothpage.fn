@@ -1,120 +1,250 @@
 package shell
 
 import sinty
-import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.glib
+import sit.gobject
+import std.format
 import std.text
+import texts
 
-// Discovered or paired Bluetooth device descriptor.
-struct BluetoothDeviceEntry implements col.Cloner<BluetoothDeviceEntry> {
-    // Device MAC address or D-Bus object path.
-    Address String
-    // Device display name.
-    Name String
-    // Connection or battery status label.
-    Status String
-    // True when currently paired.
-    Paired bool
-    // True when currently connected.
-    Connected bool
-
-    // Returns a deep copy of this BluetoothDeviceEntry.
-    fn Clone(self) BluetoothDeviceEntry {
-        BluetoothDeviceEntry {
-            Address = text.Copy(self.Address)
-            Name = text.Copy(self.Name)
-            Status = text.Copy(self.Status)
-            Paired = self.Paired
-            Connected = self.Connected
-        }
+fn btSettingsCall(
+    state *void,
+    path String,
+    iface String,
+    method String,
+    args sinty.Variant
+) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
     }
+    const hold = gobject.Ref(state)
+    const connecting = method == "Connect"
+    if connecting { sinty.SetObjectText(state, "connecting", path) }
+    bus.Call(profileBluez(), path, iface, method, args, 60000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(hold,
+            connecting) {
+            discard reply
+            if connecting { sinty.SetObjectText(hold, "connecting", "") }
+            if problem != "" { glib.Warning("", "Bluetooth: " + problem) }
+            btSettingsRead(hold)
+            gobject.Unref(hold)
+        })
+    if connecting { btSettingsRead(state) }
 }
 
-// Bluetooth adapter and paired/nearby device settings page.
-struct BluetoothPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Adapter power toggle switch row.
-    PowerRow SettingsSwitchRow
-    // Dynamic list of paired devices.
-    PairedBox sit.Box
-    // Dynamic list of nearby discoverable devices.
-    NearbyBox sit.Box
+fn btSettingsDiscovery(state *void, start bool) void {
+    const adapter = sinty.ObjectText(state, "adapter")
+    if adapter == "" return
+    const scanning = sinty.ObjectNumber(state, "scanning", 0) != 0
+    if scanning == start return
+    sinty.SetObjectNumber(state, "scanning", settingsFlag(start))
+    btSettingsCall(state, adapter, profileBluezAdapter(),
+        if start { "StartDiscovery" } else { "StopDiscovery" },
+        sinty.VariantTuple0())
+}
 
-    // Populates paired and nearby Bluetooth device lists.
-    fn FillDevices(
-        self,
-        devices col.Vec<BluetoothDeviceEntry>,
-        onAction fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.PairedBox)
-        clearRecentsBox(self.NearbyBox)
-        var i = 0
-        while i < devices.Len() {
-            const dev = col.At(devices, i)
-            var btnLbl = i18n.Tr("Pair")
-            if dev.Connected {
-                btnLbl = i18n.Tr("Disconnect")
-            } else {
-                if dev.Paired {
-                    btnLbl = i18n.Tr("Connect")
+fn btSettingsForget(state *void, path String, name String) void {
+    const dialog = sinty.NewShellConfirmDialog(sinty.DefaultApplication(),
+        i18n.Tr("Forget Device"), "bluetooth-symbolic", name, i18n.Tr("Forget"),
+            .Destructive)
+    const selected = text.Copy(path)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(state,
+        $selected) {
+        match response {
+            Primary: btSettingsCall(state, sinty.ObjectText(state, "adapter"),
+                profileBluezAdapter(),
+                "RemoveDevice",
+                sinty.VariantTuple1(sinty.VariantObjectPath(selected)))
+            _: {}
+        }
+    })
+    dialog.OpenDialog()
+}
+
+fn btSettingsDevice(
+    state *void,
+    group sinty.PreferencesGroup,
+    path String,
+    item sinty.Variant,
+    values sinty.Variant,
+    query String
+) void {
+    const address = values.LookupText("Address", "")
+    const name = values.LookupText("Alias", values.LookupText("Name", address))
+    if query != "" && !text.Contains(texts.Lower(name), query) &&
+        !text.Contains(texts.Lower(address), query) { return }
+    const connected = values.LookupBool("Connected", false)
+    const paired = values.LookupBool("Paired", false)
+    var status = ""
+    if paired { status = i18n.Tr("Paired") }
+    if connected {
+        status = i18n.Tr("Connected")
+        match item.Lookup("org.bluez.Battery1") {
+            Some(info): {
+                match info.Lookup("Percentage") {
+                    Some(found): { status = status + " · " +
+                        format.U64(u64.From(found.Byte())) + "%" }
+                    None: {}
                 }
             }
-            const row = sinty.NewActionRow(dev.Name, dev.Status)
-            const btn = sit.NewButtonWithLabel(btnLbl)
-            btn.SetValign(.Center)
-            onAction(dev.Address, sit.ButtonFrom(btn.Pointer(), false))
-            row.AddSuffix(btn)
-            if dev.Paired {
-                self.PairedBox.Append(row.Row)
-            } else {
-                self.NearbyBox.Append(row.Row)
-            }
-            i += 1
+            None: {}
         }
+    }
+    const row = netAddRow(state, group, "", name, status,
+        desktopBluetoothIcon(values.LookupText("Icon", "")))
+    if sinty.ObjectText(state, "connecting") == path {
+        const spinner = sit.NewSpinner()
+        spinner.SetSpinning(true)
+        spinner.SetTooltipText(i18n.Tr("Connecting..."))
+        row.AddSuffix(spinner)
+    } else {
+        const button = sit.NewButtonFromIconName(
+            if connected { "network-offline-symbolic" }
+            else { "network-transmit-receive-symbolic" })
+        button.AddCssClass("flat")
+        button.SetTooltipText(if connected { i18n.Tr(
+            "Disconnect") } else { i18n.Tr("Connect") })
+        const target = text.Copy(path)
+        discard button.ConnectClicked(fn() void capture(state, connected,
+            $target) {
+            btSettingsCall(state, target, profileBluezDevice(),
+                if connected { "Disconnect" } else { "Connect" },
+                sinty.VariantTuple0())
+        })
+        row.AddSuffix(button)
+    }
+    if paired {
+        const forget = sit.NewButtonFromIconName("user-trash-symbolic")
+        forget.AddCssClass("flat")
+        forget.SetTooltipText(i18n.Tr("Forget Device"))
+        const target = text.Copy(path)
+        discard forget.ConnectClicked(fn() void capture(state, $target, $name) {
+            btSettingsForget(state, target, name)
+        })
+        row.AddSuffix(forget)
     }
 }
 
-// Constructs the BluetoothPage wired to power and discovery callbacks.
-fn NewBluetoothPage(
-    powered bool,
-    $onBack fn() void,
-    $onScan fn() void
-) BluetoothPage {
-    const page = NewSettingsPage(i18n.Tr("Bluetooth"), $onBack)
-
-    const adapter = sinty.NewPreferencesGroup(i18n.Tr("Bluetooth"))
-    const powerRow = NewSettingsSwitchRow(
-        i18n.Tr("Bluetooth"),
-        i18n.Tr("Connect headphones, keyboards and nearby devices"),
-        powered
-    )
-    adapter.AddRow(powerRow.Row.Row)
-    adapter.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Scan for Devices"),
-            "",
-            i18n.Tr("Scan"),
-            $onScan
-        ).Row.Row
-    )
-    page.AddGroup(adapter)
-
-    const paired = sinty.NewPreferencesGroup(i18n.Tr("My Devices"))
-    const pairedBox = sit.NewBox(.Vertical, 4)
-    paired.AddRow(pairedBox)
-    page.AddGroup(paired)
-
-    const nearby = sinty.NewPreferencesGroup(i18n.Tr("Available Devices"))
-    const nearbyBox = sit.NewBox(.Vertical, 4)
-    nearby.AddRow(nearbyBox)
-    page.AddGroup(nearby)
-
-    BluetoothPage {
-        Page = page
-        PowerRow = powerRow
-        PairedBox = pairedBox
-        NearbyBox = nearbyBox
+fn btSettingsSync(state *void, objects sinty.Variant) void {
+    const group = netGroup(state, "devices")
+    group.Clear()
+    var powered = false
+    var i = 0
+    var count = 0
+    const search = sit.SearchEntryFrom(sinty.ObjectPointer(state, "bt-search"),
+        false)
+    const query = texts.Lower(texts.Trim(search.GetText()))
+    while i < objects.Len() {
+        const item = objects.At(i)
+        i += 1
+        const path = item.At(0).Text()
+        const interfaces = item.At(1)
+        match interfaces.Lookup(profileBluezAdapter()) {
+            Some(adapter): {
+                if !powered {
+                    sinty.SetObjectText(state, "adapter", path)
+                    powered = adapter.LookupBool("Powered", false)
+                }
+            }
+            None: {}
+        }
+        match interfaces.Lookup(profileBluezDevice()) {
+            Some(device): {
+                count += 1
+                btSettingsDevice(state, group, path, interfaces, device, query)
+            }
+            None: {}
+        }
     }
+    sinty.SetObjectNumber(state, "sync", 1)
+    netSwitch(state, "power").SetActive(powered)
+    sinty.SetObjectNumber(state, "sync", 0)
+    group.Root.SetVisible(powered)
+    btSettingsDiscovery(state, powered && sit.WidgetFrom(state,
+        false).GetMapped())
+    if group.RowCount() == 0 {
+        const row = netAddRow(state, group, "",
+            if count == 0 { i18n.Tr("No devices found") }
+            else { i18n.Tr("No Matching Devices") },
+            if count == 0 { "" } else { i18n.Tr("Search by name or address") },
+                "")
+        row.Row.SetSensitive(false)
+    }
+}
+
+fn btSettingsRead(state *void) void {
+    if !sit.WidgetFrom(state, false).GetMapped() return
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const hold = gobject.Ref(state)
+    bus.CallWith(profileBluez(), "/", profileBluezObjects(),
+        "GetManagedObjects",
+        sinty.VariantTuple0(), 1, 2000, fn(reply Option<sinty.Variant>,
+            problem String) void capture(hold) {
+            discard problem
+            match reply {
+                Some(found): btSettingsSync(hold, found.At(0))
+                None: {
+                    var empty = sinty.NewVariantBuilder("a{oa{sa{sv}}}")
+                    btSettingsSync(hold, empty.End())
+                }
+            }
+            gobject.Unref(hold)
+        })
+}
+
+// Builds adapter controls, device search and Nearby file transfer.
+fn NewBluetoothPage(holder SettingsView) SettingsPage {
+    const page = netBack(holder.Handle(), i18n.Tr("Bluetooth"), "")
+    const state = page.Root.Pointer()
+    const general = netAddGroup(page, "general", i18n.Tr("General"))
+    const power = netAddSwitch(state, general, "power", i18n.Tr("Bluetooth"),
+        "", false)
+    netOnSwitch(power, fn(active bool) void capture(state) {
+        if sinty.ObjectNumber(state, "sync", 0) != 0 return
+        const adapter = sinty.ObjectText(state, "adapter")
+        if adapter == "" { btSettingsRead(state) return }
+        btSettingsCall(state, adapter, "org.freedesktop.DBus.Properties", "Set",
+            sinty.VariantTuple3(sinty.VariantText(profileBluezAdapter()),
+                sinty.VariantText("Powered"),
+                sinty.VariantBoxed(sinty.VariantBool(active))))
+    })
+    const devices = netAddGroup(page, "devices", i18n.Tr("Devices"))
+    const search = sit.NewSearchEntry()
+    search.SetPlaceholderText(i18n.Tr("Search devices..."))
+    search.SetMarginTop(4)
+    search.SetMarginBottom(4)
+    search.SetMarginStart(8)
+    search.SetMarginEnd(8)
+    sinty.SetObjectPointer(state, "bt-search", search.Pointer())
+    discard search.ConnectSearchChanged(fn() void capture(
+        state) { btSettingsRead(state) })
+    devices.AddHeaderSuffix(search)
+    devices.Root.SetVisible(false)
+    page.AddGroup(NewNearbyBluetoothGroup())
+    discard gobject.ConnectBare(state, "map", fn() void capture(state) {
+        btSettingsRead(state)
+        const timer = glib.TimeoutAddSecondsFull(0, 3,
+            fn() bool capture(state) {
+                btSettingsRead(state)
+                true
+            })
+        const stop = sinty.ConnectObjectEvent(state, "stop-bt",
+            fn() void capture(timer) {
+                discard glib.SourceRemove(timer)
+            })
+        sinty.SetObjectNumber(state, "bt-stop", f64.From(stop))
+    })
+    discard gobject.ConnectBare(state, "unmap", fn() void capture(state) {
+        sinty.EmitObjectEvent(state, "stop-bt")
+        sinty.DisconnectObjectEvent(state, "stop-bt",
+            wholeI32(sinty.ObjectNumber(state, "bt-stop", 0)))
+        btSettingsDiscovery(state, false)
+    })
+    page
 }

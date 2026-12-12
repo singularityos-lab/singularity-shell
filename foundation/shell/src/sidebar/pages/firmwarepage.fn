@@ -3,95 +3,417 @@ package shell
 import sinty
 import sinty.collections as col
 import sinty.i18n
+import sinty.services
 import sit
-import std.text
+import sit.display
+import sit.glib
+import sit.gobject
+import std.format
+import texts
 
-// Updatable hardware firmware device descriptor for FirmwarePage.
-struct FirmwareDeviceEntry implements col.Cloner<FirmwareDeviceEntry> {
-    // Unique fwupd device identifier.
-    DeviceId String
-    // Device display name.
-    Name String
-    // Hardware vendor name.
-    Vendor String
-    // Currently installed firmware version.
-    InstalledVersion String
-    // Available update version (empty if up to date).
-    AvailableVersion String
+struct firmwareStatus {
+    available bool
+    problem String
+    devices col.Vec<services.FirmwareDevice>
+    reboot bool
+    refreshed i64
+}
 
-    // Returns a deep copy of this FirmwareDeviceEntry.
-    fn Clone(self) FirmwareDeviceEntry {
-        FirmwareDeviceEntry {
-            DeviceId = text.Copy(self.DeviceId)
-            Name = text.Copy(self.Name)
-            Vendor = text.Copy(self.Vendor)
-            InstalledVersion = text.Copy(self.InstalledVersion)
-            AvailableVersion = text.Copy(self.AvailableVersion)
+fn readFirmwareStatus(summary bool) firmwareStatus {
+    var status = firmwareStatus {
+        available = false
+        problem = ""
+        devices = col.NewVec<services.FirmwareDevice>()
+        reboot = false
+        refreshed = -1
+    }
+    const bus = match sinty.SystemBus() { Some(
+        found): found None: { return status } }
+    status.available = services.FirmwareServicePresent(bus)
+    if status.available {
+        match services.FirmwareDevices(bus) {
+            Ok(devices): { status.devices = $devices }
+            Err(problem): { status.problem = problem + "" }
         }
+        if summary {
+            match services.ReadFirmwareDaemon(bus) {
+                Ok(daemon): { status.reboot = daemon.PendingReboot }
+                Err(problem): { status.problem = problem + "" }
+            }
+        } else {
+            match services.FirmwareRemotes(bus) {
+                Ok(remotes): {
+                    status.refreshed = 0
+                    var i = 0
+                    while i < remotes.Len() {
+                        const remote = col.At(remotes, i)
+                        i += 1
+                        if !remote.Enabled || !remote.Downloads() continue
+                        const modified = i64.From(
+                            remote.Modified) else { continue }
+                        if modified > status.refreshed {
+                            status.refreshed = modified
+                        }
+                    }
+                }
+                Err(_): {}
+            }
+        }
+    }
+    gobject.Unref(bus.Pointer())
+    status
+}
+
+fn firmwareSummary(status firmwareStatus) String {
+    if !status.available {
+        return i18n.Tr("Firmware updates are unavailable on this system")
+    }
+    if status.problem != "" return status.problem + ""
+    var restart = status.reboot
+    var updates = 0
+    var i = 0
+    while i < status.devices.Len() {
+        const device = col.At(status.devices, i)
+        if device.Upgrades.Len() > 0 { updates += 1 }
+        if device.UpdateState == 4 { restart = true }
+        i += 1
+    }
+    if restart return i18n.Tr("Restart to finish a firmware update")
+    if updates > 0 {
+        return i18n.Fill1(i18n.TrN("%d device has an update",
+            "%d devices have updates", updates), format.I32(updates))
+    }
+    i18n.Fill1(i18n.TrN("Up to date, %d device", "Up to date, %d devices", i),
+        format.I32(i))
+}
+
+fn firmwareLoad(state *void, summary bool) void {
+    if sinty.ObjectHas(state, "installing") return
+    if sinty.ObjectHas(state, "loading") {
+        sinty.SetObjectText(state, "pending", "1")
+        return
+    }
+    sinty.SetObjectText(state, "loading", "1")
+    const held = sit.WidgetFrom(state, false)
+    const queued = sinty.RunWithResult<firmwareStatus>(
+        fn() firmwareStatus capture(summary) { readFirmwareStatus(summary) },
+        fn(status firmwareStatus) void capture($held, summary) {
+            const root = held.Pointer()
+            sinty.ForgetObjectData(root, "loading")
+            if sinty.ObjectHas(root, "installing") return
+            if summary {
+                sinty.ActionRowFrom(root).SetSubtitle(firmwareSummary(status))
+            }
+            else { firmwareDevices(root, status) }
+            if sinty.ObjectHas(root, "pending") {
+                sinty.ForgetObjectData(root, "pending")
+                firmwareLoad(root, summary)
+            }
+        })
+    if !queued {
+        sinty.ForgetObjectData(state, "loading")
+        if summary {
+            sinty.ActionRowFrom(state).SetSubtitle(i18n.Tr(
+                "Firmware updates are unavailable on this system"))
+        }
+        else { displayWidget(state, "unavailable").SetVisible(true) }
     }
 }
 
-// Firmware and hardware driver updates settings page.
-struct FirmwarePage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Dynamic list of fwupd devices.
-    DevicesBox sit.Box
+fn watchFirmware(state *void, summary bool) void {
+    match sinty.SystemBus() {
+        Some(bus): {
+            const id = services.WatchFirmware(bus, fn() void capture(state,
+                summary) { firmwareLoad(state, summary) })
+            const watch = bus.WatchName("org.freedesktop.fwupd",
+                fn(present bool) void capture(state, summary) {
+                discard present
+                firmwareLoad(state, summary)
+            })
+            discard sit.WidgetFrom(state,
+                false).ConnectDestroy(fn() void capture(bus, id, watch) {
+                bus.Unsubscribe(id)
+                bus.Unsubscribe(watch)
+                gobject.Unref(bus.Pointer())
+            })
+        }
+        None: {}
+    }
+    firmwareLoad(state, summary)
+}
 
-    // Populates the hardware firmware devices list.
-    fn FillDevices(
-        self,
-        devices col.Vec<FirmwareDeviceEntry>,
-        onUpdate fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.DevicesBox)
-        if devices.Len() == 0 {
-            const empty = sinty.NewActionRow(
-                i18n.Tr("No Supported Devices"),
-                i18n.Tr("No updatable firmware devices were detected.")
-            )
-            self.DevicesBox.Append(empty.Row)
-            return
-        }
-        var i = 0
-        while i < devices.Len() {
-            const d = col.At(devices, i)
-            var sub = d.Vendor + " · " + d.InstalledVersion
-            if d.AvailableVersion != "" {
-                sub = sub + " -> " + d.AvailableVersion
-            }
-            const row = sinty.NewActionRow(d.Name, sub)
-            if d.AvailableVersion != "" {
-                const btn = sit.NewButtonWithLabel(i18n.Tr("Update"))
-                btn.SetValign(.Center)
-                onUpdate(d.DeviceId, sit.ButtonFrom(btn.Pointer(), false))
-                row.AddSuffix(btn)
-            }
-            self.DevicesBox.Append(row.Row)
-            i += 1
-        }
+fn firmwareBusy(state *void, busy bool) void {
+    const spinner = sit.SpinnerFrom(sinty.ObjectPointer(state, "spinner"),
+        false)
+    spinner.SetSpinning(busy)
+    spinner.SetVisible(busy)
+    displayWidget(state, "button").SetVisible(!busy)
+}
+
+fn firmwareSpinner(state *void) sit.Spinner {
+    const spinner = sit.NewSpinner()
+    spinner.SetValign(.Center)
+    spinner.SetVisible(false)
+    sinty.SetObjectPointer(state, "spinner", spinner.Pointer())
+    spinner
+}
+
+fn firmwareRefresh(state *void) void {
+    if sinty.ObjectHas(state, "installing") return
+    firmwareBusy(state, true)
+    const held = sit.BoxFrom(state, false)
+    const queued = sinty.RunWithResult<String>(fn() String {
+        const bus = match sinty.SystemBus() { Some(
+            found): found None: { return i18n.Tr(
+                "Could not connect to D-Bus.") } }
+        const result = services.RefreshFirmwareMetadata(bus)
+        gobject.Unref(bus.Pointer())
+        match result { Ok(count): { discard count "" } Err(problem): problem }
+    }, fn(problem String) void capture($held) {
+            const root = held.Pointer()
+            firmwareBusy(root, false)
+            if problem == "" { firmwareLoad(root, false) return }
+            displayGroup(root,
+                "devices").SetDescription(i18n.Fill1(i18n.Tr(
+                    "Refreshing failed: %s"),
+                    services.StripRemoteError(problem)))
+        })
+    if !queued {
+        firmwareBusy(state, false)
+        displayGroup(state,
+            "devices").SetDescription(i18n.Tr("Could not start the operation."))
     }
 }
 
-// Constructs the FirmwarePage wired to refresh callback.
-fn NewFirmwarePage($onBack fn() void, $onRefresh fn() void) FirmwarePage {
-    const page = NewSettingsPage(i18n.Tr("Firmware"), $onBack)
+fn firmwareInstall(
+    state *void,
+    pointer *void,
+    device services.FirmwareDevice,
+    release services.FirmwareRelease
+) void {
+    if sinty.ObjectHas(state, "installing") || shellPromptLocked() return
+    sinty.SetObjectText(state, "installing", "1")
+    firmwareBusy(pointer, true)
+    sinty.ActionRowFrom(pointer).SetSubtitle(i18n.Tr(
+        "Downloading and installing..."))
+    const held = sit.BoxFrom(state, false)
+    const row = sit.WidgetFrom(pointer, false)
+    const target = device.Clone()
+    const version = release.Clone()
+    const queued = sinty.RunWithResult<String>(fn() String capture($target,
+        $version) {
+        const bus = match sinty.SystemBus() { Some(
+            found): found None: { return i18n.Tr(
+                "Could not connect to D-Bus.") } }
+        const result = services.InstallFirmware(bus, target, version)
+        gobject.Unref(bus.Pointer())
+        match result { Ok: "" Err(problem): problem }
+    }, fn(problem String) void capture($held, $row) {
+            const root = held.Pointer()
+            sinty.ForgetObjectData(root, "installing")
+            if problem == "" { firmwareLoad(root, false) return }
+            firmwareBusy(row.Pointer(), false)
+            sinty.ActionRowFrom(row.Pointer()).SetSubtitle(
+                services.StripRemoteError(problem))
+        })
+    if !queued {
+        sinty.ForgetObjectData(state, "installing")
+        firmwareBusy(pointer, false)
+        sinty.ActionRowFrom(pointer).SetSubtitle(i18n.Tr(
+            "Could not start the operation."))
+    }
+}
 
-    const ctrl = sinty.NewPreferencesGroup(i18n.Tr("Firmware"))
-    ctrl.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Check for Firmware Updates"),
-            i18n.Tr("Refresh metadata from LVFS"),
-            i18n.Tr("Check"),
-            $onRefresh
-        ).Row.Row
-    )
-    page.AddGroup(ctrl)
+fn firmwareConfirm(
+    state *void,
+    pointer *void,
+    device services.FirmwareDevice,
+    release services.FirmwareRelease
+) void {
+    const description = if device.NeedsRestart() { i18n.Tr(
+        "%s updates to version %s during a restart. Save your work first.") }
+    else { i18n.Tr(
+        "%s updates to version %s. Keep it connected and the computer on " +
+        "until it finishes.") }
+    const dialog = sinty.NewShellConfirmDialog(sinty.DefaultApplication(),
+        i18n.Tr("Update Firmware?"), "singularity-firmware",
+        i18n.Fill2(description, device.Name, release.Version),
+            i18n.Tr("Update"), .Suggested)
+    if device.RequiresAc() {
+        readerNotice(dialog, i18n.Tr("Connect the charger first."))
+    }
+    const target = device.Clone()
+    const version = release.Clone()
+    const held = sit.BoxFrom(state, false)
+    const row = sit.WidgetFrom(pointer, false)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture($held,
+        $row, $target, $version) {
+        match response { Primary: firmwareInstall(held.Pointer(), row.Pointer(),
+            target, version) _: {} }
+    })
+    dialog.Present()
+}
 
-    const devs = sinty.NewPreferencesGroup(i18n.Tr("Devices"))
-    const devsBox = sit.NewBox(.Vertical, 4)
-    devs.AddRow(devsBox)
-    page.AddGroup(devs)
+fn firmwareUpdateRow(
+    state *void,
+    row sinty.ExpanderRow,
+    device services.FirmwareDevice,
+    release services.FirmwareRelease
+) void {
+    var notes = release.Notes + ""
+    if notes == "" { notes = release.Summary + "" }
+    if notes == "" { notes = i18n.Tr("No release notes.") }
+    row.AddRow(sinty.NewActionRow(i18n.Fill1(i18n.Tr("Version %s"),
+        release.Version), notes).Row)
+    var needs = texts.NewList()
+    if device.NeedsRestart() {
+        needs.Append(i18n.Tr("Installs during a restart."))
+    }
+    if device.RequiresAc() { needs.Append(i18n.Tr("Requires the charger.")) }
+    if release.Size > 0 {
+        needs.Append(i18n.Fill1(i18n.Tr("Download size %s."),
+            glib.FormatSize(release.Size)))
+    }
+    const update = sinty.NewActionRow(i18n.Tr("Update Firmware"),
+        texts.Join(needs, " "))
+    const pointer = update.Row.Pointer()
+    update.AddSuffix(firmwareSpinner(pointer))
+    const button = storageButton(i18n.Tr("Update"), true)
+    sinty.SetObjectPointer(pointer, "button", button.Pointer())
+    const target = device.Clone()
+    const version = release.Clone()
+    discard button.ConnectClicked(fn() void capture(state, pointer, $target,
+        $version) { firmwareConfirm(state, pointer, target, version) })
+    update.AddSuffix(button)
+    row.AddRow(update.Row)
+}
 
-    FirmwarePage { Page = page DevicesBox = devsBox }
+fn firmwareIcon(device services.FirmwareDevice) String {
+    match display.DisplayGetDefault() {
+        Some(screen): {
+            const theme = sit.IconThemeGetForDisplay(screen)
+            var i = 0
+            while i < device.Icons.Len() {
+                const name = device.Icons.At(i) + "-symbolic"
+                if theme.HasIcon(name) return name
+                i += 1
+            }
+        }
+        None: {}
+    }
+    "application-x-firmware-symbolic"
+}
+
+fn firmwareDeviceRow(
+    state *void,
+    group sinty.PreferencesGroup,
+    device services.FirmwareDevice
+) void {
+    var subtitle = if device.Updatable() { i18n.Tr(
+        "Up to date") } else { i18n.Tr("Not updatable") }
+    if device.Version != "" {
+        subtitle = i18n.Fill1(if device.Updatable() { i18n.Tr(
+            "Version %s, up to date") } else { i18n.Tr("Version %s") },
+                device.Version)
+    }
+    const latest = device.Latest()
+    match latest {
+        Some(found): { subtitle = i18n.Fill2(i18n.Tr(
+            "Version %s, update to %s available"), device.Version,
+            found.Version) }
+        None: {}
+    }
+    if device.UpdateState == 4 {
+        subtitle = i18n.Tr("Restart to finish the update")
+    }
+    const row = sinty.NewExpanderRow(device.Name, subtitle,
+        firmwareIcon(device))
+    if device.Vendor != "" {
+        row.AddRow(sinty.NewActionRow(i18n.Tr("Maker"), device.Vendor).Row)
+    }
+    if device.Summary != "" {
+        row.AddRow(sinty.NewActionRow(i18n.Tr("Description"),
+            device.Summary).Row)
+    }
+    if device.Version != "" {
+        row.AddRow(sinty.NewActionRow(i18n.Tr("Installed Version"),
+            device.Version).Row)
+    }
+    match device.Latest() { Some(found): firmwareUpdateRow(state, row, device,
+        found) None: {} }
+    if device.UpdateError != "" {
+        const error = sinty.NewActionRow(i18n.Tr("Last Update Failed"),
+            device.UpdateError)
+        error.SetIconName("dialog-warning-symbolic")
+        row.AddRow(error.Row)
+    }
+    group.AddRow(row.Row())
+}
+
+fn firmwareDevices(state *void, status firmwareStatus) void {
+    displayWidget(state, "unavailable").SetVisible(!status.available)
+    const group = displayGroup(state, "devices")
+    group.Root.SetVisible(status.available)
+    group.Clear()
+    if !status.available return
+    if status.problem != "" {
+        discard coreRow(state, group, "error", i18n.Tr("Cannot List Devices"),
+            status.problem, "dialog-warning-symbolic") return
+    }
+    const description = i18n.Tr(
+        "From device makers, through the Linux Vendor Firmware Service.")
+    if status.refreshed > 0 {
+        group.SetDescription(i18n.Fill2(i18n.Tr("%s Last refreshed %s."),
+            description, updateTimeAgo(status.refreshed)))
+    }
+    if status.refreshed == 0 {
+        group.SetDescription(i18n.Fill1(i18n.Tr("%s Not refreshed yet."),
+            description))
+    }
+    if status.devices.Len() == 0 {
+        discard coreRow(state, group, "empty", i18n.Tr("No Supported Devices"),
+            i18n.Tr(
+                "No device in this computer supports firmware updates " +
+                "through fwupd."), "object-select-symbolic")
+        return
+    }
+    var i = 0
+    while i < status.devices.Len() {
+        firmwareDeviceRow(state, group, col.At(status.devices, i)) i += 1
+    }
+}
+
+// Lists firmware updates and their installation controls.
+fn NewFirmwarePage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Firmware"),
+        fn() void capture(owner) { SettingsViewHandle(owner,
+            false).NavigateTo("updates") })
+    page.BackButton.SetVisible(true)
+    const state = page.Root.Pointer()
+    sinty.SetObjectPointer(state, "owner", owner)
+    const unavailable = sinty.NewStatusPage("singularity-firmware",
+        i18n.Tr("Firmware Updates Unavailable"),
+            i18n.Tr("fwupd is not installed or not running."))
+    unavailable.SetCompact(true)
+    unavailable.Root.SetVisible(false)
+    sinty.SetObjectPointer(state, "unavailable", unavailable.Root.Pointer())
+    page.AddWidget(unavailable.Root)
+    const devices = coreGroup(page, "devices", i18n.Tr("Devices"),
+        i18n.Tr(
+            "From device makers, through the Linux Vendor Firmware Service."))
+    devices.Root.SetVisible(false)
+    devices.AddHeaderSuffix(firmwareSpinner(state))
+    const refresh = storageButton(i18n.Tr("Refresh"), false)
+    refresh.SetTooltipText(i18n.Tr("Refresh Firmware List"))
+    sinty.SetObjectPointer(state, "button", refresh.Pointer())
+    discard refresh.ConnectClicked(fn() void capture(state) { firmwareRefresh(
+        state) })
+    devices.AddHeaderSuffix(refresh)
+    discard coreGroup(page, "drivers", i18n.Tr("Drivers"),
+        i18n.Tr("Drivers from device makers, outside the system packages."))
+    firmwareGraphics(page)
+    watchFirmware(state, false)
+    firmwareDrivers(state)
+    page
 }

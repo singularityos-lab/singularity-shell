@@ -22,19 +22,9 @@ fn desktopLedMatrixCode() u64 { 196 }
 fn desktopLedSettingsCode() u64 { 197 }
 fn desktopLedNotificationCode() u64 { 228 }
 
-extern c fn openMatrixSocket(family i32, kind i32, protocol i32, error **void) *void as g_socket_new
-extern c fn newMatrixAddress(path *const u8) *void as g_unix_socket_address_new
-extern c fn connectMatrixSocket(socket *void, address *void, cancel *void, error **void)
-i32 as g_socket_connect
-extern c fn matrixSocketTimeout(socket *void, seconds u32) void as g_socket_set_timeout
-extern c fn matrixSocketBlocking(socket *void, enabled i32) void as g_socket_set_blocking
-extern c fn matrixSocketSend(socket *void, data *const u8, size usize, cancel *void,
-    error **void) isize as g_socket_send
-extern c fn matrixSocketRead(socket *void, data *u8, size usize, cancel *void,
-    error **void) isize as g_socket_receive
-
+// Describes a connected LED matrix.
 struct MatrixDevice {
-    socket gobject.Object
+    socket gio.UnixPacketSocket
     width i32
     height i32
     levels u8
@@ -43,7 +33,7 @@ struct MatrixDevice {
     // Retains the connected socket and copies its display properties.
     fn Clone(self) MatrixDevice {
         MatrixDevice {
-            socket = gobject.ObjectFrom(self.socket.Pointer(), false)
+            socket = self.socket.Clone()
             width = self.width
             height = self.height
             levels = self.levels
@@ -55,51 +45,64 @@ struct MatrixDevice {
 fn connectLedMatrix() Option<MatrixDevice> {
     const socketFile = "/run/sinty-matrix/socket"
     if !sinty.FileExists(socketFile) return .None
-    const name = glib.NewCText(socketFile)
-    // SAFETY: local socket and address handles are released on every exit.
-    unsafe {
-        const raw = openMatrixSocket(1, 3, 0, null<**void>())
-        if isNull(raw) return .None
-        const socket = gobject.ObjectFrom(raw, true)
-        const dest = newMatrixAddress(name.Pointer())
-        if isNull(dest) return .None
-        const address = gobject.ObjectFrom(dest, true)
-        matrixSocketTimeout(raw, 1)
-        if connectMatrixSocket(raw, address.Pointer(), null<*void>(), null<**void>()) == 0 return .None
-        var hello u8 = 1
-        if matrixSocketSend(raw, addressOf(hello), 1, null<*void>(), null<**void>()) != 1 {
-            return .None
-        }
-        var reply [7]u8 = [0, 0, 0, 0, 0, 0, 0]
-        if matrixSocketRead(raw, addressOf(reply[0]), 7, null<*void>(), null<**void>()) < 7 ||
-            reply[0] != 129 { return .None }
-        const width = i32.From(reply[2])
-        const height = i32.From(reply[3])
-        if width == 0 || height == 0 || width * height > 4096 || reply[4] == 0 return .None
-        matrixSocketBlocking(raw, 0)
-        return .Some(MatrixDevice { socket = socket width = width height = height
-            levels = reply[4]firmware = u32.From(reply[5]) | (u32.From(reply[6]) << 8) })
+    const socket = match gio.ConnectUnixPacket(socketFile, 1) {
+        Some(itemValue): $itemValue
+        None: { return .None }
     }
+    if !sendMatrixPacket(socket, 1, 0, 1) return .None
+    const data = match socket.Receive(7) {
+        Some(itemValue): $itemValue
+        None: { return .None }
+    }
+    var reply [7]u8 = [0, 0, 0, 0, 0, 0, 0]
+    var at usize = 0
+    while at < 7 {
+        const raw = data.At(u64.From(at)) else { return .None }
+        const value = u8.From(raw) else { return .None }
+        reply[at] = value
+        at += 1
+    }
+    if reply[0] != 129 return .None
+    const width = i32.From(reply[2])
+    const height = i32.From(reply[3])
+    if width == 0 || height == 0 || width * height > 4096 || reply[4] == 0 {
+        return .None
+    }
+    socket.SetBlocking(false)
+    .Some(MatrixDevice {
+        socket = $socket width = width height = height levels = reply[4]
+        firmware = u32.From(reply[5]) | (u32.From(reply[6]) << 8)
+    })
 }
 
-fn sendMatrixWord(device MatrixDevice, command u8, value u8, size usize) bool {
-    var msg [2]u8 = [command, value]
-    // SAFETY: GSocket borrows the packet for this non-blocking send.
-    unsafe { return matrixSocketSend(device.socket.Pointer(), addressOf(msg[0]), size,
-            null<*void>(), null<**void>()) > 0 }
+fn sendMatrixPacket(
+    socket gio.UnixPacketSocket,
+    command u8,
+    value u8,
+    size u64
+) bool {
+    const writer = bytes.NewBuilder(size) else { return false }
+    var packet = $writer
+    packet.WriteByte(u64.From(command)) else { return false }
+    if size == 2 { packet.WriteByte(u64.From(value)) else { return false } }
+    const data = packet.Finish() else { return false }
+    socket.Send(data)
 }
 
+// Brightness values for one matrix frame.
 struct MatrixFrame {
     data own bytes.Builder
     width i32
     height i32
 
+    // Sets the brightness at a pixel.
     fn At(&self, x i32, y i32, level u64) void {
         if x < 0 || y < 0 || x >= self.width || y >= self.height return
         const index = u64.From(y * self.width + x + 1) else { return }
-        discard self.data.SetByte(index, level)
+        self.data.SetByte(index, level) else { return }
     }
 
+    // Draws a sequence of bitmap rows.
     fn Rows(&self, x i32, y i32, rows texts.List, cap u64) void {
         var index = 0
         while index < rows.Len() {
@@ -107,10 +110,7 @@ struct MatrixFrame {
             var col u64 = 0
             while col < text.ByteLen(row) {
                 const value = texts.ByteAt(row, col)
-                var level u64 = 0
-                if value == 35 { level = 7 }
-                if value >= 48 && value <= 55 { level = value - 48 }
-                if level > cap { level = cap }
+                const level = bitmapIntensity(value, cap)
                 if level != 0 {
                     const offset = i32.From(col) else { break }
                     self.At(x + offset, y + index, level)
@@ -121,8 +121,18 @@ struct MatrixFrame {
         }
     }
 
-    fn Text(&self, value String, x i32, y i32, tracking i32,
-        level u64, alternate u64, low i32, high i32) void {
+    // Draws text at the given origin and spacing.
+    fn Text(
+        &self,
+        value String,
+        x i32,
+        y i32,
+        tracking i32,
+        level u64,
+        alternate u64,
+        low i32,
+        high i32
+    ) void {
         var position u64 = 0
         var pen = x
         var run = 0
@@ -143,34 +153,60 @@ struct MatrixFrame {
                 pen += 2 + tracking
                 continue
             }
-            var row = 0
-            while row < 5 {
-                var col = columns.first
-                while col <= columns.last {
-                    const index = u64.From(row * 3 + col) else { break }
-                    const pixel = pen + col - columns.first
-                    if pixel >= low && pixel < high && texts.ByteAt(glyph, index) == 49 {
-                        self.At(pixel, y + row, power)
-                    }
-                    col += 1
-                }
-                row += 1
-            }
+            self.drawGlyph(glyph, columns, pen, y, low, high, power)
             pen += columns.last - columns.first + 1 + tracking
         }
     }
 
-    fn Bar(&self, x i32, y i32, width i32, height i32, vertical bool,
-        percent f64, level u64) void {
-        var length = sinty.RoundToInt(numeric.Clamp(percent, 0.0, 100.0) * f64.From(width) / 100.0)
+    fn drawGlyph(
+        &self,
+        glyph String,
+        columns LedColumns,
+        pen i32,
+        y i32,
+        low i32,
+        high i32,
+        power u64
+    ) void {
+        var row = 0
+        while row < 5 {
+            var col = columns.first
+            while col <= columns.last {
+                const index = u64.From(row * 3 + col) else { break }
+                const pixel = pen + col - columns.first
+                if pixel >= low && pixel < high && texts.ByteAt(glyph,
+                    index) == 49 {
+                    self.At(pixel, y + row, power)
+                }
+                col += 1
+            }
+            row += 1
+        }
+    }
+
+    // Draws a horizontal or vertical level indicator.
+    fn Bar(
+        &self,
+        x i32,
+        y i32,
+        width i32,
+        height i32,
+        vertical bool,
+        percent f64,
+        level u64
+    ) void {
+        var length = sinty.RoundToInt(numeric.Clamp(percent, 0.0,
+            100.0) * f64.From(width) / 100.0)
         if vertical {
-            length = sinty.RoundToInt(numeric.Clamp(percent, 0.0, 100.0) * f64.From(height) / 100.0)
+            length = sinty.RoundToInt(numeric.Clamp(percent, 0.0,
+                100.0) * f64.From(height) / 100.0)
         }
         var row = 0
         while row < height {
             var col = 0
             while col < width {
-                if (vertical && height - 1 - row < length) || (!vertical && col < length) {
+                if (vertical && height - 1 - row < length) || (!vertical &&
+                    col < length) {
                     self.At(x + col, y + row, level)
                 }
                 col += 1
@@ -188,7 +224,8 @@ fn ledTextWidth(value String, tracking i32) i32 {
         if rune.Width == 0 break
         at += rune.Width
         const code = u32.From(rune.Code) else { continue }
-        const columns = ledGlyphColumns(ledGlyph(code), code >= 48 && code <= 57)
+        const columns = ledGlyphColumns(ledGlyph(code),
+            code >= 48 && code <= 57)
         if columns.last < columns.first { width += 2 + tracking }
         else { width += columns.last - columns.first + 1 + tracking }
     }
@@ -196,9 +233,20 @@ fn ledTextWidth(value String, tracking i32) i32 {
     width - tracking
 }
 
-fn ledScrollText(&frame MatrixFrame, value String, x i32, y i32, width i32,
-    tracking i32, speed i32, gap i32, mode String, level u64,
-    alt u64, elapsed i64) void {
+fn ledScrollText(
+    &frame MatrixFrame,
+    value String,
+    x i32,
+    y i32,
+    width i32,
+    tracking i32,
+    speed i32,
+    gap i32,
+    mode String,
+    level u64,
+    alt u64,
+    elapsed i64
+) void {
     const size = ledTextWidth(value, tracking)
     if mode == "always" || (mode == "auto" && size > width) {
         const span = numeric.MaxInt(size + gap, width)
@@ -280,8 +328,14 @@ fn ledBitmapRows($value json.Value) texts.List {
     rows
 }
 
-fn renderLedBitmap(&frame MatrixFrame, $items json.Value, x i32, y i32,
-    level u64, elapsed i64) void {
+fn renderLedBitmap(
+    &frame MatrixFrame,
+    $items json.Value,
+    x i32,
+    y i32,
+    level u64,
+    elapsed i64
+) void {
     var frames = vectors.NewVec<MatrixBitmap>()
     var total i64 = 0
     match items {
@@ -300,7 +354,8 @@ fn renderLedBitmap(&frame MatrixFrame, $items json.Value, x i32, y i32,
                             None: { continue }
                         }
                         const rows = ledBitmapRows($value)
-                        const duration = numeric.ClampInt(ledInteger(&frame, "ms", 1000), 20, 600000)
+                        const duration = numeric.ClampInt(ledInteger(&frame,
+                            "ms", 1000), 20, 600000)
                         total += i64.From(duration)
                         frames.Push(MatrixBitmap { rows = rows until = total })
                     }
@@ -322,16 +377,23 @@ fn renderLedBitmap(&frame MatrixFrame, $items json.Value, x i32, y i32,
     }
 }
 
+// Bitmap used in a matrix scene.
 struct MatrixBitmap implements vectors.Cloner<MatrixBitmap> {
     rows texts.List
     until i64
 
+    // Copies the bitmap for another scene.
     fn Clone(self) MatrixBitmap {
         MatrixBitmap { rows = self.rows.Without("") until = self.until }
     }
 }
 
-fn drawCustomLedLayer(&frame MatrixFrame, &layer json.Object, owner *void, elapsed i64) void {
+fn drawCustomLedLayer(
+    &frame MatrixFrame,
+    &layer json.Object,
+    owner *void,
+    elapsed i64
+) void {
     if !ledFlag(&layer, "visible", true) return
     const condition = historyMemberText(&layer, "when", "")
     if condition != "" {
@@ -342,13 +404,17 @@ fn drawCustomLedLayer(&frame MatrixFrame, &layer json.Object, owner *void, elaps
     if blink > 0 && (elapsed / i64.From(blink)) % 2 == 1 return
     const x = ledInteger(&layer, "x", 0)
     const y = ledInteger(&layer, "y", 0)
-    const width = numeric.ClampInt(ledInteger(&layer, "w", frame.width - x), 0, 64)
-    const height = numeric.ClampInt(ledInteger(&layer, "h", frame.height - y), 0, 64)
-    const level = u64.From(numeric.ClampInt(ledInteger(&layer, "level", 7), 0, 7))
+    const width = numeric.ClampInt(ledInteger(&layer, "w", frame.width - x), 0,
+        64)
+    const height = numeric.ClampInt(ledInteger(&layer, "h", frame.height - y),
+        0, 64)
+    const level = u64.From(numeric.ClampInt(ledInteger(&layer, "level", 7), 0,
+        7))
     else { return }
     const kind = historyMemberText(&layer, "type", "text")
     if kind == "text" {
-        const value = expandLedContext(owner, historyMemberText(&layer, "text", ""))
+        const value = expandLedContext(owner, historyMemberText(&layer, "text",
+            ""))
         const alt = u64.From(ledInteger(&layer, "alternate_level", -1))
         const alternate u64 = match alt {
             Ok(raw): {
@@ -360,15 +426,19 @@ fn drawCustomLedLayer(&frame MatrixFrame, &layer json.Object, owner *void, elaps
                 level
             }
         }
-        ledScrollText(&frame, value, x, y, width, ledInteger(&layer, "tracking", 1),
+        ledScrollText(&frame, value, x, y, width, ledInteger(&layer, "tracking",
+            1),
             ledInteger(&layer, "speed", 8), ledInteger(&layer, "gap", 4),
-            historyMemberText(&layer, "scroll", "none"), level, alternate, elapsed)
+            historyMemberText(&layer, "scroll", "none"), level, alternate,
+                elapsed)
         return
     }
     if kind == "bar" {
-        const source = expandLedContext(owner, historyMemberText(&layer, "source", ""))
+        const source = expandLedContext(owner, historyMemberText(&layer,
+            "source", ""))
         const amount = parse.F64(source) else { return }
-        frame.Bar(x, y, width, height, ledFlag(&layer, "vertical", false), amount, level)
+        frame.Bar(x, y, width, height, ledFlag(&layer, "vertical", false),
+            amount, level)
         return
     }
     if kind == "bitmap" {
@@ -380,12 +450,18 @@ fn drawCustomLedLayer(&frame MatrixFrame, &layer json.Object, owner *void, elaps
     }
 }
 
-fn drawCustomLedScene(&frame MatrixFrame, owner *void, data String, elapsed i64) bool {
+fn drawCustomLedScene(
+    &frame MatrixFrame,
+    owner *void,
+    data String,
+    elapsed i64
+) bool {
     const parsed = json.Parse(data) else { return false }
     match parsed {
         Object(fields): {
             var document = fields
-            if historyMemberText(&document, "format", "") != "sinty-led-scene" ||
+            if historyMemberText(&document, "format",
+                "") != "sinty-led-scene" ||
                 ledInteger(&document, "version", 0) > 1 { return false }
             const items = match document.Take("layers") {
                 Some(found): found
@@ -404,7 +480,8 @@ fn drawCustomLedScene(&frame MatrixFrame, owner *void, data String, elapsed i64)
                         match row {
                             Object(item): {
                                 var layer = item
-                                drawCustomLedLayer(&frame, &layer, owner, elapsed)
+                                drawCustomLedLayer(&frame, &layer, owner,
+                                    elapsed)
                             }
                             _: {}
                         }
@@ -418,7 +495,12 @@ fn drawCustomLedScene(&frame MatrixFrame, owner *void, data String, elapsed i64)
     }
 }
 
-fn renderLedBuiltin(&frame MatrixFrame, owner *void, name String, elapsed i64) void {
+fn renderLedBuiltin(
+    &frame MatrixFrame,
+    owner *void,
+    name String,
+    elapsed i64
+) void {
     const width = frame.width
     const top = numeric.MaxInt((frame.height - 5) / 2, 0)
     match Option.Some((name) + "") {
@@ -426,11 +508,13 @@ fn renderLedBuiltin(&frame MatrixFrame, owner *void, name String, elapsed i64) v
             frame.Rows(0, top, texts.Split("#.. ##. ### ##. #..", 32), 7)
             ledScrollText(&frame, ledContext(owner, "media"), 4, top, width - 4,
                 1, 10, 4, "always", 7, 7, elapsed)
-            const position = parse.F64(ledContext(owner, "media_progress")) else { return }
+            const position = parse.F64(ledContext(owner,
+                "media_progress")) else { return }
             frame.Bar(0, frame.height - 1, frame.width, 1, false, position, 2)
         }
         Some("notifications"): {
-            frame.Rows(0, top, texts.Split("..#.. .###. .###. ##### ..#..", 32), 7)
+            frame.Rows(0, top, texts.Split("..#.. .###. .###. ##### ..#..", 32),
+                7)
             ledScrollText(&frame, ledContext(owner, "notifications"), 7, top,
                 width - 7, 1, 8, 4, "auto", 7, 7, elapsed)
         }
@@ -442,12 +526,16 @@ fn renderLedBuiltin(&frame MatrixFrame, owner *void, name String, elapsed i64) v
                 Err(problem): { discard problem }
             }
             match parse.F64(ledContext(owner, "memory")) {
-                Ok(value): frame.Bar(4, frame.height - 4, frame.width - 4, 3, false, value, 7)
+                Ok(value): frame.Bar(4, frame.height - 4, frame.width - 4, 3,
+                    false, value, 7)
                 Err(problem): { discard problem }
             }
         }
         Some("battery"): {
-            frame.Rows(0, top, texts.Split("##########... #........#... #........##.. #........#... ##########...", 32), 4)
+            frame.Rows(0, top,
+                texts.Split(
+                    "##########... #........#... #........##.. #........#... " +
+                    "##########...", 32), 4)
             match parse.F64(ledContext(owner, "battery")) {
                 Ok(value): frame.Bar(1, top + 1, 8, 3, false, value, 7)
                 Err(problem): { discard problem }
@@ -463,9 +551,15 @@ fn renderLedBuiltin(&frame MatrixFrame, owner *void, name String, elapsed i64) v
     }
 }
 
-fn matrixImage(device MatrixDevice, owner *void, scene String, custom String,
-    elapsed i64) Option<own bytes.Bytes> {
-    const count = u64.From(device.width * device.height + 1) else { return .None }
+fn matrixImage(
+    device MatrixDevice,
+    owner *void,
+    scene String,
+    custom String,
+    elapsed i64
+) Option<own bytes.Bytes> {
+    const count = u64.From(device.width * device.height +
+        1) else { return .None }
     const dataValue = bytes.NewBuilder(count) else { return .None }
     var data = $dataValue
     data.WriteByte(16) else { return .None }
@@ -474,29 +568,16 @@ fn matrixImage(device MatrixDevice, owner *void, scene String, custom String,
         data.WriteByte(0) else { return .None }
         at += 1
     }
-    var frame = MatrixFrame { data = $data width = device.width height = device.height }
+    var frame = MatrixFrame {
+        data = $data
+        width = device.width
+        height = device.height
+    }
     if custom == "" || !drawCustomLedScene(&frame, owner, custom, elapsed) {
         renderLedBuiltin(&frame, owner, scene, elapsed)
     }
     const image = frame.data.Finish() else { return .None }
     .Some($image)
-}
-
-fn sendMatrixImage(device MatrixDevice, image bytes.Bytes) bool {
-    const count = image.Len() else { return false }
-    const size = usize.From(count)
-    // SAFETY: the owned buffer is live through the synchronous send and then freed.
-    unsafe {
-        const output = allocateDesktopNativeMemory(size)
-        image.CopyToRaw(pointerCast<*u8>(output), count) else {
-            freeDesktopNativeMemory(output)
-            return false
-        }
-        const sent = matrixSocketSend(device.socket.Pointer(), pointerCast<*const u8>(output),
-            size, null<*void>(), null<**void>())
-        freeDesktopNativeMemory(output)
-        return sent > 0
-    }
 }
 
 fn matrixSceneDirectory() String {
@@ -506,8 +587,12 @@ fn matrixSceneDirectory() String {
 fn loadLedScene(name String) String {
     if !text.StartsWith(name, "custom:") return ""
     const stem = texts.Slice(name, 7, text.ByteLen(name))
-    if stem == "" || stem == "." || stem == ".." || stem != glib.PathGetBasename(stem) return ""
-    const result = fs.ReadTextSync(paths.Join(matrixSceneDirectory(), stem + ".json"),
+    if stem == "" || stem == "." || stem == ".." ||
+        stem != glib.PathGetBasename(stem) {
+        return ""
+    }
+    const result = fs.ReadTextSync(paths.Join(matrixSceneDirectory(),
+        stem + ".json"),
         1048576) else { return "" }
     result
 }
@@ -518,7 +603,8 @@ fn updateLedPower(owner gio.Cancellable) void {
         None: { return }
     }
     const keep = gobject.ObjectFrom(owner.Pointer(), false)
-    services.ReadPowerState(bus, fn(state services.PowerState) void capture(keep) {
+    services.ReadPowerState(bus,
+        fn(state services.PowerState) void capture(keep) {
         const pointer = keep.Pointer()
         sinty.SetObjectText(pointer, "led-context-battery",
             format.I32(sinty.RoundToInt(state.Percentage)))
@@ -552,16 +638,20 @@ fn updateLedMedia(owner gio.Cancellable) void {
 
 fn updateLedTrack(owner *void, track services.NowPlaying) void {
     var title = text.Copy(track.Title)
-    if track.Artist != "" && title != "" { title = track.Artist + " - " + title }
+    if track.Artist != "" && title != "" {
+        title = track.Artist + " - " + title
+    }
     sinty.SetObjectText(owner, "led-context-media", title)
     var playing = ""
     if track.Playing { playing = "1" }
     sinty.SetObjectText(owner, "led-context-playing", playing)
     var percent i64 = 0
     if track.LengthMicroseconds > 0 {
-        percent = track.PositionMicroseconds / (track.LengthMicroseconds / 100 + 1)
+        percent = track.PositionMicroseconds / (track.LengthMicroseconds / 100 +
+            1)
     }
-    sinty.SetObjectText(owner, "led-context-media_progress", format.I64(percent))
+    sinty.SetObjectText(owner, "led-context-media_progress",
+        format.I64(percent))
 }
 
 fn retainMatrixDevice(device Option<MatrixDevice>) Option<MatrixDevice> {
@@ -578,6 +668,7 @@ fn ledImageChanged(previous Option<own bytes.Bytes>, image bytes.Bytes) bool {
     }
 }
 
+// Controls scenes and updates for the connected matrix.
 struct DesktopLedMatrix {
     state gio.Cancellable
     device Option<MatrixDevice>
@@ -593,9 +684,12 @@ struct DesktopLedMatrix {
     image Option<own bytes.Bytes>
     utilization own system.UtilizationMonitor
 
+    // Sets the delay between matrix updates.
     fn Interval(&self, ms u32, emitter sinty.Emitter) void {
         if self.tickMs == ms return
-        if self.timer != 0 { discard glib.SourceRemove(self.timer) self.timer = 0 }
+        if self.timer != 0 {
+            discard glib.SourceRemove(self.timer) self.timer = 0
+        }
         self.tickMs = ms
         if ms == 0 return
         self.timer = glib.TimeoutAddFull(0, ms, fn() bool capture(emitter) {
@@ -604,26 +698,38 @@ struct DesktopLedMatrix {
         })
     }
 
+    // Applies current LED matrix preferences.
     fn Settings(&self, settings gio.Settings, emitter sinty.Emitter) void {
         if !gio.SettingsHasKey(settings, "led-matrix-enabled") return
         self.active = settings.GetBoolean("led-matrix-enabled")
         self.scene = dockSettingsString(settings, "led-matrix-scene", "clock")
         self.custom = loadLedScene(self.scene)
         const requested = u8.From(numeric.ClampInt(
-                tilingSetting(settings, "led-matrix-brightness", 7), 0, 7)) else { return }
+                tilingSetting(settings, "led-matrix-brightness", 7), 0,
+                    7)) else { return }
         self.brightness = requested
         match retainMatrixDevice(self.device) {
             Some(device): {
-                if self.active { discard sendMatrixWord(device, 17, self.brightness, 2) }
-                else { discard sendMatrixWord(device, 18, 0, 1) }
+                if self.active {
+                    discard sendMatrixPacket(device.socket, 17, self.brightness,
+                        2)
+                }
+                else { discard sendMatrixPacket(device.socket, 18, 0, 1) }
             }
             None: {}
         }
         self.image = .None
-        if self.active { self.Interval(1000, emitter) emitter.Emit(desktopLedMatrixCode()) }
-        else { self.Interval(0, emitter) }
+        if self.active {
+            self.Interval(1000, emitter) emitter.Emit(desktopLedMatrixCode())
+        }
+        else {
+            self.Interval(0, emitter)
+            sinty.ForgetObjectData(self.state.Pointer(), "led-frame")
+            sinty.EmitObjectEvent(self.state.Pointer(), "led-changed")
+        }
     }
 
+    // Updates the notification scene.
     fn SyncNotifications(self, manager NotificationManager) void {
         const owner = self.state.Pointer()
         const count = manager.Count()
@@ -633,7 +739,8 @@ struct DesktopLedMatrix {
             countText = format.I32(count)
             const note = vectors.At(manager.history, 0)
             label = text.Copy(note.AppName)
-            if note.Secrets.Len() == 0 && note.Summary != "" && !shellPromptLocked() {
+            if note.Secrets.Len() == 0 && note.Summary != "" &&
+                !shellPromptLocked() {
                 label = text.Copy(note.Summary)
             }
         }
@@ -641,6 +748,7 @@ struct DesktopLedMatrix {
         sinty.SetObjectText(owner, "led-context-notifications", label)
     }
 
+    // Draws the next frame when due.
     fn Tick(&self, emitter sinty.Emitter) void {
         if !self.active return
         const now = glib.GetMonotonicTime()
@@ -653,40 +761,63 @@ struct DesktopLedMatrix {
                     Some(device): device
                     None: { return }
                 }
-                discard sendMatrixWord(found, 17, self.brightness, 2)
+                discard sendMatrixPacket(found.socket, 17, self.brightness, 2)
                 self.device = .Some(found.Clone())
+                ledMatrixConnected(self.state.Pointer(), found)
                 found
             }
         }
+        self.pollScene(now)
+        self.sendFrame(active, now, emitter)
+    }
+
+    fn pollScene(&self, now i64) void {
         if now - self.lastPoll >= 1000000 {
             self.lastPoll = now
-            if self.scene == "battery" || self.custom != "" { updateLedPower(self.state) }
-            if self.scene == "now-playing" || self.custom != "" { updateLedMedia(self.state) }
+            if self.scene == "battery" || self.custom != "" {
+                updateLedPower(self.state)
+            }
+            if self.scene == "now-playing" || self.custom != "" {
+                updateLedMedia(self.state)
+            }
             if self.scene == "system" || self.custom != "" {
                 discard self.utilization.Poll()
                 const owner = self.state.Pointer()
                 if self.utilization.CpuFraction >= 0.0 {
                     sinty.SetObjectText(owner, "led-context-cpu",
-                        format.I32(sinty.RoundToInt(self.utilization.CpuFraction * 100.0)))
+                        format.I32(sinty.RoundToInt(
+                            self.utilization.CpuFraction * 100.0)))
                 }
                 if self.utilization.MemoryFraction >= 0.0 {
                     sinty.SetObjectText(owner, "led-context-memory",
-                        format.I32(sinty.RoundToInt(self.utilization.MemoryFraction * 100.0)))
+                        format.I32(sinty.RoundToInt(
+                            self.utilization.MemoryFraction * 100.0)))
                 }
             }
         }
-        const image = match matrixImage(active, self.state.Pointer(), self.scene,
+    }
+
+    fn sendFrame(
+        &self,
+        active MatrixDevice,
+        now i64,
+        emitter sinty.Emitter
+    ) void {
+        const image = match matrixImage(active, self.state.Pointer(),
+            self.scene,
             self.custom, (now - self.started) / 1000) {
             Some(found): found
             None: { return }
         }
         if ledImageChanged(self.image, image) {
-            if !sendMatrixImage(active, image) {
+            if !active.socket.Send(image) {
+                ledMatrixDisconnected(self.state.Pointer())
                 self.device = .None
                 self.image = .None
                 self.Interval(1000, emitter)
                 return
             }
+            ledMatrixPreview(self.state.Pointer(), image)
             self.image = .Some($image)
         }
         var ms u32 = 1000
@@ -697,24 +828,41 @@ struct DesktopLedMatrix {
         self.Interval(ms, emitter)
     }
 
+    // Stops the update timer and releases the matrix.
     fn Stop(&self) void {
         if self.timer != 0 { discard glib.SourceRemove(self.timer) }
         sinty.ForgetWatch(self.state.Pointer(), "led-scenes")
         match retainMatrixDevice(self.device) {
-            Some(device): { discard sendMatrixWord(device, 18, 0, 1) }
+            Some(device): { discard sendMatrixPacket(device.socket, 18, 0, 1) }
             None: {}
         }
     }
 }
 
-fn StartDesktopLedMatrix(settings gio.Settings, emitter sinty.Emitter) DesktopLedMatrix {
+// Initializes the desktop LED matrix.
+fn StartDesktopLedMatrix(
+    settings gio.Settings,
+    emitter sinty.Emitter
+) DesktopLedMatrix {
     const state = gio.NewCancellable()
     const owner = state.Pointer()
-    var matrix = DesktopLedMatrix { state = state device = .None scene = "" custom = ""
-        timer = 0 tickMs = 0 lastPoll = 0 lastConnect = 0
-        started = glib.GetMonotonicTime() active = false brightness = 7 image = .None
-        utilization = system.NewUtilizationMonitor("") }
-    for key in ["led-matrix-enabled", "led-matrix-scene", "led-matrix-brightness"] {
+    var matrix = DesktopLedMatrix {
+        state = state
+        device = .None
+        scene = ""
+        custom = ""
+        timer = 0
+        tickMs = 0
+        lastPoll = 0
+        lastConnect = 0
+        started = glib.GetMonotonicTime()
+        active = false
+        brightness = 7
+        image = .None
+        utilization = system.NewUtilizationMonitor("")
+    }
+    for key in ["led-matrix-enabled", "led-matrix-scene",
+    "led-matrix-brightness"] {
         if gio.SettingsHasKey(settings, key) {
             discard gobject.ConnectNotice(settings.Pointer(), "changed::" + key,
                 emitter.Handler(desktopLedSettingsCode()))
@@ -724,7 +872,8 @@ fn StartDesktopLedMatrix(settings gio.Settings, emitter sinty.Emitter) DesktopLe
         const directory = matrixSceneDirectory()
         if glib.MkdirWithParents(directory, 448) == 0 {
             discard sinty.WatchPathOn(owner, "led-scenes", directory, true,
-                fn(name String, other String, event sinty.FileEvent) void capture(emitter) {
+                fn(name String, other String,
+                    event sinty.FileEvent) void capture(emitter) {
                     discard name
                     discard other
                     discard event
@@ -734,4 +883,36 @@ fn StartDesktopLedMatrix(settings gio.Settings, emitter sinty.Emitter) DesktopLe
         matrix.Settings(settings, emitter)
     }
     matrix
+}
+
+fn ledMatrixOwner(holder SettingsView) *void {
+    sinty.ObjectPointer(holder.Handle(), "led-state")
+}
+
+fn ledMatrixConnected(owner *void, device MatrixDevice) void {
+    sinty.SetObjectNumber(owner, "led-width", f64.From(device.width))
+    sinty.SetObjectNumber(owner, "led-height", f64.From(device.height))
+    sinty.SetObjectNumber(owner, "led-firmware", f64.From(device.firmware))
+    sinty.SetObjectNumber(owner, "led-available", 1.0)
+}
+
+fn ledMatrixDisconnected(owner *void) void {
+    sinty.SetObjectNumber(owner, "led-available", 0.0)
+    sinty.ForgetObjectData(owner, "led-frame")
+    sinty.EmitObjectEvent(owner, "led-changed")
+}
+
+fn ledMatrixPreview(owner *void, image bytes.Bytes) void {
+    const length = image.Len() else { return }
+    const pixels = image.Slice(1, length) else { return }
+    sinty.SetObjectVariant(owner, "led-frame", sinty.VariantByteString(pixels))
+    sinty.EmitObjectEvent(owner, "led-changed")
+}
+
+fn bitmapIntensity(value u64, cap u64) u64 {
+    var level u64 = 0
+    if value == 35 { level = 7 }
+    if value >= 48 && value <= 55 { level = value - 48 }
+    if level > cap return cap
+    level
 }

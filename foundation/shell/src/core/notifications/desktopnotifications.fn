@@ -28,11 +28,14 @@ fn notificationFocusReason(reason FocusReason) String {
     }
 }
 
-fn notificationFocusBanner(mode Option<FocusMode>, reason FocusReason) FocusBannerState {
+fn notificationFocusBanner(
+    mode Option<FocusMode>,
+    reason FocusReason
+) FocusBannerState {
     match mode {
         Some(mode): FocusBannerState {
             Active = true IconName = text.Copy(mode.IconName)
-            DisplayName = text.Copy(mode.Name)
+            DisplayName = notificationFocusDisplayName(mode)
             ReasonLabel = notificationFocusReason(reason)
         }
         None: FocusBannerState {
@@ -42,7 +45,9 @@ fn notificationFocusBanner(mode Option<FocusMode>, reason FocusReason) FocusBann
 }
 
 fn notificationFocus(
-    settings gio.Settings, fullscreen bool, presenting bool
+    settings gio.Settings,
+    fullscreen bool,
+    presenting bool
 ) FocusState {
     discard fullscreen
     discard presenting
@@ -65,7 +70,9 @@ fn notificationFocus(
     if manual != "" return modes.Evaluate(manual, glib.LocalNow(), false, false)
     match notificationProfileFocus() {
         Some(profile): {
-            if profile.silences return NewFocusState(.Some(profile.mode.Clone()), .Profile)
+            if profile.silences {
+                return NewFocusState(.Some(profile.mode.Clone()), .Profile)
+            }
         }
         None: {}
     }
@@ -99,14 +106,22 @@ fn publishNotificationLockView(
     }
 }
 
-fn digestNotificationId(serviceHandle Option<NotificationService>, fallback u32) u32 {
+fn digestNotificationId(
+    serviceHandle Option<NotificationService>,
+    fallback u32
+) u32 {
     match serviceHandle {
-        Some(found): allocateNotificationId(found.owners.table, found.next.Ref())
+        Some(found): allocateNotificationId(found.state.Pointer(),
+            found.next.Ref())
         None: fallback
     }
 }
 
-fn closeNotificationService(serviceHandle Option<NotificationService>, id u32, reason u32) void {
+fn closeNotificationService(
+    serviceHandle Option<NotificationService>,
+    id u32,
+    reason u32
+) void {
     match serviceHandle {
         Some(found): found.Close(id, reason)
         None: {}
@@ -125,6 +140,7 @@ fn sendNotificationAction(
     }
 }
 
+// Owns notification history and presentation for the session.
 struct DesktopNotifications {
     manager NotificationManager
     display NotificationDisplay
@@ -153,12 +169,17 @@ struct DesktopNotifications {
         publishNotificationLockView(self.serviceHandle, history)
     }
 
+    // Updates banners and dock badges for the active focus mode.
     fn SyncFocus(self, settings gio.Settings, fullscreen bool) void {
         const focus = notificationFocus(settings, fullscreen, self.presenting)
-        self.center.Banner.Sync(notificationFocusBanner(focus.Mode, focus.Reason))
-        self.shade.Banner.Sync(notificationFocusBanner(focus.Mode, focus.Reason))
+        syncDockBadges(focus.Mode)
+        self.center.Banner.Sync(notificationFocusBanner(focus.Mode,
+            focus.Reason))
+        self.shade.Banner.Sync(notificationFocusBanner(focus.Mode,
+            focus.Reason))
     }
 
+    // Displays a sample notification.
     fn ShowTestBanner(&self, emitter sinty.Emitter) void {
         const actions = col.NewVec<String>()
         const item = NewNotification(
@@ -174,23 +195,40 @@ struct DesktopNotifications {
         }, emitter)
     }
 
+    fn releaseRemovedOwner(self, id u32) void {
+        if self.manager.indexOf(id) >= 0 return
+        match notificationBannerWidget(self.display, id) {
+            Some(widget): { discard widget }
+            None: { closeNotificationService(self.serviceHandle, id, 1) }
+        }
+    }
+
     fn scheduleSave(&self, runtime sinty.Runtime) void {
         if self.pendingSave != 0 return
         self.pendingSave = runtime.After(700, notificationSaveCode())
     }
 
+    // Schedules the next notification digest.
     fn ScheduleDigest(&self, runtime sinty.Runtime) void {
         if self.digestTimer != 0 { discard glib.SourceRemove(self.digestTimer) }
         self.digestTimer = 0
         const delay = nextNotificationDigest()
-        if delay != 0 { self.digestTimer = runtime.After(delay, desktopDigestDueCode()) }
+        if delay != 0 {
+            self.digestTimer = runtime.After(delay, desktopDigestDueCode())
+        }
     }
 
-    fn Digest(&self, settings gio.Settings, fullscreen bool,
-        runtime sinty.Runtime) void {
+    // Presents pending notifications as a digest.
+    fn Digest(
+        &self,
+        settings gio.Settings,
+        fullscreen bool,
+        runtime sinty.Runtime
+    ) void {
         self.digestTimer = 0
         self.ScheduleDigest(runtime)
-        const id = digestNotificationId(self.serviceHandle, self.manager.NextId())
+        const id = digestNotificationId(self.serviceHandle,
+            self.manager.NextId())
         const item = match releaseNotificationDigest(&self.manager, id) {
             Some(found): found
             None: { return }
@@ -198,7 +236,9 @@ struct DesktopNotifications {
         const focus = notificationFocus(settings, fullscreen, self.presenting)
         if !hasNotificationFocusMode(focus.Mode) {
             var hints = sinty.NewVariantBuilder("a{sv}")
-            self.manager.sound.Play(hints.End())
+            if !notificationModeMuted(focus.Mode) {
+                self.manager.sound.Play(hints.End())
+            }
             showNotificationBanner(&self.display, NotificationDelivery {
                 Item = item ShowBanner = true Timeout = -1 Critical = false
             }, runtime.Emitter())
@@ -208,21 +248,32 @@ struct DesktopNotifications {
     }
 
     fn receive(
-        &self, id u32, arguments sinty.Variant, settings gio.Settings, fullscreen bool,
+        &self,
+        id u32,
+        arguments sinty.Variant,
+        settings gio.Settings,
+        fullscreen bool,
         runtime sinty.Runtime
     ) void {
         if !arguments.Is("(susssasa{sv}i)") return
         const focus = notificationFocus(settings, fullscreen, self.presenting)
+        var evicted u32 = 0
+        if self.manager.Count() >= notificationHistoryLimit() {
+            evicted = col.At(self.manager.history, self.manager.Count() - 1).Id
+        }
         const mute = notificationModeMuted(focus.Mode)
-        match self.manager.Receive(id, arguments, focus.Mode, mute || self.suppressAwaySound) {
+        match self.manager.Receive(id, arguments, focus.Mode,
+            mute || self.suppressAwaySound) {
             Some(delivery): {
-                showNotificationBanner(&self.display, delivery, runtime.Emitter())
+                showNotificationBanner(&self.display, delivery,
+                    runtime.Emitter())
             }
             None: {
                 discard hideNotificationBanner(&self.display, id, "")
                 closeNotificationService(self.serviceHandle, id, 4)
             }
         }
+        if evicted != 0 { self.releaseRemovedOwner(evicted) }
         self.refresh(runtime.Emitter())
         self.scheduleSave(runtime)
     }
@@ -236,6 +287,7 @@ struct DesktopNotifications {
         closeNotificationService(self.serviceHandle, id, reason)
     }
 
+    // Closes the notification for a code after it has been used.
     fn CloseUsedCode(&self, id u32, runtime sinty.Runtime) void {
         self.close(id, 3, runtime)
     }
@@ -253,44 +305,88 @@ struct DesktopNotifications {
         self.scheduleSave(runtime)
     }
 
-    fn handle(
-        &self, code u64, item *void, settings gio.Settings, fullscreen bool,
-        runtime sinty.Runtime
-    ) void {
-        if code == notificationSaveCode() {
-            self.pendingSave = 0
-            self.manager.Save()
-            return
-        }
-        if code == refreshNotificationsCode() {
-            if self.manager.Prune() { self.scheduleSave(runtime) }
-            self.refresh(runtime.Emitter())
-            return
-        }
-        if code == clearNotificationsCode() {
-            self.clear(runtime)
-            return
-        }
-        if code == disableFocusCode() {
-            deactivateNotificationFocus(settings,
-                notificationFocus(settings, fullscreen, self.presenting))
-            self.SyncFocus(settings, fullscreen)
-            return
-        }
-        if isNull(item) return
-        const value = parse.U64(sinty.ObjectText(item, "id")) else { return }
-        const id = u32.From(value) else { return }
-        const payload = sinty.ObjectText(item, "payload")
-        if code == clearNotificationGroupCode() {
-            const history = self.manager.History()
+    fn refreshHistory(&self, runtime sinty.Runtime) void {
+        const before = self.manager.History()
+        if self.manager.Prune() {
             var index = 0
-            while index < history.Len() {
-                const entry = col.At(history, index)
-                if entry.GroupKey() == payload {
-                    self.close(entry.Id, 2, runtime)
-                }
+            while index < before.Len() {
+                const old = col.At(before, index)
+                if !old.Restored { self.releaseRemovedOwner(old.Id) }
                 index += 1
             }
+        }
+        const retention = f64.From(notificationRetentionDays())
+        const owner = self.state.Pointer()
+        if retention != sinty.ObjectNumber(owner, "retention", -1.0) {
+            sinty.SetObjectNumber(owner, "retention", retention)
+            self.manager.dirty = true
+        }
+        if self.manager.dirty { self.scheduleSave(runtime) }
+        self.refresh(runtime.Emitter())
+    }
+
+    fn clearHistoryGroup(&self, payload String, runtime sinty.Runtime) void {
+        const history = self.manager.History()
+        var index = 0
+        while index < history.Len() {
+            const entry = col.At(history, index)
+            if entry.GroupKey() == payload {
+                discard hideNotificationBanner(&self.display, entry.Id, "")
+                discard self.manager.Remove(entry.Id)
+                closeNotificationService(self.serviceHandle, entry.Id, 2)
+            }
+            index += 1
+        }
+        self.refresh(runtime.Emitter())
+        self.scheduleSave(runtime)
+    }
+
+    fn handleItemAction(
+        &self,
+        code u64,
+        id u32,
+        payload String,
+        runtime sinty.Runtime
+    ) void {
+        if code == notificationClosedCode() {
+            self.close(id, 3, runtime)
+            return
+        }
+        if code == notificationDismissedCode() {
+            self.close(id, 2, runtime)
+            return
+        }
+        if code == notificationExpiredCode() {
+            if hideNotificationBanner(&self.display, id,
+                payload) && self.manager.indexOf(id) < 0 {
+                closeNotificationService(self.serviceHandle, id, 1)
+            }
+            return
+        }
+        if code == notificationActionCode() {
+            sendNotificationAction(self.serviceHandle, id, "ActionInvoked",
+                payload)
+            return
+        }
+        if code == notificationReplyCode() && texts.Trim(payload) != "" {
+            sendNotificationAction(self.serviceHandle, id,
+                "NotificationReplied", payload)
+            self.close(id, 2, runtime)
+        }
+    }
+
+    fn handleItem(
+        &self,
+        code u64,
+        item *void,
+        id u32,
+        payload String,
+        settings gio.Settings,
+        fullscreen bool,
+        runtime sinty.Runtime
+    ) void {
+        if code == clearNotificationGroupCode() {
+            self.clearHistoryGroup(payload, runtime)
             return
         }
         if code == expandNotificationGroupCode() {
@@ -307,30 +403,44 @@ struct DesktopNotifications {
             }
             return
         }
-        if code == notificationClosedCode() {
-            self.close(id, 3, runtime)
-            return
-        }
-        if code == notificationDismissedCode() {
-            self.close(id, 2, runtime)
-            return
-        }
-        if code == notificationExpiredCode() {
-            if hideNotificationBanner(&self.display, id, payload) {
-                closeNotificationService(self.serviceHandle, id, 1)
-            }
-            return
-        }
-        if code == notificationActionCode() {
-            sendNotificationAction(self.serviceHandle, id, "ActionInvoked", payload)
-            return
-        }
-        if code == notificationReplyCode() && texts.Trim(payload) != "" {
-            sendNotificationAction(self.serviceHandle, id, "NotificationReplied", payload)
-            self.close(id, 2, runtime)
-        }
+        self.handleItemAction(code, id, payload, runtime)
     }
 
+    fn handle(
+        &self,
+        code u64,
+        item *void,
+        settings gio.Settings,
+        fullscreen bool,
+        runtime sinty.Runtime
+    ) void {
+        if code == notificationSaveCode() {
+            self.pendingSave = 0
+            self.manager.Save()
+            return
+        }
+        if code == refreshNotificationsCode() {
+            self.refreshHistory(runtime)
+            return
+        }
+        if code == clearNotificationsCode() {
+            self.clear(runtime)
+            return
+        }
+        if code == disableFocusCode() {
+            deactivateNotificationFocus(settings,
+                notificationFocus(settings, fullscreen, self.presenting))
+            self.SyncFocus(settings, fullscreen)
+            return
+        }
+        if isNull(item) return
+        const value = parse.U64(sinty.ObjectText(item, "id")) else { return }
+        const id = u32.From(value) else { return }
+        const payload = sinty.ObjectText(item, "payload")
+        self.handleItem(code, item, id, payload, settings, fullscreen, runtime)
+    }
+
+    // Disconnects notification listeners and timers.
     fn Stop(&self) void {
         if self.pendingSave != 0 {
             discard glib.SourceRemove(self.pendingSave)
@@ -339,11 +449,13 @@ struct DesktopNotifications {
         self.manager.Flush()
         self.manager.StopCodes()
         closeNotificationDisplay(&self.display)
+        stopNotificationService(self.serviceHandle)
     }
 }
 
 fn newDesktopNotificationService(
-    emitter sinty.Emitter, firstId u32
+    emitter sinty.Emitter,
+    firstId u32
 ) Option<NotificationService> {
     match sinty.SessionBus() {
         Some(bus): {
@@ -358,15 +470,21 @@ fn newDesktopNotificationService(
     }
 }
 
+// Creates the desktop notification controller.
 fn NewDesktopNotifications(
-    app sit.Application, sidebar Sidebar, emitter sinty.Emitter
+    app sit.Application,
+    sidebar Sidebar,
+    emitter sinty.Emitter
 ) DesktopNotifications {
     const manager = NewNotificationManager(emitter)
-    const serviceHandle = newDesktopNotificationService(emitter, manager.NextId())
+    const serviceHandle = newDesktopNotificationService(emitter,
+        manager.NextId())
     const center = NewNotificationCenter(emitter.Handler(disableFocusCode()))
     const shade = NewNotificationCenter(emitter.Handler(disableFocusCode()))
     const widget = sit.WidgetFrom(center.Root.Pointer(), false)
     const state = gio.NewCancellable()
+    sinty.SetObjectNumber(state.Pointer(), "retention",
+        f64.From(notificationRetentionDays()))
     sidebar.SetNotifications(widget, emitter.Handler(clearNotificationsCode()))
     sidebar.SetShadeNotifications(sit.WidgetFrom(shade.Root.Pointer(), false))
     const retained = SidebarFrom(sidebar.Pointer())
@@ -374,14 +492,19 @@ fn NewDesktopNotifications(
         manager = manager display = NewNotificationDisplay(app)
         center = center shade = shade state = state sidebar = retained
         serviceHandle = serviceHandle
-        pendingSave = 0 digestTimer = 0 presenting = false suppressAwaySound = false
+        pendingSave = 0
+        digestTimer = 0
+        presenting = false
+        suppressAwaySound = false
     }
     notifications.refresh(emitter)
     notifications
 }
 
 fn connectDesktopNotificationSettings(
-    emitter sinty.Emitter, key String, code u64
+    emitter sinty.Emitter,
+    key String,
+    code u64
 ) Option<gio.Settings> {
     const schema = notificationSoundSchema()
     if !gio.SchemaHasKey(schema, key) return .None
@@ -391,4 +514,11 @@ fn connectDesktopNotificationSettings(
         emitter.Handler(code)
     )
     .Some(settings)
+}
+
+fn stopNotificationService(serviceHandle Option<NotificationService>) void {
+    match serviceHandle {
+        Some(found): found.Stop()
+        None: {}
+    }
 }

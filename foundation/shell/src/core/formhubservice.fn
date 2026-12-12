@@ -1,0 +1,227 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit.gio as gio
+import sit.glib
+import std.text
+
+fn formHubPath() String { "/dev/sinty/Hub" }
+
+fn formHubInterface() String { "dev.sinty.Hub1" }
+
+fn formHubDocument() String {
+    "<node><interface name='dev.sinty.Hub1'>" +
+        "<method name='RegisterAccount'><arg type='a{sv}'/></method>" +
+        "<method name='Publish'><arg type='a{sv}'/></method>" +
+        "<method name='Withdraw'><arg type='s'/><arg type='s'/></method>" +
+        "<signal name='ActionRequested'><arg type='s'/><arg type='s'/>" +
+        "<arg type='s'/></signal></interface></node>"
+}
+
+fn formHubFile() String {
+    glib.GetUserStateDir() + "/singularity/hub.json"
+}
+
+fn formHubRead() sinty.Variant {
+    const data = sinty.ReadTextFile(formHubFile())
+    if data != "" {
+        match sinty.VariantFromJson(data, "(aa{sv}aa{sv}as)") {
+            Some(found): { return found }
+            None: { warning("Hub: cannot read " + formHubFile()) }
+        }
+    }
+    var accounts = sinty.NewVariantBuilder("aa{sv}")
+    var items = sinty.NewVariantBuilder("aa{sv}")
+    var read = sinty.NewVariantBuilder("as")
+    sinty.VariantTuple3(accounts.End(), items.End(), read.End())
+}
+
+fn formHubData(state *void) sinty.Variant {
+    match sinty.ObjectVariant(state, "hub-snapshot") {
+        Some(found): found
+        None: formHubRead()
+    }
+}
+
+fn formHubSave(state *void) void {
+    if !sinty.ObjectHas(state, "hub-dirty") return
+    sinty.ForgetObjectData(state, "hub-dirty")
+    discard glib.MkdirWithParents(glib.GetUserStateDir() + "/singularity", 448)
+    if !sinty.WritePrivateFile(formHubFile(),
+        sinty.VariantToJson(formHubData(state))) {
+        warning("Hub: cannot save " + formHubFile())
+    }
+}
+
+fn formHubChanged(state *void, snapshot sinty.Variant) void {
+    sinty.SetObjectVariant(state, "hub-snapshot", snapshot)
+    const screens = sinty.ObjectPointer(state, "hub-screens")
+    if !isNull(screens) { sinty.EmitObjectEvent(screens, "refresh") }
+    if sinty.ObjectHas(state, "hub-dirty") return
+    sinty.SetObjectText(state, "hub-dirty", "1")
+    const hold = gio.CancellableFrom(state, false)
+    discard glib.TimeoutAddFull(0, 400, fn() bool capture($hold) {
+        formHubSave(hold.Pointer())
+        false
+    })
+}
+
+fn formHubLookup(
+    rows sinty.Variant,
+    account String,
+    id String
+) Option<sinty.Variant> {
+    var i = 0
+    while i < rows.Len() {
+        const row = rows.At(i)
+        i += 1
+        if row.LookupText("id", "") != id continue
+        if account == "" || row.LookupText("account", "") == account {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+fn formHubPut(
+    state *void,
+    account String,
+    id String,
+    replacement Option<sinty.Variant>
+) void {
+    const data = formHubData(state)
+    const position = if account == "" { 0 } else { 1 }
+    const rows = data.At(position)
+    var next = sinty.NewVariantBuilder("aa{sv}")
+    var found = false
+    var i = 0
+    while i < rows.Len() {
+        const row = rows.At(i)
+        i += 1
+        const same = account == "" || row.LookupText("account", "") == account
+        if !same || row.LookupText("id", "") != id {
+            next.Add(row)
+            continue
+        }
+        match replacement {
+            Some(value): next.Add(value)
+            None: {}
+        }
+        found = true
+    }
+    if !found {
+        match replacement {
+            Some(value): next.Add(value)
+            None: { return }
+        }
+    }
+    if account == "" {
+        formHubChanged(state, sinty.VariantTuple3(next.End(), data.At(1),
+            data.At(2)))
+    } else {
+        formHubChanged(state, sinty.VariantTuple3(data.At(0), next.End(),
+            data.At(2)))
+    }
+}
+
+fn formHubValid(id String) bool {
+    id != "" && !text.Contains(id, "\n")
+}
+
+fn formHubRegister(state *void, fields sinty.Variant) bool {
+    const account = match services.HubAccountOf(fields) {
+        Some(found): found
+        None: { return false }
+    }
+    if !formHubValid(account.Id) || HubFromNotifications(account.Id) {
+        return false
+    }
+    formHubPut(state, "", account.Id, .Some(account.ToVariant()))
+    true
+}
+
+fn formHubPublish(state *void, fields sinty.Variant) bool {
+    const item = match services.HubItemOf(fields) {
+        Some(found): found
+        None: { return false }
+    }
+    if !formHubValid(item.Id) || HubFromNotifications(item.Account) return false
+    match formHubLookup(formHubData(state).At(0), "", item.Account) {
+        Some(_): formHubPut(state, item.Account, item.Id,
+            .Some(item.ToVariant()))
+        None: { return false }
+    }
+    true
+}
+
+fn formHubMethod(state *void, call sinty.Invocation, args sinty.Variant) void {
+    const bad = "org.freedesktop.DBus.Error.InvalidArgs"
+    if call.Method == "RegisterAccount" {
+        if !formHubRegister(state, args.At(0)) {
+            call.Fail(bad, "invalid account") return
+        }
+    } else {
+        if call.Method == "Publish" {
+            if !formHubPublish(state, args.At(0)) {
+                call.Fail(bad, "invalid item") return
+            }
+        } else {
+            if call.Method != "Withdraw" {
+                call.Fail(sinty.BusErrorUnknownMethod(), call.Method)
+                return
+            }
+            const account = args.At(0).Text()
+            if !formHubValid(account) || HubFromNotifications(account) {
+                call.Fail(bad, "invalid account")
+                return
+            }
+            formHubPut(state, account, args.At(1).Text(), .None)
+        }
+    }
+    call.ReturnEmpty()
+}
+
+fn startFormHub(state *void) Option<own sinty.Export> {
+    sinty.SetObjectVariant(state, "hub-snapshot", formHubRead())
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const owner = gio.CancellableFrom(state, false)
+    const exported = bus.Export(formHubPath(), formHubDocument(),
+        formHubInterface(),
+        fn(call sinty.Invocation, args sinty.Variant) void capture($owner) {
+            formHubMethod(owner.Pointer(), call, args)
+        }) else problem {
+        warning("Hub: " + problem)
+        return .None
+    }
+    const name = bus.OwnNameWith("dev.sinty.Hub", 3,
+        fn() void { warning("Hub: name lost") })
+    sinty.OnObjectEvent(state, "stop", fn() void capture(state, name) {
+        formHubSave(state)
+        releaseShellBusName(name)
+    })
+    .Some($exported)
+}
+
+fn formHubDeliver(state *void, account String, id String, choice String) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    match formHubLookup(formHubData(state).At(0), "", account) {
+        Some(source): {
+            const app = source.LookupText("app", "")
+            if app != "" {
+                services.DeliverHubAction(bus, app, account, id, choice)
+                return
+            }
+        }
+        None: {}
+    }
+    bus.Emit(formHubPath(), formHubInterface(), "ActionRequested",
+        sinty.VariantTuple3(sinty.VariantText(account), sinty.VariantText(id),
+            sinty.VariantText(choice)))
+}

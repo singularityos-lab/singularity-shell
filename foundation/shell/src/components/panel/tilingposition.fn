@@ -1,0 +1,419 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as numeric
+import sit
+import sit.display
+import sit.glib
+import std.text
+import texts
+import std.parse
+
+fn panelScrollBackCode() u64 { 250 }
+fn panelScrollForwardCode() u64 { 251 }
+fn panelOrganizeCode() u64 { 252 }
+
+fn movePanelThumb(track sit.Fixed, position f64, fraction f64) void {
+    const thumb = sit.BoxFrom(
+        sinty.ObjectPointer(track.Pointer(), "thumb"), false
+    )
+    const size = numeric.RoundInt(50.0 * numeric.Clamp(fraction, 0.0, 1.0))
+    const width = numeric.ClampInt(size, 12, 50)
+    const x = f64.From(50 - width) * numeric.Clamp(position, 0.0, 1.0)
+    thumb.SetSizeRequest(width, 8)
+    track.Move(thumb, 4.0 + x, 5.0)
+}
+
+fn panelScrollDelta(
+    owner *void,
+    dx f64,
+    dy f64,
+    emitter sinty.Emitter
+) bool {
+    const delta = if numeric.Abs(dx) > numeric.Abs(dy) { dx } else { dy }
+    const distance = sinty.ObjectNumber(owner, "wheel", 0.0) + delta
+    if numeric.Abs(distance) < 1.0 {
+        sinty.SetObjectNumber(owner, "wheel", distance)
+        return true
+    }
+    sinty.SetObjectNumber(owner, "wheel", 0.0)
+    const code = if distance > 0.0 {
+        panelScrollForwardCode()
+    } else {
+        panelScrollBackCode()
+    }
+    desktopTextEvent(emitter, code, sinty.ObjectText(owner, "output"))
+    true
+}
+
+fn newTilingPosition(
+    monitor Option<display.Monitor>,
+    emitter sinty.Emitter
+) sit.Fixed {
+    const track = sit.NewFixed()
+    track.SetSizeRequest(58, 18)
+    track.SetValign(.Center)
+    track.AddCssClass("tiling-position-track")
+    track.SetTooltipText(i18n.Tr("Scrolling position"))
+    const thumb = sit.NewBox(.Horizontal, 0)
+    thumb.AddCssClass("tiling-position-thumb")
+    track.Put(thumb, 4.0, 5.0)
+    const owner = track.Pointer()
+    sinty.SetObjectPointer(owner, "thumb", thumb.Pointer())
+    sinty.SetObjectText(owner, "output", dockMonitorName(monitor))
+    movePanelThumb(track, 0.5, 1.0)
+    const wheel = sit.NewEventControllerScroll(
+        sit.EventControllerScrollFlagsBothAxes()
+    )
+    discard wheel.ConnectScroll(fn(x f64, y f64) bool capture(owner, emitter) {
+        panelScrollDelta(owner, x, y, emitter)
+    })
+    discard wheel.ConnectScrollEnd(fn() void capture(owner) {
+        sinty.SetObjectNumber(owner, "wheel", 0.0)
+    })
+    track.AddController(wheel)
+    track.SetVisible(false)
+    track
+}
+
+fn panelViewport(
+    layout ScrollingColumns,
+    monitor Option<display.Monitor>
+) display.Rectangle {
+    const geometry = match monitor {
+        Some(output): output.GetGeometry()
+        None: { return layout.area }
+    }
+    var index = 0
+    while index < layout.outputs.Len() {
+        const rect = col.At(layout.outputs, index).rect
+        index += 1
+        const x = rect.X + rect.Width / 2
+        const y = rect.Y + rect.Height / 2
+        if x < geometry.X || x >= geometry.X + geometry.Width { continue }
+        if y >= geometry.Y && y < geometry.Y + geometry.Height { return rect }
+    }
+    geometry
+}
+
+methods desktopPanel {
+    fn UpdatePosition(self, manager TilingManager) void {
+        const track = sit.FixedFrom(self.positionTrack.Pointer(), false)
+        const count = manager.layout.columns.Len()
+        const active = manager.scrolling && count > 0
+        track.SetVisible(active ||
+            manager.settings.GetBoolean("bar-layout-edit-mode"))
+        if !active return
+        const area = panelViewport(manager.layout, self.monitor)
+        const viewport = f64.From(numeric.MaxInt(1, area.Width))
+        const size = manager.layout.LogicalX(count) - manager.layout.gap
+        const span = f64.From(size) - viewport
+        const start = manager.layout.offset +
+            f64.From(area.X - manager.layout.area.X)
+        const progress = if span > 0.5 { start / span } else { 0.5 }
+        const fraction = if size > 0 { viewport / f64.From(size) } else { 1.0 }
+        movePanelThumb(track, progress, fraction)
+    }
+}
+
+fn nearestPanelColumn(layout ScrollingColumns, center f64) i32 {
+    var distance = 0.0
+    var nearest = -1
+    var left = f64.From(layout.area.X) - layout.offset
+    var i = 0
+    while i < layout.columns.Len() {
+        const width = layout.Width(col.At(layout.columns, i))
+        const middle = left + f64.From(width) / 2.0
+        const gap = numeric.Abs(middle - center)
+        if nearest < 0 || gap < distance {
+            nearest = i
+            distance = gap
+        }
+        left += f64.From(width + layout.gap)
+        i += 1
+    }
+    nearest
+}
+
+methods TilingManager {
+    // Moves focus to the adjacent column on the panel's output.
+    fn ScrollMonitor(
+        &self,
+        windows AppWindows,
+        connector String,
+        step i32
+    ) void {
+        if !self.scrolling || self.overviewActive return
+        if !self.safeMode.Allows(.Tiling) return
+        const count = self.layout.columns.Len()
+        if count < 2 return
+        const monitor = desktopMonitorByConnector(connector)
+        const area = panelViewport(self.layout, monitor)
+        const center = f64.From(area.X) + f64.From(area.Width) / 2.0
+        const nearest = nearestPanelColumn(self.layout, center)
+        const target = numeric.ClampInt(nearest + step, 0, count - 1)
+        if target == nearest return
+        const column = col.At(self.layout.columns, target)
+        const key = col.TextAt(column.windows, 0)
+        self.focused = text.Copy(key)
+        const left = self.layout.area.X + self.layout.LogicalX(target)
+        self.layout.offset = f64.From(left) +
+            f64.From(self.layout.Width(column)) / 2.0 - center
+        self.layout.ClampOffset()
+        windows.Activate(key)
+        self.place("", tilingAnimate())
+    }
+}
+
+methods SecondaryShell {
+    // Tracks the visible columns for the current monitor layout.
+    fn UpdatePositions(&self, manager TilingManager) void {
+        var i = 0
+        while i < self.panels.Len() {
+            const panel = self.panels.Take(i)
+            panel.UpdatePosition(manager)
+            self.panels.Put(i, $panel)
+            i += 1
+        }
+    }
+}
+
+struct panelSlot {
+    output String
+    anchor i32
+}
+
+fn panelSlotAt(panel desktopPanel, x i32, y i32) Option<panelSlot> {
+    const track = sit.FixedFrom(panel.positionTrack.Pointer(), false)
+    if !track.GetMapped() || !track.GetVisible() return .None
+    const bounds = match sinty.WidgetBounds(
+        sit.WidgetFrom(track.Pointer(), false), panel.Window
+    ) {
+        Some(found): found
+        None: { return .None }
+    }
+    const geometry = match retainPanelMonitor(panel.monitor) {
+        Some(output): output.GetGeometry()
+        None: { return .None }
+    }
+    const px = f64.From(x - geometry.X) - bounds.X
+    const py = f64.From(y - geometry.Y) - bounds.Y
+    if px < 0.0 || py < 0.0 || px >= bounds.Width || py >= bounds.Height {
+        return .None
+    }
+    .Some(panelSlot {
+        output = dockMonitorName(panel.monitor)
+        anchor = geometry.X + numeric.RoundInt(bounds.X + bounds.Width / 2.0)
+    })
+}
+
+fn findPanelSlot(
+    primary desktopPanel,
+    &secondary SecondaryShell,
+    x i32,
+    y i32
+) Option<panelSlot> {
+    match panelSlotAt(primary, x, y) {
+        Some(found): { return .Some($found) }
+        None: {}
+    }
+    var i = 0
+    while i < secondary.panels.Len() {
+        const panel = secondary.panels.Take(i)
+        const slot = panelSlotAt(panel, x, y)
+        secondary.panels.Put(i, $panel)
+        match $slot {
+            Some(found): { return .Some($found) }
+            None: {}
+        }
+        i += 1
+    }
+    .None
+}
+
+struct panelHover {
+    pending u32
+    key String
+    output String
+    anchor i32
+    cursor i32
+    organizer Option<sit.Window>
+
+    fn Stop(&self) void {
+        if self.pending != 0 { discard glib.SourceRemove(self.pending) }
+        self.pending = 0
+        self.key = ""
+        match retainSlotOrganizer(self.organizer) {
+            Some(window): closeTilingSlotOrganizer(window)
+            None: {}
+        }
+        self.organizer = .None
+    }
+
+    fn Open(
+        &self,
+        app sit.Application,
+        windows AppWindows,
+        manager TilingManager,
+        catalog DesktopAppCatalog
+    ) void {
+        if self.pending == 0 return
+        self.pending = 0
+        if !manager.scrolling || manager.dragged != self.key {
+            self.Stop()
+            return
+        }
+        const output = match desktopMonitorByConnector(self.output) {
+            Some(found): found
+            None: {
+                self.Stop()
+                return
+            }
+        }
+        var order = texts.NewList()
+        var i = 0
+        while i < manager.layout.columns.Len() {
+            const column = col.At(manager.layout.columns, i)
+            var j = 0
+            while j < column.windows.Len() {
+                order.Append(col.TextAt(column.windows, j))
+                j += 1
+            }
+            i += 1
+        }
+        const window = newTilingSlotOrganizer(
+            app, windows, order, self.key, output, self.anchor,
+            self.cursor, catalog
+        )
+        window.Present()
+        self.organizer = .Some($window)
+    }
+
+    fn Move(
+        self,
+        &manager TilingManager,
+        window sit.Window,
+        x i32
+    ) void {
+        const target = updateTilingSlotCursor(window, x)
+        const index = manager.layout.Find(self.key)
+        if target < 0 || index < 0 return
+        const at = numeric.MinInt(target, manager.layout.columns.Len() - 1)
+        if index == at return
+        const column = manager.layout.columns.RemoveAt(index)
+        manager.layout.columns.Insert(at, $column)
+        manager.place(self.key, false)
+    }
+
+    fn Handle(
+        &self,
+        &manager TilingManager,
+        primary desktopPanel,
+        &secondary SecondaryShell,
+        value String,
+        runtime sinty.Runtime
+    ) bool {
+        const args = texts.Split(value, 32)
+        if args.Len() != 8 || args.At(2) != "0" return false
+        const key = args.At(0)
+        if args.At(1) == "0" || key != self.key { self.Stop() }
+        if manager.dragged != key || key == "" return false
+        const x = parse.I32(args.At(5)) else { return false }
+        const y = parse.I32(args.At(6)) else { return false }
+        const end = args.At(1) == "2"
+        match retainSlotOrganizer(self.organizer) {
+            Some(window): {
+                self.Move(&manager, window, x)
+                if end {
+                    self.Stop()
+                    manager.ResetDrag()
+                    manager.place("", tilingAnimate())
+                }
+                return true
+            }
+            None: {}
+        }
+        if end {
+            self.Stop()
+            return false
+        }
+        const slot = match findPanelSlot(primary, &secondary, x, y) {
+            Some(found): found
+            None: {
+                self.Stop()
+                return false
+            }
+        }
+        self.cursor = x
+        if self.pending != 0 && self.output == slot.output return true
+        self.Stop()
+        self.key = text.Copy(key)
+        self.anchor = slot.anchor
+        self.output = text.Copy(slot.output)
+        self.pending = runtime.After(1000, panelOrganizeCode())
+        true
+    }
+}
+
+fn newPanelHover() panelHover {
+    panelHover {
+        pending = 0
+        key = ""
+        output = ""
+        anchor = 0
+        cursor = 0
+        organizer = .None
+    }
+}
+
+fn retainSlotOrganizer(window Option<sit.Window>) Option<sit.Window> {
+    match window {
+        Some(found): .Some(sit.WindowFrom(found.Pointer(), false))
+        None: .None
+    }
+}
+
+fn panelTilingEvent(
+    event sinty.Event,
+    &tiling TilingManager,
+    &hover panelHover,
+    panel desktopPanel,
+    &outputs SecondaryShell,
+    tracker AppWindows,
+    runtime sinty.Runtime
+) bool {
+    const code = event.Code
+    if code == tilingUpdateCode() {
+        tiling.Schedule(runtime)
+        return true
+    }
+    if code == tilingRecalculateCode() {
+        tiling.Apply(tracker)
+        if !tiling.scrolling || tiling.dragged == "" { hover.Stop() }
+        panel.UpdatePosition(tiling)
+        outputs.UpdatePositions(tiling)
+        return true
+    }
+    if !event.HasItem() return false
+    if code == tilingInteractionCode() {
+        const value = sinty.ObjectText(event.ItemPointer(),
+            "tiling-interaction")
+        if !hover.Handle(&tiling, panel, &outputs, value, runtime) {
+            tiling.Drag(tracker, value)
+        }
+        panel.UpdatePosition(tiling)
+        outputs.UpdatePositions(tiling)
+        return true
+    }
+    if code != panelScrollBackCode() && code != panelScrollForwardCode() {
+        return false
+    }
+    const step = if code == panelScrollBackCode() { -1 } else { 1 }
+    const connector = sinty.ObjectText(event.ItemPointer(), "value")
+    tiling.ScrollMonitor(tracker, connector, step)
+    panel.UpdatePosition(tiling)
+    outputs.UpdatePositions(tiling)
+    true
+}

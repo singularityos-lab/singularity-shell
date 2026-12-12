@@ -1,0 +1,341 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.plugins as plugins
+import sinty.system as system
+import sit
+import sit.gio
+import sit.glib
+import sit.gobject
+import sit.peas as peas
+import std.text
+import texts
+
+fn appPluginBaseDirs() texts.List {
+    var dirs = texts.NewList()
+    const paths = texts.Split(glib.Getenv("SINGULARITY_APP_PLUGIN_PATH"), 58)
+    var index = 0
+    while index < paths.Len() {
+        appendPluginDir(&dirs, paths.At(index))
+        index += 1
+    }
+    var prefixes = texts.NewList()
+    match glib.FileReadLink("/proc/self/exe") {
+        Ok(exe): appendPluginDir(&prefixes,
+            glib.PathGetDirname(glib.PathGetDirname(exe)))
+        Err(_): {}
+    }
+    appendPluginDir(&prefixes, "/usr")
+    const libs = texts.Fields(
+        "lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu")
+    index = 0
+    while index < prefixes.Len() {
+        var item = 0
+        while item < libs.Len() {
+            const base = prefixes.At(index) + "/" + libs.At(item)
+            appendPluginDir(&dirs, base + "/singularity/app-plugins")
+            item += 1
+        }
+        index += 1
+    }
+    appendPluginDir(&dirs, "/opt/local/lib/singularity/app-plugins")
+    appendPluginDir(&dirs, glib.GetUserDataDir() + "/singularity/app-plugins")
+    dirs
+}
+
+fn appPluginScan(engine peas.Engine, path String) void {
+    if !glib.FileTest(path, glib.FileTestIsDir()) return
+    engine.AddSearchPath(path, path)
+    const entries = system.DirectoryNames(path)
+    var index = 0
+    while index < entries.Len() {
+        const child = path + "/" + entries.At(index)
+        if glib.FileTest(child, glib.FileTestIsDir()) {
+            engine.AddSearchPath(child, child)
+        }
+        index += 1
+    }
+}
+
+fn appPluginCatalog() peas.Engine {
+    const engine = peas.NewEngine()
+    const dirs = appPluginBaseDirs()
+    var index = 0
+    while index < dirs.Len() {
+        const dir = dirs.At(index)
+        index += 1
+        const entries = system.DirectoryNames(dir)
+        var item = 0
+        while item < entries.Len() {
+            appPluginScan(engine, dir + "/" + entries.At(item))
+            item += 1
+        }
+    }
+    engine.RescanPlugins()
+    engine
+}
+
+fn appPluginVisit(engine peas.Engine, $visit fn(peas.PluginInfo) void) void {
+    var seen = texts.NewList()
+    var index u32 = 0
+    const count = engine.GetNItems()
+    while index < count {
+        const item = engine.GetObject(index)
+        index += 1
+        match item {
+            Some(found): {
+                const info = peas.PluginInfoFrom(found.Pointer(), false)
+                if info.IsHidden() || !plugins.IsAppPlugin(info) continue
+                const module = info.GetModuleName()
+                if seen.Contains(module) continue
+                seen.Append(text.Copy(module))
+                visit(info)
+            }
+            None: {}
+        }
+    }
+}
+
+fn appPluginHosts(engine peas.Engine) texts.List {
+    var hosts = texts.NewList()
+    var index = 0
+    while index < overviewWidgetCount() {
+        const provider = overviewWidgetAt(index)
+        index += 1
+        if isNull(provider) continue
+        const id = overviewWidgetHost(provider)
+        if text.StartsWith(id, "dev.sinty.") { appendPluginDir(&hosts, id) }
+    }
+    var item u32 = 0
+    const count = engine.GetNItems()
+    while item < count {
+        const found = engine.GetObject(item)
+        item += 1
+        match found {
+            Some(obj): {
+                const info = peas.PluginInfoFrom(obj.Pointer(), false)
+                if info.IsHidden() continue
+                const ids = plugins.PluginHostsOf(info)
+                index = 0
+                while index < ids.Len() {
+                    appendPluginDir(&hosts, ids.At(index))
+                    index += 1
+                }
+            }
+            None: {}
+        }
+    }
+    hosts
+}
+
+fn appPluginToggle(
+    row sinty.SwitchRow,
+    info peas.PluginInfo,
+    settings gio.Settings
+) void {
+    const toggle = row.Switch.Pointer()
+    const prefs = gio.SettingsFrom(settings.Pointer(), false)
+    const plugin = peas.PluginInfoFrom(info.Pointer(), false)
+    discard gobject.ConnectNotice(toggle, "notify::active",
+        fn() void capture(toggle, $prefs, $plugin) {
+            const enabled = sit.SwitchFrom(toggle, false).GetActive()
+            if plugins.IsPluginEnabled(prefs, plugin) != enabled {
+                plugins.SetPluginEnabled(prefs, plugin, enabled)
+            }
+        })
+}
+
+fn appPluginRow(info peas.PluginInfo) sinty.SwitchRow {
+    const domain = plugins.BindPluginTranslations(info)
+    var title = info.GetName()
+    var detail = info.GetDescription()
+    if domain != "" {
+        title = i18n.TrIn(domain, title)
+        if detail != "" { detail = i18n.TrIn(domain, detail) }
+    }
+    const settings = sinty.SafeSettings(desktopIdentifier())
+    var enabled = plugins.IsAppShipped(info)
+    match settings {
+        Some(prefs): {
+            if gio.SettingsHasKey(prefs, "enabled-plugins") {
+                enabled = plugins.IsPluginEnabled(prefs, info)
+                const row = sinty.NewSwitchRow(title, detail, enabled)
+                row.Action.AddPrefix(pluginRowIcon(info.GetIconName()))
+                appPluginToggle(row, info, prefs)
+                return row
+            }
+        }
+        None: {}
+    }
+    const row = sinty.NewSwitchRow(title, detail, enabled)
+    row.Action.AddPrefix(pluginRowIcon(info.GetIconName()))
+    row.Action.Row.SetSensitive(false)
+    row
+}
+
+fn appWidgetSync(pointer *void, settings gio.Settings) void {
+    const id = sinty.ObjectText(pointer, "widget-id")
+    const entries = GuardedSettingsValue(settings, "overview-widgets",
+        "a(ssiis)")
+    var count = 0
+    var index = 0
+    while index < entries.Len() {
+        if entries.At(index).At(1).Text() == id { count += 1 }
+        index += 1
+    }
+    const label = sit.LabelFrom(sinty.ObjectPointer(pointer, "placement"),
+        false)
+    const row = sinty.ActionRowFrom(pointer)
+    if count == 0 {
+        label.SetText(i18n.Tr("Not Added"))
+        row.SetSubtitle(i18n.Tr("Add it from the launcher"))
+        return
+    }
+    label.SetText(i18n.Tr("Active"))
+    const pattern = i18n.TrN("Added to the launcher",
+        "Added to the launcher %d times", count)
+    row.SetSubtitle(i18n.Fill1(pattern, "${count}"))
+}
+
+fn appWidgetRow(provider *void) sinty.ActionRow {
+    const row = sinty.NewActionRow(overviewWidgetName(provider),
+        i18n.Tr("Add it from the launcher"))
+    row.AddPrefix(pluginRowIcon(overviewWidgetIcon(provider)))
+    const label = sit.NewLabel(i18n.Tr("Not Added"))
+    label.AddCssClass("dim-label")
+    label.SetValign(.Center)
+    row.AddSuffix(label)
+    const pointer = row.Row.Pointer()
+    sinty.SetObjectText(pointer, "widget-id", overviewWidgetId(provider))
+    sinty.SetObjectPointer(pointer, "placement", label.Pointer())
+    match sinty.SafeSettings(desktopIdentifier()) {
+        Some(prefs): {
+            appWidgetSync(pointer, prefs)
+            const source = prefs.Pointer()
+            displayWatchSetting(pointer, prefs, "overview-widgets",
+                fn() void capture(pointer, source) {
+                    appWidgetSync(pointer, gio.SettingsFrom(source, false))
+                })
+        }
+        None: {}
+    }
+    row
+}
+
+fn appPluginFill(root *void, engine peas.Engine) void {
+    const group = keyGroup(root, "app-plugins")
+    const widgets = keyGroup(root, "app-widgets")
+    group.Clear()
+    widgets.Clear()
+    const id = sinty.ObjectText(root, "app-id")
+    appPluginVisit(engine, fn(info peas.PluginInfo) void capture(root, $id) {
+        if plugins.IsHostedBy(info, id) {
+            keyGroup(root, "app-plugins").AddRow(appPluginRow(info).Action.Row)
+        }
+    })
+    var index = 0
+    while index < overviewWidgetCount() {
+        const provider = overviewWidgetAt(index)
+        index += 1
+        if isNull(provider) continue
+        if overviewWidgetHost(provider) == sinty.ObjectText(root, "app-id") {
+            widgets.AddRow(appWidgetRow(provider).Row)
+        }
+    }
+    group.Root.SetVisible(group.RowCount() > 0)
+    widgets.Root.SetVisible(widgets.RowCount() > 0)
+}
+
+fn appPluginPage(
+    owner *void,
+    id String,
+    name String,
+    back String,
+    engine peas.Engine
+) SettingsPage {
+    const page = pluginPage(owner, name, back)
+    const root = page.Root.Pointer()
+    sinty.SetObjectText(root, "app-id", id)
+    const group = accessGroup(page, i18n.Tr("Plugins"))
+    const widgets = accessGroup(page, i18n.Tr("Widgets"))
+    widgets.SetDescription(i18n.Tr("Widgets run once added to the launcher"))
+    sinty.SetObjectPointer(root, "app-plugins", group.Root.Pointer())
+    sinty.SetObjectPointer(root, "app-widgets", widgets.Root.Pointer())
+    appPluginFill(root, engine)
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        appPluginFill(root, appPluginCatalog())
+    })
+    page
+}
+
+fn appPluginSummary(root *void) String {
+    const count = keyGroup(root, "app-plugins").RowCount()
+    const widgets = keyGroup(root, "app-widgets").RowCount()
+    if widgets == 0 {
+        return i18n.Fill1(i18n.TrN("%d plugin", "%d plugins", count),
+            "${count}")
+    }
+    if count == 0 {
+        return i18n.Fill1(i18n.TrN("%d widget", "%d widgets", widgets),
+            "${widgets}")
+    }
+    i18n.Fill1(i18n.Tr("%d plugins and widgets"), "${count + widgets}")
+}
+
+fn pluginAppIcon(app gio.AppInfo) sit.Image {
+    const icon = match app.GetIcon() {
+        Some(image): {
+            const found = sit.NewImageFromGicon(image)
+            found.SetPixelSize(32)
+            found
+        }
+        None: pluginRowIcon("")
+    }
+    icon.SetMarginEnd(12)
+    icon
+}
+
+fn appPluginLinks(owner *void) void {
+    loadOverviewWidgetManifests()
+    const group = keyGroup(owner, "plugins-apps")
+    group.Clear()
+    const engine = appPluginCatalog()
+    const hosts = appPluginHosts(engine)
+    var index = 0
+    while index < hosts.Len() {
+        const id = hosts.At(index)
+        index += 1
+        const app = match gio.DesktopAppInfoNew(id + ".desktop") {
+            Some(found): found
+            None: { continue }
+        }
+        const name = app.GetName()
+        const page = appPluginPage(owner, id, name, "plugins", engine)
+        const subtitle = appPluginSummary(page.Root.Pointer())
+        const link = pluginLink(owner, name, subtitle, "", page,
+            "plugins-app-" + id)
+        link.AddPrefix(pluginAppIcon(app))
+        group.AddRow(link.Row)
+    }
+    group.Root.SetVisible(group.RowCount() > 0)
+}
+
+fn addAppPluginSettings(page SettingsPage, appId String, owner *void) void {
+    if isNull(owner) return
+    loadOverviewWidgetManifests()
+    const id = if text.EndsWith(appId, ".desktop") {
+        texts.Slice(appId, 0, text.ByteLen(appId) - 8)
+    } else { text.Copy(appId) }
+    const child = appPluginPage(owner, id, i18n.Tr("Plugins"), "app-details",
+        appPluginCatalog())
+    const root = child.Root.Pointer()
+    const count = keyGroup(root, "app-plugins").RowCount() +
+        keyGroup(root, "app-widgets").RowCount()
+    if count == 0 return
+    const subtitle = i18n.Fill1(i18n.TrN("%s item", "%s items", count),
+        "${count}")
+    const link = pluginLink(owner, i18n.Tr("Plugins and Widgets"), subtitle,
+        "application-x-addon-symbolic", child, "app-details-plugins")
+    accessGroup(page, "").AddRow(link.Row)
+}

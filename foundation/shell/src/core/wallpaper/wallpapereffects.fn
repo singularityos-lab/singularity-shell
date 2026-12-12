@@ -1,0 +1,220 @@
+package shell
+
+import sinty
+import sinty.numeric
+import sit
+import sit.display
+import sit.gio
+import sit.glib
+import std.format
+import std.text
+
+fn wallpaperEffectKey(settings gio.Settings) String {
+    dockSettingsString(settings, "wallpaper-effect", "none") + "|" +
+        format.I32(tilingSetting(settings, "wallpaper-effect-blur-radius", 8))
+}
+
+fn wallpaperPixels(
+    path String,
+    width i32,
+    height i32,
+    mode String,
+    radius i32
+) Option<sinty.ScaledImage> {
+    const source = display.NewTextureFromFilename(path) else { return .None }
+    const w = f64.From(source.GetWidth())
+    const h = f64.From(source.GetHeight())
+    if w < 1.0 || h < 1.0 return .None
+    var factor = f64.From(width) / w
+    const vertical = f64.From(height) / h
+    if vertical > factor { factor = vertical }
+    if factor > 1.0 { factor = 1.0 }
+    var decodeW = numeric.MaxInt(1, numeric.CeilInt(w * factor))
+    var decodeH = numeric.MaxInt(1, numeric.CeilInt(h * factor))
+    const largest = numeric.MaxInt(decodeW, decodeH)
+    if largest > 4096 {
+        const ratio = 4096.0 / f64.From(largest)
+        decodeW = numeric.MaxInt(1, numeric.Int(f64.From(decodeW) * ratio))
+        decodeH = numeric.MaxInt(1, numeric.Int(f64.From(decodeH) * ratio))
+    }
+    const image = sinty.LoadScaledImage(path, decodeW, decodeH,
+        true) else { return .None }
+    sinty.ApplyImageEffect($image, mode, radius)
+}
+
+struct wallpaperPair {
+    fromImage Option<sinty.ScaledImage>
+    toImage Option<sinty.ScaledImage>
+}
+
+fn rememberWallpaperTexture(
+    holder *void,
+    key String,
+    result Option<sinty.ScaledImage>
+) void {
+    match result {
+        Some(image): storeWallpaperTexture(holder, key, image)
+        None: {}
+    }
+}
+
+fn storeWallpaperTexture(
+    holder *void,
+    key String,
+    image sinty.ScaledImage
+) void {
+    const data = glib.NewNativeBytes(image.Pixels.Data) else { return }
+    const mode display.MemoryFormat = if image.HasAlpha {
+        .R8G8B8A8
+    } else {
+        .R8G8B8
+    }
+    const texture = display.NewMemoryTexture(image.Width, image.Height, mode,
+        data, image.Pixels.Stride)
+    sinty.SetObjectReference(holder, key, texture.Pointer())
+}
+
+fn clearWallpaperTextures(picture sit.Picture) void {
+    const pointer = picture.Pointer()
+    sinty.ForgetObjectData(pointer, "effect-source")
+    sinty.ForgetObjectData(pointer, "effect-target")
+    sinty.ForgetObjectData(pointer, "effect-pair")
+    sinty.ForgetObjectData(pointer, "effect-ready")
+}
+
+fn useWallpaperTexture(picture sit.Picture, file String) bool {
+    const owner = picture.Pointer()
+    const source = sinty.ObjectText(owner, "effect-from") == file
+    const key = if source { "effect-source" } else { "effect-target" }
+    const texture = sinty.ObjectPointer(owner, key)
+    if isNull(texture) return false
+    picture.SetPaintable(display.TextureFrom(texture, false))
+    true
+}
+
+fn applyWallpaperPair(
+    background sit.Picture,
+    blend sit.Picture,
+    pair wallpaperPair
+) void {
+    const owner = background.Pointer()
+    const from = sinty.ObjectText(owner, "effect-from")
+    const to = sinty.ObjectText(owner, "effect-to")
+    const progress = sinty.ObjectNumber(owner, "effect-progress", 0.0)
+    const value = NewDynamicState(from, to, progress, -1)
+    rememberWallpaperTexture(owner, "effect-source", pair.fromImage)
+    rememberWallpaperTexture(owner, "effect-target", pair.toImage)
+    const other = blend.Pointer()
+    sinty.SetObjectText(other, "effect-from", from)
+    for key in ["effect-source", "effect-target"] {
+        const texture = sinty.ObjectPointer(owner, key)
+        if !isNull(texture) { sinty.SetObjectReference(other, key, texture) }
+    }
+    sinty.SetObjectText(owner, "effect-ready", "1")
+    if from == sinty.ObjectText(owner, "background-image") {
+        sinty.ForgetObjectData(owner, "background-image")
+    }
+    sinty.ForgetObjectData(other, "background-image")
+    setDesktopBackgroundFrame(background, blend, value)
+}
+
+fn presentWallpaper(
+    background sit.Picture,
+    blend sit.Picture,
+    value DynamicWallpaperState
+) void {
+    const settings = gio.NewSettings(desktopIdentifier())
+    const mode = dockSettingsString(settings, "wallpaper-effect", "none")
+    const owner = background.Pointer()
+    if (mode != "grayscale" && mode != "blur") || value.SingleImage() == "" {
+        if sinty.ObjectHas(owner, "effect-pair") {
+            clearWallpaperTextures(background)
+            clearWallpaperTextures(blend)
+            sinty.ForgetObjectData(owner, "background-image")
+            sinty.ForgetObjectData(blend.Pointer(), "background-image")
+        }
+        setDesktopBackgroundFrame(background, blend, value)
+        return
+    }
+    const from = if value.IsBlend() { text.Copy(
+        value.From) } else { value.SingleImage() }
+    const to = if value.IsBlend() { text.Copy(
+        value.To) } else { value.SingleImage() }
+    const signature = wallpaperEffectKey(settings) + "\n" + from + "\n" + to
+    sinty.SetObjectNumber(owner, "effect-progress", value.Progress)
+    if sinty.ObjectText(owner, "effect-pair") == signature {
+        if sinty.ObjectHas(owner, "effect-ready") {
+            setDesktopBackgroundFrame(background, blend, value)
+        }
+        return
+    }
+    clearWallpaperTextures(background)
+    clearWallpaperTextures(blend)
+    sinty.SetObjectText(owner, "effect-pair", signature)
+    sinty.SetObjectText(owner, "effect-from", from)
+    sinty.SetObjectText(owner, "effect-to", to)
+    const width = numeric.Int(sinty.ObjectNumber(owner, "effect-width", 1920.0))
+    const height = numeric.Int(sinty.ObjectNumber(owner, "effect-height",
+        1080.0))
+    const radius = tilingSetting(settings, "wallpaper-effect-blur-radius", 8)
+    const first = sit.PictureFrom(owner, false)
+    const second = sit.PictureFrom(blend.Pointer(), false)
+    const queued = sinty.RunWithResult<wallpaperPair>(
+        fn() wallpaperPair capture($from, $to, $mode, width, height, radius) {
+            const image = wallpaperPixels(from, width, height, mode, radius)
+            const next = if from != to { wallpaperPixels(to, width, height,
+                mode, radius) } else {.None }
+            wallpaperPair { fromImage = $image
+                toImage = $next }
+        },
+        fn(pair wallpaperPair) void capture($first, $second, $signature) {
+            if sinty.ObjectText(first.Pointer(), "effect-pair") != signature {
+                return
+            }
+            applyWallpaperPair(first, second, pair)
+        })
+    if !queued {
+        clearWallpaperTextures(background)
+        setDesktopBackgroundFrame(background, blend, value)
+    }
+}
+
+// The overview uses the smaller image and scales the blur radius with it.
+fn setWorkspaceWallpaper(
+    picture sit.Picture,
+    path String,
+    settings gio.Settings
+) void {
+    const target = picture.Pointer()
+    const signature = wallpaperEffectKey(settings) + "\n" + path
+    if sinty.ObjectText(target, "overview-effect") == signature return
+    sinty.SetObjectText(target, "overview-effect", signature)
+    const mode = dockSettingsString(settings, "wallpaper-effect", "none")
+    if mode != "blur" && mode != "grayscale" {
+        picture.SetFilename(path)
+        return
+    }
+    const radius = numeric.MaxInt(1, tilingSetting(settings,
+        "wallpaper-effect-blur-radius", 8) / 4)
+    const source = text.Copy(path)
+    const fallback = text.Copy(path)
+    const held = sit.PictureFrom(target, false)
+    const queued = sinty.RunWithResult<Option<sinty.ScaledImage>>(
+        fn() Option<sinty.ScaledImage> capture($source, $mode, radius) {
+            const image = sinty.LoadScaledImage(source, 320, 180,
+                true) else { return .None }
+            sinty.ApplyImageEffect($image, mode, radius)
+        },
+        fn(result Option<sinty.ScaledImage>) void capture($held, $fallback,
+            $signature) {
+            if sinty.ObjectText(held.Pointer(),
+                "overview-effect") != signature {
+                return
+            }
+            match result {
+                Some(image): { showWallpaperThumbnail(held, image) }
+                None: { held.SetFilename(fallback) }
+            }
+        })
+    if !queued { picture.SetFilename(path) }
+}

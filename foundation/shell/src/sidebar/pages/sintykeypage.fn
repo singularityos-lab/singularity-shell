@@ -3,63 +3,409 @@ package shell
 import sinty
 import sinty.i18n
 import sit
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
 
-// Sinty Key portable encrypted USB identity and rescue settings page.
-struct SintyKeyPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Current computer Sinty Key status row.
-    StatusRow SettingsValueRow
-    // Dynamic list of connected USB drives eligible for Sinty Key.
-    DrivesBox sit.Box
-    // Dynamic list of trusted devices.
-    TrustedBox sit.Box
+// Maps KeyInfo mode to its icon name (SintyKeyPage.state_icon).
+fn SintyKeyStateIcon(mode String) String {
+    if mode == "trusted" return "sinty-key-open"
+    if mode == "guest" return "sinty-key-guest"
+    "sinty-key-locked"
 }
 
-// Constructs the SintyKeyPage wired to create-key and rescue actions.
-fn NewSintyKeyPage(
-    statusText String,
-    $onBack fn() void,
-    $onMakeKey fn() void,
-    $onRescue fn() void
-) SintyKeyPage {
-    const page = NewSettingsPage(i18n.Tr("Sinty Key"), $onBack)
-
-    const thisComp = sinty.NewPreferencesGroup(i18n.Tr("This Computer"))
-    const statusRow = NewSettingsValueRow(i18n.Tr("Status"), "", statusText)
-    thisComp.AddRow(statusRow.Row.Row)
-    thisComp.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Make a Sinty Key"),
-            i18n.Tr("Store your encrypted home key on a USB drive"),
-            i18n.Tr("Create"),
-            $onMakeKey
-        ).Row.Row
+// Maps KeyInfo mode to its localized description (SintyKeyPage.state_text).
+fn SintyKeyStateText(mode String) String {
+    if mode == "trusted" return i18n.Tr(
+        "Open, this computer is remembered"
     )
-    thisComp.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Rescue This Computer"),
-            i18n.Tr("Recover accounts from an external Sinty OS drive"),
-            "drive-harddisk-symbolic",
-            $onRescue
-        ).Row
-    )
-    page.AddGroup(thisComp)
+    if mode == "guest" return i18n.Tr("Open as a guest")
+    i18n.Tr("Locked")
+}
 
-    const drives = sinty.NewPreferencesGroup(i18n.Tr("Drives"))
-    const drivesBox = sit.NewBox(.Vertical, 4)
-    drives.AddRow(drivesBox)
-    page.AddGroup(drives)
+// Maps trusted device kind to its symbolic icon (SintyKeyPage.device_icon).
+fn SintyKeyDeviceIcon(kind String) String {
+    if kind == "screen" return "video-display-symbolic"
+    if kind == "phone" return "phone-symbolic"
+    "drive-removable-media-symbolic"
+}
 
-    const trusted = sinty.NewPreferencesGroup(i18n.Tr("Trusted Devices"))
-    const trustedBox = sit.NewBox(.Vertical, 4)
-    trusted.AddRow(trustedBox)
-    page.AddGroup(trusted)
+// Maps architecture identifier to a user-facing label (arch_label).
+fn SintyKeyArchLabel(arch String) String {
+    if arch == "aarch64" return i18n.Tr("ARM Computers")
+    if arch == "x86_64" return i18n.Tr("Intel and AMD Computers")
+    text.Copy(arch)
+}
 
-    SintyKeyPage {
-        Page = page
-        StatusRow = statusRow
-        DrivesBox = drivesBox
-        TrustedBox = trustedBox
+// Creates a hidden dim-label status message widget (status_label).
+fn SintyKeyStatusLabel() sit.Label {
+    const lbl = sit.NewLabel("")
+    lbl.AddCssClass("dim-label")
+    lbl.SetWrap(true)
+    lbl.SetXalign(0.0)
+    lbl.SetMarginStart(12)
+    lbl.SetMarginTop(6)
+    lbl.SetVisible(false)
+    lbl
+}
+
+// Creates a centered row suffix button with optional suggested-action styling.
+fn SintyKeyRowButton(label String, suggested bool) sit.Button {
+    const btn = sit.NewButtonWithLabel(label)
+    btn.SetValign(.Center)
+    if suggested {
+        btn.AddCssClass("suggested-action")
     }
+    btn
+}
+
+fn keyGroup(root *void, name String) sinty.PreferencesGroup {
+    sinty.PreferencesGroupFrom(sinty.ObjectPointer(root, name))
+}
+
+fn keyAddGroup(
+    page SettingsPage,
+    name String,
+    title String,
+    detail String
+) sinty.PreferencesGroup {
+    const group = sinty.NewDescribedPreferencesGroup(title, detail)
+    sinty.SetObjectPointer(page.Root.Pointer(), name, group.Root.Pointer())
+    page.AddGroup(group)
+    group
+}
+
+fn keyRow(title String, detail String, icon String) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, detail)
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(32)
+    row.AddPrefix(image)
+    sinty.SetObjectPointer(row.Row.Pointer(), "icon-image", image.Pointer())
+    row
+}
+
+fn keyNext(row sinty.ActionRow, $open fn() void) void {
+    row.Row.SetActivatable(true)
+    row.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+    row.OnActivated($open)
+}
+
+fn keyDate(stamp i64, pattern String) String {
+    if stamp <= 0 return ""
+    const date = glib.FormatLocalTime(glib.LocalTimeAt(stamp),
+        i18n.Tr("%e %B %Y"))
+    i18n.Fill1(pattern, texts.Trim(date))
+}
+
+fn keyTrustedRow(root *void, item sinty.Variant) void {
+    const kind = item.At(0).Text()
+    const id = item.At(1).Text()
+    const detail = keyDate(item.At(4).Int64(), i18n.Tr("Last used %s"))
+    const row = sinty.NewActionRow(item.At(2).Text(), detail)
+    row.SetIconName(SintyKeyDeviceIcon(kind))
+    const revoke = SintyKeyRowButton(i18n.Tr("Revoke"), false)
+    revoke.AddCssClass("destructive-action")
+    discard revoke.ConnectClicked(fn() void capture(root, $kind, $id) {
+        keyCall(root, "Revoke", keyTwo(kind, id),
+            fn(state *void, reply sinty.Variant, problem String) void {
+                discard reply
+                if problem == "" { keyTrusted(state) }
+                else { keyGroup(state,
+                    "trusted").AddRow(sinty.NewActionRow(problem, "").Row) }
+            })
+    })
+    row.AddSuffix(revoke)
+    keyGroup(root, "trusted").AddRow(row.Row)
+}
+
+fn keyTrusted(root *void) void {
+    keyCall(root, "Devices", sinty.VariantTuple0(),
+        fn(state *void, reply sinty.Variant, problem String) void {
+            const group = keyGroup(state, "trusted")
+            group.Clear()
+            group.Root.SetVisible(problem == "" && reply.At(0).Len() > 0)
+            if problem != "" return
+            const rows = reply.At(0)
+            var index = 0
+            while index < rows.Len() {
+                keyTrustedRow(state, rows.At(index))
+                index += 1
+            }
+        })
+}
+
+fn keySetBadge(root *void) void {
+    if sinty.ObjectHas(root, "reverting") return
+    const row = sinty.SwitchRowFrom(sinty.ObjectPointer(root, "badge"))
+    const want = row.Active()
+    row.Action.Row.SetSensitive(false)
+    keyCall(root, "SetBadgeAllowed",
+        sinty.VariantTuple1(sinty.VariantBool(want)),
+        fn(state *void, reply sinty.Variant,
+            problem String) void capture(want) {
+            discard reply
+            const toggle = sinty.SwitchRowFrom(sinty.ObjectPointer(state,
+                "badge"))
+            toggle.Action.Row.SetSensitive(true)
+            toggle.Action.SetSubtitle(problem)
+            if problem == "" return
+            sinty.SetObjectText(state, "reverting", "1")
+            toggle.SetActive(!want)
+            sinty.ForgetObjectData(state, "reverting")
+        })
+}
+
+fn keyBadge(root *void) void {
+    keyCall(root, "Get", keyTwo(desktopKeyName(), "BadgeAllowed"),
+        fn(state *void, reply sinty.Variant, problem String) void {
+            if problem != "" return
+            const value = reply.At(0).Unboxed()
+            if !value.Is("b") return
+            const title = i18n.Tr("Open Sessions From Other Keys")
+            const row = sinty.NewSwitchRow(title, "", value.Bool())
+            sinty.SetObjectPointer(state, "badge", row.Action.Row.Pointer())
+            discard gobject.ConnectNotice(row.Switch.Pointer(),
+                "notify::active",
+                fn() void capture(state) { keySetBadge(state) })
+            const group = keyGroup(state, "other")
+            group.AddRow(row.Action.Row)
+            group.Root.SetVisible(true)
+        })
+}
+
+fn keySync(
+    root *void,
+    pointer *void,
+    button *void,
+    device String,
+    toKey bool
+) void {
+    sit.ButtonFrom(button, false).SetSensitive(false)
+    const row = sinty.ActionRowFrom(pointer)
+    row.SetSubtitle(if toKey { i18n.Tr("Updating the Key...") }
+        else { i18n.Tr("Updating this computer from the Key...") })
+    const watch = keyWatch(device, false, fn(pct i32) void capture(pointer) {
+        sinty.ActionRowFrom(pointer).SetSubtitle(i18n.Fill1(i18n.Tr(
+            "Updating... %u%%"), "${pct}"))
+    })
+    const method = if toKey {
+        "UpdateStartupKey"
+    } else {
+        "UpdateFromStartupKey"
+    }
+    const held = sit.ListBoxRowFrom(pointer, false)
+    keyCall(root, method, keyOne(device),
+        fn(state *void, reply sinty.Variant, problem String) void
+            capture($held, button, $watch, toKey) {
+            discard state
+            discard reply
+            keyStop(watch)
+            const item = sinty.ActionRowFrom(held.Pointer())
+            const update = sit.ButtonFrom(button, false)
+            if problem != "" {
+                item.SetSubtitle(problem)
+                update.SetSensitive(true)
+                return
+            }
+            update.SetVisible(false)
+            item.SetSubtitle(if toKey {
+                i18n.Tr("Updated. The new version runs from the next start.")
+            }
+                else { i18n.Tr("Updated. Restart to run the new version.") })
+        })
+}
+
+fn keyOfferSync(root *void, item sinty.ActionRow, device String) void {
+    const held = sit.ListBoxRowFrom(item.Row.Pointer(), false)
+    const target = text.Copy(device)
+    keyCall(root, "StartupSync", keyOne(device),
+        fn(state *void, reply sinty.Variant, problem String) void capture($held,
+            $target) {
+            const pointer = held.Pointer()
+            const row = sinty.ActionRowFrom(pointer)
+            if problem != "" { row.SetSubtitle(problem) return }
+            if reply.At(0).Text() == "" return
+            const toKey = reply.At(0).Text() == "key"
+            const pattern = if toKey { i18n.Tr(
+                "Runs %s, this computer runs %s") }
+                else { i18n.Tr("Runs %s, newer than %s on this computer") }
+            row.SetSubtitle(i18n.Fill2(pattern, reply.At(1).Text(),
+                reply.At(2).Text()))
+            const label = if toKey { i18n.Tr("Update Key") }
+                else { i18n.Tr("Update This Computer") }
+            const update = SintyKeyRowButton(label, true)
+            const button = update.Pointer()
+            const drive = text.Copy(target)
+            discard update.ConnectClicked(fn() void capture(state, pointer,
+                button, $drive, toKey) {
+                keySync(state, pointer, button, drive, toKey)
+            })
+            row.AddSuffix(update)
+        })
+}
+
+fn keyDriveRow(root *void, drive sinty.Variant, rescue bool) void {
+    const device = drive.At(0).Text()
+    const name = drive.At(1).Text()
+    const size = glib.FormatSize(drive.At(2).Uint64())
+    const path = drive.At(3).Text()
+    const isKey = drive.At(4).Bool()
+    const owner = sinty.ObjectPointer(root, "owner")
+    if rescue {
+        const row = keyRow(name, size, "drive-harddisk")
+        const open = SintyKeyRowButton(i18n.Tr("Rescue..."), false)
+        discard open.ConnectClicked(fn() void capture(owner, $device, $name) {
+            keyOpenRescue(owner, device, name)
+        })
+        row.AddSuffix(open)
+        keyGroup(root, "rescue").AddRow(row.Row)
+        return
+    }
+    const group = keyGroup(root, "drives")
+    if !isKey && drive.At(5).Bool() {
+        const row = keyRow(name, i18n.Tr("Startup Key") + ", " + size,
+            "sinty-key-startup")
+        group.AddRow(row.Row)
+        keyOfferSync(root, row, device)
+        return
+    }
+    const mode = if isKey { i18n.Tr("Locked") } else { i18n.Tr(
+        "Not a Sinty Key") }
+    const icon = if isKey {
+        "sinty-key-locked"
+    } else {
+        "drive-removable-media"
+    }
+    const row = keyRow(name, mode + ", " + size, icon)
+    group.AddRow(row.Row)
+    const label = if isKey { i18n.Tr("Open...") } else { i18n.Tr(
+        "Make a Key...") }
+    const button = SintyKeyRowButton(label, isKey)
+    const keep = drive.At(0).Text()
+    discard button.ConnectClicked(fn() void capture(owner, $keep, $name, $size,
+        isKey) {
+        if isKey { keyOpenLocked(owner, keep, name) }
+        else { keyMake(owner, keep, name, size) }
+    })
+    row.AddSuffix(button)
+    if !isKey || path == "" return
+    const held = sit.ListBoxRowFrom(row.Row.Pointer(), false)
+    const suffix = button.Pointer()
+    const capacity = glib.FormatSize(drive.At(2).Uint64())
+    const mount = text.Copy(path)
+    keyCall(root, "Inspect", keyOne(path),
+        fn(state *void, reply sinty.Variant, problem String) void
+            capture(owner, $held, suffix, $mount, $capacity) {
+            discard state
+            if problem != "" return
+            const item = sinty.ActionRowFrom(held.Pointer())
+            sit.ButtonFrom(suffix, false).SetVisible(false)
+            const current = reply.At(2).Text()
+            item.SetSubtitle(SintyKeyStateText(current) + ", " + capacity)
+            item.SetIconName(SintyKeyStateIcon(current))
+            const target = text.Copy(mount)
+            keyNext(item, fn() void capture(owner, $target) { keyDetail(owner,
+                target) })
+        })
+}
+
+fn keyDrives(root *void, rescue bool) void {
+    const method = if rescue { "RescueTargets" } else { "Drives" }
+    keyCall(root, method, sinty.VariantTuple0(),
+        fn(state *void, reply sinty.Variant,
+            problem String) void capture(rescue) {
+            const group = keyGroup(state,
+                if rescue { "rescue" } else { "drives" })
+            group.Clear()
+            const count = if problem == "" { reply.At(0).Len() } else { 0 }
+            group.Root.SetVisible(count > 0)
+            if !rescue {
+                const empty = count == 0 && !sinty.ObjectHas(state, "running")
+                displayWidget(state, "empty").SetVisible(empty)
+            }
+            var index = 0
+            while index < count {
+                keyDriveRow(state, reply.At(0).At(index), rescue)
+                index += 1
+            }
+        })
+}
+
+fn keyMonitor(page SettingsPage) void {
+    const root = page.Root.Pointer()
+    const monitor = gio.VolumeMonitorGet()
+    const added = monitor.ConnectMountAdded(fn() void capture(root) { keyDrives(
+        root, false) })
+    const removed = monitor.ConnectMountRemoved(fn() void capture(
+        root) { keyDrives(root, false) })
+    const connected = gobject.ConnectNotice(monitor.Pointer(),
+        "drive-connected",
+        fn() void capture(root) { keyDrives(root, false) })
+    const disconnected = gobject.ConnectNotice(monitor.Pointer(),
+        "drive-disconnected",
+        fn() void capture(root) { keyDrives(root, false) })
+    discard page.Root.ConnectDestroy(fn() void
+        capture(added, removed, connected, disconnected, $monitor) {
+        monitor.Disconnect(added)
+        monitor.Disconnect(removed)
+        monitor.Disconnect(connected)
+        monitor.Disconnect(disconnected)
+    })
+}
+
+// Lists removable drives and manages trusted devices on this computer.
+fn NewSintyKeyPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Sinty Key"),
+        fn() void capture(owner) {
+        SettingsViewHandle(owner, false).NavigateTo("system")
+    })
+    page.BackButton.SetVisible(true)
+    const root = page.Root.Pointer()
+    sinty.SetObjectPointer(root, "owner", owner)
+    const empty = sinty.NewStatusPage("sinty-key", i18n.Tr("Insert a Drive"),
+        i18n.Tr(
+            "Encrypted files on a USB drive, unlocked with your PIN on any " +
+            "Sinty OS computer."))
+    page.AddWidget(empty.Root)
+    sinty.SetObjectPointer(root, "empty", empty.Root.Pointer())
+    const guest = glib.FileTest("/run/sinty-key/guest", glib.FileTestExists())
+    if guest || glib.FileTest("/run/sinty-key/portable",
+        glib.FileTestExists()) {
+        sinty.SetObjectText(root, "running", "1")
+        const running = accessGroup(page, i18n.Tr("This Computer"))
+        const detail = if guest { i18n.Tr(
+            "Guest session, nothing stays on this computer") }
+            else { i18n.Tr("Open, computer remembered") }
+        const icon = if guest { "sinty-key-guest" } else { "sinty-key-open" }
+        running.AddRow(keyRow(i18n.Tr("Running from your Sinty Key"), detail,
+            icon).Row)
+        const rescue = keyAddGroup(page, "rescue",
+            i18n.Tr("Rescue This Computer"),
+            i18n.Tr("From your Key: copy files, read logs and " +
+                "reinstall Sinty OS on a computer that does not start."))
+        rescue.Root.SetVisible(false)
+        keyDrives(root, true)
+    }
+    keyAddGroup(page, "drives", i18n.Tr("Drives"), "").Root.SetVisible(false)
+    keyAddGroup(page, "trusted", i18n.Tr("Trusted Devices"),
+        i18n.Tr(
+            "A revoked Key opens here only with its recovery " +
+            "code.")).Root.SetVisible(false)
+    keyAddGroup(page, "other", i18n.Tr("Other Keys"),
+        i18n.Tr("Keys without an account here open their own session. " +
+            "Files stay on the Key, nothing stays here.")).Root.SetVisible(
+                false)
+    keyMonitor(page)
+    keyDrives(root, false)
+    keyTrusted(root)
+    keyBadge(root)
+    page
+}
+
+// Opens the system settings route for Sinty Key.
+fn OpenSintyKeyPage(holder SettingsView) void {
+    holder.OpenSubpage(NewSintyKeyPage(holder), "sinty-key")
 }

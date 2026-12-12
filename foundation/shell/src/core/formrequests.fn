@@ -1,0 +1,209 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit.gio as gio
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn formNotice(
+    state *void,
+    key String,
+    title String,
+    body String,
+    image String,
+    actions texts.List
+) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const bell = key == "bell"
+    const house = bell || key == "house-error"
+    const app = if house { i18n.Tr("Home") } else { i18n.Tr("Car") }
+    const icon = if house { "go-home-symbolic" } else { "sinty-car-symbolic" }
+    const duration i32 = if key == "pair" { 120000 } else { 60000 }
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    if image != "" { hints.AddEntry("image-path", sinty.VariantText(image)) }
+    if bell { hints.AddEntry("category", sinty.VariantText("call.incoming")) }
+    const urgency = if key == "access" { "1" } else { "2" }
+    match sinty.ParseVariant("y", urgency) {
+        Some(level): hints.AddEntry("urgency", level)
+        None: {}
+    }
+    const previous = formNoticeId(state, key)
+    var args = sinty.NewVariantBuilder("(susssasa{sv}i)")
+    args.Add(sinty.VariantText(app))
+    args.Add(sinty.VariantUint32(previous))
+    args.Add(sinty.VariantText(icon))
+    args.Add(sinty.VariantText(title))
+    args.Add(sinty.VariantText(body))
+    args.Add(sinty.VariantStrings(actions))
+    args.Add(hints.End())
+    args.Add(sinty.VariantInt32(duration))
+    const generation = sinty.ObjectNumber(state, "serial-" + key, 0.0) + 1.0
+    sinty.SetObjectNumber(state, "serial-" + key, generation)
+    sinty.ForgetObjectData(state, key)
+    const hold = gio.CancellableFrom(state, false)
+    const tag = text.Copy(key)
+    bus.Call("org.freedesktop.Notifications", notificationsPath(),
+        notificationsInterface(), "Notify", args.End(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($hold,
+            $tag, generation) {
+            discard problem
+            if sinty.ObjectNumber(hold.Pointer(), "serial-" + tag,
+                0.0) != generation {
+                return
+            }
+            match reply {
+                Some(result): {
+                    if result.Is("(u)") {
+                        sinty.SetObjectText(hold.Pointer(), tag,
+                            format.U32(result.At(0).Uint32()))
+                    }
+                }
+                None: {}
+            }
+        })
+}
+
+fn formPairingChanged(state *void) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const hold = gio.CancellableFrom(state, false)
+    services.ReadCarLink(bus,
+        fn(value Option<services.CarLinkState>) void capture($hold) {
+        const owner = hold.Pointer()
+        if sinty.ObjectHas(owner, "stopped") return
+        match value {
+            Some(link): formPairingMessage(owner, link)
+            None: formPairingMessage(owner, services.NoCarLink())
+        }
+    })
+}
+
+fn formPairingMessage(owner *void, link services.CarLinkState) void {
+    if link.PairingCode == sinty.ObjectText(owner, "code") return
+    sinty.SetObjectText(owner, "code", link.PairingCode)
+    if link.PairingCode == "" {
+        sinty.ForgetObjectData(owner, "pair")
+        return
+    }
+    var buttons = texts.NewList()
+    buttons.Append("car-pair")
+    buttons.Append(i18n.Tr("Pair"))
+    buttons.Append("car-refuse")
+    buttons.Append(i18n.Tr("Refuse"))
+    const title = texts.Replace(i18n.Tr("Pair with %s?"), "%s",
+        link.PairingName)
+    const body = i18n.Tr(
+        "Code %s. Confirm only if the radio shows the same code.")
+    formNotice(owner, "pair", title,
+        texts.Replace(body, "%s", carSpacedCode(link.PairingCode)), "", buttons)
+}
+
+fn formCarAccess(state *void, address String, name String, kind String) void {
+    const who = if name != "" { text.Copy(name) } else { text.Copy(address) }
+    const prompt = if kind == "messages" { i18n.Tr(
+        "%s asks for your messages") }
+        else { i18n.Tr("%s asks for your contacts and calls") }
+    sinty.SetObjectText(state, "address", address)
+    sinty.SetObjectText(state, "kind", kind)
+    var buttons = texts.NewList()
+    buttons.Append("car-allow")
+    buttons.Append(i18n.Tr("Allow"))
+    buttons.Append("car-deny")
+    buttons.Append(i18n.Tr("Don't Allow"))
+    formNotice(state, "access", texts.Replace(prompt, "%s", who),
+        i18n.Tr("The car asks again after you allow it."), "", buttons)
+}
+
+fn formRequestAction(state *void, item *void) void {
+    if shellPromptLocked() return
+    const id = sinty.ObjectText(item, "id")
+    const choice = sinty.ObjectText(item, "payload")
+    if id == "" || id == "0" return
+    if id == sinty.ObjectText(state, "bell") && choice == "unlock" {
+        sinty.ForgetObjectData(state, "bell")
+        formUnlock(sinty.ObjectText(state, "door"))
+        return
+    }
+    formCarRequest(state, id, choice)
+}
+
+fn formCarRequest(state *void, id String, choice String) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    if id == sinty.ObjectText(state, "pair") {
+        const code = sinty.ObjectText(state, "code")
+        if code == "" return
+        if choice != "car-pair" && choice != "car-refuse" return
+        sinty.ForgetObjectData(state, "pair")
+        if choice == "car-pair" {
+            discard services.ConfirmCarPairing(bus, code)
+        }
+        else { discard services.RejectCarPairing(bus) }
+    }
+    formAnswerCarAccess(state, id, choice, bus)
+}
+
+fn formAnswerCarAccess(
+    state *void,
+    id String,
+    choice String,
+    bus sinty.Bus
+) void {
+    if id == sinty.ObjectText(state, "access") {
+        if choice != "car-allow" && choice != "car-deny" return
+        sinty.ForgetObjectData(state, "access")
+        const answer = if choice == "car-allow" { "allow" } else { "deny" }
+        discard services.SetCarAccess(bus, sinty.ObjectText(state, "address"),
+            sinty.ObjectText(state, "kind"), answer)
+    }
+}
+
+fn formRequests() gio.Cancellable {
+    const state = gio.NewCancellable()
+    const owner = state.Pointer()
+    formWatchHouse(owner)
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return $state }
+    }
+    const link = services.WatchCarLink(bus,
+        fn(value Option<sinty.Variant>) void capture(owner) {
+        discard value
+        formPairingChanged(owner)
+    })
+    const access = services.WatchSignal(bus, services.CarKitRemote(),
+        "AccessRequested",
+        fn(args sinty.Variant) void capture(owner) {
+            if !args.Is("(sss)") return
+            formCarAccess(owner, args.At(0).Text(), args.At(1).Text(),
+                args.At(2).Text())
+        })
+    sinty.OnObjectEvent(owner, "stop", fn() void capture(link, access) {
+        match sinty.SessionBus() {
+            Some(current): {
+                current.Unsubscribe(link[0])
+                current.Unsubscribe(link[1])
+                current.Unsubscribe(access)
+            }
+            None: {}
+        }
+    })
+    formPairingChanged(owner)
+    $state
+}
+
+fn formNoticeId(state *void, key String) u32 {
+    const id = parse.U32(sinty.ObjectText(state, key)) else { return 0 }
+    id
+}

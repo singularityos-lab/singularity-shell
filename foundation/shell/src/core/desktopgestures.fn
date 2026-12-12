@@ -1,6 +1,7 @@
 package shell
 
 import sinty
+import sinty.wayland as compositor
 import sinty.numeric as numeric
 import sit
 import sit.gio as gio
@@ -10,29 +11,9 @@ import texts
 
 fn desktopGestureCode() u64 { 69 }
 
-extern c fn watchDesktopGestures(
-    callback extern c fn(u32, u32, u32, f64, f64, i32, i32, *void) void,
-    owner *void
-) void as singularity_wayland_set_desktop_gesture_callback
-
-extern c fn desktopWindowCloseProgress(window *void, progress f64) void
-as singularity_wayland_set_close_gesture_progress
-
-extern c fn desktopGesture(
-    phase u32, fingers u32, direction u32, dx f64, dy f64,
-    cancelled i32, committed i32, owner *void
-) void as shell_desktop_gesture {
-    if !activeAppWindows(owner) return
-    const payload = format.U32(phase) + " " + format.U32(fingers) + " " +
-        format.U32(direction) + " " + format.I32(sinty.RoundToInt(dx)) +
-        " " + format.I32(sinty.RoundToInt(dy)) + " " + format.I32(cancelled) +
-        " " + format.I32(committed)
-    sinty.EmitObjectText(owner, "shell-desktop-gesture", payload)
-}
-
+// Starts listening for desktop gestures.
 fn StartDesktopGestures(windows AppWindows, emitter sinty.Emitter) void {
-    // SAFETY: the tracker guards callbacks until shell shutdown.
-    unsafe { watchDesktopGestures(desktopGesture, windows.carrier.Pointer()) }
+    compositor.TrackGestures(windows.carrier)
     windows.OnChange(
         "shell-desktop-gesture", fn(value String) void capture(emitter) {
             desktopTextEvent(emitter, desktopGestureCode(), value)
@@ -40,37 +21,60 @@ fn StartDesktopGestures(windows AppWindows, emitter sinty.Emitter) void {
     )
 }
 
-fn workspaceGestureSwitch(windows AppWindows, step i32) void {
-    const key = windows.Focused()
-    const active = windows.ActiveWorkspace(windows.Connector(key))
-    const after = windows.Workspaces()
-    const group = workspaceGroup(active)
-    var seen = texts.NewList()
-    var index = 0
-    while index < after.Len() {
-        const candidate = after.At(index)
-        if workspaceGroup(candidate) == group { seen.Append($candidate) }
-        index += 1
-    }
-    const position = seen.Find(active)
-    if position < 0 || seen.Len() < 2 return
-    const target = (position + seen.Len() + step) % seen.Len()
-    windows.ActivateWorkspace(seen.At(target))
+struct desktopSwipe {
+    phase i32
+    fingers i32
+    direction i32
+    dx f64
+    dy f64
+    cancelled bool
+    commit bool
 }
 
+fn readDesktopSwipe(value String) Option<desktopSwipe> {
+    const fields = texts.Split(value, 32)
+    if fields.Len() != 7 return .None
+    const phase = parse.I32(fields.At(0)) else { return .None }
+    const fingers = parse.I32(fields.At(1)) else { return .None }
+    const direction = parse.I32(fields.At(2)) else { return .None }
+    const dx = parse.F64(fields.At(3)) else { return .None }
+    const dy = parse.F64(fields.At(4)) else { return .None }
+    const cancelled = fields.At(5) != "0"
+    .Some(desktopSwipe {
+        phase = phase fingers = fingers direction = direction dx = dx dy = dy
+        cancelled = cancelled commit = !cancelled && fields.At(6) != "0"
+    })
+}
+
+fn desktopSwipeAllowed(settings gio.Settings, fingers i32) bool {
+    if !notificationSettingBool(settings, "gestures-enabled", true) return false
+    const mode = dockSettingsString(settings, "gesture-fingers", "both")
+    if mode == "both" return fingers == 3 || fingers == 4
+    mode == format.I32(fingers)
+}
+
+// Tracks an in-progress desktop gesture.
 struct DesktopGestures {
+    feedback gio.Cancellable
+    route String
     horizontal bool
     offset f64
     lastDx i32
     closing String
     lastDy i32
 
+    // Handles a scroll gesture.
     fn Scroll(
-        &self, phase i32, dx i32, cancelled bool, windows AppWindows,
+        &self,
+        phase i32,
+        dx i32,
+        cancelled bool,
+        windows AppWindows,
         &tiling TilingManager
     ) void {
         if phase == 0 {
-            self.horizontal = tiling.scrolling && tiling.layout.columns.Len() > 0
+            self.horizontal = tiling.scrolling &&
+                tiling.layout.columns.Len() > 0
             self.offset = tiling.layout.offset
             self.lastDx = 0
             return
@@ -94,8 +98,13 @@ struct DesktopGestures {
         tiling.place("", tilingAnimate())
     }
 
+    // Ends the active swipe.
     fn CloseSwipe(
-        &self, phase i32, dy i32, cancelled bool, committed bool,
+        &self,
+        phase i32,
+        dy i32,
+        cancelled bool,
+        committed bool,
         windows AppWindows
     ) void {
         if phase == 0 {
@@ -103,70 +112,224 @@ struct DesktopGestures {
             self.lastDy = 0
             return
         }
-        if self.closing == "" || !windows.Windows().Contains(self.closing) return
+        if self.closing == "" || !windows.Windows().Contains(self.closing) {
+            return
+        }
         if phase == 1 {
             self.lastDy = dy
             const amount = numeric.Clamp(-f64.From(dy) / 72.0, 0.0, 1.0)
-            // SAFETY: the closing key belongs to a tracked live toplevel.
-            unsafe { desktopWindowCloseProgress(nativeWindowHandle(self.closing),
-                    amount) }
+            compositor.CloseProgress(self.closing, amount)
             return
         }
         if phase != 2 return
         const window = replace self.closing with ""
-        // SAFETY: reset the compositor's effect on the tracked toplevel.
-        unsafe { desktopWindowCloseProgress(nativeWindowHandle(window), 0.0) }
-        if !cancelled && (committed || self.lastDy <= -72) { windows.Close(window) }
+        compositor.CloseProgress(window, 0.0)
+        if !cancelled && (committed || self.lastDy <= -72) {
+            windows.Close(window)
+        }
     }
 
-    fn Handle(
-        &self, value String, app sit.Application, settings gio.Settings,
-        windows AppWindows, &tiling TilingManager, &launcher DesktopLauncher,
-        &overview DesktopWorkspaceOverview, emitter sinty.Emitter
+    fn startOverview(
+        &self,
+        app sit.Application,
+        windows AppWindows,
+        &overview DesktopWorkspaceOverview,
+        emitter sinty.Emitter,
+        opening bool
     ) void {
-        const fields = texts.Split(value, 32)
-        if fields.Len() != 7 return
-        const phase = parse.I32(fields.At(0)) else { return }
-        const fingers = parse.I32(fields.At(1)) else { return }
-        const direction = parse.I32(fields.At(2)) else { return }
-        const dx = parse.I32(fields.At(3)) else { return }
-        const dy = parse.I32(fields.At(4)) else { return }
-        const cancelled = fields.At(5) != "0"
-        const committed = fields.At(6) != "0"
-        const mode = dockSettingsString(settings, "gesture-fingers", "both")
-        const allowed = notificationSettingBool(settings, "gestures-enabled",
-            true) && ((mode == "both" && (fingers == 3 || fingers == 4)) ||
-            mode == format.I32(fingers))
-        const x = direction == 1 || direction == 2
-        if fingers == 3 && x && !overview.Visible() {
-            if tiling.scrolling { self.Scroll(phase, dx, cancelled, windows, &tiling) }
+        if opening { overview.Open(app, windows, emitter) }
+        if !overview.Visible() return
+        self.route = "workspaces"
+        overview.workspaceDragStart(windows, opening)
+        emitter.Emit(refreshDesktopCode())
+    }
+
+    fn startLauncher(
+        &self,
+        windows AppWindows,
+        &launcher DesktopLauncher,
+        emitter sinty.Emitter,
+        forms DesktopForms,
+        plugins ShellSurfaceManager
+    ) void {
+        if plugins.IsOverviewClaimed() {
+            self.route = "plugin-launcher"
             return
         }
-        if fingers == 3 && direction == 4 && !allowed && tiling.scrolling {
-            self.CloseSwipe(phase, dy, cancelled, committed, windows)
-            return
+        if forms.GoHome() return
+        match windows.ActiveMonitor() {
+            Some(monitor): sit.LayerSetMonitor(launcher.Window, monitor)
+            None: {}
         }
-        if !allowed || phase != 2 || cancelled || !committed return
-        if x {
-            var step = 1
-            if direction == 2 { step = -1 }
-            workspaceGestureSwitch(windows, step)
+        launcher.Toggle(false, emitter)
+        launcher.beginGesture(true)
+        self.route = "launcher"
+        emitter.Emit(refreshDesktopCode())
+    }
+
+    fn beginSwipe(
+        &self,
+        direction i32,
+        app sit.Application,
+        windows AppWindows,
+        &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview,
+        emitter sinty.Emitter,
+        plugins ShellSurfaceManager,
+        forms DesktopForms
+    ) void {
+        self.route = ""
+        if plugins.Registry.IsClaimed(.Workspaces) {
+            self.route = "plugin-workspaces"
             return
         }
         if overview.Visible() {
-            overview.Close()
+            self.startOverview(app, windows, &overview, emitter, false)
+            return
+        }
+        if launcher.Window.GetVisible() {
+            if direction == 4 {
+                self.route = "launcher"
+                launcher.beginGesture(false)
+            }
             return
         }
         if direction == 4 {
-            if launcher.Window.GetVisible() { launcher.Hide() }
-            else { overview.Open(app, windows, emitter) }
+            self.startOverview(app, windows, &overview, emitter, true)
+            return
         }
-        if direction == 3 { launcher.Toggle(false, emitter) }
+        self.startLauncher(windows, &launcher, emitter, forms, plugins)
+    }
+
+    fn finishSwipe(
+        &self,
+        commit bool,
+        windows AppWindows,
+        &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview,
+        emitter sinty.Emitter,
+        plugins ShellSurfaceManager
+    ) void {
+        const route = replace self.route with ""
+        if route == "launcher" { launcher.endGesture(commit) }
+        if route == "workspaces" {
+            overview.workspaceDragEnd(windows, commit, emitter)
+        }
+        if commit && route == "plugin-workspaces" {
+            discard plugins.ToggleRole(.Workspaces)
+        }
+        if commit && route == "plugin-launcher" {
+            discard plugins.ToggleOverviewOrLauncher()
+        }
+        emitter.Emit(refreshDesktopCode())
+    }
+
+    fn moveSwipe(
+        self,
+        event desktopSwipe,
+        settings gio.Settings,
+        &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview
+    ) void {
+        if self.route == "launcher" { launcher.updateGesture(event.dy) }
+        if self.route == "workspaces" {
+            overview.workspaceDragUpdate(event,
+                settings.GetBoolean("gesture-two-dimensional"))
+        }
+    }
+
+    fn horizontalSwipe(
+        &self,
+        event desktopSwipe,
+        windows AppWindows,
+        &tiling TilingManager,
+        allowed bool
+    ) void {
+        if event.fingers == 3 {
+            if !tiling.overviewActive && tiling.scrolling {
+                self.Scroll(event.phase, sinty.RoundToInt(event.dx),
+                    event.cancelled,
+                    windows, &tiling)
+            }
+            return
+        }
+        if allowed { feedbackGesture(self.feedback.Pointer(), windows, event) }
+    }
+
+    fn desktopVertical(
+        &self,
+        event desktopSwipe,
+        app sit.Application,
+        settings gio.Settings,
+        windows AppWindows,
+        &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview,
+        emitter sinty.Emitter,
+        plugins ShellSurfaceManager,
+        forms DesktopForms,
+        kiosk bool
+    ) void {
+        if event.direction != 3 && event.direction != 4 return
+        if event.phase == 0 {
+            if kiosk return
+            self.beginSwipe(event.direction, app, windows, &launcher, &overview,
+                emitter,
+                plugins, forms)
+        }
+        if self.route == "" return
+        if event.phase == 1 {
+            self.moveSwipe(event, settings, &launcher, &overview)
+        }
+        if event.phase == 2 {
+            self.finishSwipe(event.commit && !kiosk, windows, &launcher,
+                &overview, emitter,
+                plugins)
+        }
+    }
+
+    // Dispatches the compositor's desktop gesture phases.
+    fn Handle(
+        &self,
+        value String,
+        app sit.Application,
+        settings gio.Settings,
+        windows AppWindows,
+        &tiling TilingManager,
+        &launcher DesktopLauncher,
+        &overview DesktopWorkspaceOverview,
+        emitter sinty.Emitter,
+        plugins ShellSurfaceManager,
+        forms DesktopForms,
+        kiosk bool
+    ) void {
+        const event = match readDesktopSwipe(value) {
+            Some(found): found
+            None: { return }
+        }
+        const allowed = desktopSwipeAllowed(settings, event.fingers)
+        if event.direction == 1 || event.direction == 2 {
+            self.horizontalSwipe(event, windows, &tiling, allowed)
+            return
+        }
+        if !allowed && self.route == "" {
+            if event.fingers == 3 && event.direction == 4 && tiling.scrolling &&
+                !tiling.overviewActive {
+                self.CloseSwipe(event.phase, sinty.RoundToInt(event.dy),
+                    event.cancelled,
+                    event.commit, windows)
+            }
+            return
+        }
+        self.desktopVertical(event, app, settings, windows, &launcher,
+            &overview, emitter,
+            plugins, forms, kiosk)
     }
 }
 
+// Creates a desktop gesture handler.
 fn NewDesktopGestures() DesktopGestures {
     DesktopGestures {
+        feedback = gio.NewCancellable() route = ""
         horizontal = false offset = 0.0 lastDx = 0 closing = "" lastDy = 0
     }
 }

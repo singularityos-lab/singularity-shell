@@ -2,7 +2,7 @@ package shell
 
 import sinty
 import sinty.collections as col
-import sinty.i18n
+import sinty.wayland as compositor
 import sit
 import sit.display
 import sit.gio as gio
@@ -12,9 +12,6 @@ import texts
 
 fn desktopFormsRefreshCode() u64 { 132 }
 fn desktopFormRevealCode() u64 { 134 }
-
-extern c fn formPressKeysym(key u32, modifiers u32) i32
-as singularity_osk_press_keysym
 
 fn setFormTime(target Option<sit.Label>, value String) void {
     match target {
@@ -53,12 +50,17 @@ struct desktopFormSurface {
     tvSettings Option<TvSettings>
 
     fn Tick(self) void {
+        sinty.EmitObjectEvent(self.window.Pointer(), "form-tick")
         const moment = glib.LocalNow()
         setFormTime(self.clock, glib.FormatLocalTime(moment, "%H:%M"))
         setFormTime(self.date, glib.FormatLocalTime(moment, "%A, %d %B"))
     }
 
     fn Stop(self) void {
+        const owner = self.window.Pointer()
+        sinty.SetObjectText(owner, "form-stopped", "1")
+        sinty.EmitObjectEvent(owner, "form-stop")
+        formCloseOverlays(owner)
         destroyFormTvApps(self.folder)
         destroyFormTvSettings(self.tvSettings)
         destroyFormNav(self.nav)
@@ -67,6 +69,7 @@ struct desktopFormSurface {
 }
 
 fn formAppIcon(app gio.AppInfo) String {
+    if !appInfoIsDesktop(app) return "application-x-executable"
     const hint = gio.DesktopAppInfoGetString(app, "Icon")
     if hint != "" { return hint }
     "application-x-executable"
@@ -87,126 +90,134 @@ fn tagFlowFormApp(grid sit.FlowBox, index i32, id String) void {
     }
 }
 
-fn formAppFitsCar(info gio.AppInfo) bool {
+fn formAppMatches(info gio.AppInfo, kind String, pinned bool) bool {
+    if !appInfoIsDesktop(info) return false
+    if kind == "watch" return !gio.DesktopAppInfoGetBoolean(info, "NoDisplay")
+    if !info.ShouldShow() return false
     const key = "X-Sinty-FormFactors"
     if gio.DesktopAppInfoHasKey(info, key) {
         const factors = texts.Split(gio.DesktopAppInfoGetString(info, key), 59)
         var index = 0
         while index < factors.Len() {
-            if texts.Trim(factors.At(index)) == "car" return true
+            if texts.Lower(texts.Trim(factors.At(index))) == kind return true
             index += 1
         }
         return false
     }
-    const categories = texts.Split(gio.DesktopAppInfoGetString(info, "Categories"), 59)
-    for category in ["Audio", "Music", "Player", "Maps", "Telephony",
-        "Weather", "News", "Feed"] {
-        if categories.Contains(category) return true
+    if pinned return true
+    formCategoryMatches(info, kind)
+}
+
+fn formCategoryMatches(info gio.AppInfo, kind String) bool {
+    const cats = texts.Split(gio.DesktopAppInfoGetString(info, "Categories"),
+        59)
+    if kind == "car" {
+        for category in ["Audio", "Music", "Player", "Maps", "Telephony",
+            "Weather", "News", "Feed"] {
+            if cats.Contains(category) return true
+        }
+        return false
+    }
+    for category in ["AudioVideoEditing", "Sequencer", "Mixer"] {
+        if cats.Contains(category) return false
+    }
+    for category in ["AudioVideo", "Audio", "Video", "Music", "TV", "Player",
+        "Game", "WebBrowser", "Photography", "PackageManager", "Maps",
+        "Calculator",
+        "Documentation", "News", "Feed", "Viewer", "Weather", "Clock",
+        "Education"] {
+        if cats.Contains(category) return true
     }
     false
 }
 
 fn formTileEntries(
-    catalog DesktopAppCatalog, settings gio.Settings, limit i32, car bool
+    catalog DesktopAppCatalog,
+    settings gio.Settings,
+    kind String
 ) col.Vec<TvAppEntry> {
-    var ids = PinnedApplications(settings)
-    var index = 0
-    while index < catalog.Len() && (car || ids.Len() < limit) {
-        match catalog.At(index) {
-            Some(info): {
-                const id = info.GetId()
-                if info.ShouldShow() && !ids.Contains(id) &&
-                    (!car || formAppFitsCar(info)) {
-                    ids.Append($id)
-                }
-            }
-            None: {}
-        }
-        index += 1
-    }
     var entries = col.NewVec<TvAppEntry>()
-    index = 0
-    while index < ids.Len() && entries.Len() < limit {
-        const id = ids.At(index)
+    const pins = PinnedApplications(settings)
+    var index = 0
+    while kind != "car" && index < pins.Len() {
+        const id = pins.At(index)
         index += 1
-        match catalog.Resolve(id) {
-            Some(info): {
-                if car && !formAppFitsCar(info) {
-                    continue
-                }
-                entries.Push($TvAppEntry {
-                    DesktopId = info.GetId() DisplayName = info.GetDisplayName()
-                    IconName = formAppIcon(info)
-                })
-            }
-            None: {}
+        const info = match catalog.Resolve(id) {
+            Some(found): found
+            None: { continue }
         }
+        if !formAppMatches(info, kind, true) continue
+        entries.Push($TvAppEntry {
+            DesktopId = info.GetId() DisplayName = info.GetDisplayName()
+            IconName = formAppIcon(info)
+        })
+        if kind == "tv" && entries.Len() >= 6 return $entries
     }
-    entries
+    if kind == "watch" return $entries
+    formAppendCatalog(catalog, pins, kind, &entries)
+    $entries
 }
 
-fn newPhoneGridApp(app gio.AppInfo, emitter sinty.Emitter) sit.Button {
-    const column = sit.NewBox(.Vertical, 6)
-    const icon = sit.NewImageFromIconName(formAppIcon(app))
-    icon.SetPixelSize(54)
-    column.Append(icon)
-    const name = sit.NewLabel(app.GetDisplayName())
-    name.SetMaxWidthChars(10)
-    name.SetWrap(true)
-    name.SetLines(2)
-    column.Append(name)
-    const button = sit.NewButton()
-    button.AddCssClass("phone-home-app")
-    button.SetHasFrame(false)
-    button.SetChild(column)
-    const id = app.GetId()
-    discard button.ConnectClicked(fn() void capture($id, emitter) {
-        desktopTextEvent(emitter, desktopOpenAppCode(), id)
-    })
-    button
+fn formAppendCatalog(
+    catalog DesktopAppCatalog,
+    pins texts.List,
+    kind String,
+    &entries col.Vec<TvAppEntry>
+) void {
+    const sorted = allTvFolderApps(catalog)
+    var index = 0
+    while index < sorted.Len() {
+        const item = col.At(sorted, index)
+        index += 1
+        if kind == "tv" && pins.Contains(item.DesktopId) continue
+        const info = match catalog.Resolve(item.DesktopId) {
+            Some(found): found
+            None: { continue }
+        }
+        if !formAppMatches(info, kind, false) continue
+        entries.Push($item)
+        if kind == "tv" && entries.Len() >= 6 break
+    }
 }
 
 fn phoneFormSurface(
-    app sit.Application, monitor display.Monitor, catalog DesktopAppCatalog,
-    settings gio.Settings, emitter sinty.Emitter, tablet bool
+    app sit.Application,
+    monitor display.Monitor,
+    catalog DesktopAppCatalog,
+    settings gio.Settings,
+    emitter sinty.Emitter,
+    tablet bool
 ) desktopFormSurface {
-    var home = NewPhoneHome(app, tablet, emitter.Handler(desktopWallpaperPageCode()),
-        emitter.Handler(desktopLauncherCode()), fn() void {})
-    const bar = NewPhoneNavBar(app, tablet, fn() void {
-        // SAFETY: reproduces Escape on the shared desktop keyboard seat.
-        unsafe { discard formPressKeysym(65307, 0) }
-    }, emitter.Handler(desktopFormRevealCode()), emitter.Handler(desktopOverviewCode()),
-        emitter.Handler(openSidebarCode()))
+    const control = gio.NewCancellable()
+    const pointer = control.Pointer()
+    const shared = gio.CancellableFrom(pointer, false)
+    var home = NewPhoneHome(app, tablet,
+        emitter.Handler(desktopWallpaperPageCode()),
+        fn() void capture($shared) {
+            launcherWidgetPicker(sinty.ObjectPointer(shared.Pointer(), "bar"))
+        }, fn() void capture($control) { phoneHomeEdit(control.Pointer(),
+            false) })
+    bindPhoneHomeEdit(home, pointer)
+    const owner = home.Window.Pointer()
+    const bar = NewPhoneNavBar(app, tablet,
+        fn() void capture(owner) { formBack(owner) },
+        fn() void capture(owner) { formHome(owner) },
+        fn() void capture(owner) { formShowRecents(owner) },
+        fn() void capture(owner) { formOpenCompanion(owner) })
+    formPhoneNavigation(owner, bar, monitor, tablet, emitter)
+    formPeekBind(app, owner, monitor)
     const size = monitor.GetGeometry()
-    const apps = formTileEntries(catalog, settings, 20, false)
-    const grid = sit.NewFlowBox()
-    grid.SetSelectionMode(.None)
-    grid.SetColumnSpacing(8)
-    grid.SetRowSpacing(12)
-    var count u32 = 4
-    if tablet { count = 6 }
-    grid.SetMinChildrenPerLine(count)
-    grid.SetMaxChildrenPerLine(count)
-    grid.SetSizeRequest(size.Width - 40, -1)
-    var index = 0
-    while index < apps.Len() {
-        const item = col.At(apps, index)
-        index += 1
-        match catalog.Resolve(item.DesktopId) {
-            Some(info): grid.Append(newPhoneGridApp(info, emitter))
-            None: {}
-        }
-    }
-    home.GridHost.Append(grid)
-    home.RefreshDots()
     home.Width = size.Width
     home.Height = size.Height
+    bindPhoneWidgets(home, settings, catalog, emitter)
     sit.LayerSetMonitor(home.Window, monitor)
     sit.LayerSetMonitor(bar.Window, monitor)
     if !tablet { sit.LayerAutoExclusiveZoneEnable(bar.Window) }
     home.Window.Present()
     bar.Window.Present()
-    desktopFormSurface { window = sit.WindowFrom(home.Window.Pointer(), false) nav = .Some(sit.WindowFrom(bar.Window.Pointer(), false))
+    desktopFormSurface {
+        window = sit.WindowFrom(home.Window.Pointer(), false)
+        nav = .Some(sit.WindowFrom(bar.Window.Pointer(), false))
         clock = .None date = .None folder = .None tvSettings = .None }
 }
 
@@ -281,12 +292,20 @@ fn bindTvSettings(home TvHome, panel TvSettings) void {
 }
 
 fn tvFormSurface(
-    app sit.Application, monitor display.Monitor, catalog DesktopAppCatalog,
-    settings gio.Settings, emitter sinty.Emitter
+    app sit.Application,
+    monitor display.Monitor,
+    catalog DesktopAppCatalog,
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) desktopFormSurface {
-    const home = NewTvHome(app, emitter.Handler(desktopLauncherCode()),
-        emitter.Handler(openSidebarCode()), emitter.Handler(desktopLauncherCode()))
-    const apps = formTileEntries(catalog, settings, 6, false)
+    const picker = NewTvWidgetPicker(app)
+    sit.LayerSetMonitor(picker.Window, monitor)
+    const window = picker.Window.Pointer()
+    const home = NewTvHome(app, fn() void capture(window) {
+            tvWidgetWindow(window).Open()
+        })
+    bindTvWidgets(home, picker, settings, emitter)
+    const apps = formTileEntries(catalog, settings, "tv")
     home.FillApps(apps)
     var index = 0
     while index < apps.Len() {
@@ -294,9 +313,12 @@ fn tvFormSurface(
         tagFlowFormApp(home.AppsRow, index, entry.DesktopId)
         index += 1
     }
-    wireFormFlow(home.AppsRow, emitter)
+    const owner = home.Window.Pointer()
+    formBindTv(home, emitter)
+    tvBindCatalog(home)
     const folder = NewTvAppsFolder(app, monitor,
-        fn(id String) void capture(emitter) {
+        fn(id String) void capture(owner, emitter) {
+            formTvRelease(owner)
             desktopTextEvent(emitter, desktopOpenAppCode(), id)
         })
     folder.Fill(allTvFolderApps(catalog))
@@ -319,28 +341,18 @@ fn tvFormSurface(
 }
 
 fn watchFormSurface(
-    app sit.Application, monitor display.Monitor, catalog DesktopAppCatalog,
-    settings gio.Settings, emitter sinty.Emitter
+    app sit.Application,
+    monitor display.Monitor,
+    catalog DesktopAppCatalog,
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) desktopFormSurface {
     const geometry = monitor.GetGeometry()
     var side = geometry.Width
     if geometry.Height < side { side = geometry.Height }
-    const watch = NewWatchFace(app, side, emitter.Handler(desktopFormRevealCode()),
-        emitter.Handler(desktopFormRevealCode()), emitter.Handler(openSettingsCode()),
-        emitter.Handler(desktopFormRevealCode()))
-    const clock = sit.NewLabel("")
-    clock.AddCssClass("watch-clock")
-    clock.SetHalign(.Center)
-    clock.SetValign(.Center)
-    clock.SetVexpand(true)
-    watch.FaceHost.Append(clock)
-    const open = sit.NewButtonWithLabel(i18n.Tr("Applications"))
-    const stack = watch.Stack.Pointer()
-    discard open.ConnectClicked(fn() void capture(stack) {
-        sit.StackFrom(stack, false).SetVisibleChildName("apps")
-    })
-    watch.FaceHost.Append(open)
-    const apps = formTileEntries(catalog, settings, 18, false)
+    var watch = NewWatchFace(app, side)
+    bindWatchFace(&watch, settings)
+    const apps = formTileEntries(catalog, settings, "watch")
     var pageView = col.NewVec<WatchAppEntry>()
     var index = 0
     while index < apps.Len() {
@@ -363,20 +375,26 @@ fn watchFormSurface(
     sit.LayerSetMonitor(watch.Window, monitor)
     wireSidebarPull(watch.FaceHost, watch.Window, 10.0)
     watch.Window.Present()
-    desktopFormSurface { window = sit.WindowFrom(watch.Window.Pointer(), false) nav = .None
-        clock = .Some(clock) date = .None folder = .None tvSettings = .None }
+    desktopFormSurface { window = sit.WindowFrom(watch.Window.Pointer(),
+        false) nav = .None
+        clock = .None date = .None folder = .None tvSettings = .None }
 }
 
 fn carFormSurface(
-    app sit.Application, monitor display.Monitor, catalog DesktopAppCatalog,
-    settings gio.Settings, emitter sinty.Emitter
+    app sit.Application,
+    monitor display.Monitor,
+    catalog DesktopAppCatalog,
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) desktopFormSurface {
     const area = monitor.GetGeometry()
-    const car = NewCarHome(app, area.Height, emitter.Handler(desktopFormRevealCode()),
-        emitter.Handler(desktopLauncherCode()), emitter.Handler(desktopLauncherCode()),
-        emitter.Handler(openSidebarCode()), emitter.Handler(desktopLauncherCode()),
-        emitter.Handler(openSidebarCode()))
-    const apps = formTileEntries(catalog, settings, 60, true)
+    const car = NewCarHome(app, area.Height, fn() void capture(emitter) {
+        desktopTextEvent(emitter, desktopOpenAppCode(),
+            "dev.sinty.maps.desktop")
+    }, fn() void capture(emitter) {
+        desktopTextEvent(emitter, desktopShortcutCode(), "toggle_agent")
+    })
+    const apps = formTileEntries(catalog, settings, "car")
     car.FillApps(apps)
     var index = 0
     while index < apps.Len() {
@@ -398,17 +416,21 @@ fn carFormSurface(
 }
 
 fn ambientFormSurface(
-    app sit.Application, monitor display.Monitor, emitter sinty.Emitter
+    app sit.Application,
+    monitor display.Monitor,
+    state *void,
+    settings gio.Settings
 ) desktopFormSurface {
-    const home = NewSmartHome(app, monitor.GetGeometry().Width < 800,
-        emitter.Handler(desktopFormRevealCode()))
+    const home = NewSmartHome(app, monitor.GetGeometry().Width < 800)
+    const window = sit.WindowFrom(home.Window.Pointer(), false)
     sit.LayerSetMonitor(home.Window, monitor)
-    home.Window.Present()
+    bindSmartHome(state, $home, settings)
+    window.Present()
     desktopFormSurface {
-        window = sit.WindowFrom(home.Window.Pointer(), false)
+        window = window
         nav = .None
-        clock = .Some(sit.LabelFrom(home.ClockLabel.Pointer(), false))
-        date = .Some(sit.LabelFrom(home.DateLabel.Pointer(), false))
+        clock = .None
+        date = .None
         folder = .None
         tvSettings = .None
     }
@@ -426,15 +448,61 @@ fn formOutputKind(kind sinty.FormFactorKind) ShellFormKind {
     }
 }
 
+// Owns form-specific surfaces on each output.
 struct DesktopForms {
+    emitter sinty.Emitter
+    requests gio.Cancellable
+    hub Option<own sinty.Export>
+    layout FormShell
+    layoutPoll u32
+    tracker AppWindows
     surfaces col.Vec<desktopFormSurface>
     form sinty.FormFactor
     changed i32
     outputs i32
     lastApps String
 
-    fn AppsChanged(&self, app sit.Application, catalog DesktopAppCatalog,
-        settings gio.Settings, emitter sinty.Emitter) void {
+    // Shows the home surface on the active non-desktop output.
+    fn GoHome(self) bool { formRoute(self, false) }
+
+    // Shows the recent-apps carousel on outputs without workspaces.
+    fn ShowRecents(self) bool { formRoute(self, true) }
+
+    // Updates message cards and the watch notification count.
+    fn NotificationsChanged(&self, history col.Vec<Notification>) void {
+        formHubRetainRead(self.requests.Pointer(), history)
+        var index = 0
+        while index < self.surfaces.Len() {
+            const surface = self.surfaces.Take(index)
+            const owner = surface.window.Pointer()
+            sinty.SetObjectNumber(owner, "notifications",
+                f64.From(history.Len()))
+            if sinty.ObjectHas(owner, "phone-hub") {
+                const calendar = sinty.ObjectPointer(self.requests.Pointer(),
+                    "calendar")
+                if !isNull(calendar) {
+                    sinty.SetObjectReference(owner, "calendar", calendar)
+                }
+                formHubConnect(self.requests.Pointer(), owner)
+                formHubHistory(owner, history, self.emitter)
+            }
+            if sinty.ObjectHas(owner, "car-messages") {
+                carMessages(owner, history)
+            }
+            sinty.EmitObjectEvent(owner, "form-notifications")
+            self.surfaces.Put(index, $surface)
+            index += 1
+        }
+    }
+
+    // Reloads applications shown by the active forms.
+    fn AppsChanged(
+        &self,
+        app sit.Application,
+        catalog DesktopAppCatalog,
+        settings gio.Settings,
+        emitter sinty.Emitter
+    ) void {
         var ids = PinnedApplications(settings)
         var at = 0
         while at < catalog.Len() {
@@ -444,14 +512,21 @@ struct DesktopForms {
             }
             at += 1
         }
-        const stamp = ReadDesktopLaunchPolicy().kiosk + "\n" + texts.Join(ids, "\n")
+        const stamp = ReadDesktopLaunchPolicy().kiosk + "\n" + texts.Join(ids,
+            "\n")
         if stamp == self.lastApps return
         self.lastApps = stamp
         self.Rebuild(app, catalog, settings, emitter)
     }
 
-    fn Rebuild(&self, app sit.Application, catalog DesktopAppCatalog,
-        settings gio.Settings, emitter sinty.Emitter) void {
+    // Matches form surfaces to the current monitor configuration.
+    fn Rebuild(
+        &self,
+        app sit.Application,
+        catalog DesktopAppCatalog,
+        settings gio.Settings,
+        emitter sinty.Emitter
+    ) void {
         self.Clear()
         if ReadDesktopLaunchPolicy().kiosk != "" return
         const current = match display.DisplayGetDefault() {
@@ -466,25 +541,65 @@ struct DesktopForms {
             match display.DisplayMonitorAt(current, index) {
                 Some(monitor): {
                     const kind = formOutputKind(self.form.ForMonitor(
-                            .Some(display.MonitorFrom(monitor.Pointer(), false))))
+                            .Some(display.MonitorFrom(monitor.Pointer(),
+                                false))))
                     const created = match kind {
-                        Desktop: { continue }
-                        Phone: phoneFormSurface(app, monitor, catalog, settings, emitter, false)
-                        Tablet: phoneFormSurface(app, monitor, catalog, settings, emitter, true)
-                        Tv: tvFormSurface(app, monitor, catalog, settings, emitter)
-                        Watch: watchFormSurface(app, monitor, catalog, settings, emitter)
-                        Car: carFormSurface(app, monitor, catalog, settings, emitter)
-                        Home: ambientFormSurface(app, monitor, emitter)
+                        Desktop: {
+                            discard compositor.SetMaxRate(monitor, 0)
+                            continue
+                        }
+                        Phone: phoneFormSurface(app, monitor, catalog, settings,
+                            emitter, false)
+                        Tablet: phoneFormSurface(app, monitor, catalog,
+                            settings, emitter, true)
+                        Tv: tvFormSurface(app, monitor, catalog, settings,
+                            emitter)
+                        Watch: watchFormSurface(app, monitor, catalog, settings,
+                            emitter)
+                        Car: carFormSurface(app, monitor, catalog, settings,
+                            emitter)
+                        Home: ambientFormSurface(app, monitor,
+                            self.requests.Pointer(), settings)
                     }
+                    formBindSurface(created.window, self.tracker, monitor, kind,
+                        count == 1)
+                    if sinty.ObjectHas(created.window.Pointer(),
+                        "phone-control") {
+                        watchDockMotion(created.window, pointerNull(),
+                            self.tracker)
+                    }
+                    if !sinty.ObjectHas(created.window.Pointer(), "tv") {
+                        discard compositor.SetMaxRate(monitor, 0)
+                    }
+                    self.layout.SetScreen(monitor.GetConnector(), kind)
                     created.Tick()
                     self.surfaces.Push($created)
                 }
                 None: {}
             }
         }
+        self.layoutPoll = watchFormLayout(self.layout, self.tracker, emitter)
     }
 
+    // Updates the space reserved for the dock.
+    fn SetDockHeight(self, dockHeight i32) void {
+        var index = 0
+        while index < self.surfaces.Len() {
+            self.surfaces.Visit(index,
+                fn(surface desktopFormSurface) void capture(dockHeight) {
+                const owner = surface.window.Pointer()
+                if !sinty.ObjectHas(owner, "tablet") return
+                if sinty.ObjectHas(owner, "main-output") {
+                    formHubInset(owner, dockHeight)
+                }
+            })
+            index += 1
+        }
+    }
+
+    // Advances the active form views.
     fn Tick(self) void {
+        smartSend(self.requests.Pointer(), "tick")
         var index = 0
         while index < self.surfaces.Len() {
             self.surfaces.Visit(index, fn(window desktopFormSurface) void {
@@ -494,7 +609,26 @@ struct DesktopForms {
         }
     }
 
+    // Shares the calendar with forms that display events.
+    fn SetCalendarEvents(self, calendar CalendarReadView) void {
+        sinty.SetObjectReference(self.requests.Pointer(), "calendar",
+            calendar.Pointer())
+    }
+
+    // Routes the selected action to its notification.
+    //
+    // SAFETY: item is borrowed for this notification callback.
+    fn NotificationAction(self, item *void) void {
+        formRequestAction(self.requests.Pointer(), item)
+    }
+
+    // Closes the current set of form surfaces.
     fn Clear(&self) void {
+        sinty.ForgetObjectData(self.requests.Pointer(), "hub-screens")
+        sinty.ForgetObjectData(self.requests.Pointer(), "displays")
+        stopFormWatch(self.tracker, self.layoutPoll)
+        stopFormLayout(&self.layout)
+        self.layoutPoll = 0
         while self.surfaces.Len() > 0 {
             match self.surfaces.Pop() {
                 Some(item): item.Stop()
@@ -503,21 +637,36 @@ struct DesktopForms {
         }
     }
 
+    // Disconnects form listeners and releases the surfaces.
     fn Stop(&self) void {
+        sinty.SetObjectText(self.requests.Pointer(), "stopped", "1")
+        sinty.EmitObjectEvent(self.requests.Pointer(), "stop")
         self.form.DisconnectChanged(self.changed)
         self.form.DisconnectOutputsChanged(self.outputs)
         self.Clear()
     }
 }
 
-fn StartDesktopForms(emitter sinty.Emitter) DesktopForms {
+// Creates the form controller for the desktop session.
+fn StartDesktopForms(emitter sinty.Emitter, tracker AppWindows) DesktopForms {
+    connectFormLayout(tracker, emitter)
     const form = sinty.FormFactorDefault()
     const changed = form.OnChanged(fn(old sinty.FormFactorKind) void
         capture(emitter) {
             discard old
             emitter.Emit(desktopFormsRefreshCode())
         })
-    const outputs = form.OnOutputsChanged(emitter.Handler(desktopFormsRefreshCode()))
-    DesktopForms { surfaces = col.NewVec<desktopFormSurface>() form = form
+    const outputs = form.OnOutputsChanged(emitter.Handler(
+        desktopFormsRefreshCode()))
+    const requests = formRequests()
+    const hub = startFormHub(requests.Pointer())
+    DesktopForms {
+        emitter = emitter
+        requests = requests
+        hub = $hub
+        layout = NewFormShell()
+        layoutPoll = 0
+        tracker = appWindowTracker(tracker.carrier.Pointer())
+        surfaces = col.NewVec<desktopFormSurface>() form = form
         changed = changed outputs = outputs lastApps = "" }
 }

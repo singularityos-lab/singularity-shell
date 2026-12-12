@@ -1,0 +1,346 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.display as display
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.text
+
+fn keySubpage(owner *void, title String) SettingsPage {
+    const page = NewSettingsPage(title, fn() void capture(owner) {
+        OpenSintyKeyPage(SettingsViewHandle(owner, false))
+    })
+    page.BackButton.SetVisible(true)
+    sinty.SetObjectPointer(page.Root.Pointer(), "owner", owner)
+    page
+}
+
+fn keyField(
+    root *void,
+    group sinty.PreferencesGroup,
+    key String,
+    label String,
+    secret bool
+) sinty.EntryRow {
+    const row = if secret { sinty.NewPasswordRow(label,
+        "") } else { sinty.NewEntryRow(label, "") }
+    sinty.SetObjectPointer(root, key, row.Row.Pointer())
+    group.AddRow(row.Row)
+    row
+}
+
+fn keyStatus(root *void, group sinty.PreferencesGroup, key String) void {
+    const label = SintyKeyStatusLabel()
+    sinty.SetObjectPointer(root, key, label.Pointer())
+    group.AddRow(label)
+}
+
+fn keySay(root *void, key String, message String) void {
+    const status = sit.LabelFrom(sinty.ObjectPointer(root, key), false)
+    status.SetText(message)
+    status.SetVisible(message != "")
+}
+
+fn keyStart(root *void, message String) void {
+    sinty.SetObjectText(root, "busy", "1")
+    displayWidget(root, "form").SetSensitive(false)
+    keySay(root, "status", message)
+}
+
+fn keyFailed(root *void, message String) void {
+    sinty.ForgetObjectData(root, "busy")
+    displayWidget(root, "form").SetSensitive(true)
+    keySay(root, "status", message)
+}
+
+fn keyOpen(root *void) void {
+    if sinty.ObjectHas(root, "busy") return
+    const device = sinty.ObjectText(root, "device")
+    keyStart(root, i18n.Tr("Opening..."))
+    keyCall(root, "Open", keyTwo(device, unlockEntry(root, "pin").Text()),
+        fn(state *void, reply sinty.Variant, problem String) void {
+            if problem != "" { keyFailed(state, problem) return }
+            unlockEntry(state, "pin").SetText("")
+            keyDetail(sinty.ObjectPointer(state, "owner"), reply.At(0).Text())
+        })
+}
+
+fn keyOpenLocked(owner *void, device String, name String) void {
+    const page = keySubpage(owner, i18n.Tr("Open the Sinty Key"))
+    const root = page.Root.Pointer()
+    sinty.SetObjectText(root, "device", device)
+    const group = keyAddGroup(page, "form", name, "")
+    const pin = keyField(root, group, "pin", i18n.Tr("PIN"), true)
+    const go = SintyKeyRowButton(i18n.Tr("Open"), true)
+    discard go.ConnectClicked(fn() void capture(root) { keyOpen(root) })
+    pin.OnEntryActivated(fn() void capture(root) { keyOpen(root) })
+    pin.AddSuffix(go)
+    keyStatus(root, group, "status")
+    SettingsViewHandle(owner, false).OpenSubpage(page, "sinty-key-open")
+}
+
+fn keyMade(root *void, code String) void {
+    unlockEntry(root, "pin").SetText("")
+    unlockEntry(root, "again").SetText("")
+    if sinty.ObjectHas(root, "code") { unlockEntry(root, "code").SetText("") }
+    displayWidget(root, "form").SetVisible(false)
+    const group = accessGroup(SettingsPageFrom(root), i18n.Tr("Recovery Code"))
+    group.SetDescription(i18n.Tr(
+        "Write it down and store it apart from the Key. " +
+        "It is the only way in without the PIN or the Key."))
+    const row = sinty.NewActionRow(code, "")
+    row.SetIconName("dialog-password-symbolic")
+    const copy = sit.NewButtonFromIconName("edit-copy-symbolic")
+    copy.AddCssClass("flat")
+    copy.SetValign(.Center)
+    copy.SetTooltipText(i18n.Tr("Copy"))
+    const pointer = row.Row.Pointer()
+    discard copy.ConnectClicked(fn() void capture(pointer) {
+        const clipboard = sit.WidgetFrom(pointer, false).GetClipboard()
+        display.ClipboardSetText(clipboard,
+            sinty.ActionRowFrom(pointer).Title())
+    })
+    row.AddSuffix(copy)
+    group.AddRow(row.Row)
+}
+
+fn keyRestoreFile(
+    source String,
+    code String,
+    path String,
+    pin String
+) Result<String, String> {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return .Err(i18n.Tr("Unsupported on this computer.")) }
+    }
+    var args = sinty.NewVariantBuilder("(hsss)")
+    args.Add(sinty.VariantHandle(0))
+    args.Add(sinty.VariantText(code))
+    args.Add(sinty.VariantText(path))
+    args.Add(sinty.VariantText(pin))
+    const params = args.End()
+    const result = gio.CallWithFileSync(bus.Pointer(), desktopKeyName(),
+        desktopKeyPath(),
+        desktopKeyName(), "Restore", params.Pointer(), source, -1)
+    gobject.Unref(bus.Pointer())
+    match result {
+        Ok(raw): {
+            const reply = match sinty.VariantFromFull(raw) {
+                Some(found): found
+                None: { return .Err(i18n.Tr("Invalid reply.")) }
+            }
+            if !reply.Is("(s)") return .Err(i18n.Tr("Invalid reply."))
+            .Ok(reply.At(0).Text())
+        }
+        Err(problem): .Err(keyError(problem))
+    }
+}
+
+fn keyRestore(root *void, mount String) void {
+    const hold = sit.BoxFrom(root, false)
+    const source = sinty.ObjectText(root, "source")
+    const code = unlockEntry(root, "code").Text()
+    const pin = unlockEntry(root, "pin").Text()
+    const path = text.Copy(mount)
+    const accepted = sinty.RunWithResult<Result<String, String>>(
+        fn() Result<String, String> capture($source, $code, $path, $pin) {
+            keyRestoreFile(source, code, path, pin)
+        }, fn(result Result<String, String>) void capture($hold) {
+            match result {
+                Ok(fresh): keyMade(hold.Pointer(), fresh)
+                Err(problem): keyFailed(hold.Pointer(), problem)
+            }
+        })
+    if !accepted { keyFailed(root, i18n.Tr("Could not start the restore.")) }
+}
+
+fn keyChooseBackup(root *void) void {
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(i18n.Tr("Choose a Backup"))
+    const hold = sit.BoxFrom(root, false)
+    SidebarWaitChooseFile(sit.WidgetFrom(root, false), dialog, .None,
+        fn(file Option<gio.File>, problem String) void capture($hold) {
+            discard problem
+            const source = match file { Some(
+                found): found.GetPath() None: { return } }
+            if source == "" return
+            sinty.SetObjectText(hold.Pointer(), "source", source)
+            displayAction(hold.Pointer(),
+                "file").SetSubtitle(glib.PathGetBasename(source))
+        })
+}
+
+fn keyCreate(root *void) void {
+    if sinty.ObjectHas(root, "busy") return
+    const restore = sinty.ObjectHas(root, "code")
+    const pin = unlockEntry(root, "pin").Text()
+    if restore && sinty.ObjectText(root, "source") == "" {
+        keySay(root, "status", i18n.Tr("Choose a backup file."))
+        return
+    }
+    if text.ByteLen(pin) < 4 {
+        keySay(root, "status", i18n.Tr("At least 4 characters."))
+        return
+    }
+    if pin != unlockEntry(root, "again").Text() {
+        keySay(root, "status", i18n.Tr("The PINs differ."))
+        return
+    }
+    const device = sinty.ObjectText(root, "device")
+    keyStart(root,
+        if restore { i18n.Tr("Restoring...") } else { i18n.Tr(
+            "Making the Key...") })
+    const watch = keyWatch(device, true, fn(pct i32) void capture(root,
+        restore) {
+        if pct < 100 {
+            keySay(root, "status",
+                i18n.Fill1(i18n.Tr("Checking the drive, %u%%..."), "${pct}"))
+        }
+        else {
+            keySay(root, "status", if restore { i18n.Tr("Restoring...") }
+                else { i18n.Tr("Making the Key...") })
+        }
+    })
+    keyCall(root, "Prepare", keyOne(device),
+        fn(state *void, reply sinty.Variant,
+            problem String) void capture($watch, restore) {
+            keyStop(watch)
+            if problem != "" { keyFailed(state, problem) return }
+            const mount = reply.At(0).Text()
+            if restore { keyRestore(state, mount) return }
+            keyCall(state, "Create", keyTwo(mount, unlockEntry(state,
+                "pin").Text()),
+                fn(target *void, result sinty.Variant, error String) void {
+                    if error != "" { keyFailed(target, error) return }
+                    keyMade(target, result.At(0).Text())
+                })
+        })
+}
+
+fn keyCreateForm(page SettingsPage, restore bool) void {
+    const root = page.Root.Pointer()
+    const name = sinty.ObjectText(root, "name")
+    const title = if restore { i18n.Tr(
+        "Restore from a Backup") } else { i18n.Tr("Choose a PIN") }
+    const detail = if restore {
+        i18n.Tr("Erases %s and restores the backup into its Data folder, " +
+            "with a new PIN and recovery code.")
+    } else { i18n.Tr("Erases %s. Files in its Data folder are encrypted.") }
+    const group = keyAddGroup(page, "form", title, i18n.Fill1(detail, name))
+    if restore {
+        const file = sinty.NewActionRow(i18n.Tr("Backup File"),
+            i18n.Tr("None chosen"))
+        file.SetIconName("document-open-symbolic")
+        const choose = SintyKeyRowButton(i18n.Tr("Choose..."), false)
+        discard choose.ConnectClicked(fn() void capture(root) { keyChooseBackup(
+            root) })
+        file.AddSuffix(choose)
+        group.AddRow(file.Row)
+        sinty.SetObjectPointer(root, "file", file.Row.Pointer())
+        const code = keyField(root, group, "code", i18n.Tr("Recovery Code"),
+            false)
+        code.Entry.SetPlaceholderText("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX")
+    }
+    const pin = if restore { i18n.Tr("New PIN") } else { i18n.Tr("PIN") }
+    const repeat = if restore { i18n.Tr("Repeat New PIN") } else { i18n.Tr(
+        "Repeat PIN") }
+    discard keyField(root, group, "pin", pin, true)
+    const again = keyField(root, group, "again", repeat, true)
+    const label = if restore { i18n.Tr("Restore") } else { i18n.Tr("Make Key") }
+    const go = SintyKeyRowButton(label, true)
+    again.AddSuffix(go)
+    keyStatus(root, group, "status")
+    discard go.ConnectClicked(fn() void capture(root) { keyCreate(root) })
+    again.OnEntryActivated(fn() void capture(root) { keyCreate(root) })
+}
+
+fn keyKind(root *void, kind i32) void {
+    const owner = sinty.ObjectPointer(root, "owner")
+    const device = sinty.ObjectText(root, "device")
+    const name = sinty.ObjectText(root, "name")
+    const size = sinty.ObjectText(root, "size")
+    var title = i18n.Tr("Key for Your Files")
+    if kind == 1 { title = i18n.Tr("Startup Key") }
+    if kind == 2 { title = i18n.Tr("Restore a Sinty Key") }
+    const page = NewSettingsPage(title, fn() void capture(owner, $device, $name,
+        $size) {
+        keyMake(owner, device, name, size)
+    })
+    page.BackButton.SetVisible(true)
+    const target = page.Root.Pointer()
+    sinty.SetObjectText(target, "device", sinty.ObjectText(root, "device"))
+    sinty.SetObjectText(target, "name", sinty.ObjectText(root, "name"))
+    if kind == 1 { keyBootForm(page, sinty.ObjectText(root, "size")) }
+    else { keyCreateForm(page, kind == 2) }
+    SettingsViewHandle(owner, false).OpenSubpage(page, "sinty-key-make-${kind}")
+}
+
+fn keyCheck(root *void, kind i32) void {
+    const hold = sit.BoxFrom(root, false)
+    services.DriveHealthLookup(sinty.ObjectText(root, "device"),
+        fn(result Option<services.DriveHealth>) void capture($hold, kind) {
+            const state = hold.Pointer()
+            var icon = ""
+            const explanation = match result {
+                Some(found): {
+                    if !found.Troubled() { keyKind(state, kind) return }
+                    icon = found.IconName()
+                    found.Explain()
+                }
+                None: { keyKind(state, kind) return }
+            }
+            const title = i18n.Fill1(i18n.Tr("Use %s Anyway?"),
+                sinty.ObjectText(state, "name"))
+            const detail = explanation + "\n\n" +
+                i18n.Tr(
+                    "A Key on this drive may stop working and lose your files.")
+            const dialog = sinty.NewShellConfirmDialog(
+                sinty.DefaultApplication(),
+                title, icon, detail, i18n.Tr("Use Anyway"), .Destructive)
+            const retained = sit.BoxFrom(state, false)
+            dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(
+                $retained, kind) {
+                match response {
+                    Primary: keyKind(retained.Pointer(), kind)
+                    _: {}
+                }
+            })
+            dialog.Present()
+        })
+}
+
+fn keyChoice(
+    root *void,
+    kind i32,
+    title String,
+    detail String,
+    icon String
+) void {
+    const row = keyRow(title, detail, icon)
+    keyNext(row, fn() void capture(root, kind) { keyCheck(root, kind) })
+    keyGroup(root, "choice").AddRow(row.Row)
+}
+
+fn keyMake(owner *void, device String, name String, size String) void {
+    const page = keySubpage(owner, i18n.Tr("Make a Sinty Key"))
+    const root = page.Root.Pointer()
+    sinty.SetObjectText(root, "device", device)
+    sinty.SetObjectText(root, "name", name)
+    sinty.SetObjectText(root, "size", size)
+    discard keyAddGroup(page, "choice", i18n.Tr("Choose a Kind of Key"),
+        i18n.Fill1(i18n.Tr("Everything on %s is erased."), name))
+    keyChoice(root, 0, i18n.Tr("Key for Your Files"),
+        i18n.Tr(
+            "Encrypted files, unlocked with a PIN on any Sinty OS computer"),
+            "sinty-key-new")
+    keyChoice(root, 1, i18n.Tr("Startup Key"),
+        i18n.Tr("This computer's Sinty OS, bootable on any computer"),
+            "sinty-key-startup")
+    keyChoice(root, 2, i18n.Tr("Restore a Key"), "", "sinty-key-restore")
+    SettingsViewHandle(owner, false).OpenSubpage(page, "sinty-key-make")
+}

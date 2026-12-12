@@ -1,5 +1,6 @@
 package shell
 
+import sinty.wayland as compositor
 import linux
 import sinty
 import sinty.system as system
@@ -10,15 +11,6 @@ import std.format
 import std.fs
 import std.text
 import texts
-
-extern c fn appToplevelPid(window *void, pid *i32, source *u32) i32
-as singularity_process_info_get_pid
-
-extern c fn appScopeResumeWatch(
-    callback extern c fn(*void, *void) void, state *void
-) i32 as singularity_process_info_watch_resume
-
-export c var scopeResumeOwner usize as shell_scope_resume_owner = 0
 
 fn desktopScopeOpenedCode() u64 { 106 }
 fn desktopScopeResumeCode() u64 { 107 }
@@ -74,7 +66,8 @@ fn appScopeValue(path String, key String) u64 {
         const line = lines.At(index)
         index += 1
         if text.StartsWith(line, prefix) {
-            return unsignedOf(texts.Trim(shortcutSuffix(line, text.ByteLen(prefix))))
+            return unsignedOf(texts.Trim(shortcutSuffix(line,
+                        text.ByteLen(prefix))))
         }
     }
     0
@@ -107,29 +100,19 @@ fn appScopeSession(procs ProcessTerminator) String {
     path
 }
 
-fn appWindowPid(window *void) i32 {
-    if isNull(window) return 0
-    var pid = 0
-    var provider u32 = 0
-    // SAFETY: the live toplevel belongs to the desktop Wayland thread.
-    unsafe {
-        if appToplevelPid(window, addressOf(pid), addressOf(provider)) == 0 {
-            return 0
-        }
-    }
-    pid
-}
-
+// Controls suspension of per-application scopes.
 struct AppPause {
     procs ProcessTerminator
     session String
     slice String
     carrier gio.Cancellable
 
+    // Checks whether application suspension is available.
     fn Available(self) bool {
         self.session != ""
     }
 
+    // Returns the scope directory for an application.
     fn Location(self, app String) String {
         if !self.Available() || app == "" return ""
         self.procs.CgroupRoot + self.slice + "/" + appScopeName(app)
@@ -143,27 +126,7 @@ struct AppPause {
         }
     }
 
-    fn Place(self, windows AppWindows, key String) void {
-        if !self.Available() || !windows.Windows().Contains(key) return
-        const app = windows.AppId(key)
-        const directory = self.Location(app)
-        if directory == "" return
-        const pid = appWindowPid(nativeWindowHandle(key))
-        if !self.isSessionMember(pid) return
-        const started = self.procs.StartTime(pid)
-        if started == 0 return
-        if !glib.FileTest(directory, glib.FileTestIsDir()) {
-            match linux.MakeDirectory(directory, 493) {
-                Ok: {}
-                Err(error): {
-                    match error {
-                        Exists: {}
-                        _: { return }
-                    }
-                }
-            }
-        }
-        const file = directory + "/cgroup.procs"
+    fn sessionDescendants(self, pid i32) texts.List {
         const processes = system.DirectoryNames(self.procs.ProcRoot)
         var descendants = texts.NewList()
         descendants.Append(format.I32(pid))
@@ -183,8 +146,38 @@ struct AppPause {
                 }
             }
         }
+        descendants
+    }
+
+    fn sessionStart(self, pid i32) u64 {
+        if !self.isSessionMember(pid) return 0
+        self.procs.StartTime(pid)
+    }
+
+    // Assigns a window's process to its application scope.
+    fn Place(self, windows AppWindows, key String) void {
+        if !self.Available() || !windows.Windows().Contains(key) return
+        const app = windows.AppId(key)
+        const directory = self.Location(app)
+        if directory == "" return
+        const pid = compositor.WindowPid(key)
+        const started = self.sessionStart(pid)
+        if started == 0 return
+        if !glib.FileTest(directory, glib.FileTestIsDir()) {
+            match linux.MakeDirectory(directory, 493) {
+                Ok: {}
+                Err(error): {
+                    match error {
+                        Exists: {}
+                        _: { return }
+                    }
+                }
+            }
+        }
+        const file = directory + "/cgroup.procs"
+        const descendants = self.sessionDescendants(pid)
         if self.procs.StartTime(pid) != started return
-        cursor = 0
+        var cursor = 0
         while cursor < descendants.Len() {
             const member = descendants.At(cursor)
             cursor += 1
@@ -194,9 +187,11 @@ struct AppPause {
         sinty.SetObjectText(self.carrier.Pointer(), appScopeName(app), app)
     }
 
+    // Reads the current suspension state.
     fn IsPaused(self, app String) bool {
         const directory = self.Location(app)
-        directory != "" && appScopeValue(directory + "/cgroup.events", "frozen") == 1
+        directory != "" && appScopeValue(directory + "/cgroup.events",
+            "frozen") == 1
     }
 
     // Reports whether this application's scope has live processes to pause.
@@ -206,6 +201,7 @@ struct AppPause {
             appScopeValue(directory + "/cgroup.events", "populated") == 1
     }
 
+    // Updates the suspension state of an application.
     fn Change(self, app String, freeze bool) bool {
         const directory = self.Location(app)
         if directory == "" || self.IsPaused(app) == freeze return false
@@ -217,17 +213,20 @@ struct AppPause {
         if !writeCgroupValue(directory + "/cgroup.freeze", state) return false
         match sinty.SessionBus() {
             Some(bus): bus.Emit(appPausePath(), appPauseInterface(), "Changed",
-                sinty.VariantTuple2(sinty.VariantText(app), sinty.VariantBool(freeze)))
+                sinty.VariantTuple2(sinty.VariantText(app),
+                    sinty.VariantBool(freeze)))
             None: {}
         }
         true
     }
 
+    // Lists known application scope names.
     fn ScopeNames(self) texts.List {
         if !self.Available() return texts.NewList()
         system.DirectoryNames(self.procs.CgroupRoot + self.slice)
     }
 
+    // Extracts the application identifier from a scope name.
     fn ScopeId(self, name String) String {
         if !text.StartsWith(name, "app-") || !text.EndsWith(name, ".scope") {
             return ""
@@ -237,6 +236,7 @@ struct AppPause {
         texts.Slice(name, 4, text.ByteLen(name) - 6)
     }
 
+    // Removes entries for scopes that no longer exist.
     fn Prune(self) void {
         const entries = self.ScopeNames()
         var at = 0
@@ -246,11 +246,13 @@ struct AppPause {
             if self.ScopeId(name) == "" continue
             const dir = self.procs.CgroupRoot + self.slice + "/" + name
             if appScopeValue(dir + "/cgroup.events", "populated") != 0 continue
+            // A scope can acquire new members during pruning.
             discard linux.RemoveEmptyDirectory(dir)
             sinty.ForgetObjectData(self.carrier.Pointer(), name)
         }
     }
 
+    // Lists suspended applications.
     fn List(self) sinty.Variant {
         var listed = sinty.NewVariantBuilder("aa{sv}")
         const entries = self.ScopeNames()
@@ -276,21 +278,13 @@ struct AppPause {
         sinty.VariantTuple1(listed.End())
     }
 
+    // Releases the application pause service.
     fn Stop(self) void {
-        // SAFETY: callbacks ignore the cleared owner after shutdown.
-        unsafe { scopeResumeOwner = 0 }
+        compositor.StopResume(self.carrier)
     }
 }
 
-extern c fn desktopResumeScopeFromWayland(handle *void, owner *void) void
-as shell_desktop_scope_resume {
-    // SAFETY: only the current living watcher may emit this event.
-    unsafe {
-        if pointerAddress(owner) != scopeResumeOwner || isNull(owner) return
-        sinty.EmitObjectText(owner, "desktop-scope-resume", windowKey(handle))
-    }
-}
-
+// Initializes application scope management.
 fn StartAppPause(emitter sinty.Emitter) AppPause {
     const procs = NewProcessTerminator()
     const carrier = gio.NewCancellable()
@@ -303,22 +297,21 @@ fn StartAppPause(emitter sinty.Emitter) AppPause {
             fn(key String) void capture(emitter) {
                 desktopTextEvent(emitter, desktopScopeResumeCode(), key)
             })
-        // SAFETY: the carrier lives until shutdown on the Wayland thread.
-        unsafe {
-            scopeResumeOwner = pointerAddress(owner)
-            discard appScopeResumeWatch(desktopResumeScopeFromWayland, owner)
-        }
+        compositor.WatchResume(carrier)
     }
     AppPause { procs = procs session = text.Copy(session) slice = slice
         carrier = carrier }
 }
 
+// Exports the application pause interface.
 fn ExportAppPause(
-    pause AppPause, emitter sinty.Emitter
+    pause AppPause,
+    emitter sinty.Emitter
 ) Option<own sinty.Export> {
     const xml = "<node><interface name='dev.sinty.Shell.AppPause'>" +
         "<property name='Available' type='b' access='read'/>" +
-        "<method name='ListApps'><arg type='aa{sv}' direction='out'/></method>" +
+        "<method name='ListApps'>" +
+        "<arg type='aa{sv}' direction='out'/></method>" +
         "<method name='Pause'><arg type='s'/><arg type='b' " +
         "direction='out'/></method><method name='Resume'><arg type='s'/>" +
         "<arg type='b' direction='out'/></method>" +
@@ -335,7 +328,8 @@ fn ExportAppPause(
         carrier = gio.CancellableFrom(pause.carrier.Pointer(), false)
     }
     const handle = bus.Export(appPausePath(), xml, appPauseInterface(),
-        fn(call sinty.Invocation, args sinty.Variant) void capture($state, emitter) {
+        fn(call sinty.Invocation, args sinty.Variant) void capture($state,
+            emitter) {
             if call.Method == "ListApps" {
                 call.Return(state.List())
                 return
@@ -344,12 +338,14 @@ fn ExportAppPause(
                 args.At(0).Text() == appPauseInterface() &&
                 args.At(1).Text() == "Available" {
                 call.Return(sinty.VariantTuple1(
-                        sinty.VariantBoxed(sinty.VariantBool(state.Available()))))
+                        sinty.VariantBoxed(sinty.VariantBool(
+                                state.Available()))))
                 return
             }
             if (call.Method == "Pause" || call.Method == "Resume") &&
                 args.Is("(s)") {
-                const changed = state.Change(args.At(0).Text(), call.Method == "Pause")
+                const changed = state.Change(args.At(0).Text(),
+                    call.Method == "Pause")
                 if changed { emitter.Emit(desktopScopeChangedCode()) }
                 call.Return(sinty.VariantTuple1(sinty.VariantBool(changed)))
                 return

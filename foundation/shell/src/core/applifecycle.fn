@@ -53,14 +53,16 @@ struct backgroundApplication implements col.Cloner<backgroundApplication> {
 }
 
 fn appScopeIo(directory String) u64 {
-    const data = fs.ReadTextSync(directory + "/io.stat", 65536) else { return 0 }
+    const data = fs.ReadTextSync(directory + "/io.stat",
+        65536) else { return 0 }
     const fields = texts.Split(texts.Replace(data, "\n", " "), 32)
     var sum u64 = 0
     var index = 0
     while index < fields.Len() {
         const field = fields.At(index)
         index += 1
-        if text.StartsWith(field, "rbytes=") || text.StartsWith(field, "wbytes=") {
+        if text.StartsWith(field, "rbytes=") || text.StartsWith(field,
+            "wbytes=") {
             sum += unsignedOf(shortcutSuffix(field, 7))
         }
     }
@@ -91,7 +93,7 @@ fn appScopeUsesMedia(pause AppPause, scope String) bool {
     false
 }
 
-fn appScopeHasConnection(pause AppPause, members texts.List) bool {
+fn appScopeSockets(pause AppPause, members texts.List) texts.List {
     var sockets = texts.NewList()
     var index = 0
     while index < members.Len() {
@@ -104,28 +106,39 @@ fn appScopeHasConnection(pause AppPause, members texts.List) bool {
             const target = linux.ReadLink(directory + "/" + files.At(at))
             else { at += 1 continue }
             at += 1
-            if !text.StartsWith(target, "socket:[") || !text.EndsWith(target, "]") {
+            if !text.StartsWith(target, "socket:[") || !text.EndsWith(target,
+                "]") {
                 continue
             }
             sockets.Append(texts.Slice(target, 8, text.ByteLen(target) - 1))
         }
     }
+    sockets
+}
+
+fn appScopeLoopback(host String) bool {
+    if host == "00000000000000000000000001000000" return true
+    if !text.EndsWith(host, "7F") return false
+    text.ByteLen(host) == 8 || text.StartsWith(host, "0000000000000000FFFF0000")
+}
+
+fn appScopeHasConnection(pause AppPause, members texts.List) bool {
+    const sockets = appScopeSockets(pause, members)
     if sockets.Len() == 0 return false
     for table in ["tcp", "tcp6"] {
         const data = fs.ReadTextSync(pause.procs.ProcRoot + "/net/" + table,
             4194304) else { return true }
         const lines = texts.Lines(data)
-        index = 0
+        var index = 0
         while index < lines.Len() {
-            const fields = texts.Split(texts.Replace(lines.At(index), "\t", " "),
+            const fields = texts.Split(texts.Replace(lines.At(index), "\t",
+                    " "),
                 32).Without("")
             index += 1
             if fields.Len() < 10 || fields.At(3) != "01" ||
                 !sockets.Contains(fields.At(9)) { continue }
             const host = texts.Split(fields.At(2), 58).At(0)
-            if host == "00000000000000000000000001000000" continue
-            if text.EndsWith(host, "7F") && (text.ByteLen(host) == 8 ||
-                text.StartsWith(host, "0000000000000000FFFF0000")) { continue }
+            if appScopeLoopback(host) continue
             return true
         }
     }
@@ -153,10 +166,32 @@ fn setAppScopeTier(directory String, tier String) void {
     while index < threads.Len() {
         const thread = signedOf(texts.Trim(threads.At(index)))
         index += 1
-        if thread > 0 { discard linux.SetIOPriority(thread, ioClass, 0) }
+        if thread > 0 {
+            // An exiting thread may disappear before the update.
+            discard linux.SetIOPriority(thread, ioClass, 0)
+        }
     }
 }
 
+fn reclaimAppScope(
+    &item backgroundApplication,
+    tier String,
+    working bool,
+    now i64,
+    directory String
+) void {
+    if tier == "idle" && !working && !item.reclaimed &&
+        now - item.hiddenSince >= 60000000 {
+        item.reclaimed = true
+        const value = appScopeValue(directory + "/memory.current", "") / 4
+        if value >= 16777216 {
+            const reclaim = directory + "/memory.reclaim"
+            discard writeCgroupValue(reclaim, format.U64(value))
+        }
+    }
+}
+
+// Coordinates idle application suspension and inhibitors.
 struct AppLifecycle {
     entries col.Map<backgroundApplication>
     flag String
@@ -168,6 +203,7 @@ struct AppLifecycle {
     gaming bool
     inhibitorRequest bool
 
+    // Identifies active work that prevents suspension.
     fn ContinuousWork(self, pause AppPause) String {
         const scopes = pause.ScopeNames()
         var index = 0
@@ -197,12 +233,18 @@ struct AppLifecycle {
         ""
     }
 
-    fn release(self, pause AppPause, name String, item backgroundApplication) void {
+    fn release(
+        self,
+        pause AppPause,
+        name String,
+        item backgroundApplication
+    ) void {
         const directory = pause.procs.CgroupRoot + pause.slice + "/" + name
         if item.suspended { discard pause.Change(item.app, false) }
         setAppScopeTier(directory, "")
     }
 
+    // Clears prior activity samples.
     fn Reset(&self, pause AppPause) void {
         if self.active { discard glib.Unlink(self.flag) }
         self.active = false
@@ -215,14 +257,19 @@ struct AppLifecycle {
         }
     }
 
+    // Ends application activity tracking.
     fn Stop(&self, pause AppPause) void {
         if self.timer != 0 { discard glib.SourceRemove(self.timer) }
         sinty.ForgetWatch(self.state.Pointer(), "hidden-applications")
         self.Reset(pause)
     }
 
+    // Reconciles window activity with the suspension policy.
     fn Update(
-        &self, pause AppPause, settings gio.Settings, onBattery bool,
+        &self,
+        pause AppPause,
+        settings gio.Settings,
+        onBattery bool,
         emitter sinty.Emitter
     ) void {
         if !pause.Available() return
@@ -240,10 +287,15 @@ struct AppLifecycle {
         }
         if !self.active {
             if !glib.FileTest(self.flag, glib.FileTestExists()) &&
-                !writeLabwcConfig(self.flag, "", glib.FileSetContentsFlagsConsistent(),
+                !writeLabwcConfig(self.flag, "",
+                glib.FileSetContentsFlagsConsistent(),
                 384) { return }
             self.active = true
         }
+        self.sampleScopes(pause, emitter)
+    }
+
+    fn sampleScopes(&self, pause AppPause, emitter sinty.Emitter) void {
         const data = match fs.ReadTextSync(self.list, 262144) {
             Ok(contents): contents
             Err(problem): {
@@ -285,8 +337,12 @@ struct AppLifecycle {
         if eligible { self.RequestInhibitors(emitter) }
     }
 
+    // Samples application activity before suspending idle scopes.
     fn Sample(
-        &self, pause AppPause, app String, name String,
+        &self,
+        pause AppPause,
+        app String,
+        name String,
         $previous Option<backgroundApplication>
     ) bool {
         const now = glib.GetMonotonicTime()
@@ -337,21 +393,14 @@ struct AppLifecycle {
             setAppScopeTier(directory, tier)
             item.tier = text.Copy(tier)
         }
-        if tier == "idle" && !working && !item.reclaimed &&
-            now - item.hiddenSince >= 60000000 {
-            item.reclaimed = true
-            const value = appScopeValue(directory + "/memory.current", "") / 4
-            if value >= 16777216 {
-                const reclaim = directory + "/memory.reclaim"
-                discard writeCgroupValue(reclaim, format.U64(value))
-            }
-        }
+        reclaimAppScope(&item, tier, working, now, directory)
         const eligible = self.saving && tier == "idle" && item.quiet >= 3 &&
             now - item.hiddenSince >= 600000000
         self.entries.Set(name, $item)
         eligible
     }
 
+    // Asks the session for current idle inhibitors.
     fn RequestInhibitors(&self, emitter sinty.Emitter) void {
         if self.inhibitorRequest return
         const bus = match sinty.SystemBus() {
@@ -361,7 +410,8 @@ struct AppLifecycle {
         self.inhibitorRequest = true
         bus.CallWith(loginBus(), loginManagerPath(), loginManagerInterface(),
             "ListInhibitors", sinty.VariantTuple0(), 0, 2000,
-            fn(reply Option<sinty.Variant>, problem String) void capture(emitter) {
+            fn(reply Option<sinty.Variant>,
+                problem String) void capture(emitter) {
                 var value = ""
                 match reply {
                     Some(rows): {
@@ -371,10 +421,12 @@ struct AppLifecycle {
                     }
                     None: {}
                 }
-                desktopTextEvent(emitter, desktopLifecycleInhibitorsCode(), value)
+                desktopTextEvent(emitter, desktopLifecycleInhibitorsCode(),
+                    value)
             })
     }
 
+    // Applies the suspension decision to application scopes.
     fn Freeze(&self, pause AppPause, data String, emitter sinty.Emitter) void {
         self.inhibitorRequest = false
         if !self.active || !self.saving || data == "" return
@@ -433,8 +485,11 @@ struct AppLifecycle {
     }
 }
 
+// Initializes session activity tracking.
 fn StartAppLifecycle(
-    pause AppPause, settings gio.Settings, emitter sinty.Emitter
+    pause AppPause,
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) AppLifecycle {
     const config = LabwcBackend.New()
     var dir = path.Join(glib.GetUserRuntimeDir(), "singularity")
@@ -474,7 +529,8 @@ fn StartAppLifecycle(
 }
 
 fn connectDesktopLifecycleSettings(
-    settings gio.Settings, emitter sinty.Emitter
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) u64 {
     if !gio.SettingsHasKey(settings, "background-apps") return 0
     gobject.ConnectNotice(settings.Pointer(), "changed::background-apps",

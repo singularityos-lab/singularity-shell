@@ -3,9 +3,11 @@ package shell
 import sinty
 import sinty.collections as col
 import sinty.json as sjson
+import sinty.services as services
 import sinty.system as system
 import sit.gio as gio
 import sit.glib
+import sit.gobject
 import std.format
 import std.fs
 import std.json as json
@@ -13,37 +15,14 @@ import std.path
 import std.text
 import texts
 
-extern c fn parseCalendarDate(value *const u8, zone *void) *void
-as g_date_time_new_from_iso8601
-extern c fn calendarDateUnix(moment *void) i64 as g_date_time_to_unix
-extern c fn newCalendarTimezone() *void as g_time_zone_new_local
-extern c fn dropCalendarTimezone(zone *void) void as g_time_zone_unref
-
 fn desktopCalendarRefreshCode() u64 { 119 }
 
 fn calendarDirectory() String {
     path.Join(glib.GetUserDataDir(), "singularity/calendar")
 }
 
-fn calendarLocalTimeFromFull(raw *void) Option<glib.LocalTime> {
-    const date = match glib.DateTimeFromFull(raw) {
-        Some(found): found
-        None: { return .None }
-    }
-    // SAFETY: the owned date remains live while its timestamp is read.
-    unsafe { return .Some(glib.LocalTimeAt(calendarDateUnix(date.Pointer()))) }
-}
-
 fn calendarMoment(value String) Option<glib.LocalTime> {
-    if value == "" return .None
-    const input = glib.NewCText(value)
-    // SAFETY: the parser borrows the zone and returns an owned date.
-    unsafe {
-        const zone = newCalendarTimezone()
-        const moment = parseCalendarDate(input.Pointer(), zone)
-        dropCalendarTimezone(zone)
-        return calendarLocalTimeFromFull(moment)
-    }
+    glib.LocalTimeFromIso8601(value, "")
 }
 
 fn calendarFileId(file String) String {
@@ -64,10 +43,13 @@ struct calendarSourceEvent implements col.Cloner<calendarSourceEvent> {
     alarms texts.List
     location String
 
+    // Copies the event and its associated metadata.
     fn Clone(self) calendarSourceEvent {
         calendarSourceEvent { item = self.item.Clone() start = self.start
-            duration = self.duration recurrence = text.Copy(self.recurrence)
-            skips = self.skips.Without("") alarms = self.alarms.Without("")
+            duration = self.duration
+            recurrence = text.Copy(self.recurrence)
+            skips = self.skips.Without("")
+            alarms = self.alarms.Without("")
             location = text.Copy(self.location) }
     }
 }
@@ -126,7 +108,9 @@ fn calendarExcludedDays($value Option<own json.Array>) texts.List {
 }
 
 fn calendarEventFromFile(
-    $value json.Value, calendar String, fallback String
+    $value json.Value,
+    calendar String,
+    fallback String
 ) Option<calendarSourceEvent> {
     match value {
         Object(fields): {
@@ -153,8 +137,10 @@ fn calendarEventFromFile(
                 None: {}
             }
             const repeats = historyMemberText(&object, "recurrence", "")
-            const skips = calendarExcludedDays(sjson.TakeArray(&object, "exdates"))
-            const alarms = calendarAlarmOffsets(sjson.TakeArray(&object, "alarms"))
+            const skips = calendarExcludedDays(sjson.TakeArray(&object,
+                    "exdates"))
+            const alarms = calendarAlarmOffsets(sjson.TakeArray(&object,
+                    "alarms"))
             const location = historyMemberText(&object, "location", "")
             var external = repeats != ""
             match sjson.TakeArray(&object, "attendees") {
@@ -162,17 +148,30 @@ fn calendarEventFromFile(
                 _: {}
             }
             const event = CalendarEventItem {
-                Id = id CalendarId = text.Copy(calendar) Title = title
+                Id = id
+                CalendarId = text.Copy(calendar)
+                Title = title
                 Description = historyMemberText(&object, "description", "")
-                Color = color Year = start.Year Month = start.Month Day = start.Day
-                StartHour = start.Hour StartMinute = start.Minute EndHour = end.Hour
-                EndMinute = end.Minute AllDay = allDay NeedsCalendarApp = external
+                Color = color
+                Year = start.Year
+                Month = start.Month
+                Day = start.Day
+                StartHour = start.Hour
+                StartMinute = start.Minute
+                EndHour = end.Hour
+                EndMinute = end.Minute
+                AllDay = allDay
+                NeedsCalendarApp = external
                 Writable = true
             }
             return .Some(calendarSourceEvent {
-                item = event start = start.UnixSeconds
+                item = event
+                start = start.UnixSeconds
                 duration = end.UnixSeconds - start.UnixSeconds
-                recurrence = repeats skips = skips alarms = alarms location = location
+                recurrence = repeats
+                skips = skips
+                alarms = alarms
+                location = location
             })
         }
         _: { return .None }
@@ -180,7 +179,10 @@ fn calendarEventFromFile(
 }
 
 fn readLocalCalendar(
-    &events col.Vec<calendarSourceEvent>, file String, id String, color String
+    &events col.Vec<calendarSourceEvent>,
+    file String,
+    id String,
+    color String
 ) void {
     const data = fs.ReadTextSync(file, 8388608) else { return }
     const root = json.Parse(data) else { return }
@@ -236,9 +238,13 @@ fn calendarSnapshotValue(events col.Vec<calendarSourceEvent>) String {
     rows.End().Print()
 }
 
+// Reads the current calendar snapshot and forwards event edits.
 struct CalendarReadView {
     state gio.Cancellable
 
+    // Returns the underlying calendar state.
+    //
+    // SAFETY: the returned handle is borrowed from this controller.
     fn Pointer(self) *void { self.state.Pointer() }
 
     fn snapshot(self) Option<sinty.Variant> {
@@ -291,42 +297,77 @@ struct CalendarReadView {
         visible
     }
 
+    // Returns the events in the current snapshot.
     fn Events(self) col.Vec<CalendarEventItem> { self.filter(0, 0) }
 
+    // Returns events and recurring instances for the given month.
     fn Month(self, year i32, month i32) col.Vec<CalendarEventItem> {
         self.filter(year, month)
     }
 
+    // Stores an event in the default writable calendar.
     fn Add(self, event CalendarEventItem) void {
-        discard self
-        const file = defaultCalendarFile()
+        const calendar = defaultCalendarId(self.Pointer())
+        if text.StartsWith(calendar, "account-") {
+            changeAccountCalendarEvent(self.Pointer(), calendar, event, true,
+                false)
+            return
+        }
+        const file = localCalendarFile(calendar)
+        if file == "" return
         const entriesValue = match readCalendarEntries(file) {
             Some(found): found
             None: { return }
         }
         var entries = $entriesValue
         var fields = json.NewObject()
-        discard fields.Set("id", .Text(glib.UuidStringRandom()))
+        const id = if event.Id == "" {
+            glib.UuidStringRandom()
+        } else {
+            text.Copy(event.Id)
+        }
+        setCalendarField(&fields, "id", .Text(id))
+        setCalendarField(&fields, "calendar_id", .Text(calendar))
+        setCalendarField(&fields, "color", .Text(text.Copy(event.Color)))
+        setCalendarField(&fields, "location", .Text(""))
+        setCalendarField(&fields, "recurrence", .Text(""))
+        setCalendarField(&fields, "organizer", .Text(""))
+        setCalendarField(&fields, "organizer_name", .Text(""))
+        setCalendarField(&fields, "exdates", .Array(json.NewArray()))
+        setCalendarField(&fields, "alarms", .Array(json.NewArray()))
+        setCalendarField(&fields, "attendees", .Array(json.NewArray()))
         if !setCalendarEventFields(&fields, event) return
         entries.Add(.Object($fields))
         storeCalendarEntries(file, $entries)
     }
 
+    // Saves changes to the event in its source calendar.
     fn Update(self, event CalendarEventItem) void {
-        discard self
+        if text.StartsWith(event.CalendarId, "account-") {
+            changeAccountCalendarEvent(self.Pointer(), event.CalendarId, event,
+                false, false)
+            return
+        }
         changeLocalCalendarEvent(event, false)
     }
 
+    // Removes the event or the selected occurrence.
     fn Remove(self, event CalendarEventItem) void {
-        discard self
+        if text.StartsWith(event.CalendarId, "account-") {
+            changeAccountCalendarEvent(self.Pointer(), event.CalendarId, event,
+                false, true)
+            return
+        }
         changeLocalCalendarEvent(event, true)
     }
 
+    // Subscribes to changes in the calendar snapshot.
     fn OnChanged(self, $handler fn() void) i32 {
         const instance = self.state.Pointer()
         sinty.ConnectObjectEvent(instance, "calendar-changed", $handler)
     }
 
+    // Removes a snapshot subscription.
     fn Disconnect(self, id i32) void {
         sinty.DisconnectObjectEvent(
             self.state.Pointer(), "calendar-changed", id
@@ -336,40 +377,61 @@ struct CalendarReadView {
 
 fn calendarItemOfRow(row sinty.Variant) CalendarEventItem {
     CalendarEventItem {
-        Id = row.At(0).Text() CalendarId = row.At(1).Text()
-        Title = row.At(2).Text() Description = row.At(3).Text()
-        Color = row.At(4).Text() Year = row.At(5).Int32()
-        Month = row.At(6).Int32() Day = row.At(7).Int32()
-        StartHour = row.At(8).Int32() StartMinute = row.At(9).Int32()
-        EndHour = row.At(10).Int32() EndMinute = row.At(11).Int32()
-        AllDay = row.At(12).Bool() NeedsCalendarApp = row.At(13).Bool()
+        Id = row.At(0).Text()
+        CalendarId = row.At(1).Text()
+        Title = row.At(2).Text()
+        Description = row.At(3).Text()
+        Color = row.At(4).Text()
+        Year = row.At(5).Int32()
+        Month = row.At(6).Int32()
+        Day = row.At(7).Int32()
+        StartHour = row.At(8).Int32()
+        StartMinute = row.At(9).Int32()
+        EndHour = row.At(10).Int32()
+        EndMinute = row.At(11).Int32()
+        AllDay = row.At(12).Bool()
+        NeedsCalendarApp = row.At(13).Bool()
         Writable = row.At(14).Bool()
     }
 }
 
+// Retains a view of the calendar state.
+//
+// SAFETY: pointer must refer to a live calendar view owner.
 fn CalendarReadViewFrom(pointer *void) CalendarReadView {
     CalendarReadView { state = gio.CancellableFrom(pointer, false) }
 }
 
+// Tracks events in local calendars, subscriptions and accounts.
 struct CalendarManager {
     state gio.Cancellable
     directory String
     poll u32
+    networkHandler u64
+    // Signals changes to the events shown in the calendar.
     Changed sinty.Signal
 
+    // Returns a view sharing the current calendar state.
     fn ReadView(self) CalendarReadView {
-        CalendarReadView { state = gio.CancellableFrom(self.state.Pointer(), false) }
+        CalendarReadView {
+            state = gio.CancellableFrom(self.state.Pointer(), false)
+        }
     }
 
+    // Returns the events in the current snapshot.
     fn Events(self) col.Vec<CalendarEventItem> { self.ReadView().Events() }
 
+    // Returns events and recurring instances for the given month.
     fn Month(self, year i32, month i32) col.Vec<CalendarEventItem> {
         self.ReadView().Month(year, month)
     }
 
+    // Rebuilds the snapshot and announces changes to the event list.
     fn Refresh(&self) void {
         const metadata = glib.NewKeyFile()
-        discard metadata.LoadFromFile(path.Join(self.directory, "calendars.ini"), 0)
+        // Local calendars are visible by default without metadata.
+        discard metadata.LoadFromFile(path.Join(self.directory,
+                "calendars.ini"), 0)
         const names = system.DirectoryNames(self.directory).Sorted()
         var events = col.NewVec<calendarSourceEvent>()
         var index = 0
@@ -390,12 +452,14 @@ struct CalendarManager {
                     "#3584e4"
                 }
             }
-            readLocalCalendar(&events, path.Join(self.directory, name), id, color)
+            readLocalCalendar(&events, path.Join(self.directory, name), id,
+                color)
         }
         readWebCalendarFeeds(&events, self.directory)
         const owner = self.state.Pointer()
-        const accounts = texts.Lines(sinty.ObjectText(owner, "calendar-online-accounts"))
-        readAccountCalendars(&events, self.directory, accounts)
+        const accounts = texts.Lines(sinty.ObjectText(owner,
+                "calendar-online-accounts"))
+        readAccountCalendars(&events, self.directory, accounts, owner)
         const encoded = calendarSnapshotValue(events)
         if sinty.ObjectText(owner, "calendar-snapshot") == encoded return
         sinty.SetObjectText(owner, "calendar-snapshot", encoded)
@@ -403,6 +467,7 @@ struct CalendarManager {
         sinty.EmitObjectEvent(owner, "calendar-changed")
     }
 
+    // Refreshes account membership and checks for due subscriptions.
     fn PollFeeds(self, emitter sinty.Emitter) void {
         refreshCalendarAccounts(self.state, emitter)
         const owner = self.state.Pointer()
@@ -414,12 +479,31 @@ struct CalendarManager {
         }
     }
 
+    // Stops refresh timers, account tracking and file watches.
     fn Stop(self) void {
+        sinty.SetObjectNumber(self.state.Pointer(), "calendar-stopped", 1)
         if self.poll != 0 { discard glib.SourceRemove(self.poll) }
+        if self.networkHandler != 0 {
+            match gio.DefaultNetworkMonitor() {
+                Some(monitor): { gobject.Disconnect(monitor.Pointer(),
+                    self.networkHandler) }
+                None: {}
+            }
+        }
+        services.StopAccountCalendars()
         sinty.ForgetWatch(self.state.Pointer(), "calendar-files")
+        const accounts = texts.Lines(sinty.ObjectText(self.state.Pointer(),
+                "calendar-online-accounts"))
+        var i = 0
+        while i < accounts.Len() {
+            sinty.ForgetWatch(self.state.Pointer(), "calendar-account-" +
+                accounts.At(i))
+            i += 1
+        }
     }
 }
 
+// Starts the file watches and periodic calendar refresh.
 fn NewCalendarManager(emitter sinty.Emitter) CalendarManager {
     const directory = calendarDirectory()
     const state = gio.NewCancellable()
@@ -431,7 +515,8 @@ fn NewCalendarManager(emitter sinty.Emitter) CalendarManager {
                 if calendarFileId(name) != "" || calendarFileId(other) != "" ||
                     name == "calendars.ini" || other == "calendars.ini" ||
                     name == "accounts.ini" || other == "accounts.ini" ||
-                    text.EndsWith(name, ".ics") || text.EndsWith(other, ".ics") {
+                    text.EndsWith(name, ".ics") || text.EndsWith(other,
+                    ".ics") {
                     emitter.Emit(desktopCalendarRefreshCode())
                 }
                 if name == "subscriptions.ini" || other == "subscriptions.ini" {
@@ -443,8 +528,24 @@ fn NewCalendarManager(emitter sinty.Emitter) CalendarManager {
         emitter.Emit(desktopCalendarFeedsCode())
         true
     })
+    var networkHandler u64 = 0
+    match gio.DefaultNetworkMonitor() {
+        Some(monitor): {
+            const network = monitor.Pointer()
+            networkHandler = gobject.ConnectNotice(network,
+                "notify::network-available", fn() void capture(network) {
+                    if gobject.GetBoolProperty(network, "network-available") {
+                        services.RefreshAccountCalendars()
+                    }
+                })
+        }
+        None: {}
+    }
     var manager = CalendarManager {
-        state = state directory = directory poll = timer
+        networkHandler = networkHandler
+        state = state
+        directory = directory
+        poll = timer
         Changed = sinty.NewSignal()
     }
     manager.Refresh()

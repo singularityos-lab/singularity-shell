@@ -2,36 +2,249 @@ package shell
 
 import sinty
 import sinty.i18n
+import sinty.json
+import sinty.services
+import sinty.system
+import sit
+import std.format
+import std.json as tree
+import std.text
+import texts
 
-// Preferences group showing GPU hardware and NVIDIA/open driver selection.
-struct GraphicsDriverGroup {
-    // Underlying PreferencesGroup widget.
-    Group sinty.PreferencesGroup
-    // Detected GPU model value row.
-    CardRow SettingsValueRow
-    // Active driver status value row.
-    DriverRow SettingsValueRow
-
-    // Updates detected GPU model and driver status strings.
-    fn Sync(self, cardName String, driverStatus String) void {
-        self.CardRow.ValueLabel.SetText(cardName)
-        self.DriverRow.ValueLabel.SetText(driverStatus)
-    }
+fn graphicsDriverCard(
+    group sinty.PreferencesGroup,
+    address String,
+    device String,
+    driver String,
+    modern bool
+) void {
+    var label = driver + ""
+    if driver == "nouveau" { label = i18n.Tr("Open driver") }
+    if driver == "nvidia" { label = i18n.Tr("NVIDIA driver") }
+    if driver == "nova_core" { label = i18n.Tr("Nova, experimental") }
+    if driver == "" { label = i18n.Tr("Not started") }
+    var subtitle = if modern { i18n.Fill2(i18n.Tr("Device %04x at %s"), device,
+        address) }
+    else { i18n.Tr(
+        "This card predates the GeForce 16 and RTX series. No NVIDIA driver " +
+        "is offered for it.") }
+    if driver == "" { subtitle = i18n.Tr("Failed to start. Details in Logs.") }
+    const row = sinty.NewActionRow(i18n.Tr("Graphics Card"), subtitle)
+    row.SetIconName("video-display-symbolic")
+    const value = sit.NewLabel(label)
+    value.AddCssClass("dim-label")
+    row.AddSuffix(value)
+    group.AddRow(row.Row)
 }
 
-// Constructs a GraphicsDriverGroup for Hardware/Firmware settings.
-fn NewGraphicsDriverGroup(
-    cardName String,
-    driverStatus String
-) GraphicsDriverGroup {
-    const group = sinty.NewPreferencesGroup(i18n.Tr("Graphics"))
-    const cardRow = NewSettingsValueRow(i18n.Tr("Graphics Card"), "", cardName)
-    const drvRow = NewSettingsValueRow(
-        i18n.Tr("Graphics Driver"),
-        "",
-        driverStatus
-    )
-    group.AddRow(cardRow.Row.Row)
-    group.AddRow(drvRow.Row.Row)
-    GraphicsDriverGroup { Group = group CardRow = cardRow DriverRow = drvRow }
+fn graphicsDriverBundle(&status tree.Object) Option<own tree.Object> {
+    var items = match json.TakeArray(&status,
+        "bundles") { Some(found): found None: { return .None } }
+    while true {
+        const node = match items.PopFront() { Some(
+            found): found None: { break } }
+        var bundle = match node { Object(found): found _: { continue } }
+        if json.TakeText(&bundle, "name", "") == "nvidia" {
+            return .Some($bundle)
+        }
+    }
+    .None
+}
+
+fn graphicsDriverStatus(state *void, data String, failure String) void {
+    firmwareBusy(state, false)
+    const button = sit.ButtonFrom(sinty.ObjectPointer(state, "button"), false)
+    button.SetSensitive(true)
+    const row = sinty.ActionRowFrom(state)
+    var status = match bootChainStatus(data) {
+        Some(found): found
+        None: {
+            const message = if failure != "" { failure + "" } else {
+                i18n.Tr("The update service sent an invalid reply")
+            }
+            button.SetVisible(false)
+            row.SetSubtitle(i18n.Fill1(i18n.Tr(
+                "Cannot reach the update service: %s"), message))
+            return
+        }
+    }
+    const problem = json.TakeText(&status, "error", failure)
+    var bundle = match graphicsDriverBundle(&status) {
+        Some(found): found
+        None: {
+            button.SetVisible(false)
+            row.SetSubtitle(if problem != "" { i18n.Fill1(i18n.Tr(
+                "Cannot reach the update service: %s"), problem) }
+                else { i18n.Tr(
+                    "Not available for this Sinty OS version yet.") })
+            return
+        }
+    }
+    const chosen = json.TakeBool(&bundle, "chosen", false)
+    sinty.SetObjectNumber(state, "chosen", settingsFlag(chosen))
+    const fits = json.TakeBool(&bundle, "fits_kernel", false)
+    const pending = json.TakeBool(&bundle, "pending", false)
+    const installed = json.TakeInt(&bundle, "installed_version", 0)
+    const version = json.TakeInt(&bundle, "version", 0)
+    button.RemoveCssClass("suggested-action")
+    button.RemoveCssClass("destructive-action")
+    if chosen {
+        button.SetLabel(i18n.Tr("Remove"))
+        button.AddCssClass("destructive-action")
+        var detail = i18n.Tr(
+            "Installed but failed to start. The open driver is in use. " +
+            "Details in Logs.")
+        if sinty.ObjectHas(state, "active") {
+            detail = i18n.Fill1(i18n.Tr("In use, version %d."),
+                format.I64(installed))
+        }
+        if pending { detail = i18n.Tr("Installed. Active after a restart.") }
+        row.SetSubtitle(detail)
+    } else {
+        if fits {
+            button.SetLabel(i18n.Tr("Install"))
+            button.AddCssClass("suggested-action")
+            row.SetSubtitle(i18n.Fill1(i18n.Tr("Version %d is available."),
+                format.I64(version)))
+        } else {
+            button.SetVisible(false)
+            row.SetSubtitle(i18n.Tr(
+                "Update Sinty OS first. The available NVIDIA driver requires " +
+                "a newer version."))
+        }
+    }
+    if problem != "" { row.SetSubtitle(problem) }
+}
+
+fn graphicsDriverRefresh(state *void, previous String) void {
+    const held = sit.WidgetFrom(state, false)
+    const problem = previous + ""
+    services.UpdatedRequest("GET", "/firmware/optional", 60,
+        fn(reply Result<String, String>) void capture($held, $problem) {
+        const root = held.Pointer()
+        match reply { Ok(data): graphicsDriverStatus(root, data,
+            "") Err(error): graphicsDriverStatus(root, "", error) }
+        if problem != "" { sinty.ActionRowFrom(root).SetSubtitle(problem) }
+    })
+}
+
+fn graphicsDriverChange(state *void, remove bool) void {
+    if shellPromptLocked() return
+    const path = if remove {
+        "/firmware/optional/disable?name=nvidia"
+    } else {
+        "/firmware/optional/enable?name=nvidia"
+    }
+    sinty.ActionRowFrom(state).SetSubtitle(if remove { i18n.Tr(
+        "Removing the driver") } else { i18n.Tr("Downloading the driver") })
+    displayWidget(state, "button").SetSensitive(false)
+    const spinner = sit.SpinnerFrom(sinty.ObjectPointer(state, "spinner"),
+        false)
+    spinner.SetVisible(true)
+    spinner.SetSpinning(true)
+    const held = sit.WidgetFrom(state, false)
+    services.UpdatedRequest("POST", path, 1800, fn(reply Result<String,
+        String>) void capture($held) {
+        match reply {
+            Ok(data): {
+                var obj = match bootChainStatus(data) {
+                    Some(found): found
+                    None: {
+                        graphicsDriverRefresh(held.Pointer(),
+                            i18n.Tr("The update service sent an invalid reply"))
+                        return
+                    }
+                }
+                graphicsDriverRefresh(held.Pointer(), json.TakeText(&obj,
+                    "error", ""))
+            }
+            Err(problem): graphicsDriverRefresh(held.Pointer(), problem)
+        }
+    })
+}
+
+fn graphicsDriverConfirm(state *void) void {
+    const remove = sinty.ObjectNumber(state, "chosen", 0.0) != 0.0
+    const dialog = if remove {
+        sinty.NewShellConfirmDialog(sinty.DefaultApplication(),
+            i18n.Tr("Remove the NVIDIA Driver?"), "user-trash",
+            i18n.Tr(
+                "The open driver takes over after a restart. Games run " +
+                "slower and CUDA stops working."),
+                i18n.Tr("Remove"), .Destructive)
+    } else {
+        sinty.NewShellConfirmDialog(sinty.DefaultApplication(),
+            i18n.Tr("Install the NVIDIA Driver?"), "dialog-warning",
+            i18n.Tr(
+                "Proprietary software from NVIDIA, without source code. Only " +
+                "NVIDIA can fix it."), i18n.Tr("Install"), .Suggested)
+    }
+    if !remove {
+        readerNotice(dialog,
+            i18n.Tr("Signed and verified, from the Sinty OS update service."))
+        readerNotice(dialog,
+            i18n.Tr("Built for this system version and updated with it."))
+        readerNotice(dialog,
+            i18n.Tr("If it fails to start, the open driver takes over."))
+    }
+    const held = sit.WidgetFrom(state, false)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture($held,
+        remove) {
+        match response { Primary: graphicsDriverChange(held.Pointer(),
+            remove) _: {} }
+    })
+    dialog.Present()
+}
+
+fn firmwareGraphics(page SettingsPage) void {
+    if !system.IsSintyOs() || !BootChainGroupAvailable() return
+    const group = sinty.NewDescribedPreferencesGroup(i18n.Tr("NVIDIA Graphics"),
+        i18n.Tr(
+            "The open driver works out of the box. The NVIDIA driver " +
+            "installs only from here."))
+    const root = "/sys/bus/pci/devices"
+    const entries = directoryEntries(root)
+    var modern = false
+    var active = false
+    var i = 0
+    while i < entries.Len() {
+        const address = entries.At(i)
+        i += 1
+        const base = root + "/" + address + "/"
+        if readLine(base + "vendor") != "0x10de" ||
+            !text.StartsWith(readLine(base + "class"), "0x03") {
+            continue
+        }
+        const id = texts.Replace(readLine(base + "device"), "0x", "")
+        const number = texts.ParseUnsigned(id, 16, 16) else { continue }
+        const driver = linkName(base + "driver")
+        if number >= 7680 { modern = true }
+        if driver == "nvidia" { active = true }
+        graphicsDriverCard(group, address, id, driver, number >= 7680)
+    }
+    if group.RowCount() == 0 return
+    page.AddGroup(group)
+    if !modern return
+    graphicsDriverInstallRow(group, active)
+}
+
+fn graphicsDriverInstallRow(group sinty.PreferencesGroup, active bool) void {
+    const row = sinty.NewActionRow(i18n.Tr("NVIDIA Driver"),
+        i18n.Tr("Checking..."))
+    const state = row.Row.Pointer()
+    if active { sinty.SetObjectText(state, "active", "1") }
+    row.AddSuffix(firmwareSpinner(state))
+    const button = storageButton(i18n.Tr("Install"), false)
+    sinty.SetObjectPointer(state, "button", button.Pointer())
+    discard button.ConnectClicked(fn() void capture(
+        state) { graphicsDriverConfirm(state) })
+    row.AddSuffix(button)
+    group.AddRow(row.Row)
+    group.AddRow(sinty.NewActionRow(i18n.Tr("Speed"),
+        i18n.Tr(
+            "In games the open driver reaches about 40% to 70% of the NVIDIA " +
+            "driver. CUDA and some professional apps require the NVIDIA " +
+            "driver.")).Row)
+    firmwareBusy(state, true)
+    graphicsDriverRefresh(state, "")
 }

@@ -1,0 +1,267 @@
+package shell
+
+import sinty
+import sinty.services
+import sinty.system as system
+import sinty.wayland as compositor
+import sit
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn keyboardSwipeAllowed(owner *void) bool {
+    if sinty.ObjectText(owner, "keyboard-client") != "" return false
+    const ime = keyboardInput(owner)
+    keyboardAccentContext(ime) && !frameworkUsable(ime) &&
+        sinty.ObjectHandlerCount(ime, "ime-dictionary") > 0
+}
+
+fn keyboardSwipeLetter(owner *void, area sit.Widget, x f64, y f64) f64 {
+    for row in keyboardRows() {
+        const keys = texts.Split(row, 32)
+        var at = 0
+        while at < keys.Len() {
+            const raw = keys.At(at)
+            at += 1
+            const code = parse.U32(raw) else { continue }
+            if !keyboardCharacter(code) continue
+            const pointer = sinty.ObjectPointer(owner, keyboardButtonName(code))
+            if isNull(pointer) continue
+            const button = sit.ButtonFrom(pointer, false)
+            if !button.GetMapped() continue
+            const bounds = match sinty.WidgetBounds(button, area) {
+                Some(itemValue): $itemValue
+                None: { continue }
+            }
+            if x >= bounds.X && y >= bounds.Y && x < bounds.X + bounds.Width &&
+                y < bounds.Y + bounds.Height { return bounds.Width * 0.6 }
+        }
+    }
+    0.0
+}
+
+fn keyboardSwipeKeys(
+    owner *void,
+    area sit.Widget
+) own collections.Queue<system.SwipeKey> {
+    var keys = collections.NewQueue<system.SwipeKey>()
+    for row in keyboardRows() {
+        const values = texts.Split(row, 32)
+        var at = 0
+        while at < values.Len() {
+            const raw = values.At(at)
+            at += 1
+            const code = parse.U32(raw) else { continue }
+            if !keyboardCharacter(code) continue
+            const pointer = sinty.ObjectPointer(owner, keyboardButtonName(code))
+            if isNull(pointer) continue
+            const button = sit.ButtonFrom(pointer, false)
+            if !button.GetMapped() continue
+            const bounds = match sinty.WidgetBounds(button, area) {
+                Some(itemValue): $itemValue
+                None: { continue }
+            }
+            const label = button.GetLabel()
+            const charValue = texts.RuneAt(label, 0)
+            if charValue.Width == 0 || charValue.Width != text.ByteLen(label) {
+                continue
+            }
+            const rune = u32.From(charValue.Code) else { continue }
+            keys.Enqueue(system.SwipeKey { Codepoint = rune X = bounds.X +
+                bounds.Width / 2.0
+                Y = bounds.Y + bounds.Height / 2.0 })
+        }
+    }
+    $keys
+}
+
+fn keyboardDecodeSwipe(owner *void, dictionary system.WordList) texts.List {
+    const area = displayWidget(owner, "swipe-area")
+    const keys = keyboardSwipeKeys(owner, area)
+    var points = collections.NewQueue<f64>()
+    var i = 0
+    const count = inputNumber(owner, "swipe-count")
+    while i < count {
+        const index = format.I32(i)
+        points.Enqueue(sinty.ObjectNumber(owner, "swipe-x" + index, 0))
+        points.Enqueue(sinty.ObjectNumber(owner, "swipe-y" + index, 0))
+        i += 1
+    }
+    dictionary.SwipePath($keys, $points, 4)
+}
+
+fn keyboardSwipeSpace(ime *void) bool {
+    const before = if inputNumber(ime,
+        "ime-surrounding") != 0 { imeBefore(ime) }
+    else { sinty.ObjectText(ime, "ime-typed") }
+    if before == "" return false
+    var i = text.ByteLen(before) - 1
+    while i > 0 && (texts.ByteAt(before, i) & 192) == 128 { i -= 1 }
+    const last = u32.From(texts.RuneAt(before, i).Code) else { return false }
+    !glib.UnicharIsspace(last)
+}
+
+fn keyboardFinishSwipe(owner *void, emitter sinty.Emitter) void {
+    if !keyboardSwipeAllowed(owner) || shellPromptLocked() return
+    const ime = keyboardInput(owner)
+    sinty.SetObjectPointer(ime, "ime-swipe-owner", owner)
+    sinty.SetObjectText(ime, "ime-dictionary-result", "")
+    sinty.SetObjectText(ime, "ime-dictionary-mode", "swipe")
+    sinty.EmitObjectText(ime, "ime-dictionary", "")
+    sinty.ForgetObjectData(ime, "ime-swipe-owner")
+    const found = texts.Lines(sinty.ObjectText(ime,
+        "ime-dictionary-result")).Without("")
+    if found.Len() == 0 return
+    const upper = keyboardFlag(owner,
+        "caps") || (keyboardActive(owner) & 1) != 0
+    var words = texts.NewList()
+    var i = 0
+    while i < found.Len() {
+        const word = found.At(i)
+        i += 1
+        if upper {
+            const end = texts.RuneAt(word, 0).Width
+            words.Append(glib.Utf8Strup(texts.Slice(word, 0, end),
+                -1) + texts.Slice(word, end, text.ByteLen(word)))
+        } else { words.Append($word) }
+    }
+    const best = words.At(0)
+    const value = if keyboardSwipeSpace(ime) { " " +
+        best } else { text.Copy(best) }
+    imeClose(ime)
+    compositor.ReplaceInputText(0, 0, value)
+    sinty.SetObjectText(ime, "ime-typed", best)
+    sinty.SetObjectText(ime, "keyboard-swipe-word", best)
+    sinty.SetObjectText(ime, "keyboard-swipe-choices",
+        texts.Join(words.Without(best), "\n"))
+    services.HapticKeyPress()
+    if (keyboardMask(owner, "locked") & 1) == 0 {
+        sinty.SetObjectNumber(owner, "latched", 0)
+    }
+    updateKeyboardLabels(owner)
+    keyboardSuggestions(owner, emitter)
+}
+
+fn keyboardTrail(owner *void, area sit.Widget, canvas sinty.Canvas) void {
+    const count = inputNumber(owner, "swipe-count")
+    if count < 2 || !keyboardFlag(owner, "swiping") return
+    const color = sinty.ForegroundColor(area)
+    canvas.SetColor(color.Red, color.Green, color.Blue, 0.45)
+    canvas.SetLineWidth(6)
+    canvas.Context().SetLineCap(.Round)
+    canvas.RoundJoins()
+    canvas.MoveTo(sinty.ObjectNumber(owner, "swipe-x0", 0),
+        sinty.ObjectNumber(owner, "swipe-y0", 0))
+    var i = 1
+    while i < count {
+        const index = format.I32(i)
+        canvas.LineTo(sinty.ObjectNumber(owner, "swipe-x" + index, 0),
+            sinty.ObjectNumber(owner, "swipe-y" + index, 0))
+        i += 1
+    }
+    canvas.Stroke()
+}
+
+fn keyboardResetSwipe(owner *void) void {
+    sinty.SetObjectNumber(owner, "swipe-count", 0)
+    sinty.SetObjectNumber(owner, "swiping", 0)
+    const trail = sinty.ObjectPointer(owner, "swipe-trail")
+    if !isNull(trail) { sit.WidgetFrom(trail, false).QueueDraw() }
+}
+
+fn keyboardSwipeMove(owner *void, gesture *void, dx f64, dy f64) void {
+    const count = inputNumber(owner, "swipe-count")
+    if count == 0 || sinty.ObjectHas(owner, "keyboard-accents") return
+    if !keyboardFlag(owner, "swiping") {
+        const threshold = sinty.ObjectNumber(owner, "swipe-threshold", 24)
+        if dx * dx + dy * dy < threshold * threshold return
+        keyboardCloseAccents(owner)
+        sinty.SetObjectNumber(owner, "swiping", 1)
+        discard sit.GestureDragFrom(gesture, false).SetState(.Claimed)
+    }
+    const index = format.I32(count)
+    sinty.SetObjectNumber(owner, "swipe-x" + index, sinty.ObjectNumber(owner,
+        "swipe-x0", 0) + dx)
+    sinty.SetObjectNumber(owner, "swipe-y" + index, sinty.ObjectNumber(owner,
+        "swipe-y0", 0) + dy)
+    sinty.SetObjectNumber(owner, "swipe-count", f64.From(count + 1))
+    displayWidget(owner, "swipe-trail").QueueDraw()
+}
+
+fn keyboardSwipeArea(
+    owner *void,
+    area sit.Widget,
+    emitter sinty.Emitter
+) sit.Overlay {
+    const trail = sinty.NewWidgetDrawingArea(fn(widget sit.Widget,
+        canvas sinty.Canvas, width i32, height i32) void capture(owner) {
+        discard width
+        discard height
+        keyboardTrail(owner, widget, canvas)
+    })
+    trail.SetCanTarget(false)
+    const overlay = sit.NewOverlay()
+    overlay.SetChild(area)
+    overlay.AddOverlay(trail)
+    sinty.SetObjectPointer(owner, "swipe-area", area.Pointer())
+    sinty.SetObjectPointer(owner, "swipe-trail", trail.Pointer())
+    const drag = sit.NewGestureDrag()
+    drag.SetPropagationPhase(.Capture)
+    const gesture = drag.Pointer()
+    discard drag.ConnectDragBegin(fn(x f64, y f64) void capture(owner,
+        gesture) {
+        keyboardResetSwipe(owner)
+        const threshold = keyboardSwipeLetter(owner, displayWidget(owner,
+            "swipe-area"), x, y)
+        if threshold <= 0 || !keyboardSwipeAllowed(owner) {
+            discard sit.GestureDragFrom(gesture, false).SetState(.Denied)
+            return
+        }
+        sinty.SetObjectNumber(owner, "swipe-x0", x)
+        sinty.SetObjectNumber(owner, "swipe-y0", y)
+        sinty.SetObjectNumber(owner, "swipe-threshold", threshold)
+        sinty.SetObjectNumber(owner, "swipe-count", 1)
+    })
+    discard drag.ConnectDragUpdate(fn(dx f64, dy f64) void capture(owner,
+        gesture) {
+        keyboardSwipeMove(owner, gesture, dx, dy)
+    })
+    discard drag.ConnectDragEnd(fn(dx f64, dy f64) void capture(owner,
+        emitter) {
+        discard dx
+        discard dy
+        if keyboardFlag(owner, "swiping") {
+            keyboardFinishSwipe(owner, emitter)
+        }
+        keyboardResetSwipe(owner)
+    })
+    discard gobject.ConnectNotice(gesture, "cancel",
+        fn() void capture(owner) { keyboardResetSwipe(owner) })
+    area.AddController(drag)
+    overlay
+}
+
+fn keyboardSwipeDismiss(owner *void, rows sit.Box, emitter sinty.Emitter) void {
+    const drag = sit.NewGestureDrag()
+    drag.SetPropagationPhase(.Capture)
+    const gesture = drag.Pointer()
+    discard drag.ConnectDragBegin(fn(x f64, y f64) void capture(owner) {
+        discard x
+        discard y
+        sinty.ForgetObjectData(owner, "dismissed-by-swipe")
+    })
+    discard drag.ConnectDragUpdate(fn(dx f64, dy f64) void capture(owner,
+        gesture, emitter) {
+        if sinty.ObjectHas(owner, "dismissed-by-swipe") return
+        if !keyboardCompactScreen() || keyboardFlag(owner, "swiping") ||
+            dy <= 56 || dy * dy <= 4 * dx * dx { return }
+        discard sit.GestureDragFrom(gesture, false).SetState(.Claimed)
+        sinty.SetObjectNumber(owner, "dismissed-by-swipe", 1)
+        desktopTextEvent(emitter, desktopKeyboardInputCode(), "close")
+    })
+    rows.AddController(drag)
+}

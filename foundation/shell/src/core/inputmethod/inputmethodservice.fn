@@ -1,44 +1,23 @@
 package shell
 
 import sinty
+import sinty.wayland as compositor
 import sinty.i18n
 import sinty.system as system
 import sit.gio as gio
 import sit.glib
 import sit.gobject
+import std.parse
 import std.format
 import std.text
 import texts
-
-extern c fn startWaylandInputMethod(
-    key extern c fn(u32, u32, *const u8, i32, u32, *void) i32, keyData *void,
-    context extern c fn(i32, *const u8, u32, u32, u32, *void) void,
-    contextData *void, click extern c fn(f64, f64, *void) void, clickData *void
-) i32 as singularity_ime_start
-
-extern c fn grabWaylandInputMethod(want i32) void as singularity_ime_set_grab
-
-extern c fn forwardWaylandInputKey(code u32, pressed i32) void
-as singularity_ime_forward_key
-
-extern c fn replaceWaylandInputText(left u32, right u32, value *const u8) void
-as singularity_ime_replace
-
-extern c fn setVirtualTypingLayout(layout *const u8, variant *const u8) void
-as singularity_type_text_set_layout
-
-extern c fn inputDecompose(code u32, compatible i32, parts *u32, cap usize)
-usize as g_unichar_fully_decompose
-
-export c var shellImeAddress usize as shell_ime_address = 0
 
 fn desktopImeRefreshCode() u64 { 116 }
 fn desktopImeOtpChangedCode() u64 { 168 }
 fn desktopImeOtpUsedCode() u64 { 169 }
 
 fn inputActive(owner *void) bool {
-    // SAFETY: only the current living carrier may service callbacks.
-    unsafe { return !isNull(owner) && pointerAddress(owner) == shellImeAddress }
+    compositor.OwnsInputMethod(owner)
 }
 
 fn inputSettings(owner *void) gio.Settings {
@@ -46,7 +25,8 @@ fn inputSettings(owner *void) gio.Settings {
 }
 
 fn inputNumber(owner *void, key String) i32 {
-    const value = i32.From(sinty.ObjectNumber(owner, key, 0.0)) else { return 0 }
+    const value = i32.From(sinty.ObjectNumber(owner, key,
+        0.0)) else { return 0 }
     value
 }
 
@@ -76,6 +56,7 @@ fn inputSpellContext(owner *void) bool {
 }
 
 fn imeGrab(owner *void) void {
+    if !inputActive(owner) return
     const settings = inputSettings(owner)
     const need = inputContext(owner) &&
         (frameworkUsable(owner) || inputNumber(owner, "ime-dictating") != 0 ||
@@ -85,10 +66,7 @@ fn imeGrab(owner *void) void {
         (inputSpellContext(owner) &&
             (settings.GetBoolean("spell-autocorrect") ||
                 inputNumber(owner, "ime-surrounding") == 0)))
-    var grab = 0
-    if need { grab = 1 }
-    // SAFETY: the request runs on the active Wayland session thread.
-    unsafe { grabWaylandInputMethod(grab) }
+    compositor.GrabInputMethod(need)
 }
 
 fn imeCancelTimer(owner *void, key String) void {
@@ -102,8 +80,7 @@ fn imeClose(owner *void) void {
     sinty.SetObjectText(owner, "ime-choices", "")
     sinty.SetObjectText(owner, "ime-areas", "")
     sinty.SetObjectText(owner, "ime-type", "")
-    // SAFETY: the request runs on the active Wayland session thread.
-    unsafe { hideWaylandInputPopup() }
+    compositor.HideInputPopup()
     imeGrab(owner)
 }
 
@@ -172,14 +149,27 @@ fn imeLoadDictionary(owner *void) void {
     if sinty.ObjectHas(owner, "ime-language") &&
         sinty.ObjectText(owner, "ime-language") == language { return }
     const count = sinty.ObjectHandlerCount(owner, "ime-dictionary")
-    if count > 0 { sinty.RemoveObjectHandler(owner, "ime-dictionary", count - 1) }
+    if count > 0 {
+        sinty.RemoveObjectHandler(owner, "ime-dictionary", count - 1)
+    }
     sinty.SetObjectText(owner, "ime-language", language)
     match system.OpenWordList(language) {
         Some(dictionary): {
             sinty.OnObjectText(owner, "ime-dictionary",
                 fn(word String) void capture(owner, $dictionary) {
+                    if sinty.ObjectText(owner,
+                        "ime-dictionary-mode") == "swipe" {
+                        const keyboard = sinty.ObjectPointer(owner,
+                            "ime-swipe-owner")
+                        if isNull(keyboard) return
+                        const words = keyboardDecodeSwipe(keyboard, dictionary)
+                        sinty.SetObjectText(owner, "ime-dictionary-result",
+                            texts.Join(words, "\n"))
+                        return
+                    }
                     var found = texts.NewList()
-                    if sinty.ObjectText(owner, "ime-dictionary-mode") == "complete" {
+                    if sinty.ObjectText(owner,
+                        "ime-dictionary-mode") == "complete" {
                         found = dictionary.Complete(word, 3).Without(word)
                     } else {
                         if !dictionary.Contains(word) {
@@ -196,7 +186,6 @@ fn imeLoadDictionary(owner *void) void {
 }
 
 fn imeApplyText(owner *void, previous String, value String) void {
-    const native = glib.NewCText(value)
     const removeValue = u32.From(text.ByteLen(previous)) else { return }
     var remove = $removeValue
     if inputNumber(owner, "ime-surrounding") == 0 {
@@ -204,16 +193,11 @@ fn imeApplyText(owner *void, previous String, value String) void {
         while index < text.ByteLen(previous) {
             const rune = texts.RuneAt(previous, index)
             index += rune.Width
-            // SAFETY: key events target the currently bound input client.
-            unsafe {
-                forwardWaylandInputKey(14, 1)
-                forwardWaylandInputKey(14, 0)
-            }
+            compositor.TapInputKey(14)
         }
         remove = 0
     }
-    // SAFETY: the byte count is for the current text field and the string is live.
-    unsafe { replaceWaylandInputText(remove, 0, native.Pointer()) }
+    compositor.ReplaceInputText(remove, 0, value)
     sinty.SetObjectText(owner, "ime-typed", "")
 }
 
@@ -234,12 +218,14 @@ fn imePick(owner *void, index i32) bool {
 }
 
 fn imeFieldOtp(owner *void) Option<sinty.Variant> {
-    if !inputActive(owner) || !inputContext(owner) || inputOwnClient(owner) return .None
+    if !inputActive(owner) || !inputContext(owner) || inputOwnClient(owner) {
+        return .None
+    }
     const source = sinty.ObjectPointer(owner, "ime-otp-source")
     if isNull(source) return .None
     const presented = sinty.ObjectNumber(source, "one-time-presented", 0.0)
     const monotonic = f64.From(glib.GetMonotonicTime()) else { return .None }
-    if presented != 0.0 && monotonic - presented < 3000000.0 {
+    if presented != 0.0 && monotonic - presented < 2000000.0 {
         return .None
     }
     const available = oneTimeCodesAt(source)
@@ -251,17 +237,26 @@ fn imeFieldOtp(owner *void) Option<sinty.Variant> {
         format.U32(row.At(0).Uint32()) { return .None }
     const purpose = inputNumber(owner, "ime-purpose")
     if purpose == 2 || purpose == 3 || purpose == 9 return .Some(row)
-    if purpose <= 1 && expires - now > 420 && texts.Trim(imeBefore(owner)) == "" {
+    const recent = glib.GetMonotonicTime() - row.At(8).Int64() < 180000000
+    if purpose <= 1 && recent && texts.Trim(imeBefore(owner)) == "" &&
+        texts.Trim(sinty.ObjectText(owner, "ime-after")) == "" {
         return .Some(row)
     }
     .None
 }
 
 fn imeOtpLabel(row sinty.Variant) String {
-    var title = i18n.Tr("Code") + " " + row.At(2).Text()
+    const code = row.At(2).Text()
     const serviceHandle = texts.Replace(row.At(3).Text(), "\n", " ")
-    if serviceHandle != "" { title = title + " " + i18n.Tr("from") + " " + serviceHandle }
-    title
+    const domain = texts.Replace(row.At(4).Text(), "\n", " ")
+    if domain != "" {
+        return i18n.Fill3(i18n.Tr("Code %s from %s, for %s"),
+            code, serviceHandle, domain)
+    }
+    if serviceHandle != "" {
+        return i18n.Fill2(i18n.Tr("Code %s from %s"), code, serviceHandle)
+    }
+    i18n.Fill1(i18n.Tr("Code %s"), code)
 }
 
 fn imeInsertOtp(owner *void) bool {
@@ -278,7 +273,7 @@ fn imeInsertOtp(owner *void) bool {
 }
 
 fn imeRefresh(owner *void) void {
-    if frameworkUsable(owner) return
+    if inputNumber(owner, "ime-dictating") != 0 || frameworkUsable(owner) return
     if !inputActive(owner) || !inputContext(owner) return
     if sinty.ObjectText(owner, "ime-type") == "accent" return
     const settings = inputSettings(owner)
@@ -312,6 +307,7 @@ fn scheduleImeRefresh(owner *void) void {
         if inputActive(owner) {
             sinty.SetObjectNumber(owner, "ime-refresh-timer", 0.0)
             imeRefresh(owner)
+            sinty.EmitObjectEvent(owner, "ime-context")
         }
         false
     })
@@ -319,36 +315,12 @@ fn scheduleImeRefresh(owner *void) void {
 }
 
 fn imeAccents(value String) texts.List {
-    var output = texts.NewList()
     const first = texts.RuneAt(value, 0)
-    if first.Width == 0 || first.Width != text.ByteLen(value) return output
-    const key = u32.From(first.Code) else { return output }
-    const lower = glib.UnicharTolower(key)
-    if lower < 97 || lower > 122 return output
-    const upper = glib.UnicharIsupper(key)
-    const ranges [6]u32 = [224, 255, 256, 591, 7680, 7935]
-    var block usize = 0
-    var split [18]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0]
-    while block < 6 {
-        var code = ranges[block]
-        while code <= ranges[block + 1] {
-            if glib.UnicharIsalpha(code) && !glib.UnicharIsupper(code) {
-                var size usize = 0
-                // SAFETY: GLib writes at most the length of the parts array.
-                unsafe { size = inputDecompose(code, 0, addressOf(split[0]), 18) }
-                if size >= 2 && split[0] == lower {
-                    var rune = code
-                    if upper { rune = glib.UnicharToupper(rune) }
-                    const found = glib.UnicharToUtf8(rune)
-                    if !output.Contains(found) { output.Append(text.Copy(found)) }
-                }
-            }
-            code += 1
-        }
-        block += 2
+    if first.Width == 0 || first.Width != text.ByteLen(value) {
+        return texts.NewList()
     }
-    output
+    const key = u32.From(first.Code) else { return texts.NewList() }
+    AccentVariants(key)
 }
 
 fn imeTrackInput(owner *void, key u32, value String) void {
@@ -375,26 +347,31 @@ fn imeTrackInput(owner *void, key u32, value String) void {
     sinty.SetObjectText(owner, "ime-typed", typed)
 }
 
-extern c fn shellImeContext(
-    active i32, value *const u8, cursor u32, purpose u32, hints u32, owner *void
-) void as shell_ime_context {
+fn imeChangeField(owner *void, active i32) void {
+    const generation = inputNumber(owner, "ime-field-generation") + 1
+    sinty.SetObjectNumber(owner, "ime-field-generation", f64.From(generation))
+    sinty.ForgetObjectData(owner, "keyboard-swipe-word")
+    sinty.ForgetObjectData(owner, "keyboard-swipe-choices")
+    sinty.SetObjectText(owner, "ime-engine-keys", "")
+    if active != 0 {
+        var locked = 0.0
+        if shellPromptLocked() { locked = 1.0 }
+        sinty.SetObjectNumber(owner, "ime-locked", locked)
+    }
+    sinty.EmitObjectEvent(owner, "ime-context")
+}
+
+fn shellImeContext(owner *void, field compositor.InputContext) void {
     if !inputActive(owner) return
+    const active = if field.Active { 1 } else { 0 }
     const previous = inputNumber(owner, "ime-active")
     const wasUsable = frameworkUsable(owner)
     sinty.SetObjectNumber(owner, "ime-active", f64.From(active))
     if active != previous {
-        const generation = inputNumber(owner, "ime-field-generation") + 1
-        sinty.SetObjectNumber(owner, "ime-field-generation", f64.From(generation))
-        sinty.SetObjectText(owner, "ime-engine-keys", "")
-        if active != 0 {
-            var locked = 0.0
-            if shellPromptLocked() { locked = 1.0 }
-            sinty.SetObjectNumber(owner, "ime-locked", locked)
-        }
-        sinty.EmitObjectEvent(owner, "ime-context")
+        imeChangeField(owner, active)
     }
-    sinty.SetObjectNumber(owner, "ime-purpose", f64.From(purpose))
-    sinty.SetObjectNumber(owner, "ime-hints", f64.From(hints))
+    sinty.SetObjectNumber(owner, "ime-purpose", f64.From(field.Purpose))
+    sinty.SetObjectNumber(owner, "ime-hints", f64.From(field.Hints))
     if wasUsable && !frameworkUsable(owner) {
         frameworkSend(owner, "FocusOut", sinty.VariantTuple0())
         frameworkClear(owner)
@@ -413,23 +390,25 @@ extern c fn shellImeContext(
         imeClose(owner)
         return
     }
-    if !isNull(value) {
-        const current = glib.TextFromPointer(value)
-        const end = u64.From(cursor)
-        const safe = texts.Slice(current, 0, end)
-        const after = texts.Slice(current, end, text.ByteLen(current))
-        frameworkSurrounding(owner, current, frameworkCharCount(safe))
-        sinty.SetObjectText(owner, "ime-before", safe)
-        sinty.SetObjectText(owner, "ime-after", after)
-        if current != "" { sinty.SetObjectNumber(owner, "ime-surrounding", 1.0) }
-    }
+    imeContextSurrounding(owner, field)
     imeGrab(owner)
     scheduleImeRefresh(owner)
 }
 
-extern c fn shellImePointer(x f64, y f64, owner *void) void as shell_ime_pointer {
-    if !inputActive(owner) return
-    discard imePick(owner, inputPopupIndex(owner, x, y))
+fn imeContextSurrounding(owner *void, field compositor.InputContext) void {
+    const length = text.ByteLen(field.Surrounding)
+    var end = u64.From(field.Cursor)
+    if end > length { end = length }
+    while end > 0 && end < length && (texts.ByteAt(field.Surrounding,
+        end) & 192) == 128 {
+        end -= 1
+    }
+    const before = texts.Slice(field.Surrounding, 0, end)
+    const after = texts.Slice(field.Surrounding, end, length)
+    frameworkSurrounding(owner, field.Surrounding, frameworkCharCount(before))
+    sinty.SetObjectText(owner, "ime-before", before)
+    sinty.SetObjectText(owner, "ime-after", after)
+    if length != 0 { sinty.SetObjectNumber(owner, "ime-surrounding", 1.0) }
 }
 
 fn imeHold(owner *void, key u32, value String) bool {
@@ -437,11 +416,7 @@ fn imeHold(owner *void, key u32, value String) bool {
     const choices = imeAccents(value)
     if choices.Len() == 0 return false
     const variants = texts.Join(choices, "\n")
-    // SAFETY: the key pair is forwarded to the input method client.
-    unsafe {
-        forwardWaylandInputKey(key, 1)
-        forwardWaylandInputKey(key, 0)
-    }
+    compositor.TapInputKey(key)
     sinty.SetObjectNumber(owner, "ime-held-key", f64.From(key))
     sinty.SetObjectText(owner, "ime-held", value)
     const timer = glib.TimeoutAddFull(0, 450,
@@ -461,7 +436,8 @@ fn imeCorrection(owner *void, symbol u32) bool {
     const to = sinty.ObjectText(owner, "ime-corrected-to")
     sinty.SetObjectText(owner, "ime-corrected-from", "")
     sinty.SetObjectText(owner, "ime-corrected-to", "")
-    if symbol == 65288 && from != "" && text.EndsWith(imeBefore(owner), to + " ") {
+    if symbol == 65288 && from != "" && text.EndsWith(imeBefore(owner),
+        to + " ") {
         imeApplyText(owner, to + " ", from)
         sinty.SetObjectText(owner, "ime-reject", texts.Lower(from))
         return true
@@ -480,33 +456,32 @@ fn imeCorrection(owner *void, symbol u32) bool {
     true
 }
 
-extern c fn shellImeKey(
-    key u32, symbol u32, value *const u8, pressed i32, modifiers u32, owner *void
-) i32 as shell_ime_key {
-    if !inputActive(owner) || !inputContext(owner) return 0
-    if symbol == 65307 && inputNumber(owner, "ime-dictating") != 0 {
-        if pressed != 0 { sinty.EmitObjectEvent(owner, "ime-cancel-dictation") }
+fn imeAccentKey(
+    owner *void,
+    symbol u32,
+    choices texts.List,
+    current i32
+) i32 {
+    if symbol >= 49 && symbol <= 57 {
+        const index = i32.From(symbol - 49) else { return 1 }
+        discard imePick(owner, index)
         return 1
     }
-    if symbol == 32 && (modifiers & 14) == 2 &&
-        inputNumber(owner, "ime-locked") == 0 && frameworkIds(owner).Len() != 0 {
-        if pressed != 0 { discard cycleInputFramework(owner) }
+    if symbol == 65293 || symbol == 65421 {
+        discard imePick(owner, current)
         return 1
     }
-    if queueFrameworkKey(owner, key, symbol, pressed != 0, modifiers) return 1
-    if pressed == 0 {
-        if sinty.ObjectNumber(owner, "ime-held-key", -1.0) == f64.From(key) {
-            imeCancelTimer(owner, "ime-hold-timer")
-        }
-        return 0
+    if symbol == 65361 || symbol == 65363 {
+        var next = current + 1
+        if symbol == 65361 { next = current + choices.Len() - 1 }
+        imeShow(owner, choices, "accent", next % choices.Len())
+        return 1
     }
-    if sinty.ObjectNumber(owner, "ime-held-key", -1.0) != f64.From(key) {
-        imeCancelTimer(owner, "ime-hold-timer")
-    }
-    if (modifiers & 14) != 0 {
-        sinty.SetObjectText(owner, "ime-typed", "")
-        return 0
-    }
+    imeClose(owner)
+    0
+}
+
+fn imeChooseKey(owner *void, symbol u32) i32 {
     const choices = inputChoices(owner)
     if choices.Len() > 0 {
         const current = inputNumber(owner, "ime-selected")
@@ -526,34 +501,70 @@ extern c fn shellImeKey(
             return 1
         }
         if sinty.ObjectText(owner, "ime-type") == "accent" {
-            if symbol >= 49 && symbol <= 57 {
-                const index = i32.From(symbol - 49) else { return 1 }
-                discard imePick(owner, index)
-                return 1
-            }
-            if symbol == 65293 || symbol == 65421 {
-                discard imePick(owner, current)
-                return 1
-            }
-            if symbol == 65361 || symbol == 65363 {
-                var next = current + 1
-                if symbol == 65361 { next = current + choices.Len() - 1 }
-                imeShow(owner, choices, "accent", next % choices.Len())
-                return 1
-            }
-            imeClose(owner)
+            return imeAccentKey(owner, symbol, choices, current)
         } else {
             if symbol == 65289 && imePick(owner, current) return 1
         }
     }
+    0
+}
+
+fn imeShortcut(
+    owner *void,
+    symbol u32,
+    pressed bool,
+    modifiers u32
+) i32 {
+    if symbol == 65307 && inputNumber(owner, "ime-dictating") != 0 {
+        if pressed { sinty.EmitObjectEvent(owner, "ime-cancel-dictation") }
+        return 1
+    }
+    if symbol == 32 && (modifiers & 14) == 2 &&
+        inputNumber(owner, "ime-locked") == 0 &&
+            frameworkIds(owner).Len() != 0 {
+        if pressed { discard cycleInputFramework(owner) }
+        return 1
+    }
+    0
+}
+
+fn imeTypeKey(
+    key u32,
+    symbol u32,
+    letter String,
+    owner *void
+) i32 {
+    if imeChooseKey(owner, symbol) != 0 return 1
     if imeCorrection(owner, symbol) return 1
-    const letter = glib.TextFromPointer(value)
     imeTrackInput(owner, symbol, letter)
     scheduleImeRefresh(owner)
     const purpose = inputNumber(owner, "ime-purpose")
     if (purpose <= 1 || purpose == 5 || purpose == 6 || purpose == 7) &&
         imeHold(owner, key, letter) { return 1 }
     0
+}
+
+fn shellImeKey(owner *void, event compositor.InputKey) bool {
+    if !inputActive(owner) || !inputContext(owner) return false
+    if imeShortcut(owner, event.Symbol, event.Pressed, event.Modifiers) != 0 {
+        return true
+    }
+    if queueFrameworkKey(owner, event.Code, event.Symbol, event.Pressed,
+        event.Modifiers) {
+        return true
+    }
+    const held = sinty.ObjectNumber(owner, "ime-held-key",
+        -1.0) == f64.From(event.Code)
+    if !event.Pressed {
+        if held { imeCancelTimer(owner, "ime-hold-timer") }
+        return false
+    }
+    if !held { imeCancelTimer(owner, "ime-hold-timer") }
+    if (event.Modifiers & 14) != 0 {
+        sinty.SetObjectText(owner, "ime-typed", "")
+        return false
+    }
+    imeTypeKey(event.Code, event.Symbol, event.Text, owner) != 0
 }
 
 fn syncShellInputEnvironment(settings gio.Settings) void {
@@ -566,36 +577,48 @@ fn syncShellInputEnvironment(settings gio.Settings) void {
     if gio.SchemaHasKey("org.gnome.desktop.interface", "gtk-im-module") {
         const gtk = gio.NewSettings("org.gnome.desktop.interface")
         const current = gtk.GetString("gtk-im-module")
-        if wanted && current == "" { discard gtk.SetString("gtk-im-module", "wayland") }
-        if !wanted && current == "wayland" { discard gtk.SetString("gtk-im-module", "") }
+        if wanted && current == "" {
+            discard gtk.SetString("gtk-im-module", "wayland")
+        }
+        if !wanted && current == "wayland" {
+            discard gtk.SetString("gtk-im-module", "")
+        }
     }
-    const keyboard = system.EffectiveKeyboardLayout(settings.GetString("xkb-layout"),
+    const keyboard = system.EffectiveKeyboardLayout(settings.GetString(
+        "xkb-layout"),
         settings.GetString("xkb-variant"))
-    const layout = glib.NewCText(keyboard.Before)
-    const variant = glib.NewCText(keyboard.After)
-    // SAFETY: the native keyboard copies the selected layout and variant.
-    unsafe { setVirtualTypingLayout(layout.Pointer(), variant.Pointer()) }
+    compositor.SetTypingLayout(keyboard.Before, keyboard.After)
 }
 
+// Tracks the input method for the focused surface.
 struct DesktopInputMethod {
     state gio.Cancellable
 
-    fn BindCodes(self, serviceHandle DesktopOneTimeCodes, emitter sinty.Emitter) void {
+    // Connects one-time code suggestions to the input method.
+    fn BindCodes(
+        self,
+        serviceHandle DesktopOneTimeCodes,
+        emitter sinty.Emitter
+    ) void {
         const owner = self.state.Pointer()
         const codes = serviceHandle.state.Pointer()
         sinty.SetObjectReference(owner, "ime-otp-source", codes)
-        sinty.OnObjectEvent(codes, "one-time-changed",
+        const watch = sinty.ConnectObjectEvent(codes, "one-time-changed",
             emitter.Handler(desktopImeOtpChangedCode()))
-        sinty.OnObjectText(owner, "ime-otp-used", fn(id String) void capture(emitter) {
+        sinty.SetObjectNumber(owner, "ime-otp-watch", f64.From(watch))
+        sinty.OnObjectText(owner, "ime-otp-used",
+            fn(id String) void capture(emitter) {
             desktopTextEvent(emitter, desktopImeOtpUsedCode(), id)
         })
     }
 
+    // Refreshes the available code suggestions.
     fn RefreshCodes(self) void {
         const owner = self.state.Pointer()
         if inputActive(owner) { scheduleImeRefresh(owner) }
     }
 
+    // Reloads the active input sources.
     fn Refresh(self) void {
         const owner = self.state.Pointer()
         if !inputActive(owner) return
@@ -609,13 +632,15 @@ struct DesktopInputMethod {
         scheduleImeRefresh(owner)
     }
 
+    // Applies input method state to the focused surface.
     fn Focus(self, app String) void {
         const owner = self.state.Pointer()
         if !inputActive(owner) return
         if sinty.ObjectText(owner, "ime-app") == app return
         sinty.SetObjectText(owner, "ime-app", app)
         const generation = inputNumber(owner, "ime-field-generation") + 1
-        sinty.SetObjectNumber(owner, "ime-field-generation", f64.From(generation))
+        sinty.SetObjectNumber(owner, "ime-field-generation",
+            f64.From(generation))
         sinty.SetObjectText(owner, "ime-engine-keys", "")
         if frameworkUsable(owner) {
             frameworkSend(owner, "Reset", sinty.VariantTuple0())
@@ -627,43 +652,77 @@ struct DesktopInputMethod {
         imeClose(owner)
     }
 
+    // Stops the input method service.
     fn Stop(self) void {
         const owner = self.state.Pointer()
-        if !inputActive(owner) return
+        const watches = texts.Lines(sinty.ObjectText(owner, "ime-watches"))
+        const settings = inputSettings(owner)
+        var at = 0
+        while at < watches.Len() {
+            const id = watches.At(at)
+            at += 1
+            if id == "" continue
+            const handle = parse.U64(id) else { continue }
+            gobject.Disconnect(settings.Pointer(), handle)
+        }
+        sinty.ForgetObjectData(owner, "ime-watches")
+        const codes = sinty.ObjectPointer(owner, "ime-otp-source")
+        if !isNull(codes) {
+            sinty.DisconnectObjectEvent(codes, "one-time-changed",
+                inputNumber(owner, "ime-otp-watch"))
+            sinty.ForgetObjectData(owner, "ime-otp-source")
+        }
         imeCancelTimer(owner, "ime-hold-timer")
         imeCancelTimer(owner, "ime-refresh-timer")
         sinty.SetObjectNumber(owner, "ime-active", 0.0)
         selectInputFramework(owner, "")
+        if !inputActive(owner) return
         imeClose(owner)
-        // SAFETY: the native callbacks check this guard before using data.
-        unsafe { shellImeAddress = 0 }
+        compositor.StopInputMethod(self.state)
     }
 }
 
+// Starts the desktop input method.
 fn StartDesktopInputMethod(
-    settings gio.Settings, emitter sinty.Emitter, standalone bool
+    settings gio.Settings,
+    emitter sinty.Emitter,
+    standalone bool
 ) DesktopInputMethod {
     const state = gio.NewCancellable()
     const pointer = state.Pointer()
     sinty.SetObjectReference(pointer, "ime-settings", settings.Pointer())
     if standalone { sinty.SetObjectText(pointer, "ime-standalone", "1") }
-    // SAFETY: the carrier lives until shutdown, and calls stay on the desktop thread.
-    unsafe {
-        if startWaylandInputMethod(shellImeKey, pointer, shellImeContext, pointer,
-            shellImePointer, pointer) != 0 {
-            shellImeAddress = pointerAddress(pointer)
-        }
-    }
+    discard compositor.StartInputMethod(state,
+        fn(event compositor.InputKey) bool capture(pointer) {
+            shellImeKey(pointer, event)
+        },
+        fn(field compositor.InputContext) void capture(pointer) {
+            shellImeContext(pointer, field)
+        },
+        fn(x f64, y f64) void capture(pointer) {
+            if !inputActive(pointer) return
+            if sinty.ObjectText(pointer, "ime-type") == "dictation" {
+                sinty.EmitObjectEvent(pointer, "ime-finish-dictation")
+            } else {
+                discard imePick(pointer, inputPopupIndex(pointer, x, y))
+            }
+        })
     sinty.OnObjectEvent(pointer, "ime-context",
         emitter.Handler(desktopKeyboardUpdateCode()))
-    for key in ["spell-check-all-apps", "spell-autocorrect", "spell-suggestions",
-        "press-hold-accents", "screen-keyboard-enabled", "dictation-enabled",
+    var watches = texts.NewList()
+    for key in ["spell-check-all-apps", "spell-autocorrect",
+    "spell-suggestions",
+        "press-hold-accents", "screen-keyboard-enabled", "osk-split",
+        "dictation-enabled",
         "xkb-layout", "xkb-variant", "form-factor", "spell-check-languages",
         "input-method-engines", "input-method-framework"] {
         if !gio.SettingsHasKey(settings, key) continue
-        discard gobject.ConnectNotice(settings.Pointer(), "changed::" + key,
+        const watch = gobject.ConnectNotice(settings.Pointer(),
+            "changed::" + key,
             emitter.Handler(desktopImeRefreshCode()))
+        watches.Append(format.U64(watch))
     }
+    sinty.SetObjectText(pointer, "ime-watches", texts.Join(watches, "\n"))
     const method = DesktopInputMethod { state = state }
     method.Refresh()
     method

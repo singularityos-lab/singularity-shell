@@ -1,0 +1,256 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.plugins as plugins
+import sit
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.text
+
+fn pluginSearchRegistry() gobject.Object {
+    sidebarApplicationState("launcher-search-plugins")
+}
+
+fn pluginSearchId(provider *void) String {
+    if isNull(provider) return ""
+    const query = match plugins.SearchProviderFrom(gobject.ObjectFrom(provider,
+        false)) {
+        Some(itemValue): $itemValue
+        None: { return "" }
+    }
+    query.Id()
+}
+
+fn pluginSearchCount() i32 {
+    wholeI32(sinty.ObjectNumber(pluginSearchRegistry().Pointer(), "count", 0.0))
+}
+
+fn pluginSearchAt(index i32) *void {
+    sinty.ObjectPointer(pluginSearchRegistry().Pointer(), "provider-${index}")
+}
+
+fn pluginSearchFind(id String) *void {
+    const count = pluginSearchCount()
+    var index = 0
+    while index < count {
+        const provider = pluginSearchAt(index)
+        if pluginSearchId(provider) == id return provider
+        index += 1
+    }
+    pointerNull()
+}
+
+fn pluginSearchAdd(provider *void) void {
+    const id = pluginSearchId(provider)
+    if id == "" || !isNull(pluginSearchFind(id)) return
+    const state = pluginSearchRegistry()
+    const registry = state.Pointer()
+    const index = pluginSearchCount()
+    sinty.SetObjectReference(registry, "provider-${index}", provider)
+    sinty.SetObjectNumber(registry, "count", f64.From(index + 1))
+    sinty.EmitObjectPointer(registry, "added", provider)
+}
+
+fn pluginSearchRemove(provider *void) void {
+    const state = pluginSearchRegistry()
+    const registry = state.Pointer()
+    const count = pluginSearchCount()
+    var index = 0
+    while index < count && pluginSearchAt(index) != provider { index += 1 }
+    if index == count return
+    const held = gobject.ObjectFrom(provider, false)
+    while index + 1 < count {
+        sinty.SetObjectReference(registry, "provider-${index}",
+            pluginSearchAt(index + 1))
+        index += 1
+    }
+    sinty.ForgetObjectData(registry, "provider-${index}")
+    sinty.SetObjectNumber(registry, "count", f64.From(index))
+    sinty.EmitObjectPointer(registry, "removed", held.Pointer())
+}
+
+fn connectPluginSearchProviders(context *void) void {
+    discard ConnectPluginSurfaceSignal(context, "search-provider-added",
+        fn(provider *void) void { pluginSearchAdd(provider) })
+    discard ConnectPluginSurfaceSignal(context, "search-provider-removed",
+        fn(provider *void) void { pluginSearchRemove(provider) })
+}
+
+struct pluginSearchHit implements col.Cloner<pluginSearchHit> {
+    result gobject.Object
+    score i32
+
+    // Keeps a search result alive while ranking its provider's matches.
+    fn Clone(self) pluginSearchHit {
+        pluginSearchHit {
+            result = gobject.ObjectFrom(self.result.Pointer(), false)
+            score = self.score
+        }
+    }
+}
+
+fn pluginSearchProperty(instance *void, key String) bool {
+    const klass = gobject.TypeClassPeek(gobject.InstanceType(instance))
+    const name = glib.NewCText(key)
+    !isNull(klass) && !isNull(gobject.ClassFindProperty(klass, name.Pointer()))
+}
+
+fn pluginSearchResultIcon(instance *void) String {
+    if pluginSearchProperty(instance, "icon-name") {
+        return gobject.GetStringProperty(instance, "icon-name")
+    }
+    plugins.SearchResultIconName(instance)
+}
+
+fn pluginSearchResults(items gio.ListStore) col.Vec<pluginSearchHit> {
+    var hits = col.NewVec<pluginSearchHit>()
+    const model = gio.ListModelFrom(items.Pointer(), false)
+    var index u32 = 0
+    while index < model.GetNItems() {
+        const result = match model.GetObject(index) {
+            Some(itemValue): $itemValue
+            None: { break }
+        }
+        const score = plugins.SearchResultScorePermille(result.Pointer())
+        hits.Push(pluginSearchHit { result = $result
+            score = score })
+        index += 1
+    }
+    hits.Sort(fn(a pluginSearchHit, b pluginSearchHit) i32 {
+        if a.score > b.score return -1
+        if a.score < b.score return 1
+        0
+    })
+    hits
+}
+
+fn pluginSearchPublish(
+    session *void,
+    provider *void,
+    hits col.Vec<pluginSearchHit>,
+    emitter sinty.Emitter
+) void {
+    const tag = sinty.ObjectText(session, "tag")
+    const providerId = pluginSearchId(provider)
+    if tag == "" return
+    if pluginSearchFind(providerId) != provider { launcherSearchEmpty(tag,
+        emitter)
+        return }
+    var items = sinty.NewVariantBuilder("a(ssss)")
+    var index = 0
+    while index < hits.Len() {
+        const hit = col.At(hits, index)
+        const result = hit.result.Pointer()
+        const target = "plugin-result:" + tag + ":" + providerId + ":${index}"
+        index += 1
+        var title = plugins.SearchResultTitle(result)
+        var detail = plugins.SearchResultDescription(result)
+        if pluginSearchProperty(result, "title") {
+            title = gobject.GetStringProperty(result, "title")
+            detail = gobject.GetStringProperty(result, "description")
+        }
+        if title == "" continue
+        var icon = pluginSearchResultIcon(result)
+        if icon == "" { icon = "application-x-addon-symbolic" }
+        sinty.SetObjectReference(session, target, result)
+        sinty.SetObjectText(session, target + "-host", providerId)
+        sinty.SetObjectReference(session, target + "-provider", provider)
+        localLauncherHit(&items, title, detail, icon, target)
+    }
+    sendLauncherLocalHits(items.End(), tag, emitter)
+}
+
+fn pluginSearchStart(
+    provider *void,
+    query String,
+    session *void,
+    emitter sinty.Emitter
+) void {
+    const held = gobject.ObjectFrom(provider, false)
+    const source = match plugins.SearchProviderFrom(held) {
+        Some(foundValue): $foundValue
+        None: {
+            launcherSearchEmpty(sinty.ObjectText(session, "tag"), emitter)
+            return
+        }
+    }
+    const pending = gio.CancellableFrom(session, false)
+    const stop = gio.CancellableFrom(session, false)
+    source.Search(query, stop, fn(items gio.ListStore,
+        problem String) void capture($held, $pending, emitter) {
+        const tag = sinty.ObjectText(pending.Pointer(), "tag")
+        if tag == "" return
+        if problem != "" {
+            warning(problem)
+            launcherSearchEmpty(tag, emitter)
+            return
+        }
+        pluginSearchPublish(pending.Pointer(), held.Pointer(),
+            pluginSearchResults(items), emitter)
+    })
+}
+
+fn pluginSearchCancel(window sit.Window) void {
+    const pointer = sinty.ObjectPointer(window.Pointer(), "plugin-query")
+    if isNull(pointer) return
+    sinty.ForgetObjectData(pointer, "tag")
+    gio.CancellableFrom(pointer, false).Cancel()
+    sinty.ForgetObjectData(window.Pointer(), "plugin-query")
+}
+
+fn pluginSearchQuery(
+    window sit.Window,
+    query String,
+    tag String,
+    emitter sinty.Emitter
+) void {
+    if pluginSearchCount() == 0 return
+    const session = gio.NewCancellable()
+    sinty.SetObjectReference(window.Pointer(), "plugin-query",
+        session.Pointer())
+    sinty.SetObjectText(session.Pointer(), "tag", tag)
+    var index = 0
+    while index < pluginSearchCount() {
+        const held = gobject.ObjectFrom(pluginSearchAt(index), false)
+        const pending = gio.CancellableFrom(session.Pointer(), false)
+        const words = text.Copy(query)
+        discard glib.IdleAddFull(200 + index, fn() bool capture($held, $pending,
+            $words, emitter) {
+            if !sinty.ObjectHas(pending.Pointer(), "tag") return false
+            const provider = held.Pointer()
+            if pluginSearchFind(pluginSearchId(provider)) == provider {
+                pluginSearchStart(provider, words, pending.Pointer(), emitter)
+            } else { launcherSearchEmpty(sinty.ObjectText(pending.Pointer(),
+                "tag"), emitter) }
+            false
+        })
+        index += 1
+    }
+}
+
+fn pluginSearchActivate(window sit.Window, target String) bool {
+    const session = sinty.ObjectPointer(window.Pointer(), "plugin-query")
+    if isNull(session) return false
+    const parent = sinty.ObjectText(session, target + "-result")
+    const id = if parent == "" { text.Copy(target) } else { text.Copy(parent) }
+    const result = sinty.ObjectPointer(session, id)
+    if isNull(result) return false
+    const registered = pluginSearchFind(sinty.ObjectText(session, id + "-host"))
+    if isNull(registered) || registered != sinty.ObjectPointer(session,
+        id + "-provider") {
+        return false
+    }
+    if parent != "" {
+        const item = sinty.ObjectPointer(session, target)
+        if isNull(item) return false
+        return pluginSearchRunAction(item)
+    }
+    const stay = plugins.SearchResultKeepsOpen(result) ||
+        (pluginSearchProperty(result, "keeps-open") &&
+        gobject.GetBoolProperty(result, "keeps-open"))
+    const held = gobject.ObjectFrom(result, false)
+    plugins.SearchResultActivate(held.Pointer())
+    !stay
+}

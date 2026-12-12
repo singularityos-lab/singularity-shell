@@ -105,6 +105,7 @@ struct WallpaperCard {
 }
 
 // Returns the card whose root box is at a pointer.
+// SAFETY: pointer must be the root box of a live wallpaper card.
 fn WallpaperCardFrom(pointer *void) WallpaperCard {
     WallpaperCard { Root = sit.BoxFrom(pointer, false) }
 }
@@ -259,14 +260,97 @@ fn NewPlaceholderWallpaperCard(uri String, title String) WallpaperCard {
     buildWallpaperCard(uri, title, false)
 }
 
-fn loadCardThumbnail(card WallpaperCard, path String) void {
+// The local and remote decoders share a limit of three outstanding jobs.
+fn wallpaperThumbnailQueue() gio.ListStore {
+    const app = desktopApplicationPointer()
+    if !isNull(app) {
+        const queue = sinty.ObjectPointer(app, "wallpaper-thumbnails")
+        if !isNull(queue) return gio.ListStoreFrom(queue, false)
+    }
+    const queue = gio.NewListStore(sit.PictureType())
+    if !isNull(app) {
+        sinty.SetObjectReference(app, "wallpaper-thumbnails", queue.Pointer())
+    }
+    queue
+}
+
+fn showWallpaperThumbnail(picture sit.Picture, image sinty.ScaledImage) void {
+    const bytes = glib.NewNativeBytes(image.Pixels.Data) else { return }
+    const mode display.MemoryFormat = if image.HasAlpha {
+        .R8G8B8A8
+    } else {
+        .R8G8B8
+    }
+    picture.SetPaintable(display.NewMemoryTexture(image.Width, image.Height,
+        mode, bytes, image.Pixels.Stride))
+}
+
+fn drainWallpaperThumbnails(queue gio.ListStore) void {
+    const items = gio.ListModelFrom(queue.Pointer(), false)
+    while items.GetNItems() > 0 && sinty.ObjectNumber(queue.Pointer(), "active",
+        0.0) < 3.0 {
+        const picture = match items.GetObject(0) { Some(
+            found): found None: { break } }
+        queue.Remove(0)
+        sinty.EmitObjectEvent(picture.Pointer(), "decode")
+    }
+}
+
+fn queueWallpaperThumbnail(
+    card WallpaperCard,
+    $load transferable fn() Option<sinty.ScaledImage>
+) void {
     const picture = card.picture()
-    const filename = text.Copy(path)
-    discard glib.IdleAddFull(200, fn() bool capture($picture, $filename) {
-        match sinty.LoadScaledTexture(filename, 344, 208, true) {
-            Ok(texture): picture.SetPaintable(texture)
-            Err(problem): { discard problem }
+    const pointer = picture.Pointer()
+    const queue = wallpaperThumbnailQueue()
+    const store = queue.Pointer()
+    const pending Option<transferable fn() Option<sinty.ScaledImage>> = .Some(
+        $load)
+    sinty.OnObjectEvent(pointer, "decode", fn() void capture(pointer, store,
+        var $pending) {
+        const decoder = match replace pending with .None { Some(
+            found): found None: { return } }
+        const held = sit.PictureFrom(pointer, false)
+        const keep = gio.ListStoreFrom(store, false)
+        const queued = sinty.RunWithResult<Option<sinty.ScaledImage>>($decoder,
+            fn(result Option<sinty.ScaledImage>) void capture($held, $keep) {
+                match result {
+                    Some(image): showWallpaperThumbnail(held, image)
+                    None: {}
+                }
+                const root = keep.Pointer()
+                sinty.SetObjectNumber(root, "active", sinty.ObjectNumber(root,
+                    "active", 0.0) - 1.0)
+                drainWallpaperThumbnails(keep)
+            })
+        if queued {
+            sinty.SetObjectNumber(store, "active", sinty.ObjectNumber(store,
+                "active", 0.0) + 1.0)
         }
-        false
     })
+    queue.Append(picture)
+    drainWallpaperThumbnails(queue)
+}
+
+fn loadCardThumbnail(card WallpaperCard, path String) void {
+    const filename = text.Copy(path)
+    queueWallpaperThumbnail(card,
+        fn() Option<sinty.ScaledImage> capture($filename) {
+        const image = sinty.LoadScaledImage(filename, 344, 208,
+            true) else { return .None }
+        .Some($image)
+    })
+}
+
+// Creates a remote card without a trash action.
+fn NewRemoteWallpaperCard(
+    uri String,
+    title String,
+    isRecent bool,
+    $load transferable fn() Option<sinty.ScaledImage>
+) WallpaperCard {
+    discard isRecent
+    const card = buildWallpaperCard(uri, title, false)
+    queueWallpaperThumbnail(card, $load)
+    card
 }

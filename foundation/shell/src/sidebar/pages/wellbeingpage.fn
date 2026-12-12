@@ -1,74 +1,192 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sit
+import sit.gio
+import sit.glib
+import std.format
+import std.path
 
-// Digital Wellbeing settings page (screen time, breaks, bedtime, limits).
-struct WellbeingPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Daily screen-time limit summary row.
-    DailyLimitRow SettingsValueRow
-    // Bedtime schedule summary row.
-    BedtimeRow SettingsValueRow
-    // Blocked apps count summary row.
-    BlockedAppsRow SettingsValueRow
-    // Break reminder toggle row.
-    BreakReminderRow SettingsSwitchRow
+fn wellbeingSaveCode() u64 { 241 }
+fn wellbeingClearCode() u64 { 242 }
+
+// Routes requests to the same tracker that records focused applications.
+fn ConnectWellbeingTracker(app sit.Application, emitter sinty.Emitter) void {
+    sinty.OnObjectEvent(app.Pointer(), "wellbeing-save",
+        emitter.Handler(wellbeingSaveCode()))
+    sinty.OnObjectEvent(app.Pointer(), "wellbeing-clear",
+        emitter.Handler(wellbeingClearCode()))
 }
 
-// Constructs the WellbeingPage wired to Screen Time and Parental Controls.
-fn NewWellbeingPage(
-    dailyLimit String,
-    bedtime String,
-    blockedApps String,
-    breakReminder bool,
-    $onBack fn() void,
-    $onScreenTime fn() void,
-    $onParental fn() void
-) WellbeingPage {
-    const page = NewSettingsPage(i18n.Tr("Wellbeing"), $onBack)
-
-    const limits = sinty.NewPreferencesGroup(i18n.Tr("Your Limits"))
-    const limRow = NewSettingsValueRow(i18n.Tr("Daily Limit"), "", dailyLimit)
-    const bedRow = NewSettingsValueRow(i18n.Tr("Bedtime"), "", bedtime)
-    const blkRow = NewSettingsValueRow(
-        i18n.Tr("Blocked Apps"),
-        "",
-        blockedApps
-    )
-    const brkRow = NewSettingsSwitchRow(
-        i18n.Tr("Break Reminders"),
-        i18n.Tr("Suggest short eye and movement breaks"),
-        breakReminder
-    )
-    limits.AddRow(limRow.Row.Row)
-    limits.AddRow(bedRow.Row.Row)
-    limits.AddRow(blkRow.Row.Row)
-    limits.AddRow(brkRow.Row.Row)
-    limits.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Screen Time"),
-            i18n.Tr("View daily and weekly app usage"),
-            "singularity-screen-time-symbolic",
-            $onScreenTime
-        ).Row
-    )
-    limits.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Parental Controls"),
-            i18n.Tr("Manage limits for supervised accounts"),
-            "singularity-parental-controls-symbolic",
-            $onParental
-        ).Row
-    )
-    page.AddGroup(limits)
-
-    WellbeingPage {
-        Page = page
-        DailyLimitRow = limRow
-        BedtimeRow = bedRow
-        BlockedAppsRow = blkRow
-        BreakReminderRow = brkRow
+// Keeps cleared history out of the next periodic save.
+fn HandleWellbeingTracker(code u64, &tracker DesktopScreenTime) bool {
+    if code != wellbeingSaveCode() && code != wellbeingClearCode() return false
+    if code == wellbeingClearCode() {
+        tracker.days = col.NewMap<shellDayUsage>()
+        tracker.last = glib.GetMonotonicTime()
+        tracker.dirty = true
     }
+    tracker.Save()
+    const app = desktopApplicationPointer()
+    if !isNull(app) {
+        const root = sinty.ObjectPointer(app, "wellbeing-page")
+        if !isNull(root) { wellbeingRefresh(root) }
+    }
+    true
+}
+
+fn wellbeingLimits(root *void, used i64) void {
+    const policy = parentalLoad(glib.GetUserName())
+    const group = sit.WidgetFrom(sinty.ObjectPointer(root, "your-limits"),
+        false)
+    group.SetVisible(policy.active())
+    const daily = sinty.ActionRowFrom(sinty.ObjectPointer(root, "daily"))
+    daily.Row.SetVisible(policy.minutes > 0)
+    if policy.minutes > 0 {
+        const maximum = i64.From(policy.minutes) * 60
+        var left i64 = 0
+        if used < maximum { left = maximum - used }
+        daily.SetSubtitle(i18n.Fill2(i18n.Tr("%s a day, %s left today"),
+            usageDuration(maximum), usageDuration(left)))
+    }
+    const bed = sinty.ActionRowFrom(sinty.ObjectPointer(root, "bedtime"))
+    bed.Row.SetVisible(policy.bedtime)
+    bed.SetSubtitle(i18n.Fill2(i18n.Tr("From %s to %s"), policy.start,
+        policy.end))
+    const blocked = sinty.ActionRowFrom(sinty.ObjectPointer(root, "blocked"))
+    const count = policy.apps.Len()
+    blocked.Row.SetVisible(count > 0)
+    blocked.SetSubtitle(i18n.Fill1(i18n.TrN("%d app", "%d apps", count),
+        format.I32(count)))
+}
+
+fn wellbeingRefresh(root *void) void {
+    const report = sinty.ObjectPointer(root, "usage-report")
+    usageRefresh(report)
+    const empty = sinty.ObjectNumber(report, "usage-sum", 0.0) == 0.0
+    sit.BoxFrom(report, false).SetVisible(!empty)
+    sit.WidgetFrom(sinty.ObjectPointer(root, "usage-empty"),
+        false).SetVisible(empty)
+    const today = i64.From(usageNumber(report, 6)) else { return }
+    wellbeingLimits(root, today)
+}
+
+fn wellbeingLimit(
+    root *void,
+    group sinty.PreferencesGroup,
+    key String,
+    title String,
+    icon String
+) void {
+    const row = sinty.NewActionRow(title, "")
+    row.SetIconName(icon)
+    group.AddRow(row.Row)
+    sinty.SetObjectPointer(root, key, row.Row.Pointer())
+}
+
+fn wellbeingRecording(page SettingsPage) void {
+    const schema = "dev.sinty.desktop"
+    const settings = gio.NewSettings(schema)
+    if gio.SettingsHasKey(settings, "break-reminder-enabled") {
+        const breaks = accessGroup(page, i18n.Tr("Breaks"))
+        discard accessSwitch(breaks, schema, "break-reminder-enabled",
+            i18n.Tr("Remind Me to Take Breaks"),
+                i18n.Tr("A five-minute pause resets the timer"))
+        const minutes = accessSpin(breaks, schema, "break-reminder-minutes",
+            i18n.Tr("Remind After"), i18n.Tr("Minutes of continuous use"), 15.0,
+                180.0, 5.0)
+        if gio.SettingsHasKey(settings, "break-reminder-minutes") {
+            gio.BindSetting(settings, "break-reminder-enabled", minutes,
+                "sensitive", .Get)
+        }
+    }
+    const recording = accessGroup(page, i18n.Tr("Recording"))
+    discard accessSwitch(recording, schema, "screen-time-enabled",
+        i18n.Tr("Record Screen Time"), i18n.Tr("Stays on this computer"))
+    const clear = sinty.NewActionRow(i18n.Tr("Clear History"), "")
+    clear.SetIconName("user-trash-symbolic")
+    const pointer = clear.Row.Pointer()
+    clear.OnActivated(fn() void capture(pointer) {
+        sinty.PreferencesRowOf(sit.WidgetFrom(pointer,
+            false)).RequestConfirmation(
+            i18n.Tr("Clear"), i18n.Tr("Cancel"), .Cancel)
+    })
+    sinty.PreferencesRowOf(clear.Row).OnConfirmed(fn() void {
+        const app = desktopApplicationPointer()
+        if !isNull(app) { sinty.EmitObjectEvent(app, "wellbeing-clear") }
+    })
+    recording.AddRow(clear.Row)
+}
+
+fn wellbeingWatch(page SettingsPage) void {
+    const root = page.Root.Pointer()
+    const file = path.Join(parentalPolicyDirectory(), glib.GetUserName() +
+        ".conf")
+    discard sinty.WatchPathOn(root, "limits-watch", file, false,
+        fn(name String, other String,
+            event sinty.FileEvent) void capture(root) {
+            discard name
+            discard other
+            discard event
+            if !sit.BoxFrom(root, false).GetMapped() return
+            const report = sinty.ObjectPointer(root, "usage-report")
+            const today = i64.From(usageNumber(report, 6)) else { return }
+            wellbeingLimits(root, today)
+        })
+    discard page.Root.ConnectMap(fn() void capture(root) {
+        const app = desktopApplicationPointer()
+        if isNull(app) {
+            wellbeingRefresh(root)
+            return
+        }
+        sinty.SetObjectPointer(app, "wellbeing-page", root)
+        sinty.EmitObjectEvent(app, "wellbeing-save")
+        const timer = glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(app) {
+            sinty.EmitObjectEvent(app, "wellbeing-save")
+            true
+        })
+        sinty.SetObjectNumber(root, "wellbeing-timer", f64.From(timer))
+    })
+    discard page.Root.ConnectUnmap(fn() void capture(root) {
+        const app = desktopApplicationPointer()
+        if !isNull(app) { sinty.ForgetObjectData(app, "wellbeing-page") }
+        const id = u32.From(sinty.ObjectNumber(root, "wellbeing-timer",
+            0.0)) else { return }
+        if id != 0 { discard glib.SourceRemove(id) }
+        sinty.ForgetObjectData(root, "wellbeing-timer")
+    })
+}
+
+// Builds screen time, limits, breaks and recording preferences.
+fn NewWellbeingPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Wellbeing"),
+        fn() void capture(owner) {
+        SettingsViewHandle(owner, false).GoHome()
+    })
+    const root = page.Root.Pointer()
+    const empty = sinty.NewStatusPage("singularity-screen-time",
+        i18n.Tr("No Screen Time Yet"),
+        i18n.Tr("Recorded on this computer only."))
+    empty.SetCompact(true)
+    sinty.SetObjectPointer(root, "usage-empty", empty.Root.Pointer())
+    page.AddWidget(empty.Root)
+    const report = usageView(screenTimeUsagePath(screenTimeConfig()), 4)
+    sinty.SetObjectPointer(root, "usage-report", report.Pointer())
+    page.AddWidget(report)
+    const limits = accessGroup(page, i18n.Tr("Your Limits"))
+    limits.SetDescription(i18n.Tr("Set by an administrator."))
+    sinty.SetObjectPointer(root, "your-limits", limits.Root.Pointer())
+    wellbeingLimit(root, limits, "daily", i18n.Tr("Daily Limit"),
+        "preferences-system-time-symbolic")
+    wellbeingLimit(root, limits, "bedtime", i18n.Tr("Bedtime"),
+        "weather-clear-night-symbolic")
+    wellbeingLimit(root, limits, "blocked", i18n.Tr("Blocked Apps"),
+        "action-unavailable-symbolic")
+    wellbeingRecording(page)
+    wellbeingWatch(page)
+    wellbeingRefresh(root)
+    page
 }

@@ -1,0 +1,243 @@
+package shell
+
+import sinty.wayland as compositor
+import sinty
+import sinty.collections as col
+import sit
+import sit.display
+import sit.gio
+import sit.gobject
+import std.format
+import std.parse
+
+fn snapRect(x i32, y i32, w i32, h i32) SnapRect {
+    SnapRect { X = x Y = y Width = w Height = h }
+}
+
+fn snapNumber(owner *void, key String) i32 {
+    sinty.RoundToInt(sinty.ObjectNumber(owner, key, 0.0))
+}
+
+fn snapStoreRect(owner *void, key String, rect SnapRect) void {
+    sinty.SetObjectNumber(owner, key + "-x", f64.From(rect.X))
+    sinty.SetObjectNumber(owner, key + "-y", f64.From(rect.Y))
+    sinty.SetObjectNumber(owner, key + "-w", f64.From(rect.Width))
+    sinty.SetObjectNumber(owner, key + "-h", f64.From(rect.Height))
+}
+
+fn snapReadRect(owner *void, key String) SnapRect {
+    snapRect(snapNumber(owner, key + "-x"), snapNumber(owner, key + "-y"),
+        snapNumber(owner, key + "-w"), snapNumber(owner, key + "-h"))
+}
+
+fn snapMonitor(area SnapRect, fallback bool) Option<display.Monitor> {
+    const screen = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return .None }
+    }
+    const count = display.DisplayMonitorCount(screen)
+    var i u32 = 0
+    while i < count {
+        const pos = i
+        i += 1
+        const monitor = match display.DisplayMonitorAt(screen, pos) {
+            Some(found): found
+            None: { continue }
+        }
+        const g = monitor.GetGeometry()
+        const bounds = snapRect(g.X, g.Y, g.Width, g.Height)
+        if bounds.Contains(area.X + area.Width / 2, area.Y + area.Height / 2) {
+            return .Some($monitor)
+        }
+    }
+    if fallback && count > 0 return display.DisplayMonitorAt(screen, 0)
+    .None
+}
+
+fn newSnapWindow(app *void, key String, area SnapRect) sit.Window {
+    const top = sit.NewApplicationWindow(sit.ApplicationFrom(app, false))
+    const window = sit.WindowFrom(top.Pointer(), false)
+    const picker = key == "snap-picker"
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-" + key)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    if picker {
+        sit.LayerSetKeyboardMode(window, .None)
+    } else {
+        sit.LayerSetAnchor(window, .Bottom, true)
+        sit.LayerSetAnchor(window, .Right, true)
+        sit.LayerSetKeyboardMode(window, .Exclusive)
+    }
+    match snapMonitor(area, picker) {
+        Some(monitor): {
+            sit.LayerSetMonitor(window, monitor)
+            const g = monitor.GetGeometry()
+            snapStoreRect(window.Pointer(), "output",
+                snapRect(g.X, g.Y, g.Width, g.Height))
+        }
+        None: snapStoreRect(window.Pointer(), "output", area)
+    }
+    window.SetDecorated(false)
+    styleDesktopWindow(window, key + "-window")
+    snapStoreRect(window.Pointer(), "area", area)
+    sinty.SetObjectReference(app, key, window.Pointer())
+    window
+}
+
+fn sendSnapZone(key String, area SnapRect, zone SnapZone) void {
+    compositor.SnapZone(
+        key, area.X + area.Width / 2, area.Y + area.Height / 2,
+        zone.X, zone.Y, zone.Width, zone.Height
+    )
+}
+
+fn snapWindowToLayout(
+    app *void,
+    key String,
+    area SnapRect,
+    layout SnapLayout,
+    zone SnapZone
+) void {
+    if !compositor.IsWindow(key) return
+    sendSnapZone(key, area, zone)
+    const settings = gio.SettingsFrom(sinty.ObjectPointer(app, "snap-prefs"),
+        false)
+    if gio.SettingsHasKey(settings, "snap-layouts") &&
+        gio.SettingsHasKey(settings, "snap-assist") &&
+        !settings.GetBoolean("snap-assist") { return }
+    const rest = layout.Remaining(zone)
+    if rest.Len() > 0 { openSnapAssist(app, key, area, rest) }
+}
+
+fn snapAssistSplit(key String, area SnapRect) bool {
+    const app = desktopApplicationPointer()
+    if isNull(app) || !sinty.ObjectHas(app, "snap-available") return false
+    if area.IsEmpty() || !compositor.IsWindow(key) return false
+    const layouts = SnapLayoutsFor(area.Width, area.Height)
+    if layouts.Len() == 0 return false
+    const layout = col.At(layouts, 0)
+    if layout.Zones.Len() == 0 return false
+    snapWindowToLayout(app, key, area, layout, col.At(layout.Zones, 0))
+    true
+}
+
+fn clearSnapPreview() void {
+    compositor.PickerArea(0, 0, 0, 0)
+    compositor.PreviewZone(0, 0, 0, 0, false)
+}
+
+fn snapApplyEnabled(app *void) void {
+    const settings = gio.SettingsFrom(sinty.ObjectPointer(app, "snap-prefs"),
+        false)
+    const enabled = !gio.SettingsHasKey(settings, "snap-layouts") ||
+        (settings.GetBoolean("snap-layouts") &&
+        !settings.GetBoolean("tiling-enabled"))
+    compositor.EnableSnapping(enabled)
+    if !enabled {
+        clearSnapPreview()
+        dismissSnapPicker(app)
+    }
+}
+
+fn leaveSnapPicker(app *void, picker *void, source u32) void {
+    if source == 0 {
+        snapButtonLeft(picker)
+        return
+    }
+    compositor.PickerArea(0, 0, 0, 0)
+    dismissSnapPicker(app)
+}
+
+extern c fn snapEvent(
+    kind i32,
+    handle *void,
+    source u32,
+    x i32,
+    y i32,
+    w i32,
+    h i32,
+    ax i32,
+    ay i32,
+    aw i32,
+    ah i32,
+    app *void
+) void as shell_snap_event {
+    if app != desktopApplicationPointer() || isNull(app) return
+    if !sinty.ObjectHas(app, "snap-available") return
+    if kind == 0 {
+        if sinty.ObjectHas(app, "snap-assist") return
+        openSnapPicker(app, windowKey(handle), source, snapRect(x, y, w, h),
+            snapRect(ax, ay, aw, ah))
+        return
+    }
+    updateSnapPicker(app, handle, kind, source, x, y)
+}
+
+fn updateSnapPicker(
+    app *void,
+    handle *void,
+    kind i32,
+    source u32,
+    x i32,
+    y i32
+) void {
+    const picker = sinty.ObjectPointer(app, "snap-picker")
+    if kind == 3 { clearSnapPreview() }
+    if isNull(picker) return
+    if kind == 2 {
+        leaveSnapPicker(app, picker, source)
+        return
+    }
+    if kind == 1 || kind == 3 {
+        snapPickerPoint(app, picker, x, y, kind == 3, windowKey(handle))
+    }
+}
+
+fn startSnapController(
+    app sit.Application,
+    settings gio.Settings,
+    tracker AppWindows
+) void {
+    const owner = app.Pointer()
+    if sinty.ObjectHas(owner, "snap-available") return
+    if !compositor.ListenSnap(app, snapEvent) return
+    sinty.SetObjectText(owner, "snap-available", "1")
+    sinty.SetObjectPointer(owner, "snap-tracker", tracker.carrier.Pointer())
+    sinty.SetObjectReference(owner, "snap-prefs", settings.Pointer())
+    if gio.SettingsHasKey(settings, "snap-layouts") {
+        for key in ["snap-layouts", "tiling-enabled"] {
+            const watch = sinty.WatchSetting(settings, key,
+                fn() void capture(owner) { snapApplyEnabled(owner) })
+            sinty.SetObjectText(owner, "watch-" + key, format.U64(watch))
+        }
+    }
+    snapApplyEnabled(owner)
+}
+
+fn stopSnapController() void {
+    const app = desktopApplicationPointer()
+    if isNull(app) || !sinty.ObjectHas(app, "snap-available") return
+    sinty.ForgetObjectData(app, "snap-available")
+    const prefs = sinty.ObjectPointer(app, "snap-prefs")
+    for key in ["snap-layouts", "tiling-enabled"] {
+        const id = parse.U64(sinty.ObjectText(app, "watch-" + key))
+        else { continue }
+        if id != 0 { gobject.Disconnect(prefs, id) }
+        sinty.ForgetObjectData(app, "watch-" + key)
+    }
+    clearSnapPreview()
+    compositor.EnableSnapping(false)
+    for key in ["snap-picker", "snap-assist"] {
+        const pointer = sinty.ObjectPointer(app, key)
+        if isNull(pointer) continue
+        sinty.SetObjectText(pointer, "picker-closed", "1")
+        cancelSnapGrace(pointer)
+        sit.WindowFrom(pointer, false).Destroy()
+        sinty.ForgetObjectData(app, key)
+    }
+    sinty.ForgetObjectData(app, "snap-tracker")
+    sinty.ForgetObjectData(app, "snap-prefs")
+}

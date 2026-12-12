@@ -1,0 +1,178 @@
+package shell
+
+import sinty.wayland as compositor
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.format
+import std.parse
+
+fn desktopFormLayoutCode() u64 { 239 }
+
+fn connectFormLayout(tracker AppWindows, emitter sinty.Emitter) void {
+    const data = tracker.carrier.Pointer()
+    tracker.OnChange("app-window-opened", fn(key String) void capture(data) {
+        if sinty.ObjectHas(data, "form-watching") {
+            sinty.SetObjectText(data, "form-open-" + key, "1")
+        }
+    })
+    tracker.OnChange("app-window-closed", fn(key String) void capture(data) {
+        for prefix in ["form-open-", "form-max-", "form-seen-"] {
+            sinty.ForgetObjectData(data, prefix + key)
+        }
+        if sinty.ObjectHas(data, "form-watching") {
+            sinty.SetObjectText(data, "form-closed", "1")
+        }
+    })
+    for signal in ["app-windows-changed", "app-window-output",
+    "app-window-focused",
+        "app-window-state", "app-window-geometry"] {
+        tracker.OnChange(signal, fn(key String) void capture(data, emitter) {
+            discard key
+            queueFormLayout(data, emitter)
+        })
+    }
+}
+
+fn queueFormLayout(data *void, emitter sinty.Emitter) void {
+    if !sinty.ObjectHas(data, "form-watching") { return }
+    if sinty.ObjectHas(data, "form-layout-pending") { return }
+    const held = gio.CancellableFrom(data, false)
+    const source = glib.IdleAddFull(200, fn() bool capture($held, emitter) {
+        sinty.ForgetObjectData(held.Pointer(), "form-layout-pending")
+        if sinty.ObjectHas(held.Pointer(), "form-watching") {
+            emitter.Emit(desktopFormLayoutCode())
+        }
+        false
+    })
+    sinty.SetObjectNumber(data, "form-layout-pending", f64.From(source))
+}
+
+fn watchFormLayout(layout FormShell, tracker AppWindows, emitter sinty.Emitter)
+    u32 {
+    const keys = tracker.Windows()
+    var i = 0
+    while i < keys.Len() {
+        sinty.ForgetObjectData(tracker.carrier.Pointer(),
+            "form-seen-" + keys.At(i))
+        i += 1
+    }
+    if layout.Screens.Len() == 0 {
+        formApplyWindows(tracker)
+        return 0
+    }
+    const data = tracker.carrier.Pointer()
+    sinty.SetObjectNumber(data, "form-watching", 1.0)
+    queueFormLayout(data, emitter)
+    if !layout.WatchingGeometry return 0
+    if compositor.GeometryUpdates(true) { return 0 }
+    glib.TimeoutAddFull(0, 400, fn() bool capture(data, emitter) {
+        queueFormLayout(data, emitter)
+        true
+    })
+}
+
+fn stopFormWatch(tracker AppWindows, poll u32) void {
+    if poll != 0 { discard glib.SourceRemove(poll) }
+    const data = tracker.carrier.Pointer()
+    sinty.ForgetObjectData(data, "form-watching")
+    const pending = sinty.ObjectNumber(data, "form-layout-pending", 0.0)
+    match u32.From(pending) {
+        Ok(source): {
+            if source != 0 { discard glib.SourceRemove(source) }
+        }
+        Err(_): {}
+    }
+    sinty.ForgetObjectData(data, "form-layout-pending")
+}
+
+fn stopFormLayout(&layout FormShell) void {
+    if layout.WatchingGeometry {
+        discard compositor.GeometryUpdates(false)
+    }
+    while layout.Screens.Len() > 0 {
+        var entry = layout.Screens.RemoveAt(layout.Screens.Len() - 1)
+        formCloseSplit(&entry)
+    }
+    layout.WatchingGeometry = false
+}
+
+fn formPanes(tracker AppWindows, connector String) col.Vec<SplitPaneGeometry> {
+    var panes = col.NewVec<SplitPaneGeometry>()
+    const windows = tracker.Windows()
+    var index = 0
+    while index < windows.Len() {
+        const key = windows.At(index)
+        index += 1
+        if tracker.Minimized(key) || tracker.Fullscreen(key) { continue }
+        if tracker.Connector(key) != connector { continue }
+        const rect = match tracker.Geometry(key) {
+            Some(found): found
+            None: { continue }
+        }
+        if tracker.Maximized(key) || panes.Len() == 2 {
+            return col.NewVec<SplitPaneGeometry>()
+        }
+        const id = parse.U64(key) else { continue }
+        panes.Push(SplitPaneGeometry {
+            WindowId = id
+            X = rect.X
+            Y = rect.Y
+            Width = rect.Width
+            Height = rect.Height
+        })
+    }
+    panes
+}
+
+fn positionFormPane(
+    tracker AppWindows,
+    pane SplitPaneGeometry,
+    animate bool
+) void {
+    tracker.Position(format.U64(pane.WindowId), display.Rectangle {
+        X = pane.X
+        Y = pane.Y
+        Width = pane.Width
+        Height = pane.Height
+    }, animate)
+}
+
+fn refreshFormLayout(&layout FormShell, app sit.Application, tracker AppWindows)
+    void {
+    formApplyWindows(tracker)
+    const data = tracker.carrier.Pointer()
+    var index = 0
+    while index < layout.Screens.Len() {
+        const screen = col.At(layout.Screens, index)
+        index += 1
+        const root = sinty.ObjectPointer(data,
+            "form-output-" + screen.Connector)
+        if !isNull(root) && sinty.ObjectHas(root, "tv") { formTvSync(root) }
+        if !isNull(root) && sinty.ObjectHas(root, "hub-strip") {
+            formPeekSync(root)
+        }
+        if !formScreenIsTablet(screen.Kind) { continue }
+        const monitor = match desktopMonitorByConnector(screen.Connector) {
+            Some(found): found
+            None: { continue }
+        }
+        const panes = formPanes(tracker, screen.Connector)
+        layout.RefreshTabletSplit(app, monitor, panes,
+            fn(left SplitPaneGeometry, right SplitPaneGeometry, animate bool)
+                void capture(data) {
+                const live = appWindowTracker(data)
+                positionFormPane(live, left, animate)
+                positionFormPane(live, right, animate)
+            },
+            fn(gone u64, kept u64) void capture(data) {
+                const live = appWindowTracker(data)
+                live.SetMinimized(format.U64(gone), true)
+                live.SetMaximized(format.U64(kept), true)
+            })
+    }
+}

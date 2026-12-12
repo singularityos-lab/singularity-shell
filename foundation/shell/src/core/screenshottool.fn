@@ -8,21 +8,11 @@ import sit.cairo as cairo
 import sit.display
 import sit.gio as gio
 import sit.glib
-import sit.gobject
 import std.collections
 import std.format
 import std.parse
 import std.text
 import texts
-
-extern c fn communicateRegion(
-    process *void, input *const u8, stop *void,
-    completed extern c fn(*void, *void, *void) void, data *void
-) void as g_subprocess_communicate_utf8_async
-
-extern c fn regionResult(
-    process *void, result *void, output **u8, stderr **u8, problem **void
-) i32 as g_subprocess_communicate_utf8_finish
 
 fn desktopCaptureRegionCode() u64 { 123 }
 
@@ -69,23 +59,20 @@ fn captureRegionCoordinates(value String) Option<display.Rectangle> {
     .Some(display.Rectangle { X = x Y = y Width = w Height = h })
 }
 
-fn spawnCaptureRegion(program String) Option<gobject.Object> {
+fn spawnCaptureRegion(program String) Option<sinty.CommandProcess> {
     var words = collections.NewList<String>()
     words.PushFront(text.Copy(program))
-    const args = glib.NewCTextListOf($words)
-    // SAFETY: the live vector is copied and the stdout reader is requested.
-    unsafe {
-        var error = null<*void>()
-        const process = spawnDesktopSubprocess(args.Pointer(), 36,
-            addressOf(error))
-        if !isNull(error) { warning(glib.ErrorFrom(error).Message) }
-        if isNull(process) return .None
-        return .Some(gobject.ObjectFrom(process, true))
+    const child = sinty.StartPipeCommand($words, false) else problem {
+        warning(problem)
+        return .None
     }
+    .Some($child)
 }
 
 fn chooseCaptureRegion(
-    state gio.Cancellable, notifyCancel bool, emitter sinty.Emitter
+    state gio.Cancellable,
+    notifyCancel bool,
+    emitter sinty.Emitter
 ) bool {
     const owner = state.Pointer()
     if !isNull(sinty.ObjectPointer(owner, "region-picker")) return false
@@ -97,20 +84,10 @@ fn chooseCaptureRegion(
     }
     sinty.SetObjectReference(owner, "region-picker", child.Pointer())
     const carrier = gio.CancellableFrom(owner, false)
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(child *void, result *void) void capture($carrier, notifyCancel, emitter) {
-            var value = ""
-            var success = false
-            // SAFETY: the async result transfers stdout to this callback.
-            unsafe {
-                var output = null<*u8>()
-                var problem = null<*void>()
-                success = regionResult(child, result, addressOf(output),
-                    null<**u8>(), addressOf(problem)) != 0 &&
-                    recorderSuccessful(child) != 0
-                if !isNull(problem) { discard glib.ErrorFrom(problem) }
-                value = glib.TextFromFull(output)
-            }
+    child.ReadOutput(
+        fn(ok bool, success bool, value String) void
+        capture($carrier, notifyCancel, emitter) {
+            discard ok
             sinty.ForgetObjectData(carrier.Pointer(), "region-picker")
             if success && value != "" {
                 desktopTextEvent(emitter, desktopCaptureRegionCode(), value)
@@ -119,13 +96,7 @@ fn chooseCaptureRegion(
             if notifyCancel {
                 desktopTextEvent(emitter, desktopCaptureRegionCode(), "")
             }
-        }, userData = 3)
-    const native = $callback.IntoNativeOnce()
-    // SAFETY: the child remains alive while GLib owns the completion.
-    unsafe {
-        communicateRegion(child.Pointer(), null<*const u8>(), null<*void>(),
-            native.Function, native.Data)
-    }
+        })
     true
 }
 
@@ -313,7 +284,10 @@ fn screenshotCropArea(
 }
 
 fn cropScreenshot(
-    source String, target String, area display.Rectangle, output display.Rectangle
+    source String,
+    target String,
+    area display.Rectangle,
+    output display.Rectangle
 ) bool {
     const texture = display.NewTextureFromFilename(source) else { return false }
     const surface = display.TextureToSurface(texture) else { return false }
@@ -332,8 +306,12 @@ fn cropScreenshot(
 }
 
 fn deliverScreenshotCrop(
-    file String, area display.Rectangle, output display.Rectangle,
-    connector String, message String, emitter sinty.Emitter
+    file String,
+    area display.Rectangle,
+    output display.Rectangle,
+    connector String,
+    message String,
+    emitter sinty.Emitter
 ) void {
     const target = screenshotLocalFile()
     if target == "" {
@@ -366,7 +344,10 @@ fn deliverScreenshotCrop(
 }
 
 fn captureScreenshotMonitor(
-    connector String, geometry String, cursor bool, emitter sinty.Emitter
+    connector String,
+    geometry String,
+    cursor bool,
+    emitter sinty.Emitter
 ) bool {
     const output = text.Copy(connector)
     captureScreenshotOutput(
@@ -399,6 +380,7 @@ fn screenshotRectangle(area display.Rectangle) String {
         format.I32(area.Width) + "x" + format.I32(area.Height)
 }
 
+// Controls the interactive screenshot and recording surfaces.
 struct DesktopCaptureTool {
     state gio.Cancellable
     window sit.Window
@@ -414,6 +396,7 @@ struct DesktopCaptureTool {
     selectedTitle String
     pendingJob u32
 
+    // Opens the tool on the focused window's output.
     fn Open(&self, windows AppWindows, emitter sinty.Emitter) void {
         if shellPromptLocked() return
         const data = self.state.Pointer()
@@ -425,6 +408,14 @@ struct DesktopCaptureTool {
         if sinty.ObjectNumber(data, "freeze-pending", 0) > 0 return
         if !isNull(sinty.ObjectPointer(data, "region-picker")) return
         if sinty.ObjectText(data, "frozen-region") != "" return
+        const available = match sinty.SessionBus() {
+            Some(bus): bus.HasOwner(screenshotPortalName())
+            None: false
+        }
+        if !available {
+            emitter.Emit(desktopCaptureUnavailableCode())
+            return
+        }
         self.selectedWindow = windows.Focused()
         self.selectedTitle = windows.Title(self.selectedWindow)
         self.selectedApp = windows.AppId(self.selectedWindow)
@@ -443,9 +434,13 @@ struct DesktopCaptureTool {
             self.selectedGeometry)
     }
 
+    // Prepares the selected capture mode.
     fn Begin(
-        &self, runtime sinty.Runtime, screenshots DesktopScreenshots,
-        windows AppWindows, emitter sinty.Emitter
+        &self,
+        runtime sinty.Runtime,
+        screenshots DesktopScreenshots,
+        windows AppWindows,
+        emitter sinty.Emitter
     ) void {
         if self.pendingJob != 0 || !self.window.GetVisible() return
         const data = self.state.Pointer()
@@ -473,8 +468,13 @@ struct DesktopCaptureTool {
         self.pendingJob = runtime.After(wait, desktopCaptureTimerCode())
     }
 
-    fn Capture(&self, &screenshots DesktopScreenshots, windows AppWindows,
-        emitter sinty.Emitter) void {
+    // Starts the configured capture.
+    fn Capture(
+        &self,
+        &screenshots DesktopScreenshots,
+        windows AppWindows,
+        emitter sinty.Emitter
+    ) void {
         self.pendingJob = 0
         if shellPromptLocked() return
         const region = self.regionTile.GetActive()
@@ -487,7 +487,9 @@ struct DesktopCaptureTool {
         sinty.ForgetObjectData(state, "recorder-retry")
         sinty.ForgetObjectData(state, "recorder-reported")
         if region {
-            if !chooseCaptureRegion(self.state, false, emitter) { self.Failed(emitter) }
+            if !chooseCaptureRegion(self.state, false, emitter) {
+                self.Failed(emitter)
+            }
             return
         }
         var app = ""
@@ -502,9 +504,13 @@ struct DesktopCaptureTool {
         }
     }
 
+    // Captures the frozen selection.
     fn CaptureFrozen(
-        self, file String, screenshots DesktopScreenshots,
-        windows AppWindows, emitter sinty.Emitter
+        self,
+        file String,
+        screenshots DesktopScreenshots,
+        windows AppWindows,
+        emitter sinty.Emitter
     ) void {
         if self.regionTile.GetActive() {
             const data = self.state.Pointer()
@@ -523,8 +529,11 @@ struct DesktopCaptureTool {
                 Some(area): {
                     match output {
                         Some(bounds): {
-                            deliverScreenshotCrop(file, area, bounds, self.selectedOutput,
-                                i18n.Tr("Window captured and copied to clipboard"), emitter)
+                            deliverScreenshotCrop(file, area, bounds,
+                                self.selectedOutput,
+                                i18n.Tr(
+                                    "Window captured and copied to clipboard"),
+                                    emitter)
                             return
                         }
                         None: {}
@@ -537,6 +546,7 @@ struct DesktopCaptureTool {
             i18n.Tr("Saved and copied to clipboard"), self.selectedOutput)
     }
 
+    // Takes a still image of the selected source.
     fn CapturePhoto(
         self,
         screenshots DesktopScreenshots,
@@ -560,14 +570,19 @@ struct DesktopCaptureTool {
             self.selectedGeometry, cursor, emitter)
     }
 
+    // Captures the selected application window.
     fn CaptureWindow(
-        self, geometry String, cursor bool, emitter sinty.Emitter
+        self,
+        geometry String,
+        cursor bool,
+        emitter sinty.Emitter
     ) bool {
         const connector = text.Copy(self.selectedOutput)
         const monitor = text.Copy(self.selectedGeometry)
         captureLocalScreenshot(
             geometry, "", cursor,
-            fn(file String) void capture($connector, $monitor, cursor, emitter) {
+            fn(file String) void capture($connector, $monitor, cursor,
+                emitter) {
                 if file == "" {
                     if !captureScreenshotMonitor(
                         connector, monitor, cursor, emitter
@@ -577,11 +592,13 @@ struct DesktopCaptureTool {
                     return
                 }
                 emitScreenshotReady(emitter, file,
-                    i18n.Tr("Window captured and copied to clipboard"), connector)
+                    i18n.Tr("Window captured and copied to clipboard"),
+                        connector)
             }
         )
     }
 
+    // Handles a region selected on the current output.
     fn Region(self, value String, emitter sinty.Emitter) void {
         const data = self.state.Pointer()
         const file = sinty.ObjectText(data, "frozen-region")
@@ -615,6 +632,7 @@ struct DesktopCaptureTool {
         }
     }
 
+    // Handles a selection on the frozen desktop image.
     fn FrozenRegion(self, file String, value String, emitter sinty.Emitter)
     void {
         if shellPromptLocked() {
@@ -639,11 +657,13 @@ struct DesktopCaptureTool {
             i18n.Tr("Region saved and copied to clipboard"), emitter)
     }
 
+    // Restores the tool after an unsuccessful capture.
     fn Failed(self, emitter sinty.Emitter) void {
         emitRecorderResult(self.state.Pointer(), "failed", "",
             i18n.Tr("Could not start recording for this selection."), emitter)
     }
 
+    // Closes capture surfaces and releases pending work.
     fn Stop(&self, emitter sinty.Emitter) void {
         if self.pendingJob != 0 { discard glib.SourceRemove(self.pendingJob) }
         self.pendingJob = 0
@@ -654,8 +674,7 @@ struct DesktopCaptureTool {
         sinty.SetObjectText(data, "frozen-region", "")
         const picker = sinty.ObjectPointer(data, "region-picker")
         if !isNull(picker) {
-            // SAFETY: only the region picker started by this tool is stopped.
-            unsafe { recorderForceExit(picker) }
+            sinty.CommandProcessFrom(picker).ForceExit()
         }
         self.window.Destroy()
     }
@@ -748,6 +767,7 @@ fn screenshotTimer(state gio.Cancellable, popup sit.Popover) sit.MenuButton {
     timer
 }
 
+// Creates the desktop capture tool.
 fn NewDesktopCaptureTool(
     app sit.Application,
     emitter sinty.Emitter
@@ -975,7 +995,8 @@ fn screenshotCss() String {
         "    min-width: 36px;\n" +
         "    min-height: 36px;\n" +
         "}\n" +
-        ".screenshot-tool button.screenshot-shutter.recording .shutter-dot {\n" +
+        ".screenshot-tool " +
+            "button.screenshot-shutter.recording .shutter-dot {\n" +
         "    background: #e5534b;\n" +
         "}\n" +
         ".screenshot-tool button.screenshot-option,\n" +

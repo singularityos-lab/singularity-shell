@@ -1,9 +1,11 @@
 package shell
 
 import sinty
+import sinty.wayland as compositor
 import sinty.collections as col
 import sinty.i18n
 import sit
+import sit.display
 import sit.gio as gio
 import sit.glib
 import sit.gobject
@@ -16,26 +18,6 @@ fn desktopCheatsheetAppCode() u64 { 172 }
 fn desktopCheatsheetCloseCode() u64 { 173 }
 fn desktopCheatsheetDelayCode() u64 { 174 }
 
-extern c fn cheatsheetHoldInitialize(
-    state extern c fn(i32, i32, *void) void, data *void
-) i32 as singularity_key_hold_init
-extern c fn cheatsheetHoldDelay(delay u32) void as singularity_key_hold_set_delay
-export c var cheatsheetOwner usize as shell_cheatsheet_owner = 0
-
-extern c fn cheatsheetHeld(start i32, cancelled i32, state *void) void
-as shell_cheatsheet_hold {
-    // SAFETY: the owner is only accessed by the Wayland thread.
-    unsafe {
-        if cheatsheetOwner == 0 || pointerAddress(state) != cheatsheetOwner return
-    }
-    if start != 0 { sinty.EmitObjectText(state, "cheatsheet-hold", "open") }
-    else {
-        var method = "release"
-        if cancelled != 0 { method = "cancel" }
-        sinty.EmitObjectText(state, "cheatsheet-hold", method)
-    }
-}
-
 fn shortcutDisplayName(id String) String {
     const words = texts.Replace(texts.Replace(id, "_", " "), "-", " ")
     if words == "" return ""
@@ -46,8 +28,10 @@ fn shortcutDisplayName(id String) String {
 
 fn shortcutDisplayKeys(accelerator String) String {
     var labels = text.Copy(accelerator)
-    const keys = ["<Super>", "<Control>", "<Alt>", "<Shift>", "<Meta>", "<Hyper>"]
-    const views = ["Super + ", "Ctrl + ", "Alt + ", "Shift + ", "Meta + ", "Hyper + "]
+    const keys = ["<Super>", "<Control>", "<Alt>", "<Shift>", "<Meta>",
+    "<Hyper>"]
+    const views = ["Super + ", "Ctrl + ", "Alt + ", "Shift + ", "Meta + ",
+    "Hyper + "]
     var index usize = 0
     while index < len(keys) {
         labels = texts.Replace(labels, keys[index], views[index])
@@ -56,30 +40,8 @@ fn shortcutDisplayKeys(accelerator String) String {
     labels
 }
 
-fn addCheatsheetRow(box sit.Box, filter String, title String, keys String) bool {
-    if keys == "" || title == "" ||
-        !text.Contains(texts.Lower(title + " " + keys), filter) { return false }
-    const row = sit.NewBox(.Horizontal, 18)
-    const label = sit.NewLabel(title)
-    label.SetXalign(0.0)
-    label.SetHexpand(true)
-    label.SetWrap(true)
-    const binding = sit.NewLabel(keys)
-    binding.AddCssClass("shortcut-key")
-    row.Append(label)
-    row.Append(binding)
-    box.Append(row)
-    true
-}
 
-fn addCheatsheetTitle(box sit.Box, title String) void {
-    const header = sit.NewLabel(title)
-    header.SetXalign(0.0)
-    header.AddCssClass("heading")
-    header.SetMarginTop(12)
-    box.Append(header)
-}
-
+// Displays desktop and application shortcuts.
 struct DesktopCheatsheet {
     state gio.Cancellable
     window sit.Window
@@ -91,6 +53,7 @@ struct DesktopCheatsheet {
     holding bool
     supported bool
 
+    // Updates the shortcut hold behavior.
     fn SyncHold(self, settings gio.Settings) void {
         if !self.supported return
         var delay u32 = 800
@@ -98,65 +61,117 @@ struct DesktopCheatsheet {
             delay = GuardedSettingsValue(settings, "shortcut-cheatsheet-delay",
                 "u").Uint32()
         }
-        if !notificationSettingBool(settings, "shortcut-cheatsheet-hold", true) { delay = 0 }
-        // SAFETY: only the desktop loop changes the active seat hold request.
-        unsafe { cheatsheetHoldDelay(delay) }
+        if !notificationSettingBool(settings, "shortcut-cheatsheet-hold",
+            true) {
+            delay = 0
+        }
+        compositor.SetKeyHoldDelay(delay)
     }
 
-    fn Refresh(self, settings gio.Settings) void {
-        clearRecentsBox(self.results)
-        const filter = texts.Lower(texts.Trim(self.search.GetText()))
-        var shown = false
-        const appRows = sit.NewBox(.Vertical, 6)
+    fn showAppShortcuts(self, filter String) bool {
+        var area = shortcutArea(self.window)
+        var items = cheatsheetMenu(self.application)
+        var cursor = 0
+        while cursor < self.shortcuts.Len() {
+            items.Push(col.At(self.shortcuts, cursor))
+            cursor += 1
+        }
+        var groups = texts.NewList()
         var index = 0
-        var appFound = false
-        while index < self.shortcuts.Len() {
-            const entry = col.At(self.shortcuts, index)
+        while index < items.Len() {
+            const item = col.At(items, index)
             index += 1
-            var title = text.Copy(entry.Label)
-            if title == "" { title = shortcutDisplayName(entry.Action) }
-            if entry.Accels.Len() > 0 &&
-                addCheatsheetRow(appRows, filter, title,
-                shortcutDisplayKeys(texts.Join(entry.Accels, ", "))) {
-                appFound = true
+            if !groups.Contains(item.Group) {
+                groups.Append(text.Copy(item.Group))
             }
         }
-        if appFound {
-            addCheatsheetTitle(self.results, self.application)
-            self.results.Append(appRows)
-            shown = true
-        }
-        const desktopRows = sit.NewBox(.Vertical, 6)
-        const custom = labwcShortcutOverrides(settings)
-        var found = false
-        for entry in defaultLabwcShortcuts() {
-            const binding = custom.LookupText(entry.id, entry.accelerator)
-            if addCheatsheetRow(desktopRows, filter, shortcutDisplayName(entry.id),
-                shortcutDisplayKeys(binding)) { found = true }
-        }
-        const extra = GuardedSettingsValue(settings, "custom-keybindings", "a(ssssss)")
+        var seen = texts.NewList()
         index = 0
-        while index < extra.Len() {
-            const record = extra.At(index)
+        while index < groups.Len() {
+            const name = groups.At(index)
+            const title = if name == "" {
+                text.Copy(self.application)
+            } else { text.Copy(name) }
+            var part = newShortcutSection(title)
+            var i = 0
+            while i < items.Len() {
+                const item = col.At(items, i)
+                i += 1
+                if item.Group != name continue
+                addCheatsheetApp(&part, item, filter, &seen)
+            }
+            area.append(part)
             index += 1
-            if addCheatsheetRow(desktopRows, filter, record.At(1).Text(),
-                shortcutDisplayKeys(record.At(2).Text())) { found = true }
         }
-        if found {
-            addCheatsheetTitle(self.results, i18n.Tr("Desktop Shortcuts"))
-            self.results.Append(desktopRows)
-            shown = true
-        }
-        if !shown { self.results.Append(sit.NewLabel(i18n.Tr("No matching shortcuts"))) }
-        if self.holding { self.hint.SetText(i18n.Tr("Release Super to close")) }
-        else { self.hint.SetText(i18n.Tr("Press Escape to close")) }
+        area.show(self.results, self.application)
     }
 
-    fn Fetch(&self, windows AppWindows, catalog DesktopAppCatalog,
-        emitter sinty.Emitter) void {
+    fn showDesktopShortcuts(self, filter String, settings gio.Settings) bool {
+        var area = shortcutArea(self.window)
+        const custom = labwcShortcutOverrides(settings)
+        var group = 0
+        for heading in [
+            i18n.Tr("Launch and Find"), i18n.Tr("Windows"),
+            i18n.Tr("Workspaces"), i18n.Tr("Screenshots"),
+            i18n.Tr("System"), i18n.Tr("Accessibility"), i18n.Tr("Custom")
+        ] {
+            const part = cheatsheetDesktopSection(
+                filter, settings, group, heading, custom
+            )
+            area.append(part)
+            group += 1
+        }
+        area.show(self.results, i18n.Tr("Desktop"))
+    }
+
+    fn refreshHint(self, filtering bool) void {
+        if filtering {
+            if self.holding {
+                self.hint.SetText(i18n.Tr(
+                    "Esc clears the search, release Super to keep the " +
+                    "results open"
+                ))
+                return
+            }
+            self.hint.SetText(i18n.Tr("Esc closes"))
+            return
+        }
+        if self.holding {
+            self.hint.SetText(i18n.Tr("Type to search, release Super to close"))
+            return
+        }
+        self.hint.SetText(i18n.Tr("Type to search, Esc closes"))
+    }
+
+    // Reloads the configured desktop shortcuts.
+    fn Refresh(self, settings gio.Settings) void {
+        sinty.SetObjectNumber(self.search.Pointer(), "holding",
+            if self.holding { 1.0 } else { 0.0 })
+        clearRecentsBox(self.results)
+        const filter = texts.Lower(texts.Trim(self.search.GetText()))
+        var shown = self.showAppShortcuts(filter)
+        if self.showDesktopShortcuts(filter, settings) { shown = true }
+        if !shown {
+            self.results.Append(sit.NewImageFromIconName("system-search"))
+            self.results.Append(sit.NewLabel(i18n.Tr("No Matching Shortcuts")))
+            self.results.Append(sit.NewLabel(
+                i18n.Tr("Key names such as Ctrl also match.")
+            ))
+        }
+        self.refreshHint(filter != "")
+    }
+
+    // Requests shortcuts for the active application.
+    fn Fetch(
+        &self,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
         self.shortcuts.Clear()
         self.application = ""
         const id = windows.AppId(windows.Focused())
+        self.application = globalMenuAppName(id, catalog)
         const desktop = match catalog.Resolve(id) {
             Some(found): found
             None: { return }
@@ -186,13 +201,21 @@ struct DesktopCheatsheet {
                     row.Add(sinty.VariantStrings(item.Accels))
                     rows.Add(row.End())
                 }
-                const message = sinty.VariantTuple2(sinty.VariantText(name), rows.End())
-                desktopTextEvent(emitter, desktopCheatsheetAppCode(), message.Print())
+                const message = sinty.VariantTuple2(sinty.VariantText(name),
+                    rows.End())
+                desktopTextEvent(emitter, desktopCheatsheetAppCode(),
+                    message.Print())
             })
     }
 
-    fn AppShortcuts(&self, value String, windows AppWindows, catalog DesktopAppCatalog,
-        settings gio.Settings) void {
+    // Updates the application section of the shortcut list.
+    fn AppShortcuts(
+        &self,
+        value String,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        settings gio.Settings
+    ) void {
         if !self.window.GetVisible() return
         const received = match sinty.ParseVariant("(sa(sssas))", value) {
             Some(found): found
@@ -216,8 +239,15 @@ struct DesktopCheatsheet {
         self.Refresh(settings)
     }
 
-    fn Show(&self, route String, settings gio.Settings, windows AppWindows,
-        catalog DesktopAppCatalog, emitter sinty.Emitter) void {
+    // Displays the shortcut reference.
+    fn Show(
+        &self,
+        route String,
+        settings gio.Settings,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
         if route == "toggle" && self.window.GetVisible() {
             self.window.SetVisible(false)
             return
@@ -239,71 +269,125 @@ struct DesktopCheatsheet {
         discard self.search.GrabFocus()
     }
 
+    // Closes the reference and cancels pending requests.
     fn Stop(self) void {
-        // SAFETY: unregister input before releasing the callback owner.
-        unsafe {
-            cheatsheetHoldDelay(0)
-            cheatsheetOwner = 0
-        }
+        compositor.StopKeyHold(self.state)
         self.window.Destroy()
     }
 }
 
-fn StartDesktopCheatsheet(app sit.Application, settings gio.Settings,
-    emitter sinty.Emitter) DesktopCheatsheet {
+// Registers the desktop shortcut reference.
+fn StartDesktopCheatsheet(
+    app sit.Application,
+    settings gio.Settings,
+    emitter sinty.Emitter
+) DesktopCheatsheet {
     const carrier = gio.NewCancellable()
     const native = sit.NewApplicationWindow(app)
     const window = sit.WindowFrom(native.Pointer(), false)
     sit.LayerInitForWindow(window)
-    sit.LayerSetNamespace(window, "singularity-shortcut-cheatsheet")
+    sit.LayerSetNamespace(window, "singularity-shortcuts")
     sit.LayerSetLayer(window, .Overlay)
     sit.LayerSetKeyboardMode(window, .Exclusive)
-    styleDesktopWindow(window, "shortcut-cheatsheet")
+    styleDesktopWindow(window, "shortcut-cheatsheet-window")
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    const backdrop = sit.NewBox(.Vertical, 0)
+    backdrop.AddCssClass("shortcut-cheatsheet-scrim")
     const box = sit.NewBox(.Vertical, 12)
-    box.SetSizeRequest(650, -1)
+    box.AddCssClass("shortcut-cheatsheet")
+    box.SetHalign(.Center)
+    box.SetValign(.Center)
+    box.SetVexpand(true)
+    const header = sit.NewBox(.Horizontal, 12)
+    const title = sit.NewLabel(i18n.Tr("Keyboard Shortcuts"))
+    title.AddCssClass("shortcut-cheatsheet-title")
+    title.SetHalign(.Start)
+    title.SetHexpand(true)
+    header.Append(title)
     const search = sit.NewEntry()
-    search.SetPlaceholderText(i18n.Tr("Search shortcuts"))
-    discard search.ConnectChanged(emitter.Handler(desktopCheatsheetRefreshCode()))
-    box.Append(search)
+    search.SetPlaceholderText(i18n.Tr("Search Shortcuts"))
+    discard search.ConnectChanged(emitter.Handler(
+        desktopCheatsheetRefreshCode()))
+    search.SetSizeRequest(280, -1)
+    header.Append(search)
+    box.Append(header)
     const scroll = sit.NewScrolledWindow()
     scroll.SetPolicy(.Never, .Automatic)
     scroll.SetMaxContentHeight(620)
     scroll.SetPropagateNaturalHeight(true)
-    const results = sit.NewBox(.Vertical, 10)
+    const results = sit.NewBox(.Vertical, 20)
     scroll.SetChild(results)
     box.Append(scroll)
     const hint = sit.NewLabel("")
     hint.AddCssClass("dim-label")
     box.Append(hint)
-    window.SetChild(box)
+    backdrop.Append(box)
+    window.SetChild(backdrop)
     const keys = sit.NewEventControllerKey()
-    discard keys.ConnectKeyPressed(fn(keyval u32, keycode u32, mods u32) bool capture(emitter) {
+    const field = search.Pointer()
+    keys.SetPropagationPhase(.Capture)
+    discard keys.ConnectKeyPressed(fn(keyval u32, keycode u32, mods u32) bool
+        capture(emitter, field) {
         discard keycode
-        discard mods
-        if keyval != 65307 return false
-        emitter.Emit(desktopCheatsheetCloseCode())
+        const entry = sit.EntryFrom(field, false)
+        if keyval == 65307 {
+            if entry.GetText() != "" &&
+                sinty.ObjectNumber(field, "holding", 0.0) != 0.0 {
+                entry.SetText("")
+                return true
+            }
+            emitter.Emit(desktopCheatsheetCloseCode())
+            return true
+        }
+        if keyval == 65515 || keyval == 65516 return true
+        if (mods & display.ModifierTypeSuperMask()) == 0 return false
+        cheatsheetEdit(entry, keyval)
         true
     })
     window.AddController(keys)
-    const pointer = carrier.Pointer()
-    sinty.OnObjectText(pointer, "cheatsheet-hold", fn(value String) void capture(emitter) {
-        desktopTextEvent(emitter, desktopCheatsheetHoldCode(), value)
-    })
     for key in ["shortcut-cheatsheet-hold", "shortcut-cheatsheet-delay"] {
         if gio.SettingsHasKey(settings, key) {
             discard gobject.ConnectNotice(settings.Pointer(), "changed::" + key,
                 emitter.Handler(desktopCheatsheetDelayCode()))
         }
     }
-    var ready = false
-    // SAFETY: runDesktop owns the live callback carrier until shutdown.
-    unsafe {
-        cheatsheetOwner = pointerAddress(pointer)
-        ready = cheatsheetHoldInitialize(cheatsheetHeld, pointer) != 0
+    const ready = compositor.WatchKeyHold(carrier,
+        fn(start bool, cancelled bool) void capture(emitter) {
+            var method = "release"
+            if start { method = "open" }
+            if !start && cancelled { method = "cancel" }
+            desktopTextEvent(emitter, desktopCheatsheetHoldCode(), method)
+        })
+    watchCheatsheetMenu(window, emitter)
+    const sheet = DesktopCheatsheet {
+        state = carrier
+        window = window
+        search = search
+        results = results
+        hint = hint
+        application = ""
+        shortcuts = col.NewVec<AppAccel>()
+        holding = false
+        supported = ready
     }
-    const sheet = DesktopCheatsheet { state = carrier window = window search = search
-        results = results hint = hint application = "" shortcuts = col.NewVec<AppAccel>()
-        holding = false supported = ready }
     sheet.SyncHold(settings)
     sheet
+}
+
+fn cheatsheetEdit(entry sit.Entry, keyval u32) void {
+    const value = entry.GetText()
+    if keyval == 65288 {
+        const size = glib.Utf8Strlen(value, -1)
+        if size > 0 { entry.SetText(glib.Utf8Substring(value, 0, size - 1)) }
+        return
+    }
+    const ch = display.KeyvalToUnicode(keyval)
+    if ch == 32 || glib.UnicharIsgraph(ch) {
+        entry.SetText(value + glib.UnicharToUtf8(ch))
+        sit.EditableFrom(entry.Pointer(), false).SetPosition(-1)
+    }
 }

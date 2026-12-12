@@ -1,0 +1,189 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services
+import sit
+import sit.gobject
+import std.format
+
+fn panelSharingRemote(portal bool) services.Remote {
+    if portal {
+        return services.NewRemote(
+            "org.freedesktop.impl.portal.desktop.singularity",
+            "/dev/sinty/portal/RemoteSessions",
+            "dev.sinty.portal.RemoteSessions")
+    }
+    services.NewRemote(sharingName(), sharingPath(), sharingInterface())
+}
+
+fn panelSharingSync(state *void) void {
+    const people = wholeI32(sinty.ObjectNumber(state, "people", 0))
+    const apps = wholeI32(sinty.ObjectNumber(state, "apps", 0))
+    const total = people + apps
+    const button = sit.ButtonFrom(state, false)
+    button.SetVisible(total > 0)
+    const label = sit.LabelFrom(sinty.ObjectPointer(state, "sharing-label"),
+        false)
+    if total > 1 {
+        label.SetText(i18n.Fill1(i18n.Tr("Sharing (%d)"), format.I32(total)))
+        button.SetTooltipText(sharingCount(total,
+                "%d connection can see this screen. Click to stop them.",
+                "%d connections can see this screen. Click to stop them."))
+        return
+    }
+    label.SetText(i18n.Tr("Sharing"))
+    const first = if people > 0 { sinty.ObjectText(state, "first-person") }
+    else { sinty.ObjectText(state, "first-app") }
+    button.SetTooltipText(if total == 0 { "" }
+        else { i18n.Fill1(i18n.Tr("%s can see this screen. Click to stop."),
+            first) })
+}
+
+fn panelSharingPortal(state *void, reply sinty.Variant) void {
+    if !reply.Is("(aa{sv})") return
+    const sessions = reply.At(0)
+    var count = 0
+    var i = 0
+    while i < sessions.Len() {
+        const session = sessions.At(i)
+        i += 1
+        if session.LookupText("handle", "") == "" continue
+        if count == 0 {
+            var name = session.LookupText("name", "")
+            if name == "" { name = session.LookupText("app_id", "") }
+            if name == "" { name = i18n.Tr("An app") }
+            sinty.SetObjectText(state, "first-app", name)
+        }
+        count += 1
+    }
+    sinty.SetObjectNumber(state, "apps", f64.From(count))
+}
+
+fn panelSharingPeople(state *void, reply sinty.Variant) void {
+    if !reply.Is("(a{sv})") return
+    const sessions = match reply.At(0).Lookup("Sessions") {
+        Some(found): found
+        None: { return }
+    }
+    if !sessions.Is("a(ussbbx)") || sessions.Len() == 0 return
+    sinty.SetObjectNumber(state, "people", f64.From(sessions.Len()))
+    sinty.SetObjectText(state, "first-person", sessions.At(0).At(1).Text())
+}
+
+fn panelSharingRefresh(state *void, bus sinty.Bus, portal bool) void {
+    const remote = panelSharingRemote(portal)
+    const method = if portal { "ListSessions" } else { "GetState" }
+    const key = if portal { "portal-request" } else { "sharing-request" }
+    const version = sinty.ObjectNumber(state, key, 0) + 1.0
+    sinty.SetObjectNumber(state, key, version)
+    const hold = gobject.ObjectFrom(sinty.ObjectPointer(state,
+        "sharing-target"), false)
+    bus.CallWith(remote.Name, remote.Path, remote.Interface, method,
+        sinty.VariantTuple0(),
+        if portal { sinty.BusCallNoAutoStart() } else { 0 },
+            if portal { 3000 } else { 5000 },
+        fn(reply Option<sinty.Variant>, problem String) void capture($hold,
+            portal, version, $key) {
+            discard problem
+            const pointer = sinty.ObjectPointer(hold.Pointer(), "button")
+            if isNull(pointer) return
+            if sinty.ObjectNumber(pointer, key, 0) != version return
+            sinty.SetObjectNumber(pointer,
+                if portal { "apps" } else { "people" }, 0)
+            match reply {
+                Some(found): {
+                    if portal { panelSharingPortal(pointer, found) }
+                    else { panelSharingPeople(pointer, found) }
+                }
+                None: {}
+            }
+            panelSharingSync(pointer)
+        })
+}
+
+fn panelSharingWatch(button sit.Button, bus sinty.Bus, portal bool) void {
+    const state = button.Pointer()
+    const remote = panelSharingRemote(portal)
+    const changed = services.WatchSignal(bus, remote, "Changed",
+        fn(args sinty.Variant) void capture(state, bus, portal) {
+        discard args
+        panelSharingRefresh(state, bus, portal)
+    })
+    const watch = bus.WatchName(remote.Name,
+        fn(present bool) void capture(state, bus, portal) {
+        if present { panelSharingRefresh(state, bus, portal) return }
+        const key = if portal { "portal-request" } else { "sharing-request" }
+        sinty.SetObjectNumber(state, key, sinty.ObjectNumber(state, key,
+            0) + 1.0)
+        sinty.SetObjectNumber(state, if portal { "apps" } else { "people" }, 0)
+        panelSharingSync(state)
+    })
+    discard button.ConnectDestroy(fn() void capture(bus, watch, changed) {
+        bus.Unsubscribe(changed)
+        bus.Unsubscribe(watch)
+    })
+    discard button.ConnectClicked(fn() void capture(state, bus, portal) {
+        const key = if portal { "apps" } else { "people" }
+        if sinty.ObjectNumber(state, key, 0) == 0 return
+        const destination = panelSharingRemote(portal)
+        const method = if portal { "StopAll" } else { "StopAllSessions" }
+        const hold = gobject.ObjectFrom(sinty.ObjectPointer(state,
+            "sharing-target"), false)
+        bus.CallWith(destination.Name, destination.Path, destination.Interface,
+            method,
+            sinty.VariantTuple0(),
+                if portal { sinty.BusCallNoAutoStart() } else { 0 },
+                    if portal { 3000 } else { 30000 },
+            fn(reply Option<sinty.Variant>, problem String) void capture($hold,
+                bus, portal) {
+                discard reply
+                const target = sinty.ObjectPointer(hold.Pointer(), "button")
+                if !isNull(target) && problem == "" {
+                    panelSharingRefresh(target, bus, portal)
+                }
+                if problem != "" { warning(problem) }
+            })
+    })
+    panelSharingRefresh(state, bus, portal)
+}
+
+fn panelScreenSharingIndicator() sit.Button {
+    const button = panelIndicatorButton("screen-sharing-indicator")
+    sit.UpdateAccessibleText(button, .Label, i18n.Tr("Stop Screen Sharing"))
+    const row = sit.NewBox(.Horizontal, 6)
+    row.Append(panelStatusDot("sharing-dot"))
+    const icon = sit.NewImageFromIconName("video-display-symbolic")
+    icon.SetPixelSize(14)
+    row.Append(icon)
+    const label = sit.NewLabel(i18n.Tr("Sharing"))
+    row.Append(label)
+    const stop = sit.NewImageFromIconName("media-playback-stop-symbolic")
+    stop.SetPixelSize(12)
+    stop.AddCssClass("stop-icon")
+    row.Append(stop)
+    button.SetChild(row)
+    sinty.SetObjectPointer(button.Pointer(), "sharing-label", label.Pointer())
+    match sinty.SessionBus() {
+        Some(bus): {
+            sinty.SetObjectReference(button.Pointer(), "session-bus",
+                bus.Pointer())
+            gobject.Unref(bus.Pointer())
+            const target = sinty.NewStateObject()
+            sinty.SetObjectPointer(target.Pointer(), "button", button.Pointer())
+            sinty.SetObjectReference(button.Pointer(), "sharing-target",
+                target.Pointer())
+            discard button.ConnectDestroy(fn() void capture($target) {
+                sinty.ForgetObjectData(target.Pointer(), "button")
+            })
+            match sinty.SafeSettings("dev.sinty.sharing") {
+                Some(settings): { discard settings panelSharingWatch(button,
+                    bus, false) }
+                None: {}
+            }
+            panelSharingWatch(button, bus, true)
+        }
+        None: {}
+    }
+    button
+}

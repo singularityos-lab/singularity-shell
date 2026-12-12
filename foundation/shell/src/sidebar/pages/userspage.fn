@@ -2,47 +2,200 @@ package shell
 
 import sinty
 import sinty.i18n
+import sinty.services as services
 import sit
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+import texts
 
-// System Users and Fingerprint enrollment settings page.
-struct UsersPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Dynamic list of local user accounts.
-    UsersBox sit.Box
-    // Fingerprint enrollment status row.
-    FingerprintRow SettingsValueRow
+extern c fn polkitPermission(
+    name *const u8,
+    subject *void,
+    cancel *void,
+    error **void
+) *void as polkit_permission_new_sync
+
+fn usersAdmin(root *void) bool {
+    if !sinty.ObjectHas(root, "user-permission") return false
+    const pointer = sinty.ObjectPointer(root, "user-permission")
+    gobject.GetBoolProperty(pointer, "allowed")
 }
 
-// Constructs the UsersPage wired to add-fingerprint callback.
-fn NewUsersPage(
-    fingerprintStatus String,
-    $onBack fn() void,
-    $onAddFingerprint fn() void
-) UsersPage {
-    const page = NewSettingsPage(i18n.Tr("Users"), $onBack)
+fn userDisplayName(user services.AccountUser) String {
+    if user.RealName != "" return text.Copy(user.RealName)
+    text.Copy(user.UserName)
+}
 
-    const users = sinty.NewPreferencesGroup(i18n.Tr("System Users"))
-    const usersBox = sit.NewBox(.Vertical, 4)
-    users.AddRow(usersBox)
-    page.AddGroup(users)
+fn userList(root *void) sinty.PreferencesGroup {
+    sinty.PreferencesGroupFrom(sinty.ObjectPointer(root, "user-list"))
+}
 
-    const fp = sinty.NewPreferencesGroup(i18n.Tr("Fingerprint"))
-    const fpRow = NewSettingsValueRow(
-        i18n.Tr("Fingerprint Unlock"),
-        "",
-        fingerprintStatus
-    )
-    fp.AddRow(fpRow.Row.Row)
-    fp.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Add Fingerprint"),
-            i18n.Tr("Enroll another finger"),
-            i18n.Tr("Enroll"),
-            $onAddFingerprint
-        ).Row.Row
-    )
-    page.AddGroup(fp)
+fn showUserDetail(root *void, path String) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const held = sit.WidgetFrom(root, false)
+    services.FetchAccountUser(bus, path,
+        fn(reply Option<services.AccountUser>) void capture($held) {
+            match reply {
+                Some(user): {
+                    const state = held.Pointer()
+                    const mine = user.UserName == services.CurrentUserName()
+                    if !mine && !usersAdmin(state) return
+                    const owner = sinty.ObjectPointer(state, "users-owner")
+                    const holder = SettingsViewHandle(owner, false)
+                    const page = buildUserDetail(state, user, mine)
+                    const id = "user-detail-" + format.U64(user.Uid)
+                    holder.OpenSubpage(page, id)
+                }
+                None: {}
+            }
+        })
+}
 
-    UsersPage { Page = page UsersBox = usersBox FingerprintRow = fpRow }
+fn appendAccountRow(root *void, user services.AccountUser) void {
+    const row = sinty.NewActionRow(userDisplayName(user), user.UserName)
+    row.SetIconName("avatar-default-symbolic")
+    row.Row.SetActivatable(true)
+    const mine = user.UserName == services.CurrentUserName()
+    const arrow = sit.NewImageFromIconName("go-next-symbolic")
+    arrow.SetPixelSize(12)
+    arrow.AddCssClass("dim-label")
+    arrow.SetVisible(mine || usersAdmin(root))
+    arrow.SetValign(.Center)
+    row.AddSuffix(arrow)
+    const path = text.Copy(user.Path)
+    row.OnActivated(fn() void capture(root, mine, path) {
+        if mine || usersAdmin(root) { showUserDetail(root, path) }
+    })
+    userList(root).AddRow(row.Row)
+}
+
+fn usersGeneration(root *void) f64 {
+    sinty.ObjectNumber(root, "users-generation", 0.0)
+}
+
+fn fetchUserRow(bus sinty.Bus, root *void, serial f64, path String) void {
+    const held = sit.WidgetFrom(root, false)
+    services.FetchAccountUser(bus, path,
+        fn(reply Option<services.AccountUser>) void capture($held, serial) {
+            if usersGeneration(held.Pointer()) != serial return
+            match reply {
+                Some(user): { appendAccountRow(held.Pointer(), user) }
+                None: {}
+            }
+        })
+}
+
+fn reloadUsers(root *void) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const serial = usersGeneration(root) + 1.0
+    sinty.SetObjectNumber(root, "users-generation", serial)
+    const held = sit.WidgetFrom(root, false)
+    services.ListAccountUsers(bus, fn(paths texts.List) void
+        capture($held, bus, serial) {
+            const state = held.Pointer()
+            if usersGeneration(state) != serial return
+            userList(state).Clear()
+            var index = 0
+            while index < paths.Len() {
+                fetchUserRow(bus, state, serial, paths.At(index))
+                index += 1
+            }
+        })
+}
+
+fn syncUserPermission(root *void) void {
+    const allowed = usersAdmin(root)
+    const button = sit.ButtonFrom(sinty.ObjectPointer(root, "user-lock"), false)
+    const add = sit.ButtonFrom(sinty.ObjectPointer(root, "user-add"), false)
+    button.SetIconName(if allowed { "changes-allow-symbolic" } else {
+        "changes-prevent-symbolic"
+    })
+    button.SetTooltipText(if allowed { i18n.Tr("Lock settings") } else {
+        i18n.Tr("Unlock")
+    })
+    add.SetSensitive(allowed)
+    reloadUsers(root)
+}
+
+fn bindUserPermission(root *void, button sit.Button) void {
+    const permission = sinty.NewDesktopPermission(
+        "org.freedesktop.accounts.user-administration", polkitPermission
+    ) else problem {
+        glib.Warning("", problem)
+        button.SetSensitive(false)
+        reloadUsers(root)
+        return
+    }
+    const instance = permission.Instance()
+    sinty.SetObjectReference(root, "user-permission", instance.Pointer())
+    const id = gobject.ConnectNotice(instance.Pointer(), "notify::allowed",
+        fn() void capture(root) { syncUserPermission(root) })
+    discard button.ConnectDestroy(fn() void capture($instance, id) {
+        gobject.Disconnect(instance.Pointer(), id)
+    })
+    discard button.ConnectClicked(fn() void capture($permission) {
+        permission.Request(!permission.Allowed(),
+            fn(success bool, problem String) void {
+                if !success { glib.Warning("", problem) }
+            })
+    })
+    syncUserPermission(root)
+}
+
+fn watchUserAccounts(root sit.Box) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    const pointer = root.Pointer()
+    const ids = services.WatchAccountUsers(bus,
+        fn(path String, added bool) void capture(pointer) {
+            discard path
+            discard added
+            reloadUsers(pointer)
+        })
+    discard root.ConnectDestroy(fn() void capture(bus, ids) {
+        bus.Unsubscribe(ids[0])
+        bus.Unsubscribe(ids[1])
+    })
+}
+
+// Opens the system user list and its session-scoped administration controls.
+fn NewUsersPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Users"), settingsHome(owner))
+    const root = page.Root.Pointer()
+    sinty.SetObjectPointer(root, "users-owner", owner)
+    const button = sit.NewButtonFromIconName("changes-prevent-symbolic")
+    button.SetTooltipText(i18n.Tr("Unlock"))
+    button.AddCssClass("navigation-button")
+    page.Header.Append(button)
+    sinty.SetObjectPointer(root, "user-lock", button.Pointer())
+    const add = sit.NewButtonFromIconName("list-add-symbolic")
+    add.SetTooltipText(i18n.Tr("Add User"))
+    add.AddCssClass("navigation-button")
+    add.SetSensitive(false)
+    discard add.ConnectClicked(fn() void capture(owner, root) {
+        if !usersAdmin(root) return
+        const destination = SettingsViewHandle(owner, false)
+        destination.OpenSubpage(buildAddUser(root), "user-add")
+    })
+    page.Header.Append(add)
+    sinty.SetObjectPointer(root, "user-add", add.Pointer())
+    const group = sinty.NewPreferencesGroup(i18n.Tr("System Users"))
+    sinty.SetObjectPointer(root, "user-list", group.Root.Pointer())
+    page.AddGroup(group)
+    addUserLoginSettings(page)
+    addUserFingerprints(page)
+    watchUserAccounts(page.Root)
+    bindUserPermission(root, button)
+    page
 }

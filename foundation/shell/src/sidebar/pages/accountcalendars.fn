@@ -1,0 +1,459 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+fn onlineCalendarFile(
+    kind String
+) String { path.Join(calendarDirectory(), kind + ".ini") }
+
+fn onlineCalendarKeys(kind String) glib.KeyFile {
+    const file = glib.NewKeyFile()
+    // A calendar may not have saved preferences yet.
+    discard file.LoadFromFile(onlineCalendarFile(kind), 0)
+    file
+}
+
+fn onlineCalendarRow(
+    state *void,
+    kind String,
+    id String,
+    name String,
+    detail String,
+    visible bool
+) void {
+    const row = netAddSwitch(state, netGroup(state, "calendars"), "", name,
+        detail, visible)
+    const source = text.Copy(kind)
+    const key = text.Copy(id)
+    netOnSwitch(row, fn(active bool) void capture(state, $source, $key) {
+        const file = onlineCalendarKeys(source)
+        file.SetString(key, "visible", if active { "true" } else { "false" })
+        file.SaveToFile(onlineCalendarFile(source)) else error {
+            sharingProblem(state, error.Message)
+            onlineCalendarRows(state)
+            return
+        }
+    })
+    if kind == "accounts" || id == "local-provider" return
+    const web = kind == "subscriptions"
+    const fileName = text.Copy(kind)
+    const target = text.Copy(id)
+    onlineConfirm(row.Action,
+        if web { i18n.Tr("Unsubscribe") } else { i18n.Tr("Remove") },
+        fn() void capture(state, web, $fileName, $target) {
+            const file = onlineCalendarKeys(fileName)
+            discard glib.KeyFileRemoveGroup(file, target)
+            file.SaveToFile(onlineCalendarFile(fileName)) else error {
+                sharingProblem(state, error.Message)
+                return
+            }
+            if web && calendarFeedId(target) {
+                discard glib.Unlink(path.Join(calendarDirectory(),
+                        target + ".ics"))
+            }
+            if !web && target != "local-provider" {
+                const local = localCalendarFile(target)
+                if local != "" { discard glib.Unlink(local) }
+            }
+            onlineCalendarRows(state)
+        })
+}
+
+fn onlineCalendarRefresh(state *void) void {
+    if sinty.ObjectHas(state, "calendar-refresh") return
+    const timer = glib.TimeoutAddFull(0, 120, fn() bool capture(state) {
+        sinty.ForgetObjectData(state, "calendar-refresh")
+        onlineCalendarRows(state)
+        false
+    })
+    sinty.SetObjectNumber(state, "calendar-refresh", f64.From(timer))
+}
+
+fn onlineAccountCalendars(
+    state *void,
+    account sinty.Variant,
+    settings glib.KeyFile
+) void {
+    if !onlineContains(account, "enabled",
+        "calendar") || !onlineContains(account, "capabilities", "calendar") {
+        return
+    }
+    const key = onlineField(account, "id")
+    const directory = services.AccountCalendarDirectory(key)
+    if directory == "" return
+    const watch = "calendar-index-" + key
+    if isNull(sinty.ObjectPointer(state, watch)) {
+        discard sinty.WatchPathOn(state, watch, directory, true,
+            fn(name String, other String,
+                event sinty.FileEvent) void capture(state) {
+                discard event
+                if text.EndsWith(name, ".json") || text.EndsWith(other,
+                    ".json") {
+                    onlineCalendarRefresh(state)
+                }
+            })
+    }
+    const calendars = services.AccountCalendars(key)
+    const label = onlineNameOf(account)
+    const app = desktopApplicationPointer()
+    var index = 0
+    while index < calendars.Len() {
+        const remote = col.At(calendars, index)
+        index += 1
+        const id = remote.ProviderId()
+        const status = services.CalendarStatus(remote)
+        const failed = !isNull(app) && sinty.ObjectHas(app,
+            "calendar-save-error-" + id)
+        var detail = text.Copy(label)
+        if failed || status.LastError != "" {
+            detail = i18n.Fill1(i18n.Tr("%s, not synced"), label)
+        }
+        if status.Offline { detail = i18n.Fill1(i18n.Tr("%s, offline"), label) }
+        onlineCalendarRow(state, "accounts", id, remote.Name, detail,
+            calendarKey(settings, id, "visible", "true") != "false")
+    }
+}
+
+fn onlineCalendarRows(state *void) void {
+    const group = netGroup(state, "calendars")
+    group.Clear()
+    const directory = calendarDirectory()
+    const metadata = onlineCalendarKeys("calendars")
+    const names = system.DirectoryNames(directory).Sorted()
+    var i = 0
+    var local = false
+    while i < names.Len() {
+        const name = names.At(i)
+        i += 1
+        const id = calendarFileId(name)
+        if id == "" continue
+        if id == "local-provider" { local = true }
+        const title = if id == "local-provider" {
+            i18n.Tr("Personal")
+        } else {
+            texts.Slice(name, 0, text.ByteLen(name) - 5)
+        }
+        onlineCalendarRow(state, "calendars", id, calendarKey(metadata, id,
+                "name", title),
+            i18n.Tr("On this computer"), calendarKey(metadata, id, "visible",
+                "true") != "false")
+    }
+    if !local {
+        onlineCalendarRow(state, "calendars", "local-provider",
+            calendarKey(metadata, "local-provider", "name",
+                i18n.Tr("Personal")),
+            i18n.Tr("On this computer"), calendarKey(metadata, "local-provider",
+                "visible", "true") != "false")
+    }
+    const subscriptions = calendarFeedKeyfile(directory)
+    var groups = subscriptions.GetGroups()
+    while !groups.IsEmpty() {
+        const id = match groups.PopFront() { Some(
+                found): found None: { break } }
+        if !calendarFeedId(id) continue
+        const host = onlineHost(calendarKey(subscriptions, id, "url", ""))
+        onlineCalendarRow(state, "subscriptions", id, calendarKey(subscriptions,
+                id, "name", host),
+            i18n.Fill1(i18n.Tr("Subscribed from %s"), host),
+            calendarKey(subscriptions, id, "visible", "true") != "false")
+    }
+    const accounts = match sinty.ObjectVariant(state,
+        "online-list") { Some(found): found None: { return } }
+    const settings = onlineCalendarKeys("accounts")
+    i = 0
+    while i < accounts.Len() {
+        onlineAccountCalendars(state, accounts.At(i), settings)
+        i += 1
+    }
+}
+
+fn onlineCalendarPeople(&fields json.Object, &source CalendarIcsEvent) void {
+    if source.organizer != "" {
+        setCalendarField(&fields, "organizer",
+            .Text(text.Copy(source.organizer)))
+        setCalendarField(&fields, "organizer_name",
+            .Text(text.Copy(source.organizerName)))
+    }
+    if source.guests.IsEmpty() return
+    var people = json.NewArray()
+    var at = 0
+    while at < source.guests.Len() {
+        const guest = source.guests.Take(at)
+        at += 1
+        var person = json.NewObject()
+        setCalendarField(&person, "email", .Text(text.Copy(guest.email)))
+        setCalendarField(&person, "name", .Text(text.Copy(guest.name)))
+        setCalendarField(&person, "role", .Text(text.Copy(guest.role)))
+        setCalendarField(&person, "status", .Text(text.Copy(guest.status)))
+        people.Add(.Object($person))
+    }
+    setCalendarField(&fields, "attendees", .Array($people))
+}
+
+fn onlineCalendarEntries(id String, data String) own json.Array {
+    var items = calendarIcsItems(data)
+    var order = texts.NewList()
+    var stored = col.NewMap<json.Value>()
+    var i = 0
+    while i < items.Len() {
+        var source = items.Take(i)
+        i += 1
+        const event = match source.Source(id, "#3584e4") {
+            Some(itemValue): $itemValue
+            None: { continue }
+        }
+        var fields = json.NewObject()
+        setCalendarField(&fields, "title", .Text(text.Copy(event.item.Title)))
+        setCalendarField(&fields, "description",
+            .Text(text.Copy(event.item.Description)))
+        setCalendarField(&fields, "all_day", .Bool(event.item.AllDay))
+        setCalendarField(&fields, "start_time", .Text(glib.FormatLocalTime(
+            glib.LocalTimeAt(event.start), "%Y-%m-%dT%H:%M:%S%:z")))
+        onlineCalendarPeople(&fields, &source)
+        setCalendarField(&fields, "id", .Text(text.Copy(event.item.Id)))
+        setCalendarField(&fields, "calendar_id", .Text(text.Copy(id)))
+        setCalendarField(&fields, "color", .Text(text.Copy(event.item.Color)))
+        setCalendarField(&fields, "location", .Text(text.Copy(event.location)))
+        setCalendarField(&fields, "recurrence",
+            .Text(text.Copy(event.recurrence)))
+        setCalendarField(&fields, "end_time", .Text(glib.FormatLocalTime(
+                    glib.LocalTimeAt(event.start + event.duration),
+                    "%Y-%m-%dT%H:%M:%S%:z")))
+        var alarms = json.NewArray()
+        var at = 0
+        while at < event.alarms.Len() {
+            const value = json.Parse(event.alarms.At(at))
+            match value { Ok(found): { alarms.Add($found) } Err(
+                    problem): { discard problem } }
+            at += 1
+        }
+        setCalendarField(&fields, "alarms", .Array($alarms))
+        var skips = json.NewArray()
+        at = 0
+        while at < event.skips.Len() {
+            const date = event.skips.At(at)
+            match calendarIcsMoment(date + "00", "") {
+                Some(when): { skips.Add(.Text(glib.FormatLocalTime(when,
+                                "%Y-%m-%dT%H:%M:%S%:z"))) }
+                None: {}
+            }
+            at += 1
+        }
+        setCalendarField(&fields, "exdates", .Array($skips))
+        if !stored.Has(event.item.Id) { order.Append(text.Copy(event.item.Id)) }
+        stored.Set(event.item.Id, .Object($fields))
+    }
+    var entries = json.NewArray()
+    i = 0
+    while i < order.Len() {
+        const key = order.At(i)
+        i += 1
+        const slot = stored.IndexOf(key)
+        if slot >= 0 { entries.Add(stored.TakeAt(slot)) }
+    }
+    entries
+}
+
+fn onlineImport(state *void, file gio.File) void {
+    var name = file.GetBasename()
+    if text.EndsWith(name, ".ics") {
+        name = texts.Slice(name, 0, text.ByteLen(name) - 4)
+    }
+    const id = "local-" + name
+    if name == "" || name == "." || name == ".." ||
+        name != glib.PathGetBasename(name) ||
+        text.Contains(name, "[") || text.Contains(name,
+        "]") || text.Contains(name, "\n") || text.Contains(name, "\r") {
+        sharingProblem(state, i18n.Tr("Failed to import calendar"))
+        return
+    }
+    const target = path.Join(calendarDirectory(), name + ".json")
+    if name == "local" || id == "local-provider" || glib.FileTest(target,
+        glib.FileTestExists()) {
+        sharingProblem(state, i18n.Fill1(i18n.Tr("Calendar %s already exists"),
+                name))
+        return
+    }
+    const data = fs.ReadTextSync(file.GetPath(),
+        8388608) else { sharingProblem(state,
+            i18n.Tr("Failed to import calendar")) return }
+    if !text.Contains(data, "BEGIN:VCALENDAR") {
+        sharingProblem(state, i18n.Tr("Failed to import calendar")) return
+    }
+    const entries = onlineCalendarEntries(id, data)
+    const output = json.Stringify(.Array($entries)) else { sharingProblem(state,
+            i18n.Tr("Failed to import calendar")) return }
+    fs.WriteTextAtomic(target, output, 8388608) else { sharingProblem(state,
+            i18n.Tr("Failed to import calendar")) return }
+    sharingProblem(state, "")
+    onlineCalendarRows(state)
+}
+
+fn onlinePickCalendar(state *void) void {
+    const hold = sit.WidgetFrom(state, false)
+    const parent = match hold.GetRoot() {
+        Some(found): sit.WindowFrom(found.Pointer(), false)
+        None: { return }
+    }
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(i18n.Tr("Calendar Files"))
+    dialog.SetModal(true)
+    const filter = sit.NewFileFilter()
+    filter.AddPattern("*.ics")
+    dialog.SetDefaultFilter(filter)
+    dialog.Open(parent, gio.NewCancellable(), fn(source gobject.Object,
+            result gio.AsyncResult) void capture($hold) {
+            const chooser = sit.FileDialogFrom(source.Pointer(), false)
+            const file = chooser.OpenFinish(result) else { return }
+            onlineImport(hold.Pointer(), file)
+        })
+}
+
+fn onlineCalendarWatch(page SettingsPage) void {
+    const state = page.Root.Pointer()
+    const app = desktopApplicationPointer()
+    if !isNull(app) {
+        const handler = sinty.ConnectObjectEvent(app,
+            "calendar-save-status-changed",
+            fn() void capture(state) { onlineCalendarRefresh(state) })
+        discard page.Root.ConnectDestroy(fn() void capture(app, handler) {
+            sinty.DisconnectObjectEvent(app, "calendar-save-status-changed",
+                handler)
+        })
+    }
+    discard page.Root.ConnectDestroy(fn() void capture(state) { panelStopTimer(
+            state, "calendar-refresh") })
+    discard sinty.WatchPathOn(state, "account-calendar-files",
+        calendarDirectory(), true,
+        fn(name String, other String,
+            event sinty.FileEvent) void capture(state) {
+            discard event
+            if calendarFileId(name) != "" || calendarFileId(other) != "" ||
+                text.EndsWith(name, ".ini") || text.EndsWith(other, ".ini") {
+                onlineCalendarRows(state)
+            }
+        })
+    const changed = services.ConnectCalendarStatus(fn() void capture(
+            state) { onlineCalendarRefresh(state) })
+    discard page.Root.ConnectDestroy(fn() void capture(changed) {
+        services.DisconnectCalendarStatus(changed)
+    })
+}
+
+fn onlineCalendars(page SettingsPage) void {
+    const state = page.Root.Pointer()
+    discard glib.MkdirWithParents(calendarDirectory(), 448)
+    discard onlineGroup(page, "calendars", i18n.Tr("Calendars"),
+        i18n.Tr("Calendars shown in the panel."))
+    const local = onlineGroup(page, "files", i18n.Tr("Calendar Files"),
+        i18n.Tr("Imports an .ics file as a local calendar."))
+    const row = netAddRow(state, local, "",
+        i18n.Tr("Add Calendar from File..."), i18n.Tr("Local calendar"),
+        "x-office-calendar-symbolic")
+    const button = sit.NewButtonWithLabel(i18n.Tr("Add"))
+    button.SetValign(.Center)
+    button.AddCssClass("flat")
+    discard button.ConnectClicked(fn() void capture(state) { onlinePickCalendar(
+            state) })
+    row.AddSuffix(button)
+    sharingError(page)
+    onlineCalendarWatch(page)
+    onlineCalendarRows(state)
+}
+
+fn onlineCalendarError(state *void, id String, problem String) void {
+    onlineEnabled(state, true)
+    sharingProblem(state,
+        i18n.Fill1(if id == "" { i18n.Tr("The calendar link failed: %s") }
+            else { i18n.Tr("Mail added. The calendar link failed: %s") },
+            problem))
+}
+
+fn onlineSubscribe(state *void, id String) void {
+    var url = onlineValue(state, "link")
+    if text.StartsWith(url, "webcals://") {
+        url = "https://" + texts.Slice(url, 10, text.ByteLen(url))
+    }
+    if text.StartsWith(url, "webcal://") {
+        url = "https://" + texts.Slice(url, 9, text.ByteLen(url))
+    }
+    if !text.StartsWith(url, "https://") && !text.StartsWith(url, "http://") {
+        onlineCalendarError(state, id,
+            i18n.Tr("The address must start with https:// or webcal://"))
+        return
+    }
+    const key = "web-" + texts.Slice(calendarCollectionKey(url), 0, 12)
+    if calendarFeedKeyfile(calendarDirectory()).HasGroup(key) {
+        onlineCalendarError(state, id,
+            i18n.Tr("You are already subscribed to this calendar"))
+        return
+    }
+    const curl = glib.FindProgramInPath("curl")
+    if curl == "" {
+        onlineCalendarError(state, id,
+            i18n.Tr("Failed to import calendar")) return
+    }
+    var words = collections.NewList<String>()
+    for value in [text.Copy(url), "--", "--header", "Accept: text/calendar",
+        "--max-filesize", "8388608", "--max-time", "25", "--proto-redir",
+        "=https,http",
+        "--proto", "=https,http", "--location", "--fail", "--silent",
+        "--disable", text.Copy(curl)] {
+        words.PushFront(text.Copy(value))
+    }
+    const hold = gobject.Ref(state)
+    const account = text.Copy(id)
+    onlineEnabled(state, false)
+    captureDesktopText($words, 27000, 8388608,
+        fn(data String) void capture(hold, $account, $url, $key) {
+            onlineSaveSubscription(hold, account, url, key, data)
+            gobject.Unref(hold)
+        })
+}
+
+fn onlineSaveSubscription(
+    state *void,
+    account String,
+    url String,
+    key String,
+    data String
+) void {
+    if !text.Contains(data, "BEGIN:VCALENDAR") || !text.Contains(data,
+        "END:VCALENDAR") {
+        onlineCalendarError(state, account,
+            i18n.Tr("This address does not point to a calendar"))
+        return
+    }
+    const directory = calendarDirectory()
+    discard glib.MkdirWithParents(directory, 448)
+    const file = calendarFeedKeyfile(directory)
+    file.SetString(key, "url", url)
+    file.SetString(key, "name", i18n.Tr("Proton Calendar"))
+    file.SetString(key, "color", "#3584e4")
+    file.SetString(key, "visible", "true")
+    fs.WriteTextAtomic(path.Join(directory, key + ".ics"), data, 8388608) else {
+        onlineCalendarError(state, account,
+            i18n.Tr("Failed to import calendar"))
+        return
+    }
+    file.SaveToFile(onlineCalendarFile("subscriptions")) else error {
+        onlineCalendarError(state, account, error.Message)
+        return
+    }
+    onlineEnabled(state, true)
+    onlineFinish(state, account)
+}

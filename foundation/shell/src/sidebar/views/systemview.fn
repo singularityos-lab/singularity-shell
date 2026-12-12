@@ -1,41 +1,12 @@
 package shell
 
 import sinty
-import sinty.collections as col
 import sinty.i18n
 import sinty.services
 import sit
+import sit.gobject
 import sit.pango as pango
 import std.format as format
-import std.text
-
-// Quick-setting tile descriptor displayed in SystemView's 2-column grid.
-struct QuickTileEntry implements col.Cloner<QuickTileEntry> {
-    // Stable tile identifier (e.g. "wifi", "bluetooth", "night-light").
-    Id String
-    // Tile title label.
-    Title String
-    // Optional tile subtitle label.
-    Subtitle String
-    // Icon name representing the setting.
-    IconName String
-    // True when the setting is currently active/on.
-    Active bool
-    // True when hardware/service backing this tile is available.
-    Available bool
-
-    // Returns a deep copy of this QuickTileEntry.
-    fn Clone(self) QuickTileEntry {
-        QuickTileEntry {
-            Id = text.Copy(self.Id)
-            Title = text.Copy(self.Title)
-            Subtitle = text.Copy(self.Subtitle)
-            IconName = text.Copy(self.IconName)
-            Active = self.Active
-            Available = self.Available
-        }
-    }
-}
 
 // Control center SystemView hosting header, quick settings grid and sliders.
 struct SystemView {
@@ -59,9 +30,6 @@ struct SystemView {
     VolumeScale sit.Scale
     // Display brightness slider scale widget.
     BrightnessScale sit.Scale
-    // True while editing quick-setting tile arrangement.
-    EditingTiles bool
-
     // Updates header battery indicator visibility, icon, percentage and status.
     fn SyncBattery(
         self,
@@ -77,66 +45,52 @@ struct SystemView {
         self.BatteryStatusLabel.SetText(statusText)
     }
 
-    // Toggles quick-settings tile edit mode.
-    fn SetEditingTiles(&self, editing bool) void {
-        self.EditingTiles = editing
-        if editing {
-            self.EditButton.AddCssClass("active")
-        } else {
-            self.EditButton.RemoveCssClass("active")
-        }
-    }
-
-    // Rebuilds the 2-column quick settings tile grid from entries.
-    fn RebuildTiles(
-        self,
-        entries col.Vec<QuickTileEntry>,
-        onToggle fn(String, sit.ToggleButton) void
-    ) void {
-        clearFlowBox(self.TileGrid)
-        var i = 0
-        while i < entries.Len() {
-            const entry = col.At(entries, i)
-            if entry.Available {
-                const tile = buildQuickTileButton(entry, onToggle)
-                self.TileGrid.Append(tile)
-            }
-            i += 1
-        }
-    }
 }
 
-fn buildQuickTileButton(
-    entry QuickTileEntry,
-    onToggle fn(String, sit.ToggleButton) void
-) sit.ToggleButton {
-    const inner = sit.NewBox(.Horizontal, 8)
-    const icon = sit.NewImageFromIconName(entry.IconName)
-    icon.SetPixelSize(18)
-    inner.Append(icon)
-
-    const textCol = sit.NewBox(.Vertical, 0)
-    textCol.SetHexpand(true)
-    const title = sit.NewLabel(entry.Title)
-    title.SetXalign(0.0)
-    title.AddCssClass("tile-title")
-    title.SetEllipsize(pango.EllipsizeMode.End)
-    textCol.Append(title)
-    if entry.Subtitle != "" {
-        const sub = sit.NewLabel(entry.Subtitle)
-        sub.SetXalign(0.0)
-        sub.AddCssClass("tile-subtitle")
-        sub.SetEllipsize(pango.EllipsizeMode.End)
-        textCol.Append(sub)
+fn setSystemEditing(root *void, editing bool) void {
+    const button = sit.ButtonFrom(sinty.ObjectPointer(root, "qs-edit"), false)
+    if editing {
+        sinty.SetObjectText(root, "quick-settings-editing", "1")
+        button.SetIconName("object-select-symbolic")
+        button.SetTooltipText(i18n.Tr("Done"))
+    } else {
+        sinty.ForgetObjectData(root, "quick-settings-editing")
+        button.SetIconName("document-edit-symbolic")
+        button.SetTooltipText(i18n.Tr("Edit quick settings"))
     }
-    inner.Append(textCol)
+    const content = sit.BoxFrom(sinty.ObjectPointer(root, "qs-content"), false)
+    var child = content.GetFirstChild()
+    while true {
+        match child {
+            Some(current): {
+                child = current.GetNextSibling()
+                const pointer = current.Pointer()
+                if pointer == sinty.ObjectPointer(root, "qs-active-grid") ||
+                    pointer == sinty.ObjectPointer(root, "qs-inactive-grid") ||
+                    pointer == sinty.ObjectPointer(root,
+                        "qs-preferences") { continue }
+                setSystemChildEditing(current, editing)
+            }
+            None: { break }
+        }
+    }
+    syncSystemShade(root)
+    syncSystemBackgroundApps(root)
+    syncSystemMediaVisibility(root)
+    rebuildSystemTileGrid(root)
+}
 
-    const btn = sit.NewToggleButton()
-    btn.AddCssClass("quick-setting-tile")
-    btn.SetActive(entry.Active)
-    btn.SetChild(inner)
-    onToggle(entry.Id, sit.ToggleButtonFrom(btn.Pointer(), false))
-    btn
+fn setSystemChildEditing(child sit.Widget, editing bool) void {
+    const key = "quick-settings-was-visible"
+    if editing {
+        if child.GetVisible() { sinty.SetObjectText(child.Pointer(), key, "1") }
+        child.SetVisible(false)
+    } else {
+        if sinty.ObjectHas(child.Pointer(), key) {
+            child.SetVisible(true)
+            sinty.ForgetObjectData(child.Pointer(), key)
+        }
+    }
 }
 
 fn newSystemHeaderButton(
@@ -227,10 +181,48 @@ fn systemBatteryStatus(state services.PowerState) String {
     i18n.Fill1(i18n.Tr("%dm left"), minutes)
 }
 
+fn systemViewBus(root *void, session bool) Option<sinty.Bus> {
+    const key = if session { "qs-session-bus" } else { "qs-system-bus" }
+    const pointer = sinty.ObjectPointer(root, key)
+    if !isNull(pointer) return .Some(sinty.BorrowBus(pointer))
+    const result = if session { sinty.SessionBus() } else { sinty.SystemBus() }
+    match result {
+        Some(bus): {
+            sinty.SetObjectReference(root, key, bus.Pointer())
+            gobject.Unref(bus.Pointer())
+            return .Some(bus)
+        }
+        None: { return .None }
+    }
+}
+
+fn watchSystemService(
+    widget sit.IsWidget,
+    bus sinty.Bus,
+    name String,
+    $changed fn() void
+) void {
+    sinty.SetObjectReference(widget.Pointer(), "qs-service-bus", bus.Pointer())
+    const id = bus.WatchName(name, fn(present bool) void capture($changed) {
+        discard present
+        changed()
+    })
+    discard sit.WidgetFrom(widget.Pointer(), false).ConnectDestroy(
+        fn() void capture(bus, id) { if id != 0 { bus.Unsubscribe(id) } }
+    )
+}
+
 fn refreshSystemBattery(bus sinty.Bus, box sit.Box) void {
     const live = sit.BoxFrom(box.Pointer(), false)
+    const request = sinty.ObjectNumber(box.Pointer(), "power-request",
+        0.0) + 1.0
+    sinty.SetObjectNumber(box.Pointer(), "power-request", request)
     services.ReadPowerState(bus, fn(state services.PowerState) void
-        capture($live) {
+        capture($live, request) {
+            if sinty.ObjectNumber(live.Pointer(), "power-request",
+                0.0) != request {
+                return
+            }
             live.SetVisible(state.IsPresent)
             if !state.IsPresent return
             const owner = live.Pointer()
@@ -252,7 +244,7 @@ fn watchSystemBattery(
     status sit.Label
 ) void {
     box.SetVisible(false)
-    const bus = match sinty.SystemBus() {
+    const bus = match systemViewBus(box.Pointer(), false) {
         Some(found): found
         None: { return }
     }
@@ -265,7 +257,12 @@ fn watchSystemBattery(
             refreshSystemBattery(bus, sit.BoxFrom(owner, false))
         }
     )
-    discard box.ConnectDestroy(fn() void capture(bus, watch) {
+    watchSystemService(box, bus, "org.freedesktop.UPower",
+        fn() void capture(bus, owner) {
+        refreshSystemBattery(bus, sit.BoxFrom(owner, false))
+    })
+    discard box.ConnectDestroy(fn() void capture(bus, watch, owner) {
+        sinty.ForgetObjectData(owner, "power-request")
         if watch != 0 { bus.Unsubscribe(watch) }
     })
     refreshSystemBattery(bus, box)
@@ -281,24 +278,26 @@ fn watchSystemViewLevels() void {
     const app = desktopApplicationPointer()
     if isNull(app) || sinty.ObjectHas(app, "system-level-watch") return
     sinty.SetObjectText(app, "system-level-watch", "1")
+    const streams = NewShellMediaStreamControl(services.AudioManagerDefault())
+    streams.OnStreamsChanged(fn() void {
+        const root = activeSystemView()
+        if !isNull(root) { syncSystemMediaMute(root) }
+    })
     services.AudioManagerDefault().OnStateChanged(fn() void {
         const root = activeSystemView()
         if isNull(root) return
         refreshSystemVolume(root)
         refreshSystemOutput(root, false)
-        syncSystemAudioTile(root)
     })
     services.AudioManagerDefault().OnDevicesChanged(fn() void {
         const root = activeSystemView()
         if isNull(root) return
         refreshSystemOutput(root, true)
-        syncSystemAudioTile(root)
     })
     services.EqualizerManagerDefault().OnChanged(fn() void {
         const root = activeSystemView()
         if isNull(root) return
         refreshSystemOutput(root, true)
-        syncSystemAudioTile(root)
     })
     services.BrightnessManagerDefault().OnChanged(fn() void {
         const root = activeSystemView()
@@ -460,7 +459,7 @@ fn NewSystemView(
     header.Append(power)
     root.Append(header)
 
-    const content = sit.NewBox(.Vertical, 10)
+    const content = sit.NewBox(.Vertical, 0)
     content.SetMarginBottom(6)
     content.SetMarginStart(6)
     content.SetMarginEnd(6)
@@ -471,9 +470,12 @@ fn NewSystemView(
             openQuickPage(sinty.ObjectText(owner, "qs-page-target"))
         }
     )
+    sinty.SetObjectPointer(owner, "qs-content", content.Pointer())
+    sinty.SetObjectPointer(owner, "qs-edit", editBtn.Pointer())
     const grid = newSystemTileEditor(owner, content)
     registerSystemSettingTiles(owner)
     registerSystemServiceTiles(owner, $showFocusDetail)
+    installSystemPlugins(owner)
     rebuildSystemTileGrid(owner)
     const sliders = sinty.NewPreferencesGroup("")
     const volScale = newSystemVolume(owner, sliders)
@@ -483,33 +485,16 @@ fn NewSystemView(
     addSystemAudioOutput(owner, sliders)
     const briScale = newSystemBrightness(owner, sliders)
     addSystemKeyboardLight(owner, sliders)
+    sliders.Root.SetMarginBottom(0)
     content.Append(sliders.Root)
     addSystemBackgroundApps(owner, content)
+    addSystemMedia(owner, content)
     addSystemShade(owner, content, $onClearNotifications)
     root.Append(content)
-    const editButton = editBtn.Pointer()
-    const controls = sliders.Root.Pointer()
-    discard editBtn.ConnectClicked(
-        fn() void capture(owner, editButton, controls) {
-            const editing = !sinty.ObjectHas(owner, "quick-settings-editing")
-            const button = sit.ButtonFrom(editButton, false)
-            if editing {
-                sinty.SetObjectText(owner, "quick-settings-editing", "1")
-                button.SetIconName("object-select-symbolic")
-                button.SetTooltipText(i18n.Tr("Done"))
-                button.AddCssClass("active")
-            } else {
-                sinty.ForgetObjectData(owner, "quick-settings-editing")
-                button.SetIconName("document-edit-symbolic")
-                button.SetTooltipText(i18n.Tr("Edit quick settings"))
-                button.RemoveCssClass("active")
-            }
-            sit.WidgetFrom(controls, false).SetVisible(!editing)
-            syncSystemShade(owner)
-            syncSystemBackgroundApps(owner)
-            rebuildSystemTileGrid(owner)
-        }
-    )
+    discard editBtn.ConnectClicked(fn() void capture(owner) {
+        setSystemEditing(owner, !sinty.ObjectHas(owner,
+            "quick-settings-editing"))
+    })
 
     SystemView {
         Root = root
@@ -522,6 +507,5 @@ fn NewSystemView(
         TileGrid = grid
         VolumeScale = volScale
         BrightnessScale = briScale
-        EditingTiles = false
     }
 }

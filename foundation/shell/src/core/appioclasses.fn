@@ -6,7 +6,6 @@ import sit.gio as gio
 import sit.glib
 import std.format
 
-export c var appIoOwner usize as shell_app_io_owner = 0
 
 fn desktopAppIoCode() u64 { 139 }
 fn schedulerName() String { "dev.sinty.Scheduler" }
@@ -15,21 +14,25 @@ fn schedulerInterface() String { "dev.sinty.Scheduler1" }
 
 fn markDesktopAppLaunching(app String) void {
     if app == "" return
-    // SAFETY: the desktop thread clears the owner before releasing it.
-    unsafe {
-        if appIoOwner == 0 return
-        const owner = pointerFromAddress<*void>(appIoOwner)
-        const until = glib.GetMonotonicTime() + 8000000
-        sinty.SetObjectText(owner, "launch-" + appScopeName(app), format.I64(until))
-        sinty.EmitObjectEvent(owner, "app-io-update")
-    }
+    const owner = sinty.ObjectPointer(sinty.MainState(), "app-io-owner")
+    if isNull(owner) return
+    const until = glib.GetMonotonicTime() + 8000000
+    sinty.SetObjectText(owner, "launch-" + appScopeName(app), format.I64(until))
+    sinty.EmitObjectEvent(owner, "app-io-update")
 }
 
+// Tracks I/O priority changes for application scopes.
 struct AppIoClasses {
     state gio.Cancellable
     timer u32
 
-    fn Update(self, pause AppPause, focused String, lifecycle AppLifecycle) void {
+    // Applies the current I/O policy to running applications.
+    fn Update(
+        self,
+        pause AppPause,
+        focused String,
+        lifecycle AppLifecycle
+    ) void {
         const state = gio.CancellableFrom(self.state.Pointer(), false)
         const owner = state.Pointer()
         if !sinty.ObjectHas(owner, "scheduler-enabled") return
@@ -39,7 +42,7 @@ struct AppIoClasses {
             None: { return }
         }
         var wanted = sinty.NewVariantBuilder("a{ss}")
-        wanted.AddEntry(pause.session, sinty.VariantText("interactive"))
+        wanted.Add(stringPair(pause.session, "interactive"))
         const scopes = pause.ScopeNames().Sorted()
         const focus = appScopeName(focused)
         const now = glib.GetMonotonicTime()
@@ -51,13 +54,15 @@ struct AppIoClasses {
             var tier = "normal"
             const launch = "launch-" + name
             const until = signedOfWide(sinty.ObjectText(owner, launch))
-            if until != 0 && until <= now { sinty.ForgetObjectData(owner, launch) }
+            if until != 0 && until <= now {
+                sinty.ForgetObjectData(owner, launch)
+            }
             if name == focus || until > now { tier = "interactive" }
             match col.Get(lifecycle.entries, name) {
                 Some(entry): { if entry.tier == "idle" { tier = "background" } }
                 None: {}
             }
-            wanted.AddEntry(pause.slice + "/" + name, sinty.VariantText(tier))
+            wanted.Add(stringPair(pause.slice + "/" + name, tier))
         }
         const payload = wanted.End()
         const snapshot = payload.Print()
@@ -81,18 +86,20 @@ struct AppIoClasses {
             })
     }
 
+    // Releases application priority tracking.
     fn Stop(self) void {
-        // SAFETY: the owner is only accessed by the main loop.
-        unsafe { appIoOwner = 0 }
+        sinty.ForgetObjectData(sinty.MainState(), "app-io-owner")
         if self.timer != 0 { discard glib.SourceRemove(self.timer) }
     }
 }
 
 fn refreshAppIoScheduler(state gio.Cancellable, bus sinty.Bus) void {
     const held = gio.CancellableFrom(state.Pointer(), false)
-    bus.Call(schedulerName(), schedulerPath(), "org.freedesktop.DBus.Properties",
+    bus.Call(schedulerName(), schedulerPath(),
+        "org.freedesktop.DBus.Properties",
         "GetAll", sinty.VariantTuple1(sinty.VariantText(schedulerInterface())),
-        3000, fn(reply Option<sinty.Variant>, problem String) void capture($held) {
+        3000, fn(reply Option<sinty.Variant>,
+            problem String) void capture($held) {
             discard problem
             const owner = held.Pointer()
             var enabled = false
@@ -116,6 +123,7 @@ fn refreshAppIoScheduler(state gio.Cancellable, bus sinty.Bus) void {
         })
 }
 
+// Starts tracking application I/O classes.
 fn StartAppIoClasses(pause AppPause, emitter sinty.Emitter) AppIoClasses {
     const state = gio.NewCancellable()
     var classes = AppIoClasses {
@@ -129,8 +137,7 @@ fn StartAppIoClasses(pause AppPause, emitter sinty.Emitter) AppIoClasses {
     }
     sinty.OnObjectEvent(state.Pointer(), "app-io-update",
         emitter.Handler(desktopAppIoCode()))
-    // SAFETY: runDesktop keeps this carrier alive until AppIoClasses.Stop.
-    unsafe { appIoOwner = pointerAddress(state.Pointer()) }
+    sinty.SetObjectReference(sinty.MainState(), "app-io-owner", state.Pointer())
     refreshAppIoScheduler(state, bus)
     classes.timer = glib.TimeoutAddSecondsFull(0, 3,
         fn() bool capture(state, bus) {

@@ -4,7 +4,7 @@ import sinty
 import sinty.collections as col
 import sinty.i18n
 import sit
-import sit.glib as glib
+import sit.glib
 import sit.pango as pango
 import std.format as format
 import std.text
@@ -151,14 +151,13 @@ fn FormatNotificationTime(timestamp i64, nowMicros i64) String {
     if diff < 60 return i18n.Tr("Just now")
     if diff < 3600 {
         const mins = diff / 60
-        return format.I64(mins) + "m"
+        return i18n.Fill1(i18n.Tr("%dm ago"), format.I64(mins))
     }
     if diff < 86400 {
         const hours = diff / 3600
-        return format.I64(hours) + "h"
+        return i18n.Fill1(i18n.Tr("%dh ago"), format.I64(hours))
     }
-    const days = diff / 86400
-    format.I64(days) + "d"
+    glib.FormatLocalTime(glib.LocalTimeAt(timestamp / 1000000), "%x")
 }
 
 // Single floating notification banner widget.
@@ -183,56 +182,6 @@ struct NotificationBubble {
     ReplyEntry sit.Entry
     // Send button for inline replies.
     ReplySend sit.Button
-    // Active auto-expiry GLib timeout source ID.
-    TimeoutId u32
-    // Whether expiry was paused while swiping.
-    ExpiryPaused bool
-
-    // Returns true when the inline reply drawer is currently open.
-    fn IsReplying(self) bool {
-        if !self.HasReply return false
-        self.ReplyRevealer.GetRevealChild()
-    }
-
-    // Cancels any pending auto-expiry timeout.
-    fn CancelTimeout(&self) void {
-        if self.TimeoutId != 0 {
-            discard glib.SourceRemove(self.TimeoutId)
-            self.TimeoutId = 0
-        }
-    }
-
-    // Pauses the auto-expiry timer during a swipe interaction.
-    fn PauseExpiry(&self) void {
-        if self.TimeoutId == 0 return
-        discard glib.SourceRemove(self.TimeoutId)
-        self.TimeoutId = 0
-        self.ExpiryPaused = true
-    }
-
-    // Resumes expiry with a 3-second grace window after a cancelled swipe.
-    fn ResumeExpiry(&self, $onExpired fn() void) void {
-        if !self.ExpiryPaused return
-        self.ExpiryPaused = false
-        self.TimeoutId = glib.TimeoutAddFull(
-            0,
-            3000,
-            fn() bool capture($onExpired) {
-                onExpired()
-                false
-            }
-        )
-    }
-
-    // Opens the inline reply box and focuses the text entry.
-    fn ShowReply(&self, win sit.Window) void {
-        if !self.HasReply return
-        self.CancelTimeout()
-        self.ReplyRevealer.SetRevealChild(true)
-        sit.LayerSetKeyboardMode(win, .Exclusive)
-        discard self.ReplyEntry.GrabFocus()
-    }
-
     // Updates title, body and icon of an existing bubble in place.
     fn Update(self, summary String, body String, iconName String) void {
         self.SummaryLabel.SetText(summary)
@@ -313,16 +262,7 @@ fn appendBubbleReply(
     replySend.AddCssClass("suggested-action")
     replySend.AddCssClass("circular")
     replySend.SetTooltipText(i18n.Tr("Send"))
-
-    const entForAct = sit.EntryFrom(replyEntry.Pointer(), false)
-    discard replyEntry.ConnectActivate(
-        fn() void capture($entForAct, $onReplied) {
-            const msg = texts.Trim(entForAct.GetText())
-            if msg != "" {
-                onReplied(msg)
-            }
-        }
-    )
+    bindNotificationReply(replyEntry, replySend, $onReplied)
     replyBox.Append(replyEntry)
     replyBox.Append(replySend)
     replyRevealer.SetChild(replyBox)
@@ -403,6 +343,8 @@ fn NewNotificationBubble(
     content.Append(iconImg)
     content.Append(textBox)
     root.Append(content)
+    sinty.SetObjectPointer(root.Pointer(), "notification-content",
+        content.Pointer())
 
     const replyRevealer = sit.NewRevealer()
     replyRevealer.SetTransitionType(.SlideDown)
@@ -428,7 +370,10 @@ fn NewNotificationBubble(
         )
     }
 
-    var timeoutId u32 = 0
+    const pointer = root.Pointer()
+    sinty.OnObjectEvent(pointer, "notification-expire", $onExpired)
+    discard root.ConnectDestroy(fn() void capture(
+        pointer) { discard cancelNotificationExpiry(pointer) })
     var delayMs u32 = 5000
     if entry.TimeSensitive {
         delayMs = 10000
@@ -441,14 +386,7 @@ fn NewNotificationBubble(
     }
     const testId u32 = 999999
     if entry.Id != testId && !entry.Critical && expiry != 0 {
-        timeoutId = glib.TimeoutAddFull(
-            0,
-            delayMs,
-            fn() bool capture($onExpired) {
-                onExpired()
-                false
-            }
-        )
+        armNotificationExpiry(pointer, delayMs)
     }
 
     NotificationBubble {
@@ -462,8 +400,6 @@ fn NewNotificationBubble(
         ReplyRevealer = replyRevealer
         ReplyEntry = replyEntry
         ReplySend = replySend
-        TimeoutId = timeoutId
-        ExpiryPaused = false
     }
 }
 
@@ -535,6 +471,7 @@ struct NotificationDisplay {
         }
         self.PinHeight()
         self.MainBox.Remove(holder)
+        releaseNotificationKeyboard(self.Window, self.MainBox)
         if self.ActiveIds.Len() == 0 {
             sit.LayerSetKeyboardMode(self.Window, .None)
             self.ReleaseHeight()

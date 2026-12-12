@@ -1,76 +1,447 @@
 package shell
 
+import reals
 import sinty
 import sinty.collections as col
 import sinty.i18n
+import sinty.numeric
 import sit
-import std.format as format
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.fs
 import std.text
+import texts
 
-// GSettings schema summary entry for DevSettingsEditorPage.
-struct SettingsSchemaEntry implements col.Cloner<SettingsSchemaEntry> {
-    // Schema ID (e.g. "dev.sinty.desktop").
-    SchemaId String
-    // Number of keys in the schema.
-    KeyCount i32
+fn devXmlValue(parts texts.List, key String) String {
+    var i = 1
+    while i < parts.Len() {
+        const pair = texts.Cut(parts.At(i), texts.FromCode(30))
+        if pair.Before == key return pair.After + ""
+        i += 1
+    }
+    ""
+}
 
-    // Returns a deep copy of this SettingsSchemaEntry.
-    fn Clone(self) SettingsSchemaEntry {
-        SettingsSchemaEntry {
-            SchemaId = text.Copy(self.SchemaId)
-            KeyCount = self.KeyCount
+fn devSchemaFiles(schema String) col.Map<String> {
+    const folders = devSchemaFolders()
+    var metadata = col.NewMap<String>()
+    var i = 0
+    while i < folders.Len() {
+        const folder = folders.At(i)
+        i += 1
+        const files = directoryEntries(folder)
+        var j = 0
+        while j < files.Len() {
+            const file = files.At(j)
+            j += 1
+            if !text.EndsWith(file, ".gschema.xml") continue
+            const source = fs.ReadTextSync(folder + "/" + file,
+                8388608) else { continue }
+            if !text.Contains(source, schema) continue
+            const stream = match markupEvents(source) { Some(
+                found): found None: { continue } }
+            devReadSchema(schema, stream, &metadata)
+            if metadata.Has("path") return metadata
         }
+    }
+    metadata
+}
+
+fn devSchemaFolders() texts.List {
+    var folders = texts.NewList()
+    match environmentValue("GSETTINGS_SCHEMA_DIR") { Some(dir): folders.Append(
+        dir + "") None: {} }
+    folders.Append(glib.GetUserDataDir() + "/glib-2.0/schemas")
+    var dirs = glib.GetSystemDataDirs()
+    while !dirs.IsEmpty() {
+        const dir = match dirs.PopFront() { Some(found): found None: { break } }
+        folders.Append(dir + "/glib-2.0/schemas")
+    }
+    folders
+}
+
+struct devSchemaCursor {
+    inside bool
+    key String
+    choice String
+    category String
+}
+
+fn devReadSchema(schema String, stream String, &metadata col.Map<String>) void {
+    const events = texts.Split(stream, 28)
+    var k = 0
+    var cursor = devSchemaCursor {
+        inside = false
+        key = ""
+        choice = ""
+        category = ""
+    }
+    while k < events.Len() {
+        const event = events.At(k)
+        k += 1
+        if event == "" continue
+        const kind = texts.Slice(event, 0, 1)
+        const body = texts.Slice(event, 1, text.ByteLen(event))
+        if kind == "T" {
+            if cursor.key != "" && cursor.category != "" {
+                metadata.Set(cursor.key + "." + cursor.category,
+                    texts.Trim(body))
+            }
+            continue
+        }
+        const parts = texts.Split(body, 31)
+        const tag = parts.At(0)
+        if kind == "E" {
+            devSchemaEnd(tag, &cursor)
+            continue
+        }
+        devSchemaStart(schema, parts, &cursor, &metadata)
     }
 }
 
-// Developer raw GSettings schema and key browser subpage.
-struct DevSettingsEditorPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Search input filtering schemas or keys.
-    SearchEntry sit.SearchEntry
-    // Dynamic list of schema rows.
-    SchemasBox sit.Box
+fn devSchemaEnd(tag String, &cursor devSchemaCursor) void {
+    if tag == "schema" { cursor.inside = false }
+    if tag == "key" { cursor.key = "" }
+    if tag == "enum" { cursor.choice = "" }
+    cursor.category = ""
+}
 
-    // Populates the schema browser list from entries.
-    fn FillSchemas(
-        self,
-        entries col.Vec<SettingsSchemaEntry>,
-        onOpen fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.SchemasBox)
+fn devSchemaStart(
+    schema String,
+    parts texts.List,
+    &cursor devSchemaCursor,
+    &metadata col.Map<String>
+) void {
+    const tag = parts.At(0)
+    if tag == "enum" { cursor.choice = devXmlValue(parts, "id") }
+    if tag == "value" && cursor.choice != "" {
+        const old = devMeta(metadata, "enum." + cursor.choice, "")
+        metadata.Set("enum." + cursor.choice, old + devXmlValue(parts,
+            "nick") + "\n")
+    }
+    if tag == "schema" {
+        cursor.inside = devXmlValue(parts, "id") == schema
+        if cursor.inside { metadata.Set("path", devXmlValue(parts, "path")) }
+    }
+    if !cursor.inside return
+    devSchemaKey(tag, parts, &cursor, &metadata)
+}
+
+fn devSchemaKey(
+    tag String,
+    parts texts.List,
+    &cursor devSchemaCursor,
+    &metadata col.Map<String>
+) void {
+    if tag == "key" {
+        cursor.key = devXmlValue(parts, "name")
+        metadata.Set(cursor.key + ".enum", devXmlValue(parts, "enum"))
+    }
+    if tag == "range" {
+        metadata.Set(cursor.key + ".min", devXmlValue(parts, "min"))
+        metadata.Set(cursor.key + ".max", devXmlValue(parts, "max"))
+    }
+    if tag == "default" || tag == "summary" || tag == "description" {
+        cursor.category = tag + ""
+    }
+}
+
+fn devMeta(metadata col.Map<String>, key String, fallback String) String {
+    match lookupText(metadata, key) { Some(found): found None: fallback + "" }
+}
+
+fn devNumber(value String, fallback f64) f64 {
+    match numeric.ParseReal(value) { Some(found): found None: fallback }
+}
+
+fn devEditorSync(state *void) void {
+    const settings = gio.SettingsFrom(sinty.ObjectPointer(state, "settings"),
+        false)
+    const key = sinty.ObjectText(state, "key")
+    const value = match sinty.SettingsValue(settings,
+        key) { Some(found): found None: { return } }
+    const editor = sinty.ObjectPointer(state, "editor")
+    const mode = sinty.ObjectText(state, "mode")
+    sinty.SetObjectText(state, "sync", "1")
+    if mode == "enum" {
+        const options = texts.Lines(sinty.ObjectText(state, "choices"))
+        const idx = u32.From(options.Find(
+            value.Text())) else { sinty.ForgetObjectData(state, "sync") return }
+        sit.DropDownFrom(editor, false).SetSelected(idx)
+    }
+    if mode == "number" {
+        sit.SpinButtonFrom(editor, false).SetValue(devNumber(value.PrintPlain(),
+            0.0))
+    }
+    if mode == "entry" { sit.EntryFrom(editor,
+        false).SetText(if value.Is(
+            "s") { value.Text() } else { value.PrintPlain() }) }
+    displayWidget(state,
+        "reset").SetSensitive(gio.SettingsHasUserValue(settings, key))
+    sinty.ForgetObjectData(state, "sync")
+}
+
+fn devEditorSave(state *void, input String) void {
+    if sinty.ObjectHas(state, "sync") return
+    const settings = gio.SettingsFrom(sinty.ObjectPointer(state, "settings"),
+        false)
+    const key = sinty.ObjectText(state, "key")
+    const kind = sinty.ObjectText(state, "kind")
+    var saved = false
+    if kind == "s" { saved = settings.SetString(key, input) } else {
+        match sinty.ParseVariant(kind, input) {
+            Some(value): { saved = sinty.SetSettingsValue(settings, key,
+                value) }
+            None: {}
+        }
+    }
+    const widget = displayWidget(state, "editor")
+    if saved { widget.RemoveCssClass("error") widget.SetTooltipText("") }
+    else { widget.AddCssClass("error") widget.SetTooltipText(i18n.Tr(
+        "Value out of range")) }
+}
+
+fn devKeyRow(
+    settings gio.Settings,
+    key String,
+    metadata col.Map<String>
+) sinty.ActionRow {
+    const kind = gio.SchemaKeyType(gio.SettingsSchemaId(settings), key)
+    const summary = devMeta(metadata, key + ".summary", kind)
+    const description = devMeta(metadata, key + ".description", "")
+    const fallback = devMeta(metadata, key + ".default", "")
+    var tooltip = kind + ""
+    if fallback != "" { tooltip += "\n" + i18n.Tr("Default") + ": " + fallback }
+    if description != "" { tooltip += "\n\n" + description }
+    const choice = devMeta(metadata, key + ".enum", "")
+    const choices = texts.Trim(devMeta(metadata, "enum." + choice, ""))
+    const row = sinty.NewActionRow(key, summary)
+    row.Row.SetTooltipText(tooltip)
+    const state = row.Row.Pointer()
+    sinty.SetObjectReference(state, "settings", settings.Pointer())
+    sinty.SetObjectText(state, "key", key)
+    sinty.SetObjectText(state, "kind", kind)
+    var mode = "entry"
+    if kind == "b" { mode = "boolean" }
+    if choices != "" && kind == "s" { mode = "enum" }
+    if text.ByteLen(kind) == 1 && text.Contains("iuxtdqny", kind) {
+        mode = "number"
+    }
+    sinty.SetObjectText(state, "mode", mode)
+    devKeyControl(row, settings, key, kind, choices, mode, metadata)
+    const reset = sit.NewButtonFromIconName("edit-undo-symbolic")
+    reset.AddCssClass("flat")
+    reset.SetValign(.Center)
+    reset.SetTooltipText(i18n.Tr("Reset to Default"))
+    row.AddSuffix(reset)
+    sinty.SetObjectPointer(state, "reset", reset.Pointer())
+    discard reset.ConnectClicked(fn() void capture(state) {
+        gio.SettingsFrom(sinty.ObjectPointer(state, "settings"),
+            false).Reset(sinty.ObjectText(state, "key"))
+    })
+    displayWatchSetting(state, settings, key,
+        fn() void capture(state) { devEditorSync(state) })
+    devEditorSync(state)
+    row
+}
+
+fn devKeyChoices(row sinty.ActionRow, state *void, choices String) void {
+    const items = texts.Lines(choices)
+    const list = sit.NewStringList([])
+    var i = 0
+    while i < items.Len() { list.Append(items.At(i)) i += 1 }
+    const menu = sit.NewDropDown(list,
+        sit.ExpressionFromNullable(sinty.NullObjectPointer()))
+    menu.SetValign(.Center)
+    row.AddSuffix(menu)
+    sinty.SetObjectText(state, "choices", choices)
+    sinty.SetObjectPointer(state, "editor", menu.Pointer())
+    discard gobject.ConnectNotice(menu.Pointer(), "notify::selected",
+        fn() void capture(state) {
+        const index = i32.From(sit.DropDownFrom(sinty.ObjectPointer(state,
+            "editor"), false).GetSelected()) else { return }
+        const options = texts.Lines(sinty.ObjectText(state, "choices"))
+        if index >= 0 && index < options.Len() {
+            devEditorSave(state, options.At(index))
+        }
+    })
+}
+
+fn devKeyControl(
+    row sinty.ActionRow,
+    settings gio.Settings,
+    key String,
+    kind String,
+    choices String,
+    mode String,
+    metadata col.Map<String>
+) void {
+    const state = row.Row.Pointer()
+    if mode == "boolean" {
+        const toggle = sit.NewSwitch()
+        toggle.SetValign(.Center)
+        row.AddSuffix(toggle)
+        sinty.SetObjectPointer(state, "editor", toggle.Pointer())
+        gio.BindSetting(settings, key, toggle.Pointer(), "active", .Default)
+    }
+    if mode == "enum" {
+        devKeyChoices(row, state, choices)
+    }
+    if mode == "number" {
+        const low = devNumber(devMeta(metadata, key + ".min", ""),
+            if text.Contains("utqy", kind) { 0.0 } else { -1000000000.0 })
+        const high = devNumber(devMeta(metadata, key + ".max", ""),
+            1000000000.0)
+        const spin = sit.NewSpinButtonWithRange(low, high,
+            if kind == "d" { 0.1 } else { 1.0 })
+        spin.SetValign(.Center)
+        if kind == "d" { spin.SetDigits(2) }
+        row.AddSuffix(spin)
+        sinty.SetObjectPointer(state, "editor", spin.Pointer())
+        discard spin.ConnectValueChanged(fn() void capture(state) {
+            const value = sit.SpinButtonFrom(sinty.ObjectPointer(state,
+                "editor"), false).GetValue()
+            devEditorSave(state, reals.Shortest(value))
+        })
+    }
+    if mode == "entry" {
+        const entry = sit.NewEntry()
+        entry.SetWidthChars(22)
+        entry.SetHexpand(false)
+        entry.SetValign(.Center)
+        row.AddSuffix(entry)
+        sinty.SetObjectPointer(state, "editor", entry.Pointer())
+        discard entry.ConnectActivate(fn() void capture(state) { devEditorSave(
+            state, sit.EntryFrom(sinty.ObjectPointer(state, "editor"),
+                false).GetText()) })
+    }
+}
+
+fn devSchemaPage(owner *void, id String) SettingsPage {
+    const page = NewSettingsPage(id,
+        fn() void capture(owner) { SettingsViewHandle(owner,
+            false).NavigateTo("dev-settings-editor") })
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Keys"))
+    page.AddGroup(group)
+    const schema = id + ""
+    const pointer = group.Root.Pointer()
+    const name = id + ""
+    const queued = sinty.RunWithResult<col.Map<String>>(
+        fn() col.Map<String> capture($schema) { devSchemaFiles(schema) },
+        fn(metadata col.Map<String>) void capture($name, $group) {
+            const settings = match sinty.SafeSettings(name) { Some(
+                found): found None: { return } }
+            group.SetDescription(devMeta(metadata, "path", ""))
+            const keys = sinty.SchemaKeys(name).Sorted()
+            var i = 0
+            while i < keys.Len() {
+                group.AddRow(devKeyRow(settings, keys.At(i),
+                    metadata).Row) i += 1
+            }
+        })
+    if !queued {
+        sinty.PreferencesGroupFrom(pointer).SetDescription(i18n.Tr(
+            "Could not load settings."))
+    }
+    page
+}
+
+fn devSchemaList() texts.List {
+    var args = texts.NewList()
+    args.Append("gsettings")
+    args.Append("list-schemas")
+    const result = sinty.RunCommand(args,
+        sinty.CommandFlagsCapture()) else { return texts.NewList() }
+    if !result.Succeeded return texts.NewList()
+    texts.Lines(texts.Trim(result.Output)).Sorted()
+}
+
+fn devFilter(state *void, schemas bool) void {
+    const search = sit.SearchEntryFrom(sinty.ObjectPointer(state, "search"),
+        false)
+    const query = texts.Lower(texts.Trim(search.GetText()))
+    var unique = true
+    if !schemas {
+        unique = sit.SwitchFrom(sinty.ObjectPointer(state, "unique"),
+            false).GetActive()
+    }
+    var i = 0
+    var shown = 0
+    while i < perfNumber(state, "rows") {
+        const row = displayWidget(state, "row-" + format.I32(i))
+        const words = sinty.ObjectText(row.Pointer(), "words")
+        const visible = (unique || !text.StartsWith(words,
+            ":")) && (query == "" || text.Contains(words, query))
+        row.SetVisible(visible)
+        if visible { shown += 1 }
+        i += 1
+    }
+    if schemas {
+        displayWidget(state, "empty").SetVisible(shown == 0)
+        displayWidget(state, "schemas").SetVisible(shown > 0)
+    }
+}
+
+fn devSearch(page SettingsPage, hint String, schemas bool) void {
+    const search = sinty.NewSearchEntry(hint)
+    search.Root.SetMarginBottom(8)
+    page.AddWidget(search.Root)
+    const state = page.Root.Pointer()
+    sinty.SetObjectPointer(state, "search", search.Entry.Pointer())
+    discard search.Entry.ConnectSearchChanged(fn() void capture(state,
+        schemas) { devFilter(state, schemas) })
+}
+
+// Opens the schema browser and settings key editor.
+fn NewDevSettingsEditorPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Settings Editor"),
+        fn() void capture(owner) { SettingsViewHandle(owner,
+            false).NavigateTo("developer") })
+    const state = page.Root.Pointer()
+    devSearch(page, i18n.Tr("Search schemas and keys..."), true)
+    discard coreGroup(page, "schemas", i18n.Tr("Schemas"), "")
+    const empty = sinty.NewStatusPage("system-search",
+        i18n.Tr("No Schemas Found"),
+            i18n.Tr("No schema or key matches the search."))
+    const clear = storageButton(i18n.Tr("Clear Search"), true)
+    clear.SetHalign(.Center)
+    discard clear.ConnectClicked(fn() void capture(state) { sit.SearchEntryFrom(
+        sinty.ObjectPointer(state, "search"), false).SetText("") })
+    empty.Root.Append(clear)
+    empty.Root.SetVisible(false)
+    page.AddWidget(empty.Root)
+    sinty.SetObjectPointer(state, "empty", empty.Root.Pointer())
+    const held = sit.BoxFrom(state, false)
+    const queued = sinty.RunWithResult<texts.List>(devSchemaList,
+        fn(ids texts.List) void capture($held, owner) {
+        const root = held.Pointer()
+        const group = displayGroup(root, "schemas")
         var i = 0
-        while i < entries.Len() {
-            const e = col.At(entries, i)
-            const sub = format.I32(e.KeyCount) + " " + i18n.Tr("keys")
-            const row = sinty.NewActionRow(e.SchemaId, sub)
-            const btn = sit.NewButtonFromIconName("go-next-symbolic")
-            btn.AddCssClass("flat")
-            btn.SetValign(.Center)
-            onOpen(e.SchemaId, sit.ButtonFrom(btn.Pointer(), false))
-            row.AddSuffix(btn)
-            self.SchemasBox.Append(row.Row)
+        while i < ids.Len() {
+            const id = ids.At(i)
+            const keys = sinty.SchemaKeys(id)
+            const detail = i18n.Fill1(i18n.TrN("%d key", "%d keys", keys.Len()),
+                format.I32(keys.Len()))
+            const name = id + ""
+            const row = displayLink(id, detail, "", fn() void capture(owner,
+                $name) {
+                    SettingsViewHandle(owner,
+                        false).OpenSubpage(devSchemaPage(owner, name),
+                            "dev-schema")
+                })
+            group.AddRow(row.Row)
+            sinty.SetObjectText(row.Row.Pointer(), "words",
+                texts.Lower(id + " " + texts.Join(keys, " ")))
+            sinty.SetObjectPointer(root, "row-" + format.I32(i),
+                row.Row.Pointer())
             i += 1
         }
-    }
-}
-
-// Constructs the DevSettingsEditorPage developer tool subpage.
-fn NewDevSettingsEditorPage($onBack fn() void) DevSettingsEditorPage {
-    const page = NewSettingsPage(i18n.Tr("Settings Editor"), $onBack)
-
-    const search = sit.NewSearchEntry()
-    search.SetPlaceholderText(i18n.Tr("Filter schemas..."))
-    page.AddWidget(sit.WidgetFrom(search.Pointer(), false))
-
-    const group = sinty.NewPreferencesGroup(i18n.Tr("Schemas"))
-    const box = sit.NewBox(.Vertical, 4)
-    group.AddRow(box)
-    page.AddGroup(group)
-
-    DevSettingsEditorPage {
-        Page = page
-        SearchEntry = search
-        SchemasBox = box
-    }
+        sinty.SetObjectNumber(root, "rows", f64.From(i))
+        devFilter(root, true)
+    })
+    if !queued { devFilter(state, true) }
+    page
 }

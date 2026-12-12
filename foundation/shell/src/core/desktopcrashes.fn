@@ -1,5 +1,7 @@
 package shell
 
+import linux
+
 import sinty
 import sinty.collections as col
 import sinty.i18n
@@ -25,12 +27,15 @@ fn crashStorageDir() String {
 }
 
 fn crashCurrentUid() i32 {
-    // SAFETY: getuid reports the current process's local user id.
-    unsafe { return lowWord(i64.From(userId())) }
+    return lowWord(i64.From(linux.UserId()))
 }
 
-fn crashCatalogEntry(report CrashReport, catalog DesktopAppCatalog) Option<gio.AppInfo> {
-    for key in [text.Copy(report.AppId), CrashAppIdFromDesktopPath(report.DesktopFile),
+fn crashCatalogEntry(
+    report CrashReport,
+    catalog DesktopAppCatalog
+) Option<gio.AppInfo> {
+    for key in [text.Copy(report.AppId),
+        CrashAppIdFromDesktopPath(report.DesktopFile),
         glib.PathGetBasename(report.Executable)] {
         if key == "" continue
         match catalog.Resolve(key) {
@@ -74,25 +79,26 @@ sinty.Variant {
     data.End()
 }
 
-extern c fn crashOpenUri(uri *const u8, context *void, error **void) i32
-as g_app_info_launch_default_for_uri
-
 fn openCrashBugTracker(uri String) void {
     const verified = SanitizeCrashUrl(uri)
     if verified == "" return
-    const target = glib.NewCText(verified)
-    // SAFETY: the URI is live, and the optional context and error are omitted.
-    unsafe { discard crashOpenUri(target.Pointer(), null<*void>(), null<**void>()) }
+    // The crash report remains available without a browser.
+    discard gio.LaunchDefaultForUri(verified, gio.NewAppLaunchContext())
 }
 
+// Identifies a crash already reported to the user.
 struct HandledCrash implements col.Cloner<HandledCrash> {
     time i64
 
+    // Copies a handled crash record.
     fn Clone(self) HandledCrash { HandledCrash { time = self.time } }
 }
 
-fn notifyDesktopLocal(destination Option<NotificationService>,
-    notice sinty.Variant, emitter sinty.Emitter) Option<u32> {
+fn notifyDesktopLocal(
+    destination Option<NotificationService>,
+    notice sinty.Variant,
+    emitter sinty.Emitter
+) Option<u32> {
     match destination {
         Some(found): .Some(found.NotifyLocal(notice, emitter))
         None: .None
@@ -106,6 +112,7 @@ fn desktopCrashEnabled(preferences Option<gio.Settings>) Option<bool> {
     }
 }
 
+// Routes application crashes to desktop notifications.
 struct DesktopCrashReporter {
     config CrashConfig
     limiter CrashRateLimiter
@@ -117,9 +124,16 @@ struct DesktopCrashReporter {
     coreSince i64
     timer u32
 
-    fn Process(&self, $report CrashReport, catalog DesktopAppCatalog,
-        notifications DesktopNotifications, &journal ShellSealedLog,
-        emitter sinty.Emitter, now i64) void {
+    // Handles a crash reported by the application monitor.
+    fn Process(
+        &self,
+        $report CrashReport,
+        catalog DesktopAppCatalog,
+        notifications DesktopNotifications,
+        &journal ShellSealedLog,
+        emitter sinty.Emitter,
+        now i64
+    ) void {
         const key = report.Key()
         match col.Get(self.handled, key) {
             Some(previous): { if report.Timestamp <= previous.time + 3 return }
@@ -130,7 +144,9 @@ struct DesktopCrashReporter {
         const process = format.I32(current.Pid)
         match self.pending.Remove(process) {
             Some(original): {
-                if current.AppId == "" { current.AppId = text.Copy(original.AppId) }
+                if current.AppId == "" {
+                    current.AppId = text.Copy(original.AppId)
+                }
             }
             None: {}
         }
@@ -159,6 +175,7 @@ struct DesktopCrashReporter {
         }
     }
 
+    // Queues a launch failure for reporting.
     fn QueueLaunch(&self, encoded String, runtime sinty.Runtime) void {
         const report = match readLauncherCrash(encoded) {
             Some(optionValue): optionValue
@@ -169,8 +186,80 @@ struct DesktopCrashReporter {
         discard runtime.After(2500, desktopCrashScanCode())
     }
 
-    fn Scan(&self, app sit.Application, catalog DesktopAppCatalog, notifications DesktopNotifications,
-        &journal ShellSealedLog, emitter sinty.Emitter) void {
+    fn scanSpool(
+        &self,
+        spool String,
+        uid i32,
+        now i64,
+        catalog DesktopAppCatalog,
+        notifications DesktopNotifications,
+        &journal ShellSealedLog,
+        emitter sinty.Emitter
+    ) void {
+        const names = system.DirectoryNames(spool).Sorted()
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if !text.EndsWith(name, ".crash") continue
+            const file = path.Join(spool, name)
+            if glib.FileTest(file, glib.FileTestIsSymlink()) continue
+            const reportValueLocal = match CrashReportFromFile(file) {
+                Some(optionValue): optionValue
+                None: { continue }
+            }
+            var report = $reportValueLocal
+            if report.Seen || report.Timestamp < self.floor ||
+                report.Timestamp < now - 600 || report.Timestamp > now ||
+                (report.Uid >= 0 && report.Uid != uid) { continue }
+            report.Source = .Handler
+            self.Process($report, catalog, notifications, &journal, emitter,
+                now)
+        }
+    }
+
+    fn scanCoredumps(
+        &self,
+        cores String,
+        uid i32,
+        now i64,
+        catalog DesktopAppCatalog,
+        notifications DesktopNotifications,
+        &journal ShellSealedLog,
+        emitter sinty.Emitter
+    ) void {
+        const names = system.DirectoryNames(cores)
+        const since = self.coreSince
+        var latest = since
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            const reportValue = match ParseCoredumpName(name, uid, since) {
+                Some(optionValue): optionValue
+                None: { continue }
+            }
+            var report = $reportValue
+            const file = path.Join(cores, name)
+            if glib.FileTest(file, glib.FileTestIsSymlink()) continue
+            report.CorePath = file
+            const stamp = report.Timestamp * 1000000
+            if stamp > latest { latest = stamp }
+            self.Process($report, catalog, notifications, &journal, emitter,
+                now)
+        }
+        self.coreSince = latest
+    }
+
+    // Looks for outstanding crash reports.
+    fn Scan(
+        &self,
+        app sit.Application,
+        catalog DesktopAppCatalog,
+        notifications DesktopNotifications,
+        &journal ShellSealedLog,
+        emitter sinty.Emitter
+    ) void {
         const enabled = match desktopCrashEnabled(self.preferences) {
             Some(found): found
             None: { return }
@@ -185,9 +274,10 @@ struct DesktopCrashReporter {
             return
         }
         var stale = texts.NewList()
-        self.handled.Each(fn(key String, entry HandledCrash) void capture(&stale, now) {
-            if entry.time < now - 600 { stale.Append(key + "") }
-        })
+        self.handled.Each(fn(key String,
+                entry HandledCrash) void capture(&stale, now) {
+                if entry.time < now - 600 { stale.Append(key + "") }
+            })
         var at = 0
         while at < stale.Len() {
             discard self.handled.Remove(stale.At(at))
@@ -198,60 +288,30 @@ struct DesktopCrashReporter {
         const cores = crashStorageDir()
         const pattern = ReadCorePattern()
         const sources = SelectCrashSources(self.config.Sources,
-            CorePatternUsesHandler(pattern) || glib.FileTest(spool, glib.FileTestIsDir()),
-            CorePatternUsesCoredump(pattern) && glib.FileTest(cores, glib.FileTestIsDir()))
+            CorePatternUsesHandler(pattern) || glib.FileTest(spool,
+                glib.FileTestIsDir()),
+            CorePatternUsesCoredump(pattern) && glib.FileTest(cores,
+                glib.FileTestIsDir()))
         if sources.Has(.Launcher) {
-            sinty.SetObjectText(app.Pointer(), "shell-crash-watch-launches", "1")
+            sinty.SetObjectText(app.Pointer(), "shell-crash-watch-launches",
+                "1")
         } else {
             sinty.ForgetObjectData(app.Pointer(), "shell-crash-watch-launches")
         }
         if sources.Has(.Handler) {
-            const names = system.DirectoryNames(spool).Sorted()
-            var index = 0
-            while index < names.Len() {
-                const name = names.At(index)
-                index += 1
-                if !text.EndsWith(name, ".crash") continue
-                const file = path.Join(spool, name)
-                if glib.FileTest(file, glib.FileTestIsSymlink()) continue
-                const reportValueLocal = match CrashReportFromFile(file) {
-                    Some(optionValue): optionValue
-                    None: { continue }
-                }
-                var report = $reportValueLocal
-                if report.Seen || report.Timestamp < self.floor ||
-                    report.Timestamp < now - 600 || report.Timestamp > now ||
-                    (report.Uid >= 0 && report.Uid != uid) { continue }
-                report.Source = .Handler
-                self.Process($report, catalog, notifications, &journal, emitter, now)
-            }
+            self.scanSpool(spool, uid, now, catalog, notifications, &journal,
+                emitter)
         }
         if sources.Has(.Coredumpctl) {
-            const names = system.DirectoryNames(cores)
-            const since = self.coreSince
-            var latest = since
-            var index = 0
-            while index < names.Len() {
-                const name = names.At(index)
-                index += 1
-                const reportValue = match ParseCoredumpName(name, uid, since) {
-                    Some(optionValue): optionValue
-                    None: { continue }
-                }
-                var report = $reportValue
-                const file = path.Join(cores, name)
-                if glib.FileTest(file, glib.FileTestIsSymlink()) continue
-                report.CorePath = file
-                const stamp = report.Timestamp * 1000000
-                if stamp > latest { latest = stamp }
-                self.Process($report, catalog, notifications, &journal, emitter, now)
-            }
-            self.coreSince = latest
+            self.scanCoredumps(cores, uid, now, catalog, notifications,
+                &journal,
+                emitter)
         }
         var due = texts.NewList()
-        self.pending.Each(fn(key String, report CrashReport) void capture(&due, now) {
-            if report.Timestamp <= now - 2 { due.Append(key + "") }
-        })
+        self.pending.Each(fn(key String, report CrashReport) void capture(&due,
+                now) {
+                if report.Timestamp <= now - 2 { due.Append(key + "") }
+            })
         var index = 0
         while index < due.Len() {
             const key = due.At(index)
@@ -260,21 +320,35 @@ struct DesktopCrashReporter {
                 Some(found): found
                 None: { continue }
             }
-            self.Process($report, catalog, notifications, &journal, emitter, now)
+            self.Process($report, catalog, notifications, &journal, emitter,
+                now)
         }
     }
 
-    fn Notification(&self, code u64, item *void, parent sit.Window,
-        catalog DesktopAppCatalog, emitter sinty.Emitter) void {
+    // Routes an action on a crash notification.
+    //
+    // SAFETY: item must be a live notification action payload.
+    fn Notification(
+        &self,
+        code u64,
+        item *void,
+        parent sit.Window,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
         if isNull(item) return
         const key = sinty.ObjectText(item, "id")
-        if code == notificationClosedCode() || code == notificationDismissedCode() {
+        if code == notificationClosedCode() ||
+            code == notificationDismissedCode() {
             discard self.notified.Remove(key)
             return
         }
         if code != notificationActionCode() || shellPromptLocked() return
         const requested = sinty.ObjectText(item, "payload")
-        if requested != "details" && requested != "default" && requested != "reopen" return
+        if requested != "details" && requested != "default" &&
+            requested != "reopen" {
+            return
+        }
         const report = match self.notified.Remove(key) {
             Some(found): found
             None: { return }
@@ -315,12 +389,14 @@ struct DesktopCrashReporter {
             })
     }
 
+    // Stops monitoring application crashes.
     fn Stop(&self) void {
         if self.timer != 0 { discard glib.SourceRemove(self.timer) }
         self.timer = 0
     }
 }
 
+// Initializes desktop crash reporting.
 fn StartDesktopCrashReporter(emitter sinty.Emitter) DesktopCrashReporter {
     const prefs = crashReportSettings()
     var timer u32 = 0

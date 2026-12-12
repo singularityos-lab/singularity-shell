@@ -1,6 +1,7 @@
 package shell
 
 import sinty
+import sinty.wayland as compositor
 import sinty.system
 import sit
 import sit.display
@@ -12,7 +13,6 @@ import std.format
 import std.fs
 import std.path
 import std.parse
-import std.text
 import texts
 
 fn clipboardContentsCode() u64 { 34 }
@@ -29,63 +29,31 @@ fn clipboardToggleCode() u64 { 44 }
 
 fn clipboardSchema() String { "dev.sinty.desktop.clipboard" }
 
-extern c fn watchDesktopClipboard(
-    callback extern c fn(*const u8, *void, i32, *void) void,
-    owner *void
-) i32 as singularity_clipboard_watch_start
-
-extern c fn clipboardSetNative(mime *const u8, data *void) i32
-as singularity_clipboard_set
-
-extern c fn clipboardPasteNative() i32 as singularity_clipboard_send_paste
-
-extern c fn clipboardRefBytes(data *void) *void as g_bytes_ref
-
-extern c fn clipboardReadBytes(data *void, size *usize) *const u8
-as g_bytes_get_data
-
-
-
-export c var clipboardWatchAddress usize as shell_clipboard_watch_address = 0
-
-extern c fn clipboardSelection(
-    mime *const u8, data *void, sensitive i32, owner *void
-) void as shell_clipboard_selection {
-    if sensitive != 0 || isNull(data) || isNull(mime) return
-    // SAFETY: the owner is live only while it is the active watcher.
-    unsafe {
-        if isNull(owner) || pointerAddress(owner) != clipboardWatchAddress return
-        const kind = glib.TextFromPointer(mime)
-        const key = glib.NewCText("singularity-shell-clipboard-bytes")
-        setDesktopObjectDataFull(owner, key.Pointer(), clipboardRefBytes(data),
-            unrefDesktopBytes)
-        sinty.EmitObjectText(owner, "shell-clipboard-selection", kind)
-    }
-}
-
 fn sendClipboardContents(
-    emitter sinty.Emitter, mime String, data glib.NativeBytes
+    emitter sinty.Emitter,
+    mime String,
+    data glib.NativeBytes
 ) void {
     const event = gio.NewCancellable()
-    const key = glib.NewCText("singularity-shell-clipboard-bytes")
-    // SAFETY: the event releases its clipboard byte reference when dropped.
-    unsafe {
-        setDesktopObjectDataFull(event.Pointer(), key.Pointer(),
-            clipboardRefBytes(data.Pointer()), unrefDesktopBytes)
-    }
+    compositor.AttachClipboardBytes(event, data)
     sinty.SetObjectText(event.Pointer(), "clipboard-mime", mime)
     emitter.EmitWith(clipboardContentsCode(), event)
 }
 
-fn queueClipboardFallback(clipboard display.Clipboard, emitter sinty.Emitter) void {
+fn queueClipboardFallback(
+    clipboard display.Clipboard,
+    emitter sinty.Emitter
+) void {
     const formats = clipboard.GetFormats()
     if formats.ContainMimeType("x-kde-passwordManagerHint") return
     const cancel = gio.NewCancellable()
     if formats.ContainGtype(display.TextureType()) {
         clipboard.ReadTextureAsync(cancel,
-            fn(object gobject.Object, result gio.AsyncResult) void capture(emitter) {
+            fn(object gobject.Object,
+                result gio.AsyncResult) void capture(emitter) {
                 const clipboard = display.ClipboardFrom(object.Pointer(), false)
-                const value = clipboard.ReadTextureFinish(result) else { return }
+                const value = clipboard.ReadTextureFinish(
+                    result) else { return }
                 const data = match $value {
                     Some(texture): {
                         const encoded = display.TextureSaveToPngBytes(texture)
@@ -101,7 +69,8 @@ fn queueClipboardFallback(clipboard display.Clipboard, emitter sinty.Emitter) vo
         return
     }
     clipboard.ReadTextAsync(cancel,
-        fn(object gobject.Object, result gio.AsyncResult) void capture(emitter) {
+        fn(object gobject.Object,
+            result gio.AsyncResult) void capture(emitter) {
             const clipboard = display.ClipboardFrom(object.Pointer(), false)
             const value = clipboard.ReadTextFinish(result) else { return }
             if value == "" return
@@ -113,20 +82,13 @@ fn queueClipboardFallback(clipboard display.Clipboard, emitter sinty.Emitter) vo
 }
 
 fn clipboardPaste() void {
-    // SAFETY: the compositor request is made on the desktop thread.
-    unsafe { discard clipboardPasteNative() }
+    discard compositor.PasteClipboard()
 }
 
 fn clipboardSetEntry(entry ClipboardEntry, watch bool) bool {
     if watch {
         const data = glib.NewNativeBytes(entry.Data) else { return false }
-        const mime = glib.NewCText(entry.Mime)
-        // SAFETY: the native call retains the bytes for the selection source.
-        unsafe {
-            if clipboardSetNative(mime.Pointer(), data.Pointer()) != 0 {
-                return true
-            }
-        }
+        if compositor.SetClipboard(entry.Mime, data) return true
     }
     match display.DisplayGetDefault() {
         Some(current): {
@@ -162,6 +124,7 @@ fn clipboardPinLabel(handles ClipboardRowHandles, emitter sinty.Emitter) void {
     })
 }
 
+// Tracks clipboard entries and the history picker.
 struct ClipboardHistory {
     model ClipboardModel
     popup ClipboardPopup
@@ -176,12 +139,14 @@ struct ClipboardHistory {
     pending u32
     dirty bool
 
+    // Reports whether clipboard history is enabled.
     fn Enabled(self) bool {
         discard self
         if !gio.SchemaHasKey(clipboardSchema(), "history-enabled") return true
         gio.NewSettings(clipboardSchema()).GetBoolean("history-enabled")
     }
 
+    // Rebuilds the picker from the current history.
     fn Rebuild(&self, emitter sinty.Emitter) void {
         if !self.popup.Window.GetVisible() return
         const enabled = self.Enabled()
@@ -193,6 +158,7 @@ struct ClipboardHistory {
         )
     }
 
+    // Shows or hides the history picker.
     fn Toggle(&self, emitter sinty.Emitter) void {
         const pointer = self.cursor.carrier.Pointer()
         const enabled = self.Enabled()
@@ -208,32 +174,41 @@ struct ClipboardHistory {
         )
     }
 
-    fn Receive(&self, event *void, notifications NotificationManager,
-        nearby NearbyBridge, emitter sinty.Emitter
+    // Consumes a clipboard transfer.
+    //
+    // SAFETY: event must remain live while its clipboard data is read.
+    fn Receive(
+        &self,
+        event *void,
+        notifications NotificationManager,
+        nearby NearbyBridge,
+        emitter sinty.Emitter
     ) void {
         if !self.Enabled() return
         const mime = sinty.ObjectText(event, "clipboard-mime")
-        const block = sinty.ObjectPointer(event, "shell-clipboard-bytes")
-        if isNull(block) return
-        var size usize = 0
-        // SAFETY: the event owns the immutable bytes until it is consumed.
-        unsafe {
-            const pointer = clipboardReadBytes(block, addressOf(size))
-            if isNull(pointer) || size == 0 return
-            const data = bytes.CopyFromRaw(pointer, u64.From(size))
-            else { return }
-            if IsTextMime(mime) {
-                const value = texts.MadeValid(untilZero(data))
-                if notifications.HoldsCode(value) return
-                nearby.SendClipboard(value)
-            }
-            discard self.model.Add(mime, $data, glib.GetRealTime())
+        const data = match sinty.ObjectBytes(event,
+            "shell-clipboard-bytes") {
+            Some(itemValue): $itemValue
+            None: { return }
         }
+        if bytesLength(data) == 0 return
+        if IsTextMime(mime) {
+            const value = texts.MadeValid(untilZero(data))
+            if notifications.HoldsCode(value) return
+            nearby.SendClipboard(value)
+        }
+        discard self.model.Add(mime, $data, glib.GetRealTime())
         self.Rebuild(emitter)
     }
 
-    fn ReceiveNearby(&self, value String, nearby NearbyBridge,
-        notifications NotificationManager, emitter sinty.Emitter) void {
+    // Adds content shared by a nearby device.
+    fn ReceiveNearby(
+        &self,
+        value String,
+        nearby NearbyBridge,
+        notifications NotificationManager,
+        emitter sinty.Emitter
+    ) void {
         if value == "" || notifications.HoldsCode(value) return
         nearby.Remember(value)
         const now = glib.GetRealTime()
@@ -241,17 +216,20 @@ struct ClipboardHistory {
             bytes.FromText(value), now)
         if !clipboardSetEntry(item, self.watch) return
         if self.Enabled() {
-            discard self.model.Add(clipboardTextMime(), bytes.FromText(value), now)
+            discard self.model.Add(clipboardTextMime(), bytes.FromText(value),
+                now)
             self.Rebuild(emitter)
         }
     }
 
+    // Handles a change of clipboard owner.
     fn Changed(&self, runtime sinty.Runtime) void {
         self.dirty = true
         if self.pending != 0 return
         self.pending = runtime.After(500, clipboardSaveCode())
     }
 
+    // Persists the retained clipboard entries.
     fn Save(&self) void {
         self.pending = 0
         if !self.dirty return
@@ -260,6 +238,7 @@ struct ClipboardHistory {
         self.pinned.Write(self.model.PinnedToJson(self.directory))
     }
 
+    // Places a selected entry on the clipboard.
     fn Pick(&self, row i32) void {
         const id = self.popup.EntryIdAt(row)
         match self.model.Find(id) {
@@ -270,18 +249,19 @@ struct ClipboardHistory {
                     const settings = gio.NewSettings(clipboardSchema())
                     paste = settings.GetBoolean("paste-on-select")
                 }
-                self.popup.ClosePopup(fn(window sit.Window) void capture(paste) {
-                    window.SetVisible(false)
-                    if paste { clipboardPaste() }
-                })
+                self.popup.ClosePopup(fn(window sit.Window) void capture(
+                        paste) {
+                        window.SetVisible(false)
+                        if paste { clipboardPaste() }
+                    })
             }
             None: {}
         }
     }
 
+    // Stops clipboard monitoring and closes the picker.
     fn Stop(&self) void {
-        // SAFETY: native callbacks ignore the cleared owner after shutdown.
-        unsafe { clipboardWatchAddress = 0 }
+        compositor.StopClipboard(self.carrier)
         const fallback = replace self.fallback with .None
         match $fallback {
             Some(current): {
@@ -300,28 +280,13 @@ struct ClipboardHistory {
 }
 
 fn watchShellClipboard(
-    carrier gio.Cancellable, emitter sinty.Emitter
+    carrier gio.Cancellable,
+    emitter sinty.Emitter
 ) bool {
-    const owner = carrier.Pointer()
-    sinty.OnObjectText(owner, "shell-clipboard-selection",
-        fn(mime String) void capture(owner, emitter) {
-            const block = sinty.ObjectPointer(owner, "shell-clipboard-bytes")
-            if isNull(block) return
-            // SAFETY: the watch owner holds its own reference until consumed.
-            unsafe {
-                const copy = glib.NativeBytesFromFull(clipboardRefBytes(block))
-                sendClipboardContents(emitter, mime, copy)
-                const key = glib.NewCText("singularity-shell-clipboard-bytes")
-                setDesktopObjectDataFull(owner, key.Pointer(), null<*void>(),
-                    unrefDesktopBytes)
-            }
-        }
-    )
-    // SAFETY: this carrier is held by ClipboardHistory through shutdown.
-    unsafe {
-        clipboardWatchAddress = pointerAddress(owner)
-        return watchDesktopClipboard(clipboardSelection, owner) != 0
-    }
+    compositor.WatchClipboard(carrier,
+        fn(mime String, data glib.NativeBytes) void capture(emitter) {
+            sendClipboardContents(emitter, mime, data)
+        })
 }
 
 fn clipboardPreferences(emitter sinty.Emitter) Option<gio.Settings> {
@@ -339,8 +304,11 @@ fn clipboardPreferences(emitter sinty.Emitter) Option<gio.Settings> {
     .Some(settings)
 }
 
+// Initializes clipboard history for the session.
 fn NewClipboardHistory(
-    app sit.Application, settings gio.Settings, emitter sinty.Emitter
+    app sit.Application,
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) ClipboardHistory {
     const directory = path.Join(path.Join(glib.GetUserDataDir(), "singularity"),
         "clipboard")
@@ -365,10 +333,11 @@ fn NewClipboardHistory(
             Some(current): {
                 const clipboard = current.GetClipboard()
                 const pointer = clipboard.Pointer()
-                signal = clipboard.ConnectChanged(fn() void capture(pointer, emitter) {
-                    const active = display.ClipboardFrom(pointer, false)
-                    queueClipboardFallback(active, emitter)
-                })
+                signal = clipboard.ConnectChanged(fn() void capture(pointer,
+                        emitter) {
+                        const active = display.ClipboardFrom(pointer, false)
+                        queueClipboardFallback(active, emitter)
+                    })
                 fallback = .Some(clipboard)
             }
             None: {}
@@ -397,8 +366,14 @@ fn NewClipboardHistory(
 }
 
 methods ClipboardHistory {
+    // Dispatches clipboard events.
+    //
+    // SAFETY: the event owner remains live for the duration of dispatch.
     fn Handle(
-        &self, code u64, event *void, notifications NotificationManager,
+        &self,
+        code u64,
+        event *void,
+        notifications NotificationManager,
         nearby NearbyBridge,
         runtime sinty.Runtime
     ) void {
@@ -419,11 +394,22 @@ methods ClipboardHistory {
             self.Rebuild(emitter)
             return
         }
+        if self.handleHistory(code, runtime, emitter) return
+        if isNull(event) return
+        self.handleEntry(code, sinty.ObjectText(event, "value"), runtime)
+    }
+
+    fn handleHistory(
+        &self,
+        code u64,
+        runtime sinty.Runtime,
+        emitter sinty.Emitter
+    ) bool {
         if code == clipboardClearCode() {
             self.model.Clear(false)
             self.Changed(runtime)
             self.Rebuild(emitter)
-            return
+            return true
         }
         if code == clipboardEnableCode() {
             if gio.SchemaHasKey(clipboardSchema(), "history-enabled") {
@@ -431,15 +417,18 @@ methods ClipboardHistory {
                 discard settings.SetBoolean("history-enabled", true)
             }
             self.Rebuild(emitter)
-            return
+            return true
         }
         if code == clipboardSettingsCode() {
             self.SyncSettings()
             self.Rebuild(emitter)
-            return
+            return true
         }
-        if isNull(event) return
-        const value = sinty.ObjectText(event, "value")
+        false
+    }
+
+    fn handleEntry(&self, code u64, value String, runtime sinty.Runtime) void {
+        const emitter = runtime.Emitter()
         if code == clipboardActivateCode() {
             const row = parse.I32(value) else { return }
             self.Pick(row)
@@ -463,6 +452,7 @@ methods ClipboardHistory {
         self.Rebuild(emitter)
     }
 
+    // Applies changes to the clipboard history preferences.
     fn SyncSettings(&self) void {
         if gio.SchemaHasKey(clipboardSchema(), "history-limit") {
             const prefs = gio.NewSettings(clipboardSchema())

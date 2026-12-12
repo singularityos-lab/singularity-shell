@@ -1,0 +1,209 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.display
+import sit.gio
+import sit.glib
+import std.bytes
+import std.collections
+import std.fs
+import std.text
+import texts
+
+fn launcherCpakSelector(encoded String) String {
+    if encoded == "" return ""
+    const decoded = bytes.DecodeBase64(encoded) else { return "" }
+    const value = decoded.Text() else { return "" }
+    const parts = texts.Split(value, 58)
+    if parts.Len() < 3 return ""
+    const kind = parts.At(1)
+    if kind != "branch" && kind != "release" && kind != "commit" return ""
+    "--" + kind + "=" + parts.At(2)
+}
+
+fn launcherRemoveCommand(
+    app gio.AppInfo
+) Option<own collections.Queue<String>> {
+    if !appInfoIsDesktop(app) return .None
+    var args = collections.NewQueue<String>()
+    const flatpak = gio.DesktopAppInfoGetString(app, "X-Flatpak")
+    if flatpak != "" {
+        if text.StartsWith(flatpak, "-") return .None
+        const file = gio.DesktopAppInfoGetFilename(app)
+        args.Enqueue("flatpak")
+        args.Enqueue("uninstall")
+        args.Enqueue("-y")
+        args.Enqueue(if text.StartsWith(file, glib.GetHomeDir() + "/") {
+            "--user"
+        } else { "--system" })
+        args.Enqueue($flatpak)
+        return .Some($args)
+    }
+    const origin = gio.DesktopAppInfoGetString(app, "X-cpak-Origin")
+    if origin == "" || text.StartsWith(origin, "-") return .None
+    var cpak = glib.FindProgramInPath("cpak")
+    if cpak == "" { cpak = glib.GetHomeDir() + "/.local/bin/cpak" }
+    args.Enqueue($cpak)
+    args.Enqueue("remove")
+    const selector = launcherCpakSelector(gio.DesktopAppInfoGetString(app,
+        "X-cpak-ID"))
+    if selector != "" { args.Enqueue($selector) }
+    args.Enqueue($origin)
+    .Some($args)
+}
+
+fn launcherConfirmRemove(info gio.AppInfo) void {
+    const app = match sinty.DefaultApplication() {
+        Some(found): found
+        None: { return }
+    }
+    const item = gio.AppInfoFrom(info.Pointer(), false)
+    const title = i18n.Fill1(i18n.Tr("Uninstall %s?"), info.GetDisplayName())
+    const dialog = NewPowerConfirmDialog(app, title, "user-trash-symbolic",
+        i18n.Tr("Deletes the app and its files."), i18n.Tr("Uninstall"), true,
+        fn() void capture($item) {
+            var args = match launcherRemoveCommand(item) {
+                Some(found): found
+                None: { return }
+            }
+            match glib.SpawnWatched($args, fn(status i32) void {
+                    if status != 0 { warning("Uninstall failed") }
+                }) {
+                Ok(pid): { discard pid }
+                Err(problem): warning(problem)
+            }
+        })
+    dialog.Open()
+}
+
+fn launcherAddDesktop(info gio.AppInfo) void {
+    if !appInfoIsDesktop(info) return
+    const source = gio.DesktopAppInfoGetFilename(info)
+    if source == "" return
+    const directory = match DesktopDir() { Some(found): found None: { return } }
+    const file = glib.PathGetBasename(source)
+    if !desktopIconSafeName(file) || !text.EndsWith(file, ".desktop") return
+    const destination = directory + "/" + file
+    const data = fs.ReadTextSync(source, 4194304) else { return }
+    if glib.MkdirWithParents(directory, 493) != 0 return
+    const flags = glib.FileSetContentsFlagsConsistent()
+    match glib.FileSetContents(destination, bytes.FromText(data), flags, 493) {
+        Ok: { discard glib.Chmod(destination, 493) }
+        Err(problem): warning(problem.Message)
+    }
+}
+
+fn launcherEditShortcut(menu sinty.ContextMenu, window *void) void {
+    if !sinty.ObjectHas(window, "phone-control") || sinty.ObjectHas(window,
+        "widget-edit") {
+        return
+    }
+    const pointer = sinty.ObjectPointer(window, "phone-control")
+    menu.AddItem(i18n.Tr("Edit Home Screen"), "document-edit-symbolic",
+        fn() void capture(pointer) { phoneHomeEdit(pointer, true) })
+}
+
+fn launcherAppMenu(
+    pointer *void,
+    window *void,
+    id String,
+    x f64,
+    y f64,
+    alt bool,
+    emitter sinty.Emitter
+) void {
+    const catalog = loadDesktopAppCatalog()
+    const info = match catalog.Resolve(id) { Some(
+        found): found None: { return } }
+    const menu = sinty.NewContextMenu(sit.WidgetFrom(pointer, false))
+    menu.PointAt(wholeI32(x), wholeI32(y))
+    if sinty.ObjectHas(window, "folder-id") {
+        const remove = "remove:" + id
+        menu.AddItem(i18n.Tr("Remove from Folder"), "folder-symbolic",
+            fn() void capture(emitter, $remove) {
+                desktopTextEvent(emitter, desktopFolderEditCode(), remove)
+            })
+    }
+    const target = text.Copy(id)
+    const phone = sinty.ObjectHas(window, "phone-control")
+    menu.AddItem(i18n.Tr("Open"), "system-run-symbolic",
+        fn() void capture(emitter, $target, phone) {
+            launcherOpenItem(target, phone, emitter)
+        })
+    const entry = gio.AppInfoFrom(info.Pointer(), false)
+    menu.AddItem(i18n.Tr("Add to Desktop"), "user-desktop-symbolic",
+        fn() void capture($entry) {
+        launcherAddDesktop(entry)
+    })
+    launcherEditShortcut(menu, window)
+    menu.AddSeparator()
+    if alt && appInfoIsDesktop(info) {
+        const file = gio.DesktopAppInfoGetFilename(info)
+        if file != "" {
+            const parent = glib.PathGetDirname(file)
+            menu.AddItem(i18n.Tr("Go to Desktop Entry"), "folder-open-symbolic",
+                fn() void capture($parent) {
+                    const path = gio.FileNewForPath(parent)
+                    discard openLauncherFile(wallpaperFileUri(path))
+                })
+            menu.AddSeparator()
+        }
+    }
+    const pinned = IsApplicationPinned(gio.NewSettings(desktopIdentifier()),
+        catalog, id)
+    const label = if pinned { i18n.Tr("Unpin from Dock") } else { i18n.Tr(
+        "Pin to Dock") }
+    const icon = if pinned {
+        "list-remove-symbolic"
+    } else {
+        "starred-symbolic"
+    }
+    const name = text.Copy(id)
+    menu.AddItem(label, icon, fn() void capture(emitter, $name) {
+        desktopTextEvent(emitter, desktopDockPinCode(), name)
+    })
+    match launcherRemoveCommand(info) {
+        Some(args): {
+            discard args
+            const item = gio.AppInfoFrom(info.Pointer(), false)
+            menu.AddSeparator()
+            menu.AddItem(i18n.Tr("Uninstall"), "user-trash-symbolic",
+                fn() void capture($item) {
+                launcherConfirmRemove(item)
+            })
+        }
+        None: {}
+    }
+    menu.Popup()
+}
+
+fn launcherAppGestures(
+    button sit.Button,
+    owner *void,
+    id String,
+    emitter sinty.Emitter
+) void {
+    const pointer = button.Pointer()
+    const click = sit.NewGestureClick()
+    const gesture = click.Pointer()
+    click.SetButton(3)
+    const target = text.Copy(id)
+    discard click.ConnectPressed(fn(n i32, x f64, y f64) void
+        capture(pointer, owner, gesture, $target, emitter) {
+            discard n
+            const state = sit.GestureClickFrom(gesture,
+                false).GetCurrentEventState()
+            const alt = (state & display.ModifierTypeAltMask()) != 0
+            launcherAppMenu(pointer, owner, target, x, y, alt, emitter)
+        })
+    button.AddController(click)
+    const press = sit.NewGestureLongPress()
+    const name = text.Copy(id)
+    discard press.ConnectPressed(fn(x f64, y f64) void capture(pointer, owner,
+        $name, emitter) {
+        launcherAppMenu(pointer, owner, name, x, y, false, emitter)
+    })
+    button.AddController(press)
+}

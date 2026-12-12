@@ -1,0 +1,282 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.path
+import std.text
+import texts
+
+struct inputEngineInfo implements col.Cloner<inputEngineInfo> {
+    framework String
+    name String
+    label String
+    symbol String
+    language String
+
+    fn Clone(self) inputEngineInfo {
+        inputEngineInfo {
+            framework = text.Copy(self.framework)
+            name = text.Copy(self.name)
+            label = text.Copy(self.label)
+            symbol = text.Copy(self.symbol)
+            language = text.Copy(self.language)
+        }
+    }
+
+    fn id(self) String { self.framework + ":" + self.name }
+
+    fn shortLabel(self) String {
+        if self.symbol != "" { return text.Copy(self.symbol) }
+        if glib.Utf8Strlen(self.language, -1) >= 2 {
+            return glib.Utf8Strup(glib.Utf8Substring(self.language, 0, 2), -1)
+        }
+        if self.label == "" { return "?" }
+        if glib.Utf8Strlen(self.label, -1) < 2 { return text.Copy(self.label) }
+        glib.Utf8Substring(self.label, 0, 2)
+    }
+}
+
+fn configuredInputMethods(settings gio.Settings) texts.List {
+    const list = GuardedSettingsValue(settings, "input-method-engines", "as")
+    const ids = list.Strings()
+    var result = texts.NewList()
+    var index = 0
+    while index < ids.Len() {
+        const id = ids.At(index)
+        if id != "" && !result.Contains(id) { result.Append(text.Copy(id)) }
+        index += 1
+    }
+    result
+}
+
+fn changeInputMethod(settings gio.Settings, id String, add bool) void {
+    var ids = configuredInputMethods(settings)
+    if ids.Contains(id) == add { return }
+    if add {
+        ids.Append(text.Copy(id))
+    } else {
+        ids = ids.Without(id)
+    }
+    discard SetSettingsValueSafely(settings, "input-method-engines",
+        sinty.VariantStrings(ids))
+}
+
+fn inputDataDirectories() texts.List {
+    const user = glib.GetUserDataDir()
+    sinty.SystemDataDirs().Without(user).WithAt(0, $user)
+}
+
+fn hasSintyInput() bool {
+    const dirs = inputDataDirectories()
+    var index = 0
+    while index < dirs.Len() {
+        const servicePath = path.Join(dirs.At(index),
+            "dbus-1/services/dev.sinty.Input1.service")
+        if glib.FileTest(servicePath, glib.FileTestExists()) { return true }
+        index += 1
+    }
+    false
+}
+
+fn installedInputFrameworks(settings gio.Settings) texts.List {
+    const wanted = settings.GetString("input-method-framework")
+    const all = wanted == "" || wanted == "auto"
+    var frameworks = texts.NewList()
+    if (all || wanted == "sinty") && hasSintyInput() {
+        frameworks.Append("sinty")
+    }
+    if (all || wanted == "fcitx5") && glib.FindProgramInPath("fcitx5") != "" {
+        frameworks.Append("fcitx5")
+    }
+    if (all || wanted == "ibus") &&
+        glib.FindProgramInPath("ibus-daemon") != "" {
+        frameworks.Append("ibus")
+    }
+    frameworks
+}
+
+fn appendSintyEngines(&items col.Vec<inputEngineInfo>) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const reply = bus.CallSync("dev.sinty.Input1", "/dev/sinty/Input1",
+        "dev.sinty.Input1", "ListEngines", sinty.VariantTuple0(), 3000) else {
+        return
+    }
+    if !reply.Is("(aas)") { return }
+    const engines = reply.At(0)
+    var index = 0
+    while index < engines.Len() {
+        const fields = engines.At(index).Strings()
+        index += 1
+        if fields.Len() < 4 { continue }
+        items.Push(inputEngineInfo {
+            framework = "sinty"
+            name = text.Copy(fields.At(0))
+            label = text.Copy(fields.At(1))
+            symbol = text.Copy(fields.At(2))
+            language = text.Copy(fields.At(3))
+        })
+    }
+}
+
+fn fcitxProperty(file glib.KeyFile, key String, fallback String) String {
+    const value = file.GetString("InputMethod", key) else {
+        return text.Copy(fallback)
+    }
+    value
+}
+
+fn appendFcitxEngines(&items col.Vec<inputEngineInfo>, dirs texts.List) void {
+    var seen = texts.NewList()
+    var index = 0
+    while index < dirs.Len() {
+        const dir = path.Join(dirs.At(index), "fcitx5/inputmethod")
+        index += 1
+        const files = system.DirectoryNames(dir)
+        var at = 0
+        while at < files.Len() {
+            const file = files.At(at)
+            at += 1
+            if !text.EndsWith(file, ".conf") { continue }
+            const name = texts.Slice(file, 0, text.ByteLen(file) - 5)
+            if seen.Contains(name) || text.StartsWith(name, "keyboard-") {
+                continue
+            }
+            const config = glib.NewKeyFile()
+            match config.LoadFromFile(path.Join(dir, file), 0) {
+                Ok: {}
+                Err(problem): {
+                    discard problem
+                    continue
+                }
+            }
+            if !config.HasGroup("InputMethod") { continue }
+            seen.Append(text.Copy(name))
+            items.Push(inputEngineInfo {
+                framework = "fcitx5"
+                name = text.Copy(name)
+                label = fcitxProperty(config, "Name", name)
+                symbol = fcitxProperty(config, "Label", "")
+                language = fcitxProperty(config, "LangCode", "")
+            })
+        }
+    }
+}
+
+fn inputEntityCode(number String) String {
+    var radix u64 = 10
+    var index u64 = 0
+    if text.StartsWith(number, "x") || text.StartsWith(number, "X") {
+        radix = 16
+        index = 1
+    }
+    var value u64 = 0
+    while index < text.ByteLen(number) {
+        const digit = hexDigitValue(texts.ByteAt(number, index))
+        if digit >= radix { return "" }
+        value = value * radix + digit
+        if value > 1114111 { return "" }
+        index += 1
+    }
+    if value == 0 || (value >= 55296 && value <= 57343) { return "" }
+    const code = u32.From(value) else { return "" }
+    glib.UnicharToUtf8(code)
+}
+
+fn ibusTag(block String, key String) String {
+    const start = texts.Cut(block, "<" + key + ">")
+    if !start.Found { return "" }
+    const end = texts.Cut(start.After, "</" + key + ">")
+    if !end.Found { return "" }
+    var rest = texts.Trim(end.Before)
+    var value = ""
+    while true {
+        const entity = texts.Cut(rest, "&#")
+        if !entity.Found { break }
+        const number = texts.Cut(entity.After, ";")
+        if !number.Found { break }
+        const decoded = inputEntityCode(number.Before)
+        if decoded == "" {
+            value = value + entity.Before + "&#"
+            rest = text.Copy(entity.After)
+            continue
+        }
+        value = value + entity.Before + decoded
+        rest = text.Copy(number.After)
+    }
+    value = texts.Replace(value + rest, "&lt;", "<")
+    value = texts.Replace(value, "&gt;", ">")
+    value = texts.Replace(value, "&quot;", "\"")
+    value = texts.Replace(value, "&apos;", "'")
+    texts.Replace(value, "&amp;", "&")
+}
+
+fn readIbusComponent(
+    &items col.Vec<inputEngineInfo>,
+    &seen texts.List,
+    file String
+) void {
+    const data = fs.ReadTextSync(file, 16777216) else { return }
+    var rest = text.Copy(data)
+    while true {
+        const start = texts.Cut(rest, "<engine>")
+        if !start.Found { break }
+        const end = texts.Cut(start.After, "</engine>")
+        if !end.Found { break }
+        rest = text.Copy(end.After)
+        const name = ibusTag(end.Before, "name")
+        if name == "" || text.StartsWith(name, "xkb:") || seen.Contains(name) {
+            continue
+        }
+        seen.Append(text.Copy(name))
+        const label = ibusTag(end.Before, "longname")
+        items.Push(inputEngineInfo {
+            framework = "ibus"
+            name = text.Copy(name)
+            label = if label == "" { text.Copy(name) } else { text.Copy(label) }
+            symbol = ibusTag(end.Before, "symbol")
+            language = ibusTag(end.Before, "language")
+        })
+    }
+}
+
+fn appendIbusEngines(&items col.Vec<inputEngineInfo>, dirs texts.List) void {
+    const paths = texts.Split(glib.Getenv("IBUS_COMPONENT_PATH"), 58)
+    var components = paths.Without("")
+    var index = 0
+    while index < dirs.Len() {
+        components.Append(path.Join(dirs.At(index), "ibus/component"))
+        index += 1
+    }
+    var seen = texts.NewList()
+    index = 0
+    while index < components.Len() {
+        const dir = components.At(index)
+        index += 1
+        const files = system.DirectoryNames(dir)
+        var at = 0
+        while at < files.Len() {
+            const file = files.At(at)
+            at += 1
+            if text.EndsWith(file, ".xml") {
+                readIbusComponent(&items, &seen, path.Join(dir, file))
+            }
+        }
+    }
+}
+
+fn availableInputMethods(settings gio.Settings) col.Vec<inputEngineInfo> {
+    const frameworks = installedInputFrameworks(settings)
+    const dirs = inputDataDirectories()
+    var items = col.NewVec<inputEngineInfo>()
+    if frameworks.Contains("sinty") { appendSintyEngines(&items) }
+    if frameworks.Contains("fcitx5") { appendFcitxEngines(&items, dirs) }
+    if frameworks.Contains("ibus") { appendIbusEngines(&items, dirs) }
+    items
+}

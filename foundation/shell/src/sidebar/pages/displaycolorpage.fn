@@ -2,52 +2,435 @@ package shell
 
 import sinty
 import sinty.i18n
+import sinty.services
+import sinty.system
+import sit
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.collections
+import std.format
+import texts
 
-// Display Color Profile, calibration and HDR settings subpage.
-struct DisplayColorPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Active ICC color profile label row.
-    ProfileRow SettingsValueRow
-    // HDR output toggle row.
-    HdrRow SettingsSwitchRow
+// Identifies a monitor and the colour profile operation to perform.
+struct DisplayProfileRequest {
+    key String
+    make String
+    model String
+    serial String
+    assign bool
+    source String
+    path String
 }
 
-// Constructs the DisplayColorPage wired to ICC import and calibration.
-fn NewDisplayColorPage(
-    profileName String,
-    hdrEnabled bool,
-    $onBack fn() void,
-    $onImportProfile fn() void,
-    $onCalibrate fn() void
-) DisplayColorPage {
-    const page = NewSettingsPage(i18n.Tr("Color"), $onBack)
+// Lists the available colour profiles and the current assignment.
+struct DisplayProfiles {
+    labels texts.List
+    paths texts.List
+    assigned String
+    shared bool
+    failure String
+}
 
-    const prof = sinty.NewPreferencesGroup(i18n.Tr("Color Profile"))
-    const profRow = NewSettingsValueRow(i18n.Tr("Profile"), "", profileName)
-    prof.AddRow(profRow.Row.Row)
-    prof.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Import Profile"),
-            i18n.Tr("Add an ICC profile from a file"),
-            i18n.Tr("Import"),
-            $onImportProfile
-        ).Row.Row
-    )
-    prof.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Calibrate"),
-            i18n.Tr("Measure this display with a colorimeter"),
-            i18n.Tr("Calibrate"),
-            $onCalibrate
-        ).Row.Row
-    )
-    page.AddGroup(prof)
+fn readDisplayProfiles(
+    request DisplayProfileRequest,
+    bus sinty.Bus,
+    backend services.ColorBackend
+) DisplayProfiles {
+    var failure = ""
+    if request.assign {
+        var path = request.path + ""
+        if request.source != "" {
+            match services.ImportColorProfile(bus, backend, request.source) {
+                Some(imported): { path = imported.Path + "" }
+                None: { failure = i18n.Tr("Not a display color profile") }
+            }
+        }
+        if failure == "" {
+            failure = services.AssignColorProfile(bus, backend, request.key,
+                request.make,
+                request.model, request.serial, path)
+        }
+    }
+    const assigned = services.AssignedColorProfile(bus, backend, request.key)
+    var profiles = services.ListColorProfiles(bus, backend)
+    const shared = match backend { Colord: true Files: false }
+    displayProfileList(&profiles, assigned, shared, failure)
+}
 
-    const hdr = sinty.NewPreferencesGroup(i18n.Tr("High Dynamic Range"))
-    const hdrRow = NewSettingsSwitchRow(i18n.Tr("HDR"), "", hdrEnabled)
-    hdr.AddRow(hdrRow.Row.Row)
-    page.AddGroup(hdr)
+fn displayProfileList(
+    &profiles collections.Queue<system.ColorProfile>,
+    assigned String,
+    shared bool,
+    failure String
+) DisplayProfiles {
+    var labels = texts.NewList()
+    var paths = texts.NewList()
+    labels.Append(i18n.Tr("None"))
+    paths.Append("")
+    while true {
+        const profile = match profiles.Dequeue() {
+            Some(found): found
+            None: { break }
+        }
+        var label = profile.Title + ""
+        var n = 2
+        while labels.Contains(label) {
+            label = profile.Title + " (" + format.I32(n) + ")"
+            n += 1
+        }
+        labels.Append($label)
+        paths.Append(profile.Path + "")
+    }
+    DisplayProfiles {
+        labels = labels
+        paths = paths
+        assigned = assigned + ""
+        shared = shared
+        failure = failure + ""
+    }
+}
 
-    DisplayColorPage { Page = page ProfileRow = profRow HdrRow = hdrRow }
+fn displayProfileWorker(request DisplayProfileRequest) DisplayProfiles {
+    match sinty.SystemBus() {
+        Some(bus): {
+            const result = readDisplayProfiles(request, bus,
+                services.ChooseColorBackend(bus))
+            gobject.Unref(bus.Pointer())
+            result
+        }
+        None: {
+            var failure = ""
+            if request.assign {
+                if request.source == "" {
+                    services.StoreColorProfile(request.key, request.path)
+                } else {
+                    match system.ImportColorProfile(request.source) {
+                        Some(profile): services.StoreColorProfile(request.key,
+                            profile.Path)
+                        None: { failure = i18n.Tr(
+                            "Not a display color profile") }
+                    }
+                }
+            }
+            var profiles = system.ScanColorProfiles(system.ProfileDirectories())
+            displayProfileList(&profiles,
+                services.StoredColorProfile(request.key), false, failure)
+        }
+    }
+}
+
+fn syncDisplayProfileStatus(state *void) void {
+    const row = displayAction(state, "status")
+    row.Row.SetVisible(false)
+    if sinty.ObjectText(state, "assigned") == "" return
+    const shared = sinty.ObjectNumber(state, "shared", 0.0) != 0.0
+    row.SetTitle(if shared { i18n.Tr("Shared with Apps Only") } else { i18n.Tr(
+        "Not Applied to the Screen") })
+    const info = DesktopOutputColor(sinty.ObjectText(state, "name"))
+    var reason = if shared {
+        i18n.Tr(
+            "The graphics driver cannot apply profiles to the screen. " +
+            "Color-managed apps still use it.")
+    } else {
+        i18n.Tr("The graphics driver cannot apply profiles to the screen")
+    }
+    match info {
+        Some(output): {
+            if output.IccActive { return }
+            if output.HdrActive {
+                reason = i18n.Tr(
+                    "Profiles are not applied to the screen while HDR is on")
+            } else {
+                if output.IccSupported {
+                    if output.IccError == "" { return }
+                    reason = i18n.Tr("Couldn't apply the profile to the screen")
+                }
+            }
+            row.SetSubtitle(reason)
+        }
+        None: row.SetSubtitle(reason)
+    }
+    row.Row.SetVisible(true)
+}
+
+fn finishDisplayProfiles(state *void, result DisplayProfiles) void {
+    sinty.ForgetObjectData(state, "loading")
+    const row = sinty.SelectionRowFrom(sinty.ObjectPointer(state, "profiles"))
+    row.Row().SetSensitive(true)
+    const importRow = displayAction(state, "import")
+    importRow.Row.SetSensitive(true)
+    if result.failure != "" {
+        warning("DisplayColorPage: " + result.failure)
+        importRow.SetSubtitle(result.failure)
+    } else {
+        importRow.SetSubtitle(i18n.Tr("ICC profile file"))
+    }
+    sinty.SetObjectText(state, "assigned", result.assigned)
+    sinty.SetObjectNumber(state, "shared",
+        if result.shared { 1.0 } else { 0.0 })
+    var current = result.labels.At(0)
+    var i = 0
+    while i < result.labels.Len() {
+        const label = result.labels.At(i)
+        const path = result.paths.At(i)
+        if path == result.assigned { current = label + "" }
+        sinty.SetObjectText(state, "profile." + label, path)
+        i += 1
+    }
+    sinty.SetObjectText(state, "syncing", "1")
+    row.SetItems(result.labels)
+    row.SetCurrentValue(current)
+    sinty.ForgetObjectData(state, "syncing")
+    syncDisplayProfileStatus(state)
+}
+
+fn loadDisplayProfiles(
+    state *void,
+    assign bool,
+    path String,
+    source String
+) void {
+    if sinty.ObjectHas(state, "loading") return
+    const request = DisplayProfileRequest {
+        key = sinty.ObjectText(state, "key")
+        make = sinty.ObjectText(state, "make")
+        model = sinty.ObjectText(state, "model")
+        serial = sinty.ObjectText(state, "serial-number")
+        assign = assign
+        source = source + ""
+        path = path + ""
+    }
+    sinty.SetObjectText(state, "loading", "1")
+    displayWidget(state, "profiles").SetSensitive(false)
+    displayWidget(state, "import").SetSensitive(false)
+    const retained = sit.BoxFrom(state, false)
+    const accepted = sinty.RunWithResult<DisplayProfiles>(
+        fn() DisplayProfiles capture($request) { displayProfileWorker(
+            request) },
+        fn(result DisplayProfiles) void capture(
+            $retained) { finishDisplayProfiles(retained.Pointer(), result) })
+    if !accepted {
+        sinty.ForgetObjectData(state, "loading")
+        displayWidget(state, "profiles").SetSensitive(true)
+        displayWidget(state, "import").SetSensitive(true)
+        displayAction(state,
+            "import").SetSubtitle(i18n.Tr("Could not load color profiles"))
+    }
+}
+
+fn chooseDisplayProfile(state *void) void {
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(i18n.Tr("Import Color Profile"))
+    const filter = sit.NewFileFilter()
+    filter.SetName(i18n.Tr("Color Profiles"))
+    for pattern in ["*.icc", "*.icm", "*.ICC", "*.ICM"] {
+        filter.AddPattern(pattern)
+    }
+    const filters = gio.NewListStore(sit.FileFilterType())
+    filters.Append(filter)
+    dialog.SetFilters(filters)
+    dialog.SetDefaultFilter(filter)
+    const retained = sit.BoxFrom(state, false)
+    SidebarWaitChooseFile(sit.WidgetFrom(state, false), dialog, .None,
+        fn(file Option<gio.File>, failure String) void capture($retained) {
+            const target = retained.Pointer()
+            if failure != "" {
+                displayAction(target, "import").SetSubtitle(failure)
+                return
+            }
+            match file {
+                Some(chosen): {
+                    const path = chosen.GetPath()
+                    if path != "" {
+                        loadDisplayProfiles(target, true, "", path)
+                    }
+                }
+                None: {}
+            }
+        })
+}
+
+fn syncDisplayHdr(state *void) void {
+    sinty.SetObjectText(state, "syncing", "1")
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const key = sinty.ObjectText(state, "key")
+    const name = sinty.ObjectText(state, "name")
+    const hdr = sinty.SwitchRowFrom(sinty.ObjectPointer(state, "hdr"))
+    var supported = false
+    var brightness = false
+    var active = false
+    match DesktopOutputColor(name) {
+        Some(info): {
+            supported = info.HdrSupported
+            brightness = info.SdrBrightnessSupported
+            active = info.HdrActive
+        }
+        None: {}
+    }
+    const enabled = match DesktopHdrEnabled(settings,
+        key) { Some(on): on None: false }
+    hdr.Action.Row.SetSensitive(supported)
+    hdr.Switch.SetActive(supported && enabled)
+    if supported {
+        hdr.Action.SetSubtitle(if active { i18n.Tr("On") } else {
+            i18n.Tr(
+                "Brighter highlights and wider colors in HDR videos and games")
+        })
+    } else {
+        hdr.Action.SetSubtitle(DesktopHdrReason(DesktopOutputColor(name)))
+    }
+    const sdr = displayAction(state, "sdr")
+    sdr.Row.SetVisible(supported && enabled)
+    sdr.Row.SetSensitive(brightness)
+    sdr.SetSubtitle(if brightness { i18n.Tr(
+        "Brightness of non-HDR apps") } else {
+        i18n.Tr("Fixed at 203 nits by the compositor")
+    })
+    const nits = DesktopSdrBrightness(settings, key)
+    sit.ScaleFrom(sinty.ObjectPointer(state, "brightness"),
+        false).SetValue(f64.From(nits))
+    sit.LabelFrom(sinty.ObjectPointer(state, "nits"),
+        false).SetText(i18n.Fill1(i18n.Tr("%.0f nits"), format.I32(nits)))
+    sinty.ForgetObjectData(state, "syncing")
+}
+
+fn addDisplayHdr(page SettingsPage) void {
+    const state = page.Root.Pointer()
+    const group = sinty.NewPreferencesGroup(i18n.Tr("High Dynamic Range"))
+    const hdr = sinty.NewSwitchRow(i18n.Tr("HDR"), "", false)
+    const toggle = hdr.Switch.Pointer()
+    sinty.SetObjectPointer(state, "hdr", hdr.Action.Row.Pointer())
+    discard gobject.ConnectNotice(toggle, "notify::active",
+        fn() void capture(state, toggle) {
+        if sinty.ObjectHas(state, "syncing") return
+        SetDesktopHdr(gio.NewSettings("dev.sinty.desktop"),
+            sinty.ObjectText(state, "key"),
+            sit.SwitchFrom(toggle, false).GetActive())
+        syncDisplayHdr(state)
+    })
+    group.AddRow(hdr.Action.Row)
+    const sdr = sinty.NewActionRow(i18n.Tr("Standard Content Brightness"), "")
+    sdr.Row.SetActivatable(false)
+    const scale = sit.NewScaleWithRange(.Horizontal, 80.0, 480.0, 10.0)
+    scale.SetSizeRequest(150, -1)
+    scale.SetDrawValue(false)
+    const pointer = scale.Pointer()
+    discard scale.ConnectValueChanged(fn() void capture(state, pointer) {
+        if sinty.ObjectHas(state, "syncing") return
+        const nits = sinty.TruncateToInt(sit.ScaleFrom(pointer,
+            false).GetValue())
+        SetDesktopSdrBrightness(gio.NewSettings("dev.sinty.desktop"),
+            sinty.ObjectText(state, "key"), nits)
+    })
+    const label = sit.NewLabel("")
+    sdr.AddSuffix(scale)
+    sdr.AddSuffix(label)
+    group.AddRow(sdr.Row)
+    page.AddGroup(group)
+    sinty.SetObjectPointer(state, "sdr", sdr.Row.Pointer())
+    sinty.SetObjectPointer(state, "brightness", pointer)
+    sinty.SetObjectPointer(state, "nits", label.Pointer())
+}
+
+fn displayMonitorTitle(head String) String {
+    const store = displayAddress()
+    if isNull(store) return i18n.Tr("Unknown Display")
+    const description = sinty.ObjectText(store, "display-description." + head)
+    if description != "" return description
+    const name = sinty.ObjectText(store, "display-name." + head)
+    if name != "" return name
+    i18n.Tr("Unknown Display")
+}
+
+// Assigns an ICC profile and configures HDR for one output.
+fn NewDisplayColorPage(holder SettingsView, head String) SettingsPage {
+    const page = displaySubpage(holder, i18n.Tr("Color"))
+    const state = page.Root.Pointer()
+    const store = displayAddress()
+    if isNull(store) return page
+    for field in ["make", "model", "serial-number", "name"] {
+        sinty.SetObjectText(state, field, sinty.ObjectText(store,
+            "display-" + field + "." + head))
+    }
+    sinty.SetObjectText(state, "key", system.DisplayKey(sinty.ObjectText(state,
+        "make"),
+            sinty.ObjectText(state, "model"), sinty.ObjectText(state,
+                "serial-number"), sinty.ObjectText(state, "name")))
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Color Profile"))
+    group.SetDescription(i18n.Fill1(i18n.Tr("For %s"),
+        displayMonitorTitle(head)))
+    var labels = texts.NewList()
+    labels.Append(i18n.Tr("None"))
+    const profiles = sinty.NewSelectionRow(i18n.Tr("Profile"), labels,
+        labels.At(0))
+    profiles.OnSelected(fn(item String) void capture(state) {
+        if sinty.ObjectHas(state, "syncing") return
+        loadDisplayProfiles(state, true, sinty.ObjectText(state,
+            "profile." + item), "")
+    })
+    group.AddRow(profiles.Row())
+    sinty.SetObjectPointer(state, "profiles", profiles.Row().Pointer())
+    const status = sinty.NewActionRow(i18n.Tr("Not Applied to the Screen"), "")
+    status.SetIconName("dialog-information-symbolic")
+    status.Row.SetActivatable(false)
+    status.Row.SetVisible(false)
+    group.AddRow(status.Row)
+    sinty.SetObjectPointer(state, "status", status.Row.Pointer())
+    const add = sinty.NewActionRow(i18n.Tr("Import Profile"),
+        i18n.Tr("ICC profile file"))
+    add.SetIconName("document-open-symbolic")
+    add.Row.SetActivatable(true)
+    add.OnActivated(fn() void capture(state) { chooseDisplayProfile(state) })
+    group.AddRow(add.Row)
+    sinty.SetObjectPointer(state, "import", add.Row.Pointer())
+    const calibrate = sinty.NewActionRow(i18n.Tr("Calibrate"),
+        i18n.Tr("Requires a colorimeter"))
+    calibrate.SetIconName("applications-graphics-symbolic")
+    calibrate.Row.SetActivatable(true)
+    calibrate.Row.SetVisible(services.CalibrateCommand() != "")
+    calibrate.OnActivated(fn() void {
+        const command = services.CalibrateCommand()
+        if command == "" return
+        match glib.SpawnCommandLineAsync(command) {
+            Ok(started): { discard started }
+            Err(error): { warning(
+                "DisplayColorPage: cannot start calibration: " +
+                    error.Message) }
+        }
+    })
+    group.AddRow(calibrate.Row)
+    page.AddGroup(group)
+    addDisplayHdr(page)
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    for key in ["output-hdr", "output-sdr-brightness"] {
+        displayWatchSetting(state, settings, key,
+            fn() void capture(state) { syncDisplayHdr(state) })
+    }
+    displayWatchSetting(state, settings, "output-color-profiles",
+        fn() void capture(state) {
+        loadDisplayProfiles(state, false, "", "")
+    })
+    discard sinty.WatchPathOn(state, "output-color", OutputColorStatePath(),
+        false,
+        fn(path String, other String,
+            event sinty.FileEvent) void capture(state) {
+            discard path
+            discard other
+            discard event
+            syncDisplayHdr(state)
+            syncDisplayProfileStatus(state)
+        })
+    discard sinty.WatchPathOn(state, "icc-directory",
+        system.UserProfileDirectory(), true,
+        fn(path String, other String,
+            event sinty.FileEvent) void capture(state) {
+            discard path
+            discard other
+            discard event
+            loadDisplayProfiles(state, false, "", "")
+        })
+    syncDisplayHdr(state)
+    loadDisplayProfiles(state, false, "", "")
+    page
 }

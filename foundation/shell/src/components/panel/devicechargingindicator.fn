@@ -1,0 +1,307 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services
+import sinty.system as system
+import sit
+import sit.display
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+import texts
+
+fn panelUsbRead(path String) String {
+    texts.Trim(sinty.ReadTextFile(path))
+}
+
+fn panelTypecSource() bool {
+    const root = "/sys/class/typec/"
+    const names = system.DirectoryNames(root)
+    var i = 0
+    while i < names.Len() {
+        const name = names.At(i)
+        i += 1
+        if text.Contains(name, "-") continue
+        if text.Contains(panelUsbRead(root + name + "/power_role"),
+            "[source]") &&
+            sinty.FileExists(root + name + "-partner") { return true }
+    }
+    false
+}
+
+fn panelUsbRank(dev String, name String, vendor String, product String) i32 {
+    if vendor == "05ac" {
+        if text.StartsWith(product, "iPad") return 1
+        if text.StartsWith(product, "iPhone") return 0
+        if text.Contains(product, "Watch") return 2
+        return -1
+    }
+    panelUsbInterfaceRank(dev, name, vendor)
+
+}
+
+fn panelUsbInterfaceRank(dev String, name String, vendor String) i32 {
+    const names = system.DirectoryNames(dev)
+    var other = false
+    var i = 0
+    while i < names.Len() {
+        const entry = names.At(i)
+        i += 1
+        if !text.StartsWith(entry, name + ":") continue
+        const base = dev + "/" + entry + "/"
+        const kind = panelUsbRead(base + "bInterfaceClass")
+        if panelUsbRead(base + "interface") == "MTP" || (kind == "ff" &&
+            panelUsbRead(base + "bInterfaceSubClass") == "42" &&
+            panelUsbRead(base + "bInterfaceProtocol") == "01") { return 0 }
+        if kind == "08" || kind == "09" || kind == "03" || kind == "0e" ||
+            kind == "01" {
+            other = true
+        }
+    }
+    if !other &&
+        texts.Fields(
+            "18d1 04e8 22b8 2717 12d1 2a70 0fce 1004 2d95 22d9 0bb4 2ae5 " +
+            "1ebf 29a9 05c6 19d2").Contains(vendor) {
+        return 0
+    }
+    - 1
+}
+
+fn panelChargingAdd(scan *void, rank i32, name String, percent f64) void {
+    sinty.SetObjectNumber(scan, "count", sinty.ObjectNumber(scan, "count",
+        0) + 1)
+    if f64.From(rank) >= sinty.ObjectNumber(scan, "rank", 5) return
+    sinty.SetObjectNumber(scan, "rank", f64.From(rank))
+    sinty.SetObjectText(scan, "model", name)
+    sinty.SetObjectNumber(scan, "percentage", percent)
+}
+
+fn panelChargingUsb(scan *void) void {
+    const root = "/sys/bus/usb/devices/"
+    const names = system.DirectoryNames(root)
+    var i = 0
+    while i < names.Len() {
+        const name = names.At(i)
+        i += 1
+        if text.Contains(name, ":") || text.StartsWith(name, "usb") continue
+        const dev = root + name
+        const vendor = panelUsbRead(dev + "/idVendor")
+        if vendor == "05ac" && sinty.ObjectHas(scan, "idevice") continue
+        const product = panelUsbRead(dev + "/product")
+        const rank = panelUsbRank(dev, name, vendor, product)
+        if rank >= 0 { panelChargingAdd(scan, rank, product, -1) }
+    }
+    if !sinty.ObjectHas(scan, "count") && panelTypecSource() {
+        panelChargingAdd(scan, 4, "", -1)
+    }
+}
+
+fn panelChargingPower(scan *void, values sinty.Variant) void {
+    if services.Uint32Of(values, "State", 0) != 1 return
+    const path = values.LookupText("NativePath", "")
+    if text.Contains(path, "bluez") return
+    const rank = panelPowerRank(values)
+    if rank < 0 return
+    if text.StartsWith(path, "idevice") {
+        sinty.SetObjectNumber(scan, "idevice", 1)
+    }
+    panelChargingAdd(scan, rank, values.LookupText("Model", ""),
+        services.DoubleOf(values, "Percentage", 0))
+}
+
+fn panelPowerRank(values sinty.Variant) i32 {
+    const kind = services.Uint32Of(values, "Type", 0)
+    var rank = -1
+    if kind == 8 { rank = 0 }
+    if kind == 10 { rank = 1 }
+    if kind == 17 || kind == 19 { rank = 3 }
+    if kind == 9 { rank = 4 }
+    rank
+}
+
+fn panelChargingIcon(rank i32) String {
+    var name = "device-charging-symbolic"
+    if rank == 0 { name = "phone-charging-symbolic" }
+    if rank == 1 { name = "tablet-charging-symbolic" }
+    if rank == 2 { name = "watch-charging-symbolic" }
+    if rank == 3 { name = "audio-headphones-charging-symbolic" }
+    match display.DisplayGetDefault() {
+        Some(current): {
+            if !sit.IconThemeGetForDisplay(current).HasIcon(name) {
+                return "battery-full-charging-symbolic"
+            }
+        }
+        None: {}
+    }
+    name
+}
+
+fn panelChargingLabel(scan *void, count i32) String {
+    if count > 1 {
+        return sharingCount(count, "Charging %d device", "Charging %d devices")
+    }
+    const name = sinty.ObjectText(scan, "model")
+    if name == "" return i18n.Tr("Charging a connected device")
+    const percent = sinty.ObjectNumber(scan, "percentage", -1)
+    if percent >= 0 {
+        return i18n.Fill2(i18n.Tr("Charging %s, %d%%"), name,
+            format.I32(sinty.RoundToInt(percent)))
+    }
+    i18n.Fill1(i18n.Tr("Charging %s"), name)
+}
+
+fn panelChargingShow(scan *void) void {
+    const state = sinty.ObjectPointer(scan, "target")
+    if isNull(state) return
+    panelChargingUsb(scan)
+    const button = sit.ButtonFrom(state, false)
+    const count = wholeI32(sinty.ObjectNumber(scan, "count", 0))
+    if count > 0 {
+        const icon = sit.ImageFrom(sinty.ObjectPointer(state, "device"), false)
+        icon.SetFromIconName(panelChargingIcon(wholeI32(sinty.ObjectNumber(scan,
+            "rank", 4))))
+        const label = panelChargingLabel(scan, count)
+        button.SetTooltipText(label)
+        sit.UpdateAccessibleText(button, .Label, label)
+    }
+    panelDeviceVisibility(button, count > 0)
+}
+
+fn panelChargingDevices(scan *void, bus sinty.Bus, reply sinty.Variant) void {
+    if isNull(sinty.ObjectPointer(scan, "target")) return
+    if !reply.Is("(ao)") || reply.At(0).Len() == 0 {
+        panelChargingShow(scan) return
+    }
+    const devices = reply.At(0)
+    sinty.SetObjectNumber(scan, "pending", f64.From(devices.Len()))
+    var i = 0
+    while i < devices.Len() {
+        const remote = services.NewRemote("org.freedesktop.UPower",
+            devices.At(i).Text(), "org.freedesktop.UPower.Device")
+        const held = gobject.ObjectFrom(scan, false)
+        services.GetAllProperties(bus, remote,
+            fn(replyValues Option<sinty.Variant>) void capture($held) {
+            const current = held.Pointer()
+            match replyValues {
+                Some(values): { panelChargingPower(current, values) }
+                None: {}
+            }
+            const pending = sinty.ObjectNumber(current, "pending", 0) - 1
+            sinty.SetObjectNumber(current, "pending", pending)
+            if pending == 0 { panelChargingShow(current) }
+        })
+        i += 1
+    }
+}
+
+fn panelChargingCancel(state *void) void {
+    const previous = sinty.ObjectPointer(state, "scan")
+    if !isNull(previous) { sinty.ForgetObjectData(previous, "target") }
+}
+
+fn panelChargingSync(state *void, connection Option<sinty.Bus>) void {
+    panelChargingCancel(state)
+    const scan = sinty.NewStateObject()
+    sinty.SetObjectPointer(scan.Pointer(), "target", state)
+    sinty.SetObjectReference(state, "scan", scan.Pointer())
+    match connection {
+        Some(bus): {
+            services.CallMethod(bus, services.UPowerRemote(),
+                "EnumerateDevices", sinty.VariantTuple0(),
+                fn(reply Option<sinty.Variant>,
+                    problem String) void capture($scan, bus) {
+                    discard problem
+                    match reply {
+                        Some(found): { panelChargingDevices(scan.Pointer(), bus,
+                            found) }
+                        None: { panelChargingShow(scan.Pointer()) }
+                    }
+                })
+        }
+        None: { panelChargingShow(scan.Pointer()) }
+    }
+}
+
+fn panelChargingQueue(state *void, connection Option<sinty.Bus>) void {
+    if sinty.ObjectNumber(state, "charging-timer", 0) != 0 return
+    const timer = glib.TimeoutAddFull(0, 400, fn() bool capture(state,
+        connection) {
+        sinty.ForgetObjectData(state, "charging-timer")
+        panelChargingSync(state, connection)
+        return false
+    })
+    sinty.SetObjectNumber(state, "charging-timer", f64.From(timer))
+}
+
+fn panelChargingUdev(button sit.Button, connection Option<sinty.Bus>) void {
+    const state = button.Pointer()
+    const client = system.WatchUevents(texts.Lines("usb\ntypec\npower_supply"),
+        fn(happened String, subsystem String, device String) void capture(state,
+            connection) {
+            discard happened
+            discard subsystem
+            discard device
+            panelChargingQueue(state, connection)
+        })
+    if isNull(client) return
+    sinty.SetObjectReference(state, "udev", client)
+    gobject.Unref(client)
+    discard button.ConnectDestroy(fn() void capture(
+        state) { sinty.ForgetObjectData(state, "udev") })
+}
+
+fn panelChargingWatch(button sit.Button, bus sinty.Bus) void {
+    const state = button.Pointer()
+    sinty.SetObjectReference(state, "power-bus", bus.Pointer())
+    gobject.Unref(bus.Pointer())
+    const added = services.WatchSignal(bus, services.UPowerRemote(),
+        "DeviceAdded",
+        fn(args sinty.Variant) void capture(state,
+            bus) { discard args panelChargingQueue(state, .Some(bus)) })
+    const removed = services.WatchSignal(bus, services.UPowerRemote(),
+        "DeviceRemoved",
+        fn(args sinty.Variant) void capture(state,
+            bus) { discard args panelChargingQueue(state, .Some(bus)) })
+    const changed = bus.Subscribe("org.freedesktop.UPower",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", "", "org.freedesktop.UPower.Device",
+        fn(sender String, args sinty.Variant) void capture(state, bus) {
+            discard sender
+            discard args
+            panelChargingQueue(state, .Some(bus))
+        })
+    discard button.ConnectDestroy(fn() void capture(bus, added, removed,
+        changed) {
+        bus.Unsubscribe(added)
+        bus.Unsubscribe(removed)
+        bus.Unsubscribe(changed)
+    })
+}
+
+fn panelDeviceChargingIndicator(emitter sinty.Emitter) sit.Button {
+    const button = panelIndicatorButton("device-charging-indicator")
+    const icon = sit.NewImageFromIconName("device-charging-symbolic")
+    icon.SetPixelSize(16)
+    const bin = sinty.NewMotionBin(icon)
+    button.SetChild(bin.Widget)
+    const state = button.Pointer()
+    sinty.SetObjectPointer(state, "device", icon.Pointer())
+    sinty.SetObjectPointer(state, "motion-bin", bin.Widget.Pointer())
+    discard button.ConnectClicked(fn() void capture(emitter) {
+        desktopTextEvent(emitter, shellOpenSettingsCode(), "power")
+    })
+    const connection = sinty.SystemBus()
+    match connection {
+        Some(bus): { panelChargingWatch(button, bus) }
+        None: {}
+    }
+    panelChargingUdev(button, connection)
+    discard button.ConnectDestroy(fn() void capture(state) {
+        dictationDropTimer(state, "charging-timer")
+        panelChargingCancel(state)
+    })
+    panelChargingSync(state, connection)
+    button
+}

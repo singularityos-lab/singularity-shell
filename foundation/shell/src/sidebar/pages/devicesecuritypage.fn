@@ -1,79 +1,570 @@
 package shell
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.glib as glib
+import sit.gobject
+import texts
 
-// Device Security page summarizing TPM, Secure Boot, disk encryption and key.
-struct DeviceSecurityPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Hardware security chip (TPM) status row.
-    TpmRow SettingsValueRow
-    // UEFI Secure Boot status row.
-    SecureBootRow SettingsValueRow
-    // Disk encryption status row.
-    DiskEncryptionRow SettingsValueRow
-    // Firmware security level status row.
-    FirmwareRow SettingsValueRow
+fn deviceSecurityRoot() String {
+    glib.Getenv("SINGULARITY_SECURITY_ROOT")
 }
 
-// Constructs the DeviceSecurityPage wired to Sinty Key subpage callback.
-fn NewDeviceSecurityPage(
-    tpmStatus String,
-    bootStatus String,
-    diskStatus String,
-    firmwareStatus String,
-    $onBack fn() void,
-    $onSintyKey fn() void
-) DeviceSecurityPage {
-    const page = NewSettingsPage(i18n.Tr("Security"), $onBack)
+fn deviceSecurityLocal() system.DeviceSecurity {
+    system.ReadDeviceSecurity(deviceSecurityRoot(), glib.GetHomeDir())
+}
 
-    const prot = sinty.NewPreferencesGroup(i18n.Tr("Protection"))
-    const tpmRow = NewSettingsValueRow(
-        i18n.Tr("Security Chip"),
-        "",
-        tpmStatus
-    )
-    const bootRow = NewSettingsValueRow(
-        i18n.Tr("Secure Boot"),
-        "",
-        bootStatus
-    )
-    const diskRow = NewSettingsValueRow(
-        i18n.Tr("Disk Encryption"),
-        "",
-        diskStatus
-    )
-    prot.AddRow(tpmRow.Row.Row)
-    prot.AddRow(bootRow.Row.Row)
-    prot.AddRow(diskRow.Row.Row)
-    page.AddGroup(prot)
-
-    const keyGroup = sinty.NewPreferencesGroup("")
-    keyGroup.AddRow(
-        NewSettingsNavRow(
-            i18n.Tr("Sinty Key"),
-            i18n.Tr("Your files on a USB drive, opened with your PIN"),
-            "sinty-key-symbolic",
-            $onSintyKey
-        ).Row
-    )
-    page.AddGroup(keyGroup)
-
-    const fw = sinty.NewPreferencesGroup(i18n.Tr("Firmware Security"))
-    const fwRow = NewSettingsValueRow(
-        i18n.Tr("Firmware Level"),
-        "",
-        firmwareStatus
-    )
-    fw.AddRow(fwRow.Row.Row)
-    page.AddGroup(fw)
-
-    DeviceSecurityPage {
-        Page = page
-        TpmRow = tpmRow
-        SecureBootRow = bootRow
-        DiskEncryptionRow = diskRow
-        FirmwareRow = fwRow
+// Sums up the Secure Boot, TPM and disk encryption state in one line for
+// the System page.
+fn DeviceSecuritySummary() String {
+    const local = deviceSecurityLocal()
+    var parts = texts.NewList()
+    match local.SecureBoot {
+        Enabled: parts.Append(i18n.Tr("Secure Boot on"))
+        Disabled: parts.Append(i18n.Tr("Secure Boot off"))
+        SetupMode: parts.Append(i18n.Tr("Secure Boot off"))
+        Unsupported: parts.Append(i18n.Tr("no Secure Boot"))
+        Unknown: {}
     }
+    if local.TpmPresent {
+        if local.TpmVersion != "" {
+            parts.Append(i18n.Fill1(i18n.Tr("TPM %s"), local.TpmVersion))
+        } else {
+            parts.Append(i18n.Tr("TPM"))
+        }
+    } else {
+        parts.Append(i18n.Tr("no TPM"))
+    }
+    match local.Encryption {
+        Encrypted: parts.Append(i18n.Tr("disk encrypted"))
+        NotEncrypted: parts.Append(i18n.Tr("disk not encrypted"))
+        Unknown: {}
+    }
+    const joined = texts.Join(parts, ", ")
+    capitalize(joined)
+}
+
+fn deviceSecurityLevelExplanation(level i32) String {
+    if level == 0 {
+        return i18n.Tr(
+            "Basic firmware protections are missing, or a runtime problem " +
+            "was found."
+        )
+    }
+    if level == 1 return i18n.Tr("Essential firmware protections in place.")
+    if level == 2 {
+        return i18n.Tr("Essential and important protections in place.")
+    }
+    if level == 3 {
+        return i18n.Tr("Protections against uncommon attacks also in place.")
+    }
+    if level == 4 return i18n.Tr("Runtime protections also in place.")
+    if level == 5 {
+        return i18n.Tr("The system can prove to others that it is untampered.")
+    }
+    i18n.Tr("Couldn't determine the level on this computer.")
+}
+
+// Holds a protection row with its status icon.
+struct deviceSecurityRow {
+    row sinty.ActionRow
+    icon sit.Image
+
+    fn handle(self) deviceSecurityRow {
+        deviceSecurityRow {
+            row = sinty.ActionRowFrom(self.row.Row.Pointer())
+            icon = sit.ImageFrom(self.icon.Pointer(), false)
+        }
+    }
+
+    // Shows a check for good, a warning for bad, nothing when unknown.
+    fn status(self, good Option<bool>) void {
+        const value = match good {
+            Some(found): found
+            None: {
+                self.icon.SetVisible(false)
+                return
+            }
+        }
+        self.icon.SetVisible(true)
+        self.icon.RemoveCssClass("success")
+        self.icon.RemoveCssClass("warning")
+        if value {
+            self.icon.SetFromIconName("object-select-symbolic")
+            self.icon.AddCssClass("success")
+            return
+        }
+        self.icon.SetFromIconName("dialog-warning-symbolic")
+        self.icon.AddCssClass("warning")
+    }
+}
+
+fn newDeviceSecurityRow(title String, icon String) deviceSecurityRow {
+    const row = sinty.NewActionRow(title, "")
+    row.SetIconName(icon)
+    const image = sit.NewImage()
+    image.SetValign(.Center)
+    image.SetVisible(false)
+    row.AddSuffix(image)
+    deviceSecurityRow {
+        row = row
+        icon = image
+    }
+}
+
+// The Security page: TPM, Secure Boot and disk encryption, the Sinty Key,
+// and the firmware checks fwupd rates on the Host Security ID scale.
+struct DeviceSecurityPage {
+    // Holds the page.
+    Page SettingsPage
+    protection sinty.PreferencesGroup
+    tpm deviceSecurityRow
+    boot deviceSecurityRow
+    disk deviceSecurityRow
+    firmware sinty.PreferencesGroup
+
+    fn handle(self) DeviceSecurityPage {
+        DeviceSecurityPage {
+            Page = SettingsPageFrom(self.Page.Root.Pointer())
+            protection = sinty.PreferencesGroupFrom(
+                self.protection.Root.Pointer())
+            tpm = self.tpm.handle()
+            boot = self.boot.handle()
+            disk = self.disk.handle()
+            firmware = sinty.PreferencesGroupFrom(self.firmware.Root.Pointer())
+        }
+    }
+
+    fn showTpm(self, present bool, version String) void {
+        if !present {
+            self.tpm.row.SetTitle(i18n.Tr("Security Chip"))
+            self.tpm.row.SetSubtitle(
+                i18n.Tr(
+                    "Not found. Encryption keys are not bound to this " +
+                    "hardware.")
+            )
+            self.tpm.status(.Some(false))
+            return
+        }
+        var title = i18n.Tr("TPM")
+        if version != "" {
+            title = i18n.Fill1(i18n.Tr("TPM %s"), version)
+        }
+        self.tpm.row.SetTitle(title)
+        self.tpm.row.SetSubtitle(
+            i18n.Tr("Present. Protects encryption keys and measures the boot.")
+        )
+        self.tpm.status(.Some(version != "1.2"))
+        if version == "1.2" {
+            self.tpm.row.SetSubtitle(
+                i18n.Tr(
+                    "Present, version 1.2. Some protections require TPM 2.0.")
+            )
+        }
+    }
+
+    fn showSecureBoot(self, state system.SecureBootState) void {
+        match state {
+            Enabled: {
+                self.boot.row.SetSubtitle(
+                    i18n.Tr("On. Only signed boot loaders and kernels start.")
+                )
+                self.boot.status(.Some(true))
+            }
+            Disabled: {
+                self.boot.row.SetSubtitle(
+                    i18n.Tr(
+                        "Off. Any boot loader starts, including malicious " +
+                        "ones. Turn it on in the firmware setup."
+                    )
+                )
+                self.boot.status(.Some(false))
+            }
+            SetupMode: {
+                self.boot.row.SetSubtitle(
+                    i18n.Tr(
+                        "Setup mode. No keys enrolled, nothing is verified " +
+                        "at boot.")
+                )
+                self.boot.status(.Some(false))
+            }
+            Unsupported: {
+                self.boot.row.SetSubtitle(i18n.Tr(
+                    "Not supported in legacy BIOS mode."))
+                self.boot.status(.Some(false))
+            }
+            Unknown: {
+                self.boot.row.SetSubtitle(
+                    i18n.Tr("Unknown. The firmware does not report it.")
+                )
+                self.boot.status(.None)
+            }
+        }
+    }
+
+    fn showLocal(self, local system.DeviceSecurity) void {
+        self.showTpm(local.TpmPresent, local.TpmVersion)
+        self.showSecureBoot(local.SecureBoot)
+        match local.Encryption {
+            Encrypted: {
+                var subtitle = i18n.Fill1(
+                    i18n.Tr("Encrypted with %s. Unreadable without the key."),
+                    local.EncryptionMethod
+                )
+                if local.EncryptionScope == "home" {
+                    subtitle = i18n.Fill1(
+                        i18n.Tr(
+                            "Home folder encrypted with %s. Unreadable " +
+                            "without your password."
+                        ),
+                        local.EncryptionMethod
+                    )
+                }
+                self.disk.row.SetSubtitle(subtitle)
+                self.disk.status(.Some(true))
+            }
+            NotEncrypted: {
+                self.disk.row.SetSubtitle(
+                    i18n.Tr(
+                        "Not encrypted. Anyone with the disk can read your " +
+                        "files.")
+                )
+                self.disk.status(.Some(false))
+            }
+            Unknown: {
+                self.disk.row.SetSubtitle(
+                    i18n.Tr("Unknown. Couldn't read the storage layout.")
+                )
+                self.disk.status(.None)
+            }
+        }
+    }
+
+    fn loadFirmware(self, local system.DeviceSecurity) void {
+        const page = self.handle()
+        const tpmPresent = local.TpmPresent
+        const bootUnknown = match local.SecureBoot {
+            Unknown: true
+            _: false
+        }
+        const queued = sinty.RunWithResult<FirmwareSecurity>(
+            fn() FirmwareSecurity {
+                readFirmwareSecurity()
+            },
+            fn(found FirmwareSecurity) void capture(page, tpmPresent,
+                bootUnknown) {
+                page.showFirmware(found, tpmPresent, bootUnknown)
+            }
+        )
+        if !queued {
+            self.notAvailable(i18n.Tr("Requires fwupd."),
+                "dialog-information-symbolic")
+        }
+    }
+
+    fn notAvailable(self, subtitle String, icon String) void {
+        const row = sinty.NewActionRow(i18n.Tr("Not Available"), subtitle)
+        row.SetIconName(icon)
+        self.firmware.AddRow(row.Row)
+    }
+
+    fn showFirmware(
+        self,
+        found FirmwareSecurity,
+        tpmPresent bool,
+        bootUnknown bool
+    ) void {
+        if !found.Present {
+            self.notAvailable(i18n.Tr("Requires fwupd."),
+                "dialog-information-symbolic")
+            return
+        }
+        if found.Problem != "" {
+            self.notAvailable(found.Problem, "dialog-warning-symbolic")
+            return
+        }
+        const attrs = col.CloneVec(found.Attrs)
+        self.showFirmwareChecks(attrs, tpmPresent, bootUnknown)
+        self.addLevel(found.HostSecurityId)
+        self.addChecks(attrs)
+    }
+
+    fn showFirmwareChecks(
+        self,
+        attrs col.Vec<services.SecurityAttr>,
+        tpmPresent bool,
+        bootUnknown bool
+    ) void {
+        var index = 0
+        while index < attrs.Len() {
+            const attr = col.At(attrs, index)
+            index += 1
+            if attr.Obsoleted() continue
+            if attr.AppstreamId == "org.fwupd.hsi.Tpm.Version20" &&
+                !tpmPresent {
+                var version = ""
+                if attr.Success() {
+                    version = "2.0"
+                }
+                self.showTpm(attr.Success(), version)
+                continue
+            }
+            if attr.AppstreamId == "org.fwupd.hsi.Uefi.SecureBoot" &&
+                bootUnknown {
+                if attr.Success() {
+                    self.showSecureBoot(.Enabled)
+                } else {
+                    self.showSecureBoot(.Disabled)
+                }
+            }
+        }
+    }
+
+    fn addLevel(self, hostSecurityId String) void {
+        const level = services.HsiLevel(hostSecurityId)
+        var title = i18n.Tr("Security Level Unknown")
+        if level >= 0 {
+            title = i18n.Fill1(i18n.Tr("Security Level %d"), "${level}")
+        }
+        const row = sinty.NewActionRow(title,
+            deviceSecurityLevelExplanation(level))
+        row.SetIconName("security-high-symbolic")
+        if services.HsiHasRuntimeIssue(hostSecurityId) {
+            row.SetSubtitle(
+                i18n.Fill1(
+                    i18n.Tr("%s A runtime problem was found."),
+                    deviceSecurityLevelExplanation(level)
+                )
+            )
+        }
+        const words = texts.Split(hostSecurityId, 32)
+        var shown = ""
+        if words.Len() > 0 {
+            shown = words.At(0) + ""
+        }
+        const label = sit.NewLabel(shown)
+        label.AddCssClass("dim-label")
+        label.SetValign(.Center)
+        row.AddSuffix(label)
+        self.firmware.AddRow(row.Row)
+    }
+
+    fn addChecks(self, attrs col.Vec<services.SecurityAttr>) void {
+        var failing = col.NewVec<services.SecurityAttr>()
+        var passing = col.NewVec<services.SecurityAttr>()
+        var index = 0
+        while index < attrs.Len() {
+            const attr = col.At(attrs, index)
+            index += 1
+            if attr.Failing() {
+                failing.Push(attr.Clone())
+                continue
+            }
+            if attr.Success() && !attr.Obsoleted() && attr.Level > 0 {
+                passing.Push(attr.Clone())
+            }
+        }
+        sortSecurityAttrsByLevel(&failing)
+        if failing.Len() > 0 {
+            self.firmware.AddRow(failingChecksRow(failing))
+        }
+        if passing.Len() > 0 {
+            self.firmware.AddRow(passingChecksRow(passing))
+        }
+    }
+}
+
+fn sortSecurityAttrsByLevel(&list col.Vec<services.SecurityAttr>) void {
+    var i = 1
+    while i < list.Len() {
+        var j = i
+        while j > 0 && col.At(list, j - 1).Level > col.At(list, j).Level {
+            list.Swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn failingChecksRow(failing col.Vec<services.SecurityAttr>) sit.Widget {
+    const count = failing.Len()
+    const expander = sinty.NewExpanderRow(
+        i18n.Tr("Checks That Failed"),
+        i18n.Fill1(
+            i18n.TrN("%d check needs attention", "%d checks need attention",
+                count),
+            "${count}"
+        ),
+        "dialog-warning-symbolic"
+    )
+    var index = 0
+    while index < count {
+        const attr = col.At(failing, index)
+        index += 1
+        var detail = attr.ResultText() + " " + attr.Explanation()
+        const advice = attr.Advice()
+        if advice != "" {
+            detail = detail + " " + advice
+        }
+        const row = sinty.NewActionRow(attr.Title(), detail)
+        if attr.Level > 0 {
+            const level = sit.NewLabel("HSI:${attr.Level}")
+            level.AddCssClass("dim-label")
+            level.SetValign(.Center)
+            row.AddSuffix(level)
+        }
+        expander.AddRow(row.Row)
+    }
+    expander.SetExpanded(true)
+    sit.WidgetFrom(expander.Row().Pointer(), false)
+}
+
+fn passingChecksRow(passing col.Vec<services.SecurityAttr>) sit.Widget {
+    const count = passing.Len()
+    const expander = sinty.NewExpanderRow(
+        i18n.Tr("Checks That Passed"),
+        i18n.Fill1(i18n.TrN("%d check", "%d checks", count), "${count}"),
+        "object-select-symbolic"
+    )
+    var index = 0
+    while index < count {
+        const attr = col.At(passing, index)
+        index += 1
+        expander.AddRow(sinty.NewActionRow(attr.Title(),
+            attr.Explanation()).Row)
+    }
+    sit.WidgetFrom(expander.Row().Pointer(), false)
+}
+
+// Holds what the worker read from fwupd for the Security page.
+struct FirmwareSecurity {
+    // Tells whether fwupd answered.
+    Present bool
+    // Holds the Host Security ID.
+    HostSecurityId String
+    // Holds the checks, or the error.
+    Attrs col.Vec<services.SecurityAttr>
+    // Stores the firmware query error when the security data is unavailable.
+    Problem String
+}
+
+fn readFirmwareSecurity() FirmwareSecurity {
+    const missing = FirmwareSecurity {
+        Present = false
+        HostSecurityId = ""
+        Attrs = col.NewVec<services.SecurityAttr>()
+        Problem = ""
+    }
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            return missing
+        }
+    }
+    const result = deviceFirmwareSecurity(bus, $missing)
+    gobject.Unref(bus.Pointer())
+    result
+}
+
+fn deviceFirmwareSecurity(
+    bus sinty.Bus,
+    $missing FirmwareSecurity
+) FirmwareSecurity {
+    if !services.FirmwareServicePresent(bus) return missing
+    const daemon = services.ReadFirmwareDaemon(bus) else {
+        return missing
+    }
+    const attrs = services.FirmwareSecurityAttrs(bus) else problem {
+        return FirmwareSecurity {
+            Present = true
+            HostSecurityId = ""
+            Attrs = col.NewVec<services.SecurityAttr>()
+            Problem = problem + ""
+        }
+    }
+    FirmwareSecurity {
+        Present = true
+        HostSecurityId = daemon.HostSecurityId + ""
+        Attrs = attrs
+        Problem = ""
+    }
+}
+
+// Creates the Security page and reads the local and firmware state.
+fn NewDeviceSecurityPage(settingsView SettingsView) DeviceSecurityPage {
+    const owner = settingsView.Handle()
+    const settingsPage = NewSettingsPage(i18n.Tr("Security"),
+        fn() void capture(owner) {
+            SettingsViewHandle(owner, false).NavigateTo("system")
+        })
+    settingsPage.BackButton.SetVisible(true)
+    const protection = sinty.NewPreferencesGroup(i18n.Tr("Protection"))
+    const tpm = newDeviceSecurityRow(i18n.Tr("Security Chip"),
+        "changes-prevent-symbolic")
+    const boot = newDeviceSecurityRow(i18n.Tr("Secure Boot"),
+        "system-reboot-symbolic")
+    const disk = newDeviceSecurityRow(
+        i18n.Tr("Disk Encryption"),
+        "drive-harddisk-symbolic"
+    )
+    protection.AddRow(tpm.row.Row)
+    protection.AddRow(boot.row.Row)
+    protection.AddRow(disk.row.Row)
+    settingsPage.AddGroup(protection)
+    if SintyKeyClientInstalled() {
+        const keyGroup = sinty.NewPreferencesGroup("")
+        const keyRow = sinty.NewActionRow(
+            i18n.Tr("Sinty Key"),
+            i18n.Tr(
+                "Your files on a USB drive, unlocked with your PIN on any " +
+                "Sinty OS computer."
+            )
+        )
+        keyRow.SetIconName("drive-removable-media-symbolic")
+        keyRow.Row.SetActivatable(true)
+        keyRow.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+        const viewPointer = settingsView.Handle()
+        keyRow.OnActivated(fn() void capture(viewPointer) {
+            OpenSintyKeyPage(SettingsViewHandle(viewPointer, false))
+        })
+        keyGroup.AddRow(keyRow.Row)
+        settingsPage.AddGroup(keyGroup)
+    }
+    const firmware = sinty.NewDescribedPreferencesGroup(
+        i18n.Tr("Firmware Security"),
+        i18n.Tr("fwupd checks, rated 0 to 5 on the Host Security ID scale.")
+    )
+    settingsPage.AddGroup(firmware)
+    const page = DeviceSecurityPage {
+        Page = settingsPage
+        protection = protection
+        tpm = tpm
+        boot = boot
+        disk = disk
+        firmware = firmware
+    }
+    const local = deviceSecurityLocal()
+    page.showLocal(local)
+    page.loadFirmware(local)
+    page
+}
+
+fn openDeviceSecurity(owner *void) void {
+    const holder = SettingsViewHandle(owner, false)
+    const page = NewDeviceSecurityPage(holder)
+    holder.OpenSubpage(page.Page, "device-security")
+}
+
+fn deviceSecurityLink(holder SettingsView) sinty.ActionRow {
+    const owner = holder.Handle()
+    const row = NewSettingsNavRow(i18n.Tr("Device Security"),
+        DeviceSecuritySummary(), "security-high-symbolic",
+        fn() void capture(owner) { openDeviceSecurity(owner) })
+    row.Row.SetActivatable(true)
+    row.OnActivated(fn() void capture(owner) { openDeviceSecurity(owner) })
+    row
 }

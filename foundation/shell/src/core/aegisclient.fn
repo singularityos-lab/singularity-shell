@@ -2,10 +2,11 @@ package shell
 
 import sinty
 import sinty.i18n
+import sinty.numeric
 import sinty.json as sjson
 import sit
-import sit.gio as gio
 import sit.glib
+import sit.gobject
 import std.format
 import std.json as json
 import std.parse
@@ -24,8 +25,11 @@ fn desktopAegisCloseCode() u64 { 150 }
 fn desktopAegisWeatherCode() u64 { 151 }
 fn desktopAegisDismissedCode() u64 { 152 }
 
-fn callAegis(method String, args sinty.Variant,
-    $done fn(Option<sinty.Variant>, String) void) void {
+fn callAegis(
+    method String,
+    args sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void
+) void {
     const bus = match sinty.SessionBus() {
         Some(found): found
         None: {
@@ -35,6 +39,7 @@ fn callAegis(method String, args sinty.Variant,
     }
     bus.CallWith(aegisName(), aegisPath(), aegisName(), method, args, 4,
         5000, $done)
+    gobject.Unref(bus.Pointer())
 }
 
 fn aegisMemberInt(&fields json.Object, key String) i64 {
@@ -61,11 +66,15 @@ fn aegisCoordinate(&fields json.Object, key String, limit f64) String {
 }
 
 fn aegisAlert(&fields json.Object) AegisAlertData {
-    const raised = aegisMemberInt(&fields, "raised")
+    const sent = aegisMemberInt(&fields, "sent")
+    const raised = if sent > 0 { sent } else { aegisMemberInt(&fields,
+        "raised") }
     const until = aegisMemberInt(&fields, "dismissable_at")
     const left = until - glib.GetRealTime() / 1000000
     var time = ""
-    if raised > 0 { time = glib.FormatLocalTime(glib.LocalTimeAt(raised), "%H:%M") }
+    if raised > 0 {
+        time = glib.FormatLocalTime(glib.LocalTimeAt(raised), "%H:%M")
+    }
     AegisAlertData {
         Id = historyMemberText(&fields, "id", "")
         Kind = historyMemberText(&fields, "kind", "other")
@@ -166,14 +175,19 @@ fn readAegisSos(data String) AegisSosData {
                 _: {}
             }
             details.HasPhoneLine = aegisMemberInt(&fields, "lines") > 0
-            details.Contacts = readAegisContacts(sjson.TakeArray(&fields, "contacts"))
-            details.MedicalLines = readAegisMedical(sjson.TakeObject(&fields, "medical"))
+            details.Contacts = readAegisContacts(sjson.TakeArray(&fields,
+                "contacts"))
+            details.MedicalLines = readAegisMedical(sjson.TakeObject(&fields,
+                "medical"))
             if historyMemberFlag(&fields, "located") {
                 const lat = aegisCoordinate(&fields, "lat", 90.0)
                 const lon = aegisCoordinate(&fields, "lon", 180.0)
                 if lat != "" && lon != "" {
+                    const latitude = parse.F64(lat) else { return details }
+                    const longitude = parse.F64(lon) else { return details }
                     details.Located = true
-                    details.PositionText = lat + ", " + lon
+                    details.PositionText = numeric.Fixed(latitude, 4) + ", " +
+                        numeric.Fixed(longitude, 4)
                 }
             }
         }
@@ -202,6 +216,7 @@ fn soundAegisAlarm() void {
     }
 }
 
+// Desktop presentation of Aegis alerts and emergency requests.
 struct DesktopAegis {
     dialog AegisDialog
     seen texts.List
@@ -211,13 +226,19 @@ struct DesktopAegis {
     owner u32
     pendingSos bool
 
-    fn Alert(&self, data String, catalog DesktopAppCatalog, emitter sinty.Emitter) void {
+    // Displays an alert with the requesting application's identity.
+    fn Alert(
+        &self,
+        data String,
+        catalog DesktopAppCatalog,
+        emitter sinty.Emitter
+    ) void {
         if text.ByteLen(data) > 1048576 return
         const root = json.Parse(data) else { return }
         var known = texts.NewList()
-        var fresh Option<AegisAlertData> = .None
-        var selected = false
-        var current = false
+        var top Option<AegisAlertData> = .None
+        var fresh = false
+        var ring = false
         match root {
             Array(values): {
                 var list = values
@@ -230,13 +251,15 @@ struct DesktopAegis {
                         Object(object): {
                             var fields = object
                             const alert = aegisAlert(&fields)
-                            if alert.Id == "" || known.Contains(alert.Id) continue
-                            known.Append(alert.Id + "")
-                            if alert.Id == self.dialog.CurrentId { current = true }
-                            if !selected && !self.seen.Contains(alert.Id) {
-                                fresh = .Some(alert)
-                                selected = true
+                            if alert.Id == "" || known.Contains(alert.Id) {
+                                continue
                             }
+                            known.Append(alert.Id + "")
+                            if !fresh && !self.seen.Contains(alert.Id) {
+                                fresh = true
+                                ring = alert.Danger
+                            }
+                            if known.Len() == 1 { top = .Some($alert) }
                         }
                         _: {}
                     }
@@ -245,35 +268,44 @@ struct DesktopAegis {
             _: { return }
         }
         self.seen = known
-        match fresh {
+        if !ring && !self.dialog.Window.GetVisible() return
+        match top {
             Some(alert): {
                 self.until = glib.GetRealTime() / 1000000 + alert.SecondsHeld
-                soundAegisAlarm()
                 const weather = catalog.Resolve("dev.sinty.weather.desktop")
                 var installed = false
                 match weather {
                     Some(info): { discard info installed = true }
                     None: {}
                 }
-                self.dialog.ShowAlert(alert, installed, emitter.Handler(desktopAegisTickCode()))
+                if ring {
+                    soundAegisAlarm()
+                    self.dialog.ShowAlert(alert, installed,
+                        emitter.Handler(desktopAegisTickCode()))
+                } else {
+                    self.dialog.FillAlert(alert, installed)
+                }
             }
             None: {
-                if !current && self.dialog.Stack.GetVisibleChildName() == "alert" {
+                if self.dialog.Stack.GetVisibleChildName() == "alert" {
                     self.dialog.CloseDialog()
                 }
             }
         }
     }
 
+    // Updates the active alert countdown.
     fn Tick(self) void {
         self.dialog.UpdateHold(self.until - glib.GetRealTime() / 1000000)
     }
 
+    // Opens the emergency request dialog.
     fn ShowSos(&self, emitter sinty.Emitter) void {
         if self.pendingSos return
         self.pendingSos = true
         callAegis("Sos", sinty.VariantTuple0(),
-            fn(reply Option<sinty.Variant>, failure String) void capture(emitter) {
+            fn(reply Option<sinty.Variant>,
+                failure String) void capture(emitter) {
                 discard failure
                 var data = ""
                 match reply {
@@ -284,16 +316,20 @@ struct DesktopAegis {
             })
     }
 
+    // Updates the dialog with the response from Aegis.
     fn SosDetails(&self, data String, emitter sinty.Emitter) void {
         self.pendingSos = false
-        self.dialog.ShowSos(readAegisSos(data), emitter.Handler(desktopAegisTickCode()))
+        self.dialog.ShowSos(readAegisSos(data),
+            emitter.Handler(desktopAegisTickCode()))
     }
 
+    // Requests dismissal of the current alert.
     fn Dismiss(self, emitter sinty.Emitter) void {
         const id = self.dialog.CurrentId + ""
         if id == "" || self.until > glib.GetRealTime() / 1000000 return
         callAegis("Dismiss", sinty.VariantTuple1(sinty.VariantText(id)),
-            fn(reply Option<sinty.Variant>, failure String) void capture(emitter, id) {
+            fn(reply Option<sinty.Variant>,
+                failure String) void capture(emitter, id) {
                 const result = match reply {
                     Some(available): available.Copy()
                     None: {
@@ -307,10 +343,12 @@ struct DesktopAegis {
             })
     }
 
+    // Closes the current Aegis surface.
     fn Close(&self) void {
         self.dialog.CloseDialog()
     }
 
+    // Releases the alert window and service watches.
     fn Stop(&self) void {
         self.Close()
         self.dialog.Window.Destroy()
@@ -318,6 +356,7 @@ struct DesktopAegis {
             Some(bus): {
                 bus.Unsubscribe(self.changes)
                 bus.Unsubscribe(self.owner)
+                gobject.Unref(bus.Pointer())
             }
             None: {}
         }
@@ -330,30 +369,52 @@ fn refreshAegisAlerts(emitter sinty.Emitter) void {
             discard failure
             const result = match reply {
                 Some(available): available.Copy()
-                None: { return }
+                None: {
+                    desktopTextEvent(emitter, desktopAegisAlertCode(), "[]")
+                    return
+                }
             }
-            desktopTextEvent(emitter, desktopAegisAlertCode(), result.At(0).Text())
+            desktopTextEvent(emitter, desktopAegisAlertCode(),
+                result.At(0).Text())
         })
 }
 
+// Subscribes the desktop to Aegis alerts.
 fn StartDesktopAegis(app sit.Application, emitter sinty.Emitter) DesktopAegis {
     const dialog = NewAegisDialog(app, emitter.Handler(desktopAegisSosCode()),
-        emitter.Handler(desktopAegisWeatherCode()), emitter.Handler(desktopAegisDismissCode()),
-        emitter.Handler(desktopAegisCloseCode()), emitter.Handler(desktopAegisCloseCode()))
+        emitter.Handler(desktopAegisWeatherCode()),
+            emitter.Handler(desktopAegisDismissCode()),
+        emitter.Handler(desktopAegisCloseCode()), fn() void capture(emitter) {
+            const owner = desktopApplicationPointer()
+            if !isNull(owner) {
+                match panelAegisTop(owner) {
+                    Some(alert): {
+                        discard alert
+                        emitter.Emit(desktopPanelAegisCode())
+                        return
+                    }
+                    None: {}
+                }
+            }
+            emitter.Emit(desktopAegisCloseCode())
+        })
     const bus = sinty.SessionBus()
     var result = DesktopAegis { dialog = dialog seen = texts.NewList()
         until = 0 bus = bus changes = 0 owner = 0 pendingSos = false }
     match bus {
         Some(connection): {
-            result.changes = connection.Subscribe(aegisName(), aegisName(), "Changed",
-                aegisPath(), "", fn(sender String, values sinty.Variant) void capture(emitter) {
+            result.changes = connection.Subscribe(aegisName(), aegisName(),
+                "Changed",
+                aegisPath(), "", fn(sender String,
+                    values sinty.Variant) void capture(emitter) {
                     discard sender
                     discard values
                     refreshAegisAlerts(emitter)
                 })
             result.owner = connection.WatchName(aegisName(),
                 fn(present bool) void capture(emitter) {
-                    if present { refreshAegisAlerts(emitter) }
+                    discard present
+                    refreshAegisAlerts(emitter)
                 })
             refreshAegisAlerts(emitter)
         }

@@ -1,0 +1,247 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.services as services
+import sit
+import sit.glib
+import std.collections
+import std.format
+import std.text
+import texts
+
+fn privacyAgo(when i64, now i64) String {
+    if when <= 0 || when > now return ""
+    const minutes = i32.From((now - when) / 60000000) else { return "" }
+    if minutes < 1 return i18n.Tr("Used just now")
+    if minutes < 60 {
+        return i18n.Fill1(i18n.TrN("Used %d minute ago", "Used %d minutes ago",
+            minutes), format.I32(minutes))
+    }
+    const hours = minutes / 60
+    if hours < 24 {
+        return i18n.Fill1(i18n.TrN("Used %d hour ago", "Used %d hours ago",
+            hours), format.I32(hours))
+    }
+    const days = hours / 24
+    i18n.Fill1(i18n.TrN("Used %d day ago", "Used %d days ago", days),
+        format.I32(days))
+}
+
+fn privacyActivityRow(
+    owner *void,
+    catalog DesktopAppCatalog,
+    app String,
+    name String,
+    message String,
+    icon String
+) sinty.ActionRow {
+    var title = text.Copy(name)
+    if app != "" { title = NotificationAppDisplayName(catalog, app) }
+    if title == "" { title = i18n.Tr("Unknown App") }
+    const row = sinty.NewActionRow(title, message)
+    row.AddPrefix(sit.NewImageFromIconName(icon))
+    row.Row.SetActivatable(false)
+    match NotificationAppInfo(catalog, app) {
+        Some(found): {
+            row.Row.SetActivatable(true)
+            row.AddSuffix(notificationChevron())
+            const id = found.GetId()
+            row.OnActivated(fn() void capture(owner, $id) {
+                openInstalledApp(owner, id, "privacy")
+            })
+        }
+        None: {}
+    }
+    row
+}
+
+fn privacyRecent(group sinty.PreferencesGroup, owner *void) void {
+    const now = glib.GetRealTime()
+    var entries = services.RecentPrivacyUsage(services.PrivacyUsagePath(),
+        now, 86400000000)
+    const catalog = notificationCatalog()
+    group.Clear()
+    while group.RowCount() < 3 {
+        match entries.Dequeue() {
+            Some(item): {
+                const message = i18n.Fill2(i18n.Tr("%s: %s"),
+                    privacyCategoryTitle(item.Category), privacyAgo(item.When,
+                        now))
+                const row = privacyActivityRow(owner, catalog, item.AppId,
+                    item.AppId, message, privacyCategoryIcon(item.Category))
+                group.AddRow(row.Row)
+            }
+            None: { break }
+        }
+    }
+    group.Root.SetVisible(group.RowCount() > 0)
+}
+
+fn privacyLiveRow(
+    group sinty.PreferencesGroup,
+    owner *void,
+    catalog DesktopAppCatalog,
+    app String,
+    name String,
+    message String,
+    icon String
+) void {
+    const key = if app == "" { text.Copy(name) } else { text.Copy(app) }
+    var index = 0
+    while index < group.RowCount() {
+        const pointer = group.RowAt(index).Pointer()
+        index += 1
+        if sinty.ObjectText(pointer, "privacy-app") != key continue
+        const row = sinty.ActionRowFrom(pointer)
+        if !sinty.ObjectHas(pointer, "privacy-seen") {
+            row.SetSubtitle(message)
+        } else {
+            const previous = row.Subtitle()
+            if !texts.Split(previous, 10).Contains(message) {
+                row.SetSubtitle(previous + "\n" + message)
+            }
+        }
+        recordBackgroundUsage(pointer, app, icon)
+        sinty.SetObjectText(pointer, "privacy-seen", "1")
+        return
+    }
+    const row = privacyActivityRow(owner, catalog, app, name, message, icon)
+    recordBackgroundUsage(row.Row.Pointer(), app, icon)
+    sinty.SetObjectText(row.Row.Pointer(), "privacy-app", key)
+    sinty.SetObjectText(row.Row.Pointer(), "privacy-seen", "1")
+    group.AddRow(row.Row)
+}
+
+fn privacyLive(
+    root *void,
+    owner *void,
+    state *void,
+    $reply Option<own collections.Queue<services.BackgroundApp>>
+) void {
+    const group = sinty.PreferencesGroupFrom(root)
+    const catalog = notificationCatalog()
+    var index = 0
+    while index < group.RowCount() {
+        sinty.ForgetObjectData(group.RowAt(index).Pointer(), "privacy-seen")
+        index += 1
+    }
+    match sinty.ObjectVariant(state, "privacy-log-data") {
+        Some(data): {
+            const entries = data.At(1)
+            index = 0
+            while index < entries.Len() {
+                const item = entries.At(index)
+                index += 1
+                if item.At(4).Int64() != 0 continue
+                const app = item.At(0).Text()
+                const key = item.At(1).Text()
+                if key != "camera" && key != "microphone" continue
+                var message = i18n.Tr("Using the camera")
+                if key == "microphone" {
+                    message = i18n.Tr("Using the microphone")
+                }
+                privacyLiveRow(group, owner, catalog, app, app, message,
+                    privacyCategoryIcon(key))
+            }
+        }
+        None: {}
+    }
+    match $reply {
+        Some(found): {
+            var apps = found
+            while true {
+                match apps.Dequeue() {
+                    Some(app): {
+                        var message = text.Copy(app.Message)
+                        if message == "" {
+                            message = i18n.Tr("Running in the background")
+                        }
+                        privacyLiveRow(group, owner, catalog, app.AppId,
+                            app.AppId, message, "system-run-symbolic")
+                    }
+                    None: { break }
+                }
+            }
+        }
+        None: {}
+    }
+    index = group.RowCount()
+    while index > 0 {
+        index -= 1
+        const widget = group.RowAt(index)
+        if !sinty.ObjectHas(widget.Pointer(), "privacy-seen") {
+            group.RemoveRow(widget)
+        }
+    }
+    group.Root.SetVisible(group.RowCount() > 0)
+}
+
+fn refreshPrivacyActivity(
+    page *void,
+    owner *void,
+    state *void,
+    live *void
+) void {
+    if sinty.ObjectHas(page, "privacy-pending") return
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            privacyLive(live, owner, state, .None)
+            return
+        }
+    }
+    sinty.SetObjectText(page, "privacy-pending", "1")
+    const held = sit.WidgetFrom(page, false)
+    services.ReadBackgroundApps(bus,
+        fn($reply Option<own collections.Queue<services.BackgroundApp>>) void
+        capture($held, owner, state, live) {
+            sinty.ForgetObjectData(held.Pointer(), "privacy-pending")
+            if held.GetMapped() { privacyLive(live, owner, state, $reply) }
+        })
+}
+
+fn privacyActivityGroups(page SettingsPage, owner *void) void {
+    const current = sinty.NewPreferencesGroup(i18n.Tr("In Use Now"))
+    const recent = sinty.NewPreferencesGroup(i18n.Tr("Recently Used"))
+    current.Root.SetVisible(false)
+    recent.Root.SetVisible(false)
+    page.AddGroup(current)
+    page.AddGroup(recent)
+    const root = page.Root.Pointer()
+    const live = current.Root.Pointer()
+    const past = recent.Root.Pointer()
+    const state = sinty.ObjectPointer(owner, "privacy-state")
+    watchPrivacyLog(page.Root, state, fn(data sinty.Variant) void capture(
+        root, owner, state, live, past
+    ) {
+        discard data
+        privacyRecent(sinty.PreferencesGroupFrom(past), owner)
+        refreshPrivacyActivity(root, owner, state, live)
+    })
+    discard page.Root.ConnectMap(fn() void capture(root, owner, state, live) {
+        const timer = glib.TimeoutAddSecondsFull(0, 3,
+            fn() bool capture(root, owner, state, live) {
+                refreshPrivacyActivity(root, owner, state, live)
+                true
+            })
+        sinty.SetObjectNumber(root, "privacy-timer", f64.From(timer))
+    })
+    discard page.Root.ConnectUnmap(fn() void capture(root) {
+        const value = sinty.ObjectNumber(root, "privacy-timer", 0.0)
+        const timer = u32.From(value) else { return }
+        if timer != 0 { discard glib.SourceRemove(timer) }
+        sinty.ForgetObjectData(root, "privacy-timer")
+    })
+}
+
+fn recordBackgroundUsage(row *void, app String, icon String) void {
+    if icon != "system-run-symbolic" return
+    const now = f64.From(glib.GetMonotonicTime()) else { return }
+    const previous = sinty.ObjectNumber(row, "privacy-recorded", 0.0)
+    if previous > 0.0 && now - previous < 60000000.0 return
+    if services.RecordPrivacyUsage(services.PrivacyUsagePath(), app,
+        "background", 0) {
+        sinty.SetObjectNumber(row, "privacy-recorded", now)
+    }
+}

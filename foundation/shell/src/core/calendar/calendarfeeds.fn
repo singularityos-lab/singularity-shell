@@ -2,21 +2,18 @@ package shell
 
 import sinty
 import sinty.collections as col
-import sinty.json as sjson
+import sinty.services as services
 import sit.gio as gio
 import sit.glib
 import std.collections
 import std.format
 import std.fs
-import std.json as json
 import std.path
 import std.text
 import texts
 
 fn desktopCalendarFeedsCode() u64 { 192 }
 fn desktopCalendarSubscriptionsCode() u64 { 193 }
-
-extern c fn calendarNamedTimezone(name *const u8) *void as g_time_zone_new_identifier
 
 fn calendarIcsMoment(value String, zone String) Option<glib.LocalTime> {
     const length = text.ByteLen(value)
@@ -26,7 +23,8 @@ fn calendarIcsMoment(value String, zone String) Option<glib.LocalTime> {
     if length == 8 { iso += "T00:00:00" }
     else {
         if texts.ByteAt(value, 8) != 84 return .None
-        iso += "T" + texts.Slice(value, 9, 11) + ":" + texts.Slice(value, 11, 13) +
+        iso += "T" + texts.Slice(value, 9, 11) + ":" + texts.Slice(value, 11,
+            13) +
             ":" + texts.Slice(value, 13, 15)
         if length == 16 {
             if texts.ByteAt(value, 15) != 90 return .None
@@ -34,16 +32,7 @@ fn calendarIcsMoment(value String, zone String) Option<glib.LocalTime> {
         }
     }
     if zone == "" || length == 8 || length == 16 return calendarMoment(iso)
-    const native = glib.NewCText(zone)
-    const stamp = glib.NewCText(iso)
-    // SAFETY: the parser borrows both inputs and returns an owned date.
-    unsafe {
-        const clock = calendarNamedTimezone(native.Pointer())
-        if isNull(clock) return calendarMoment(iso)
-        const date = parseCalendarDate(stamp.Pointer(), clock)
-        dropCalendarTimezone(clock)
-        return calendarLocalTimeFromFull(date)
-    }
+    glib.LocalTimeFromIso8601(iso, zone)
 }
 
 fn calendarIcsText(value String) String {
@@ -62,7 +51,9 @@ fn calendarIcsText(value String) String {
         const next = texts.RuneAt(value, at)
         if next.Code == 78 || next.Code == 110 { result += "\n" }
         else {
-            if next.Code != 44 && next.Code != 59 && next.Code != 92 { result += slash }
+            if next.Code != 44 && next.Code != 59 && next.Code != 92 {
+                result += slash
+            }
             result += texts.Slice(value, at, at + next.Width)
         }
         at += next.Width
@@ -78,7 +69,9 @@ fn calendarIcsLines(data String) texts.List {
     while index < rows.Len() {
         var line = rows.At(index)
         index += 1
-        if text.EndsWith(line, "\r") { line = texts.Slice(line, 0, text.ByteLen(line) - 1) }
+        if text.EndsWith(line, "\r") {
+            line = texts.Slice(line, 0, text.ByteLen(line) - 1)
+        }
         if text.StartsWith(line, " ") || text.StartsWith(line, "\t") {
             current += texts.Slice(line, 1, text.ByteLen(line))
             continue
@@ -91,49 +84,27 @@ fn calendarIcsLines(data String) texts.List {
 }
 
 fn calendarIcsZone(fields texts.List) String {
-    var index = 1
-    while index < fields.Len() {
-        const field = fields.At(index)
-        index += 1
-        if text.StartsWith(glib.AsciiStrup(field, -1), "TZID=") {
-            var name = texts.Slice(field, 5, text.ByteLen(field))
-            if text.StartsWith(name, "\"") && text.EndsWith(name, "\"") {
-                name = texts.Slice(name, 1, text.ByteLen(name) - 1)
-            }
-            return name
-        }
+    const name = calendarParameter(fields, "TZID", "")
+    if text.StartsWith(name, "/") {
+        return texts.Slice(name, 1, text.ByteLen(name))
     }
-    ""
+    name
 }
 
 fn feedAlarmMinutes(value String) String {
-    if !text.StartsWith(value, "-P") return ""
-    var at u64 = 2
-    var total u64 = 0
-    var amount u64 = 0
-    while at < text.ByteLen(value) {
-        const byte = texts.ByteAt(value, at)
-        at += 1
-        if byte >= 48 && byte <= 57 {
-            amount = amount * 10 + byte - 48
-            if amount > 12000 return ""
-            continue
-        }
-        match Option.Some(byte) {
-            Some(87): { total += amount * 10080 }
-            Some(68): { total += amount * 1440 }
-            Some(72): { total += amount * 60 }
-            Some(77): { total += amount }
-            Some(83): { total += amount / 60 }
-            Some(84): {}
-            _: { return "" }
-        }
-        amount = 0
+    const raw = texts.Trim(value)
+    const negative = text.StartsWith(raw, "-")
+    const span = if negative {
+        texts.Slice(raw, 1, text.ByteLen(raw))
+    } else { text.Copy(raw) }
+    const seconds = calendarDurationSeconds(span)
+    if seconds < 0 || (!negative && seconds > 0) || seconds / 60 > 11520 {
+        return ""
     }
-    if total > 11520 return ""
-    format.U64(total)
+    format.I64(seconds / 60)
 }
 
+// Collects properties while reading an iCalendar event.
 struct CalendarIcsEvent {
     id String
     name String
@@ -143,51 +114,84 @@ struct CalendarIcsEvent {
     finish Option<glib.LocalTime>
     allDay bool
     cancelled bool
+    guests col.Vec<calendarGuest>
+    organizer String
+    organizerName String
+    duration i64
+    occurrence Option<glib.LocalTime>
     repeat String
     skips texts.List
     alarms texts.List
 
+    // Builds a calendar event when the required fields are present.
     fn Source(self, id String, color String) Option<calendarSourceEvent> {
         const start = match self.start {
             Some(found): found
             None: { return .None }
         }
         if self.cancelled || self.id == "" return .None
-        const end = match self.finish {
+        var end = match self.finish {
             Some(found): found
-            None: {
-                var duration i64 = 3600
-                if self.allDay { duration = 86400 }
-                glib.LocalTimeAt(start.UnixSeconds + duration)
-            }
+            None: calendarEventEnd(start, self.duration, self.allDay)
+        }
+        if end.UnixSeconds < start.UnixSeconds {
+            end = glib.LocalTimeAt(start.UnixSeconds + 3600)
         }
         .Some(calendarSourceEvent {
             item = CalendarEventItem {
-                Id = text.Copy(self.id) CalendarId = text.Copy(id)
-                Title = text.Copy(self.name) Description = text.Copy(self.detail)
-                Color = text.Copy(color) Year = start.Year Month = start.Month
-                Day = start.Day StartHour = start.Hour StartMinute = start.Minute
-                EndHour = end.Hour EndMinute = end.Minute AllDay = self.allDay
-                NeedsCalendarApp = true Writable = false
+                Id = text.Copy(self.id)
+                CalendarId = text.Copy(id)
+                Title = text.Copy(self.name)
+                Description = text.Copy(self.detail)
+                Color = text.Copy(color)
+                Year = start.Year
+                Month = start.Month
+                Day = start.Day
+                StartHour = start.Hour
+                StartMinute = start.Minute
+                EndHour = end.Hour
+                EndMinute = end.Minute
+                AllDay = self.allDay
+                NeedsCalendarApp = self.repeat != "" ||
+                    !self.guests.IsEmpty()
+                Writable = false
             }
-            start = start.UnixSeconds duration = end.UnixSeconds - start.UnixSeconds
-            recurrence = text.Copy(self.repeat) skips = self.skips.Without("")
-            alarms = self.alarms.Without("") location = text.Copy(self.location)
+            start = start.UnixSeconds
+            duration = end.UnixSeconds - start.UnixSeconds
+            recurrence = text.Copy(self.repeat)
+            skips = self.skips.Without("")
+            alarms = self.alarms.Without("")
+            location = text.Copy(self.location)
         })
     }
 
+    // Applies a single unfolded property and its parameters.
     fn Line(&self, name String, value String, fields texts.List) void {
         match Option.Some((name) + "") {
-            Some("UID"): { self.id = text.Copy(value) }
+            Some("UID"): { self.id = texts.Trim(value) }
             Some("SUMMARY"): { self.name = calendarIcsText(value) }
             Some("DESCRIPTION"): { self.detail = calendarIcsText(value) }
             Some("LOCATION"): { self.location = calendarIcsText(value) }
             Some("DTSTART"): {
                 self.start = calendarIcsMoment(value, calendarIcsZone(fields))
-                self.allDay = text.ByteLen(value) == 8
+                self.allDay = text.ByteLen(value) == 8 ||
+                    glib.AsciiStrup(calendarParameter(fields, "VALUE", ""),
+                        -1) == "DATE"
             }
-            Some("DTEND"): { self.finish = calendarIcsMoment(value, calendarIcsZone(fields)) }
-            Some("RRULE"): { self.repeat = text.Copy(value) }
+            Some("DTEND"): { self.finish = calendarIcsMoment(value,
+                    calendarIcsZone(fields)) }
+            Some("RRULE"): { self.repeat = texts.Trim(value) }
+            Some("DURATION"): { self.duration = calendarDurationSeconds(value) }
+            Some("RECURRENCE-ID"): {
+                self.occurrence = calendarIcsMoment(value,
+                    calendarIcsZone(fields))
+            }
+            Some("ATTENDEE"): { self.guests.Push(calendarGuestOf(fields,
+                value)) }
+            Some("ORGANIZER"): {
+                self.organizer = calendarEmail(value)
+                self.organizerName = calendarParameter(fields, "CN", "")
+            }
             Some("STATUS"): { self.cancelled = value == "CANCELLED" }
             Some("EXDATE"): {
                 const stamps = texts.Split(value, 44)
@@ -197,7 +201,8 @@ struct CalendarIcsEvent {
                     const stamp = stamps.At(at)
                     at += 1
                     match calendarIcsMoment(stamp, zone) {
-                        Some(found): self.skips.Append(glib.FormatLocalTime(found, "%Y%m%dT%H%M"))
+                        Some(found): self.skips.Append(glib.FormatLocalTime(
+                                found, "%Y%m%dT%H%M"))
                         None: {}
                     }
                 }
@@ -209,13 +214,76 @@ struct CalendarIcsEvent {
 
 fn newCalendarIcsEvent() CalendarIcsEvent {
     CalendarIcsEvent { id = "" name = "" detail = "" location = ""
-        start = .None finish = .None allDay = false cancelled = false
-        repeat = "" skips = texts.NewList() alarms = texts.NewList() }
+        start = .None
+        finish = .None
+        allDay = false
+        cancelled = false
+        guests = col.NewVec<calendarGuest>()
+        organizer = ""
+        organizerName = ""
+        duration = -1
+        occurrence = .None
+        repeat = ""
+        skips = texts.NewList()
+        alarms = texts.NewList() }
 }
 
-fn appendCalendarIcs(&events col.Vec<calendarSourceEvent>, id String,
-    color String, data String) void {
+fn appendCalendarIcs(
+    &events col.Vec<calendarSourceEvent>,
+    id String,
+    color String,
+    data String
+) void {
+    appendCalendarSource(&events, id, color, data, false)
+}
+
+fn appendCalendarSource(
+    &events col.Vec<calendarSourceEvent>,
+    id String,
+    color String,
+    data String,
+    writable bool
+) void {
+    var items = calendarIcsItems(data)
+    var at = 0
+    while at < items.Len() {
+        const current = items.Take(at)
+        at += 1
+        const event = match current.Source(id, color) {
+            Some(itemValue): $itemValue
+            None: { continue }
+        }
+        var item = event
+        item.item.Writable = writable
+        events.Push($item)
+    }
+}
+
+fn calendarIcsEventLine(
+    &current CalendarIcsEvent,
+    name String,
+    value String,
+    fields texts.List,
+    alarm bool
+) bool {
+    if name == "BEGIN" && glib.AsciiStrup(value, -1) == "VALARM" return true
+    if name == "END" && glib.AsciiStrup(value, -1) == "VALARM" return false
+    if !alarm {
+        current.Line(name, value, fields)
+        return false
+    }
+    if name == "TRIGGER" && calendarParameter(fields, "VALUE",
+        "") != "DATE-TIME" {
+        const minutes = feedAlarmMinutes(value)
+        if minutes != "" { current.alarms.Append($minutes) }
+    }
+    true
+}
+
+fn calendarIcsItems(data String) col.Vec<CalendarIcsEvent> {
     const lines = calendarIcsLines(data)
+    var items = col.NewVec<CalendarIcsEvent>()
+    var exceptions = col.NewMap<texts.List>()
     var current = newCalendarIcsEvent()
     var active = false
     var alarm = false
@@ -223,36 +291,37 @@ fn appendCalendarIcs(&events col.Vec<calendarSourceEvent>, id String,
     while at < lines.Len() {
         const row = lines.At(at)
         at += 1
-        if row == "BEGIN:VEVENT" {
+        var value = ""
+        const fields = calendarPropertyFields(row, &value)
+        if fields.Len() == 0 || value == "" continue
+        const name = glib.AsciiStrup(fields.At(0), -1)
+        if name == "BEGIN" && glib.AsciiStrup(value, -1) == "VEVENT" {
             current = newCalendarIcsEvent()
             active = true
             alarm = false
             continue
         }
         if !active continue
-        if row == "END:VEVENT" {
-            match current.Source(id, color) {
-                Some(event): events.Push($event)
+        if name == "END" && glib.AsciiStrup(value, -1) == "VEVENT" {
+            active = false
+            match current.start {
+                Some(found): { discard found }
+                None: { continue }
+            }
+            if current.id == "" { current.id = glib.UuidStringRandom() }
+            const occurrence = replace current.occurrence with .None
+            match occurrence {
+                Some(date): { calendarOverride(&exceptions, &current, date) }
                 None: {}
             }
-            active = false
+            const ready = replace current with newCalendarIcsEvent()
+            items.Push($ready)
             continue
         }
-        if row == "BEGIN:VALARM" { alarm = true continue }
-        if row == "END:VALARM" { alarm = false continue }
-        const line = texts.Cut(row, ":")
-        if line.Before == "" || line.After == "" continue
-        const fields = texts.Split(line.Before, 59)
-        const name = glib.AsciiStrup(fields.At(0), -1)
-        if alarm {
-            if name == "TRIGGER" {
-                const minutes = feedAlarmMinutes(line.After)
-                if minutes != "" { current.alarms.Append($minutes) }
-            }
-            continue
-        }
-        current.Line(name, line.After, fields)
+        alarm = calendarIcsEventLine(&current, name, value, fields, alarm)
     }
+    applyCalendarOverrides(&items, &exceptions)
+    items
 }
 
 fn calendarFeedId(id String) bool {
@@ -260,13 +329,20 @@ fn calendarFeedId(id String) bool {
     var at u64 = 4
     while at < 16 {
         const value = texts.ByteAt(id, at)
-        if (value < 48 || value > 57) && (value < 97 || value > 102) return false
+        if (value < 48 || value > 57) && (value < 97 || value > 102) {
+            return false
+        }
         at += 1
     }
     true
 }
 
-fn calendarKey(file glib.KeyFile, group String, key String, fallback String) String {
+fn calendarKey(
+    file glib.KeyFile,
+    group String,
+    key String,
+    fallback String
+) String {
     match file.GetString(group, key) {
         Ok(value): value
         Err(problem): { discard problem text.Copy(fallback) }
@@ -275,11 +351,15 @@ fn calendarKey(file glib.KeyFile, group String, key String, fallback String) Str
 
 fn calendarFeedKeyfile(directory String) glib.KeyFile {
     const file = glib.NewKeyFile()
+    // The first subscription creates this optional file.
     discard file.LoadFromFile(path.Join(directory, "subscriptions.ini"), 0)
     file
 }
 
-fn readWebCalendarFeeds(&events col.Vec<calendarSourceEvent>, directory String) void {
+fn readWebCalendarFeeds(
+    &events col.Vec<calendarSourceEvent>,
+    directory String
+) void {
     const subscriptions = calendarFeedKeyfile(directory)
     var groups = subscriptions.GetGroups()
     while !groups.IsEmpty() {
@@ -287,10 +367,14 @@ fn readWebCalendarFeeds(&events col.Vec<calendarSourceEvent>, directory String) 
             Some(found): found
             None: { break }
         }
-        if !calendarFeedId(id) || calendarKey(subscriptions, id, "visible", "true") == "false" continue
+        if !calendarFeedId(id) || calendarKey(subscriptions, id, "visible",
+            "true") == "false" {
+            continue
+        }
         const file = path.Join(directory, id + ".ics")
         const data = fs.ReadTextSync(file, 8388608) else { continue }
-        appendCalendarIcs(&events, id, calendarKey(subscriptions, id, "color", "#3584e4"), data)
+        appendCalendarIcs(&events, id, calendarKey(subscriptions, id, "color",
+                "#3584e4"), data)
     }
 }
 
@@ -306,18 +390,25 @@ fn refreshWebCalendarFeeds(directory String, emitter sinty.Emitter) void {
         }
         if !calendarFeedId(id) continue
         const address = calendarKey(subscriptions, id, "url", "")
-        if !text.StartsWith(address, "https://") && !text.StartsWith(address, "http://") continue
+        if !text.StartsWith(address, "https://") && !text.StartsWith(address,
+            "http://") {
+            continue
+        }
         const dest = path.Join(directory, id + ".ics")
         var words = collections.NewList<String>()
-        for value in [text.Copy(address), "--", "--header", "Accept: text/calendar",
-            "--max-filesize", "8388608", "--max-time", "25", "--proto-redir", "=https,http",
-            "--proto", "=https,http", "--location", "--fail", "--silent", "--disable",
+        for value in [text.Copy(address), "--", "--header",
+            "Accept: text/calendar",
+            "--max-filesize", "8388608", "--max-time", "25", "--proto-redir",
+            "=https,http",
+            "--proto", "=https,http", "--location", "--fail", "--silent",
+            "--disable",
             text.Copy(curl)] {
             words.PushFront(text.Copy(value))
         }
         const source = text.Copy(directory)
         captureDesktopText($words, 27000, 8388608,
-            fn(result String) void capture($dest, $source, $id, $address, emitter) {
+            fn(result String) void capture($dest, $source, $id, $address,
+                emitter) {
                 if !text.Contains(result, "BEGIN:VCALENDAR") ||
                     !text.Contains(result, "END:VCALENDAR") { return }
                 const current = calendarFeedKeyfile(source)
@@ -328,91 +419,91 @@ fn refreshWebCalendarFeeds(directory String, emitter sinty.Emitter) void {
     }
 }
 
-extern c fn calendarSha1(kind i32, value *const u8, size isize) *u8
-as g_compute_checksum_for_string
-
 fn calendarCollectionKey(value String) String {
-    const native = glib.NewCText(value)
-    // SAFETY: GLib hashes a live, NUL-terminated string and transfers its output.
-    unsafe { return glib.TextFromFull(calendarSha1(1, native.Pointer(), -1)) }
+    glib.ComputeChecksumForString(.Sha1, value)
 }
 
-fn readCalendarMirror(&events col.Vec<calendarSourceEvent>, file String,
-    id String, color String) void {
-    const payload = fs.ReadTextSync(file, 8388608) else { return }
-    const root = json.Parse(payload) else { return }
-    match root {
-        Object(fields): {
-            var object = fields
-            match sjson.TakeArray(&object, "items") {
-                Some(values): {
-                    var items = values
-                    while true {
-                        const next = match items.PopFront() {
-                            Some(found): found
-                            None: { break }
-                        }
-                        match next {
-                            Object(item): {
-                                var row = item
-                                if historyMemberText(&row, "state", "") == "deleted" continue
-                                const body = historyMemberText(&row, "data", "")
-                                appendCalendarIcs(&events, id, color, body)
-                            }
-                            _: {}
-                        }
-                    }
-                }
-                _: {}
-            }
-        }
-        _: {}
+fn readAccountCalendars(
+    &events col.Vec<calendarSourceEvent>,
+    directory String,
+    accounts texts.List,
+    owner *void
+) void {
+    const previous = texts.Lines(sinty.ObjectText(owner, "calendar-writable"))
+    var old = 0
+    while old < previous.Len() {
+        sinty.ForgetObjectData(owner, "calendar-mirror-" + previous.At(old))
+        old += 1
     }
-}
-
-fn readAccountCalendars(&events col.Vec<calendarSourceEvent>, directory String,
-    accounts texts.List) void {
-    const root = path.Join(glib.GetUserDataDir(), "singularity/accounts")
+    var writableIds = texts.NewList()
     const visibility = glib.NewKeyFile()
+    // Without saved preferences all account calendars are visible.
     discard visibility.LoadFromFile(path.Join(directory, "accounts.ini"), 0)
     var at = 0
     while at < accounts.Len() {
-        const account = accounts.At(at)
+        const calendars = services.AccountCalendars(accounts.At(at))
         at += 1
-        if account == "" || account == "." || account == ".." ||
-            account != glib.PathGetBasename(account) { continue }
-        const base = path.Join(path.Join(root, account), "events")
-        const index = fs.ReadTextSync(path.Join(base, "collections.json"), 2097152)
-        else { continue }
-        const parsed = json.Parse(index) else { continue }
-        match parsed {
-            Array(values): {
-                var entries = values
-                while true {
-                    const value = match entries.PopFront() {
-                        Some(found): found
-                        None: { break }
-                    }
-                    match value {
-                        Object(fields): {
-                            var row = fields
-                            const remote = historyMemberText(&row, "id", "")
-                            if remote == "" continue
-                            const hash = calendarCollectionKey(remote)
-                            if text.ByteLen(hash) != 40 continue
-                            const id = "account-" + account + "-" + texts.Slice(hash, 0, 12)
-                            if calendarKey(visibility, id, "visible", "true") == "false" continue
-                            var color = historyMemberText(&row, "color", "#3584e4")
-                            if color == "" { color = "#3584e4" }
-                            readCalendarMirror(&events, path.Join(base, hash + ".json"),
-                                id, color)
-                        }
-                        _: {}
-                    }
-                }
+        var i = 0
+        while i < calendars.Len() {
+            const remote = col.At(calendars, i)
+            i += 1
+            const id = remote.ProviderId()
+            const file = remote.MirrorPath()
+            const writable = !remote.ReadOnly && glib.FileTest(file,
+                glib.FileTestExists())
+            if writable {
+                sinty.SetObjectText(owner, "calendar-mirror-" + id, file)
+                writableIds.Append(text.Copy(id))
             }
-            _: {}
+            if calendarKey(visibility, id, "visible", "true") == "false" {
+                continue
+            }
+            const color = remote.DisplayColor()
+            const items = services.AccountCalendarItems(remote)
+            var k = 0
+            while k < items.Len() {
+                const item = col.At(items, k)
+                appendCalendarSource(&events, id, color, item.Data, writable)
+                k += 1
+            }
         }
+    }
+    sinty.SetObjectText(owner, "calendar-writable", texts.Join(writableIds,
+            "\n"))
+}
+
+fn watchCalendarAccountMirrors(
+    owner *void,
+    accounts texts.List,
+    emitter sinty.Emitter
+) void {
+    const previous = texts.Lines(sinty.ObjectText(owner,
+            "calendar-online-accounts"))
+    var index = 0
+    while index < previous.Len() {
+        const id = previous.At(index)
+        index += 1
+        if !accounts.Contains(id) {
+            sinty.ForgetWatch(owner, "calendar-account-" + id)
+        }
+    }
+    index = 0
+    while index < accounts.Len() {
+        const id = accounts.At(index)
+        index += 1
+        const key = "calendar-account-" + id
+        if !isNull(sinty.ObjectPointer(owner, key)) continue
+        const base = services.AccountCalendarDirectory(id)
+        if base == "" || glib.MkdirWithParents(base, 448) != 0 continue
+        discard sinty.WatchPathOn(owner, key, base, true,
+            fn(name String, other String,
+                event sinty.FileEvent) void capture(emitter) {
+                discard event
+                if text.EndsWith(name, ".json") || text.EndsWith(other,
+                    ".json") {
+                    emitter.Emit(desktopCalendarRefreshCode())
+                }
+            })
     }
 }
 
@@ -421,32 +512,27 @@ fn refreshCalendarAccounts(state gio.Cancellable, emitter sinty.Emitter) void {
         Some(found): found
         None: { return }
     }
+    const sequence = sinty.ObjectNumber(state.Pointer(), "accounts-sequence",
+        0) + 1
+    sinty.SetObjectNumber(state.Pointer(), "accounts-sequence", sequence)
     const retained = gio.CancellableFrom(state.Pointer(), false)
     bus.CallWith(desktopOnlineAccounts(), desktopOnlineAccountsPath(),
         desktopOnlineAccounts(), "ListAccounts", sinty.VariantTuple0(), 0, 5000,
-        fn(reply Option<sinty.Variant>, problem String) void capture($retained, emitter) {
+        fn(reply Option<sinty.Variant>, problem String) void capture($retained,
+            emitter, sequence) {
             discard problem
+            if sinty.ObjectHas(retained.Pointer(), "calendar-stopped") return
+            if sequence != sinty.ObjectNumber(retained.Pointer(),
+                "accounts-sequence", 0) {
+                return
+            }
             const result = match reply {
                 Some(found): found.Copy()
                 None: { return }
             }
             if !result.Is("(aa{sv})") return
-            const rows = result.At(0)
-            var accounts = texts.NewList()
-            var index = 0
-            while index < rows.Len() {
-                const row = rows.At(index)
-                index += 1
-                const id = row.LookupText("id", "")
-                if id == "" || accounts.Contains(id) continue
-                match row.Lookup("enabled") {
-                    Some(enabled): {
-                        if enabled.Is("as") && !enabled.Strings().Contains("calendar") continue
-                    }
-                    None: {}
-                }
-                accounts.Append($id)
-            }
+            const accounts = services.TrackAccountCalendars(result.At(0))
+            watchCalendarAccountMirrors(retained.Pointer(), accounts, emitter)
             sinty.SetObjectText(retained.Pointer(), "calendar-online-accounts",
                 texts.Join(accounts, "\n"))
             emitter.Emit(desktopCalendarRefreshCode())

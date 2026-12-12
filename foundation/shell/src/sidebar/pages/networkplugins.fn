@@ -1,0 +1,216 @@
+package shell
+
+import sinty
+import sinty.plugins as plugins
+import sit
+import sit.gobject
+import std.format
+import std.text
+
+// Plugin registrations arrive before the first settings view opens.
+fn netPlugins() *void {
+    const app = desktopApplicationPointer()
+    if !sinty.ObjectHas(app, "network-plugin-state") {
+        const state = sinty.NewStateObject()
+        sinty.SetObjectReference(app, "network-plugin-state", state.Pointer())
+    }
+    sinty.ObjectPointer(app, "network-plugin-state")
+}
+
+fn netPluginChanged() void {
+    sinty.EmitObjectEvent(netPlugins(), "changed")
+}
+
+fn netPluginCount(kind String) i32 {
+    wholeI32(sinty.ObjectNumber(netPlugins(), kind, 0))
+}
+
+fn netPluginKey(kind String, index i32) String {
+    kind + "-" + format.I32(index)
+}
+
+fn netPluginAt(kind String, index i32) *void {
+    sinty.ObjectPointer(netPlugins(), netPluginKey(kind, index))
+}
+
+fn netPluginResult(ok bool, message String) void {
+    const registry = netPlugins()
+    sinty.SetObjectNumber(registry, "success", settingsFlag(ok))
+    sinty.SetObjectText(registry, "message", message)
+    sinty.EmitObjectEvent(registry, "result")
+}
+
+fn netPluginRegister(kind String, item *void, add bool) void {
+    if isNull(item) return
+    const registry = netPlugins()
+    const count = netPluginCount(kind)
+    var i = 0
+    var slot = count
+    while i < count {
+        const previous = netPluginAt(kind, i)
+        if isNull(previous) { slot = i }
+        if previous == item {
+            if add return
+            sinty.EmitObjectEvent(item, "network-unregister")
+            sinty.DisconnectObjectEvent(item, "network-unregister",
+                wholeI32(sinty.ObjectNumber(item, "network-watch", 0)))
+            sinty.ForgetObjectData(registry, netPluginKey(kind, i))
+            netPluginChanged()
+            return
+        }
+        i += 1
+    }
+    if !add return
+    if slot == count {
+        sinty.SetObjectNumber(registry, kind, f64.From(count + 1))
+    }
+    sinty.SetObjectReference(registry, netPluginKey(kind, slot), item)
+    const first = if kind == "vpn" {
+        gobject.ConnectBare(item, "changed", fn() void { netPluginChanged() })
+    } else { gobject.ConnectNotice(item, "notify::visible",
+        fn() void { netPluginChanged() }) }
+    const second = if kind == "vpn" { plugins.OnVpnActionResult(item,
+        fn(ok bool, message String) void { netPluginResult(ok, message) }) }
+    else { gobject.ConnectNotice(item, "notify::label",
+        fn() void { netPluginChanged() }) }
+    const watch = sinty.ConnectObjectEvent(item, "network-unregister",
+        fn() void capture(item, first, second) {
+            gobject.Disconnect(item, first)
+            gobject.Disconnect(item, second)
+        })
+    sinty.SetObjectNumber(item, "network-watch", f64.From(watch))
+    netPluginChanged()
+}
+
+// Collects settings actions and VPN providers before plugin activation.
+// SAFETY: context must be a live plugin context that owns the signal handlers.
+fn ConnectNetworkPlugins(context *void) void {
+    discard ConnectPluginSurfaceSignal(context, "settings-page-action-added",
+        fn(item *void) void { netPluginRegister("wifi", item, true) })
+    discard ConnectPluginSurfaceSignal(context, "settings-page-action-removed",
+        fn(item *void) void { netPluginRegister("wifi", item, false) })
+    discard ConnectPluginSurfaceSignal(context, "vpn-provider-added",
+        fn(item *void) void { netPluginRegister("vpn", item, true) })
+    discard ConnectPluginSurfaceSignal(context, "vpn-provider-removed",
+        fn(item *void) void { netPluginRegister("vpn", item, false) })
+}
+
+fn netWatchPlugins(owner *void) void {
+    const registry = netPlugins()
+    const change = sinty.ConnectObjectEvent(registry, "changed",
+        fn() void capture(owner) {
+        netQueueVpn(owner)
+    })
+    const result = sinty.ConnectObjectEvent(registry, "result",
+        fn() void capture(owner, registry) {
+        netVpnResult(owner, sinty.ObjectNumber(registry, "success", 0) != 0,
+            sinty.ObjectText(registry, "message"))
+    })
+    discard gobject.ConnectBare(sinty.ObjectPointer(owner, "root"), "destroy",
+        fn() void capture(registry, change, result) {
+        sinty.DisconnectObjectEvent(registry, "changed", change)
+        sinty.DisconnectObjectEvent(registry, "result", result)
+    })
+}
+
+fn netWifiAction(index i32, page String) *void {
+    const item = netPluginAt("wifi", index)
+    if isNull(item) return sinty.NullObjectPointer()
+    if gobject.GetStringProperty(item, "page") != page {
+        return sinty.NullObjectPointer()
+    }
+    if !gobject.GetBoolProperty(item, "visible") {
+        return sinty.NullObjectPointer()
+    }
+    item
+}
+
+fn netWifiActions(state *void, available bool) void {
+    const box = sit.BoxFrom(sinty.ObjectPointer(state, "wifi-actions"), false)
+    ClearBox(box)
+    box.SetVisible(false)
+    if !available return
+    const buttons = sit.NewFlowBox()
+    buttons.SetSelectionMode(.None)
+    buttons.SetHomogeneous(false)
+    buttons.SetColumnSpacing(8)
+    buttons.SetRowSpacing(8)
+    buttons.SetMaxChildrenPerLine(4)
+    buttons.AddCssClass("wifi-page-actions")
+    box.Append(buttons)
+    var i = 0
+    while i < netPluginCount("wifi") {
+        const item = netWifiAction(i, "wifi")
+        i += 1
+        if isNull(item) continue
+        const content = sit.NewBox(.Horizontal, 6)
+        const icon = gobject.GetStringProperty(item, "icon-name")
+        if icon != "" { content.Append(sit.NewImageFromIconName(icon)) }
+        content.Append(sit.NewLabel(gobject.GetStringProperty(item, "label")))
+        const button = sit.NewButton()
+        button.SetChild(content)
+        button.AddCssClass("pill")
+        const held = gobject.ObjectFrom(item, false)
+        discard button.ConnectClicked(fn() void capture($held) {
+            plugins.EmitSignal(held.Pointer(), "activated")
+        })
+        buttons.Append(button)
+        box.SetVisible(true)
+    }
+}
+
+fn netWifiMenu(anchor *void, ssid String, x f64, y f64) void {
+    const menu = sinty.NewContextMenu(sit.WidgetFrom(anchor, false))
+    var i = 0
+    while i < netPluginCount("wifi") {
+        const item = netWifiAction(i, "wifi-network")
+        i += 1
+        if isNull(item) continue
+        const held = gobject.ObjectFrom(item, false)
+        const name = text.Copy(ssid)
+        menu.AddItem(gobject.GetStringProperty(item, "label"),
+            gobject.GetStringProperty(item, "icon-name"),
+            fn() void capture($held, $name) {
+                plugins.EmitStringSignal(held.Pointer(), "activated-for", name)
+            })
+    }
+    menu.PointAt(wholeI32(x), wholeI32(y))
+    menu.Popup()
+}
+
+fn netSavedActions(row sinty.ActionRow, ssid String) void {
+    var i = 0
+    var shown = false
+    while i < netPluginCount("wifi") {
+        const item = netWifiAction(i, "wifi-network")
+        i += 1
+        if isNull(item) continue
+        var icon = gobject.GetStringProperty(item, "icon-name")
+        if icon == "" { icon = "singularity-share-symbolic" }
+        const button = sit.NewButtonFromIconName(icon)
+        button.AddCssClass("flat")
+        button.AddCssClass("circular")
+        button.SetValign(.Center)
+        button.SetTooltipText(gobject.GetStringProperty(item, "label"))
+        const name = text.Copy(ssid)
+        const held = gobject.ObjectFrom(item, false)
+        discard button.ConnectClicked(fn() void capture($held, $name) {
+            plugins.EmitStringSignal(held.Pointer(), "activated-for", name)
+        })
+        row.AddSuffix(button)
+        shown = true
+    }
+    if !shown return
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    const gesture = click.Pointer()
+    const anchor = row.Row.Pointer()
+    const target = text.Copy(ssid)
+    discard click.ConnectPressed(fn(presses i32, x f64,
+        y f64) void capture(gesture, anchor, $target) {
+        discard presses
+        discard sit.GestureClickFrom(gesture, false).SetState(.Claimed)
+        netWifiMenu(anchor, target, x, y)
+    })
+    row.Row.AddController(click)
+}

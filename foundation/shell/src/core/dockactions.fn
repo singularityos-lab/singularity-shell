@@ -1,0 +1,273 @@
+package shell
+
+import sinty.wayland as compositor
+import keyfile
+import sinty
+import sinty.i18n
+import sit
+import sit.display
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn dockForceQuit(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    id String
+) void {
+    if id == "" return
+    const keys = dockWindowsForApp(windows, catalog, id)
+    const live = windows.Windows()
+    var targets = NewProcessTerminator()
+    var index = 0
+    while index < keys.Len() {
+        const key = keys.At(index)
+        index += 1
+        if !live.Contains(key) continue
+        const pid = compositor.WindowPid(key)
+        if pid > 0 { discard targets.Add(pid, true) }
+    }
+    if targets.Pids().Len() == 0 {
+        dockUnknownProcess(catalog, id, keys.Len() > 0)
+        return
+    }
+    targets.Terminate(fn(killed i32) void {
+        if killed > 0 { warning("dock: force quit after SIGTERM") }
+    })
+}
+
+fn dockUnknownProcess(catalog DesktopAppCatalog, id String, running bool) void {
+    const name = match catalog.Resolve(id) {
+        Some(info): info.GetDisplayName()
+        None: text.Copy(id)
+    }
+    const message = if running {
+        i18n.Tr("Couldn't identify the process that owns its windows.")
+    } else { i18n.Tr("It has no open windows, so its process is unknown.") }
+    desktopAlertActions(gio.NewCancellable(), i18n.Tr("Dock"),
+        "process-stop-symbolic",
+        i18n.Fill1(i18n.Tr("Cannot force quit %s"), name), message, "", "", "1",
+            texts.NewList())
+}
+
+fn dockUpdateShift(keyboard *void, row *void) void {
+    const state = display.DeviceFrom(keyboard, false).GetModifierState()
+    sit.WidgetFrom(row,
+        false).SetVisible((state & display.ModifierTypeShiftMask()) != 0)
+}
+
+fn dockShiftAction(
+    list sit.Box,
+    menu sit.Popover,
+    label String,
+    $invoke fn() void
+) void {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("destructive-action")
+    button.SetVisible(false)
+    const row = button.Pointer()
+    const owner = menu.Pointer()
+    discard button.ConnectClicked(fn() void capture(owner, $invoke) {
+        sit.PopoverFrom(owner, false).Popdown()
+        invoke()
+    })
+    list.Append(button)
+    discard menu.ConnectMap(fn() void capture(owner, row) {
+        const seat = match sit.WidgetFrom(owner,
+            false).GetDisplay().GetDefaultSeat() {
+            Some(found): found
+            None: { return }
+        }
+        const device = match seat.GetKeyboard() { Some(
+            found): found None: { return } }
+        const keyboard = device.Pointer()
+        dockUpdateShift(keyboard, row)
+        const signal = gobject.ConnectNotice(keyboard, "notify::modifier-state",
+            fn() void capture(keyboard, row) { dockUpdateShift(keyboard, row) })
+        sinty.SetObjectReference(row, "keyboard", keyboard)
+        sinty.SetObjectText(row, "shift-handler", format.U64(signal))
+    })
+    discard menu.ConnectUnmap(fn() void capture(row) {
+        const keyboard = sinty.ObjectPointer(row, "keyboard")
+        if isNull(keyboard) return
+        const signal = parse.U64(sinty.ObjectText(row,
+            "shift-handler")) else { return }
+        gobject.Disconnect(keyboard, signal)
+        sinty.ForgetObjectData(row, "keyboard")
+    })
+}
+
+fn dockHostShell(id String, executable String) void {
+    const policy = ReadDesktopLaunchPolicy()
+    if !policy.Visible(id) || !policy.PermitsProgram(executable) return
+    var words = texts.NewList()
+    words.Append(text.Copy(executable))
+    words.Append("--host-shell")
+    discard startDesktopProcess(words)
+}
+
+fn dockAdditionalActions(
+    list sit.Box,
+    menu sit.Popover,
+    id String,
+    catalog DesktopAppCatalog,
+    running bool,
+    emitter sinty.Emitter
+) void {
+    if running {
+        const value = text.Copy(id)
+        dockShiftAction(list, menu, i18n.Tr("Force Kill"),
+            fn() void capture(emitter, $value) {
+            const item = gio.NewCancellable()
+            sinty.SetObjectText(item.Pointer(), "value", value)
+            sinty.SetObjectText(item.Pointer(), "force", "1")
+            emitter.EmitWith(desktopDockCloseCode(), item)
+        })
+    }
+    const info = match catalog.Resolve(id) { Some(
+        found): found None: { return } }
+    if DesktopAppIdsMatch(id, "dev.sinty.leafs", "", "") &&
+        glib.FileTest("/usr/bin/ush", glib.FileTestIsExecutable()) {
+        const program = info.GetExecutable()
+        const app = text.Copy(id)
+        dockShiftAction(list, menu, i18n.Tr("Host Shell"),
+            fn() void capture($program, $app) {
+            dockHostShell(app, program)
+        })
+    }
+    const parent = menu.Pointer()
+    const target = list.Pointer()
+    discard menu.ConnectMap(fn() void capture(parent, target, $info, running) {
+        if sinty.ObjectHas(parent, "loaded-actions") return
+        sinty.SetObjectText(parent, "loaded-actions", "1")
+        dockLoadActions(sit.BoxFrom(target, false), sit.PopoverFrom(parent,
+            false), info, running)
+    })
+}
+
+fn dockLoadActions(
+    list sit.Box,
+    menu sit.Popover,
+    info gio.AppInfo,
+    running bool
+) void {
+    if !running && !PrefersDiscreteGpu(info) && ProbeGpuOffload().Available() {
+        const choose = sit.NewButtonWithLabel(i18n.Tr(
+            "Open with Dedicated GPU"))
+        const app = gio.AppInfoFrom(info.Pointer(), false)
+        const owner = menu.Pointer()
+        discard choose.ConnectClicked(fn() void capture($app, owner) {
+            dockMotionMenuLaunch(owner, app.GetId())
+            sit.PopoverFrom(owner, false).Popdown()
+            discard launchDesktopWithGpu(app, "", true)
+        })
+        choose.AddCssClass("flat")
+        list.Append(choose)
+    }
+    if appInfoIsDesktop(info) { dockDesktopActions(list, menu, info, running) }
+}
+
+fn dockDesktopActions(
+    list sit.Box,
+    menu sit.Popover,
+    info gio.AppInfo,
+    running bool
+) void {
+    const file = gio.DesktopAppInfoGetFilename(info)
+    const entry = keyfile.Open(file, keyfile.NoFlags()) else { return }
+    const names = entry.StringList("Desktop Entry", "Actions") else { return }
+    var i = 0
+    while i < names.Len() {
+        const name = names.At(i)
+        i += 1
+        if name == "" || !gio.DesktopAppInfoHasAction(info, name) continue
+        dockDesktopAction(list, menu, info, entry, name, running)
+    }
+}
+
+fn dockDesktopAction(
+    list sit.Box,
+    menu sit.Popover,
+    info gio.AppInfo,
+    entry keyfile.KeyFile,
+    name String,
+    running bool
+) void {
+    const group = "Desktop Action " + name
+    const label = entry.LocaleString(group, "Name") else { return }
+    if running && (text.Contains(texts.Lower(name), "new-window") ||
+        text.Contains(texts.Lower(label), "new window")) { return }
+    const reply = match entry.Boolean(group, "X-Singularity-Dock-Reply") {
+        Ok(value): value
+        Err(_): false
+    }
+    const icon = match entry.String(group, "Icon") {
+        Ok(value): value
+        Err(_): "go-next-symbolic"
+    }
+    const button = sit.NewButton()
+    const row = sit.NewBox(.Horizontal, 6)
+    row.Append(sit.NewImageFromIconName(icon))
+    row.Append(sit.NewLabel(label))
+    button.SetChild(row)
+    button.AddCssClass("flat")
+    const owner = menu.Pointer()
+    const key = text.Copy(name)
+    const app = gio.AppInfoFrom(info.Pointer(), false)
+    discard button.ConnectClicked(fn() void capture(owner, $key, $app, reply) {
+        sit.PopoverFrom(owner, false).Popdown()
+        if !ReadDesktopLaunchPolicy().Visible(app.GetId()) return
+        if reply && dockRequestAction(app, key) return
+        discard launchDesktopEntry(app, key)
+    })
+    list.Append(button)
+}
+
+fn dockReplyPath(id String) String {
+    const token = texts.Replace(dottedDesktopId(normalizedDesktopId(id)), ".",
+        "_")
+    "/dev/sinty/DockMenu/" + token
+}
+
+fn dockCopyReply(result sinty.Variant) void {
+    const copy = result.At(0)
+    const value = copy.LookupText("copy-text", "")
+    if value == "" || text.ByteLen(value) > 1048576 return
+    var clear u32 = 0
+    match copy.Lookup("copy-clear-after") {
+        Some(limit): { if limit.Is("u") { clear = limit.Uint32() } }
+        None: {}
+    }
+    discard copyShellClipboard(value, copy.LookupBool("copy-sensitive", false),
+        clear)
+}
+
+fn dockRequestAction(info gio.AppInfo, name String) bool {
+    const id = stripDesktopSuffix(info.GetId())
+    if !validGtkBusName(id) || text.StartsWith(id, ":") return false
+    const bus = match sinty.SessionBus() { Some(
+        found): found None: { return false } }
+    const app = gio.AppInfoFrom(info.Pointer(), false)
+    const key = text.Copy(name)
+    bus.Call(id, dockReplyPath(id), "dev.sinty.DockMenu1", "ActivateItem",
+        sinty.VariantTuple1(sinty.VariantText(name)), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($app,
+            $key) {
+            discard problem
+            match reply {
+                Some(value): {
+                    if value.Is("(a{sv})") {
+                        dockCopyReply(value)
+                        return
+                    }
+                }
+                None: {}
+            }
+            discard launchDesktopEntry(app, key)
+        })
+    true
+}

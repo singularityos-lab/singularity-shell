@@ -1,0 +1,161 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit
+import sit.glib
+import sit.gobject
+import texts
+
+fn agentSettingsKeyCheck(provider String) String {
+    const bus = match sinty.SessionBus() { Some(
+        found): found None: { return "locked" } }
+    const locked = bus.CallSyncWith("org.freedesktop.secrets",
+        "/org/freedesktop/secrets/aliases/default",
+        "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText(
+            "org.freedesktop.Secret.Collection"), sinty.VariantText("Locked")),
+                0, 5000) else {
+        gobject.Unref(bus.Pointer())
+        return "locked"
+    }
+    if !locked.Is("(v)") || locked.At(0).Unboxed().Bool() {
+        gobject.Unref(bus.Pointer())
+        return "locked"
+    }
+    const attributes = match sinty.ParseVariant("a{ss}",
+        "{'provider': " + sinty.VariantText(provider).Print() +
+            ", 'xdg:schema': 'dev.sinty.agent.Key'}") {
+        Some(found): found
+        None: { gobject.Unref(bus.Pointer()) return "locked" }
+    }
+    const result = bus.CallSyncWith("org.freedesktop.secrets",
+        "/org/freedesktop/secrets",
+        "org.freedesktop.Secret.Service", "SearchItems",
+        sinty.VariantTuple1(attributes), 0, 5000)
+    gobject.Unref(bus.Pointer())
+    const items = match result { Ok(found): found Err(_): { return "locked" } }
+    if !items.Is("(aoao)") { return "locked" }
+    if items.At(0).Len() > 0 { "saved" } else { "empty" }
+}
+
+fn agentSettingsKeyState(state *void) void {
+    const provider = displaySelection(state, "provider").CurrentValue()
+    const entry = coreEntry(state, "key")
+    if provider != sinty.ObjectText(state, "key-provider") {
+        sinty.SetObjectText(state, "key-provider", provider)
+        entry.SetText("")
+        entry.Entry.SetPlaceholderText("")
+    }
+    const visible = provider == "claude-api" || provider == "ollama"
+    entry.Row.SetVisible(visible)
+    if !visible return
+    const held = sit.BoxFrom(state, false)
+    const target = provider + ""
+    const queued = sinty.RunWithResult<String>(fn() String capture(
+        $provider) { agentSettingsKeyCheck(provider) },
+        fn(result String) void capture($held, $target) {
+            const root = held.Pointer()
+            if sinty.ObjectText(root, "key-provider") != target return
+            var label = i18n.Tr("Not set")
+            if result == "locked" { label = i18n.Tr("Keyring locked") }
+            if result == "saved" { label = i18n.Tr("Saved in the keyring") }
+            coreEntry(root, "key").Entry.SetPlaceholderText(label)
+        })
+    if !queued { entry.Entry.SetPlaceholderText(i18n.Tr("Keyring locked")) }
+}
+
+fn agentSettingsStoreKey(state *void, finish bool) void {
+    const provider = sinty.ObjectText(state, "key-provider")
+    if provider != "claude-api" && provider != "ollama" return
+    const entry = coreEntry(state, "key")
+    const key = texts.Trim(entry.Text())
+    if key == "" return
+    if finish { sinty.SetObjectText(state, "finish", "1") }
+    if sinty.ObjectHas(state, "saving") {
+        sinty.SetObjectText(state, "pending", "1")
+        return
+    }
+    if sinty.ObjectHas(state, "saved") {
+        if finish { entry.SetText("") }
+        return
+    }
+    sinty.SetObjectText(state, "saving", "1")
+    const target = provider + ""
+    const revision = sinty.ObjectNumber(state, "edit", 0.0)
+    const held = sit.BoxFrom(state, false)
+    const queued = sinty.RunWithResult<bool>(fn() bool capture($provider,
+        $key) {
+        var args = texts.NewList()
+        args.Append(AgentBinaryPath())
+        args.Append("key")
+        args.Append(provider + "")
+        const saved = sinty.RunCommandWithInput(args, key,
+            texts.NewList()) else { return false }
+        saved.Succeeded
+    }, fn(saved bool) void capture($held, $target, revision) {
+            const root = held.Pointer()
+            sinty.ForgetObjectData(root, "saving")
+            const pending = sinty.ObjectHas(root, "pending")
+            sinty.ForgetObjectData(root, "pending")
+            const clear = sinty.ObjectHas(root, "finish")
+            if revision != sinty.ObjectNumber(root, "edit",
+                0.0) || target != sinty.ObjectText(root, "key-provider") {
+                if pending { agentSettingsStoreKey(root, clear) }
+                return
+            }
+            const field = coreEntry(root, "key")
+            if saved {
+                sinty.SetObjectText(root, "saved", "1")
+                if clear { field.SetText("") }
+                agentSettingsKeyState(root)
+            } else { field.Entry.SetPlaceholderText(i18n.Tr(
+                "Not saved, the keyring rejected the key")) }
+        })
+    if !queued {
+        sinty.ForgetObjectData(state, "saving")
+        entry.Entry.SetPlaceholderText(i18n.Tr(
+            "Not saved, the keyring rejected the key"))
+    }
+}
+
+fn agentSettingsCancelKey(state *void) void {
+    const timer = sinty.ObjectNumber(state, "key-timer", 0.0)
+    if timer > 0.0 {
+        const id = u32.From(timer) else { return }
+        discard glib.SourceRemove(id)
+        sinty.ForgetObjectData(state, "key-timer")
+    }
+}
+
+fn agentSettingsKey(state *void, group sinty.PreferencesGroup) void {
+    const entry = sinty.NewPasswordRow(i18n.Tr("API Key"), "")
+    sinty.SetObjectPointer(state, "key", entry.Row.Pointer())
+    group.AddRow(entry.Row)
+    entry.OnChanged(fn() void capture(state) {
+        agentSettingsCancelKey(state)
+        sinty.ForgetObjectData(state, "saved")
+        sinty.ForgetObjectData(state, "finish")
+        sinty.SetObjectNumber(state, "edit", sinty.ObjectNumber(state, "edit",
+            0.0) + 1.0)
+        if coreEntry(state, "key").Text() == "" return
+        const timer = glib.TimeoutAddFull(0, 800, fn() bool capture(state) {
+                sinty.ForgetObjectData(state, "key-timer")
+                agentSettingsStoreKey(state, false)
+                false
+            })
+        sinty.SetObjectNumber(state, "key-timer", f64.From(timer))
+    })
+    entry.OnEntryActivated(fn() void capture(state) {
+        agentSettingsCancelKey(state)
+        agentSettingsStoreKey(state, true)
+    })
+    const focus = sit.NewEventControllerFocus()
+    discard focus.ConnectLeave(fn() void capture(state) {
+        agentSettingsCancelKey(state)
+        agentSettingsStoreKey(state, true)
+    })
+    entry.Row.AddController(focus)
+    discard entry.Row.ConnectDestroy(fn() void capture(
+        state) { agentSettingsCancelKey(state) })
+}

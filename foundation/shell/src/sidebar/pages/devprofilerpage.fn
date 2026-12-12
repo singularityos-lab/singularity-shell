@@ -1,100 +1,397 @@
 package shell
 
+import reals
 import sinty
+import sinty.collections as col
 import sinty.i18n
+import sinty.numeric
+import sinty.system
 import sit
+import sit.glib
+import std.format
+import std.fs
+import std.text
+import texts
 
-// Developer system Profiler subpage for CPU/memory recording and call stacks.
-struct DevProfilerPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Recording status value row.
-    StatusRow SettingsValueRow
-    // Aggregate CPU percentage value row.
-    CpuRow SettingsValueRow
-    // Aggregate memory usage value row.
-    MemRow SettingsValueRow
-    // Dynamic list of busiest processes.
-    ResultsBox sit.Box
+// Accumulates process or thread usage across profiler samples.
+struct DevSample implements col.Cloner<DevSample> {
+    stat ProcStat
+    count i32
+    sum f64
+    peak f64
 
-    // Updates live CPU, memory and recording status labels.
-    fn SyncMetrics(
-        self,
-        recording bool,
-        cpuText String,
-        memText String
-    ) void {
-        if recording {
-            self.StatusRow.ValueLabel.SetText(i18n.Tr("Recording"))
-        } else {
-            self.StatusRow.ValueLabel.SetText(i18n.Tr("Not recording"))
+    // Copies the counters and the latest process statistics.
+    fn Clone(self) DevSample {
+        DevSample {
+            stat = self.stat.Clone()
+            count = self.count
+            sum = self.sum
+            peak = self.peak
         }
-        self.CpuRow.ValueLabel.SetText(cpuText)
-        self.MemRow.ValueLabel.SetText(memText)
+    }
+
+    fn average(self) f64 {
+        if self.count == 0 return 0.0
+        self.sum / f64.From(self.count)
     }
 }
 
-// Constructs the DevProfilerPage wired to record and call-stack actions.
-fn NewDevProfilerPage(
-    $onBack fn() void,
-    $onToggleRecord fn() void,
-    $onCaptureStacks fn() void
-) DevProfilerPage {
-    const page = NewSettingsPage(i18n.Tr("Profiler"), $onBack)
+// Groups per-process and per-thread samples for one recording.
+struct DevRecording {
+    processes col.Map<DevSample>
+    threads col.Map<col.Map<DevSample>>
+    total f64
+    started i64
+}
 
-    const ctrl = sinty.NewPreferencesGroup(i18n.Tr("Recording"))
-    const statusRow = NewSettingsValueRow(
-        i18n.Tr("System Activity"),
-        "",
-        i18n.Tr("Not recording")
-    )
-    ctrl.AddRow(statusRow.Row.Row)
-    ctrl.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Record Session"),
-            i18n.Tr("Sample processor and memory usage"),
-            i18n.Tr("Toggle"),
-            $onToggleRecord
-        ).Row.Row
-    )
-    page.AddGroup(ctrl)
+fn devReadStat(id String, directory String) Option<ProcStat> {
+    if whole(id) <= 0 return .None
+    const raw = fs.ReadTextSync(directory + "/" + id + "/stat",
+        16384) else { return .None }
+    ParseProcStat(raw)
+}
 
-    const charts = sinty.NewPreferencesGroup(i18n.Tr("Timeline"))
-    const cpuRow = NewSettingsValueRow(
-        i18n.Tr("Processor"),
-        i18n.Tr("Total use of all cores"),
-        "0%"
-    )
-    const memRow = NewSettingsValueRow(
-        i18n.Tr("Memory"),
-        i18n.Tr("Used memory"),
-        "0 MB"
-    )
-    charts.AddRow(cpuRow.Row.Row)
-    charts.AddRow(memRow.Row.Row)
-    page.AddGroup(charts)
-
-    const results = sinty.NewPreferencesGroup(i18n.Tr("Busiest Processes"))
-    const resultsBox = sit.NewBox(.Vertical, 4)
-    results.AddRow(resultsBox)
-    page.AddGroup(results)
-
-    const perf = sinty.NewPreferencesGroup(i18n.Tr("Call Stacks"))
-    perf.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Capture Call Stacks"),
-            i18n.Tr("Ten seconds"),
-            i18n.Tr("Capture"),
-            $onCaptureStacks
-        ).Row.Row
-    )
-    page.AddGroup(perf)
-
-    DevProfilerPage {
-        Page = page
-        StatusRow = statusRow
-        CpuRow = cpuRow
-        MemRow = memRow
-        ResultsBox = resultsBox
+fn devCpuTotal() f64 {
+    const raw = fs.ReadTextSync("/proc/stat", 1048576) else { return 0.0 }
+    const values = texts.Fields(texts.Cut(raw, "\n").Before)
+    var total = 0.0
+    var i = 1
+    while i < values.Len() {
+        total += reals.OfUnsigned(tick(values, i))
+        i += 1
     }
+    total
+}
+
+fn devMemUse() f64 {
+    const raw = fs.ReadTextSync("/proc/meminfo", 65536) else { return 0.0 }
+    const memory = system.MemoryKilobytes(raw)
+    if memory[0] <= 0 return 0.0
+    reals.Of(memory[0] - memory[1]) / reals.Of(memory[0])
+}
+
+fn devSampleStat(
+    &items col.Map<DevSample>,
+    id String,
+    stat ProcStat,
+    delta f64
+) f64 {
+    var sample = DevSample {
+        stat = stat.Clone()
+        count = 0
+        sum = 0.0
+        peak = 0.0
+    }
+    var value = 0.0
+    match col.Get(items, id) {
+        Some(old): {
+            if stat.StartTicks == old.stat.StartTicks &&
+                stat.CpuTicks >= old.stat.CpuTicks {
+                if delta > 0.0 {
+                    value = reals.OfUnsigned(
+                        stat.CpuTicks - old.stat.CpuTicks) * 100.0 / delta
+                }
+                sample.count = old.count + 1
+                sample.sum = old.sum + value
+                sample.peak = numeric.Max(old.peak, value)
+            }
+        }
+        None: {}
+    }
+    items.Set(id, $sample)
+    value
+}
+
+fn devSampleThreads(&recording DevRecording, id String, delta f64) void {
+    const directory = "/proc/" + id + "/task"
+    const tasks = directoryEntries(directory)
+    var threads = match recording.threads.Remove(id) { Some(
+        old): old None: col.NewMap<DevSample>() }
+    var i = 0
+    while i < tasks.Len() {
+        const tid = tasks.At(i)
+        i += 1
+        match devReadStat(tid, directory) {
+            Some(stat): { discard devSampleStat(&threads, tid, stat, delta) }
+            None: {}
+        }
+    }
+    recording.threads.Set(id, $threads)
+}
+
+fn devRanked(items col.Map<DevSample>) col.Vec<DevSample> {
+    var rows = col.NewVec<DevSample>()
+    var i = 0
+    while i < items.Len() {
+        const sample = match col.Get(items,
+            items.KeyAt(i)) { Some(found): found None: { break } }
+        i += 1
+        if sample.count > 0 { rows.Push($sample) }
+    }
+    rows.Sort(fn(a DevSample, b DevSample) i32 {
+        if a.average() < b.average() return 1
+        if a.average() > b.average() return -1
+        0
+    })
+    rows
+}
+
+fn devRenderProcesses(state *void, &recording DevRecording) void {
+    const group = displayGroup(state, "results")
+    group.Clear()
+    const rows = devRanked(recording.processes)
+    group.SetDescription(if rows.Len() > 0 { i18n.Tr(
+        "Average and peak use of one core.") } else { "" })
+    var i = 0
+    while i < rows.Len() && i < 15 {
+        const sample = col.At(rows, i)
+        i += 1
+        const id = format.I32(sample.stat.Pid)
+        const pageSize = u64.From(sinty.PageSizeBytes()) else { continue }
+        const bytes = sample.stat.RssPages * pageSize
+        const detail = i18n.Fill3(i18n.Tr(
+            "%.1f%% average, %.0f%% peak, %s memory"),
+            reals.Fixed(sample.average(), 1), reals.Fixed(sample.peak, 0),
+                glib.FormatSize(bytes))
+        const row = sinty.NewExpanderRow(
+            sample.stat.Comm + "  (" + id + ")", detail, ""
+        )
+        var threads = col.NewVec<DevSample>()
+        const index = recording.threads.IndexOf(id)
+        if index >= 0 {
+            const found = recording.threads.TakeAt(index)
+            threads = devRanked(found)
+            recording.threads.PutAt(index, $found)
+        }
+        var j = 0
+        while j < threads.Len() && j < 8 {
+            const thread = col.At(threads, j)
+            j += 1
+            row.AddRow(sinty.NewActionRow(thread.stat.Comm,
+                i18n.Fill2(i18n.Tr("%.1f%% average, %.0f%% peak"),
+                    reals.Fixed(thread.average(), 1), reals.Fixed(thread.peak,
+                        0))).Row)
+        }
+        if j == 0 {
+            row.AddRow(sinty.NewActionRow(i18n.Tr("Threads"),
+                i18n.Tr("Too little activity to rank its threads")).Row)
+        }
+        group.AddRow(row.Action.Row)
+    }
+}
+
+fn devSample(state *void, &recording DevRecording) void {
+    const cpus = numeric.Max(1.0, f64.From(glib.GetNumProcessors()))
+    const total = devCpuTotal()
+    const delta = (total - recording.total) / cpus
+    recording.total = total
+    var busy = 0.0
+    const names = directoryEntries("/proc")
+    var i = 0
+    while i < names.Len() {
+        const id = names.At(i)
+        i += 1
+        const stat = match devReadStat(id,
+            "/proc") { Some(found): found None: { continue } }
+        busy += devSampleStat(&recording.processes, id, stat, delta)
+        match col.Get(recording.processes, id) {
+            Some(sample): {
+                if sample.count > 1 && sample.average() > 1.0 {
+                    devSampleThreads(&recording, id, delta)
+                }
+            }
+            None: {}
+        }
+    }
+    sinty.PushSpark(sinty.SparkLine {
+        Area = displayWidget(state, "cpu")
+    }, busy / (cpus * 100.0))
+    sinty.PushSpark(sinty.SparkLine {
+        Area = displayWidget(state, "memory")
+    }, devMemUse())
+    const seconds = (glib.GetMonotonicTime() - recording.started) / 1000000
+    const label = format.I64(seconds / 60) + ":" +
+        if seconds % 60 < 10 { "0" } else { "" }
+    sit.LabelFrom(sinty.ObjectPointer(state, "timer-label"),
+        false).SetText(label + format.I64(seconds % 60))
+    if seconds % 2 == 0 { devRenderProcesses(state, &recording) }
+}
+
+fn devRecord(state *void, start bool) void {
+    const button = sit.ButtonFrom(sinty.ObjectPointer(state, "record"), false)
+    button.SetLabel(if start { i18n.Tr("Stop") } else { i18n.Tr("Record") })
+    button.RemoveCssClass(
+        if start { "suggested-action" } else { "destructive-action" })
+    button.AddCssClass(
+        if start { "destructive-action" } else { "suggested-action" })
+    if !start {
+        if !sinty.ObjectHas(state, "timer") return
+        const id = u32.From(reals.Whole(sinty.ObjectNumber(state, "timer",
+            0.0))) else { return }
+        discard glib.SourceRemove(id)
+        sinty.ForgetObjectData(state, "timer")
+        sinty.EmitObjectText(state, "profiler", "finish")
+        return
+    }
+    sinty.EmitObjectText(state, "profiler", "start")
+    const timer = glib.TimeoutAddFull(0, 500, fn() bool capture(state) {
+        sinty.EmitObjectText(state, "profiler", "sample")
+        true
+    })
+    sinty.SetObjectNumber(state, "timer", f64.From(timer))
+}
+
+fn devPerfHotSymbols(report String) String {
+    const lines = texts.Lines(report)
+    var hot = texts.NewList()
+    var i = 0
+    while i < lines.Len() && hot.Len() < 40 {
+        const line = texts.Trim(lines.At(i))
+        i += 1
+        if text.StartsWith(line, "#") || !text.Contains(line, "%") continue
+        hot.Append($line)
+    }
+    if hot.Len() == 0 return i18n.Tr("No samples recorded.")
+    texts.Join(hot, "\n")
+}
+
+fn devPerfStacks(data String) String {
+    var record = texts.NewList()
+    for arg in ["perf", "record", "-F", "99", "-g", "-a", "-o", data + "", "--",
+    "sleep", "10"] {
+        record.Append(arg + "")
+    }
+    const result = sinty.RunCommand(record,
+        sinty.CommandFlagsCapture()) else problem { return problem }
+    if !result.Succeeded {
+        return i18n.Fill1(i18n.Tr("perf could not record: %s"),
+            texts.Cut(texts.Trim(result.ErrorOutput), "\n").Before)
+    }
+    var report = texts.NewList()
+    for arg in ["perf", "report", "-i", data + "", "--stdio", "--no-children",
+    "--sort", "comm,symbol", "--percent-limit", "1"] {
+        report.Append(arg + "")
+    }
+    const output = sinty.RunCommand(report,
+        sinty.CommandFlagsCapture()) else problem { return problem }
+    devPerfHotSymbols(output.Output)
+}
+
+fn devStackCapture() String {
+    const data = glib.GetUserRuntimeDir() + "/singularity-perf-" +
+        format.I64(glib.GetMonotonicTime()) + ".data"
+    const result = devPerfStacks(data)
+    // A failed perf run may leave no recording.
+    discard fs.RemoveFile(data)
+    // Only a replaced recording has a backup.
+    discard fs.RemoveFile(data + ".old")
+    result
+}
+
+fn devProfileChart(
+    state *void,
+    group sinty.PreferencesGroup,
+    key String,
+    title String,
+    detail String
+) void {
+    const row = sinty.NewActionRow(title, detail)
+    const line = sinty.NewSparkLine(120, "")
+    line.Area.SetSizeRequest(220, 36)
+    row.AddSuffix(line.Area)
+    group.AddRow(row.Row)
+    sinty.SetObjectPointer(state, key, line.Area.Pointer())
+}
+
+// Builds the process profiler and recording controls.
+fn NewDevProfilerPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Profiler"),
+        fn() void capture(owner) { SettingsViewHandle(owner,
+            false).NavigateTo("developer") })
+    const state = page.Root.Pointer()
+    const controls = sinty.NewDescribedPreferencesGroup(i18n.Tr("Recording"),
+        i18n.Tr(
+            "Samples every process twice a second and ranks processor use."))
+    const row = sinty.NewActionRow(i18n.Tr("System Activity"),
+        i18n.Tr("Not recording"))
+    const status = MakeDevValLabel("")
+    row.AddSuffix(status)
+    sinty.SetObjectPointer(state, "timer-label", status.Pointer())
+    const record = storageButton(i18n.Tr("Record"), true)
+    row.AddSuffix(record)
+    controls.AddRow(row.Row)
+    page.AddGroup(controls)
+    sinty.SetObjectPointer(state, "record", record.Pointer())
+    const charts = sinty.NewPreferencesGroup(i18n.Tr("Timeline"))
+    devProfileChart(state, charts, "cpu", i18n.Tr("Processor"),
+        i18n.Tr("Total use of all cores"))
+    devProfileChart(state, charts, "memory", i18n.Tr("Memory"),
+        i18n.Tr("Used memory"))
+    page.AddGroup(charts)
+    discard coreGroup(page, "results", i18n.Tr("Busiest Processes"), "")
+    const available = system.FindProgram("perf") != ""
+    const detail = if available { i18n.Tr(
+        "Samples system-wide call stacks with perf for ten seconds and lists " +
+        "the hottest functions.") } else { i18n.Tr("Requires perf.") }
+    const stacks = sinty.NewDescribedPreferencesGroup(i18n.Tr("Call Stacks"),
+        detail)
+    const captureRow = sinty.NewActionRow(i18n.Tr("Capture Call Stacks"),
+        i18n.Tr("Ten seconds"))
+    const button = storageButton(i18n.Tr("Capture"), false)
+    button.SetSensitive(available)
+    captureRow.AddSuffix(button)
+    stacks.AddRow(captureRow.Row)
+    page.AddGroup(stacks)
+    const output = sit.NewLabel("")
+    output.AddCssClass("monospace")
+    output.SetXalign(0.0)
+    output.SetSelectable(true)
+    output.SetWrap(true)
+    output.SetWrapMode(.Char)
+    output.SetVisible(false)
+    output.SetMarginStart(12)
+    output.SetMarginEnd(12)
+    output.SetMarginTop(8)
+    page.AddWidget(output)
+    const control = button.Pointer()
+    discard button.ConnectClicked(fn() void capture(control, $output) {
+        const trigger = sit.ButtonFrom(control, false)
+        trigger.SetSensitive(false)
+        output.SetVisible(true)
+        output.SetText(i18n.Tr("Capturing for ten seconds..."))
+        const label = sit.LabelFrom(output.Pointer(), false)
+        const held = sit.ButtonFrom(control, false)
+        const queued = sinty.RunWithResult<String>(devStackCapture,
+            fn(result String) void capture($held, $label) {
+                label.SetText(result)
+                held.SetSensitive(true)
+            })
+        if !queued {
+            trigger.SetSensitive(true) output.SetText(i18n.Tr(
+                "No samples recorded."))
+        }
+    })
+    const recording = DevRecording {
+        processes = col.NewMap<DevSample>()
+        threads = col.NewMap<col.Map<DevSample>>()
+        total = 0.0
+        started = 0
+    }
+    sinty.OnObjectText(state, "profiler", fn(event String) void capture(state,
+        var $recording) {
+        if event == "start" {
+            recording.processes.Clear()
+            recording.threads.Clear()
+            recording.total = devCpuTotal()
+            recording.started = glib.GetMonotonicTime()
+        }
+        if event == "finish" { devRenderProcesses(state,
+            &recording) } else { devSample(state, &recording) }
+    })
+    discard record.ConnectClicked(fn() void capture(state) { devRecord(state,
+        !sinty.ObjectHas(state, "timer")) })
+    discard page.Root.ConnectUnmap(fn() void capture(state) { devRecord(state,
+        false) })
+    page
 }

@@ -1,6 +1,7 @@
 package shell
 
 import sinty
+import sinty.wayland as compositor
 import sinty.numeric as numeric
 import sit
 import sit.cairo
@@ -44,8 +45,7 @@ fn queryDesktopBattery(bus sinty.Bus, emitter sinty.Emitter) void {
 }
 
 fn desktopIdleHint(idle bool) void {
-    // SAFETY: logind stores its carrier on the desktop thread.
-    unsafe { if logindLockState == 0 return }
+    if !sinty.ObjectHas(sinty.MainState(), "shell-logind-lock") return
     const path = sinty.ObjectText(logindLockObject(), "session-path")
     if path == "" return
     match sinty.SystemBus() {
@@ -130,7 +130,8 @@ fn desktopPrivacyLockDelay() i32 {
 }
 
 fn withIdleInhibitors(
-    inhibitors Option<IdleInhibitors>, apply fn(IdleInhibitors) void
+    inhibitors Option<IdleInhibitors>,
+    apply fn(IdleInhibitors) void
 ) void {
     match inhibitors {
         Some(found): { apply(found) }
@@ -145,13 +146,14 @@ fn idleInhibits(inhibitors Option<IdleInhibitors>, flags u32) bool {
     }
 }
 
+// Coordinates dimming, screen blanking and suspension.
 struct DesktopIdle {
     inhibitors Option<IdleInhibitors>
     system Option<sinty.Bus>
     powerChange u32
     settings gio.Settings
     lockSettings Option<gio.Settings>
-    handler IdleHandler
+    handler own compositor.IdleHandler
     windows own collections.List<sit.Window>
     consumed texts.List
     probe i32
@@ -166,6 +168,7 @@ struct DesktopIdle {
     dimmed bool
     inhibited bool
 
+    // Checks whether an idle action should be blocked.
     fn ShouldBlock(self, flags u32) bool {
         idleInhibits(self.inhibitors, flags)
     }
@@ -175,13 +178,15 @@ struct DesktopIdle {
         const since = f64.From(stamp) else { return }
         withIdleInhibitors(self.inhibitors,
             fn(active IdleInhibitors) void capture(since) {
-                sinty.SetObjectNumber(active.state.Pointer(), "idle-time", since)
+                sinty.SetObjectNumber(active.state.Pointer(), "idle-time",
+                    since)
             })
     }
 
+    // Blanks the display.
     fn Blank(&self, value bool) void {
-        if self.blanked == value || !OutputPowerSupported() return
-        OutputPowerSetOn(!value)
+        if self.blanked == value || !compositor.OutputPowerSupported() return
+        compositor.OutputPowerSetOn(!value)
         self.blanked = value
         if !value { self.Undim() }
         desktopIdleHint(value)
@@ -191,6 +196,7 @@ struct DesktopIdle {
             })
     }
 
+    // Reduces brightness while idle.
     fn Dim(&self, app sit.Application) void {
         if self.dimmed return
         match display.DisplayGetDefault() {
@@ -200,7 +206,8 @@ struct DesktopIdle {
                 while index < count {
                     match display.DisplayMonitorAt(current, index) {
                         Some(monitor): {
-                            self.windows.PushFront(desktopDimWindow(app, monitor))
+                            self.windows.PushFront(desktopDimWindow(app,
+                                monitor))
                         }
                         None: {}
                     }
@@ -212,6 +219,7 @@ struct DesktopIdle {
         }
     }
 
+    // Restores brightness after idle dimming.
     fn Undim(&self) void {
         while !self.windows.IsEmpty() {
             match self.windows.PopFront() {
@@ -222,6 +230,7 @@ struct DesktopIdle {
         self.dimmed = false
     }
 
+    // Resets the idle deadlines.
     fn Rearm(&self) void {
         if !self.available return
         self.Wake()
@@ -229,21 +238,24 @@ struct DesktopIdle {
         const blank = tilingSetting(self.settings, "screen-blank-" + power, 0)
         const suspend = tilingSetting(self.settings, "suspend-idle-" + power, 0)
         var dim = 0
-        if blank > 0 && notificationSettingBool(self.settings, "idle-dim-screen",
-            false) { dim = numeric.MaxInt(1, blank - numeric.MinInt(30, blank / 2)) }
+        if blank > 0 && notificationSettingBool(self.settings,
+            "idle-dim-screen",
+            false) { dim = numeric.MaxInt(1, blank - numeric.MinInt(30,
+                blank / 2)) }
         const timeouts = [dim, blank, desktopPrivacyLockDelay(), suspend]
         var shortest = 0
         self.probe = 0
         var id = 1
         while id <= 7 {
-            IdleUnwatch(id)
+            compositor.IdleUnwatch(id)
             id += 1
         }
         id = 1
         for seconds in timeouts {
             if seconds > 0 {
                 match u32.From(i64.From(seconds) * 1000) {
-                    Ok(interval): { IdleWatch(id, interval, false, self.handler) }
+                    Ok(interval): { compositor.IdleWatch(id, interval, false,
+                        self.handler) }
                     Err(problem): { discard problem }
                 }
                 if shortest == 0 || seconds < shortest {
@@ -253,16 +265,17 @@ struct DesktopIdle {
             }
             id += 1
         }
-        const input = IdleInputOnlySupported()
-        IdleWatch(6, 60000, input, self.handler)
-        IdleWatch(7, 300000, input, self.handler)
+        const input = compositor.IdleInputOnlySupported()
+        compositor.IdleWatch(6, 60000, input, self.handler)
+        compositor.IdleWatch(7, 300000, input, self.handler)
         if shortest > 0 && input {
             const interval = u32.From(i64.From(shortest) * 1000)
             else { return }
-            IdleWatch(5, interval, true, self.handler)
+            compositor.IdleWatch(5, interval, true, self.handler)
         }
     }
 
+    // Resumes the desktop after input.
     fn Wake(&self) void {
         if self.probeTimer != 0 {
             discard glib.SourceRemove(self.probeTimer)
@@ -279,6 +292,7 @@ struct DesktopIdle {
         self.Undim()
     }
 
+    // Checks for a window that inhibits idle actions.
     fn WindowInhibit(self, active bool) void {
         withIdleInhibitors(self.inhibitors,
             fn(found IdleInhibitors) void capture(active) {
@@ -294,6 +308,7 @@ struct DesktopIdle {
             })
     }
 
+    // Updates idle policy for the current inhibitors.
     fn EvaluateInhibitors(&self) void {
         const next = self.ShouldBlock(8)
         const previous = self.inhibited
@@ -302,22 +317,118 @@ struct DesktopIdle {
         if previous && !next { self.Rearm() }
     }
 
+    // Requests suspension when the idle policy permits it.
     fn SuspendWhenIdle(
-        &self, lifecycle AppLifecycle, pause AppPause, runtime sinty.Runtime
+        &self,
+        lifecycle AppLifecycle,
+        pause AppPause,
+        runtime sinty.Runtime
     ) void {
         if self.ShouldBlock(12) return
         const work = lifecycle.ContinuousWork(pause)
         if work != "" {
             glib.Message("", "IdleManager: suspend postponed, " + work)
-            self.postponeTimer = runtime.After(300000, desktopIdlePostponeCode())
+            self.postponeTimer = runtime.After(300000,
+                desktopIdlePostponeCode())
             return
         }
         desktopIdleSuspend()
     }
 
+    fn applyIdleAction(
+        &self,
+        index i32,
+        app sit.Application,
+        runtime sinty.Runtime,
+        lifecycle AppLifecycle,
+        pause AppPause
+    ) void {
+        const key = format.I32(index)
+        if self.consumed.Contains(key) return
+        self.consumed.Append($key)
+        self.WindowInhibit(false)
+        if index == 4 {
+            self.SuspendWhenIdle(lifecycle, pause, runtime)
+            return
+        }
+        if self.ShouldBlock(8) return
+        if index == 1 { self.Dim(app) }
+        if index == 2 { self.Blank(true) }
+        if index == 3 { shortcutLockScreen() }
+    }
+
+    fn handleIdleWatch(
+        &self,
+        data String,
+        app sit.Application,
+        runtime sinty.Runtime,
+        lifecycle AppLifecycle,
+        pause AppPause
+    ) void {
+        const fields = texts.Split(data, 32)
+        const index = parse.I32(fields.At(0)) else { return }
+        const idle = fields.At(1) == "1"
+        if index == 6 {
+            self.activityIdle = idle
+            return
+        }
+        if index == 7 {
+            self.breakIdle = idle
+            return
+        }
+        if !idle {
+            self.Wake()
+            return
+        }
+        if self.idleStart == 0 { self.setIdleStart(glib.GetMonotonicTime()) }
+        if index == 5 {
+            if self.probeTimer != 0 {
+                discard glib.SourceRemove(self.probeTimer)
+            }
+            self.probeTimer = runtime.After(1000, desktopIdleProbeCode())
+            return
+        }
+        self.applyIdleAction(index, app, runtime, lifecycle, pause)
+    }
+
+    fn handleActivity(
+        &self,
+        code u64,
+        event *void,
+        app sit.Application,
+        runtime sinty.Runtime,
+        lifecycle AppLifecycle,
+        pause AppPause
+    ) void {
+        const data = sinty.ObjectText(event, "value")
+        if code == desktopBatteryCode() {
+            const battery = data == "battery"
+            if self.power != battery {
+                self.power = battery
+                self.Rearm()
+            }
+            return
+        }
+        if code == idleControlCode() {
+            if data == "wake" { self.Wake() }
+            if data == "blank" { self.Blank(true) }
+            if data == "lock" { shortcutLockScreen() }
+            return
+        }
+        self.handleIdleWatch(data, app, runtime, lifecycle, pause)
+    }
+
+    // Dispatches an idle timer or activity event.
+    //
+    // SAFETY: the event owner remains live for the duration of dispatch.
     fn Handle(
-        &self, code u64, event *void, app sit.Application, runtime sinty.Runtime,
-        lifecycle AppLifecycle, pause AppPause
+        &self,
+        code u64,
+        event *void,
+        app sit.Application,
+        runtime sinty.Runtime,
+        lifecycle AppLifecycle,
+        pause AppPause
     ) void {
         if code == idleInhibitorsCode() {
             self.EvaluateInhibitors()
@@ -341,61 +452,15 @@ struct DesktopIdle {
             return
         }
         if isNull(event) return
-        const data = sinty.ObjectText(event, "value")
-        if code == desktopBatteryCode() {
-            const battery = data == "battery"
-            if self.power != battery {
-                self.power = battery
-                self.Rearm()
-            }
-            return
-        }
-        if code == idleControlCode() {
-            if data == "wake" { self.Wake() }
-            if data == "blank" { self.Blank(true) }
-            if data == "lock" { shortcutLockScreen() }
-            return
-        }
-        const fields = texts.Split(data, 32)
-        const index = parse.I32(fields.At(0)) else { return }
-        const idle = fields.At(1) == "1"
-        if index == 6 {
-            self.activityIdle = idle
-            return
-        }
-        if index == 7 {
-            self.breakIdle = idle
-            return
-        }
-        if !idle {
-            self.Wake()
-            return
-        }
-        if self.idleStart == 0 { self.setIdleStart(glib.GetMonotonicTime()) }
-        if index == 5 {
-            if self.probeTimer != 0 { discard glib.SourceRemove(self.probeTimer) }
-            self.probeTimer = runtime.After(1000, desktopIdleProbeCode())
-            return
-        }
-        const key = format.I32(index)
-        if self.consumed.Contains(key) return
-        self.consumed.Append($key)
-        self.WindowInhibit(false)
-        if index == 4 {
-            self.SuspendWhenIdle(lifecycle, pause, runtime)
-            return
-        }
-        if self.ShouldBlock(8) return
-        if index == 1 { self.Dim(app) }
-        if index == 2 { self.Blank(true) }
-        if index == 3 { shortcutLockScreen() }
+        self.handleActivity(code, event, app, runtime, lifecycle, pause)
     }
 
+    // Cancels idle timers and disconnects watches.
     fn Stop(&self) void {
         self.Wake()
         var id = 1
         while id <= 7 {
-            IdleUnwatch(id)
+            compositor.IdleUnwatch(id)
             id += 1
         }
         match self.system {
@@ -421,7 +486,11 @@ fn idleInhibitors(emitter sinty.Emitter) Option<IdleInhibitors> {
     }
 }
 
-fn ConnectDesktopIdleSettings(settings gio.Settings, emitter sinty.Emitter) void {
+// Watches desktop preferences that affect idle actions.
+fn ConnectDesktopIdleSettings(
+    settings gio.Settings,
+    emitter sinty.Emitter
+) void {
     const keys = ["screen-blank-battery", "screen-blank-ac", "idle-dim-screen",
         "suspend-idle-battery", "suspend-idle-ac"]
     for key in keys {
@@ -445,13 +514,17 @@ fn desktopIdleLockSettings(emitter sinty.Emitter) Option<gio.Settings> {
     .Some(settings)
 }
 
+// Starts idle tracking for the session.
 fn StartDesktopIdle(
-    settings gio.Settings, emitter sinty.Emitter
+    settings gio.Settings,
+    emitter sinty.Emitter
 ) DesktopIdle {
-    const handler = NewIdleHandler(fn(id i32, idle bool) void capture(emitter) {
+    const handler = compositor.NewIdleHandler(fn(id i32,
+        idle bool) void capture(emitter) {
         var state = "0"
         if idle { state = "1" }
-        desktopTextEvent(emitter, desktopIdleEventCode(), format.I32(id) + " " + state)
+        desktopTextEvent(emitter, desktopIdleEventCode(), format.I32(id) + " " +
+            state)
     })
     const system = sinty.SystemBus()
     var subscription u32 = 0
@@ -461,7 +534,8 @@ fn StartDesktopIdle(
                 "org.freedesktop.UPower", "org.freedesktop.DBus.Properties",
                 "PropertiesChanged", "/org/freedesktop/UPower",
                 "org.freedesktop.UPower",
-                fn(sender String, args sinty.Variant) void capture(bus, emitter) {
+                fn(sender String, args sinty.Variant) void capture(bus,
+                    emitter) {
                     discard sender
                     discard args
                     queryDesktopBattery(bus, emitter)
@@ -482,14 +556,14 @@ fn StartDesktopIdle(
     ConnectDesktopIdleSettings(settings, emitter)
     var idle = DesktopIdle {
         inhibitors = idleInhibitors(emitter)
-        system = system powerChange = subscription handler = handler
+        system = system powerChange = subscription handler = $handler
         lockSettings = desktopIdleLockSettings(emitter)
         settings = gio.SettingsFrom(settings.Pointer(), false)
         windows = collections.NewList<sit.Window>()
         consumed = texts.NewList() probe = 0 probeTimer = 0
         postponeTimer = 0 idleStart = 0
         activityIdle = false breakIdle = false
-        power = false available = IdleNotifyInit()
+        power = false available = compositor.IdleNotifyInit()
         blanked = false dimmed = false inhibited = false
     }
     idle.Rearm()

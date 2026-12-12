@@ -1,0 +1,382 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sinty.json
+import sinty.services
+import sit
+import sit.cairo
+import sit.display
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+fn panelActivityName(who String) String {
+    if who == "" || who == "unknown" || text.StartsWith(who, "/") {
+        return i18n.Tr("Sinty AI")
+    }
+    text.Copy(who)
+}
+
+fn panelActivityArrow(
+    area sit.Widget,
+    canvas sinty.Canvas,
+    width i32,
+    height i32
+) void {
+    discard width
+    discard height
+    const ink = sinty.ForegroundColor(area)
+    canvas.MoveTo(1.5, 1.5)
+    canvas.LineTo(1.5, 18.0)
+    canvas.LineTo(5.5, 14.0)
+    canvas.LineTo(8.5, 20.5)
+    canvas.LineTo(11.0, 19.5)
+    canvas.LineTo(8.0, 13.0)
+    canvas.LineTo(13.5, 13.0)
+    canvas.ClosePath()
+    canvas.SetColor(ink.Red, ink.Green, ink.Blue, ink.Alpha)
+    canvas.FillPreserve()
+    canvas.SetColor(1.0, 1.0, 1.0, 1.0)
+    canvas.SetLineWidth(1.5)
+    canvas.RoundJoins()
+    canvas.Stroke()
+}
+
+fn panelActivityCursor(owner *void) sit.Window {
+    const current = sinty.ObjectPointer(owner, "activity-cursor")
+    if !isNull(current) return sit.WindowFrom(current, false)
+    const app = sit.ApplicationFrom(desktopApplicationPointer(), false)
+    const top = sit.NewApplicationWindow(app)
+    const window = sit.WindowFrom(top.Pointer(), false)
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "sinty-agent-cursor")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    styleDesktopWindow(window, "agent-cursor")
+    window.SetCanTarget(false)
+    const box = sit.NewBox(.Horizontal, 2)
+    const arrow = sinty.NewWidgetDrawingArea(panelActivityArrow)
+    arrow.SetSizeRequest(16, 22)
+    arrow.SetValign(.Start)
+    arrow.AddCssClass("agent-cursor-arrow")
+    box.Append(arrow)
+    const label = sit.NewLabel("")
+    label.AddCssClass("agent-cursor-label")
+    label.SetValign(.Start)
+    label.SetMarginTop(14)
+    box.Append(label)
+    window.SetChild(box)
+    const pointer = window.Pointer()
+    discard gobject.ConnectBareAfter(pointer, "map",
+        fn() void capture(pointer) {
+        match sit.NativeFrom(pointer, false).GetSurface() {
+            Some(found): found.SetInputRegion(cairo.NewRegion())
+            None: {}
+        }
+    })
+    sinty.SetObjectPointer(owner, "activity-cursor", pointer)
+    sinty.SetObjectPointer(owner, "activity-name", label.Pointer())
+    window
+}
+
+fn panelStopTimer(owner *void, key String) void {
+    const id = u32.From(sinty.ObjectNumber(owner, key, 0)) else { return }
+    if id != 0 { discard glib.SourceRemove(id) }
+    sinty.ForgetObjectData(owner, key)
+}
+
+fn panelActivityTimeout(
+    owner *void,
+    key String,
+    widget *void,
+    delay u32
+) void {
+    panelStopTimer(owner, key)
+    const name = text.Copy(key)
+    const id = glib.TimeoutAddFull(0, delay,
+        fn() bool capture(owner, widget, $name) {
+            sinty.ForgetObjectData(owner, name)
+            sit.WidgetFrom(widget, false).SetVisible(false)
+            false
+        })
+    sinty.SetObjectNumber(owner, key, f64.From(id))
+}
+
+fn panelCursorPosition(
+    owner *void,
+    output display.Monitor,
+    x i32,
+    y i32,
+    who String
+) void {
+    const area = output.GetGeometry()
+    const window = panelActivityCursor(owner)
+    const label = sinty.ObjectPointer(owner, "activity-name")
+    sit.LabelFrom(label, false).SetText(panelActivityName(who))
+    sit.LayerSetMonitor(window, output)
+    sit.LayerSetMargin(window, .Left, if x > area.X { x - area.X } else { 0 })
+    sit.LayerSetMargin(window, .Top, if y > area.Y { y - area.Y } else { 0 })
+    window.Present()
+    panelActivityTimeout(owner, "pointer-timer", window.Pointer(), 2500)
+}
+
+fn panelPointerAt(owner *void, body sinty.Variant) void {
+    if !body.Is("(iis)") return
+    const screen = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return }
+    }
+    const x = body.At(0).Int32()
+    const y = body.At(1).Int32()
+    const who = body.At(2).Text()
+    var index u32 = 0
+    const count = display.DisplayMonitorCount(screen)
+    while index < count {
+        const monitor = display.DisplayMonitorAt(screen, index)
+        index += 1
+        match monitor {
+            Some(found): {
+                const area = found.GetGeometry()
+                if x < area.X || x >= area.X + area.Width continue
+                if y < area.Y || y >= area.Y + area.Height continue
+                panelCursorPosition(owner, found, x, y, who)
+                return
+            }
+            None: {}
+        }
+    }
+    match display.DisplayMonitorAt(screen, 0) {
+        Some(first): panelCursorPosition(owner, first, x, y, who)
+        None: {}
+    }
+}
+
+fn panelAgentStatus(
+    owner *void,
+    remote bool,
+    title String,
+    detail String
+) void {
+    const key = if remote { "remote-device" } else { "working-agent" }
+    const pointer = sinty.ObjectPointer(owner, key)
+    const button = sit.ButtonFrom(pointer, false)
+    const label = sinty.ObjectPointer(pointer, "name")
+    sit.LabelFrom(label, false).SetText(title)
+    button.SetVisible(title != "")
+    const prompt = if remote {
+        i18n.Tr("Sinty AI is controlled by %s. Click to stop it.")
+    } else {
+        i18n.Tr("%s is working on this computer. Click to stop it.")
+    }
+    const message = i18n.Fill1(prompt, title)
+    button.SetTooltipText(message)
+    sit.UpdateAccessibleText(button, .Label, message)
+    if remote return
+    const phase = if detail == "" { "think" } else { "act" }
+    agentActivityPulse(pointer, phase, 0.4)
+    panelActivityTimeout(owner, "working-timer", pointer, 8000)
+}
+
+fn panelAgentStop(owner *void, remote bool) void {
+    const pointer = sinty.ObjectPointer(owner, "activity-bus")
+    if isNull(pointer) return
+    const bus = sinty.BorrowBus(pointer)
+    bus.CallWith(agentBusName(), agentBusPath(), agentBusInterface(), "Stop",
+        sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), -1,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            if problem != "" { warning(problem) }
+        })
+    if remote return
+    panelStopTimer(owner, "working-timer")
+    const widget = sinty.ObjectPointer(owner, "working-agent")
+    panelStopTimer(owner, "pointer-timer")
+    const cursor = sinty.ObjectPointer(owner, "activity-cursor")
+    if !isNull(cursor) { sit.WindowFrom(cursor, false).SetVisible(false) }
+    sit.WidgetFrom(widget, false).SetVisible(false)
+}
+
+fn panelAgentButton(owner *void, remote bool) sit.Button {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetValign(.Center)
+    button.SetVisible(false)
+    button.AddCssClass("system-pill-button")
+    const box = sit.NewBox(.Horizontal, 6)
+    const label = sit.NewLabel("")
+    label.SetEllipsize(.End)
+    if remote {
+        button.AddCssClass("agent-remote-indicator")
+        const icon = sit.NewImageFromIconName("phone-symbolic")
+        icon.SetPixelSize(16)
+        box.Append(icon)
+        label.SetMaxWidthChars(18)
+        sinty.SetObjectPointer(owner, "remote-device", button.Pointer())
+    } else {
+        button.AddCssClass("agent-activity-indicator")
+        agentActivityOrb(button.Pointer(), box, 14)
+        label.SetMaxWidthChars(22)
+        sinty.SetObjectPointer(owner, "working-agent", button.Pointer())
+    }
+    box.Append(label)
+    sinty.SetObjectPointer(button.Pointer(), "name", label.Pointer())
+    button.SetChild(box)
+    discard button.ConnectClicked(fn() void capture(owner, remote) {
+        panelAgentStop(owner, remote)
+    })
+    button
+}
+
+fn panelCollaborationTitle(item sinty.Variant) String {
+    const title = item.LookupText("title", "")
+    if !item.LookupBool("hosting", false) {
+        return i18n.Fill2(i18n.Tr("Working on %s with %s"), title,
+            item.LookupText("host-name", ""))
+    }
+    const people = match item.Lookup("people") {
+        Some(found): texts.Join(found.Strings(), ", ")
+        None: ""
+    }
+    const names = if people == "" { i18n.Tr("nobody yet") }
+    else { text.Copy(people) }
+    i18n.Fill2(i18n.Tr("Sharing %s with %s"), title, names)
+}
+
+fn panelCollaborationSync(owner *void) void {
+    const pointer = sinty.ObjectPointer(owner, "activity-bus")
+    if isNull(pointer) return
+    const bus = sinty.BorrowBus(pointer)
+    const held = sit.WindowFrom(owner, false)
+    const generation = sinty.ObjectNumber(owner, "collab-request", 0) + 1.0
+    sinty.SetObjectNumber(owner, "collab-request", generation)
+    bus.CallWith(collabBusName(), collabPath(), collabIface(), "ListSessions",
+        sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(
+            $held, generation
+        ) {
+            discard problem
+            const root = held.Pointer()
+            if !sinty.ObjectHas(root, "activity-bus") return
+            if sinty.ObjectNumber(root, "collab-request", 0) != generation {
+                return
+            }
+            const target = sinty.ObjectPointer(root, "collab-button")
+            const button = sit.ButtonFrom(target, false)
+            button.SetVisible(false)
+            const list = match reply {
+                Some(found): {
+                    if !found.Is("(aa{sv})") return
+                    found.At(0)
+                }
+                None: { return }
+            }
+            if list.Len() == 0 return
+            var lines = texts.NewList()
+            var index = 0
+            while index < list.Len() {
+                lines.Append(panelCollaborationTitle(list.At(index)))
+                index += 1
+            }
+            const tooltip = texts.Join(lines, "\n")
+            button.SetTooltipText(tooltip)
+            sit.UpdateAccessibleText(button, .Label, tooltip)
+            button.SetVisible(true)
+        })
+}
+
+fn panelActivitySignal(owner *void, name String, body sinty.Variant) void {
+    if name == "SessionsChanged" { panelCollaborationSync(owner) }
+    if name == "PointerAt" { panelPointerAt(owner, body) }
+    if name == "RemoteChanged" && body.Is("(s)") {
+        sinty.SetObjectText(owner, "remote-received", "1")
+        panelAgentStatus(owner, true, body.At(0).Text(), "")
+    }
+    if name == "Working" && body.Is("(ss)") {
+        const who = panelActivityName(body.At(0).Text())
+        panelAgentStatus(owner, false, who, body.At(1).Text())
+    }
+}
+
+fn panelWatchActivity(owner *void, bus sinty.Bus, name String) void {
+    const collab = name == "SessionsChanged"
+    const serviceName = if collab { collabBusName() } else { agentBusName() }
+    const path = if collab { collabPath() } else { agentBusPath() }
+    const iface = if collab { collabIface() } else { agentBusInterface() }
+    const signalName = text.Copy(name)
+    const id = bus.Subscribe(serviceName, iface, name, path, "",
+        fn(sender String, body sinty.Variant) void capture(owner, $signalName) {
+            discard sender
+            panelActivitySignal(owner, signalName, body)
+        })
+    sinty.SetObjectNumber(owner, "activity-" + name, f64.From(id))
+}
+
+fn panelActivities(
+    window sit.Window,
+    area sit.Box,
+    emitter sinty.Emitter,
+    primary bool
+) void {
+    const owner = window.Pointer()
+    const collab = sit.NewButtonFromIconName("system-users-symbolic")
+    collab.SetHasFrame(false)
+    collab.SetValign(.Center)
+    collab.SetVisible(false)
+    collab.AddCssClass("system-pill-button")
+    collab.AddCssClass("collaboration-indicator")
+    discard collab.ConnectClicked(fn() void capture(emitter) {
+        desktopTextEvent(emitter, shellOpenSettingsCode(), "sharing-collab")
+    })
+    sinty.SetObjectPointer(owner, "collab-button", collab.Pointer())
+    area.Append(collab)
+    area.Append(panelAgentButton(owner, false))
+    area.Append(panelAgentButton(owner, true))
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    sinty.SetObjectReference(owner, "activity-bus", bus.Pointer())
+    panelWatchActivity(owner, bus, "SessionsChanged")
+    panelCollaborationSync(owner)
+    if AgentAvailable() {
+        panelWatchActivity(owner, bus, "RemoteChanged")
+        panelWatchActivity(owner, bus, "Working")
+        if primary { panelWatchActivity(owner, bus, "PointerAt") }
+        const held = sit.WindowFrom(owner, false)
+        agentSettingsRequest("GetStatus", sinty.VariantTuple0(),
+            sinty.BusCallNoAutoStart(), 5000,
+            fn(data String, problem String) void capture($held) {
+                const root = held.Pointer()
+                if problem != "" || !sinty.ObjectHas(root, "activity-bus") {
+                    return
+                }
+                if sinty.ObjectHas(root, "remote-received") return
+                var obj = services.UpdatedObject(data)
+                panelAgentStatus(root, true, json.TakeText(&obj, "remote", ""),
+                    "")
+            })
+    }
+    gobject.Unref(bus.Pointer())
+}
+
+fn panelActivitiesStop(window sit.Window) void {
+    const owner = window.Pointer()
+    const pointer = sinty.ObjectPointer(owner, "activity-bus")
+    if isNull(pointer) return
+    const bus = sinty.BorrowBus(pointer)
+    for name in ["SessionsChanged", "RemoteChanged", "Working", "PointerAt"] {
+        const key = "activity-" + name
+        const id = u32.From(sinty.ObjectNumber(owner, key, 0)) else { continue }
+        if id != 0 { bus.Unsubscribe(id) }
+    }
+    sinty.ForgetObjectData(owner, "activity-bus")
+    panelStopTimer(owner, "working-timer")
+    panelStopTimer(owner, "pointer-timer")
+    const cursor = sinty.ObjectPointer(owner, "activity-cursor")
+    if !isNull(cursor) { sit.WindowFrom(cursor, false).Destroy() }
+}

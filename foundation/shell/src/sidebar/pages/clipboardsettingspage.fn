@@ -2,76 +2,145 @@ package shell
 
 import sinty
 import sinty.i18n
-import std.format as format
+import sit.gio
+import sit.gobject
+import std.format
+import std.parse
 
-// Clipboard History settings page controlling retention, auto-paste and panel.
-struct ClipboardSettingsPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Toggle keeping clipboard history.
-    EnabledRow SettingsSwitchRow
-    // Toggle auto-pasting on item selection.
-    AutoPasteRow SettingsSwitchRow
-    // Toggle panel clipboard indicator visibility.
-    ShowInPanelRow SettingsSwitchRow
-    // Maximum history entries display row.
-    HistorySizeRow SettingsValueRow
+fn clipboardSettingsStatus() String {
+    if gio.SchemaHasKey(clipboardSchema(), "history-enabled") &&
+        !gio.NewSettings(clipboardSchema()).GetBoolean("history-enabled") {
+        return i18n.Tr("Off")
+    }
+    i18n.Tr("On, open it with Super+V")
 }
 
-// Constructs the ClipboardSettingsPage wired to clear-history action.
-fn NewClipboardSettingsPage(
-    enabled bool,
-    autoPaste bool,
-    showInPanel bool,
-    maxItems i32,
-    $onBack fn() void,
-    $onClearHistory fn() void
-) ClipboardSettingsPage {
-    const page = NewSettingsPage(i18n.Tr("Clipboard History"), $onBack)
-
-    const general = sinty.NewPreferencesGroup(i18n.Tr("History"))
-    const enRow = NewSettingsSwitchRow(
-        i18n.Tr("Keep Clipboard History"),
-        i18n.Tr("Press Super+V to see what you copied"),
-        enabled
-    )
-    const pasteRow = NewSettingsSwitchRow(
-        i18n.Tr("Paste When Chosen"),
-        i18n.Tr("Choosing an item also pastes it into the active app"),
-        autoPaste
-    )
-    const panelRow = NewSettingsSwitchRow(
-        i18n.Tr("Show in Panel"),
-        i18n.Tr("Open the history from a button in the panel"),
-        showInPanel
-    )
-    const sizeRow = NewSettingsValueRow(
-        i18n.Tr("Items to Keep"),
-        "",
-        format.I32(maxItems)
-    )
-    general.AddRow(enRow.Row.Row)
-    general.AddRow(pasteRow.Row.Row)
-    general.AddRow(panelRow.Row.Row)
-    general.AddRow(sizeRow.Row.Row)
-    page.AddGroup(general)
-
-    const manage = sinty.NewPreferencesGroup(i18n.Tr("Stored Items"))
-    manage.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Clear Unpinned History"),
-            i18n.Tr("Pinned items are kept until you unpin them"),
-            i18n.Tr("Clear"),
-            $onClearHistory
-        ).Row.Row
-    )
-    page.AddGroup(manage)
-
-    ClipboardSettingsPage {
-        Page = page
-        EnabledRow = enRow
-        AutoPasteRow = pasteRow
-        ShowInPanelRow = panelRow
-        HistorySizeRow = sizeRow
+fn clipboardSettingsEntry(owner *void) sinty.ActionRow {
+    const row = keyboardNavigationRow(i18n.Tr("Clipboard History"),
+        clipboardSettingsStatus(), "edit-paste-symbolic",
+        fn() void capture(owner) {
+            SettingsViewHandle(owner, false).NavigateTo("clipboard")
+        })
+    if gio.SchemaHasKey(clipboardSchema(), "history-enabled") {
+        const settings = gio.NewSettings(clipboardSchema())
+        const pointer = row.Row.Pointer()
+        const id = sinty.WatchSetting(settings, "history-enabled",
+            fn() void capture(pointer) {
+                sinty.ActionRowFrom(pointer).SetSubtitle(
+                    clipboardSettingsStatus())
+            })
+        discard row.Row.ConnectDestroy(fn() void capture($settings, id) {
+            if id != 0 { gobject.Disconnect(settings.Pointer(), id) }
+        })
     }
+    row
+}
+
+fn clipboardItemsLabel(count i32) String {
+    if count == 0 return i18n.Tr("Nothing stored")
+    i18n.Fill1(i18n.TrN("%d item, pinned items stay",
+            "%d items, pinned items stay", count), format.I32(count))
+}
+
+fn publishClipboardSettings(
+    settings gio.Settings,
+    history ClipboardHistory,
+    emitter sinty.Emitter
+) void {
+    const state = settings.Pointer()
+    if !sinty.ObjectHas(state, "clipboard-watch") {
+        const watching = if history.watch { 1.0 } else { 0.0 }
+        sinty.SetObjectNumber(state, "clipboard-watch", watching)
+        sinty.OnObjectEvent(state, "clipboard-clear",
+            emitter.Handler(clipboardClearCode()))
+    }
+    const count = history.model.Entries.Len()
+    if sinty.ObjectNumber(state, "clipboard-count", -1.0) == f64.From(count) {
+        return
+    }
+    sinty.SetObjectNumber(state, "clipboard-count", f64.From(count))
+    sinty.SetObjectText(state, "clipboard-items", clipboardItemsLabel(count))
+    sinty.EmitObjectEvent(state, "clipboard-changed")
+}
+
+fn clipboardSizeOption(count i32) sinty.AppSettingOption {
+    const id = format.I32(count)
+    keyboardOption(id, i18n.Fill1(i18n.TrN("%d item", "%d items", count), id))
+}
+
+fn clipboardSizeRow(settings gio.Settings) sinty.SelectionRow {
+    const options = keyboardOptions(clipboardSizeOption(25),
+        clipboardSizeOption(50), clipboardSizeOption(100))
+    const row = sinty.NewOptionsSelectionRow(i18n.Tr("Items to Keep"),
+        options, format.I32(settings.GetInt("history-limit")))
+    row.Expander.Action.SetSubtitle(i18n.Tr("Pinned items do not count"))
+    const retained = gio.SettingsFrom(settings.Pointer(), false)
+    row.OnSelected(fn(id String) void capture($retained) {
+        const count = parse.I32(id) else { return }
+        discard retained.SetInt("history-limit", count)
+    })
+    row
+}
+
+fn clipboardStoredItems(state *void) sinty.PreferencesGroup {
+    const manage = sinty.NewPreferencesGroup(i18n.Tr("Stored Items"))
+    const clear = sinty.NewConfirmRow(i18n.Tr("Clear History"),
+        sinty.ObjectText(state, "clipboard-items"), "user-trash-symbolic")
+    clear.SetConfirmLabel(i18n.Tr("Clear"))
+    clear.OnConfirmed(fn() void capture(state) {
+        sinty.EmitObjectEvent(state, "clipboard-clear")
+    })
+    const pointer = clear.Action.Row.Pointer()
+    const id = sinty.ConnectObjectEvent(state, "clipboard-changed",
+        fn() void capture(state, pointer) {
+            sinty.ActionRowFrom(pointer).SetSubtitle(
+                sinty.ObjectText(state, "clipboard-items"))
+        })
+    discard clear.Action.Row.ConnectDestroy(fn() void capture(state, id) {
+        sinty.DisconnectObjectEvent(state, "clipboard-changed", id)
+    })
+    manage.AddRow(clear.Action.Row)
+    if sinty.ObjectNumber(state, "clipboard-watch", 0.0) == 0.0 {
+        const limited = sinty.NewActionRow(i18n.Tr("Limited on This System"),
+            i18n.Tr("The compositor does not share the clipboard. " +
+                "Only copies made while the desktop has focus are stored."))
+        limited.SetIconName("dialog-warning-symbolic")
+        manage.AddRow(limited.Row)
+    }
+    manage
+}
+
+// Configures the clipboard history and clears unpinned entries.
+fn NewClipboardSettingsPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Clipboard History"),
+        fn() void capture(owner) {
+            SettingsViewHandle(owner, false).NavigateTo("keyboard")
+        })
+    const settings = match sinty.SafeSettings(clipboardSchema()) {
+        Some(found): found
+        None: {
+            const missing = sinty.NewStatusPage("clipboard",
+                i18n.Tr("Clipboard History Unavailable"),
+                i18n.Tr("The clipboard settings schema is missing."))
+            page.AddWidget(missing.Root)
+            return page
+        }
+    }
+    const group = sinty.NewPreferencesGroup(i18n.Tr("History"))
+    group.SetDescription(i18n.Tr("Stored on this computer only. " +
+            "Passwords from password managers are never stored."))
+    group.AddRow(keyboardToggle(settings, "history-enabled",
+            i18n.Tr("Keep Clipboard History"),
+            i18n.Tr("Super+V opens it")).Action.Row)
+    group.AddRow(keyboardToggle(settings, "paste-on-select",
+            i18n.Tr("Paste When Chosen"), i18n.Tr(
+                "Choosing an item pastes it into the active app")).Action.Row)
+    group.AddRow(keyboardToggle(settings, "show-in-panel",
+            i18n.Tr("Show in Panel"), "").Action.Row)
+    group.AddRow(clipboardSizeRow(settings).Row())
+    page.AddGroup(group)
+    const state = sinty.ObjectPointer(owner, "clipboard-state")
+    if !isNull(state) { page.AddGroup(clipboardStoredItems(state)) }
+    page
 }
