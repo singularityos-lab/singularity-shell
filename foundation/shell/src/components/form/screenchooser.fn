@@ -1,120 +1,175 @@
 package shell
 
 import sinty
-import sinty.collections as col
 import sinty.i18n
+import sinty.numeric as numeric
 import sit
+import sit.display as display
+import sit.gio as gio
 import sit.glib as glib
 import std.text
+import texts
 
-fn screenChooserLifetimeMs() f64 {
-    15000.0
-}
-
-fn screenChooserTickMs() u32 {
-    50
-}
-
-// Single form-factor choice tile offered by ScreenChooser.
-struct ScreenKindOption implements col.Cloner<ScreenKindOption> {
-    // Form-factor identifier (desktop, tablet, phone, tv, watch, car).
-    Id String
-    // Localized display label.
-    Label String
-    // Icon name representing this form factor.
-    IconName String
-    // True if this option is currently active.
-    Active bool
-    // True if this option is auto-detected as suggested.
-    Suggested bool
-
-    // Returns a deep copy of this ScreenKindOption.
-    fn Clone(self) ScreenKindOption {
-        ScreenKindOption {
-            Id = text.Copy(self.Id)
-            Label = text.Copy(self.Label)
-            IconName = text.Copy(self.IconName)
-            Active = self.Active
-            Suggested = self.Suggested
-        }
-    }
-}
-
-// Overlay prompt shown when a new external screen is connected.
+// Offers a form factor for a newly attached output.
 struct ScreenChooser {
-    // Top-anchored overlay window.
+    // Overlay window shown on the main monitor.
     Window sit.Window
-    // Countdown progress bar draining over 15 seconds.
-    Countdown sit.ProgressBar
-    // Motion wrapper around the prompt card.
-    Card sinty.MotionBin
-    // Connector identifier for the newly attached display.
-    Connector String
-    // Active countdown timer GLib source ID.
-    TickId u32
-    // Elapsed milliseconds since Open.
-    ElapsedMs f64
-    // True once dismissal has begun.
-    Closing bool
-    // True on narrow screens (< 600px).
-    Compact bool
 
-    // Opens the chooser and starts the 15-second auto-dismiss countdown.
-    fn Open(&self, $onFinished fn() void) void {
-        self.Closing = false
-        self.ElapsedMs = 0.0
-        self.Countdown.SetFraction(1.0)
+    // Presents the chooser and starts the dismissal timer.
+    fn Open(self, $onFinished fn() void) void {
+        const owner = self.Window.Pointer()
+        if sinty.ObjectNumber(owner, "chooser-tick", 0.0) != 0.0 ||
+            sinty.ObjectNumber(owner, "chooser-closing", 0.0) != 0.0 {
+            return
+        }
+        sinty.OnObjectEvent(owner, "chooser-finished", $onFinished)
         self.Window.Present()
-        const win = sit.WindowFrom(self.Window.Pointer(), false)
-        const bar = sit.ProgressBarFrom(self.Countdown.Pointer(), false)
-        var elapsed = 0.0
-        self.TickId = glib.TimeoutAddFull(
-            0,
-            screenChooserTickMs(),
-            fn() bool capture(&elapsed, $win, $bar, $onFinished) {
-                elapsed += 50.0
-                var frac = 1.0 - elapsed / screenChooserLifetimeMs()
-                if frac < 0.0 {
-                    frac = 0.0
-                }
-                bar.SetFraction(frac)
-                if elapsed < screenChooserLifetimeMs() return true
-                win.SetVisible(false)
-                onFinished()
-                false
+        const started = glib.GetMonotonicTime()
+        const update = fn() bool capture(owner, started) {
+            const countdown = sit.ProgressBarFrom(
+                sinty.ObjectPointer(owner, "chooser-countdown"), false)
+            const elapsed = glib.GetMonotonicTime() - started
+            if elapsed < 15000000 {
+                const microseconds = i32.From(elapsed) else { return true }
+                const fraction = numeric.Real(microseconds) / 15000000.0
+                countdown.SetFraction(1.0 - fraction)
+                return true
             }
-        )
+            countdown.SetFraction(0.0)
+            sinty.SetObjectNumber(owner, "chooser-tick", 0.0)
+            dismissScreenChooser(owner)
+            false
+        }
+        const tick = glib.TimeoutAddFull(0, 50, $update)
+        const tickNumber = numeric.RealOfUnsigned(u64.From(tick))
+        sinty.SetObjectNumber(owner, "chooser-tick", tickNumber)
+        if sinty.MotionReduced() { return }
+        match screenChooserMotion(owner) {
+            Some(motion): {
+                motion.Widget.SetOpacity(0.0)
+                motion.SetTranslateY(-32.0)
+                discard sinty.Tween($motion, "opacity", 1.0,
+                    sinty.DurationMs(.Medium), .Enter)
+            }
+            None: {}
+        }
+        match screenChooserMotion(owner) {
+            Some(motion): {
+                discard sinty.SpringTo(
+                    $motion, "translate-y", 0.0, .Snappy, .None
+                )
+            }
+            None: {}
+        }
     }
 
-    // Cancels the countdown timer and hides the chooser window.
-    fn Dismiss(&self) void {
-        if self.Closing return
-        self.Closing = true
-        if self.TickId != 0 {
-            discard glib.SourceRemove(self.TickId)
-            self.TickId = 0
+    // Starts closing the chooser and delivers the completion callback.
+    fn Dismiss(self) void {
+        dismissScreenChooser(self.Window.Pointer())
+    }
+
+    // Cancels the chooser before releasing its window.
+    fn Destroy(self) void {
+        const owner = self.Window.Pointer()
+        cleanScreenChooser(owner)
+        match screenChooserMotion(owner) {
+            Some(motion): {
+                sinty.CancelMotion(motion, "opacity")
+                sinty.CancelMotion(motion, "translate-y")
+            }
+            None: {}
         }
-        self.Window.SetVisible(false)
+        self.Window.Destroy()
+    }
+}
+
+fn screenChooserMotion(owner *void) Option<sinty.MotionBin> {
+    const card = sinty.ObjectPointer(owner, "chooser-card")
+    const widget = sit.WidgetFrom(card, false)
+    sinty.MotionBinFor(widget)
+}
+
+fn stopScreenChooserTimer(owner *void) void {
+    const tick = u32.From(numeric.Int64(
+            sinty.ObjectNumber(owner, "chooser-tick", 0.0))) else { return }
+    if tick == 0 { return }
+    sinty.SetObjectNumber(owner, "chooser-tick", 0.0)
+    discard glib.SourceRemove(tick)
+}
+
+fn cleanScreenChooser(owner *void) void {
+    stopScreenChooserTimer(owner)
+    const id = sinty.ObjectNumber(owner, "chooser-watcher", 0.0)
+    const watcher = numeric.Int(id)
+    if watcher != 0 {
+        sinty.SetObjectNumber(owner, "chooser-watcher", 0.0)
+        sinty.FormFactorDefault().DisconnectOutputsChanged(watcher - 1)
+    }
+}
+
+fn finishScreenChooser(owner *void) void {
+    cleanScreenChooser(owner)
+    CloseLayerWindow(sit.WindowFrom(owner, false))
+    sinty.EmitObjectEvent(owner, "chooser-finished")
+}
+
+fn dismissScreenChooser(owner *void) void {
+    if sinty.ObjectNumber(owner, "chooser-closing", 0.0) != 0.0 { return }
+    sinty.SetObjectNumber(owner, "chooser-closing", 1.0)
+    stopScreenChooserTimer(owner)
+    match screenChooserMotion(owner) {
+        Some(motion): {
+            const fade = sinty.Tween($motion, "opacity", 0.0,
+                sinty.DurationExitMs(.Small), .Exit)
+            fade.OnDone(fn() void capture(owner) {
+                finishScreenChooser(owner)
+            })
+        }
+        None: { finishScreenChooser(owner) }
+    }
+}
+
+fn screenChooserName(screen display.Monitor) String {
+    const model = texts.Trim(screen.GetModel())
+    if model != "" && model != "Unknown" { return text.Copy(model) }
+    const connector = screen.GetConnector()
+    if connector != "" { return text.Copy(connector) }
+    tr("Screen")
+}
+
+fn screenChooserKind(kind sinty.FormFactorKind) ShellFormKind {
+    match kind {
+        Tablet: .Tablet
+        Phone: .Phone
+        Tv: .Tv
+        Watch: .Watch
+        Car: .Car
+        Home: .Home
+        Desktop: .Desktop
     }
 }
 
 fn buildScreenKindTile(
-    opt ScreenKindOption,
-    compact bool,
-    onSelect fn(String, sit.Button) void
+    owner *void,
+    screen display.Monitor,
+    kind sinty.FormFactorKind,
+    active bool,
+    suggested bool,
+    compact bool
 ) sit.Button {
+    const shellKind = screenChooserKind(kind)
     const box = sit.NewBox(.Vertical, 6)
-    const icon = sit.NewImageFromIconName(opt.IconName)
+    const icon = sit.NewImageFromIconName(FormShellKindIcon(shellKind))
     var iconPx = 64
     if compact {
         iconPx = 40
     }
     icon.SetPixelSize(iconPx)
-    const label = sit.NewLabel(opt.Label)
+    const label = sit.NewLabel(FormShellKindLabel(shellKind))
     label.AddCssClass("screen-chooser-label")
     var hintText = ""
-    if opt.Suggested {
-        hintText = i18n.Tr("Suggested")
+    if suggested {
+        hintText = tr("Suggested")
     }
     const hint = sit.NewLabel(hintText)
     hint.AddCssClass("caption")
@@ -125,26 +180,42 @@ fn buildScreenKindTile(
 
     const btn = sit.NewButton()
     btn.AddCssClass("screen-chooser-tile")
-    if opt.Active {
+    if active {
         btn.AddCssClass("active")
     }
     btn.SetChild(box)
-    onSelect(opt.Id, sit.ButtonFrom(btn.Pointer(), false))
+    const connector = text.Copy(screen.GetConnector())
+    const target = display.MonitorFrom(screen.Pointer(), false)
+    const selection = kind
+    const choose = fn() void capture(owner, $connector, $target, selection) {
+        var id = sinty.FormFactorKindId(selection)
+        const detected = sinty.FormFactorDetect(target)
+        if sinty.FormFactorKindEquals(selection, detected) {
+            id = sinty.FormFactorAuto()
+        }
+        discard sinty.FormFactorDefault().ChooseForOutput(connector, id)
+        dismissScreenChooser(owner)
+    }
+    discard btn.ConnectClicked($choose)
     btn
 }
 
-// Constructs a ScreenChooser overlay window for a newly connected screen.
+// Creates the chooser for screen on the optional host output.
 fn NewScreenChooser(
     app sit.Application,
-    connector String,
-    screenName String,
-    compact bool,
-    options col.Vec<ScreenKindOption>,
-    $onClose fn() void,
-    onSelect fn(String, sit.Button) void
+    host Option<display.Monitor>,
+    screen display.Monitor
 ) ScreenChooser {
     const win = sit.NewApplicationWindow(app)
+    const owner = win.Pointer()
     sit.LayerInitForWindow(win)
+    const compact = match host {
+        Some(monitor): {
+            sit.LayerSetMonitor(win, monitor)
+            monitor.GetGeometry().Width < 600
+        }
+        None: false
+    }
     sit.LayerSetNamespace(win, "singularity-screen-chooser")
     sit.LayerSetLayer(win, .Overlay)
     sit.LayerSetAnchor(win, .Top, true)
@@ -169,14 +240,14 @@ fn NewScreenChooser(
     const head = sit.NewBox(.Horizontal, 12)
     const textCol = sit.NewBox(.Vertical, 2)
     textCol.SetHexpand(true)
-    const title = sit.NewLabel(screenName + " " + i18n.Tr("Connected"))
+    const name = screenChooserName(screen)
+    const title = sit.NewLabel(i18n.Fill1(tr("%s Connected"), name))
     title.AddCssClass("title-3")
     title.SetXalign(0.0)
-    const sub = sit.NewLabel(
-        i18n.Tr(
-            "Choose how this screen behaves. You can change it later."
-        )
+    const guidance = tr(
+        "Choose how this screen behaves. You can change it later in Displays."
     )
+    const sub = sit.NewLabel(guidance)
     sub.AddCssClass("dim-label")
     sub.SetWrap(true)
     sub.SetXalign(0.0)
@@ -191,9 +262,9 @@ fn NewScreenChooser(
     const closeBtn = sit.NewButtonFromIconName("window-close-symbolic")
     closeBtn.AddCssClass("circular")
     closeBtn.SetValign(.Start)
-    closeBtn.SetTooltipText(i18n.Tr("Keep Suggested"))
-    discard closeBtn.ConnectClicked(fn() void capture($onClose) {
-        onClose()
+    closeBtn.SetTooltipText(tr("Keep Suggested"))
+    discard closeBtn.ConnectClicked(fn() void capture(owner) {
+        dismissScreenChooser(owner)
     })
     head.Append(textCol)
     head.Append(closeBtn)
@@ -205,11 +276,21 @@ fn NewScreenChooser(
     }
     const tiles = sit.NewBox(.Horizontal, tileGap)
     tiles.SetHomogeneous(true)
-    var i = 0
-    while i < options.Len() {
-        const opt = col.At(options, i)
-        tiles.Append(buildScreenKindTile(opt, compact, onSelect))
-        i += 1
+    const developer = gio.SchemaHasKey("dev.sinty.desktop", "developer-mode") &&
+        gio.NewSettings("dev.sinty.desktop").GetBoolean("developer-mode")
+    const suggested = sinty.FormFactorDetect(screen)
+    const current = sinty.FormFactorAt(
+        .Some(display.MonitorFrom(screen.Pointer(), false))
+    )
+    var index = 0
+    while index < sinty.FormFactorKindCount() {
+        const kind = sinty.FormFactorKindAt(index)
+        index += 1
+        if !developer && (sinty.FormFactorKindEquals(kind, .Watch) ||
+            sinty.FormFactorKindEquals(kind, .Car)) { continue }
+        tiles.Append(buildScreenKindTile(owner, screen, kind,
+                sinty.FormFactorKindEquals(kind, current),
+                sinty.FormFactorKindEquals(kind, suggested), compact))
     }
     card.Append(tiles)
 
@@ -220,16 +301,141 @@ fn NewScreenChooser(
 
     const motion = sinty.NewMotionBin(card)
     win.SetChild(motion.Widget)
-    win.SetVisible(false)
+    sinty.SetObjectPointer(owner, "chooser-countdown", countdown.Pointer())
+    sinty.SetObjectPointer(owner, "chooser-card", motion.Widget.Pointer())
 
-    ScreenChooser {
-        Window = sit.WindowFrom(win.Pointer(), false)
-        Countdown = countdown
-        Card = motion
-        Connector = text.Copy(connector)
-        TickId = 0
-        ElapsedMs = 0.0
-        Closing = false
-        Compact = compact
+    const keys = sit.NewEventControllerKey()
+    const escape = display.KeyvalFromName("Escape")
+    const keyPressed = fn(keyval u32, code u32, state u32) bool
+    capture(owner, escape) {
+        discard code
+        discard state
+        if keyval != escape { return false }
+        dismissScreenChooser(owner)
+        true
     }
+    discard keys.ConnectKeyPressed($keyPressed)
+    const window = sit.WidgetFrom(owner, false)
+    window.AddController(keys)
+
+    const form = sinty.FormFactorDefault()
+    const connector = text.Copy(screen.GetConnector())
+    const initial = text.Copy(form.OutputPreference(connector))
+    const changed = fn() void capture(owner, $connector, $initial) {
+        if sinty.FormFactorDefault().OutputPreference(connector) != initial {
+            dismissScreenChooser(owner)
+        }
+    }
+    const watcher = form.OnOutputsChanged($changed)
+    sinty.SetObjectNumber(owner, "chooser-watcher", numeric.Real(watcher + 1))
+    discard window.ConnectDestroy(fn() void capture(owner) {
+        cleanScreenChooser(owner)
+    })
+
+    ScreenChooser { Window = sit.WindowFrom(owner, false) }
+}
+
+// Tracks hot-plugged outputs while the shell is running.
+struct ScreenChooserWatch {
+    // Application that owns the chooser window.
+    Application sit.Application
+    // Display watched for monitor changes.
+    Display display.Display
+    // Monitor change signal handler ID.
+    Handler u64
+
+    // Disconnects monitor tracking and closes the active chooser.
+    fn Stop(self) void {
+        display.DisconnectMonitorsChanged(self.Display, self.Handler)
+        destroyActiveScreenChooser(self.Application.Pointer())
+    }
+}
+
+// Starts listing newly connected external outputs on the main monitor.
+fn StartScreenChooserWatch(app sit.Application) Option<ScreenChooserWatch> {
+    const screenDisplay = match display.DisplayGetDefault() {
+        Some(found): found
+        None: { return .None }
+    }
+    const owner = app.Pointer()
+    refreshScreenChooser(owner, screenDisplay, false)
+    const displayHandle = screenDisplay.Pointer()
+    const monitorsChanged = fn(position u32, removed u32, added u32) void
+    capture(owner, displayHandle) {
+        discard position
+        discard removed
+        const current = display.DisplayFrom(displayHandle, false)
+        refreshScreenChooser(owner, current, added != 0)
+    }
+    const handler = display.ConnectMonitorsChanged(
+        screenDisplay, $monitorsChanged
+    )
+    .Some(ScreenChooserWatch {
+        Application = sit.ApplicationFrom(owner, false)
+        Display = screenDisplay
+        Handler = handler
+    })
+}
+
+fn refreshScreenChooser(
+    owner *void,
+    screenDisplay display.Display,
+    added bool
+) void {
+    const known = texts.Split(sinty.ObjectText(owner, "chooser-outputs"), 10)
+    var connectors = texts.NewList()
+    var fresh Option<display.Monitor> = .None
+    var index u32 = 0
+    while index < display.DisplayMonitorCount(screenDisplay) {
+        match display.DisplayMonitorAt(screenDisplay, index) {
+            Some(monitor): {
+                const connector = monitor.GetConnector()
+                if added && !known.Contains(connector) &&
+                    !sinty.FormFactorIsMain(monitor) &&
+                    !sinty.FormFactorIsProjectionMonitor(monitor) {
+                    fresh = .Some(display.MonitorFrom(monitor.Pointer(), false))
+                }
+                connectors.Append(text.Copy(connector))
+            }
+            None: {}
+        }
+        index += 1
+    }
+    sinty.SetObjectText(owner, "chooser-outputs", texts.Join(connectors, "\n"))
+    if !sinty.FormFactorDefault().OutputsConfigurable() { return }
+    match $fresh {
+        Some(monitor): { showScreenChooser(owner, monitor) }
+        None: {}
+    }
+}
+
+fn destroyActiveScreenChooser(owner *void) void {
+    if sinty.ObjectNumber(owner, "chooser-active", 0.0) == 0.0 { return }
+    sinty.SetObjectNumber(owner, "chooser-active", 0.0)
+    const pointer = sinty.ObjectPointer(owner, "chooser-window")
+    const window = sit.WindowFrom(pointer, false)
+    const chooser = ScreenChooser { Window = window }
+    chooser.Destroy()
+}
+
+fn showScreenChooser(owner *void, monitor display.Monitor) void {
+    destroyActiveScreenChooser(owner)
+    const chooser = NewScreenChooser(sit.ApplicationFrom(owner, false),
+        sinty.FormFactorMainMonitor(), monitor)
+    const pointer = chooser.Window.Pointer()
+    sinty.SetObjectPointer(owner, "chooser-window", pointer)
+    sinty.SetObjectNumber(owner, "chooser-active", 1.0)
+    const window = sit.WidgetFrom(pointer, false)
+    discard window.ConnectDestroy(fn() void capture(owner, pointer) {
+        if sinty.ObjectPointer(owner, "chooser-window") == pointer {
+            sinty.SetObjectNumber(owner, "chooser-active", 0.0)
+        }
+    })
+    chooser.Open(fn() void capture(pointer) {
+        const old = sit.WindowFrom(pointer, false)
+        discard glib.IdleAddFull(0, fn() bool capture($old) {
+                old.Destroy()
+                false
+            })
+    })
 }
