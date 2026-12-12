@@ -28,12 +28,12 @@ fn notificationFocusReason(reason FocusReason) String {
     }
 }
 
-fn notificationFocusBanner(state FocusState) FocusBannerState {
-    match state.Mode {
+fn notificationFocusBanner(mode Option<FocusMode>, reason FocusReason) FocusBannerState {
+    match mode {
         Some(mode): FocusBannerState {
             Active = true IconName = text.Copy(mode.IconName)
             DisplayName = text.Copy(mode.Name)
-            ReasonLabel = notificationFocusReason(state.Reason)
+            ReasonLabel = notificationFocusReason(reason)
         }
         None: FocusBannerState {
             Active = false IconName = "" DisplayName = "" ReasonLabel = ""
@@ -65,11 +65,64 @@ fn notificationFocus(
     if manual != "" return modes.Evaluate(manual, glib.LocalNow(), false, false)
     match notificationProfileFocus() {
         Some(profile): {
-            if profile.silences return NewFocusState(.Some(profile.mode), .Profile)
+            if profile.silences return NewFocusState(.Some(profile.mode.Clone()), .Profile)
         }
         None: {}
     }
     NewFocusState(.None, .None)
+}
+
+fn hasNotificationFocusMode(mode Option<FocusMode>) bool {
+    match mode {
+        Some(found): { discard found return true }
+        None: { return false }
+    }
+}
+
+fn notificationModeMuted(mode Option<FocusMode>) bool {
+    match mode {
+        Some(found): found.MuteSounds
+        None: match notificationProfileFocus() {
+            Some(profile): profile.mode.MuteSounds
+            None: false
+        }
+    }
+}
+
+fn publishNotificationLockView(
+    serviceHandle Option<NotificationService>,
+    history col.Vec<Notification>
+) void {
+    match serviceHandle {
+        Some(found): found.PublishLockView(notificationLockItems(history))
+        None: {}
+    }
+}
+
+fn digestNotificationId(serviceHandle Option<NotificationService>, fallback u32) u32 {
+    match serviceHandle {
+        Some(found): allocateNotificationId(found.owners.table, found.next.Ref())
+        None: fallback
+    }
+}
+
+fn closeNotificationService(serviceHandle Option<NotificationService>, id u32, reason u32) void {
+    match serviceHandle {
+        Some(found): found.Close(id, reason)
+        None: {}
+    }
+}
+
+fn sendNotificationAction(
+    serviceHandle Option<NotificationService>,
+    id u32,
+    name String,
+    payload String
+) void {
+    match serviceHandle {
+        Some(found): found.Action(id, name, payload)
+        None: {}
+    }
 }
 
 struct DesktopNotifications {
@@ -97,16 +150,13 @@ struct DesktopNotifications {
         self.center.Rebuild(entries, now, emitter)
         self.shade.Rebuild(entries, now, emitter)
         self.sidebar.SetNotificationCount(self.manager.Count())
-        match self.serviceHandle {
-            Some(serviceHandle): serviceHandle.PublishLockView(notificationLockItems(history))
-            None: {}
-        }
+        publishNotificationLockView(self.serviceHandle, history)
     }
 
     fn SyncFocus(self, settings gio.Settings, fullscreen bool) void {
         const focus = notificationFocus(settings, fullscreen, self.presenting)
-        self.center.Banner.Sync(notificationFocusBanner(focus))
-        self.shade.Banner.Sync(notificationFocusBanner(focus))
+        self.center.Banner.Sync(notificationFocusBanner(focus.Mode, focus.Reason))
+        self.shade.Banner.Sync(notificationFocusBanner(focus.Mode, focus.Reason))
     }
 
     fn ShowTestBanner(&self, emitter sinty.Emitter) void {
@@ -140,26 +190,18 @@ struct DesktopNotifications {
         runtime sinty.Runtime) void {
         self.digestTimer = 0
         self.ScheduleDigest(runtime)
-        var id = self.manager.NextId()
-        match self.serviceHandle {
-            Some(serviceHandle): { id = allocateNotificationId(serviceHandle.owners.table,
-                    serviceHandle.next.Ref()) }
-            None: {}
-        }
+        const id = digestNotificationId(self.serviceHandle, self.manager.NextId())
         const item = match releaseNotificationDigest(&self.manager, id) {
             Some(found): found
             None: { return }
         }
         const focus = notificationFocus(settings, fullscreen, self.presenting)
-        match focus.Mode {
-            None: {
-                const hints = sinty.NewVariantBuilder("a{sv}")
-                self.manager.sound.Play(hints.End())
-                showNotificationBanner(&self.display, NotificationDelivery {
-                    Item = item ShowBanner = true Timeout = -1 Critical = false
-                }, runtime.Emitter())
-            }
-            Some(mode): { discard mode }
+        if !hasNotificationFocusMode(focus.Mode) {
+            var hints = sinty.NewVariantBuilder("a{sv}")
+            self.manager.sound.Play(hints.End())
+            showNotificationBanner(&self.display, NotificationDelivery {
+                Item = item ShowBanner = true Timeout = -1 Critical = false
+            }, runtime.Emitter())
         }
         self.refresh(runtime.Emitter())
         self.scheduleSave(runtime)
@@ -171,23 +213,14 @@ struct DesktopNotifications {
     ) void {
         if !arguments.Is("(susssasa{sv}i)") return
         const focus = notificationFocus(settings, fullscreen, self.presenting)
-        const mute = match focus.Mode {
-            Some(mode): mode.MuteSounds
-            None: match notificationProfileFocus() {
-                Some(profile): profile.mode.MuteSounds
-                None: false
-            }
-        }
+        const mute = notificationModeMuted(focus.Mode)
         match self.manager.Receive(id, arguments, focus.Mode, mute || self.suppressAwaySound) {
             Some(delivery): {
                 showNotificationBanner(&self.display, delivery, runtime.Emitter())
             }
             None: {
                 discard hideNotificationBanner(&self.display, id, "")
-                match self.serviceHandle {
-                    Some(serviceHandle): serviceHandle.Close(id, 4)
-                    None: {}
-                }
+                closeNotificationService(self.serviceHandle, id, 4)
             }
         }
         self.refresh(runtime.Emitter())
@@ -200,10 +233,7 @@ struct DesktopNotifications {
             self.refresh(runtime.Emitter())
             self.scheduleSave(runtime)
         }
-        match self.serviceHandle {
-            Some(serviceHandle): serviceHandle.Close(id, reason)
-            None: {}
-        }
+        closeNotificationService(self.serviceHandle, id, reason)
     }
 
     fn CloseUsedCode(&self, id u32, runtime sinty.Runtime) void {
@@ -287,25 +317,16 @@ struct DesktopNotifications {
         }
         if code == notificationExpiredCode() {
             if hideNotificationBanner(&self.display, id, payload) {
-                match self.serviceHandle {
-                    Some(serviceHandle): serviceHandle.Close(id, 1)
-                    None: {}
-                }
+                closeNotificationService(self.serviceHandle, id, 1)
             }
             return
         }
         if code == notificationActionCode() {
-            match self.serviceHandle {
-                Some(serviceHandle): serviceHandle.Action(id, "ActionInvoked", payload)
-                None: {}
-            }
+            sendNotificationAction(self.serviceHandle, id, "ActionInvoked", payload)
             return
         }
         if code == notificationReplyCode() && texts.Trim(payload) != "" {
-            match self.serviceHandle {
-                Some(serviceHandle): serviceHandle.Action(id, "NotificationReplied", payload)
-                None: {}
-            }
+            sendNotificationAction(self.serviceHandle, id, "NotificationReplied", payload)
             self.close(id, 2, runtime)
         }
     }
