@@ -5,6 +5,7 @@ import sinty.i18n
 import sit.gio as gio
 import sit.glib
 import sit.gobject
+import std.collections
 import std.format
 import std.fs
 import std.path
@@ -16,17 +17,33 @@ extern c fn speechHttpAgent(session *void, name *const u8) void
 as soup_session_set_user_agent
 extern c fn speechHttpMessage(method *const u8, uri *const u8) *void
 as soup_message_new
-extern c fn sendSpeechHttp(session *void, request *void, stop *void,
-    problem **void) *void as soup_session_send
+extern c fn sendSpeechHttp(
+    session *void,
+    request *void,
+    stop *void,
+    problem **void
+) *void as soup_session_send
 extern c fn speechHttpStatus(request *void) u32 as soup_message_get_status
 extern c fn speechHttpHeaders(request *void) *void
 as soup_message_get_response_headers
 extern c fn speechContentLength(headers *void) i64
 as soup_message_headers_get_content_length
-extern c fn speechOpenOutput(file *void, etag *const u8, backup i32,
-    flags u32, stop *void, problem **void) *void as g_file_replace
-extern c fn speechWriteOutput(stream *void, buffer *const u8, size usize,
-    written *usize, stop *void, problem **void) i32
+extern c fn speechOpenOutput(
+    file *void,
+    etag *const u8,
+    backup i32,
+    flags u32,
+    stop *void,
+    problem **void
+) *void as g_file_replace
+extern c fn speechWriteOutput(
+    stream *void,
+    buffer *const u8,
+    size usize,
+    written *usize,
+    stop *void,
+    problem **void
+) i32
 as g_output_stream_write_all
 extern c fn speechCloseOutput(stream *void, stop *void, problem **void) i32
 as g_output_stream_close
@@ -42,12 +59,28 @@ extern c fn speechWaitForChild(child *void, stop *void, problem **void) i32
 as g_subprocess_wait_check
 fn speechTransferError(problem *void, fallback String) String {
     if isNull(problem) return text.Copy(fallback)
-    glib.ErrorFrom(problem).Message
+    const failure = glib.ErrorFrom(problem)
+    text.Copy(failure.Message)
+}
+
+fn updateSpeechProgress(progress *void, received i64, total i64) void {
+    const transferred = f64.From(received) else { return }
+    const expected = f64.From(total) else { return }
+    var fraction = transferred / expected
+    if fraction > 1.0 { fraction = 1.0 }
+    const percent = sinty.TruncateToInt(100.0 * fraction)
+    // SAFETY: the live transfer owns the progress counter.
+    unsafe { speechProgressSet(progress, percent) }
 }
 
 fn copySpeechResponse(
-    input *void, output *void, buffer *void, hash *void, stop *void,
-    progress *void, total i64
+    input *void,
+    output *void,
+    buffer *void,
+    hash *void,
+    stop *void,
+    progress *void,
+    total i64
 ) Result<void, String> {
     // SAFETY: the streams, buffer and checksum are live for the transfer.
     unsafe {
@@ -55,7 +88,8 @@ fn copySpeechResponse(
         while true {
             var problem = null<*void>()
             const count = readDesktopNativeStream(
-                input, pointerCast<*u8>(buffer), 131072, stop, addressOf(problem))
+                input, pointerCast<*u8>(buffer), 131072, stop,
+                addressOf(problem))
             if count == 0 return .Ok
             if count < 0 {
                 return .Err(speechTransferError(problem,
@@ -64,9 +98,7 @@ fn copySpeechResponse(
             const length = u64.From(count) else {
                 return .Err(i18n.Tr("Invalid speech model download"))
             }
-            const size = usize.From(length) else {
-                return .Err(i18n.Tr("Invalid speech model download"))
-            }
+            const size = usize.From(length)
             const data = pointerCast<*const u8>(buffer)
             if speechWriteOutput(output, data, size, null<*usize>(),
                 stop, addressOf(problem)) == 0 {
@@ -75,19 +107,19 @@ fn copySpeechResponse(
             }
             speechHashUpdate(hash, data, count)
             received += i64.From(count)
-            if total > 0 {
-                var fraction = f64.From(received) / f64.From(total)
-                if fraction > 1.0 { fraction = 1.0 }
-                const percent = sinty.TruncateToInt(100.0 * fraction)
-                speechProgressSet(progress, percent)
-            }
+            if total > 0 { updateSpeechProgress(progress, received, total) }
         }
     }
+    .Ok
 }
 
 fn storeSpeechResponse(
-    input *void, destination String, expected String, stop *void,
-    progress *void, total i64
+    input *void,
+    destination String,
+    expected String,
+    stop *void,
+    progress *void,
+    total i64
 ) Result<void, String> {
     const file = gio.FileNewForPath(destination)
     var problem = pointerNull()
@@ -123,7 +155,10 @@ fn storeSpeechResponse(
 }
 
 fn fetchSpeechModel(
-    offer SpeechModelOffer, destination String, stop *void, progress *void
+    offer SpeechModelOffer,
+    destination String,
+    stop *void,
+    progress *void
 ) Result<void, String> {
     const uri = glib.NewCText(offer.Url)
     const method = glib.NewCText("GET")
@@ -137,24 +172,41 @@ fn fetchSpeechModel(
         var problem = null<*void>()
         const input = sendSpeechHttp(session, request, stop, addressOf(problem))
         const status = speechHttpStatus(request)
-        var result Result<void, String> = .Err(speechTransferError(problem,
-                i18n.Tr("Could not download the speech model")))
-        if !isNull(input) {
-            if status == 200 {
-                var total = speechContentLength(speechHttpHeaders(request))
-                if total <= 0 { total = offer.Size }
-                result = storeSpeechResponse(input, destination, offer.Sha256,
-                    stop, progress, total)
-            } else {
-                result = .Err(i18n.Fill1(i18n.Tr("The server answered %u"),
-                        format.U64(u64.From(status))))
-            }
+        const result Result<void, String> = if isNull(input) {
+            .Err(speechTransferError(problem,
+                    i18n.Tr("Could not download the speech model")))
+        } else {
+            const received = saveSpeechTransfer(
+                input, request, offer, destination, stop, progress, status)
             gobject.Unref(input)
+            received
         }
         gobject.Unref(request)
         gobject.Unref(session)
         return result
     }
+}
+
+fn saveSpeechTransfer(
+    input *void,
+    request *void,
+    offer SpeechModelOffer,
+    destination String,
+    stop *void,
+    progress *void,
+    status u32
+) Result<void, String> {
+    if status != 200 {
+        return .Err(i18n.Fill1(i18n.Tr("The server answered %u"),
+                format.U64(u64.From(status))))
+    }
+    var total = offer.Size
+    // SAFETY: the response owns the headers until the blocking job returns.
+    unsafe {
+        const reported = speechContentLength(speechHttpHeaders(request))
+        if reported > 0 { total = reported }
+    }
+    storeSpeechResponse(input, destination, offer.Sha256, stop, progress, total)
 }
 
 fn removeSpeechModelTree(filename String) bool {
@@ -172,6 +224,7 @@ fn removeSpeechModelTree(filename String) bool {
     glib.Rmdir(filename) == 0
 }
 
+// Removes a locally installed speech model.
 fn RemoveSpeechModel(model InstalledSpeechModel) Result<void, String> {
     if !model.Removable return .Ok
     const folder = speechModelsDirectory()
@@ -185,12 +238,12 @@ fn RemoveSpeechModel(model InstalledSpeechModel) Result<void, String> {
 fn extractSpeechModel(archive String, directory String, stop *void) bool {
     const program = screenshotCompanion("singularity-dictation-vosk")
     if program == "" return false
-    var args = texts.NewList()
-    args.Append(program)
-    args.Append("--extract")
-    args.Append(text.Copy(archive))
-    args.Append(text.Copy(directory))
-    const argv = glib.NewCTextListOf(args)
+    var args = collections.NewList<String>()
+    args.PushFront(text.Copy(directory))
+    args.PushFront(text.Copy(archive))
+    args.PushFront("--extract")
+    args.PushFront($program)
+    const argv = glib.NewCTextListOf($args)
     // SAFETY: GIO copies argv; the job owns the subprocess until wait ends.
     unsafe {
         const child = spawnDesktopSubprocess(argv.Pointer(), 32, null<**void>())
@@ -206,7 +259,10 @@ fn extractSpeechModel(archive String, directory String, stop *void) bool {
 }
 
 fn installSpeechModel(
-    offer SpeechModelOffer, part String, stop *void, progress *void
+    offer SpeechModelOffer,
+    part String,
+    stop *void,
+    progress *void
 ) Result<void, String> {
     fetchSpeechModel(offer, part, stop, progress)
     else problem { return .Err(problem) }
@@ -240,16 +296,21 @@ fn installSpeechModel(
     .Ok
 }
 
+// Coordinates one cancellable speech model download.
 struct SpeechModelDownload {
     stop gio.Cancellable
 
+    // Cancels the current download.
     fn Cancel(self) void { self.stop.Cancel() }
 
+    // Downloads and installs the chosen model.
     fn Start(
-        self, offer SpeechModelOffer, $progress fn(f64) void,
+        self,
+        offer SpeechModelOffer,
+        $progress fn(f64) void,
         $done fn(Result<void, String>) void
     ) bool {
-        const state = self.stop
+        const state = gio.CancellableFrom(self.stop.Pointer(), false)
         if sinty.ObjectHas(state.Pointer(), "speech-download-active") {
             return false
         }
@@ -281,12 +342,19 @@ struct SpeechModelDownload {
         const accepted = sinty.RunWithResult<Result<void, String>>(
             fn() Result<void, String>
             capture($request, $part, stopAddress, progressAddress) {
-                const stop = pointerFromAddress<*void>(stopAddress)
-                const status = pointerFromAddress<*void>(progressAddress)
-                const result = installSpeechModel(
-                    request, part, stop, status)
-                discard glib.Unlink(part)
-                return result
+                // SAFETY: completion keeps the cancellable and counter alive.
+                unsafe {
+                    const stop = pointerFromAddress<*void>(stopAddress)
+                    const status = pointerFromAddress<*void>(progressAddress)
+                    const result = installSpeechModel(
+                        request,
+                        part,
+                        stop,
+                        status
+                    )
+                    discard glib.Unlink(part)
+                    return result
+                }
             },
             fn(result Result<void, String>) void
             capture(state, timer, counter, $done) {
@@ -308,6 +376,7 @@ struct SpeechModelDownload {
     }
 }
 
+// Creates a cancellable download for a speech model.
 fn NewSpeechModelDownload() SpeechModelDownload {
     SpeechModelDownload { stop = gio.NewCancellable() }
 }
