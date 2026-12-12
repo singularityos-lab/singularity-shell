@@ -1,105 +1,442 @@
 package shell
 
 import sinty
-import sinty.collections as col
 import sinty.i18n
+import sinty.services as services
 import sit
-import std.text
+import sit.gio as gio
+import sit.glib
+import sit.gobject as gobject
+import std.fs
+import std.text as text
 
-// Paired car head unit entry listed on CarPage.
-struct PairedCarRadio implements col.Cloner<PairedCarRadio> {
-    // Bluetooth or Wi-Fi device address.
-    Address String
-    // Radio display name.
-    Name String
-    // True when currently connected.
-    Connected bool
-
-    // Returns a deep copy of this PairedCarRadio.
-    fn Clone(self) PairedCarRadio {
-        PairedCarRadio {
-            Address = text.Copy(self.Address)
-            Name = text.Copy(self.Name)
-            Connected = self.Connected
-        }
-    }
+fn carNotRunning() String {
+    i18n.Tr("The car service is not running.")
 }
 
-// Sinty Car pairing, head units and identity certificate settings page.
-struct CarPage {
-    // Underlying SettingsPage container.
-    Page SettingsPage
-    // Dynamic list of paired car radios.
-    RadiosBox sit.Box
-    // Active identity certificate row.
-    CertRow SettingsValueRow
-
-    // Populates the paired car radios list.
-    fn FillRadios(
-        self,
-        radios col.Vec<PairedCarRadio>,
-        onForget fn(String, sit.Button) void
-    ) void {
-        clearRecentsBox(self.RadiosBox)
-        if radios.Len() == 0 {
-            const none = sinty.NewActionRow(
-                i18n.Tr("No Radio Is Paired"),
-                i18n.Tr("Connect your phone to a radio with Sinty Car.")
-            )
-            self.RadiosBox.Append(none.Row)
-            return
-        }
-        var i = 0
-        while i < radios.Len() {
-            const r = col.At(radios, i)
-            var sub = i18n.Tr("Paired")
-            if r.Connected {
-                sub = i18n.Tr("Connected")
-            }
-            const row = sinty.NewActionRow(r.Name, sub)
-            const forget = sit.NewButtonWithLabel(i18n.Tr("Forget"))
-            forget.SetValign(.Center)
-            onForget(r.Address, sit.ButtonFrom(forget.Pointer(), false))
-            row.AddSuffix(forget)
-            self.RadiosBox.Append(row.Row)
-            i += 1
-        }
-    }
+fn carLoading(state *void) bool {
+    sinty.ObjectNumber(state, "car-loading", 0) != 0
 }
 
-// Constructs the CarPage wired to certificate import callback.
-fn NewCarPage(
-    certName String,
-    $onBack fn() void,
-    $onImportCert fn() void
-) CarPage {
-    const page = NewSettingsPage(i18n.Tr("Sinty Car"), $onBack)
+fn carGroup(state *void, key String) sinty.PreferencesGroup {
+    sinty.PreferencesGroupFrom(sinty.ObjectPointer(state, key))
+}
+
+fn carBanner(state *void) sinty.Banner {
+    sinty.BannerFrom(sinty.ObjectPointer(state, "car-banner"))
+}
+
+fn carFail(state *void, message String) void {
+    if message == "" return
+    const banner = carBanner(state)
+    banner.SetTitle(message)
+    banner.Root.SetVisible(true)
+}
+
+fn carButton(label String, destructive bool) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.SetValign(.Center)
+    if destructive {
+        button.AddCssClass("destructive-action")
+    }
+    button
+}
+
+fn carShortPrint(fingerprint String) String {
+    if text.ByteLen(fingerprint) <= 16 return text.Copy(fingerprint)
+    const head = text.Slice(fingerprint, 0, 16) else {
+        return text.Copy(fingerprint)
+    }
+    head
+}
+
+fn carIdentityLabel(identity String) String {
+    if identity == "user" return i18n.Tr("Imported by you")
+    if identity == "device" return i18n.Tr("Issued to this device by its maker")
+    if identity == "generated" return i18n.Tr("Created on this phone")
+    i18n.Tr("Not available")
+}
+
+fn carSpacedCode(code String) String {
+    if text.ByteLen(code) != 6 return text.Copy(code)
+    const head = text.Slice(code, 0, 3) else { return text.Copy(code) }
+    const tail = text.Slice(code, 3, 6) else { return text.Copy(code) }
+    head + " " + tail
+}
+
+// Builds the Sinty Car settings: pairing, paired radios, trust, the
+// certificate shown to radios and what Bluetooth cars may read.
+fn NewCarPage(holder SettingsView) SettingsPage {
+    const owner = holder.Handle()
+    const page = NewSettingsPage(i18n.Tr("Car"), fn() void capture(owner) {
+        SettingsViewHandle(owner, false).GoHome()
+    })
+    const state = page.Root.Pointer()
+
+    const banner = sinty.NewBanner("", .Error)
+    banner.SetIconName("dialog-warning-symbolic")
+    banner.Root.SetMarginTop(12)
+    banner.Root.SetVisible(false)
+    page.AddWidget(banner.Root)
+    sinty.SetObjectPointer(state, "car-banner", banner.Root.Pointer())
+
+    const pairing = sinty.NewPreferencesGroup(i18n.Tr("Pairing Request"))
+    pairing.SetDescription(i18n.Tr(
+            "Confirm on both only if the radio shows the same code."))
+    page.AddGroup(pairing)
+    sinty.SetObjectPointer(state, "car-pairing", pairing.Root.Pointer())
 
     const radios = sinty.NewPreferencesGroup(i18n.Tr("Paired Radios"))
-    const radiosBox = sit.NewBox(.Vertical, 4)
-    radios.AddRow(radiosBox)
+    radios.SetDescription(i18n.Tr("These connect without asking."))
     page.AddGroup(radios)
+    sinty.SetObjectPointer(state, "car-radios", radios.Root.Pointer())
 
-    const certGroup = sinty.NewPreferencesGroup(i18n.Tr("Identity"))
-    var shownCert = text.Copy(certName)
-    if shownCert == "" {
-        shownCert = i18n.Tr("No Certificate")
+    const trust = sinty.NewPreferencesGroup(i18n.Tr("Trust"))
+    page.AddGroup(trust)
+    sinty.SetObjectPointer(state, "car-trust", trust.Root.Pointer())
+    const official = sinty.NewSwitchRow(i18n.Tr("Sinty Certified Radios Only"),
+        i18n.Tr("Refuse radios without a Sinty certificate"), false)
+    const toggle = official.Switch.Pointer()
+    sinty.SetObjectPointer(state, "car-official", toggle)
+    discard gobject.ConnectNotice(toggle, "notify::active",
+        fn() void capture(state, toggle) {
+            if carLoading(state) return
+            const mode = if sit.SwitchFrom(toggle, false).GetActive() {
+                "official"
+            } else {
+                "open"
+            }
+            carSetMode(state, mode)
+        })
+    trust.AddRow(official.Action.Row)
+
+    const identity = sinty.NewPreferencesGroup(i18n.Tr("Certificate"))
+    identity.SetDescription(i18n.Tr(
+            "Presented to radios. Sinty cannot verify imported certificates."))
+    page.AddGroup(identity)
+    sinty.SetObjectPointer(state, "car-identity", identity.Root.Pointer())
+
+    const access = sinty.NewPreferencesGroup(i18n.Tr("Bluetooth Cars"))
+    page.AddGroup(access)
+    sinty.SetObjectPointer(state, "car-access", access.Root.Pointer())
+
+    match sinty.SessionBus() {
+        Some(bus): {
+            discard services.WatchCarLink(bus,
+                fn(values Option<sinty.Variant>) void capture(state) {
+                    discard values
+                    carRefresh(state)
+                })
+        }
+        None: {}
     }
-    const certRow = NewSettingsValueRow(
-        i18n.Tr("Certificate"),
-        "",
-        shownCert
-    )
-    certGroup.AddRow(certRow.Row.Row)
-    certGroup.AddRow(
-        NewSettingsButtonRow(
-            i18n.Tr("Import A Certificate"),
-            i18n.Tr("Choose the certificate, then its private key"),
-            i18n.Tr("Import"),
-            $onImportCert
-        ).Row.Row
-    )
-    page.AddGroup(certGroup)
+    carRefresh(state)
+    page
+}
 
-    CarPage { Page = page RadiosBox = radiosBox CertRow = certRow }
+fn carRefresh(state *void) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            carRender(state, .None)
+            return
+        }
+    }
+    services.ReadCarLink(bus,
+        fn(link Option<services.CarLinkState>) void capture(state) {
+            carRender(state, link)
+        })
+}
+
+fn carRender(state *void, link Option<services.CarLinkState>) void {
+    match link {
+        Some(found): carRenderState(state, found, true)
+        None: carRenderState(state, services.NoCarLink(), false)
+    }
+}
+
+fn carRenderState(
+    state *void,
+    current services.CarLinkState,
+    available bool
+) void {
+    sinty.SetObjectNumber(state, "car-loading", 1)
+    const banner = carBanner(state)
+    if !available {
+        banner.SetTitle(carNotRunning())
+        banner.Root.SetVisible(true)
+    }
+    if available && banner.Title() == carNotRunning() {
+        banner.Root.SetVisible(false)
+    }
+    if available && current.LastRefusal != "" {
+        banner.SetTitle(i18n.Fill1(
+                i18n.Tr("The last connection was refused: %s"),
+                current.LastRefusal))
+        banner.Root.SetVisible(true)
+    }
+    carRenderPairing(state, current)
+    carRenderRadios(state, current)
+    const official = sinty.ObjectPointer(state, "car-official")
+    sit.SwitchFrom(official, false).SetActive(current.TrustMode == "official")
+    carGroup(state, "car-trust").Root.SetSensitive(available)
+    carRenderIdentity(state, current, available)
+    carRenderAccess(state)
+    sinty.SetObjectNumber(state, "car-loading", 0)
+}
+
+fn carRenderPairing(state *void, link services.CarLinkState) void {
+    const group = carGroup(state, "car-pairing")
+    group.Clear()
+    group.Root.SetVisible(link.PairingCode != "")
+    if link.PairingCode == "" return
+    const code = text.Copy(link.PairingCode)
+    const row = sinty.NewActionRow(carSpacedCode(code), link.PairingName)
+    row.SetIconName("sinty-car-symbolic")
+    row.Row.SetActivatable(false)
+    const refuse = carButton(i18n.Tr("Refuse"), false)
+    discard refuse.ConnectClicked(fn() void capture(state) {
+        match sinty.SessionBus() {
+            Some(bus): carFail(state, services.RejectCarPairing(bus))
+            None: {}
+        }
+    })
+    const pair = carButton(i18n.Tr("Pair"), false)
+    pair.AddCssClass("suggested-action")
+    discard pair.ConnectClicked(fn() void capture(code) {
+        match sinty.SessionBus() {
+            Some(bus): {
+                discard services.ConfirmCarPairing(bus, code)
+            }
+            None: {}
+        }
+    })
+    row.AddSuffix(refuse)
+    row.AddSuffix(pair)
+    group.AddRow(row.Row)
+}
+
+fn carRenderRadios(state *void, link services.CarLinkState) void {
+    const group = carGroup(state, "car-radios")
+    group.Clear()
+    var count = 0
+    match sinty.SessionBus() {
+        Some(bus): {
+            var radios = services.CarRadios(bus)
+            while !radios.IsEmpty() {
+                const radio = match radios.Dequeue() {
+                    Some(found): found
+                    None: { break }
+                }
+                count += 1
+                const subtitle = if link.Connected &&
+                    text.Contains(link.HeadUnit, radio.Name) {
+                    i18n.Tr("Connected")
+                } else {
+                    carShortPrint(radio.Fingerprint)
+                }
+                const row = sinty.NewActionRow(text.Copy(radio.Name), subtitle)
+                row.SetIconName("sinty-car-symbolic")
+                row.Row.SetActivatable(false)
+                const forget = carButton(i18n.Tr("Forget"), true)
+                const fingerprint = text.Copy(radio.Fingerprint)
+                discard forget.ConnectClicked(
+                    fn() void capture(state, fingerprint) {
+                        match sinty.SessionBus() {
+                            Some(found): carFail(state,
+                                services.ForgetCarRadio(found, fingerprint))
+                            None: {}
+                        }
+                        carRefresh(state)
+                    })
+                row.AddSuffix(forget)
+                group.AddRow(row.Row)
+            }
+        }
+        None: {}
+    }
+    if count == 0 {
+        const none = sinty.NewActionRow(i18n.Tr("No Radio Is Paired"),
+            i18n.Tr("Connect to a Sinty Car radio to pair"))
+        none.Row.SetActivatable(false)
+        group.AddRow(none.Row)
+    }
+}
+
+fn carRenderIdentity(
+    state *void,
+    link services.CarLinkState,
+    available bool
+) void {
+    const group = carGroup(state, "car-identity")
+    group.Clear()
+    const title = if link.IdentityName != "" {
+        text.Copy(link.IdentityName)
+    } else {
+        i18n.Tr("No Certificate")
+    }
+    const label = carIdentityLabel(link.Identity)
+    const subtitle = if link.IdentityEnds != "" {
+        i18n.Fill2(i18n.Tr("%s, valid until %s"), label, link.IdentityEnds)
+    } else {
+        label
+    }
+    const current = sinty.NewActionRow(title, subtitle)
+    current.SetIconName("application-certificate-symbolic")
+    current.Row.SetActivatable(false)
+    if link.Identity == "user" {
+        const remove = carButton(i18n.Tr("Remove"), true)
+        discard remove.ConnectClicked(fn() void capture(state) {
+            match sinty.SessionBus() {
+                Some(bus): carFail(state, services.RemoveCarCertificate(bus))
+                None: {}
+            }
+            carRefresh(state)
+        })
+        current.AddSuffix(remove)
+    }
+    group.AddRow(current.Row)
+    const importRow = sinty.NewActionRow(i18n.Tr("Import a Certificate"),
+        i18n.Tr("Choose the certificate, then its private key"))
+    importRow.SetIconName("document-open-symbolic")
+    importRow.Row.SetActivatable(true)
+    importRow.OnActivated(fn() void capture(state) { carChoose(state) })
+    group.AddRow(importRow.Row)
+    group.Root.SetSensitive(available)
+}
+
+fn carRenderAccess(state *void) void {
+    const group = carGroup(state, "car-access")
+    group.Clear()
+    var count = 0
+    match sinty.SessionBus() {
+        Some(bus): {
+            var cars = services.CarAccesses(bus)
+            while !cars.IsEmpty() {
+                const car = match cars.Dequeue() {
+                    Some(found): found
+                    None: { break }
+                }
+                count += 1
+                const address = text.Copy(car.Address)
+                const name = if car.Name != "" {
+                    text.Copy(car.Name)
+                } else {
+                    text.Copy(car.Address)
+                }
+                carAccessRow(state, group, address, "contacts",
+                    i18n.Fill1(i18n.Tr("%s: Contacts And Calls"), name),
+                    text.Copy(car.Contacts))
+                carAccessRow(state, group, address, "messages",
+                    i18n.Fill1(i18n.Tr("%s: Messages"), name),
+                    text.Copy(car.Messages))
+            }
+        }
+        None: {}
+    }
+    group.Root.SetVisible(count > 0)
+}
+
+fn carAccessRow(
+    state *void,
+    group sinty.PreferencesGroup,
+    address String,
+    kind String,
+    title String,
+    value String
+) void {
+    const subtitle = if value == "ask" { i18n.Tr("Not answered") } else { "" }
+    const row = sinty.NewSwitchRow(title, subtitle, value == "allow")
+    const toggle = row.Switch.Pointer()
+    const where = text.Copy(address)
+    const which = text.Copy(kind)
+    discard gobject.ConnectNotice(toggle, "notify::active",
+        fn() void capture(state, toggle, where, which) {
+            if carLoading(state) return
+            const allow = sit.SwitchFrom(toggle, false).GetActive()
+            match sinty.SessionBus() {
+                Some(bus): carFail(state, services.SetCarAccess(bus, where,
+                        which, if allow { "allow" } else { "deny" }))
+                None: {}
+            }
+        })
+    group.AddRow(row.Action.Row)
+}
+
+fn carSetMode(state *void, mode String) void {
+    carBanner(state).Root.SetVisible(false)
+    match sinty.SessionBus() {
+        Some(bus): carFail(state, services.SetCarTrustMode(bus, mode))
+        None: {}
+    }
+}
+
+fn carChoose(state *void) void {
+    const picked = sinty.ObjectText(state, "car-picked")
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(if picked == "" {
+        i18n.Tr("Certificate")
+    } else {
+        i18n.Tr("Private Key")
+    })
+    const anchor = sit.WidgetFrom(state, false)
+    SidebarWaitChooseFile(anchor, dialog, .None,
+        fn(file Option<gio.File>, failure String) void capture(state) {
+            discard failure
+            const chosen = match file {
+                Some(found): found.GetPath()
+                None: ""
+            }
+            if chosen == "" {
+                sinty.SetObjectText(state, "car-picked", "")
+                return
+            }
+            const certificate = sinty.ObjectText(state, "car-picked")
+            if certificate == "" {
+                sinty.SetObjectText(state, "car-picked", chosen)
+                carChoose(state)
+                return
+            }
+            sinty.SetObjectText(state, "car-picked", "")
+            carImport(state, certificate, chosen)
+        })
+}
+
+fn carReadError(path String, error fs.HostError) String {
+    const code = match error {
+        NotFound: 2
+        Permission: 13
+        IsDirectory: 21
+        NotDirectory: 20
+        TooLarge: 27
+        AlreadyExists: 17
+        InvalidPath: 22
+        InvalidUtf8: 84
+        Io: 5
+        Closed: 9
+        CrossDevice: 18
+        NotEmpty: 39
+        Unsupported: 95
+    }
+    "Failed to open file “" + path + "”: " + glib.Strerror(code)
+}
+
+fn carImport(state *void, certificatePath String, keyPath String) void {
+    carBanner(state).Root.SetVisible(false)
+    const certificate = fs.ReadTextSync(certificatePath, 1048576) else error {
+        carFail(state, carReadError(certificatePath, error))
+        carRefresh(state)
+        return
+    }
+    const key = fs.ReadTextSync(keyPath, 1048576) else error {
+        carFail(state, carReadError(keyPath, error))
+        carRefresh(state)
+        return
+    }
+    match sinty.SessionBus() {
+        Some(bus): carFail(state,
+            services.ImportCarCertificate(bus, certificate, key))
+        None: {}
+    }
+    carRefresh(state)
 }
