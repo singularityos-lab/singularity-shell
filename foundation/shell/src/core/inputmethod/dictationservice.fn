@@ -9,6 +9,7 @@ import std.bytes
 import std.collections
 import std.fs
 import std.path
+import std.text
 import texts
 
 fn desktopDictationCancelCode() u64 { 184 }
@@ -324,19 +325,21 @@ fn dictationFailed(state gio.Cancellable, input DesktopInputMethod,
 
 // Handles a piece of recorded sound: the engine hears it, the meter shows
 // its loudness and the pauses of the speaker segment the dictation.
-fn dictationHeard(state gio.Cancellable, input DesktopInputMethod,
-    settings gio.Settings, meter sit.LevelBar, emitter sinty.Emitter,
+fn dictationHeard(state gio.Cancellable, settings gio.Settings, meter sit.LevelBar, emitter sinty.Emitter,
     &detector dictationDetector) void {
     const owner = state.Pointer()
     if inputNumber(owner, "dictation-stage") != 1 return
     const held = dictationState(owner, "dictation-chunk")
     const length = dictationState(owner, "dictation-chunk-length")
     if held == 0 || length == 0 return
-    const sound = bytes.CopyFromRaw(
-        pointerFromAddress<*const u8>(held), length)
-    match sound {
-        Ok(pcm): { dictationConsume(state, settings, meter, emitter, &detector, pcm) }
-        Err(error): { discard error }
+    // SAFETY: the recorder owns this chunk until the event returns.
+    unsafe {
+        const sound = bytes.CopyFromRaw(pointerFromAddress<*const u8>(held),
+            u64.From(length))
+        match sound {
+            Ok(pcm): { dictationConsume(state, settings, meter, emitter, &detector, pcm) }
+            Err(error): { discard error }
+        }
     }
 }
 
@@ -357,12 +360,10 @@ fn dictationConsume(state gio.Cancellable, settings gio.Settings,
     const size = pcm.Len() else {
         return
     }
-    const elapsed = dictationState(owner, "dictation-elapsed") + size / 32
+    const elapsed = dictationState(owner, "dictation-elapsed") + usize.From(size / 32)
     setDictationState(owner, "dictation-elapsed", elapsed)
     const pause = dictationState(owner, "dictation-pause") != 0
-    const heard = i64.From(detector.silence) else {
-        return
-    }
+    const heard = detector.silence
     const limit = dictationSilenceLimit(settings)
     var still = limit
     if still < 1200 { still = 1200 }
@@ -404,10 +405,10 @@ fn dictationRender(state gio.Cancellable, input DesktopInputMethod,
         return false
     }
     const preview = sinty.ObjectText(owner, "dictation-preview")
-    var text = i18n.Tr("Listening")
-    if stage == 2 { text = i18n.Tr("Finishing") }
-    if preview != "" { text = texts.Trim(preview) }
-    label.SetText(text)
+    var caption = i18n.Tr("Listening")
+    if stage == 2 { caption = i18n.Tr("Finishing") }
+    if preview != "" { caption = texts.Trim(preview) }
+    label.SetText(caption)
     icon.SetOpacity(0.65 + 0.35 * sinty.CurveEase(.Enter, dictationPhase(owner)))
     window.SetVisible(inputActive(input.state.Pointer()))
     true
@@ -478,7 +479,7 @@ struct DesktopDictation {
     fn Start(&self, settings gio.Settings, input DesktopInputMethod, emitter sinty.Emitter) void {
         if shellPromptLocked() ||
             !notificationSettingBool(settings, "dictation-enabled", false) { return }
-        const ime = input.state
+        const ime = gio.CancellableFrom(input.state.Pointer(), false)
         if !inputActive(ime.Pointer()) || !inputContext(ime.Pointer()) return
         const engine = match locateDictationEngine(settings) {
             Some(found): found
@@ -495,7 +496,7 @@ struct DesktopDictation {
         sinty.SetObjectNumber(owner, "dictation-elapsed", 0.0)
         sinty.SetObjectNumber(owner, "dictation-pause", 0.0)
         sinty.SetObjectNumber(owner, "dictation-started",
-            f64.From(glib.GetMonotonicTime()))
+            sinty.FloatOf(glib.GetMonotonicTime()))
         const inputState = ime.Pointer()
         sinty.SetObjectNumber(owner, "dictation-field",
             f64.From(inputNumber(inputState, "ime-field-generation")))
@@ -506,13 +507,10 @@ struct DesktopDictation {
         sinty.SetObjectText(owner, "dictation-preview", "")
         sinty.SetObjectText(owner, "dictation-engine-program", engine.program)
         sinty.SetObjectText(owner, "dictation-engine-model", engine.model)
-        sinty.SetObjectNumber(owner, "dictation-stream", f64.From(dictationFlag(engine.stream)))
+        sinty.SetObjectNumber(owner, "dictation-stream",
+            if engine.stream { 1.0 } else { 0.0 })
         var language = dictationLanguage(settings)
         if language == "" { language = "auto" }
-        if engine.stream {
-            sinty.SetObjectText(owner, "dictation-argv",
-                texts.Join(dictationArguments(engine, "", language), "\n"))
-        }
         if !dictationEngineStart(owner, engine, language) ||
             !dictationOpenChunk(owner) {
             dictationCleanup(owner, ime.Pointer(), self.window)
@@ -527,6 +525,7 @@ struct DesktopDictation {
         self.window.Present()
         if dictationStartCapture(self.state, ime, self.window, emitter) {
             dictationMicrophoneAcquire("dictation", i18n.Tr("Dictation"))
+            startDictationFrame(self, input)
             return
         }
         sinty.SetObjectNumber(owner, "dictation-generation", generation + 1.0)
@@ -540,7 +539,7 @@ struct DesktopDictation {
         sinty.SetObjectNumber(owner, "dictation-stage", 2.0)
         dictationStopCapture(owner)
         dictationFinish(owner)
-        const state = self.state
+        const state = gio.CancellableFrom(owner, false)
         const timer = glib.TimeoutAddSecondsFull(0, 30, fn() bool capture(state) {
             dictationTimedOut(state)
             false
@@ -559,12 +558,6 @@ struct DesktopDictation {
     }
 }
 
-fn dictationFlag(value bool) u64 {
-    if value return 1
-    0
-}
-
-// Ends a session whose engine did not finish in time.
 fn dictationTimedOut(state gio.Cancellable) void {
     const owner = state.Pointer()
     if inputNumber(owner, "dictation-stage") == 0 return
@@ -618,43 +611,78 @@ fn dictationStartCapture(state gio.Cancellable, ime gio.Cancellable,
     true
 }
 
-// Connects the results of the live engine and the sound of the microphone
-// to the overlay of dictation.
-fn connectDesktopDictation(state gio.Cancellable, input DesktopInputMethod,
-    settings gio.Settings, window sit.Window, icon sit.Image, label sit.Label,
-    meter sit.LevelBar, emitter sinty.Emitter) void {
-    const owner = state.Pointer()
-    var detector = dictationDetector {
-        floor = -1.0
-        speech = 0
-        silence = 0
-        heardSpeech = false
+fn startDictationFrame(serviceHandle DesktopDictation, input DesktopInputMethod) void {
+    const owner = serviceHandle.state.Pointer()
+    const state = gio.CancellableFrom(owner, false)
+    const ime = DesktopInputMethod {
+        state = gio.CancellableFrom(input.state.Pointer(), false)
     }
-    sinty.OnObjectEvent(owner, "dictation-chunk",
-        fn() void capture(state, input, settings, meter, emitter, var $detector) {
-            dictationHeard(state, input, settings, meter, emitter, &detector)
-        })
-    sinty.OnObjectEvent(owner, "dictation-partial",
-        fn() void capture(state, input, settings) {
-            dictationPartial(state, input, settings)
-        })
-    sinty.OnObjectEvent(owner, "dictation-segment",
-        fn() void capture(state, input, settings) {
-            dictationSegment(state, input, settings)
-        })
-    sinty.OnObjectEvent(owner, "dictation-finished",
-        fn() void capture(state, input, window) {
-            dictationFinished(state, input, window)
-        })
-    sinty.OnObjectEvent(owner, "dictation-failed",
-        fn() void capture(state, input, window, emitter) {
-            dictationFailed(state, input, window, emitter)
-        })
+    const window = sit.WindowFrom(serviceHandle.window.Pointer(), false)
+    const icon = sit.ImageFrom(serviceHandle.icon.Pointer(), false)
+    const label = sit.LabelFrom(serviceHandle.label.Pointer(), false)
     const frame = glib.TimeoutAddFull(0, dictationFrameMilliseconds(),
-        fn() bool capture(state, input, window, icon, label) {
-            dictationRender(state, input, window, icon, label)
+        fn() bool capture(state, ime, window, icon, label) {
+            dictationRender(state, ime, window, icon, label)
         })
     sinty.SetObjectNumber(owner, "dictation-frame-timer", f64.From(frame))
+}
+
+fn newSessionDetector() dictationDetector {
+    dictationDetector { floor = -1.0 speech = 0 silence = 0 heardSpeech = false }
+}
+
+// Connects recorder chunks and speech engine events to the dictation session.
+fn connectDesktopDictation(state gio.Cancellable, input DesktopInputMethod,
+    settings gio.Settings, window sit.Window, meter sit.LevelBar,
+    emitter sinty.Emitter) void {
+    const owner = state.Pointer()
+    const ime = input.state.Pointer()
+    const config = settings.Pointer()
+    const overlay = window.Pointer()
+    const volume = meter.Pointer()
+    sinty.SetObjectReference(owner, "dictation-ime", ime)
+    sinty.SetObjectReference(owner, "dictation-settings", config)
+    sinty.SetObjectReference(owner, "dictation-window", overlay)
+    sinty.SetObjectReference(owner, "dictation-meter", volume)
+    var detector = newSessionDetector()
+    const eventQueue = emitter
+    sinty.OnObjectEvent(owner, "dictation-chunk",
+        fn() void capture(owner, config, volume, eventQueue, var $detector) {
+            const generation = sinty.ObjectNumber(owner, "dictation-generation", 0.0)
+            const previous = sinty.ObjectNumber(owner, "dictation-detector-generation", -1.0)
+            if generation != previous {
+                detector = newSessionDetector()
+                sinty.SetObjectNumber(owner, "dictation-detector-generation", generation)
+            }
+            dictationHeard(gio.CancellableFrom(owner, false),
+                gio.SettingsFrom(config, false), sit.LevelBarFrom(volume, false),
+                eventQueue, &detector)
+        })
+    sinty.OnObjectEvent(owner, "dictation-partial",
+        fn() void capture(owner, ime, config) {
+            const input = DesktopInputMethod { state = gio.CancellableFrom(ime, false) }
+            dictationPartial(gio.CancellableFrom(owner, false), input,
+                gio.SettingsFrom(config, false))
+        })
+    sinty.OnObjectEvent(owner, "dictation-segment",
+        fn() void capture(owner, ime, config) {
+            const input = DesktopInputMethod { state = gio.CancellableFrom(ime, false) }
+            dictationSegment(gio.CancellableFrom(owner, false), input,
+                gio.SettingsFrom(config, false))
+        })
+    sinty.OnObjectEvent(owner, "dictation-finished",
+        fn() void capture(owner, ime, overlay) {
+            const input = DesktopInputMethod { state = gio.CancellableFrom(ime, false) }
+            dictationFinished(gio.CancellableFrom(owner, false), input,
+                sit.WindowFrom(overlay, false))
+        })
+    const failureQueue = emitter
+    sinty.OnObjectEvent(owner, "dictation-failed",
+        fn() void capture(owner, ime, overlay, failureQueue) {
+            const input = DesktopInputMethod { state = gio.CancellableFrom(ime, false) }
+            dictationFailed(gio.CancellableFrom(owner, false), input,
+                sit.WindowFrom(overlay, false), failureQueue)
+        })
 }
 
 fn StartDesktopDictation(app sit.Application, settings gio.Settings,
@@ -690,11 +718,11 @@ fn StartDesktopDictation(app sit.Application, settings gio.Settings,
     sinty.OnObjectEvent(input.state.Pointer(), "ime-cancel-dictation",
         emitter.Handler(desktopDictationCancelCode()))
     const state = gio.NewCancellable()
-    connectDesktopDictation(state, input, settings, window, icon, label, meter,
-        emitter)
+    connectDesktopDictation(state, input, settings, window, meter, emitter)
     DesktopDictation {
         state = state
         window = window
+        icon = icon
         label = label
         meter = meter
         serviceHandle = exportDesktopDictation(settings)
