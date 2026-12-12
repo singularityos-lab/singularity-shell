@@ -8,6 +8,7 @@ import sit.gio as gio
 import sit.glib
 import sit.gobject as gobject
 import std.text
+import sit.pango as pango
 import texts
 
 // The settings view: a handle to one shared state, copied freely as the
@@ -107,12 +108,49 @@ struct SettingsView {
         settingsShowPage(self, name)
     }
 
-    // Opens a page and asks to bring a setting with the given title to view.
+    // Reveals the matching setting on the page.
     fn RevealTitle(self, pageName String, title String) void {
         self.NavigateTo(pageName)
-        sinty.SetObjectText(self.Handle(), "settings-reveal-page", pageName)
-        sinty.SetObjectText(self.Handle(), "settings-reveal-title", title)
-        sinty.EmitObjectEvent(self.Handle(), "settings-reveal")
+        const entries = self.CachedSettingsEntries()
+        const wanted = texts.Lower(texts.Trim(title))
+        var index = 0
+        while index < entries.Len() {
+            const entry = col.At(entries, index)
+            if entry.PageName == pageName &&
+                texts.Lower(entry.Title) == wanted {
+                settingsHighlightEntry(self, entry, false)
+                return
+            }
+            index += 1
+        }
+    }
+
+    // Collects the search index, constructing pages that are not cached yet.
+    fn SettingsEntries(self) col.Vec<SettingsEntry> {
+        const pages = settingsSearchablePages()
+        var index = 0
+        while index < pages.Len() {
+            const name = pages.At(index)
+            if !settingsHasPage(self, name) { settingsBuildPage(self, name) }
+            index += 1
+        }
+        self.CachedSettingsEntries()
+    }
+
+    // Collects settings entries from pages that already have widgets.
+    fn CachedSettingsEntries(self) col.Vec<SettingsEntry> {
+        settingsCachedEntries(self)
+    }
+
+    // Warms the cache one unbuilt page per idle iteration.
+    fn WarmSearchIndex(self) void {
+        settingsWarmSearchIndex(self)
+    }
+
+    // Scrolls to a widget and marks it temporarily.
+    fn RevealWidget(self, page SettingsPage, target sit.Widget) void {
+        settingsHighlightWidget(sit.WidgetFrom(page.Root.Pointer(), false),
+            target, false)
     }
 
     // Opens the details of an app and returns to the given page on back.
@@ -140,6 +178,15 @@ struct SettingsView {
     fn FocusSearch(self) void {
         const held = sinty.ObjectPointer(self.Handle(), "search")
         sit.SearchEntryFrom(held, false).GrabFocus()
+    }
+
+    // Runs the handler when a page becomes visible in the stack.
+    fn ConnectPageShown(self, $shown fn(String) void) void {
+        const owner = self.Handle()
+        sinty.OnObjectEvent(owner, "settings-page-shown",
+            fn() void capture(owner, $shown) {
+                shown(sinty.ObjectText(owner, "settings-shown"))
+            })
     }
 
     // Gives the title of a page as the navigation shows it.
@@ -233,12 +280,19 @@ fn NewSettingsView(
     sinty.SetObjectReference(owner, "nav-list", navList.Pointer())
     sinty.SetObjectNumber(owner, "settings-split", settingsFlag(splitMode))
     sinty.SetObjectNumber(owner, "settings-history-index", -1.0)
+    discard gobject.ConnectNotice(settingsStack.Pointer(),
+        "notify::visible-child-name", fn() void capture(owner) {
+            settingsRecordPageShown(SettingsViewHandle(owner, false))
+        })
     if !splitMode {
         sinty.SetObjectText(owner, "settings-page-home", "1")
-        settingsShowPage(holder, "home")
+        settingsRecordPageShown(holder)
     }
     discard search.ConnectSearchChanged(fn() void capture(owner) {
         settingsShowResults(owner)
+    })
+    discard root.ConnectRealize(fn() void capture(owner) {
+        settingsCaptureSearchKeys(owner)
     })
     settingsRebuildNav(holder)
     settingsBindQuickUsage(holder)
@@ -316,6 +370,12 @@ fn settingsShowPage(holder SettingsView, pageName String) void {
         const main = sit.StackFrom(held, false)
         main.SetVisibleChildName("content")
     }
+}
+
+fn settingsRecordPageShown(holder SettingsView) void {
+    const owner = holder.Handle()
+    const pageName = holder.CurrentPageName()
+    if pageName == "" { return }
     sinty.SetObjectText(owner, "settings-shown", pageName)
     sinty.EmitObjectEvent(owner, "settings-page-shown")
     const history = texts.Split(sinty.ObjectText(owner, "settings-history"), 10)
@@ -603,7 +663,6 @@ fn settingsPlacePage(
 ) void {
     const root = sit.WidgetFrom(page.Root.Pointer(), false)
     const back = sit.ButtonFrom(page.BackButton.Pointer(), false)
-    const entries = settingsEntries(page)
     settingsConnectAdaptiveBack(holder, page)
     if settingsNumber(holder, "settings-split") != 0 &&
         settingsIsTopLevelPage(pageName) {
@@ -613,27 +672,6 @@ fn settingsPlacePage(
     }
     discard settingsStack(holder).AddNamed(root, pageName)
     sinty.SetObjectText(holder.Handle(), "settings-page-" + pageName, "1")
-    const owner = holder.Handle()
-    var index = 0
-    while index < entries.Len() {
-        const key = settingsEntryKey(index)
-        sinty.SetObjectText(owner, key + "-page", pageName)
-        sinty.SetObjectText(owner, key + "-text", entries.At(index))
-        index += 1
-    }
-    sinty.SetObjectNumber(owner, "settings-entries", f64.From(index))
-}
-
-// Lists the entries a page offers to the search, one line for each.
-fn settingsEntries(page SettingsPage) texts.List {
-    var entries = texts.NewList()
-    var index = 0
-    while index < page.SearchEntries.Len() {
-        const held = col.At(page.SearchEntries, index)
-        entries.Append(held.Title + "\n" + held.Subtitle)
-        index += 1
-    }
-    entries
 }
 
 // Gives whether a page shows the spacer above its content.
@@ -953,23 +991,25 @@ fn settingsShowResults(owner *void) void {
     results.SetVisible(query != "")
     quick.SetVisible(query == "")
     if query == "" { return }
+    const ranked = settingsRankedEntries(holder.SettingsEntries(), query)
     var index = 0
-    var shown = 0
-    const held = settingsNumber(holder, "settings-entries")
-    const count = i32.From(held) else { return }
-    while index < count && shown < 12 {
-        const key = settingsEntryKey(index)
-        const entry = sinty.ObjectText(owner, key + "-text")
-        const lowered = texts.Lower(entry)
-        const found = text.Find(lowered, query)
-        if settingsFound(found) {
-            const page = sinty.ObjectText(owner, key + "-page")
-            results.Append(settingsResultRow(owner, page, entry))
-            shown += 1
-        }
+    while index < ranked.Len() {
+        const entry = col.At(ranked, index)
+        results.Append(settingsResultRow(owner, entry))
         index += 1
     }
-    if shown == 0 { results.Append(settingsEmptyResults(owner)) }
+    if ranked.Len() == 0 { results.Append(settingsEmptyResults(owner)) }
+}
+
+fn settingsCaptureSearchKeys(owner *void) void {
+    const root = settingsWidget(owner, "root")
+    match root.GetRoot() {
+        Some(window): {
+            settingsSearch(owner).SetKeyCaptureWidget(
+                sit.WidgetFrom(window.Pointer(), false))
+        }
+        None: {}
+    }
 }
 
 // Gives the search entry of the view.
@@ -983,56 +1023,43 @@ fn searchText(owner *void) String {
     settingsSearch(owner).GetText()
 }
 
-// Gives the title of an entry, the first of its lines.
-fn settingsEntryTitle(entry String) String {
-    const lines = texts.Split(entry, 10)
-    if lines.Len() == 0 { return "" }
-    lines.At(0)
-}
-
-// Gives the description of an entry, the lines after the first.
-fn settingsEntrySubtitle(entry String) String {
-    const lines = texts.Split(entry, 10)
-    var joined = ""
-    var index = 1
-    while index < lines.Len() {
-        joined = joined + lines.At(index)
-        index += 1
-    }
-    joined
-}
-
-// Gives a row of the results that opens the page of an entry.
-fn settingsResultRow(owner *void, pageName String, entry String) sit.Box {
+fn settingsResultRow(owner *void, entry SettingsEntry) sit.Box {
     const row = sit.NewBox(.Horizontal, 10)
     row.AddCssClass("sidebar-row")
     row.AddCssClass("settings-search-result")
-    const icon = sit.NewImageFromIconName(SettingsPageIcon(pageName))
+    const icon = sit.NewImageFromIconName(entry.IconName)
     icon.SetPixelSize(18)
     row.Append(icon)
     const labels = sit.NewBox(.Vertical, 2)
     labels.SetHexpand(true)
-    const title = sit.NewLabel(settingsEntryTitle(entry))
+    const title = sit.NewLabel(entry.Title)
     title.SetHalign(.Start)
+    title.SetEllipsize(pango.EllipsizeMode.End)
     labels.Append(title)
-    const path = sit.NewLabel(SettingsNavTitle(pageName))
+    var location = text.Copy(entry.PageTitle)
+    if entry.Group != "" { location = location + " / " + entry.Group }
+    const path = sit.NewLabel(location)
     path.AddCssClass("dim-label")
     path.SetHalign(.Start)
+    path.SetEllipsize(pango.EllipsizeMode.End)
     labels.Append(path)
     row.Append(labels)
-    const wanted = text.Copy(pageName)
+    settingsConnectResult(owner, row, entry)
+    row
+}
+
+fn settingsConnectResult(owner *void, row sit.Box, entry SettingsEntry) void {
+    const target = entry.Clone()
     const gesture = sit.NewGestureClick()
     discard gesture.ConnectReleased(fn(npeaks i32, x f64, y f64) void
-        capture(owner, wanted) {
+        capture(owner, $target) {
             discard npeaks
             discard x
             discard y
-            const search = settingsSearch(owner)
-            search.SetText("")
-            SettingsViewHandle(owner, false).NavigateTo(wanted)
+            settingsSearch(owner).SetText("")
+            settingsOpenSearchEntry(SettingsViewHandle(owner, false), target)
         })
     row.AddController(gesture)
-    row
 }
 
 // Gives the page shown when no entry matches.
@@ -1052,19 +1079,4 @@ fn settingsEmptyResults(owner *void) sit.Widget {
     })
     empty.Add(clear)
     sit.WidgetFrom(empty.Root.Pointer(), false)
-}
-
-// Gives the key of an entry of the search index.
-fn settingsEntryKey(index i32) String {
-    const wide = u64.From(i64.From(index)) else { return "" }
-    "settings-entry-" + texts.FormatUnsigned(wide, 10)
-}
-
-// Tells whether a text holds another one.
-fn settingsFound(found Option<u64>) bool {
-    match found {
-        Some(at): { discard at }
-        None: { return false }
-    }
-    true
 }
