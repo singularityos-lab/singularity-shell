@@ -6,7 +6,6 @@ import sit
 import sit.gio as gio
 import sit.glib as glib
 import sit.gobject as gobject
-import std.concurrent
 import std.parse
 import std.text
 import texts
@@ -53,6 +52,38 @@ struct DynamicWallpaperGroup {
     }
 }
 
+fn dynamicWallpaperImportProgram() String {
+    "/usr/libexec/singularity-wallpaper-import"
+}
+
+fn DynamicWallpaperHeicSupported() bool {
+    var arguments = texts.NewList()
+    arguments.Append(dynamicWallpaperImportProgram())
+    arguments.Append("--heic-supported")
+    match sinty.RunCommand(arguments, sinty.CommandFlagsCapture()) {
+        Ok(status): status.Succeeded
+        Err(_): false
+    }
+}
+
+fn ImportDynamicWallpaperFile(source String) Result<String, String> {
+    var arguments = texts.NewList()
+    arguments.Append(dynamicWallpaperImportProgram())
+    arguments.Append(text.Copy(source))
+    match sinty.RunCommand(arguments, sinty.CommandFlagsCapture()) {
+        Ok(status): {
+            if status.Succeeded && text.StartsWith(status.Output, "/") {
+                return .Ok(text.Copy(status.Output))
+            }
+            if status.ErrorOutput != "" {
+                return .Err(text.Copy(status.ErrorOutput))
+            }
+            return .Err(i18n.Tr("Wallpaper import did not produce a manifest"))
+        }
+        Err(problem): { return .Err(text.Copy(problem)) }
+    }
+}
+
 fn dynGroupImportHint() String {
     if DynamicWallpaperHeicSupported() {
         return i18n.Tr(
@@ -94,7 +125,7 @@ fn dynGroupKindSubtitle(
         Cycle: {
             return i18n.Tr("Timed slideshow")
         }
-        Schedule: {
+        Time: {
             return i18n.Tr("Changes at set times of day")
         }
     }
@@ -148,36 +179,30 @@ fn dynGroupSaveLocation(rootPtr *void, locPtr *void) void {
     dynGroupUpdate(rootPtr)
 }
 
-fn finishDynamicImport(
-    rootPtr *void,
-    $manifest String,
-    $failure String
-) transferable fn() void {
-    fn() void capture(rootPtr, $manifest, $failure) {
-        sinty.ForgetObjectData(rootPtr, "dwg-importing")
-        const importPtr = sinty.ObjectPointer(rootPtr, "dwg-import")
-        if !isNull(importPtr) {
-            const row = sinty.ActionRowFrom(importPtr)
-            if failure != "" {
-                row.SetSubtitle(
-                    i18n.Fill1(i18n.Tr("Could not import: %s"), failure)
-                )
-                sit.WidgetFrom(importPtr, false).AddCssClass("error")
-                return
-            }
-            row.SetSubtitle(dynGroupImportHint())
+fn finishDynamicImport(rootPtr *void, manifest String, failure String) void {
+    sinty.ForgetObjectData(rootPtr, "dwg-importing")
+    const importPtr = sinty.ObjectPointer(rootPtr, "dwg-import")
+    if !isNull(importPtr) {
+        const row = sinty.ActionRowFrom(importPtr)
+        if failure != "" {
+            row.SetSubtitle(
+                i18n.Fill1(i18n.Tr("Could not import: %s"), failure)
+            )
+            sit.WidgetFrom(importPtr, false).AddCssClass("error")
+            return
         }
-        if failure != "" return
-        const pagePtr = sinty.ObjectPointer(rootPtr, "dwg-page")
-        if !isNull(pagePtr) {
-            DesktopPageFrom(pagePtr).ShowCollection("dynamic-imports")
-        }
-        const settingsPtr = sinty.ObjectPointer(rootPtr, "dwg-settings")
-        if !isNull(settingsPtr) {
-            const settings = gio.SettingsFrom(settingsPtr, false)
-            const uri = gio.FileNewForPath(manifest).GetUri()
-            discard sinty.SafeSetString(settings, "background-picture-uri", uri)
-        }
+        row.SetSubtitle(dynGroupImportHint())
+    }
+    if failure != "" return
+    const pagePtr = sinty.ObjectPointer(rootPtr, "dwg-page")
+    if !isNull(pagePtr) {
+        DesktopPageFrom(pagePtr).ShowCollection("dynamic-imports")
+    }
+    const settingsPtr = sinty.ObjectPointer(rootPtr, "dwg-settings")
+    if !isNull(settingsPtr) {
+        const settings = gio.SettingsFrom(settingsPtr, false)
+        const uri = wallpaperFileUri(gio.FileNewForPath(manifest))
+        discard sinty.SafeSetString(settings, "background-picture-uri", uri)
     }
 }
 
@@ -189,26 +214,21 @@ fn importDynamicWallpaperPath(rootPtr *void, filePath String) void {
         sit.WidgetFrom(importPtr, false).RemoveCssClass("error")
     }
     const target = text.Copy(filePath)
-    DesktopDispatch(
-        sit.WidgetFrom(rootPtr, false),
-        .User,
-        fn(cancel concurrent.Cancellation) Option<
-        transferable fn() void
-        > capture($target, rootPtr) {
-            discard cancel
-            var manifest = ""
-            var failure = ""
-            match ImportDynamicWallpaperFile(target) {
-                Ok(found): {
-                    manifest = found
-                }
-                Err(err): {
-                    failure = err
-                }
+    const owner = sit.WidgetFrom(rootPtr, false)
+    const queued = sinty.RunWithResult<Result<String, String>>(
+        fn() Result<String, String> capture($target) {
+            ImportDynamicWallpaperFile(target)
+        },
+        fn(result Result<String, String>) void capture($owner) {
+            match result {
+                Ok(manifest): finishDynamicImport(owner.Pointer(), manifest, "")
+                Err(failure): finishDynamicImport(owner.Pointer(), "", failure)
             }
-            .Some(finishDynamicImport(rootPtr, $manifest, $failure))
         }
     )
+    if !queued {
+        finishDynamicImport(rootPtr, "", i18n.Tr("Could not start wallpaper import"))
+    }
 }
 
 fn dynGroupChooseFile(rootPtr *void) void {
@@ -314,14 +334,15 @@ fn NewDynamicWallpaperGroup(page DesktopPage) DynamicWallpaperGroup {
             dynGroupUpdate(rootPtr)
         }
     )
-    const themeWatch = sinty.OnThemeModeChanged(fn() void capture(rootPtr) {
+    var themeWatch = Option.Some(sinty.OnThemeModeChanged(fn() void capture(rootPtr) {
         dynGroupUpdate(rootPtr)
-    })
+    }))
     discard gobject.ConnectNotice(
         rootPtr,
         "destroy",
-        fn() void capture(sPtr, ctrlHandler, picHandler, $themeWatch) {
-            discard themeWatch
+        fn() void capture(sPtr, ctrlHandler, picHandler, var $themeWatch) {
+            const watch = replace themeWatch with .None
+            discard $watch
             DynamicWallpaperControllerDefault().DisconnectStateChanged(
                 ctrlHandler
             )

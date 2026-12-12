@@ -847,27 +847,49 @@ singularity_core_sources = files(
 
 subdir('src/lockscreen')
 
-executable('singularity-desktop',
-  sources: ['src/core/main.vala'] + singularity_core_sources + [
-    wl_proto_c, wl_proto_h, ws_proto_c, ws_proto_h, sp_proto_c, sp_proto_h, pip_proto_c, pip_proto_h, proj_proto_c, proj_proto_h, om_proto_c, om_proto_h, st_proto_c, st_proto_h, sg_proto_c, sg_proto_h, gc_proto_c, gc_proto_h, vk_proto_c, vk_proto_h, vp_proto_c, vp_proto_h, dc_proto_c, dc_proto_h, im_proto_c, im_proto_h, idle_proto_c, idle_proto_h, op_proto_c, op_proto_h, mo_proto_c, mo_proto_h, stg_proto_c, stg_proto_h, proc_proto_c, proc_proto_h, kh_proto_c, kh_proto_h, pulse_proto_c, pulse_proto_h, sb_proto_c, sb_proto_h, pace_proto_c, pace_proto_h, snap_proto_c, snap_proto_h
-  ],
-  dependencies: dependencies + [libsingularity_dep, system_dep, gee_dep, json_dep, cc.find_library('m'), cc.find_library('crypt'), dependency('xcb')],
-  include_directories: [
-    include_directories('src'),
-    include_directories('src/core'),
-    include_directories('src/components/background'),
-    include_directories('src/components/dock'),
-    include_directories('src/components/overview'),
-    include_directories('src/components/panel'),
-    include_directories('src/components/sidebar'),
-    include_directories('src/components/sidebar/widgets'),
-    include_directories('src/shared/widgets'),
-    include_directories('src/wayland'),
-    include_directories('.')
-  ],
-  export_dynamic: true,
-  install: true
-)
+if get_option('binary')
+  executable('singularity-desktop',
+    sources: ['src/core/main.vala'] + singularity_core_sources + [
+      wl_proto_c, wl_proto_h, ws_proto_c, ws_proto_h, sp_proto_c, sp_proto_h, pip_proto_c, pip_proto_h, proj_proto_c, proj_proto_h, om_proto_c, om_proto_h, st_proto_c, st_proto_h, sg_proto_c, sg_proto_h, gc_proto_c, gc_proto_h, vk_proto_c, vk_proto_h, vp_proto_c, vp_proto_h, dc_proto_c, dc_proto_h, im_proto_c, im_proto_h, idle_proto_c, idle_proto_h, op_proto_c, op_proto_h, mo_proto_c, mo_proto_h, stg_proto_c, stg_proto_h, proc_proto_c, proc_proto_h, kh_proto_c, kh_proto_h, pulse_proto_c, pulse_proto_h, sb_proto_c, sb_proto_h, pace_proto_c, pace_proto_h, snap_proto_c, snap_proto_h
+    ],
+    dependencies: dependencies + [libsingularity_dep, system_dep, gee_dep, json_dep, cc.find_library('m'), cc.find_library('crypt'), dependency('xcb')],
+    include_directories: [
+      include_directories('src'),
+      include_directories('src/core'),
+      include_directories('src/components/background'),
+      include_directories('src/components/dock'),
+      include_directories('src/components/overview'),
+      include_directories('src/components/panel'),
+      include_directories('src/components/sidebar'),
+      include_directories('src/components/sidebar/widgets'),
+      include_directories('src/shared/widgets'),
+      include_directories('src/wayland'),
+      include_directories('.')
+    ],
+    export_dynamic: true,
+    install: true
+  )
+endif
+
+if not get_option('binary')
+  executable('singularity-wallpaper-import',
+    sources: [
+      'src/tools/wallpaper-import/main.vala',
+      'src/core/dynamic_wallpaper.vala',
+      'src/core/dynamic_wallpaper_heic.vala',
+      'src/core/heic_decoder.c',
+    ],
+    dependencies: [
+      dependency('gobject-2.0'),
+      dependency('gio-2.0'),
+      dependency('gdk-pixbuf-2.0'),
+      json_dep,
+      cc.find_library('m'),
+    ],
+    install: true,
+    install_dir: get_option('libexecdir'),
+  )
+endif
 
 executable('singularity-region-picker',
   sources: ['src/tools/region-picker/main.vala'],
