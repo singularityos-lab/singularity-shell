@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -33,10 +33,10 @@ namespace Singularity.SidebarPages {
 
             var matrix_group = new PreferencesGroup(_("Matrix"));
             var enabled = new SwitchRow(_("Show Content"),
-                _("When off, the matrix stays dark"), settings.get_boolean("led-matrix-enabled"));
+                "", settings.get_boolean("led-matrix-enabled"));
             settings.bind("led-matrix-enabled", enabled.switch_btn, "active", SettingsBindFlags.DEFAULT);
             matrix_group.add_row(enabled);
-            var brightness_row = new ActionRow(_("Brightness"), _("The brightest level the matrix may use"));
+            var brightness_row = new ActionRow(_("Brightness"), _("Maximum matrix brightness"));
             brightness_row.activatable = false;
             var scale = new Scale.with_range(Orientation.HORIZONTAL, 0, 7, 1);
             scale.width_request = 170;
@@ -56,7 +56,7 @@ namespace Singularity.SidebarPages {
             add_group(scene_group);
 
             custom_group = new PreferencesGroup(_("Your Scenes"),
-                _("Scenes made in LED Studio or imported from a file"));
+                "");
             settings.bind("led-matrix-enabled", custom_group, "sensitive", SettingsBindFlags.GET);
             add_group(custom_group);
 
@@ -85,7 +85,7 @@ namespace Singularity.SidebarPages {
             if (service.available) {
                 device_row.subtitle = _("%d × %d, firmware %u").printf(service.width, service.height, service.firmware);
             } else {
-                device_row.subtitle = _("The matrix is not answering yet");
+                device_row.subtitle = _("The matrix is not responding");
             }
         }
 
@@ -121,14 +121,14 @@ namespace Singularity.SidebarPages {
                 row.add_suffix(remove);
                 custom_group.add_row(row);
             }
-            var import_row = new ActionRow(_("Import Scene"), _("A scene file saved from LED Studio"), "document-open-symbolic");
+            var import_row = new ActionRow(_("Import Scene"), _("LED Studio scene file"), "document-open-symbolic");
             import_row.activatable = true;
             import_row.activated.connect(() => on_import(import_row));
             custom_group.add_row(import_row);
 
             var studio = new DesktopAppInfo(STUDIO_ID + ".desktop");
             if (studio != null) {
-                var open_row = new ActionRow(_("Open LED Studio"), _("Draw, animate and test scenes live"), "dev.sinty.ledstudio");
+                var open_row = new ActionRow(_("Open LED Studio"), "", "dev.sinty.ledstudio");
                 open_row.activatable = true;
                 open_row.add_suffix(NotificationSettingsPage.chevron());
                 open_row.activated.connect(() => {
@@ -143,12 +143,12 @@ namespace Singularity.SidebarPages {
         }
 
         private void on_import(ActionRow row) {
-            var dialog = new Gtk.FileDialog();
+            var dialog = new Sit.FileDialog();
             dialog.title = _("Import Scene");
-            var filter = new Gtk.FileFilter();
+            var filter = new Sit.FileFilter();
             filter.name = _("LED Scenes");
             filter.add_pattern("*.json");
-            var filters = new GLib.ListStore(typeof(Gtk.FileFilter));
+            var filters = new GLib.ListStore(typeof(Sit.FileFilter));
             filters.append(filter);
             dialog.filters = filters;
             dialog.default_filter = filter;
@@ -159,7 +159,7 @@ namespace Singularity.SidebarPages {
                     string id = service.import_scene(file.get_path());
                     settings.set_string("led-matrix-scene", id);
                 } catch (Error e) {
-                    if (e is IOError.CANCELLED || e is Gtk.DialogError) return;
+                    if (e is IOError.CANCELLED || e is Sit.DialogError) return;
                     row.subtitle = e.message;
                 }
             });

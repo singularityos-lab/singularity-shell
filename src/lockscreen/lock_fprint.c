@@ -39,7 +39,7 @@ static void on_verify_started(GObject *source, GAsyncResult *res, gpointer data)
     }
     g_variant_unref(reply);
     verifying = true;
-    report("Touch the fingerprint sensor or type your password", false);
+    report("Touch the fingerprint sensor or enter your password", false);
 }
 
 static void restart_verify(void) {

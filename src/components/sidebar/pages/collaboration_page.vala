@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -33,13 +33,13 @@ namespace Singularity.SidebarPages {
             unavailable.compact = true;
             unavailable.icon_name = "system-users";
             unavailable.title = _("Collaboration Is Not Installed");
-            unavailable.description = _("Install Nearby to send things and work together with people around you.");
+            unavailable.description = _("Requires Nearby.");
             unavailable.visible = false;
             add_widget(unavailable);
 
             var general = new PreferencesGroup(_("Work Together"),
-                _("Send notes, tasks and events, and edit documents together with people you trust. Every request has to be accepted."));
-            enabled_row = new SwitchRow(_("Collaboration"), _("Paired devices can send you things and invite you"), true);
+                _("Send notes, tasks and events, and edit documents with people you trust. Every request needs your approval."));
+            enabled_row = new SwitchRow(_("Collaboration"), "", true);
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (syncing) return;
                 client.set_enabled.begin(enabled_row.active, (o, r) => {
@@ -51,8 +51,8 @@ namespace Singularity.SidebarPages {
             add_group(general);
 
             internet_group = new PreferencesGroup(_("Over the Internet"),
-                _("Invite anyone with a link, even far away. The connection goes through a relay and is encrypted from one device to the other, so the relay never sees what you share."));
-            internet_row = new SwitchRow(_("Invitations by Link"), _("You are asked before anyone joins"), true);
+                _("Invite anyone with a link. Traffic passes through an end-to-end encrypted relay that cannot read it."));
+            internet_row = new SwitchRow(_("Invitations by Link"), _("Each join needs your approval"), true);
             internet_row.switch_btn.notify["active"].connect(() => {
                 if (syncing) return;
                 string value = internet_row.active ? (relay_row.text.strip() != relay_default ? relay_row.text.strip() : "") : Singularity.Collab.Client.RELAY_OFF;
@@ -83,9 +83,9 @@ namespace Singularity.SidebarPages {
 
             sessions_group = new PreferencesGroup(_("Active Sessions"), null);
             add_group(sessions_group);
-            people_group = new PreferencesGroup(_("People"), _("People reachable now, on every provider."));
+            people_group = new PreferencesGroup(_("People"), "");
             add_group(people_group);
-            providers_group = new PreferencesGroup(_("Providers"), _("Ways to reach people. Apps can install more."));
+            providers_group = new PreferencesGroup(_("Providers"), _("Apps can add more."));
             add_group(providers_group);
             history_group = new PreferencesGroup(_("Recent"), null);
             add_group(history_group);
@@ -97,7 +97,7 @@ namespace Singularity.SidebarPages {
                 refresh.begin();
                 client.refresh_people.begin();
             });
-            add_search_action(_("Collaboration"), _("Work together with people nearby"), () => view.navigate_to("sharing-collab"));
+            add_search_action(_("Collaboration"), "", () => view.navigate_to("sharing-collab"));
         }
 
         private void apply_relay(string value) {
@@ -180,10 +180,10 @@ namespace Singularity.SidebarPages {
                 string title = l["title"].get_string();
                 string name = l["name"].get_string();
                 string subtitle;
-                if (hosting && !used) subtitle = _("Waiting for someone to open it");
+                if (hosting && !used) subtitle = _("Not opened yet");
                 else if (hosting) subtitle = connected ? _("%s is connected").printf(name) : _("Used by %s").printf(name);
                 else if (used) subtitle = connected ? _("Connected to %s").printf(name) : _("Joined %s, not connected now").printf(name);
-                else subtitle = _("Waiting for the host to let you in");
+                else subtitle = _("Waiting for the host");
                 var row = info_row(title != "" ? title : _("Invitation"), subtitle, "insert-link-symbolic");
                 if (l.contains("link")) {
                     string link = l["link"].get_string();
@@ -218,7 +218,7 @@ namespace Singularity.SidebarPages {
                 string subtitle;
                 if (!s.hosting) subtitle = _("Shared by %s").printf(s.host_name);
                 else if (s.people.length > 0) subtitle = _("Shared by you with %s").printf(string.joinv(", ", s.people));
-                else subtitle = _("Shared by you, waiting for people to join");
+                else subtitle = _("Shared by you, nobody joined yet");
                 var row = info_row(s.title, "%s · %s".printf(Singularity.Collab.Client.kind_label(s.kind), subtitle), "system-users-symbolic");
                 var stop = new Button.with_label(s.hosting ? _("Stop") : _("Leave"));
                 stop.add_css_class("pill");

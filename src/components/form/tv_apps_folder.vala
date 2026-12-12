@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class TvAppsFolder : Gtk.Window {
+    public class TvAppsFolder : Sit.Window {
         public const string ICON = "dev.sinty.apps";
         private const int HEAD_ICON = 88;
 
@@ -14,15 +14,15 @@ namespace Singularity {
 
         public signal void dismissed();
 
-        public TvAppsFolder(Gtk.Application app, Gdk.Monitor monitor) {
+        public TvAppsFolder(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-tv-apps");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("tv-settings");
@@ -62,7 +62,7 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape && keyval != Gdk.Key.BackSpace) return false;
+                if (keyval != Sit.Key.Escape && keyval != Sit.Key.BackSpace) return false;
                 dismiss();
                 return true;
             });

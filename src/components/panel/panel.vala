@@ -1,11 +1,11 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 using Gee;
 using Singularity.Widgets;
 
 namespace Singularity {
 
-    private class WallpaperIndicator : Gtk.Box {
+    private class WallpaperIndicator : Sit.Box {
         private GLib.Settings settings;
         private WallpaperHistory history;
         private WallpaperFavorites favorites;
@@ -20,7 +20,7 @@ namespace Singularity {
             Object(orientation: Orientation.HORIZONTAL, spacing: 0);
             valign = Align.CENTER;
             this.settings = settings;
-            history = new WallpaperHistory(Path.build_filename(
+            history = new WallpaperHistory(GLib.Path.build_filename(
                 WallpaperRotationState.default_config_dir(), "history.ini"));
             favorites = new WallpaperFavorites(settings);
             rotation_state = new WallpaperRotationState(
@@ -110,7 +110,7 @@ namespace Singularity {
         }
     }
 
-    private class TilingPositionIndicator : Gtk.Fixed {
+    private class TilingPositionIndicator : Sit.Fixed {
         private const int TRACK_WIDTH = 58;
         private const int TRACK_HEIGHT = 18;
         private const int INSET = 4;
@@ -139,7 +139,7 @@ namespace Singularity {
         }
     }
 
-    private class TilingSlotPreview : Gtk.Box {
+    private class TilingSlotPreview : Sit.Box {
         public AppSystem.Window window { get; private set; }
         public double current_x = 0;
         public double start_x = 0;
@@ -180,14 +180,14 @@ namespace Singularity {
         }
     }
 
-    private class TilingSlotOrganizer : Gtk.Window {
+    private class TilingSlotOrganizer : Sit.Window {
         private const int HEIGHT = 112;
         private const double OPEN_SCALE = 0.12;
         private const double CLOSE_SCALE = 0.2;
         private const double SEED_SCALE = 10.0;
         private const int PADDING = 12;
         private const int GAP = 7;
-        private Gtk.Fixed slots;
+        private Sit.Fixed slots;
         private Overlay card;
         private Singularity.Animation.MotionBin card_motion;
         private Box seed;
@@ -206,9 +206,9 @@ namespace Singularity {
         private bool cursor_moved = false;
         private Singularity.Animation.TimedAnimation? reorder_animation;
 
-        public TilingSlotOrganizer(Gtk.Application app, TilingManager manager,
+        public TilingSlotOrganizer(Sit.Application app, TilingManager manager,
                                    AppSystem.Window dragged,
-                                   Gdk.Monitor monitor, int anchor_x,
+                                   Sit.Monitor monitor, int anchor_x,
                                    int cursor_x) {
             Object(application: app);
             this.manager = manager;
@@ -224,19 +224,19 @@ namespace Singularity {
             set_default_size(width, HEIGHT);
             resizable = false;
 
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-tiling-organizer");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_monitor(this, monitor);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP,
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-tiling-organizer");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP,
                 surface_y - geometry.y);
-            GtkLayerShell.set_margin(this, GtkLayerShell.Edge.LEFT,
+            Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.LEFT,
                 surface_x - geometry.x);
-            GtkLayerShell.set_exclusive_zone(this, 0);
-            GtkLayerShell.set_keyboard_mode(this,
-                GtkLayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_exclusive_zone(this, 0);
+            Sit.LayerShell.set_keyboard_mode(this,
+                Sit.LayerShell.KeyboardMode.NONE);
 
             card = new Overlay();
             card.add_css_class("tiling-slot-organizer");
@@ -244,7 +244,7 @@ namespace Singularity {
             card_motion = new Singularity.Animation.MotionBin(card);
             set_child(card_motion);
 
-            slots = new Gtk.Fixed();
+            slots = new Sit.Fixed();
             slots.overflow = Overflow.HIDDEN;
             card.set_child(slots);
 
@@ -358,7 +358,7 @@ namespace Singularity {
         public bool invert;
     }
 
-    public class Panel : Gtk.Window {
+    public class Panel : Sit.Window {
         private static GLib.Settings? a11y_schema(string id) {
             var src = GLib.SettingsSchemaSource.get_default();
             if (src == null || src.lookup(id, true) == null) return null;
@@ -454,7 +454,7 @@ namespace Singularity {
         private Box center_box;
         private Box right_box;
         private Box clock_suffix_box;
-        private HashMap<string, Gtk.Widget> layout_items = new HashMap<string, Gtk.Widget>();
+        private HashMap<string, Sit.Widget> layout_items = new HashMap<string, Sit.Widget>();
         private BarLayout? bar_layout;
         private BarLayoutEditController? layout_editor;
         private bool saving_bar_layout = false;
@@ -463,7 +463,7 @@ namespace Singularity {
         private string _clock_format_str = "%b %e  %H:%M";
         private bool is_greeter_mode = false;
         private bool is_primary = true;
-        private Gdk.Monitor? gdk_monitor = null;
+        private Sit.Monitor? gdk_monitor = null;
         private string? last_monitor_app_id = null;
         private ulong _sig_clock = 0;
         // Set by teardown(), which destroy() runs. A destroyed panel stays alive
@@ -506,7 +506,7 @@ namespace Singularity {
         public signal void system_clicked();
         public signal void workspace_clicked();
 
-        public Panel(Gtk.Application app, bool greeter_mode = false, bool is_primary = true, Gdk.Monitor? target_monitor = null) {
+        public Panel(Sit.Application app, bool greeter_mode = false, bool is_primary = true, Sit.Monitor? target_monitor = null) {
             Object(application: app);
             this.is_greeter_mode = greeter_mode;
             this.is_primary = is_primary;
@@ -516,12 +516,12 @@ namespace Singularity {
             init_for_window(this);
             var _shell_mon = target_monitor ?? find_primary_monitor();
             this.gdk_monitor = _shell_mon;
-            if (_shell_mon != null) GtkLayerShell.set_monitor(this, _shell_mon);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
+            if (_shell_mon != null) Sit.LayerShell.set_monitor(this, _shell_mon);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
             auto_exclusive_zone_enable(this);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
             map.connect_after(() => {
                 GLib.Idle.add(() => {
                     if (get_parent() == null) return GLib.Source.REMOVE;
@@ -604,7 +604,7 @@ namespace Singularity {
                 }));
 
                 var logo = new Image.from_icon_name("emblem-singularity");
-                var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+                var icon_theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
 
                 if (icon_theme.has_icon("emblem-singularity")) {
                     logo.icon_name = "emblem-singularity";
@@ -984,14 +984,14 @@ namespace Singularity {
             var app_sys = AppSystem.get_default();
             void* fh = app_sys.get_focused_window_handle();
             if (fh == null) return false;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.gdk_monitor ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
             foreach (var win in app_sys.get_windows()) {
@@ -1019,13 +1019,13 @@ namespace Singularity {
             _hidden_for_fullscreen = fs;
             if (fs) {
                 set_exclusive_zone(this, 0);
-                set_layer(this, GtkLayerShell.Layer.BACKGROUND);
+                set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
             } else {
                 // A layer change on an idle, occluded surface (e.g. a maximized
                 // window covering the top strip) is not composited until a frame
                 // is committed, so closing a focused fullscreen window left the
                 // topbar buried. Remap to force a fresh buffer and present.
-                ((Gtk.Widget) this).hide();
+                ((Sit.Widget) this).hide();
                 update_visibility();
                 pulse_frame_clock();
             }
@@ -1044,14 +1044,14 @@ namespace Singularity {
 
         private bool has_fullscreen_on_my_monitor() {
             var app_sys = AppSystem.get_default();
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitor = this.gdk_monitor ?? find_shell_monitor();
             if (monitor == null && display != null && display.get_monitors().get_n_items() > 0)
-                monitor = display.get_monitors().get_item(0) as Gdk.Monitor;
+                monitor = display.get_monitors().get_item(0) as Sit.Monitor;
             bool single = (display == null) || (display.get_monitors().get_n_items() <= 1);
             string? target_conn = (monitor != null) ? monitor.get_connector() : null;
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null && monitor != null)
                 && (primary == monitor || (target_conn != null && primary.get_connector() == target_conn));
             foreach (var win in app_sys.get_windows()) {
@@ -1065,12 +1065,12 @@ namespace Singularity {
             return false;
         }
 
-        private static Gtk.CssProvider? _flat_provider = null;
+        private static Sit.CssProvider? _flat_provider = null;
         private Singularity.Widgets.ShadeBin _hub_shade;
 
         private void update_background_effect() {
             Singularity.Style.BackgroundEffect.apply_shapes(this,
-                new Gtk.Widget[] { main_box },
+                new Sit.Widget[] { main_box },
                 Singularity.Style.BackgroundEffect.read(_settings));
         }
 
@@ -1079,17 +1079,17 @@ namespace Singularity {
             update_background_effect();
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             update_background_effect();
             base.snapshot(snapshot);
         }
 
         private static void apply_flat_opacity(GLib.Settings s) {
-            var disp = Gdk.Display.get_default();
+            var disp = Sit.Display.get_default();
             if (disp == null) return;
             if (_flat_provider == null) {
-                _flat_provider = new Gtk.CssProvider();
-                Gtk.StyleContext.add_provider_for_display(disp, _flat_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER);
+                _flat_provider = new Sit.CssProvider();
+                Sit.StyleContext.add_provider_for_display(disp, _flat_provider, Sit.STYLE_PROVIDER_PRIORITY_USER);
             }
             int op = s.get_int("panel-flat-opacity").clamp(0, 100);
             string a = (op >= 100) ? "1" : "0.%02d".printf(op);
@@ -1126,19 +1126,19 @@ namespace Singularity {
             bool editing = !is_greeter_mode && _settings.get_boolean("bar-layout-edit-mode");
             if (_hidden_for_fullscreen && !editing) {
                 set_exclusive_zone(this, 0);
-                set_layer(this, GtkLayerShell.Layer.BACKGROUND);
+                set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
             } else if (fusion && !is_greeter_mode) {
                 set_exclusive_zone(this, 0);
-                set_layer(this, GtkLayerShell.Layer.BACKGROUND);
-                set_anchor(this, GtkLayerShell.Edge.TOP, false);
-                set_anchor(this, GtkLayerShell.Edge.LEFT, false);
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, false);
+                set_layer(this, Sit.LayerShell.Layer.BACKGROUND);
+                set_anchor(this, Sit.LayerShell.Edge.TOP, false);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, false);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, false);
                 this.visible = false;
             } else {
-                set_layer(this, GtkLayerShell.Layer.OVERLAY);
-                set_anchor(this, GtkLayerShell.Edge.TOP, true);
-                set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-                set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
+                set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+                set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+                set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+                set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
                 this.visible = true;
                 present();
                 auto_exclusive_zone_enable(this);
@@ -1154,7 +1154,7 @@ namespace Singularity {
             return true;
         }
 
-        private bool panel_monitor_matches(Gdk.Monitor? monitor) {
+        private bool panel_monitor_matches(Sit.Monitor? monitor) {
             if (monitor == null || gdk_monitor == null) return is_primary;
             if (monitor == gdk_monitor) return true;
             string? source = monitor.get_connector();
@@ -1164,7 +1164,7 @@ namespace Singularity {
 
         private void handle_tiling_drag(TilingManager manager,
                                         AppSystem.Window win,
-                                        Gdk.Monitor? monitor, uint32 phase,
+                                        Sit.Monitor? monitor, uint32 phase,
                                         int cursor_x, int cursor_y) {
             if (!panel_monitor_matches(monitor)) return;
             if (phase == 2) {
@@ -1280,7 +1280,7 @@ namespace Singularity {
             var duration = Singularity.Motion.Duration.LARGE;
             uint ms = instant ? 0 : (shown ? duration.ms() : duration.exit_ms());
             var curve = shown ? Singularity.Motion.Curve.ENTER : Singularity.Motion.Curve.EXIT;
-            foreach (Gtk.Widget? item in new Gtk.Widget?[] { app_title_label, menu_bar }) {
+            foreach (Sit.Widget? item in new Sit.Widget?[] { app_title_label, menu_bar }) {
                 if (item == null) continue;
                 item.can_target = shown;
                 Singularity.Motion.tween(item, "opacity", shown ? 1.0 : 0.0, ms, curve);
@@ -1322,7 +1322,7 @@ namespace Singularity {
         private void apply_bar_layout() {
             if (bar_layout == null) return;
             layout_editor?.detach_controls();
-            foreach (Gtk.Widget widget in layout_items.values) detach_layout_item(widget);
+            foreach (Sit.Widget widget in layout_items.values) detach_layout_item(widget);
             append_section(left_box, form_items(BarSection.LEFT));
             append_section(center_box, form_items(BarSection.CENTER));
             append_section(right_box, form_items(BarSection.RIGHT));
@@ -1368,12 +1368,12 @@ namespace Singularity {
 
         private void append_section(Box section, string[] item_ids) {
             foreach (string item_id in item_ids) {
-                Gtk.Widget? widget = layout_items[item_id];
+                Sit.Widget? widget = layout_items[item_id];
                 if (widget != null) section.append(widget);
             }
         }
 
-        private void detach_layout_item(Gtk.Widget widget) {
+        private void detach_layout_item(Sit.Widget widget) {
             if (widget.parent is Box) ((Box) widget.parent).remove(widget);
         }
 
@@ -1473,29 +1473,29 @@ namespace Singularity {
             base.dispose();
         }
 
-        private static Gdk.Monitor? find_shell_monitor() {
+        private static Sit.Monitor? find_shell_monitor() {
             var settings = new GLib.Settings("dev.sinty.desktop");
             string connector = settings.get_string("shell-monitor");
             if (connector == "") return null;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var mon = (Gdk.Monitor)monitors.get_item(i);
+                var mon = (Sit.Monitor)monitors.get_item(i);
                 if (mon.get_connector() == connector) return mon;
             }
             return null;
         }
 
-        public static Gdk.Monitor? find_primary_monitor() {
+        public static Sit.Monitor? find_primary_monitor() {
             var mon = find_shell_monitor();
             if (mon != null) return mon;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
-            return display.get_monitors().get_item(0) as Gdk.Monitor;
+            return display.get_monitors().get_item(0) as Sit.Monitor;
         }
 
-        public Gdk.Monitor? get_target_monitor() {
+        public Sit.Monitor? get_target_monitor() {
             return gdk_monitor;
         }
 
@@ -1506,7 +1506,7 @@ namespace Singularity {
          */
         public static double topbar_lum_threshold = 0.72;
 
-        public static double topbar_strip_fraction(Gdk.Monitor? mon, int fallback_h) {
+        public static double topbar_strip_fraction(Sit.Monitor? mon, int fallback_h) {
             int ph = AppSystem.get_default().shell_panel_height;
             if (ph <= 0) ph = fallback_h > 0 ? fallback_h : 40;
             if (mon != null) {

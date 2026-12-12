@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class StageStrip : Gtk.Window {
+    public class StageStrip : Sit.Window {
         public const int STRIP_WIDTH = 196;
         public const int PAD = 14;
         public const int SPACING = 14;
@@ -35,24 +35,24 @@ namespace Singularity {
             }
         }
 
-        public StageStrip(Gtk.Application app, StageManager manager, string connector) {
+        public StageStrip(Sit.Application app, StageManager manager, string connector) {
             Object(application: app);
             _manager = manager;
             _connector = connector;
             init_for_window(this);
             set_namespace(this, "singularity-stage");
-            set_layer(this, GtkLayerShell.Layer.TOP);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+            set_layer(this, Sit.LayerShell.Layer.TOP);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
             set_exclusive_zone(this, STRIP_WIDTH);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             var own_monitor = _manager.monitor_for_connector(_connector);
             if (own_monitor != null) set_monitor(this, own_monitor);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("stage-strip-window");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { _current, _new_set }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { _current, _new_set }; });
             set_default_size(STRIP_WIDTH, -1);
 
             _column = new Box(Orientation.VERTICAL, SPACING);
@@ -65,7 +65,7 @@ namespace Singularity {
             _current = new Box(Orientation.HORIZONTAL, 6);
             _current.add_css_class("stage-current");
             _current.height_request = CURRENT_HEIGHT;
-            _current.tooltip_text = _("Drop a window here to add it to the stage");
+            _current.tooltip_text = "";
             add_drop(_current, () => model.active != null ? model.active.id : 0, false);
             _column.append(_current);
 
@@ -102,11 +102,11 @@ namespace Singularity {
                     return Source.REMOVE;
                 });
             });
-            var monitors = Gdk.Display.get_default() != null ? Gdk.Display.get_default().get_monitors() : null;
+            var monitors = Sit.Display.get_default() != null ? Sit.Display.get_default().get_monitors() : null;
             if (monitors != null) monitors.items_changed.connect(() => _origin_valid = false);
         }
 
-        public Gdk.Rectangle? slot_rect(int index) {
+        public Sit.Rectangle? slot_rect(int index) {
             if (index < 0) return null;
             if (!_origin_valid) refresh_origin();
             double top = PAD + CURRENT_HEIGHT + SPACING;
@@ -121,7 +121,7 @@ namespace Singularity {
             } else if (_sets.compute_bounds(this, out bounds)) {
                 top = bounds.get_y();
             }
-            var rect = Gdk.Rectangle();
+            var rect = Sit.Rectangle();
             rect.x = _origin_x + PAD;
             rect.y = _origin_y + (int) Math.round(top + index * step);
             rect.width = TILE_WIDTH;
@@ -239,7 +239,7 @@ namespace Singularity {
             click.released.connect(() => _manager.activate(id));
             stack.add_controller(click);
             stack.tooltip_text = string.joinv(", ", names.to_array());
-            stack.cursor = new Gdk.Cursor.from_name("pointer", null);
+            stack.cursor = new Sit.Cursor.from_name("pointer", null);
             tile.append(stack);
 
             var icons = new Box(Orientation.HORIZONTAL, 4);
@@ -325,8 +325,8 @@ namespace Singularity {
             image.add_css_class("stage-icon");
             image.tooltip_text = win.title;
             var drag = new DragSource();
-            drag.actions = Gdk.DragAction.MOVE;
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(key));
+            drag.actions = Sit.DragAction.MOVE;
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(key));
             drag.drag_begin.connect((source) => {
                 drag.set_icon(new WidgetPaintable(image), size / 2, size / 2);
                 set_dragging(true);
@@ -354,10 +354,10 @@ namespace Singularity {
         private delegate uint SetIdFunc();
 
         private void add_drop(Widget target, owned SetIdFunc set_id, bool new_set) {
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.enter.connect((x, y) => {
                 target.add_css_class("stage-drop-hover");
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => target.remove_css_class("stage-drop-hover"));
             drop.drop.connect((value, x, y) => {

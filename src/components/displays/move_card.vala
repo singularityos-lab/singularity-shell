@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
-    public class MoveCard : Gtk.Window {
+    public class MoveCard : Sit.Window {
         private const int SHADOW_SPACE = 32;
         private const int GAP = 12;
         private const int PICTURE_WIDTH = 240;
@@ -18,7 +18,7 @@ namespace Singularity.Shell {
         private Cancellable cancellable = new Cancellable();
         private bool closing = false;
 
-        public static void start(Gtk.Application app) {
+        public static void start(Sit.Application app) {
             var client = NearbyClient.get_default();
             client.app_dragged.connect((device_id, app_id, state, mode, output, side, position) => {
                 if (state == "entered") {
@@ -33,24 +33,24 @@ namespace Singularity.Shell {
             });
         }
 
-        private MoveCard(Gtk.Application app, string device_id, string app_id, string mode, string output, string side, double position) {
+        private MoveCard(Sit.Application app, string device_id, string app_id, string mode, string output, string side, double position) {
             Object(application: app);
             this.device_id = device_id;
             this.app_id = app_id;
             this.side = side;
 
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-move-card");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-move-card");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             var monitor = monitor_named(output);
-            if (monitor != null) GtkLayerShell.set_monitor(this, monitor);
+            if (monitor != null) Sit.LayerShell.set_monitor(this, monitor);
             bool vertical = side == "left" || side == "right";
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, side == "left" || !vertical);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, side == "right");
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, side == "top" || vertical);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, side == "bottom");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, side == "left" || !vertical);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, side == "right");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, side == "top" || vertical);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, side == "bottom");
             can_target = false;
 
             add_css_class("singularity");
@@ -59,7 +59,7 @@ namespace Singularity.Shell {
             card = new Box(Orientation.VERTICAL, 8);
             card.add_css_class("edge-chooser");
             card.width_request = PICTURE_WIDTH + 20;
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
 
             var picture = new Picture();
             picture.add_css_class("edge-window");
@@ -82,19 +82,19 @@ namespace Singularity.Shell {
             switch (mode) {
                 case "move":
                     heading = _("Let Go to Move %s to %s").printf(app_name, device);
-                    detail = _("It continues there exactly as it is now, and closes here.");
+                    detail = _("It closes here and continues there in the same state.");
                     break;
                 case "cast":
                     heading = _("Let Go to Use %s on %s").printf(app_name, device);
-                    detail = _("It keeps running here and shows there, where you can use it.");
+                    detail = _("It runs here and shows there.");
                     break;
                 case "close":
                     heading = _("Let Go to Stop Showing %s Here").printf(app_name);
-                    detail = _("It goes on running on the device it came from.");
+                    detail = _("It keeps running on its original device.");
                     break;
                 default:
                     heading = _("%s Cannot Move to %s").printf(app_name, device);
-                    detail = _("This app cannot continue on another device.");
+                    detail = "";
                     break;
             }
             var title = new Label(heading);
@@ -114,6 +114,7 @@ namespace Singularity.Shell {
             hint.margin_start = 6;
             hint.margin_end = 6;
             hint.margin_bottom = 4;
+            hint.visible = detail != "";
             card.append(hint);
 
             card_motion = new Singularity.Animation.MotionBin(card);
@@ -152,11 +153,11 @@ namespace Singularity.Shell {
         private void place(double position) {
             int along = (int) Math.round(position) - SHADOW_SPACE - PICTURE_HEIGHT / 2;
             if (side == "left" || side == "right") {
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, int.max(0, along));
-                GtkLayerShell.set_margin(this, side == "left" ? GtkLayerShell.Edge.LEFT : GtkLayerShell.Edge.RIGHT, GAP);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, int.max(0, along));
+                Sit.LayerShell.set_margin(this, side == "left" ? Sit.LayerShell.Edge.LEFT : Sit.LayerShell.Edge.RIGHT, GAP);
             } else {
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.LEFT, int.max(0, (int) Math.round(position) - SHADOW_SPACE - PICTURE_WIDTH / 2));
-                GtkLayerShell.set_margin(this, side == "top" ? GtkLayerShell.Edge.TOP : GtkLayerShell.Edge.BOTTOM, GAP);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.LEFT, int.max(0, (int) Math.round(position) - SHADOW_SPACE - PICTURE_WIDTH / 2));
+                Sit.LayerShell.set_margin(this, side == "top" ? Sit.LayerShell.Edge.TOP : Sit.LayerShell.Edge.BOTTOM, GAP);
             }
         }
 
@@ -216,12 +217,12 @@ namespace Singularity.Shell {
             return icon ?? new ThemedIcon.from_names({ app_id, "application-x-executable" });
         }
 
-        private static Gdk.Monitor? monitor_named(string name) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_named(string name) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var list = display.get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 if (m.connector == name) return m;
             }
             return null;

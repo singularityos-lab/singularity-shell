@@ -20,7 +20,7 @@ namespace Singularity {
         public signal void recorded(Pulse.Point[] points);
 
         private GLib.Settings? settings = null;
-        private Gtk.Application? app = null;
+        private Sit.Application? app = null;
 
         public static PulseService get_default() {
             if (instance == null) instance = new PulseService();
@@ -42,7 +42,7 @@ namespace Singularity {
             }
         }
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             var service = get_default();
             service.app = app;
             service.supported = Singularity.PulseStroke.init(on_begin, on_motion, on_end, service);

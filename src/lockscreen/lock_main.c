@@ -652,8 +652,8 @@ static int badge_resume(const char *pin, char *why, size_t n) {
     }
     char *name = g_dbus_error_get_remote_error(err);
     if (name && g_str_has_suffix(name, ".WrongPin")) snprintf(why, n, "%s", "Incorrect PIN");
-    else if (name && g_str_has_suffix(name, ".SecurityKeyRequired")) snprintf(why, n, "%s", "Plug in the security key of the Sinty Key and touch it");
-    else snprintf(why, n, "%s", "Plug the Sinty Key back in, then enter its PIN");
+    else if (name && g_str_has_suffix(name, ".SecurityKeyRequired")) snprintf(why, n, "%s", "Insert this Sinty Key's security key and touch it");
+    else snprintf(why, n, "%s", "Reinsert the Sinty Key and enter its PIN");
     g_free(name);
     g_clear_error(&err);
     return -1;

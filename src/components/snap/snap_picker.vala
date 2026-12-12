@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class SnapLayoutTile : Gtk.Widget {
+    public class SnapLayoutTile : Sit.Widget {
         public SnapLayout layout { get; construct; }
         public int tile_width { get; construct; }
         public int tile_height { get; construct; }
@@ -80,7 +80,7 @@ namespace Singularity {
         }
     }
 
-    public class SnapPicker : Gtk.Window {
+    public class SnapPicker : Sit.Window {
         public const int SHADOW = 24;
         private const int TILE_BASE = 92;
         private const int GRACE_MS = 350;
@@ -94,7 +94,7 @@ namespace Singularity {
         private SnapLayoutTile[] tiles = {};
         private SnapRect _area;
         private SnapRect _surface;
-        private Gdk.Monitor? _monitor = null;
+        private Sit.Monitor? _monitor = null;
         private uint _source = 0;
         private bool _pointer_inside = false;
         private bool _button_hovered = false;
@@ -107,22 +107,22 @@ namespace Singularity {
         public uint source { get { return _source; } }
         public bool is_open { get { return visible && !_closing; } }
 
-        public SnapPicker(Gtk.Application app) {
+        public SnapPicker(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-snap-picker");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("snap-picker-window");
 
             card = new Box(Orientation.VERTICAL, 8);
             card.add_css_class("snap-picker");
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
             var title = new Label(_("Snap Layouts"));
             title.add_css_class("snap-picker-title");
             title.halign = Align.START;
@@ -144,7 +144,7 @@ namespace Singularity {
                 _pointer_inside = false;
                 if (_source == 0) schedule_grace();
             });
-            ((Gtk.Widget) this).add_controller(motion);
+            ((Sit.Widget) this).add_controller(motion);
             map.connect_after(() => apply_input_region());
         }
 
@@ -155,15 +155,15 @@ namespace Singularity {
             surface.set_input_region(region);
         }
 
-        private static Gdk.Monitor? monitor_for(SnapRect area) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_for(SnapRect area) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             int cx = area.x + area.width / 2;
             int cy = area.y + area.height / 2;
-            Gdk.Monitor? first = null;
+            Sit.Monitor? first = null;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 if (first == null) first = monitor;
                 var g = monitor.geometry;
                 if (cx >= g.x && cx < g.x + g.width && cy >= g.y && cy < g.y + g.height) return monitor;
@@ -171,7 +171,7 @@ namespace Singularity {
             return first;
         }
 
-        private void rebuild(uint source, Gdk.Rectangle output) {
+        private void rebuild(uint source, Sit.Rectangle output) {
             foreach (var tile in tiles) grid.remove(tile);
             tiles = {};
             var layouts = SnapLayoutModel.layouts_for(output.width, output.height);
@@ -203,7 +203,7 @@ namespace Singularity {
             _button_hovered = source == 0;
             _pointer_inside = false;
             _monitor = monitor_for(area);
-            Gdk.Rectangle mg = { area.x, area.y, area.width, area.height };
+            Sit.Rectangle mg = { area.x, area.y, area.width, area.height };
             if (_monitor != null) {
                 mg = _monitor.geometry;
                 set_monitor(this, _monitor);
@@ -229,8 +229,8 @@ namespace Singularity {
             y = int.max(area.y + 4, y);
             _surface = SnapRect(x - SHADOW, y - SHADOW, w, h);
             _card_rect = Cairo.RectangleInt() { x = SHADOW, y = SHADOW, width = card_w, height = card_h };
-            set_margin(this, GtkLayerShell.Edge.LEFT, _surface.x - mg.x);
-            set_margin(this, GtkLayerShell.Edge.TOP, _surface.y - mg.y);
+            set_margin(this, Sit.LayerShell.Edge.LEFT, _surface.x - mg.x);
+            set_margin(this, Sit.LayerShell.Edge.TOP, _surface.y - mg.y);
             card_bin.origin_x = 0.5;
             card_bin.origin_y = 0.0;
             present();

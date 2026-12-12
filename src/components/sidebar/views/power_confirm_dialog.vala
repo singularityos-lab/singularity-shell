@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -8,7 +8,7 @@ namespace Singularity {
         private ConfirmCallback _on_confirm;
 
         public PowerConfirmDialog(
-            Gtk.Application app,
+            Sit.Application app,
             string title,
             string icon_name,
             string description,

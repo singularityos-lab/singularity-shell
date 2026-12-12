@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 
 namespace Singularity {
@@ -90,7 +90,7 @@ namespace Singularity {
                 container_box.margin_bottom = 12;
                 var icon = new Image.from_icon_name("dialog-warning-symbolic");
                 container_box.append(icon);
-                var lbl = new Label(_("Container Mode\nSome features may be limited."));
+                var lbl = new Label(_("Container Mode\nSome features are limited."));
                 lbl.wrap = true;
                 lbl.xalign = 0;
                 container_box.append(lbl);
@@ -127,7 +127,7 @@ namespace Singularity {
                 append(split_box);
 
                 this.realize.connect(() => {
-                    var win = get_root() as Gtk.Window;
+                    var win = get_root() as Sit.Window;
                     if (win != null) {
                         win.notify["default-width"].connect(update_adaptive_layout);
                         update_adaptive_layout();
@@ -150,7 +150,7 @@ namespace Singularity {
         }
 
         private void update_adaptive_layout() {
-            var win = get_root() as Gtk.Window;
+            var win = get_root() as Sit.Window;
             if (win == null) return;
 
             bool should_fold = win.get_width() < 720;
@@ -333,8 +333,8 @@ namespace Singularity {
             // Type-ahead: start typing anywhere in the window to focus search.
             realize.connect(() => {
                 var root = get_root();
-                if (root is Gtk.Widget)
-                    search_entry.set_key_capture_widget((Gtk.Widget) root);
+                if (root is Sit.Widget)
+                    search_entry.set_key_capture_widget((Sit.Widget) root);
             });
         }
 
@@ -575,7 +575,7 @@ namespace Singularity {
                 empty.compact = true;
                 empty.icon_name = "edit-find-symbolic";
                 empty.title = _("No Results");
-                empty.description = _("Try other words, or look through the list of settings.");
+                empty.description = "";
                 var clear = new Button.with_label(_("Clear Search"));
                 clear.add_css_class("pill");
                 clear.clicked.connect(() => {

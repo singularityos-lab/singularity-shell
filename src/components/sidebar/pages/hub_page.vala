@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -26,12 +26,12 @@ namespace Singularity.SidebarPages {
 
             var display = new PreferencesGroup(_("Display and Actions"));
             add_group(display);
-            enabled_row = new SwitchRow(_("Hub on the Home Screen"), _("Swipe right on the first home page to reveal the Hub"));
+            enabled_row = new SwitchRow(_("Hub on the Home Screen"), _("Swipe right on the first home page"));
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing) config.set_enabled(enabled_row.switch_btn.active);
             });
             display.add_row(enabled_row);
-            notifications_row = new SwitchRow(_("Show Notifications"), _("List notifications from apps without their own Hub account"));
+            notifications_row = new SwitchRow(_("Show Notifications"), _("From apps without a Hub account"));
             notifications_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing) config.set_show_notifications(notifications_row.switch_btn.active);
             });
@@ -47,10 +47,10 @@ namespace Singularity.SidebarPages {
             });
             display.add_row(end_row);
 
-            accounts_group = new PreferencesGroup(_("Hub Management"), _("Accounts shown in the combined Hub list. Hidden accounts stay in the account list."));
+            accounts_group = new PreferencesGroup(_("Hub Management"), _("Accounts in the combined Hub list."));
             add_group(accounts_group);
 
-            priority_group = new PreferencesGroup(_("Priority Hub"), _("Items from these people, addresses or numbers are marked as priority."));
+            priority_group = new PreferencesGroup(_("Priority Hub"), _("Items from these people, addresses or numbers are marked priority."));
             add_group(priority_group);
             add_row = new EntryRow(_("Add Sender"), "list-add-symbolic");
             add_row.entry_activated.connect(add_sender);

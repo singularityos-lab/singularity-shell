@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Accessibility;
 
@@ -63,7 +63,7 @@ namespace Singularity.SidebarPages {
                 var status = new StatusPage();
                 status.icon_name = "singularity-screen-reader";
                 status.title = _("Settings Not Available");
-                status.description = _("This version of Orca keeps its settings in a place Singularity cannot read. Open Orca Preferences with Orca Key and Space.");
+                status.description = _("This Orca version stores settings where Singularity cannot read them. Orca Key+Space opens Orca Preferences.");
                 status.compact = true;
                 add_widget(status);
                 return;
@@ -80,13 +80,13 @@ namespace Singularity.SidebarPages {
             status.title = _("Orca Is Not Installed");
             string hint = reader.config.install_hint;
             status.description = hint != "" ? hint
-                : _("The screen reader reads out what is on the screen. Install the orca package with the software tool of your system, then come back here to choose its voice, speed and verbosity.");
+                : _("The screen reader requires the orca package.");
             add_widget(status);
         }
 
         private void build_switch_group() {
             var group = new PreferencesGroup(_("Reading"));
-            var row = new SwitchRow(_("Screen Reader"), _("Read out what is on the screen as you move the focus"));
+            var row = new SwitchRow(_("Screen Reader"), "");
             if (applications_settings != null && applications_settings.settings_schema.has_key("screen-reader-enabled")) {
                 row.active = applications_settings.get_boolean("screen-reader-enabled");
                 row.switch_btn.notify["active"].connect(() => {
@@ -119,13 +119,13 @@ namespace Singularity.SidebarPages {
             var store = reader.store;
             var verbosity_group = new PreferencesGroup(_("Verbosity"));
             verbosity_row = new SelectionRow(_("Detail Level"), verbosity_labels, verbosity_labels[1]);
-            verbosity_row.subtitle = _("How much Orca says about each item");
+            verbosity_row.subtitle = "";
             verbosity_row.selected.connect((item) => {
                 if (!syncing) store.set_string("verbosity", ScreenReaderSettings.VERBOSITY_LEVELS[index_of(verbosity_labels, item)]);
             });
             verbosity_group.add_row(verbosity_row);
             punctuation_row = new SelectionRow(_("Punctuation"), punctuation_labels, punctuation_labels[1]);
-            punctuation_row.subtitle = _("Which punctuation marks are spoken");
+            punctuation_row.subtitle = "";
             punctuation_row.selected.connect((item) => {
                 if (!syncing) store.set_string("punctuation", ScreenReaderSettings.PUNCTUATION_LEVELS[index_of(punctuation_labels, item)]);
             });
@@ -133,20 +133,20 @@ namespace Singularity.SidebarPages {
             add_group(verbosity_group);
 
             var echo_group = new PreferencesGroup(_("Typing Echo"));
-            key_echo_row = echo_switch(echo_group, _("Key Echo"), _("Speak each key as you press it"), "key-echo");
-            character_echo_row = echo_switch(echo_group, _("Character Echo"), _("Speak each character as it is inserted"), "character-echo");
-            word_echo_row = echo_switch(echo_group, _("Word Echo"), _("Speak each word when you finish typing it"), "word-echo");
+            key_echo_row = echo_switch(echo_group, _("Key Echo"), "", "key-echo");
+            character_echo_row = echo_switch(echo_group, _("Character Echo"), "", "character-echo");
+            word_echo_row = echo_switch(echo_group, _("Word Echo"), "", "word-echo");
             add_group(echo_group);
 
             var key_group = new PreferencesGroup(_("Orca Key"));
             layout_row = new SelectionRow(_("Keyboard Layout"), layout_labels, layout_labels[0]);
-            layout_row.subtitle = _("Laptop uses shortcuts that need no numeric keypad");
+            layout_row.subtitle = _("Laptop needs no numeric keypad");
             layout_row.selected.connect((item) => {
                 if (!syncing) store.set_string("keyboard-layout", ScreenReaderSettings.KEYBOARD_LAYOUTS[index_of(layout_labels, item)]);
             });
             key_group.add_row(layout_row);
             modifier_row = new SelectionRow(_("Orca Modifier"), modifier_labels, modifier_labels[0]);
-            modifier_row.subtitle = _("The key you hold for Orca commands");
+            modifier_row.subtitle = "";
             modifier_row.selected.connect((item) => {
                 if (!syncing) reader.set_modifier_choice(MODIFIER_IDS[index_of(modifier_labels, item)]);
             });
@@ -199,9 +199,9 @@ namespace Singularity.SidebarPages {
             page.add_group(synth_group);
 
             var sound_group = new PreferencesGroup(_("Speech"));
-            rate_scale = slider(sound_group, _("Rate"), _("How fast Orca speaks"), 0, 100, 1, "%.0f");
-            pitch_scale = slider(sound_group, _("Pitch"), _("How high the voice sounds"), 0, 10, 0.1, "%.1f");
-            volume_scale = slider(sound_group, _("Volume"), _("How loud the voice is"), 0, 10, 0.1, "%.1f");
+            rate_scale = slider(sound_group, _("Rate"), "", 0, 100, 1, "%.0f");
+            pitch_scale = slider(sound_group, _("Pitch"), "", 0, 10, 0.1, "%.1f");
+            volume_scale = slider(sound_group, _("Volume"), "", 0, 10, 0.1, "%.1f");
             page.add_group(sound_group);
 
             page.map.connect(() => load_modules.begin());
@@ -256,7 +256,7 @@ namespace Singularity.SidebarPages {
             synth_row.visible = has;
             voice_row.visible = has;
             synth_group.description = has ? ""
-                : _("Install Speech Dispatcher with at least one synthesizer to choose a voice.");
+                : _("Voice choice requires Speech Dispatcher and a synthesizer.");
             syncing = true;
             synth_row.set_items(modules_labels());
             string current = reader.store.get_string("synthesizer");

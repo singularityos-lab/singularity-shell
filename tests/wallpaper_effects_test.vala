@@ -1,5 +1,6 @@
 using GLib;
 using Gdk;
+using Sit;
 using Singularity;
 
 private Pixbuf solid(int width, int height, uint8 r, uint8 g, uint8 b) {

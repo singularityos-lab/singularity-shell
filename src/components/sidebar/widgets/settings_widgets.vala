@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 using Singularity.Widgets;
 
@@ -91,7 +91,7 @@ namespace Singularity {
 
         public static string? find(string page_name, string symbolic_name) {
             string name = named(page_name) ?? symbolic_name.replace("-symbolic", "");
-            var theme = IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = IconTheme.get_for_display(Sit.Display.get_default());
             if (!theme.has_icon(name)) return null;
             var icon = theme.lookup_icon(name, null, Singularity.Widgets.PageHero.ICON_SIZE, 1, TextDirection.NONE, 0);
             string? file = icon.get_file() != null ? icon.get_file().get_path() : null;

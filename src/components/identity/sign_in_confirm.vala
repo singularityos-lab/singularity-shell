@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -28,7 +28,7 @@ namespace Singularity {
         public signal void dismissed(SignInRequest? request);
         public signal void reconfirm();
 
-        public SignInDialog(Gtk.Application app) {
+        public SignInDialog(Sit.Application app) {
             base(app, "", "dialog-password-symbolic", null, _("Allow"),
                 Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
             add_css_class("auth-dialog");
@@ -171,7 +171,7 @@ namespace Singularity {
 
         private static SignInConfirm? instance;
 
-        private Gtk.Application app;
+        private Sit.Application app;
         private DBusProxy? proxy;
         private SignInDialog? dialog;
         private Gee.ArrayList<SignInRequest> queue = new Gee.ArrayList<SignInRequest>();
@@ -179,11 +179,11 @@ namespace Singularity {
         private string organization = "";
         private bool asked_waiting = false;
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             if (instance == null) instance = new SignInConfirm(app);
         }
 
-        private SignInConfirm(Gtk.Application app) {
+        private SignInConfirm(Sit.Application app) {
             this.app = app;
             Bus.watch_name(BusType.SESSION, NAME, BusNameWatcherFlags.NONE,
                 (conn, name, owner) => connect_agent.begin(),
@@ -302,11 +302,11 @@ namespace Singularity {
                 string kind = name.has_prefix(NAME + ".Error.") ? name.substring(NAME.length + 7) : "";
                 switch (kind) {
                     case "NotConfirmed":
-                        dialog.show_error(_("Your PIN was not confirmed. Choose Allow to try again."), false);
+                        dialog.show_error(_("PIN not confirmed. Choose Allow to try again."), false);
                         break;
                     case "WrongNumber":
                         handled.add(r.id);
-                        dialog.show_error(_("That is not the number on the sign-in page, so the sign-in was refused. Start it again there."), true);
+                        dialog.show_error(_("Wrong number, sign-in refused. Start again on the sign-in page."), true);
                         break;
                     case "Gone":
                         handled.add(r.id);
@@ -316,7 +316,7 @@ namespace Singularity {
                         dialog.show_error(_("Too many wrong PINs. Wait a moment and try again."), false);
                         break;
                     default:
-                        dialog.show_error(_("The sign-in could not be answered. Check your connection and try again."), false);
+                        dialog.show_error(_("Couldn't send the answer. Check the connection and try again."), false);
                         break;
                 }
             }

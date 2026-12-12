@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
@@ -86,7 +86,7 @@ namespace Singularity.Shell {
             return null;
         }
 
-        private static string item_label(Object? item, Gtk.Expression? expr) {
+        private static string item_label(Object? item, Sit.Expression? expr) {
             if (item == null) return "";
             var so = item as StringObject;
             if (so != null) return so.string;
@@ -104,7 +104,7 @@ namespace Singularity.Shell {
             return "";
         }
 
-        private static string[] model_labels(ListModel? model, Gtk.Expression? expr) {
+        private static string[] model_labels(ListModel? model, Sit.Expression? expr) {
             string[] out_labels = {};
             if (model == null) return out_labels;
             for (uint i = 0; i < model.get_n_items() && i < 200; i++) out_labels += item_label(model.get_item(i), expr);
@@ -176,7 +176,7 @@ namespace Singularity.Shell {
                 b.add_double_value(sc.adjustment.upper);
             } else if (ctl is Singularity.Widgets.ChoiceButton || ctl is DropDown) {
                 ListModel? model;
-                Gtk.Expression? expr;
+                Sit.Expression? expr;
                 uint sel;
                 if (ctl is DropDown) {
                     var dd = (DropDown) ctl;
@@ -275,7 +275,7 @@ namespace Singularity.Shell {
             }
             if (ctl is Singularity.Widgets.ChoiceButton || ctl is DropDown) {
                 ListModel? model = (ctl is DropDown) ? ((DropDown) ctl).model : ((Singularity.Widgets.ChoiceButton) ctl).model;
-                Gtk.Expression? expr = (ctl is DropDown) ? ((DropDown) ctl).expression : ((Singularity.Widgets.ChoiceButton) ctl).expression;
+                Sit.Expression? expr = (ctl is DropDown) ? ((DropDown) ctl).expression : ((Singularity.Widgets.ChoiceButton) ctl).expression;
                 var labels = model_labels(model, expr);
                 uint cur = (ctl is DropDown) ? ((DropDown) ctl).selected : ((Singularity.Widgets.ChoiceButton) ctl).selected;
                 for (uint i = 0; i < labels.length; i++) {

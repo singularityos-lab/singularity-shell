@@ -11,8 +11,8 @@
 #include <gio/gio.h>
 #include <gio/gunixinputstream.h>
 #include <gio/gunixoutputstream.h>
-#include <gdk/gdk.h>
-#include <gdk/wayland/gdkwayland.h>
+#include <sit/display.h>
+#include <sit/display/wayland/sitwayland.h>
 
 #include "ext-data-control-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -200,18 +200,18 @@ static void reg_remove(void *data, struct wl_registry *r, uint32_t name) {
 
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
-static struct wl_seat *gdk_seat(void) {
-    GdkDisplay *gdk = gdk_display_get_default();
+static struct wl_seat *sit_seat(void) {
+    SitDisplay *gdk = sit_display_get_default();
     if (gdk == NULL) return NULL;
-    GdkSeat *seat = gdk_display_get_default_seat(gdk);
-    return seat != NULL ? gdk_wayland_seat_get_wl_seat(seat) : NULL;
+    SitSeat *seat = sit_display_get_default_seat(gdk);
+    return seat != NULL ? sit_wayland_seat_get_wl_seat(seat) : NULL;
 }
 
 static gboolean ensure_globals(void) {
     if (display != NULL) return manager != NULL;
-    GdkDisplay *gdk = gdk_display_get_default();
-    if (gdk == NULL || !GDK_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = gdk_wayland_display_get_wl_display(gdk);
+    SitDisplay *gdk = sit_display_get_default();
+    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
+    display = sit_wayland_display_get_wl_display(gdk);
     if (display == NULL) return FALSE;
     struct wl_registry *reg = wl_display_get_registry(display);
     wl_registry_add_listener(reg, &reg_listener, NULL);
@@ -231,7 +231,7 @@ gboolean singularity_clipboard_watch_start(SingularityClipboardFunc func, gpoint
         return FALSE;
     }
     if (device != NULL) return TRUE;
-    struct wl_seat *seat = gdk_seat();
+    struct wl_seat *seat = sit_seat();
     if (seat == NULL) return FALSE;
     device = ext_data_control_manager_v1_get_data_device(manager, seat);
     ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
@@ -327,7 +327,7 @@ gboolean singularity_clipboard_send_paste(void) {
     ensure_globals();
     if (display == NULL || vk_manager == NULL) return FALSE;
     if (vkbd == NULL) {
-        struct wl_seat *seat = gdk_seat();
+        struct wl_seat *seat = sit_seat();
         if (seat == NULL) return FALSE;
         vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_manager, seat);
     }

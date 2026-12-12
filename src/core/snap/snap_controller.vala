@@ -6,7 +6,7 @@ namespace Singularity {
 
         private static SnapController? _instance = null;
 
-        private Gtk.Application? _app = null;
+        private Sit.Application? _app = null;
         private GLib.Settings? _settings = null;
         private SnapPicker? _picker = null;
         private SnapAssist? _assist = null;
@@ -19,7 +19,7 @@ namespace Singularity {
             return _instance;
         }
 
-        public void start(Gtk.Application app) {
+        public void start(Sit.Application app) {
             if (_started) return;
             _started = true;
             _app = app;
@@ -164,14 +164,14 @@ namespace Singularity {
             }
         }
 
-        private static Gdk.Monitor? monitor_for(SnapRect area) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_for(SnapRect area) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             int cx = area.x + area.width / 2;
             int cy = area.y + area.height / 2;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 var g = monitor.geometry;
                 if (cx >= g.x && cx < g.x + g.width && cy >= g.y && cy < g.y + g.height) return monitor;
             }

@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class GameOverlay : Gtk.Window {
+    public class GameOverlay : Sit.Window {
         private const int NOTIFICATION_COUNT = 3;
 
         private static GameOverlay? instance = null;
@@ -23,7 +23,7 @@ namespace Singularity {
         private bool _closing = false;
         private GLib.Settings _settings;
 
-        public static void setup(Gtk.Application app) {
+        public static void setup(Sit.Application app) {
             SystemMonitor.get_default().shortcuts.game_overlay_triggered.connect(() => {
                 if (instance == null) instance = new GameOverlay(app);
                 instance.toggle();
@@ -48,14 +48,14 @@ namespace Singularity {
                 _("%s opens the game overlay").printf(accel));
         }
 
-        public GameOverlay(Gtk.Application app) {
+        public GameOverlay(Sit.Application app) {
             Object(application: app);
             init_for_window(this);
             set_namespace(this, "singularity-game-overlay");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            foreach (var edge in new GtkLayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            foreach (var edge in new Sit.LayerShell.Edge[] { Edge.TOP, Edge.BOTTOM, Edge.LEFT, Edge.RIGHT }) set_anchor(this, edge, true);
             set_exclusive_zone(this, -1);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             add_css_class("singularity");
             add_css_class("singularity-shell");
             add_css_class("game-overlay");
@@ -88,7 +88,7 @@ namespace Singularity {
             var keys = new EventControllerKey();
             keys.propagation_phase = PropagationPhase.CAPTURE;
             keys.key_pressed.connect((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape || keyval == Gdk.Key.BackSpace) {
+                if (keyval == Sit.Key.Escape || keyval == Sit.Key.BackSpace) {
                     close_overlay();
                     return true;
                 }

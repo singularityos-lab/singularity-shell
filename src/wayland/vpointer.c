@@ -4,8 +4,8 @@
 
 #include <wayland-client.h>
 #include <glib.h>
-#include <gdk/gdk.h>
-#include <gdk/wayland/gdkwayland.h>
+#include <sit/display.h>
+#include <sit/display/wayland/sitwayland.h>
 
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "vpointer.h"
@@ -30,16 +30,16 @@ static const struct wl_registry_listener registry_listener = { registry_global, 
 
 static gboolean ensure_pointer(void) {
     if (pointer != NULL) return TRUE;
-    GdkDisplay *gdk = gdk_display_get_default();
-    if (gdk == NULL || !GDK_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = gdk_wayland_display_get_wl_display(gdk);
+    SitDisplay *gdk = sit_display_get_default();
+    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
+    display = sit_wayland_display_get_wl_display(gdk);
     if (manager == NULL) {
         struct wl_registry *registry = wl_display_get_registry(display);
         wl_registry_add_listener(registry, &registry_listener, NULL);
         wl_display_roundtrip(display);
     }
     if (manager == NULL) return FALSE;
-    struct wl_seat *seat = gdk_wayland_seat_get_wl_seat(gdk_display_get_default_seat(gdk));
+    struct wl_seat *seat = sit_wayland_seat_get_wl_seat(sit_display_get_default_seat(gdk));
     pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(manager, seat);
     return pointer != NULL;
 }

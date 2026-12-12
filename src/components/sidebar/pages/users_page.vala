@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Core.Users;
 using Polkit;
@@ -27,7 +27,7 @@ namespace Singularity.SidebarPages {
 
             // Header: lock/unlock + add
             unlock_btn = new Button.from_icon_name("changes-prevent-symbolic");
-            unlock_btn.tooltip_text = _("Unlock to make changes");
+            unlock_btn.tooltip_text = _("Unlock");
             unlock_btn.add_css_class("navigation-button");
             unlock_btn.clicked.connect(on_unlock_clicked);
             header.append(unlock_btn);
@@ -57,13 +57,13 @@ namespace Singularity.SidebarPages {
         private PreferencesGroup build_fingerprint_group() {
             var manager = new FingerprintManager();
             var group = new PreferencesGroup(_("Fingerprint"));
-            group.description = _("Unlock the screen with your fingerprint. After a restart your password is needed once, because it also unlocks your keyring and encrypted data.");
+            group.description = _("After a restart the password is required once, to unlock the keyring and encrypted data.");
 
             var status_row = new ActionRow(_("Fingerprint Unlock"), "");
             status_row.activatable = false;
             group.add_row(status_row);
 
-            var add_row = new ActionRow(_("Add Fingerprint"), _("Enroll another finger"));
+            var add_row = new ActionRow(_("Add Fingerprint"), "");
             var add_btn = new Button.with_label(_("Add"));
             add_btn.valign = Align.CENTER;
             add_row.add_suffix(add_btn);
@@ -73,7 +73,7 @@ namespace Singularity.SidebarPages {
             enroll_row.visible = false;
             group.add_row(enroll_row);
 
-            var remove_row = new ActionRow(_("Remove All Fingerprints"), _("Unlock only with your password"));
+            var remove_row = new ActionRow(_("Remove All Fingerprints"), "");
             var remove_btn = new Button.with_label(_("Remove"));
             remove_btn.add_css_class("destructive-action");
             remove_btn.valign = Align.CENTER;
@@ -106,7 +106,7 @@ namespace Singularity.SidebarPages {
             remove_row.confirmed.connect(() => {
                 manager.remove_all.begin((obj, res) => {
                     manager.remove_all.end(res);
-                    add_row.subtitle = _("Enroll another finger");
+                    add_row.subtitle = "";
                     refresh();
                 });
             });
@@ -155,13 +155,13 @@ namespace Singularity.SidebarPages {
                 group.visible = true;
                 string sensor = driver != null ? driver.id : (FingerprintManager.unsupported_sensor() ?? "");
                 if (driver != null && driver.installed) {
-                    status_row.subtitle = _("The driver for fingerprint reader %s is installed. Restart the computer to use it.").printf(sensor);
+                    status_row.subtitle = _("Driver for %s installed. Restart to use it.").printf(sensor);
                 } else {
                     status_row.subtitle = _("Fingerprint reader %s needs its manufacturer's driver").printf(sensor);
                 }
             };
             Callback reprobe = () => {
-                driver_row.subtitle = _("Starting the fingerprint service...");
+                driver_row.subtitle = _("Starting the fingerprint service…");
                 start_fprintd.begin((o, r) => {
                     start_fprintd.end(r);
                     manager.probe.begin((o2, r2) => {
@@ -178,22 +178,22 @@ namespace Singularity.SidebarPages {
             driver_btn.clicked.connect(() => {
                 if (driver == null) return;
                 bool removing = driver.installed;
-                var app = GLib.Application.get_default() as Gtk.Application;
+                var app = GLib.Application.get_default() as Sit.Application;
                 Singularity.Shell.ShellConfirmDialog dialog;
                 if (removing) {
                     dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Remove the Manufacturer's Driver?"), "user-trash-symbolic",
-                        _("The fingerprint reader stops working until the driver is installed again. Enrolled fingerprints are kept."),
+                        _("The fingerprint reader stops working until the driver is reinstalled. Enrolled fingerprints remain."),
                         _("Remove"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
                 } else {
                     dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Install the Manufacturer's Driver?"), "dialog-warning-symbolic",
-                        _("%s is proprietary software from %s. It is not part of Singularity, its source code is not available, and Singularity cannot review or update it.").printf(driver.name, driver.vendor),
+                        _("%s is proprietary software from %s, without source code. Singularity cannot review or update it.").printf(driver.name, driver.vendor),
                         _("Install"), ConfirmDialog.ActionStyle.SUGGESTED);
                     string[] details = {
-                        _("Downloaded from: %s, where the vendor publishes it").printf(driver.host),
-                        _("Installed as a Singularity driver plugin. No system packages are installed or changed."),
+                        _("Source: %s").printf(driver.host),
+                        _("Installs as a Singularity driver plugin. System packages stay unchanged."),
                         _("Version: %s, %s").printf(driver.version, GLib.format_size((uint64) driver.size)),
                         _("License: %s").printf(driver.license),
-                        _("The download is checked against a known fingerprint before anything is installed."),
+                        _("Verified against a known fingerprint before installing."),
                     };
                     foreach (string text in details) {
                         var label = new Label(text);
@@ -209,7 +209,7 @@ namespace Singularity.SidebarPages {
                     driver_btn.visible = false;
                     driver_spinner.visible = true;
                     driver_spinner.spinning = true;
-                    driver_row.subtitle = removing ? _("Removing the driver...") : _("Downloading and installing the driver...");
+                    driver_row.subtitle = removing ? _("Removing the driver…") : _("Downloading and installing the driver…");
                     AsyncReadyCallback done = (o, r2) => {
                         try {
                             if (removing) {
@@ -274,7 +274,7 @@ namespace Singularity.SidebarPages {
         private PreferencesGroup build_login_screen_group() {
             var sync = new LoginScreenSync();
             var group = new PreferencesGroup(_("Login Screen"));
-            group.description = _("Use your displays, keyboard and pointer settings on the login screen");
+            group.description = "";
 
             var displays_row = new SwitchRow(_("Displays"), _("Arrangement, resolution, scale and rotation"), true);
             displays_row.switch_btn.bind_property("active", sync, "displays", BindingFlags.SYNC_CREATE);
@@ -296,7 +296,7 @@ namespace Singularity.SidebarPages {
             var bg_row = new SelectionRow(_("Background"), bg_labels, bg_labels[bg_mode]);
             group.add_row(bg_row);
 
-            var picture_row = new ActionRow(_("Picture"), current_image != null ? _("Shown behind the sign-in box") : _("No picture chosen"));
+            var picture_row = new ActionRow(_("Picture"), current_image != null ? "" : _("No picture chosen"));
             var thumb = new Picture();
             thumb.content_fit = ContentFit.COVER;
             thumb.set_size_request(64, 36);
@@ -311,7 +311,7 @@ namespace Singularity.SidebarPages {
 
             var color_row = new ActionRow(_("Color"), null);
             var picker = new ColorPickerButton();
-            var initial = Gdk.RGBA();
+            var initial = Sit.RGBA();
             initial.parse(current_color ?? "#1e1e2e");
             picker.color = initial;
             picker.valign = Align.CENTER;
@@ -332,18 +332,18 @@ namespace Singularity.SidebarPages {
                 var filters = new GLib.ListStore(typeof(FileFilter));
                 filters.append(filter);
                 dialog.filters = filters;
-                SidebarWait.choose_file.begin(this, dialog, get_root() as Gtk.Window, (obj, res) => {
+                SidebarWait.choose_file.begin(this, dialog, get_root() as Sit.Window, (obj, res) => {
                     File file;
                     try {
                         file = SidebarWait.choose_file.end(res);
                     } catch (GLib.Error e) {
                         return;
                     }
-                    picture_row.subtitle = _("Applying...");
+                    picture_row.subtitle = _("Applying…");
                     sync.set_background_image.begin(file, (o, r) => {
                         try {
                             sync.set_background_image.end(r);
-                            picture_row.subtitle = _("Shown behind the sign-in box");
+                            picture_row.subtitle = "";
                             string? stored = LoginScreenSync.background_image();
                             if (stored != null) thumb.set_filename(stored);
                         } catch (GLib.Error e) {
@@ -355,7 +355,7 @@ namespace Singularity.SidebarPages {
 
             picker.color_changed.connect((c) => {
                 string hex = "#%02x%02x%02x".printf((uint) (c.red * 255 + 0.5), (uint) (c.green * 255 + 0.5), (uint) (c.blue * 255 + 0.5));
-                color_row.subtitle = _("Applying...");
+                color_row.subtitle = _("Applying…");
                 sync.set_background_color.begin(hex, (o, r) => {
                     try {
                         sync.set_background_color.end(r);
@@ -386,7 +386,7 @@ namespace Singularity.SidebarPages {
                 }
             });
 
-            var apply_row = new ActionRow(_("Apply My Settings"), _("Copy the selected settings to the login screen"));
+            var apply_row = new ActionRow(_("Apply My Settings"), "");
             var apply_btn = new Button.with_label(_("Apply"));
             apply_btn.add_css_class("suggested-action");
             apply_btn.valign = Align.CENTER;
@@ -398,7 +398,7 @@ namespace Singularity.SidebarPages {
                     apply_btn.sensitive = true;
                     try {
                         sync.apply.end(res);
-                        apply_row.subtitle = _("Applied, used from the next login screen");
+                        apply_row.subtitle = _("Applied from the next login screen");
                     } catch (GLib.Error e) {
                         apply_row.subtitle = e.message;
                     }
@@ -406,7 +406,7 @@ namespace Singularity.SidebarPages {
             });
             group.add_row(apply_row);
 
-            var reset_row = new ActionRow(_("Restore Defaults"), _("Go back to the standard login screen settings"));
+            var reset_row = new ActionRow(_("Restore Defaults"), "");
             var reset_btn = new Button.with_label(_("Restore"));
             reset_btn.valign = Align.CENTER;
             reset_row.add_suffix(reset_btn);
@@ -443,7 +443,7 @@ namespace Singularity.SidebarPages {
         private void update_lock_state() {
             is_locked = (permission == null) ? true : !permission.allowed;
             unlock_btn.icon_name = is_locked ? "changes-prevent-symbolic" : "changes-allow-symbolic";
-            unlock_btn.tooltip_text = is_locked ? _("Unlock to make changes") : _("Lock settings");
+            unlock_btn.tooltip_text = is_locked ? _("Unlock") : _("Lock settings");
             add_btn.sensitive = !is_locked;
             foreach (var row in user_rows.values) {
                 var del_btn = row.get_data<Button>("del_btn");
@@ -596,7 +596,7 @@ namespace Singularity.SidebarPages {
                 });
                 type_group.add_row(type_row);
 
-                var lock_row = new SwitchRow(_("Account Locked"), _("Prevent login"), user.locked);
+                var lock_row = new SwitchRow(_("Account Locked"), _("Login blocked"), user.locked);
                 lock_row.switch_btn.notify["active"].connect(() => {
                     set_locked.begin(lock_row.switch_btn.active);
                 });
@@ -609,8 +609,7 @@ namespace Singularity.SidebarPages {
             // consistent with the rest of Settings -- no floating dialog).
             var sec_group = new PreferencesGroup(_("Security"));
             string cred = Singularity.Runtime.is_sinty_os() ? _("PIN") : _("Password");
-            var pin_row = new ActionRow(_("Change %s").printf(cred),
-                _("Set a new %s for this account").printf(cred), "channel-secure-symbolic");
+            var pin_row = new ActionRow(_("Change %s").printf(cred), null, "channel-secure-symbolic");
             pin_row.activatable = true;
             pin_row.activated.connect(() => {
                 var page = new ChangePinPage(view, user);
@@ -619,7 +618,7 @@ namespace Singularity.SidebarPages {
             sec_group.add_row(pin_row);
             if (self_account && PinKeys.available()) {
                 var keys_row = new ActionRow(_("Security Keys"),
-                    _("Ask for a FIDO2 security key together with the PIN"), "security-high-symbolic");
+                    _("Requires a FIDO2 security key and the PIN"), "security-high-symbolic");
                 keys_row.activatable = true;
                 string back = "user-detail-%s".printf(user.uid.to_string());
                 keys_row.activated.connect(() => {
@@ -656,7 +655,7 @@ namespace Singularity.SidebarPages {
             // Danger zone: removing an account is administrative -> admin unlock only.
             if (admin_unlocked) {
                 var danger_group = new PreferencesGroup(_("Danger Zone"));
-                var del_row = new ActionRow(_("Remove User"), _("Permanently delete this account and home folder"), "user-trash-symbolic");
+                var del_row = new ActionRow(_("Remove User"), _("Deletes the account and its home folder"), "user-trash-symbolic");
                 del_row.activatable = true;
                 del_row.add_css_class("destructive-action-row");
                 del_row.activated.connect(() => {
@@ -671,7 +670,7 @@ namespace Singularity.SidebarPages {
 
         private static string? avatars_dir() {
             foreach (var d in GLib.Environment.get_system_data_dirs()) {
-                var p = Path.build_filename(d, "singularity", "avatars");
+                var p = GLib.Path.build_filename(d, "singularity", "avatars");
                 if (FileUtils.test(p, FileTest.IS_DIR)) return p;
             }
             if (FileUtils.test("/usr/share/singularity/avatars", FileTest.IS_DIR))
@@ -697,7 +696,7 @@ namespace Singularity.SidebarPages {
             if (ids.size == 0) return null;
             ids.sort();
 
-            string current = Path.get_basename(user.icon_file);
+            string current = GLib.Path.get_basename(user.icon_file);
             if (current.has_suffix(".png"))
                 current = current.substring(0, current.length - 4);
 
@@ -873,7 +872,7 @@ namespace Singularity.SidebarPages {
 
             string? crypted = crypt_password(password);
             if (crypted == null) {
-                error_label.label = _("Failed to hash password");
+                error_label.label = _("Couldn't hash the password");
                 error_label.visible = true;
                 create_btn.sensitive = true;
                 return;
@@ -886,7 +885,7 @@ namespace Singularity.SidebarPages {
                     parent_page.refresh();
                     view.navigate_to("users");
                 } else {
-                    error_label.label = _("Failed to create user");
+                    error_label.label = _("Couldn't create the user");
                     error_label.visible = true;
                     create_btn.sensitive = true;
                 }
@@ -973,8 +972,8 @@ namespace Singularity.SidebarPages {
                 return;
             }
             if (neu != con) {
-                error_label.label = is_pin ? _("The new PINs do not match")
-                                           : _("The new passwords do not match");
+                error_label.label = is_pin ? _("The new PINs differ")
+                                           : _("The new passwords differ");
                 error_label.visible = true;
                 return;
             }
@@ -998,8 +997,8 @@ namespace Singularity.SidebarPages {
                     string reason = (line ?? "").strip();
                     if (reason.has_prefix("FAIL:")) reason = reason.substring(5).strip();
                     error_label.label = reason != "" ? reason
-                        : (is_pin ? _("Could not change the PIN. Is the current PIN correct?")
-                                  : _("Could not change the password. Is the current password correct?"));
+                        : (is_pin ? _("Couldn't change the PIN. Check the current PIN.")
+                                  : _("Couldn't change the password. Check the current password."));
                     error_label.visible = true;
                     change_btn.sensitive = true;
                 }
@@ -1037,7 +1036,7 @@ namespace Singularity.SidebarPages {
             box.margin_start = 16;
             box.margin_end = 16;
 
-            hint = new Label(_("Touch the sensor with the same finger, moving it slightly each time"));
+            hint = new Label(_("Same finger, shifted slightly each time"));
             hint.wrap = true;
             hint.justify = Justification.CENTER;
             box.append(hint);
@@ -1093,7 +1092,7 @@ namespace Singularity.SidebarPages {
             }
             marks_box.visible = false;
             hint.visible = true;
-            show_status(_("Preparing the fingerprint reader..."), null);
+            show_status(_("Preparing the fingerprint reader…"), null);
             cancel_btn.visible = true;
             retry_btn.visible = false;
             done_btn.visible = false;
@@ -1161,7 +1160,7 @@ namespace Singularity.SidebarPages {
                 marks.add(mark);
             }
             marks_box.visible = stages > 0;
-            show_status(_("Waiting for authorization..."), null);
+            show_status(_("Waiting for authorization…"), null);
             reveal();
         }
 
@@ -1177,9 +1176,9 @@ namespace Singularity.SidebarPages {
                 filled++;
             }
             if (stages > 0) {
-                show_status(_("%d of %d. Lift your finger and touch the sensor again.").printf(stage, stages), null);
+                show_status(_("%d of %d. Lift and touch again.").printf(stage, stages), null);
             } else {
-                show_status(_("Lift your finger and touch the sensor again"), null);
+                show_status(_("Lift and touch again"), null);
             }
         }
 
@@ -1219,7 +1218,7 @@ namespace Singularity.SidebarPages {
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
             var provider = new CssProvider();
@@ -1245,7 +1244,7 @@ namespace Singularity.SidebarPages {
         private void fill(Image mark) {
             mark.remove_css_class("dim-label");
             mark.add_css_class("done");
-            if (!Gtk.Settings.get_default().gtk_enable_animations) return;
+            if (!Sit.Settings.get_default().sit_enable_animations) return;
             var anim = new Singularity.Animation.TimedAnimation(mark, 0, 1, 320,
                 Singularity.Animation.TimedAnimation.Easing.EASE_OUT_CUBIC);
             anim.tick.connect(() => {

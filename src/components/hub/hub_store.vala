@@ -181,7 +181,7 @@ namespace Singularity {
             var info = new DesktopAppInfo(desktop);
             if (info == null) return;
             try {
-                var ctx = Gdk.Display.get_default().get_app_launch_context();
+                var ctx = Sit.Display.get_default().get_app_launch_context();
                 if (item.target != "") {
                     var uris = new List<string>();
                     uris.append(item.target);
@@ -214,7 +214,7 @@ namespace Singularity {
             var a = new Hub.Account(id, name, Hub.AccountKind.MESSAGING);
             a.app_id = app;
             var themed = info != null ? info.get_icon() as ThemedIcon : null;
-            var theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
             if (themed != null && themed.names.length > 0 && theme.has_icon(themed.names[0])) a.icon_name = themed.names[0];
             else a.icon_name = "chat-message-new-symbolic";
             _accounts.add(a);

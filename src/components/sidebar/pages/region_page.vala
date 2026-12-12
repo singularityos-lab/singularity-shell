@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -58,7 +58,7 @@ namespace Singularity.SidebarPages {
             note_box.margin_end = 12;
             var icon = new Image.from_icon_name("dialog-information-symbolic");
             note_box.append(icon);
-            var lbl = new Label(_("Changes will take effect on next login."));
+            var lbl = new Label(_("Applies at next login."));
             lbl.wrap = true;
             lbl.xalign = 0;
             note_box.append(lbl);
@@ -79,7 +79,7 @@ namespace Singularity.SidebarPages {
         }
 
         private void setup_expander(SearchableExpanderRow row, bool is_language) {
-            row.search_entry.placeholder_text = _("Search locale...");
+            row.search_entry.placeholder_text = _("Search locale…");
             row.search_entry.search_changed.connect((entry) => {
                 populate_list(row.list_box, entry.text, is_language, row);
             });

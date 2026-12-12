@@ -1,6 +1,5 @@
-using Gtk;
+using Sit;
 using GLib;
-using Gdk;
 
 namespace Singularity {
 
@@ -107,20 +106,20 @@ namespace Singularity {
             return false;
         }
 
-        public Gdk.Monitor? get_active_monitor() {
+        public Sit.Monitor? get_active_monitor() {
             if (current_focused_window_handle != null) {
-                var monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(current_focused_window_handle);
+                var monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(current_focused_window_handle);
                 if (monitor != null) return monitor;
             }
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null || display.get_monitors().get_n_items() == 0) return null;
-            return display.get_monitors().get_item(0) as Gdk.Monitor;
+            return display.get_monitors().get_item(0) as Sit.Monitor;
         }
 
-        public List<Workspace> get_workspaces_for_monitor(Gdk.Monitor? monitor) {
+        public List<Workspace> get_workspaces_for_monitor(Sit.Monitor? monitor) {
             var list = new List<Workspace>();
             bool per_monitor = workspaces_per_monitor();
-            Gdk.Monitor? target = monitor;
+            Sit.Monitor? target = monitor;
             if (per_monitor && target == null) target = get_active_monitor();
             string? connector = target != null ? target.get_connector() : null;
             foreach (var ws in workspaces) {
@@ -131,7 +130,7 @@ namespace Singularity {
             return list;
         }
 
-        public Workspace? get_active_workspace_on(Gdk.Monitor? monitor) {
+        public Workspace? get_active_workspace_on(Sit.Monitor? monitor) {
             foreach (var ws in get_workspaces_for_monitor(monitor)) {
                 if (ws.active) return ws;
             }
@@ -180,7 +179,7 @@ namespace Singularity {
             if (!workspaces_per_monitor()) return;
             var win = get_window_by_handle(handle);
             if (win == null) return;
-            var monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(handle);
+            var monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(handle);
             if (monitor == null) return;
             var current = workspace_of(win);
             if (current != null && current.connector == monitor.get_connector()) return;
@@ -195,7 +194,7 @@ namespace Singularity {
             foreach (var win in pending) {
                 if (windows.find(win) == null) continue;
                 int index = win.get_data<int>("workspace-index");
-                var monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(win.handle);
+                var monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(win.handle);
                 var candidates = get_workspaces_for_monitor(monitor);
                 var target = candidates.nth_data(index) ?? get_active_workspace_on(monitor);
                 if (target != null) target.windows.append(win);
@@ -429,8 +428,8 @@ namespace Singularity {
         // Per-monitor variant: true only if a maximized window lives on the
         // given monitor. Used so each panel flattens independently - a
         // maximized window on monitor B shouldn't flatten the panel on A.
-        public bool has_maximized_window_on_monitor(Gdk.Monitor monitor) {
-            var display = Gdk.Display.get_default();
+        public bool has_maximized_window_on_monitor(Sit.Monitor monitor) {
+            var display = Sit.Display.get_default();
             // Single monitor: any maximized window is necessarily on it.
             if (display != null && display.get_monitors().get_n_items() <= 1)
                 return has_any_maximized_window();
@@ -439,8 +438,8 @@ namespace Singularity {
             // The "primary" monitor (first in the list) is where windows whose
             // output we cannot resolve are assumed to live - better to flatten
             // the primary than to flatten nothing.
-            Gdk.Monitor? primary = (display != null)
-                ? display.get_monitors().get_item(0) as Gdk.Monitor : null;
+            Sit.Monitor? primary = (display != null)
+                ? display.get_monitors().get_item(0) as Sit.Monitor : null;
             bool target_is_primary = (primary != null) && (
                 primary == monitor ||
                 (target_conn != null && primary.get_connector() == target_conn));
@@ -490,7 +489,7 @@ namespace Singularity {
             string? origin = entry.get_string("X-cpak-Origin");
             if (origin == null || origin == "") return null;
             string cpak = Environment.find_program_in_path("cpak")
-                ?? Path.build_filename(Environment.get_home_dir(), ".local", "bin", "cpak");
+                ?? GLib.Path.build_filename(Environment.get_home_dir(), ".local", "bin", "cpak");
             string[] argv = { cpak, "remove" };
             string? id = entry.get_string("X-cpak-ID");
             if (id != null) {
@@ -512,7 +511,7 @@ namespace Singularity {
             try {
                 var dir = File.new_for_path(desktop_dir);
                 if (!dir.query_exists()) dir.make_directory_with_parents();
-                var dest = dir.get_child(Path.get_basename(src));
+                var dest = dir.get_child(GLib.Path.get_basename(src));
                 File.new_for_path(src).copy(dest, FileCopyFlags.OVERWRITE);
                 string? dpath = dest.get_path();
                 if (dpath != null) FileUtils.chmod(dpath, 0755);
@@ -592,7 +591,7 @@ namespace Singularity {
 
         public void move_window_to_workspace_by_index(Window? win, int workspace_index) {
             if (win == null) return;
-            var monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(win.handle);
+            var monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(win.handle);
             var target_ws = get_workspaces_for_monitor(monitor).nth_data(workspace_index);
             if (target_ws != null) {
                 Singularity.wayland_move_to_workspace(win.handle, (uint32)workspace_index);
@@ -655,12 +654,12 @@ namespace Singularity {
             Singularity.wayland_set_geometry(win.handle, nx, ny, w, h);
         }
 
-        private Gdk.Monitor? monitor_for_connector(string? connector) {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? monitor_for_connector(string? connector) {
+            var display = Sit.Display.get_default();
             if (connector == null || display == null) return null;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor)monitors.get_item(i);
+                var monitor = (Sit.Monitor)monitors.get_item(i);
                 if (monitor.get_connector() == connector) return monitor;
             }
             return null;
@@ -793,7 +792,7 @@ namespace Singularity {
 
             var show_on_action = new SimpleAction("show-on-screen", null);
             show_on_action.activate.connect(() => {
-                new Singularity.Shell.ShowOnDialog(GLib.Application.get_default() as Gtk.Application).present();
+                new Singularity.Shell.ShowOnDialog(GLib.Application.get_default() as Sit.Application).present();
             });
             group.add_action(show_on_action);
 
@@ -1258,7 +1257,7 @@ namespace Singularity {
                     var act = new SimpleAction(gact_id, null);
                     act.activate.connect(() => {
                         if (!ParentalEnforcer.get_default().allows(dai)) return;
-                        dai.launch_action(captured_aid, Gdk.Display.get_default().get_app_launch_context());
+                        dai.launch_action(captured_aid, Sit.Display.get_default().get_app_launch_context());
                     });
                     group.add_action(act);
                 }
@@ -1528,7 +1527,7 @@ namespace Singularity {
             if (app_info != null) win.gicon = app_info.get_icon();
             windows.append(win);
             app_opened(handle, app_id);
-            var window_monitor = (Gdk.Monitor?)Singularity.wayland_get_window_monitor(handle);
+            var window_monitor = (Sit.Monitor?)Singularity.wayland_get_window_monitor(handle);
             Workspace? target_ws = get_active_workspace_on(window_monitor);
             if (workspaces.length() == 0) {
                 target_ws = new Workspace(null, "1");
@@ -1735,13 +1734,13 @@ namespace Singularity {
             string? data_home = Environment.get_variable("XDG_DATA_HOME");
             data_dirs += data_home != null && data_home != ""
                 ? data_home
-                : Path.build_filename(Environment.get_home_dir(), ".local", "share");
+                : GLib.Path.build_filename(Environment.get_home_dir(), ".local", "share");
             foreach (unowned string dir in Environment.get_system_data_dirs()) {
                 data_dirs += dir;
             }
 
             foreach (string data_dir in data_dirs) {
-                string applications_dir = Path.build_filename(data_dir, "applications");
+                string applications_dir = GLib.Path.build_filename(data_dir, "applications");
                 var dir_file = File.new_for_path(applications_dir);
                 try {
                     var enumerator = dir_file.enumerate_children(
@@ -1755,7 +1754,7 @@ namespace Singularity {
                         if (!name.has_suffix(".desktop")) continue;
                         if (installed_apps_map.contains(name)) continue;
 
-                        string path = Path.build_filename(applications_dir, name);
+                        string path = GLib.Path.build_filename(applications_dir, name);
                         var desktop_app = new DesktopAppInfo.from_filename(path);
                         if (desktop_app == null) continue;
                         string? id = desktop_app.get_id();
@@ -2282,7 +2281,7 @@ namespace Singularity {
         // Centralized app launch - injects MangoHud/GameMode env if enabled
         public static void launch_app(GLib.AppInfo app_info, GLib.List<GLib.File>? files = null, bool discrete_gpu = false) {
             if (!ParentalEnforcer.get_default().allows(app_info)) return;
-            var ctx = (GLib.AppLaunchContext) Gdk.Display.get_default().get_app_launch_context();
+            var ctx = (GLib.AppLaunchContext) Sit.Display.get_default().get_app_launch_context();
             if (discrete_gpu || GpuOffload.prefers(app_info)) GpuOffload.get_default().apply(ctx);
             var shell_settings = new GLib.Settings("dev.sinty.desktop");
             if (shell_settings.get_boolean("mangohud-auto")) {

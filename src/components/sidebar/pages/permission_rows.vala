@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -128,7 +128,7 @@ namespace Singularity.SidebarPages {
                 var remove = new Button.from_icon_name("user-trash-symbolic");
                 remove.has_frame = false;
                 remove.valign = Align.CENTER;
-                remove.tooltip_text = grant.has_switch ? _("Forget and ask again") : _("Remove");
+                remove.tooltip_text = grant.has_switch ? _("Forget") : _("Remove");
                 remove.clicked.connect(() => {
                     confirmation_requested(grant.has_switch ? _("Forget") : _("Remove"), _("Cancel"),
                         ConfirmationSuggestedAction.CANCEL);

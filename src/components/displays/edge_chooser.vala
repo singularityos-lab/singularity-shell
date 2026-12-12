@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
-    public class EdgeChooser : Gtk.Window {
+    public class EdgeChooser : Sit.Window {
         private const int SHADOW_SPACE = 32;
         private const int GAP = 12;
         private const uint LINGER_MS = 6000;
@@ -19,7 +19,7 @@ namespace Singularity.Shell {
         private bool inside = false;
         private bool closing = false;
 
-        public static void start(Gtk.Application app) {
+        public static void start(Sit.Application app) {
             var client = NearbyClient.get_default();
             client.edge_pushed.connect((output, side, position, length) => {
                 if (!(side in InputSides.ALL)) return;
@@ -34,7 +34,7 @@ namespace Singularity.Shell {
             });
         }
 
-        private EdgeChooser(Gtk.Application app, string output, string side, double position, double length,
+        private EdgeChooser(Sit.Application app, string output, string side, double position, double length,
                             Gee.List<NearbyDevice> candidates) {
             Object(application: app);
             client = NearbyClient.get_default();
@@ -42,18 +42,18 @@ namespace Singularity.Shell {
             this.side = side;
             this.length = (int) Math.round(length);
 
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-edge-chooser");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.ON_DEMAND);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-edge-chooser");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.ON_DEMAND);
             var monitor = monitor_named(output);
-            if (monitor != null) GtkLayerShell.set_monitor(this, monitor);
+            if (monitor != null) Sit.LayerShell.set_monitor(this, monitor);
             bool vertical = side == "left" || side == "right";
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, side == "left" || !vertical);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, side == "right");
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, side == "top" || vertical);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, side == "bottom");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, side == "left" || !vertical);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, side == "right");
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, side == "top" || vertical);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, side == "bottom");
 
             add_css_class("singularity");
             add_css_class("edge-chooser-window");
@@ -61,7 +61,7 @@ namespace Singularity.Shell {
             card = new Box(Orientation.VERTICAL, 4);
             card.add_css_class("edge-chooser");
             card.width_request = 260;
-            Singularity.Style.BackgroundEffect.track(this, () => { return new Gtk.Widget[] { card }; });
+            Singularity.Style.BackgroundEffect.track(this, () => { return new Sit.Widget[] { card }; });
 
             var title = new Label(candidates.size == 1 ? _("Put a Sinty Here?") : _("Which Sinty Is Here?"));
             title.add_css_class("heading");
@@ -69,7 +69,7 @@ namespace Singularity.Shell {
             title.margin_start = 8;
             title.margin_top = 4;
             card.append(title);
-            var hint = new Label(_("Its pointer and keyboard will come from this computer when you cross this edge."));
+            var hint = new Label(_("Crossing this edge moves the pointer and keyboard to it."));
             hint.add_css_class("dim-label");
             hint.add_css_class("caption");
             hint.wrap = true;
@@ -91,11 +91,11 @@ namespace Singularity.Shell {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 dismiss();
                 return true;
             });
-            ((Gtk.Widget) this).add_controller(keys);
+            ((Sit.Widget) this).add_controller(keys);
             var motion = new EventControllerMotion();
             motion.enter.connect(() => {
                 inside = true;
@@ -147,11 +147,11 @@ namespace Singularity.Shell {
         private void place(double position) {
             int along = (int) Math.round(position) - SHADOW_SPACE - 40;
             if (side == "left" || side == "right") {
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.TOP, int.max(0, along));
-                GtkLayerShell.set_margin(this, side == "left" ? GtkLayerShell.Edge.LEFT : GtkLayerShell.Edge.RIGHT, GAP);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.TOP, int.max(0, along));
+                Sit.LayerShell.set_margin(this, side == "left" ? Sit.LayerShell.Edge.LEFT : Sit.LayerShell.Edge.RIGHT, GAP);
             } else {
-                GtkLayerShell.set_margin(this, GtkLayerShell.Edge.LEFT, int.max(0, along - 90));
-                GtkLayerShell.set_margin(this, side == "top" ? GtkLayerShell.Edge.TOP : GtkLayerShell.Edge.BOTTOM, GAP);
+                Sit.LayerShell.set_margin(this, Sit.LayerShell.Edge.LEFT, int.max(0, along - 90));
+                Sit.LayerShell.set_margin(this, side == "top" ? Sit.LayerShell.Edge.TOP : Sit.LayerShell.Edge.BOTTOM, GAP);
             }
         }
 
@@ -186,12 +186,12 @@ namespace Singularity.Shell {
             });
         }
 
-        private static Gdk.Monitor? monitor_named(string name) {
-            var display = Gdk.Display.get_default();
+        private static Sit.Monitor? monitor_named(string name) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var list = display.get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 if (m.connector == name) return m;
             }
             return null;

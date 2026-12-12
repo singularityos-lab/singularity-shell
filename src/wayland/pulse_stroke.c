@@ -1,11 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "singularity-pulse-unstable-v1-client-protocol.h"
@@ -119,13 +119,13 @@ singularity_pulse_stroke_init(SingularityPulseBeginCallback begin,
 	if (pulse.registry) {
 		return pulse.manager != NULL;
 	}
-#ifdef GDK_WINDOWING_WAYLAND
-	GdkDisplay *gdk_display = gdk_display_get_default();
-	if (!gdk_display || !GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+#ifdef SIT_WINDOWING_WAYLAND
+	SitDisplay *sit_display = sit_display_get_default();
+	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
 		return 0;
 	}
-	pulse.display = gdk_wayland_display_get_wl_display(
-		GDK_WAYLAND_DISPLAY(gdk_display));
+	pulse.display = sit_wayland_display_get_wl_display(
+		SIT_WAYLAND_DISPLAY(sit_display));
 	pulse.registry = wl_display_get_registry(pulse.display);
 	wl_registry_add_listener(pulse.registry, &registry_listener, NULL);
 	wl_display_roundtrip(pulse.display);

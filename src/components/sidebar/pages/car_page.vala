@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -28,24 +28,24 @@ namespace Singularity.SidebarPages {
             banner.visible = false;
             add_widget(banner);
 
-            pairing_group = new PreferencesGroup(_("Pairing Request"), _("Check that the radio shows the same code, then confirm on both."));
+            pairing_group = new PreferencesGroup(_("Pairing Request"), _("Confirm on both only if the radio shows the same code."));
             add_group(pairing_group);
 
-            radios_group = new PreferencesGroup(_("Paired Radios"), _("Radios that project this phone without asking again."));
+            radios_group = new PreferencesGroup(_("Paired Radios"), _("These connect without asking."));
             add_group(radios_group);
 
             trust_group = new PreferencesGroup(_("Trust"));
             add_group(trust_group);
-            official_row = new SwitchRow(_("Sinty Certified Radios Only"), _("Refuse radios whose certificate was not issued by Sinty"));
+            official_row = new SwitchRow(_("Sinty Certified Radios Only"), _("Refuse radios without a Sinty certificate"));
             official_row.notify["active"].connect(() => {
                 if (!loading) set_mode.begin(official_row.active ? "official" : "open");
             });
             trust_group.add_row(official_row);
 
-            identity_group = new PreferencesGroup(_("Certificate"), _("What this phone presents to a radio. Importing your own certificate is at your own responsibility: Sinty does not provide one and cannot check where it comes from."));
+            identity_group = new PreferencesGroup(_("Certificate"), _("Presented to radios. Sinty cannot verify imported certificates."));
             add_group(identity_group);
 
-            access_group = new PreferencesGroup(_("Bluetooth Cars"), _("Cars that asked for your contacts, call history or messages."));
+            access_group = new PreferencesGroup(_("Bluetooth Cars"), "");
             add_group(access_group);
 
             changed_id = link.changed.connect(() => refresh.begin());
@@ -128,7 +128,7 @@ namespace Singularity.SidebarPages {
                 radios_group.add_row(row);
             }
             if (radios.length == 0) {
-                var none = new ActionRow(_("No Radio Is Paired"), _("Connect the phone to a radio with Sinty Car to pair it"));
+                var none = new ActionRow(_("No Radio Is Paired"), _("Connect to a Sinty Car radio to pair"));
                 none.activatable = false;
                 radios_group.add_row(none);
             }
@@ -146,7 +146,7 @@ namespace Singularity.SidebarPages {
                 current.add_suffix(remove);
             }
             identity_group.add_row(current);
-            var import = new ActionRow(_("Import A Certificate"), _("Choose the certificate, then its private key"), "document-open-symbolic");
+            var import = new ActionRow(_("Import a Certificate"), _("Choose the certificate, then its private key"), "document-open-symbolic");
             import.activatable = true;
             import.activated.connect(() => choose_certificate());
             identity_group.add_row(import);
@@ -163,12 +163,12 @@ namespace Singularity.SidebarPages {
             foreach (var c in cars) {
                 string address = c.address;
                 string name = c.name != "" ? c.name : c.address;
-                var contacts = new SwitchRow(_("%s: Contacts And Calls").printf(name), c.contacts == "ask" ? _("Asked, not answered yet") : null, c.contacts == "allow");
+                var contacts = new SwitchRow(_("%s: Contacts And Calls").printf(name), c.contacts == "ask" ? _("Not answered") : null, c.contacts == "allow");
                 contacts.notify["active"].connect(() => {
                     if (!loading) set_access.begin(address, "contacts", contacts.active);
                 });
                 access_group.add_row(contacts);
-                var messages = new SwitchRow(_("%s: Messages").printf(name), c.messages == "ask" ? _("Asked, not answered yet") : null, c.messages == "allow");
+                var messages = new SwitchRow(_("%s: Messages").printf(name), c.messages == "ask" ? _("Not answered") : null, c.messages == "allow");
                 messages.notify["active"].connect(() => {
                     if (!loading) set_access.begin(address, "messages", messages.active);
                 });
@@ -223,7 +223,7 @@ namespace Singularity.SidebarPages {
         private void choose_certificate() {
             var dialog = new FileDialog();
             dialog.title = picked_certificate == "" ? _("Certificate") : _("Private Key");
-            dialog.open.begin(get_root() as Gtk.Window, null, (o, r) => {
+            dialog.open.begin(get_root() as Sit.Window, null, (o, r) => {
                 try {
                     var file = dialog.open.end(r);
                     if (file == null || file.get_path() == null) return;

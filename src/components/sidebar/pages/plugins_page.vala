@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Peas;
 
@@ -75,7 +75,7 @@ namespace Singularity {
             state.label = placed > 0 ? _("Active") : _("Not Added");
             row.subtitle = placed > 0
                 ? ngettext ("Added to the launcher", "Added to the launcher %d times", placed).printf (placed)
-                : _("Add it from the launcher to use it");
+                : _("Add it from the launcher");
         }
 
         public static void fill_widgets (PreferencesGroup group, string app_id) {
@@ -162,7 +162,7 @@ namespace Singularity {
                 { "search", _("Search"), _("Extra results in the launcher"), "system-search-symbolic" },
                 { "files", _("Files and Previews"), _("Icons and previews for file types"), "folder-symbolic" },
                 { "lock", _("Screensaver and Lock"), _("Idle, screensaver, lock and display power-off"), "preferences-desktop-screensaver-symbolic" },
-                { "tools", _("Tools"), _("Small utilities and helpers"), "applications-utilities-symbolic" },
+                { "tools", _("Tools"), "", "applications-utilities-symbolic" },
                 { "other", _("Other"), _("Plugins without a category"), "application-x-addon-symbolic" }
             };
         }
@@ -191,11 +191,11 @@ namespace Singularity {
             subpages = new Singularity.SidebarPages.SettingsSubpages (view, this, "plugins");
 
             var search = new Singularity.Widgets.SearchEntry ();
-            search.placeholder_text = _("Search plugins...");
+            search.placeholder_text = _("Search plugins…");
             search.search_changed.connect (on_search_changed);
             add_widget (search);
 
-            desktop_group = new PreferencesGroup (_("Desktop"), _("Plugins that add features to the panel, dock and launcher"));
+            desktop_group = new PreferencesGroup (_("Desktop"), "");
             add_group (desktop_group);
             foreach (var c in categories ()) {
                 var page = subpages.create (c.title);
@@ -319,7 +319,7 @@ namespace Singularity {
                     var page = subpages.create (AppPluginRows.app_name (host));
                     var group = new PreferencesGroup (_("Plugins"));
                     page.add_group (group);
-                    var widgets = new PreferencesGroup (_("Widgets"), _("Widgets become active when you add them to the launcher"));
+                    var widgets = new PreferencesGroup (_("Widgets"), _("Widgets run once added to the launcher"));
                     page.add_group (widgets);
                     app_pages[host] = page;
                     app_groups[host] = group;

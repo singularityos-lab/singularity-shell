@@ -176,13 +176,13 @@ namespace Singularity {
         private static string describe(Error e) {
             string? remote = DBusError.get_remote_error(e);
             if (remote != null && remote.has_suffix("PermissionDenied")) {
-                return _("Authentication is required to add a fingerprint");
+                return _("Adding a fingerprint requires authentication");
             }
             if (remote != null && remote.has_suffix("NoSuchDevice")) {
                 return _("The fingerprint reader was disconnected");
             }
             if (remote != null && remote.has_suffix("AlreadyInUse")) {
-                return _("The fingerprint reader is in use by another application");
+                return _("Another app is using the fingerprint reader");
             }
             DBusError.strip_remote_error(e);
             return e.message;
@@ -213,16 +213,16 @@ namespace Singularity {
                     stage_passed(stage, stages);
                     break;
                 case "enroll-retry-scan":
-                    retry(_("The scan was not clear. Touch the sensor again."));
+                    retry(_("Unclear scan. Touch again."));
                     break;
                 case "enroll-swipe-too-short":
-                    retry(_("The swipe was too short. Swipe your finger again."));
+                    retry(_("Swipe too short. Swipe again."));
                     break;
                 case "enroll-finger-not-centered":
-                    retry(_("Your finger was not centered. Touch the sensor again."));
+                    retry(_("Finger off center. Touch again."));
                     break;
                 case "enroll-remove-and-retry":
-                    retry(_("Lift your finger, then touch the sensor again."));
+                    retry(_("Lift and touch again."));
                     break;
                 case "enroll-completed":
                     finish(true, _("Fingerprint added"));
@@ -237,7 +237,7 @@ namespace Singularity {
                     finish(false, _("The fingerprint reader was disconnected"));
                     break;
                 default:
-                    if (done) finish(false, _("The fingerprint could not be added"));
+                    if (done) finish(false, _("Couldn't add the fingerprint"));
                     break;
             }
         }

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -10,7 +10,7 @@ namespace Singularity {
      * the widget count of the currently active GTK window.
      * The window is fully click-through (empty input region).
      */
-    public class DebugHudWindow : Gtk.Window {
+    public class DebugHudWindow : Sit.Window {
 
         private Label _app_lbl;
         private Label _wins_lbl;
@@ -21,20 +21,20 @@ namespace Singularity {
         private uint  _timer_id = 0;
 
         /* Kept so refresh() can iterate application windows. */
-        private unowned Gtk.Application _app;
+        private unowned Sit.Application _app;
 
-        public DebugHudWindow (Gtk.Application app) {
+        public DebugHudWindow (Sit.Application app) {
             Object (application: app);
             _app = app;
 
-            GtkLayerShell.init_for_window (this);
-            GtkLayerShell.set_layer (this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.TOP,    true);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.RIGHT,  true);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.BOTTOM, false);
-            GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.LEFT,   false);
-            GtkLayerShell.set_margin (this, GtkLayerShell.Edge.TOP,   52);
-            GtkLayerShell.set_margin (this, GtkLayerShell.Edge.RIGHT, 12);
+            Sit.LayerShell.init_for_window (this);
+            Sit.LayerShell.set_layer (this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.TOP,    true);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.RIGHT,  true);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.BOTTOM, false);
+            Sit.LayerShell.set_anchor (this, Sit.LayerShell.Edge.LEFT,   false);
+            Sit.LayerShell.set_margin (this, Sit.LayerShell.Edge.TOP,   52);
+            Sit.LayerShell.set_margin (this, Sit.LayerShell.Edge.RIGHT, 12);
 
             add_css_class ("debug-hud");
 
@@ -85,7 +85,7 @@ namespace Singularity {
         }
 
         /* Recursively count every GTK widget in a subtree. */
-        private int count_widgets (Gtk.Widget root) {
+        private int count_widgets (Sit.Widget root) {
             int n = 1;
             var child = root.get_first_child ();
             while (child != null) {

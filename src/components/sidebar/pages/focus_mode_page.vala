@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -23,7 +23,7 @@ namespace Singularity.SidebarPages {
             var focus = FocusManager.get_default();
 
             var status = new PreferencesGroup(_("Status"));
-            on_row = new SwitchRow(_("Turn On Now"), _("Stays on until you turn it off"));
+            on_row = new SwitchRow(_("Turn On Now"), "");
             on_row.switch_btn.notify["active"].connect(() => {
                 if (_syncing) return;
                 if (on_row.switch_btn.active) focus.activate(mode.id);
@@ -44,15 +44,15 @@ namespace Singularity.SidebarPages {
             add_group(status);
 
             people_group = new PreferencesGroup(_("Allowed People"),
-                _("Notifications that name these contacts still come through."));
+                _("Notifications from these contacts come through."));
             add_group(people_group);
             apps_group = new PreferencesGroup(_("Allowed Apps"),
-                _("These apps can always notify you in this mode."));
+                _("These apps notify you in this mode."));
             add_group(apps_group);
 
             var exceptions = new PreferencesGroup(_("Exceptions"));
             var ts = new SwitchRow(_("Time-Sensitive Notifications"),
-                _("Apps set to time-sensitive in Notifications come through"));
+                _("From apps set to time-sensitive in Notifications"));
             ts.switch_btn.active = mode.allow_time_sensitive;
             ts.switch_btn.notify["active"].connect(() => {
                 mode.allow_time_sensitive = ts.switch_btn.active;
@@ -62,12 +62,12 @@ namespace Singularity.SidebarPages {
             add_group(exceptions);
 
             schedule_group = new PreferencesGroup(_("Schedules"),
-                _("The mode turns on and off by itself at these times."));
+                "");
             add_group(schedule_group);
 
             var triggers = new PreferencesGroup(_("Turn On Automatically"));
             var presenting = new SwitchRow(_("While Presenting or Sharing the Screen"),
-                _("When an app shares your screen or starts a presentation"));
+                "");
             presenting.switch_btn.active = mode.while_presenting;
             presenting.switch_btn.notify["active"].connect(() => {
                 mode.while_presenting = presenting.switch_btn.active;
@@ -75,7 +75,7 @@ namespace Singularity.SidebarPages {
             });
             triggers.add_row(presenting);
             var fullscreen = new SwitchRow(_("While a Full-Screen App or Game Runs"),
-                _("Videos, games and other apps that fill the screen"));
+                "");
             fullscreen.switch_btn.active = mode.while_fullscreen;
             fullscreen.switch_btn.notify["active"].connect(() => {
                 mode.while_fullscreen = fullscreen.switch_btn.active;
@@ -86,7 +86,7 @@ namespace Singularity.SidebarPages {
 
             if (!mode.builtin) {
                 var danger = new PreferencesGroup(_("Remove"));
-                var remove = new ConfirmRow(_("Remove Focus Mode"), _("Its people, apps and schedules are removed too"),
+                var remove = new ConfirmRow(_("Remove Focus Mode"), _("Also removes its people, apps and schedules"),
                     "user-trash-symbolic");
                 remove.confirm_label = _("Remove");
                 remove.confirmed.connect(() => {
@@ -118,7 +118,7 @@ namespace Singularity.SidebarPages {
             var state = FocusManager.get_default().state;
             on_row.subtitle = is_on() && state.reason != FocusReason.MANUAL
                 ? FocusManager.reason_label(state.reason)
-                : _("Stays on until you turn it off");
+                : "";
             _syncing = false;
         }
 
@@ -153,7 +153,7 @@ namespace Singularity.SidebarPages {
                 row.add_suffix(rm);
                 people_group.add_row(row);
             }
-            var add_person = add_row(_("Add People…"), _("Pick from your contacts"));
+            var add_person = add_row(_("Add People…"), "");
             add_person.activated.connect(() => view.open_subpage(new FocusPeoplePage(view, mode), "focus-people"));
             people_group.add_row(add_person);
 
@@ -177,7 +177,7 @@ namespace Singularity.SidebarPages {
                 row.add_suffix(rm);
                 apps_group.add_row(row);
             }
-            var add_app = add_row(_("Add Apps…"), _("Pick apps that may notify you"));
+            var add_app = add_row(_("Add Apps…"), "");
             add_app.activated.connect(() => view.open_subpage(new FocusAppsPage(view, mode), "focus-apps"));
             apps_group.add_row(add_app);
 
@@ -199,7 +199,7 @@ namespace Singularity.SidebarPages {
                 row.activated.connect(() => view.open_subpage(new FocusSchedulePage(view, mode, s), "focus-schedule"));
                 schedule_group.add_row(row);
             }
-            var add_schedule = add_row(_("Add Schedule…"), _("Pick days and hours"));
+            var add_schedule = add_row(_("Add Schedule…"), "");
             add_schedule.activated.connect(() => {
                 var s = new FocusSchedule(FocusSchedule.WEEKDAYS, 9 * 60, 17 * 60);
                 view.open_subpage(new FocusSchedulePage(view, mode, s, true), "focus-schedule");
@@ -235,7 +235,7 @@ namespace Singularity.SidebarPages {
             var working = new FocusSchedule(schedule.days, schedule.start_minute, schedule.end_minute, schedule.enabled);
 
             var time = new PreferencesGroup(_("Hours"),
-                _("When the end comes before the start, the schedule runs past midnight."));
+                _("An end before the start runs past midnight."));
             var start_row = new ActionRow(_("Starts"), "");
             start_row.activatable = false;
             var start = new TimePicker(FocusSchedule.format_minute(working.start_minute));
@@ -335,7 +335,7 @@ namespace Singularity.SidebarPages {
             search.search_changed.connect(fill);
             add_widget(search);
 
-            list = new PreferencesGroup(_("Contacts"), _("From Contacts and your online accounts."));
+            list = new PreferencesGroup(_("Contacts"), "");
             add_group(list);
             FocusContacts.load.begin((obj, res) => {
                 people = FocusContacts.load.end(res);
@@ -387,8 +387,8 @@ namespace Singularity.SidebarPages {
             }
             if (shown == 0) {
                 list.add_row(new ActionRow(people.size == 0 ? _("No Contacts") : _("No Matches"),
-                    people.size == 0 ? _("Add people in the Contacts app or connect an account with contacts.")
-                                     : _("Try another name or address."),
+                    people.size == 0 ? _("Add people in Contacts or connect an account with contacts.")
+                                     : "",
                     "avatar-default-symbolic"));
             }
         }

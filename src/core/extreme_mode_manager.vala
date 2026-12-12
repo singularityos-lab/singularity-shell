@@ -46,8 +46,8 @@ public class ExtremeModeManager : Object {
         _settings.set_boolean ("extreme-mode-saved-dark-mode", cur_dark);
 
         // Save animations
-        var gtk_s = Gtk.Settings.get_default ();
-        _settings.set_boolean ("extreme-mode-saved-animations", gtk_s.gtk_enable_animations);
+        var gtk_s = Sit.Settings.get_default ();
+        _settings.set_boolean ("extreme-mode-saved-animations", gtk_s.sit_enable_animations);
 
         // Apply: force dark mode
         _settings.set_boolean ("dark-mode", true);
@@ -56,7 +56,7 @@ public class ExtremeModeManager : Object {
         bri.set_level (10.0);
 
         // Apply: disable animations
-        gtk_s.gtk_enable_animations = false;
+        gtk_s.sit_enable_animations = false;
     }
 
     private void _disable () {
@@ -71,6 +71,6 @@ public class ExtremeModeManager : Object {
 
         // Restore animations
         bool saved_anim = _settings.get_boolean ("extreme-mode-saved-animations");
-        Gtk.Settings.get_default ().gtk_enable_animations = saved_anim;
+        Sit.Settings.get_default ().sit_enable_animations = saved_anim;
     }
 }

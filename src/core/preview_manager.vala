@@ -1,14 +1,14 @@
 using GLib;
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
     [DBus (name = "dev.sinty.shell.Preview")]
     public class PreviewManager : Object {
         private PreviewDialog? dialog = null;
-        private Gtk.Application app;
+        private Sit.Application app;
 
-        public PreviewManager(Gtk.Application app) {
+        public PreviewManager(Sit.Application app) {
             this.app = app;
             try {
                 var connection = Bus.get_sync(BusType.SESSION);

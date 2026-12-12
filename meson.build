@@ -24,14 +24,12 @@ if get_option('buildtype').startswith('release')
 endif
 
 core_deps = [
-  dependency('gtk4', version: '>= 4.10'),
+  dependency('sit-1', version: '>= 4.10'),
   dependency('gio-2.0'),
   dependency('gio-unix-2.0'),
-  dependency('vte-2.91-gtk4'),
 ]
 
 shell_deps = [
-  dependency('gtk4-layer-shell-0'),
   dependency('poppler-glib'),
   dependency('gtksourceview-5'),
   dependency('wayland-client'),
@@ -933,7 +931,7 @@ test('input-engine', input_engine_test)
 
 ime_grab_test = executable('ime-grab-test',
   sources: ['tests/ime_grab_test.c', im_proto_c, im_proto_h, vk_proto_c, vk_proto_h],
-  dependencies: [dependency('gtk4'), dependency('wayland-client'), cc.find_library('xkbcommon')],
+  dependencies: [dependency('sit-1'), dependency('wayland-client'), cc.find_library('xkbcommon')],
   install: false)
 test('ime-grab', ime_grab_test)
 
@@ -1348,7 +1346,7 @@ test('stage-model', stage_model_test)
 
 shortcut_cheatsheet_test = executable('shortcut-cheatsheet-test',
   sources: ['src/core/shortcut_cheatsheet_model.vala', 'src/core/app_accels_reader.vala', 'tests/shortcut_cheatsheet_test.vala'],
-  dependencies: [dependency('gtk4')],
+  dependencies: [dependency('sit-1')],
 )
 test('shortcut-cheatsheet', shortcut_cheatsheet_test)
 
@@ -1407,7 +1405,7 @@ test('crash-report', crash_report_test)
 system_components_test = executable('system-components-test',
   sources: ['src/core/system_components.vala', 'src/wayland/wayland_integration.vapi', 'tests/system_components_test.vala', 'tests/wayland_globals_stub.c'],
   include_directories: include_directories('src/wayland'),
-  dependencies: [dependency('gtk4'), dependency('gmodule-2.0'), json_dep],
+  dependencies: [dependency('sit-1'), dependency('gmodule-2.0'), json_dep],
 )
 test('system-components', system_components_test)
 

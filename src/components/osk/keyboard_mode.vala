@@ -1,6 +1,6 @@
 namespace Singularity {
 
-    public class KeyboardMode : Gtk.Application {
+    public class KeyboardMode : Sit.Application {
         private OnScreenKeyboard? keyboard = null;
 
         public KeyboardMode() {
@@ -22,7 +22,7 @@ namespace Singularity {
         }
 
         public static int launch(string[] args) {
-            Environment.set_variable("GDK_BACKEND", "wayland", true);
+            Environment.set_variable("SIT_BACKEND", "wayland", true);
             InputMethodService.standalone = true;
             string[] rest = { args[0] };
             return new KeyboardMode().run(rest);

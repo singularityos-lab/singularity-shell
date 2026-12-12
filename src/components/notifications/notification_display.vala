@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class NotificationDisplay : Gtk.Window {
+    public class NotificationDisplay : Sit.Window {
         private Box main_box;
         private HashTable<uint, NotificationBubble> bubbles;
         private HashTable<uint, SwipeDismiss> swipes;
@@ -11,25 +11,25 @@ namespace Singularity {
         private bool height_pinned = false;
         private const double ENTER_OFFSET = 24.0;
 
-        public NotificationDisplay(Gtk.Application app) {
+        public NotificationDisplay(Sit.Application app) {
             Object(application: app);
             bubbles = new HashTable<uint, NotificationBubble>(null, null);
             swipes = new HashTable<uint, SwipeDismiss>(null, null);
             init_for_window(this);
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, false);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, false);
-            set_margin(this, GtkLayerShell.Edge.TOP, 12);
-            set_margin(this, GtkLayerShell.Edge.RIGHT, 12);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, false);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, false);
+            set_margin(this, Sit.LayerShell.Edge.TOP, 12);
+            set_margin(this, Sit.LayerShell.Edge.RIGHT, 12);
             add_css_class("singularity");
         add_css_class("singularity-shell");
         add_css_class("notification-display");
             main_box = new Box(Orientation.VERTICAL, 8);
             set_child(main_box);
             Singularity.Style.BackgroundEffect.track(this, () => {
-                Gtk.Widget[] shapes = {};
+                Sit.Widget[] shapes = {};
                 foreach (var bubble in bubbles.get_values()) shapes += bubble;
                 return shapes;
             });
@@ -96,7 +96,7 @@ namespace Singularity {
             foreach (var b in bubbles.get_values()) {
                 if (b.replying) return;
             }
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
         }
 
         private void remove_bubble(uint id, uint reason, bool notify_daemon) {
@@ -114,7 +114,7 @@ namespace Singularity {
                 if (notify_daemon)
                     SystemMonitor.get_default().notifications.report_closed(id, reason);
                 if (bubbles.size() == 0) {
-                    GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+                    Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
                     height_pinned = false;
                     main_box.height_request = -1;
                     close_layer_window(this);
@@ -323,13 +323,13 @@ namespace Singularity {
             reply_revealer.reveal_child = true;
             var esc = new EventControllerKey();
             esc.key_pressed.connect((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 closed();
                 return true;
             });
             reply_entry.add_controller(esc);
-            var win = get_root() as Gtk.Window;
-            if (win != null) GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            var win = get_root() as Sit.Window;
+            if (win != null) Sit.LayerShell.set_keyboard_mode(win, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
             reply_entry.grab_focus();
         }
 

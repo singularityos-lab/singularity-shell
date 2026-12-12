@@ -402,7 +402,7 @@ namespace Singularity {
         public static string[] decode_frames(string source, int count, string dir, FrameDecoder? decoder) throws Error {
             if (decoder != null) return decoder(source, count, dir);
             if (!heic_available())
-                throw new IOError.NOT_SUPPORTED(_("No HEIC decoder is available on this system"));
+                throw new IOError.NOT_SUPPORTED(_("No HEIC decoder on this system"));
             return heic_decode_frames(source, count, dir);
         }
 

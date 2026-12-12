@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Calendar;
 using Singularity.Accounts;
@@ -32,12 +32,12 @@ namespace Singularity.SidebarPages {
             add_widget(unavailable);
 
             accounts_group = new PreferencesGroup(_("Accounts"),
-                _("Mail, calendars, contacts, tasks and files from these accounts appear in your apps."));
+                "");
             add_group(accounts_group);
 
             var add_group_widget = new PreferencesGroup(_("Add Account"),
                 _("Nextcloud, Google, Microsoft, Exchange, mail servers and more."));
-            var add_row = new ActionRow(_("Add an Account…"), _("Choose a provider and sign in"), "list-add-symbolic");
+            var add_row = new ActionRow(_("Add an Account…"), "", "list-add-symbolic");
             add_row.activatable = true;
             var chevron = new Image.from_icon_name("go-next-symbolic");
             chevron.pixel_size = 12;
@@ -49,10 +49,10 @@ namespace Singularity.SidebarPages {
             add_group(add_group_widget);
 
             calendars_group = new PreferencesGroup(_("Calendars"),
-                _("Choose which calendars appear in the panel. Online calendars come from the accounts above."));
+                _("Calendars shown in the panel."));
             add_group(calendars_group);
-            var local_group = new PreferencesGroup(_("Calendar Files"), _("Import events from an .ics file into a new calendar on this computer."));
-            var import_row = new ActionRow(_("Add Calendar from File…"), _("Events are kept on this computer"), "x-office-calendar-symbolic");
+            var local_group = new PreferencesGroup(_("Calendar Files"), _("Imports an .ics file as a local calendar."));
+            var import_row = new ActionRow(_("Add Calendar from File…"), _("Local calendar"), "x-office-calendar-symbolic");
             var import_btn = new Button.with_label(_("Add"));
             import_btn.add_css_class("flat");
             import_btn.valign = Align.CENTER;
@@ -124,7 +124,7 @@ namespace Singularity.SidebarPages {
             rows.clear();
             var list = manager.get_accounts();
             if (list.size == 0) {
-                var empty = new ActionRow(_("No Accounts Yet"), _("Add an account to see its mail, calendars, contacts and files in your apps."), "singularity-account-generic-symbolic");
+                var empty = new ActionRow(_("No Accounts Yet"), "", "singularity-account-generic-symbolic");
                 accounts_group.add_row(empty);
                 return;
             }

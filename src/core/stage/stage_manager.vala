@@ -12,14 +12,14 @@ namespace Singularity {
         public int64 last_switch_us { get; private set; default = 0; }
 
         private GLib.Settings _settings;
-        private Gtk.Application? _app = null;
+        private Sit.Application? _app = null;
         private Gee.HashMap<string, StageModel> _models = new Gee.HashMap<string, StageModel>();
         private Gee.HashMap<string, StageStrip> _strips = new Gee.HashMap<string, StageStrip>();
         private Gee.ArrayList<string> _monitor_order = new Gee.ArrayList<string>();
         private Gee.HashMap<string, string> _monitor_of = new Gee.HashMap<string, string>();
         private Gee.HashMap<string, AppSystem.Window> _windows = new Gee.HashMap<string, AppSystem.Window>();
         private Gee.HashMap<string, bool> _expected = new Gee.HashMap<string, bool>();
-        private Gee.HashMap<string, Gdk.Texture> _thumbs = new Gee.HashMap<string, Gdk.Texture>();
+        private Gee.HashMap<string, Sit.Texture> _thumbs = new Gee.HashMap<string, Sit.Texture>();
         private Gee.HashMap<string, uint> _tags = new Gee.HashMap<string, uint>();
         private Gee.HashMap<string, uint> _saved_active = new Gee.HashMap<string, uint>();
         private Gee.HashMap<string, Gee.ArrayList<uint>> _saved_order = new Gee.HashMap<string, Gee.ArrayList<uint>>();
@@ -46,7 +46,7 @@ namespace Singularity {
             return "%lx".printf((ulong) handle);
         }
 
-        public void start(Gtk.Application app) {
+        public void start(Sit.Application app) {
             _app = app;
             var apps = AppSystem.get_default();
             apps.app_opened.connect(on_window_opened);
@@ -62,7 +62,7 @@ namespace Singularity {
                 if (!enabled) return;
                 foreach (var connector in _strips.keys) rebuild_strip(connector, false);
             });
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
                 display.get_monitors().items_changed.connect(() => {
                     if (!enabled || _monitors_id != 0) return;
@@ -124,28 +124,28 @@ namespace Singularity {
             else disable();
         }
 
-        private static string monitor_connector(Gdk.Monitor monitor, uint index) {
+        private static string monitor_connector(Sit.Monitor monitor, uint index) {
             string? connector = monitor.get_connector();
             return connector != null && connector != "" ? connector : "monitor-%u".printf(index);
         }
 
         private Gee.List<string> current_connectors() {
             var list = new Gee.ArrayList<string>();
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return list;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                list.add(monitor_connector((Gdk.Monitor) monitors.get_item(i), i));
+                list.add(monitor_connector((Sit.Monitor) monitors.get_item(i), i));
             }
             return list;
         }
 
-        public Gdk.Monitor? monitor_for_connector(string connector) {
-            var display = Gdk.Display.get_default();
+        public Sit.Monitor? monitor_for_connector(string connector) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = (Gdk.Monitor) monitors.get_item(i);
+                var monitor = (Sit.Monitor) monitors.get_item(i);
                 if (monitor_connector(monitor, i) == connector) return monitor;
             }
             return null;
@@ -160,11 +160,11 @@ namespace Singularity {
         private string connector_for(AppSystem.Window win) {
             var monitor = Singularity.wayland_get_window_monitor(win.handle);
             if (monitor != null) {
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (display != null) {
                     var monitors = display.get_monitors();
                     for (uint i = 0; i < monitors.get_n_items(); i++) {
-                        var m = (Gdk.Monitor) monitors.get_item(i);
+                        var m = (Sit.Monitor) monitors.get_item(i);
                         if (m == monitor || (m.get_connector() != null && m.get_connector() == monitor.get_connector())) {
                             string c = monitor_connector(m, i);
                             if (_models.has_key(c)) return c;
@@ -195,7 +195,7 @@ namespace Singularity {
             sets_changed(connector);
         }
 
-        private Gdk.Rectangle? slot_rect(string connector, int slot) {
+        private Sit.Rectangle? slot_rect(string connector, int slot) {
             if (slot < 0 || !_strips.has_key(connector)) return null;
             return _strips[connector].slot_rect(slot);
         }
@@ -350,7 +350,7 @@ namespace Singularity {
             return _windows.has_key(key) ? _windows[key] : null;
         }
 
-        public Gdk.Texture? thumbnail_for(string key) {
+        public Sit.Texture? thumbnail_for(string key) {
             return _thumbs.has_key(key) ? _thumbs[key] : null;
         }
 
@@ -489,11 +489,11 @@ namespace Singularity {
             int64 t0 = GLib.get_monotonic_time();
             _switching = true;
             int from_slot = model.inactive_index(id);
-            Gdk.Rectangle? from_rect = slot_rect(connector, from_slot);
+            Sit.Rectangle? from_rect = slot_rect(connector, from_slot);
             var previous = model.active;
             if (previous != null) capture_now(previous.windows);
             var plan = model.activate(id);
-            Gdk.Rectangle? to_rect = slot_rect(connector, 0);
+            Sit.Rectangle? to_rect = slot_rect(connector, 0);
             foreach (var key in plan.hide) set_hidden(key, true, to_rect);
             foreach (var key in order_for_restore(plan.show)) set_hidden(key, false, from_rect);
             rebuild_strip(connector, false, previous != null && previous.windows.size > 0);
@@ -516,12 +516,12 @@ namespace Singularity {
             var model = _models[home];
             var source = model.set_for(key);
             int from_slot = source != null ? model.inactive_index(source.id) : -1;
-            Gdk.Rectangle? from_rect = slot_rect(home, from_slot);
+            Sit.Rectangle? from_rect = slot_rect(home, from_slot);
             if (source == model.active) capture_now(single(key));
             var plan = model.move_window(key, target_id);
             var dest = model.set_for(key);
             int to_slot = dest != null ? model.inactive_index(dest.id) : -1;
-            Gdk.Rectangle? to_rect = slot_rect(home, to_slot);
+            Sit.Rectangle? to_rect = slot_rect(home, to_slot);
             foreach (var k in plan.hide) set_hidden(k, true, to_rect);
             foreach (var k in plan.show) set_hidden(k, false, from_rect);
             rebuild_strip(home, false);
@@ -548,7 +548,7 @@ namespace Singularity {
             return ordered;
         }
 
-        private void set_hidden(string key, bool hidden, Gdk.Rectangle? rect) {
+        private void set_hidden(string key, bool hidden, Sit.Rectangle? rect) {
             var win = window_for(key);
             if (win == null) return;
             if (win.is_minimized == hidden) return;

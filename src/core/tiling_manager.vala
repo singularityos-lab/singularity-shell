@@ -1,8 +1,8 @@
 using Singularity;
 using GLib;
 using Gee;
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
@@ -49,7 +49,7 @@ namespace Singularity {
         public ScrollingWorkarea area;
         public ArrayList<ScrollingWorkarea> output_areas;
         public int reference_width;
-        public Gdk.Monitor? monitor;
+        public Sit.Monitor? monitor;
         public ArrayList<ScrollingColumn> columns =
             new ArrayList<ScrollingColumn>();
         public AppSystem.Window? focused;
@@ -62,7 +62,7 @@ namespace Singularity {
 
         public ScrollingGroup(string key, ScrollingWorkarea area,
                               ArrayList<ScrollingWorkarea> output_areas,
-                              int reference_width, Gdk.Monitor? monitor) {
+                              int reference_width, Sit.Monitor? monitor) {
             this.key = key;
             this.area = area;
             this.output_areas = output_areas;
@@ -118,16 +118,16 @@ namespace Singularity {
         private AppSystem.Window? close_gesture_window;
         private ScrollingRect? close_gesture_rect;
         private double close_gesture_last_dy = 0;
-        private Gtk.Window? close_gesture_indicator;
-        private Gtk.Widget? close_gesture_danger;
-        private Gtk.Image? close_gesture_icon;
+        private Sit.Window? close_gesture_indicator;
+        private Sit.Widget? close_gesture_danger;
+        private Sit.Image? close_gesture_icon;
         private AppSystem.Window? organizer_hover_window;
         private AppSystem.Window? organizer_window;
 
-        public signal void scrolling_position_changed(Gdk.Monitor? monitor,
+        public signal void scrolling_position_changed(Sit.Monitor? monitor,
             double position, double visible_fraction, bool active);
         public signal void scrolling_drag_changed(AppSystem.Window win,
-            Gdk.Monitor? monitor, uint32 phase, int cursor_x, int cursor_y);
+            Sit.Monitor? monitor, uint32 phase, int cursor_x, int cursor_y);
 
         public static TilingManager? get_default() {
             return instance;
@@ -183,31 +183,31 @@ namespace Singularity {
         }
 
         private void setup_close_gesture_indicator() {
-            close_gesture_indicator = new Gtk.Window();
-            GtkLayerShell.init_for_window(close_gesture_indicator);
-            GtkLayerShell.set_layer(close_gesture_indicator, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(close_gesture_indicator, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_exclusive_zone(close_gesture_indicator, -1);
-            GtkLayerShell.set_keyboard_mode(close_gesture_indicator, GtkLayerShell.KeyboardMode.NONE);
-            var overlay = new Gtk.Overlay();
-            close_gesture_danger = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 0);
+            close_gesture_indicator = new Sit.Window();
+            Sit.LayerShell.init_for_window(close_gesture_indicator);
+            Sit.LayerShell.set_layer(close_gesture_indicator, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(close_gesture_indicator, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_exclusive_zone(close_gesture_indicator, -1);
+            Sit.LayerShell.set_keyboard_mode(close_gesture_indicator, Sit.LayerShell.KeyboardMode.NONE);
+            var overlay = new Sit.Overlay();
+            close_gesture_danger = new Sit.Box(Sit.Orientation.HORIZONTAL, 0);
             close_gesture_danger.add_css_class("tiling-close-danger");
             close_gesture_danger.opacity = 0;
             overlay.set_child(close_gesture_danger);
-            close_gesture_icon = new Gtk.Image.from_icon_name("user-trash-symbolic");
+            close_gesture_icon = new Sit.Image.from_icon_name("user-trash-symbolic");
             close_gesture_icon.pixel_size = 42;
             close_gesture_icon.add_css_class("accent");
-            close_gesture_icon.halign = Gtk.Align.CENTER;
-            close_gesture_icon.valign = Gtk.Align.CENTER;
+            close_gesture_icon.halign = Sit.Align.CENTER;
+            close_gesture_icon.valign = Sit.Align.CENTER;
             close_gesture_icon.opacity = 0;
             overlay.add_overlay(close_gesture_icon);
             close_gesture_indicator.set_child(overlay);
             close_gesture_indicator.add_css_class("singularity");
             close_gesture_indicator.add_css_class("tiling-close-indicator");
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_string("""
 .tiling-close-danger {
     background-color: alpha(@destructive_color, 0.16);
@@ -219,10 +219,10 @@ namespace Singularity {
     color: @destructive_color;
 }
 """);
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
-                Gtk.StyleContext.add_provider_for_display(display, provider,
-                    Gtk.STYLE_PROVIDER_PRIORITY_USER + 2);
+                Sit.StyleContext.add_provider_for_display(display, provider,
+                    Sit.STYLE_PROVIDER_PRIORITY_USER + 2);
             }
             close_gesture_indicator.visible = false;
         }
@@ -451,7 +451,7 @@ namespace Singularity {
             }
         }
 
-        private void adjust_workarea_for_dock(Gdk.Monitor? monitor,
+        private void adjust_workarea_for_dock(Sit.Monitor? monitor,
                                               ref int x, ref int y,
                                               ref int width, ref int height) {
             int dock = app_system.shell_dock_height;
@@ -491,14 +491,14 @@ namespace Singularity {
             }
 
             x = y = width = height = 0;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return false;
             var monitors = display.get_monitors();
             bool found = false;
             int right = 0;
             int bottom = 0;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 var geometry = monitor.get_geometry();
                 int mx = geometry.x;
@@ -599,7 +599,7 @@ namespace Singularity {
         }
 
         private ScrollingWorkarea? output_area_for_monitor(
-                ScrollingGroup group, Gdk.Monitor? monitor) {
+                ScrollingGroup group, Sit.Monitor? monitor) {
             if (monitor == null) return null;
             var geometry = monitor.get_geometry();
             ScrollingWorkarea? target = null;
@@ -622,15 +622,15 @@ namespace Singularity {
             return target;
         }
 
-        private Gdk.Monitor? monitor_for_output_area(
+        private Sit.Monitor? monitor_for_output_area(
                 ScrollingGroup group, ScrollingWorkarea area) {
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var monitors = display.get_monitors();
-            Gdk.Monitor? target = null;
+            Sit.Monitor? target = null;
             int64 best_overlap = 0;
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var monitor = monitors.get_item(i) as Gdk.Monitor;
+                var monitor = monitors.get_item(i) as Sit.Monitor;
                 if (monitor == null) continue;
                 if (output_area_for_monitor(group, monitor) != area) continue;
                 var geometry = monitor.get_geometry();
@@ -1220,7 +1220,7 @@ namespace Singularity {
             return nearest;
         }
 
-        public bool scroll_on_monitor(Gdk.Monitor? monitor, int direction) {
+        public bool scroll_on_monitor(Sit.Monitor? monitor, int direction) {
             if (!scrolling_active() || direction == 0) return false;
             apply_layout();
             var group = gesture_group_fallback();

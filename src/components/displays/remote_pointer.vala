@@ -1,22 +1,22 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Shell {
 
-    private class RemotePointerMark : Gtk.Widget {
+    private class RemotePointerMark : Sit.Widget {
         private const double RING = 15.0;
 
         public double px { get; set; default = -1; }
         public double py { get; set; default = -1; }
         public double fade { get; set; default = 1.0; }
         public string label { get; set; default = ""; }
-        public Gdk.RGBA tint { get; set; }
+        public Sit.RGBA tint { get; set; }
 
         construct {
             can_target = false;
             notify.connect(() => queue_draw());
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             double w = get_width(), h = get_height();
             if (px < 0 || py < 0 || fade <= 0 || w <= 0 || h <= 0) return;
             var cr = snapshot.append_cairo(Graphene.Rect().init(0, 0, (float) w, (float) h));
@@ -61,22 +61,22 @@ namespace Singularity.Shell {
         }
     }
 
-    private class RemotePointerWindow : Gtk.Window {
+    private class RemotePointerWindow : Sit.Window {
         public RemotePointerMark mark;
-        public Gdk.Monitor monitor { get; construct; }
+        public Sit.Monitor monitor { get; construct; }
 
-        public RemotePointerWindow(Gtk.Application app, Gdk.Monitor monitor) {
+        public RemotePointerWindow(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app, monitor: monitor);
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_namespace(this, "singularity-remote-pointer");
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
-            GtkLayerShell.set_monitor(this, monitor);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_namespace(this, "singularity-remote-pointer");
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
+            Sit.LayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
             add_css_class("singularity");
             add_css_class("remote-pointer-window");
             mark = new RemotePointerMark();
@@ -94,18 +94,18 @@ namespace Singularity.Shell {
         private const uint IDLE_MS = 2500;
 
         private static RemotePointer? instance = null;
-        private Gtk.Application app;
+        private Sit.Application app;
         private RemotePointerWindow? window = null;
         private string screen = "";
         private uint idle_id = 0;
         private Singularity.Animation.TimedAnimation? animation = null;
 
-        public static RemotePointer get_default(Gtk.Application app) {
+        public static RemotePointer get_default(Sit.Application app) {
             if (instance == null) instance = new RemotePointer(app);
             return instance;
         }
 
-        private RemotePointer(Gtk.Application app) {
+        private RemotePointer(Sit.Application app) {
             this.app = app;
             Bus.get.begin(BusType.SYSTEM, null, (o, r) => {
                 try {
@@ -130,7 +130,7 @@ namespace Singularity.Shell {
         }
 
         public void moved(string id, string label, double x, double y) {
-            Gdk.Rectangle area;
+            Sit.Rectangle area;
             if (!layout_area(out area)) return;
             double gx = area.x + x.clamp(0, 1) * area.width;
             double gy = area.y + y.clamp(0, 1) * area.height;
@@ -149,15 +149,15 @@ namespace Singularity.Shell {
             watch_idle();
         }
 
-        private static bool layout_area(out Gdk.Rectangle area) {
+        private static bool layout_area(out Sit.Rectangle area) {
             area = { 0, 0, 0, 0 };
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return false;
             var list = display.get_monitors();
             if (list.get_n_items() == 0) return false;
             int x1 = int.MAX, y1 = int.MAX, x2 = int.MIN, y2 = int.MIN;
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var g = ((Gdk.Monitor) list.get_item(i)).get_geometry();
+                var g = ((Sit.Monitor) list.get_item(i)).get_geometry();
                 x1 = int.min(x1, g.x);
                 y1 = int.min(y1, g.y);
                 x2 = int.max(x2, g.x + g.width);
@@ -167,17 +167,17 @@ namespace Singularity.Shell {
             return area.width > 0 && area.height > 0;
         }
 
-        private static Gdk.Monitor? monitor_at(double x, double y) {
-            var list = Gdk.Display.get_default().get_monitors();
+        private static Sit.Monitor? monitor_at(double x, double y) {
+            var list = Sit.Display.get_default().get_monitors();
             for (uint i = 0; i < list.get_n_items(); i++) {
-                var m = (Gdk.Monitor) list.get_item(i);
+                var m = (Sit.Monitor) list.get_item(i);
                 var g = m.get_geometry();
                 if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) return m;
             }
             return null;
         }
 
-        private RemotePointerWindow ensure(Gdk.Monitor monitor) {
+        private RemotePointerWindow ensure(Sit.Monitor monitor) {
             if (window != null && window.monitor == monitor) return window;
             close_window();
             window = new RemotePointerWindow(app, monitor);

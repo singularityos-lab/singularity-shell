@@ -1,7 +1,7 @@
 namespace Singularity {
 
     internal class WindowFade : Object {
-        private unowned Gtk.Window window;
+        private unowned Sit.Window window;
         private GLib.Settings settings;
 
         public bool faded { get; private set; default = false; }
@@ -9,7 +9,7 @@ namespace Singularity {
 
         public signal void changed();
 
-        public WindowFade(Gtk.Window window, GLib.Settings settings) {
+        public WindowFade(Sit.Window window, GLib.Settings settings) {
             this.window = window;
             this.settings = settings;
             settings.changed["background-effect"].connect(() => {

@@ -75,15 +75,15 @@ namespace Singularity.SintyCore {
             string? remote = DBusError.get_remote_error(e);
             DBusError.strip_remote_error(e);
             switch (remote ?? "") {
-                case "dev.sinty.Core1.Error.NotAllowed": return new CoreError.NOT_ALLOWED(_("Only the person signed in on this computer can change this."));
+                case "dev.sinty.Core1.Error.NotAllowed": return new CoreError.NOT_ALLOWED(_("Only the signed-in user can change this."));
                 case "dev.sinty.Core1.Error.NotPairing": return new CoreError.NOT_PAIRING(_("No screen is waiting for a code."));
-                case "dev.sinty.Core1.Error.NoLink": return new CoreError.NO_LINK(_("There is no network, cable or Wi-Fi Direct connection for a screen."));
-                case "dev.sinty.Core1.Error.NotSupported": return new CoreError.NOT_SUPPORTED(_("This computer cannot do this."));
-                case "dev.sinty.Core1.Error.WrongCode": return new CoreError.WRONG_CODE(_("The recovery code is not correct."));
-                case "dev.sinty.Core1.Error.NotABackup": return new CoreError.NOT_A_BACKUP(_("This file is not a backup of a computer's screens."));
-                case "dev.sinty.Core1.Error.NoEncoder": return new CoreError.NOT_SUPPORTED(_("This computer has no video encoder other devices can play."));
+                case "dev.sinty.Core1.Error.NoLink": return new CoreError.NO_LINK(_("No network, cable or Wi-Fi Direct connection for a screen."));
+                case "dev.sinty.Core1.Error.NotSupported": return new CoreError.NOT_SUPPORTED(_("Unsupported on this computer."));
+                case "dev.sinty.Core1.Error.WrongCode": return new CoreError.WRONG_CODE(_("Wrong recovery code."));
+                case "dev.sinty.Core1.Error.NotABackup": return new CoreError.NOT_A_BACKUP(_("Not a screens backup file."));
+                case "dev.sinty.Core1.Error.NoEncoder": return new CoreError.NOT_SUPPORTED(_("No video encoder compatible with other devices."));
                 case "dev.sinty.Core1.Error.NoDesktop": return new CoreError.NOT_SUPPORTED(_("No one is signed in on this computer's desktop."));
-                case "dev.sinty.Core1.Error.NoNetwork": return new CoreError.NO_LINK(_("This computer is not on a network a browser can reach."));
+                case "dev.sinty.Core1.Error.NoNetwork": return new CoreError.NO_LINK(_("No network reachable by a browser."));
                 case "dev.sinty.Core1.Error.NotFound": return new CoreError.NO_LINK(_("This device is no longer on the network."));
             }
             return new CoreError.FAILED(e.message);

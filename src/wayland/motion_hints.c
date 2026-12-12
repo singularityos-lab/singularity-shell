@@ -1,17 +1,17 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include <gtk/gtk.h>
+#include <sit/sit.h>
 #include <string.h>
 #include <wayland-client.h>
 
-#ifdef GDK_WINDOWING_WAYLAND
-#include <gdk/wayland/gdkwayland.h>
+#ifdef SIT_WINDOWING_WAYLAND
+#include <sit/display/wayland/sitwayland.h>
 #endif
 
 #include "motion_hints.h"
 #include "singularity-motion-unstable-v1-client-protocol.h"
 
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 
 static struct zsingularity_motion_manager_v1 *cached_manager;
 static struct wl_display *cached_display;
@@ -67,37 +67,37 @@ get_manager(struct wl_display *display)
 }
 
 static gboolean
-resolve(GtkWidget *window, struct zsingularity_motion_manager_v1 **manager,
+resolve(SitWidget *window, struct zsingularity_motion_manager_v1 **manager,
 		struct wl_surface **surface)
 {
-	GdkDisplay *gdk_display = gtk_widget_get_display(window);
-	if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+	SitDisplay *sit_display = sit_widget_get_display(window);
+	if (!SIT_IS_WAYLAND_DISPLAY(sit_display)) {
 		return FALSE;
 	}
-	*manager = get_manager(gdk_wayland_display_get_wl_display(
-		GDK_WAYLAND_DISPLAY(gdk_display)));
+	*manager = get_manager(sit_wayland_display_get_wl_display(
+		SIT_WAYLAND_DISPLAY(sit_display)));
 	if (!*manager) {
 		return FALSE;
 	}
 	if (!surface) {
 		return TRUE;
 	}
-	GtkNative *native = gtk_widget_get_native(window);
-	GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
-	if (!gdk_surface || !GDK_IS_WAYLAND_SURFACE(gdk_surface)) {
+	SitNative *native = sit_widget_get_native(window);
+	SitSurface *sit_surface = native ? sit_native_get_surface(native) : NULL;
+	if (!sit_surface || !SIT_IS_WAYLAND_SURFACE(sit_surface)) {
 		return FALSE;
 	}
-	*surface = gdk_wayland_surface_get_wl_surface(GDK_WAYLAND_SURFACE(gdk_surface));
+	*surface = sit_wayland_surface_get_wl_surface(SIT_WAYLAND_SURFACE(sit_surface));
 	return *surface != NULL;
 }
 
 #endif
 
 void
-singularity_motion_hints_set_icon_rect(GtkWidget *window, const char *app_id,
+singularity_motion_hints_set_icon_rect(SitWidget *window, const char *app_id,
 		int x, int y, int width, int height)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 	struct zsingularity_motion_manager_v1 *manager;
 	struct wl_surface *surface;
 	if (!app_id || !resolve(window, &manager, &surface)) {
@@ -116,9 +116,9 @@ singularity_motion_hints_set_icon_rect(GtkWidget *window, const char *app_id,
 }
 
 void
-singularity_motion_hints_clear(GtkWidget *window)
+singularity_motion_hints_clear(SitWidget *window)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 	struct zsingularity_motion_manager_v1 *manager;
 	struct wl_surface *surface;
 	if (!resolve(window, &manager, &surface)) {
@@ -131,9 +131,9 @@ singularity_motion_hints_clear(GtkWidget *window)
 }
 
 gboolean
-singularity_motion_hints_fade_windows(GtkWidget *window, gboolean faded, guint duration_ms)
+singularity_motion_hints_fade_windows(SitWidget *window, gboolean faded, guint duration_ms)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 	struct zsingularity_motion_manager_v1 *manager;
 	if (!resolve(window, &manager, NULL)
 			|| zsingularity_motion_manager_v1_get_version(manager)
@@ -141,9 +141,9 @@ singularity_motion_hints_fade_windows(GtkWidget *window, gboolean faded, guint d
 		return FALSE;
 	}
 	zsingularity_motion_manager_v1_fade_windows(manager, faded ? 1 : 0, duration_ms);
-	GdkDisplay *gdk_display = gtk_widget_get_display(window);
-	wl_display_flush(gdk_wayland_display_get_wl_display(
-		GDK_WAYLAND_DISPLAY(gdk_display)));
+	SitDisplay *sit_display = sit_widget_get_display(window);
+	wl_display_flush(sit_wayland_display_get_wl_display(
+		SIT_WAYLAND_DISPLAY(sit_display)));
 	return TRUE;
 #else
 	(void)window;
@@ -154,17 +154,17 @@ singularity_motion_hints_fade_windows(GtkWidget *window, gboolean faded, guint d
 }
 
 void
-singularity_motion_hints_launch(GtkWidget *window, const char *app_id)
+singularity_motion_hints_launch(SitWidget *window, const char *app_id)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 	struct zsingularity_motion_manager_v1 *manager;
 	if (!app_id || !resolve(window, &manager, NULL)) {
 		return;
 	}
 	zsingularity_motion_manager_v1_launch(manager, app_id);
-	GdkDisplay *gdk_display = gtk_widget_get_display(window);
-	wl_display_flush(gdk_wayland_display_get_wl_display(
-		GDK_WAYLAND_DISPLAY(gdk_display)));
+	SitDisplay *sit_display = sit_widget_get_display(window);
+	wl_display_flush(sit_wayland_display_get_wl_display(
+		SIT_WAYLAND_DISPLAY(sit_display)));
 #else
 	(void)window;
 	(void)app_id;
@@ -172,9 +172,9 @@ singularity_motion_hints_launch(GtkWidget *window, const char *app_id)
 }
 
 gboolean
-singularity_motion_hints_available(GtkWidget *window)
+singularity_motion_hints_available(SitWidget *window)
 {
-#ifdef GDK_WINDOWING_WAYLAND
+#ifdef SIT_WINDOWING_WAYLAND
 	struct zsingularity_motion_manager_v1 *manager;
 	return resolve(window, &manager, NULL);
 #else

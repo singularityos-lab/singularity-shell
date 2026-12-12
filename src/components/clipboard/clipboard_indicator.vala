@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class ClipboardIndicator : Gtk.Button {
+    public class ClipboardIndicator : Sit.Button {
         private ulong _changed_id = 0;
 
         public ClipboardIndicator() {

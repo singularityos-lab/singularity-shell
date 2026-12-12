@@ -118,8 +118,8 @@ namespace Singularity {
         }
 
         public static void keep_local_input() {
-            var gtk_settings = Gtk.Settings.get_default();
-            if (gtk_settings != null) gtk_settings.gtk_im_module = "gtk-im-context-simple";
+            var gtk_settings = Sit.Settings.get_default();
+            if (gtk_settings != null) gtk_settings.sit_im_module = "gtk-im-context-simple";
         }
 
         private void sync_environment() {

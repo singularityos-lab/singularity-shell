@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -157,7 +157,7 @@ namespace Singularity.SidebarPages {
             client = SharingClient.get_default();
             back_clicked.connect(() => view.go_home());
 
-            var computer = new PreferencesGroup(_("This Computer"), _("Other devices on the network see this name."));
+            var computer = new PreferencesGroup(_("This Computer"), _("Visible to other devices on the network."));
             name_row = new EntryRow(_("Computer Name"));
             computer.add_row(name_row);
             address_row = new ActionRow(_("Network Name"), "");
@@ -182,7 +182,7 @@ namespace Singularity.SidebarPages {
             name_row.entry_activated.connect(() => rename.begin());
             name_row.add_suffix(save_name);
 
-            var services = new PreferencesGroup(_("Services"), _("Everything is off until you turn it on."));
+            var services = new PreferencesGroup(_("Services"), _("Off by default."));
             files_row = service_row(services, _("File Sharing"), "folder-remote-symbolic", "sharing-files");
             media_row = service_row(services, _("Media Sharing"), "folder-music-symbolic", "sharing-media");
             remote_row = service_row(services, _("Remote Desktop"), "preferences-desktop-remote-desktop-symbolic",
@@ -190,10 +190,10 @@ namespace Singularity.SidebarPages {
             collab_row = service_row(services, _("Collaboration"), "system-users-symbolic", "sharing-collab");
             add_group(services);
 
-            add_search_action(_("File Sharing"), _("Share folders on the network"), () => view.navigate_to("sharing-files"));
-            add_search_action(_("Media Sharing"), _("Share music, photos and videos with players"),
+            add_search_action(_("File Sharing"), "", () => view.navigate_to("sharing-files"));
+            add_search_action(_("Media Sharing"), "",
                 () => view.navigate_to("sharing-media"));
-            add_search_action(_("Remote Desktop"), _("Let someone see and control this screen"),
+            add_search_action(_("Remote Desktop"), "",
                 () => view.navigate_to("sharing-remote"));
 
             client.changed.connect(sync);
@@ -227,7 +227,7 @@ namespace Singularity.SidebarPages {
             save_name.visible = hostname.can_change;
             save_name.sensitive = false;
             if (!hostname.can_change) {
-                name_error.label = _("The name can only be changed by the administrator of this system.");
+                name_error.label = _("Only administrators can change the name.");
                 name_error.remove_css_class("error");
                 name_error.add_css_class("dim-label");
                 name_error.visible = true;

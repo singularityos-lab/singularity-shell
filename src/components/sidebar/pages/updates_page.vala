@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Updates;
 
@@ -35,8 +35,8 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.go_home());
 
             system_group = new PreferencesGroup(_("System and Firmware"),
-                _("Updates for the operating system and for the firmware inside your devices."));
-            os_row = new ActionRow(HardwareInfo.os_name(), _("Looking for the update service..."), "computer-symbolic");
+                "");
+            os_row = new ActionRow(HardwareInfo.os_name(), _("Connecting to the update service…"), "computer-symbolic");
             os_spinner = new Spinner();
             os_spinner.valign = Align.CENTER;
             os_spinner.visible = false;
@@ -64,7 +64,7 @@ namespace Singularity.SidebarPages {
             notes_row.visible = false;
             system_group.add_row(notes_row);
 
-            later_row = new ActionRow(_("Install Another Time"), _("Keep the download without installing it on restart"));
+            later_row = new ActionRow(_("Install Another Time"), _("Keeps the download, skips install at restart"));
             var later_btn = new Button.with_label(_("Cancel"));
             later_btn.valign = Align.CENTER;
             later_btn.clicked.connect(() => run_action.begin("unschedule"));
@@ -72,7 +72,7 @@ namespace Singularity.SidebarPages {
             later_row.visible = false;
             system_group.add_row(later_row);
 
-            newer_row = new ActionRow(_("Newer Update"), _("Look for a version released after this download"));
+            newer_row = new ActionRow(_("Newer Update"), "");
             var newer_btn = new Button.with_label(_("Check"));
             newer_btn.valign = Align.CENTER;
             newer_btn.clicked.connect(() => run_action.begin("check"));
@@ -80,7 +80,7 @@ namespace Singularity.SidebarPages {
             newer_row.visible = false;
             system_group.add_row(newer_row);
 
-            firmware_row = new ActionRow(_("Firmware"), _("Looking for devices..."), "application-x-firmware-symbolic");
+            firmware_row = new ActionRow(_("Firmware"), _("Looking for devices…"), "application-x-firmware-symbolic");
             firmware_row.activatable = true;
             var chevron = new Image.from_icon_name("go-next-symbolic");
             chevron.pixel_size = 12;
@@ -107,14 +107,14 @@ namespace Singularity.SidebarPages {
             });
             if (Singularity.Runtime.is_sinty_os() && BootChainGroup.available()) {
                 channel_row = new SelectionRow(_("Update Channel"), { _("Stable"), _("Canary") }, _("Stable"));
-                channel_row.subtitle = _("Canary receives every build as soon as it is signed, before it reaches Stable.");
+                channel_row.subtitle = _("Canary gets every signed build before Stable.");
                 channel_row.icon_name = "software-update-available-symbolic";
                 channel_row.visible = false;
                 channel_row.selected.connect((val) => set_channel.begin(val == _("Canary") ? "canary" : "stable"));
                 system_group.add_row(channel_row);
                 load_channel.begin();
                 neighbours_row = new SwitchRow(_("Share Updates Nearby"),
-                    _("Pass downloaded updates to your other devices on home and work networks. Every piece is checked against the signed release."));
+                    _("Passes downloaded updates to your devices on home and work networks, verified against the signed release."));
                 neighbours_row.icon_name = "send-to-symbolic";
                 neighbours_row.visible = false;
                 neighbours_row.switch_btn.notify["active"].connect(() => {
@@ -126,14 +126,14 @@ namespace Singularity.SidebarPages {
             add_group(system_group);
 
 
-            add_search_action(_("Check for Updates"), _("Look for a newer version of the system now"), () => run_action.begin("check"));
+            add_search_action(_("Check for Updates"), "", () => run_action.begin("check"));
             add_search_action(_("Firmware"), _("Device firmware, drivers and security metadata"), open_firmware);
-            add_search_action(_("Automatic Updates"), _("Check for and download updates in the background"), open_automatic);
+            add_search_action(_("Automatic Updates"), "", open_automatic);
             if (channel_row != null)
-                add_search_action(_("Update Channel"), _("Choose between Stable and Canary builds"), () => channel_row.expanded = true);
+                add_search_action(_("Update Channel"), _("Stable or Canary"), () => channel_row.expanded = true);
             if (neighbours_row != null)
-                add_search_action(_("Share Updates Nearby"), _("Pass updates to your other devices on the same network"), () => neighbours_row.grab_focus());
-            add_search_action(_("Update History"), _("See which updates were installed and when"), open_history);
+                add_search_action(_("Share Updates Nearby"), "", () => neighbours_row.grab_focus());
+            add_search_action(_("Update History"), "", open_history);
 
             destroy.connect(() => {
                 if (provider != null && provider_handler != 0) provider.disconnect(provider_handler);
@@ -208,7 +208,7 @@ namespace Singularity.SidebarPages {
         }
 
         private async void load() {
-            provider = yield Backend.get_default();
+            provider = yield Singularity.Updates.Backend.get_default();
             provider_handler = provider.changed.connect(() => update_status());
             build_welcome();
             auto_row.visible = provider.kind != "none";
@@ -223,8 +223,8 @@ namespace Singularity.SidebarPages {
             welcome.compact = true;
             welcome.is_state = true;
             welcome.app_icon_name = "singularity-updates";
-            welcome.add_action("dev.sinty.store", _("App Updates"), _("Apps are updated in Store"), open_store);
-            welcome.add_action("document-open-recent", _("Update History"), _("See which updates were installed and when"), open_history);
+            welcome.add_action("dev.sinty.store", _("App Updates"), _("Apps update in Store"), open_store);
+            welcome.add_action("document-open-recent", _("Update History"), "", open_history);
             content_box.insert_child_after(welcome, top_spacer);
         }
 
@@ -234,7 +234,7 @@ namespace Singularity.SidebarPages {
                 os_row.subtitle = _("Store is not installed");
                 return;
             }
-            var context = Gdk.Display.get_default().get_app_launch_context();
+            var context = Sit.Display.get_default().get_app_launch_context();
             if (info.list_actions().length > 0 && "updates" in info.list_actions()) {
                 info.launch_action("updates", context);
             } else {
@@ -324,7 +324,7 @@ namespace Singularity.SidebarPages {
             switch (provider.state) {
                 case State.CHECKING:
                     title = _("Checking for Updates");
-                    detail = _("Looking for a newer version of the system");
+                    detail = "";
                     break;
                 case State.UP_TO_DATE:
                     title = _("Up to Date");
@@ -347,51 +347,51 @@ namespace Singularity.SidebarPages {
                 case State.HELD:
                     title = _("Update Scheduled");
                     detail = provider.held_until > 0
-                        ? _("%s. Your organization makes it available from %s.").printf(provider.available_version, held_date(provider.held_until))
-                        : _("%s. Your organization makes it available later.").printf(provider.available_version);
+                        ? _("%s. Available from %s by your organization.").printf(provider.available_version, held_date(provider.held_until))
+                        : _("%s. Your organization delays it.").printf(provider.available_version);
                     button = _("Check");
                     break;
                 case State.DOWNLOADING:
                     title = _("Downloading Updates");
-                    detail = _("You can keep working while the update downloads");
+                    detail = "";
                     break;
                 case State.READY:
                     title = _("Ready to Install");
-                    detail = _("Downloaded. Choose Install on Restart to install it when the computer starts again.");
+                    detail = _("Downloaded. Install on Restart installs it at the next start.");
                     button = _("Install on Restart");
                     break;
                 case State.SCHEDULED:
                     switch (live_class()) {
                         case "reload":
                             title = _("Ready to Apply");
-                            detail = _("Some parts of the desktop restart. Your work and apps stay open.");
+                            detail = _("Parts of the desktop restart. Apps stay open.");
                             button = _("Apply Now");
                             break;
                         case "relogin":
                             title = _("Log Out to Finish Updating");
-                            detail = _("The update is applied when you log out and back in.");
+                            detail = "";
                             button = _("Log Out");
                             break;
                         case "silent":
                             title = _("Applying Update");
-                            detail = _("Nothing to do: the update applies on its own.");
+                            detail = "";
                             break;
                         default:
                             title = _("Restart to Finish Updating");
-                            detail = _("The update installs while the computer restarts.");
+                            detail = "";
                             button = _("Restart");
                             break;
                     }
                     break;
                 case State.ERROR:
                     title = _("Update Failed");
-                    detail = provider.last_error != "" ? provider.last_error : _("The update service reported a problem");
+                    detail = provider.last_error != "" ? provider.last_error : _("The update service reported an error");
                     button = _("Try Again");
                     break;
                 default:
                     if (provider.kind == "none") {
                         title = _("Updated Outside Settings");
-                        detail = _("This system has no update service Settings can use. Use your distribution's own tools to update it.");
+                        detail = _("No update service for Settings on this system. Update with your distribution's tools.");
                     } else {
                         title = last_check() > 0 ? _("Checked %s").printf(ago(last_check())) : _("Not Checked Yet");
                         detail = version;
@@ -403,7 +403,7 @@ namespace Singularity.SidebarPages {
                 welcome.title = title;
                 welcome.subtitle = provider.kind == "none" ? detail : provider.description;
             }
-            os_row.subtitle = provider.kind == "none" ? _("Updated with the tools of your distribution") : detail;
+            os_row.subtitle = provider.kind == "none" ? _("Through your distribution's tools") : detail;
             os_spinner.visible = spinning;
             os_spinner.spinning = spinning;
             os_btn.visible = button != "" && !spinning;
@@ -493,9 +493,9 @@ namespace Singularity.SidebarPages {
         }
 
         private void confirm_restart() {
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dialog = new Singularity.Shell.ShellConfirmDialog(app, _("Restart to Update?"), "singularity-updates",
-                _("Save your work first. Apps close, and the update installs before the system starts again."),
+                _("Apps close and the update installs during the restart. Save your work first."),
                 _("Restart"), ConfirmDialog.ActionStyle.SUGGESTED);
             dialog.response.connect((r) => {
                 if (r == ConfirmDialog.Response.PRIMARY) SessionManager.get_default().reboot();
@@ -546,7 +546,7 @@ namespace Singularity.SidebarPages {
         private async void load_firmware() {
             var client = Firmware.Client.get_default();
             if (!(yield client.probe())) {
-                firmware_row.subtitle = _("Firmware updates are not available on this system");
+                firmware_row.subtitle = _("Firmware updates are unavailable on this system");
                 return;
             }
             if (firmware_handler == 0) {
@@ -567,7 +567,7 @@ namespace Singularity.SidebarPages {
                 }
                 yield client.read_properties();
                 if (client.pending_reboot || pending > 0) {
-                    firmware_row.subtitle = _("Restart the computer to finish a firmware update");
+                    firmware_row.subtitle = _("Restart to finish a firmware update");
                 } else if (updatable > 0) {
                     firmware_row.subtitle = ngettext("%d device has an update", "%d devices have updates", updatable).printf(updatable);
                 } else {

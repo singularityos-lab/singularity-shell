@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class NearbyIndicator : Gtk.Button {
+    public class NearbyIndicator : Sit.Button {
         private Image device_icon;
         private Image battery_icon;
         private Singularity.Animation.MotionBin bin;
@@ -61,7 +61,7 @@ namespace Singularity {
                 battery_icon.icon_name = d.battery_icon();
                 string label = usable.size == 1 ? d.status_text() : ngettext("%d device connected", "%d devices connected", usable.size).printf(usable.size);
                 tooltip_text = usable.size == 1 ? "%s, %s".printf(d.name, label) : label;
-                update_property(Gtk.AccessibleProperty.LABEL, tooltip_text, -1);
+                update_property(Sit.AccessibleProperty.LABEL, tooltip_text, -1);
             }
             if (show == shown) return;
             shown = show;

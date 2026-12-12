@@ -1,8 +1,8 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
-    public class AegisIndicator : Gtk.Button {
+    public class AegisIndicator : Sit.Button {
         private static bool styled = false;
         private Image icon;
         private Label text;
@@ -47,15 +47,15 @@ namespace Singularity {
             icon.icon_name = theme.has_icon(top.icon_name) ? top.icon_name : "dialog-warning-symbolic";
             text.label = top.headline;
             tooltip_text = top.headline;
-            update_property(Gtk.AccessibleProperty.LABEL, top.headline, -1);
+            update_property(Sit.AccessibleProperty.LABEL, top.headline, -1);
         }
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(CSS.data);
             StyleContext.add_provider_for_display(display, provider, STYLE_PROVIDER_PRIORITY_USER + 20);
         }

@@ -13,8 +13,8 @@
 #include <wayland-client.h>
 #include <glib.h>
 #include "wayland_integration.h"
-#include <gtk/gtk.h>
-#include <gdk/wayland/gdkwayland.h>
+#include <sit/sit.h>
+#include <sit/display/wayland/sitwayland.h>
 
 static void crash_handler(int sig) {
     void *array[64];
@@ -601,7 +601,7 @@ static void frame_handle_flags(void *data, struct zsingularity_preview_frame_v1 
 static void frame_handle_ready(void *data, struct zsingularity_preview_frame_v1 *frame) {
     struct PreviewRequest *req = data;
     if (!req->cancelled && req->callback) {
-        /* Callback copies the pixels out (into a GdkTexture) before we recycle. */
+        /* Callback copies the pixels out (into a SitTexture) before we recycle. */
         req->callback(req->width, req->height, req->stride, req->data, req->user_data);
     }
     preview_request_free_buffer(req);
@@ -1947,16 +1947,16 @@ void* singularity_wayland_get_window_monitor(void *handle) {
         ? (const char *)g_hash_table_lookup(output_connector_map, wl_out)
         : NULL;
 
-    GdkDisplay *display = gdk_display_get_default();
+    SitDisplay *display = sit_display_get_default();
     if (!display) return NULL;
-    GListModel *monitors = gdk_display_get_monitors(display);
+    GListModel *monitors = sit_display_get_monitors(display);
     guint n = g_list_model_get_n_items(monitors);
 
     if (connector) {
         /* Match by connector name - most reliable */
         for (guint i = 0; i < n; i++) {
-            GdkMonitor *mon = GDK_MONITOR(g_list_model_get_item(monitors, i));
-            const char *mon_conn = gdk_monitor_get_connector(mon);
+            SitMonitor *mon = SIT_MONITOR(g_list_model_get_item(monitors, i));
+            const char *mon_conn = sit_monitor_get_connector(mon);
             if (mon_conn && strcmp(mon_conn, connector) == 0)
                 return (void *)mon;
             g_object_unref(mon);
@@ -1966,8 +1966,8 @@ void* singularity_wayland_get_window_monitor(void *handle) {
     /* Fallback: compare by Wayland object ID (same connection only, may not work) */
     uint32_t wl_out_id = wl_proxy_get_id((struct wl_proxy *)wl_out);
     for (guint i = 0; i < n; i++) {
-        GdkMonitor *mon = GDK_MONITOR(g_list_model_get_item(monitors, i));
-        struct wl_output *mon_wl = gdk_wayland_monitor_get_wl_output(mon);
+        SitMonitor *mon = SIT_MONITOR(g_list_model_get_item(monitors, i));
+        struct wl_output *mon_wl = sit_wayland_monitor_get_wl_output(mon);
         if (mon_wl && wl_proxy_get_id((struct wl_proxy *)mon_wl) == wl_out_id)
             return (void *)mon;
         g_object_unref(mon);

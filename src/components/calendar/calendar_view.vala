@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using GLib;
 using Gee;
 using Singularity.Calendar;
@@ -170,14 +170,14 @@ namespace Singularity.Shell {
                 empty.compact = true;
                 empty.icon_name = "x-office-calendar-symbolic";
                 empty.title = _("No Events");
-                empty.description = _("Nothing is planned for this day.");
+                empty.description = "";
                 var calendar_app = new GLib.DesktopAppInfo("dev.sinty.calendar.desktop");
                 if (calendar_app != null) {
                     var open = new Button.with_label(_("Open Calendar"));
                     open.add_css_class("pill");
                     open.clicked.connect(() => {
                         try {
-                            calendar_app.launch(null, Gdk.Display.get_default().get_app_launch_context());
+                            calendar_app.launch(null, Sit.Display.get_default().get_app_launch_context());
                         } catch (Error e) {
                             warning("calendar: %s", e.message);
                         }
@@ -202,7 +202,7 @@ namespace Singularity.Shell {
                         var provider = new CssProvider();
                         provider.load_from_string(".event-color-indicator { background-color: %s; border-radius: 2px; }".printf(evt.color));
                         color_box.add_css_class("event-color-indicator");
-                        color_box.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+                        color_box.get_style_context().add_provider(provider, Sit.STYLE_PROVIDER_PRIORITY_APPLICATION);
                     } catch {}
                     hbox.append(color_box);
 
@@ -298,7 +298,7 @@ namespace Singularity.Shell {
         }
 
         private void show_event_dialog(CalendarEvent? existing) {
-            var app = (Gtk.Application?) GLib.Application.get_default();
+            var app = (Sit.Application?) GLib.Application.get_default();
             if (app == null) return;
             var dialog = new Singularity.Shell.ShellDialog(app);
             dialog.set_default_size(360, -1);

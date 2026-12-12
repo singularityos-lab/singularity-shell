@@ -127,8 +127,8 @@ namespace Singularity {
                 warning("[Screenshot] system clipboard failed, falling back to GTK clipboard: %s", e.message);
             }
             try {
-                var texture = Gdk.Texture.from_filename(file_path);
-                var display = Gdk.Display.get_default();
+                var texture = Sit.Texture.from_filename(file_path);
+                var display = Sit.Display.get_default();
                 if (display != null) {
                     display.get_clipboard().set_texture(texture);
                 }

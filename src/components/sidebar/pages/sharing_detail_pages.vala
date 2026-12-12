@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -79,7 +79,7 @@ namespace Singularity.SidebarPages {
             copy.tooltip_text = _("Copy");
             copy.add_css_class("flat");
             copy.clicked.connect(() => {
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (display != null && row.subtitle != "") display.get_clipboard().set_text(row.subtitle);
             });
             row.add_suffix(copy);
@@ -113,7 +113,7 @@ namespace Singularity.SidebarPages {
                     try {
                         client.call.end(r);
                         pass.text = "";
-                        info.label = _("Password saved in your keyring.");
+                        info.label = _("Password saved in the keyring.");
                     } catch (Error e) {
                         DBusError.strip_remote_error(e);
                         info.label = e.message;
@@ -149,11 +149,11 @@ namespace Singularity.SidebarPages {
             base(view, _("File Sharing"));
             unavailable.icon_name = "folder-remote";
             unavailable.title = _("File Sharing Is Not Available");
-            unavailable.description = _("The sharing service is not installed on this system.");
+            unavailable.description = _("The sharing service is not installed.");
 
             welcome.app_icon_name = "folder-remote";
             welcome.title = _("Share Folders");
-            welcome.add_action("folder-publicshare", _("Share a Folder"), _("Choose a folder to share"),
+            welcome.add_action("folder-publicshare", _("Share a Folder"), "",
                 () => add_folder(true));
 
             var status = new PreferencesGroup(_("Connection"));
@@ -180,7 +180,7 @@ namespace Singularity.SidebarPages {
             add_active_group(folders_group);
 
             var access = new PreferencesGroup(_("Access"));
-            read_only_row = new SwitchRow(_("Read Only"), _("Others can open files but not change them"), true);
+            read_only_row = new SwitchRow(_("Read Only"), "", true);
             read_only_row.switch_btn.notify["active"].connect(() => {
                 if (syncing || client.settings == null) return;
                 client.settings.set_boolean("file-sharing-read-only", read_only_row.switch_btn.active);
@@ -196,7 +196,7 @@ namespace Singularity.SidebarPages {
             add_active_group(access);
 
             PasswordRow pass;
-            var pw = password_group("file-sharing", _("Password"), _("Needed by other computers together with your user name."),
+            var pw = password_group("file-sharing", _("Password"), _("Other computers sign in with it and your user name."),
                 out pass, out password_status);
             add_widget(pw);
             track(pw);
@@ -219,7 +219,7 @@ namespace Singularity.SidebarPages {
             var dialog = new FileDialog();
             dialog.title = _("Choose a Folder to Share");
             dialog.modal = true;
-            dialog.select_folder.begin(get_root() as Gtk.Window, null, (obj, res) => {
+            dialog.select_folder.begin(get_root() as Sit.Window, null, (obj, res) => {
                 try {
                     var file = dialog.select_folder.end(res);
                     if (file == null || file.get_path() == null || client.settings == null) return;
@@ -257,7 +257,7 @@ namespace Singularity.SidebarPages {
             if (samba) protocol_row.current_value = s.get_string("file-sharing-protocol") == "samba" ? "Samba" : "WebDAV";
             folders_group.clear();
             foreach (string folder in s.get_strv("shared-folders")) {
-                var row = new ActionRow(Path.get_basename(folder), short_path(folder), "folder-symbolic");
+                var row = new ActionRow(GLib.Path.get_basename(folder), short_path(folder), "folder-symbolic");
                 row.activatable = false;
                 var remove = new Button.from_icon_name("list-remove-symbolic");
                 remove.valign = Align.CENTER;
@@ -269,8 +269,8 @@ namespace Singularity.SidebarPages {
                 folders_group.add_row(row);
             }
             if (password_status.label == "")
-                password_status.label = client.flag("FileSharingHasPassword") ? _("A password is set.")
-                    : _("Set a password before others can sign in.");
+                password_status.label = client.flag("FileSharingHasPassword") ? _("Password set.")
+                    : _("Required for others to sign in.");
             show_state(true, on, client.text("FileSharingError"));
             syncing = false;
         }
@@ -285,7 +285,7 @@ namespace Singularity.SidebarPages {
             base(view, _("Media Sharing"));
             unavailable.icon_name = "folder-music";
             unavailable.title = _("Media Sharing Is Not Available");
-            unavailable.description = _("Install a media server such as Rygel to play your music, photos and videos on TVs and players.");
+            unavailable.description = _("Requires a media server such as Rygel.");
 
             welcome.app_icon_name = "folder-music";
             welcome.title = _("Share Your Media");
@@ -334,12 +334,12 @@ namespace Singularity.SidebarPages {
                 for (int i = 0; i < dirs.length; i++) {
                     string? path = Environment.get_user_special_dir(dirs[i]);
                     if (path == null || path == Environment.get_home_dir())
-                        path = Path.build_filename(Environment.get_home_dir(), names[i]);
+                        path = GLib.Path.build_filename(Environment.get_home_dir(), names[i]);
                     if (FileUtils.test(path, FileTest.IS_DIR)) folders += path;
                 }
             }
             foreach (string folder in folders) {
-                var row = new ActionRow(Path.get_basename(folder), short_path(folder), "folder-symbolic");
+                var row = new ActionRow(GLib.Path.get_basename(folder), short_path(folder), "folder-symbolic");
                 row.activatable = false;
                 folders_group.add_row(row);
             }
@@ -366,12 +366,12 @@ namespace Singularity.SidebarPages {
             base(view, _("Remote Desktop"));
             unavailable.icon_name = "preferences-desktop-remote-desktop";
             unavailable.title = _("Remote Desktop Is Not Available");
-            unavailable.description = _("The sharing service is not installed, or this compositor cannot share its screen.");
+            unavailable.description = _("The sharing service is missing, or the compositor cannot share its screen.");
 
             welcome.app_icon_name = "preferences-desktop-remote-desktop";
             welcome.title = _("Get Help or Connect From Anywhere");
             welcome.add_action("preferences-desktop-remote-desktop", _("Turn On Remote Desktop"),
-                _("Other computers can ask to connect"), () => set_enabled(true));
+                "", () => set_enabled(true));
 
             sessions_group = new PreferencesGroup(_("Connected Now"));
             var stop_all = new Button.with_label(_("Stop All"));
@@ -383,8 +383,8 @@ namespace Singularity.SidebarPages {
             sessions_group.visible = false;
             add_group(sessions_group);
 
-            var status = new PreferencesGroup(_("Connection"), _("Encrypted with TLS. Check that the fingerprint matches the one the other computer shows."));
-            enabled_row = new SwitchRow(_("Allow Connections"), _("Every connection asks for your confirmation"), false);
+            var status = new PreferencesGroup(_("Connection"), _("Encrypted with TLS. The fingerprint must match the one on the other computer."));
+            enabled_row = new SwitchRow(_("Allow Connections"), _("Every connection needs your confirmation"), false);
             enabled_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing) set_enabled(enabled_row.switch_btn.active);
             });
@@ -398,13 +398,13 @@ namespace Singularity.SidebarPages {
             add_widget(error_label);
 
             var access = new PreferencesGroup(_("Access"));
-            control_row = new SwitchRow(_("Allow Control"), _("Suggest mouse and keyboard control when asked"), true);
+            control_row = new SwitchRow(_("Allow Control"), _("Offer mouse and keyboard control on request"), true);
             control_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing && client.settings != null)
                     client.settings.set_boolean("remote-desktop-view-only", !control_row.switch_btn.active);
             });
             access.add_row(control_row);
-            unattended_row = new SwitchRow(_("Unattended Access"), _("Connect with your user name and a password, without anyone here to confirm"), false);
+            unattended_row = new SwitchRow(_("Unattended Access"), _("User name and password, no confirmation here"), false);
             unattended_row.switch_btn.notify["active"].connect(() => {
                 if (!syncing && client.settings != null)
                     client.settings.set_boolean("remote-desktop-unattended", unattended_row.switch_btn.active);
@@ -412,13 +412,13 @@ namespace Singularity.SidebarPages {
             access.add_row(unattended_row);
             add_active_group(access);
 
-            screens_group = new PreferencesGroup(_("Screen"), _("What other computers see. You can pick another screen when asked."));
+            screens_group = new PreferencesGroup(_("Screen"), _("What other computers see. Changeable at each request."));
             screens_group.visible = false;
             add_group(screens_group);
 
             PasswordRow pass;
             password_box = password_group("remote-desktop", _("Unattended Password"),
-                _("Used only when Unattended Access is on."), out pass, out password_status);
+                _("For Unattended Access only."), out pass, out password_status);
             add_widget(password_box);
             track(password_box);
 
@@ -455,12 +455,12 @@ namespace Singularity.SidebarPages {
             fingerprint_row.subtitle = client.text("RemoteDesktopFingerprint");
             fingerprint_row.visible = fingerprint_row.subtitle != "";
             if (password_status.label == "")
-                password_status.label = client.flag("RemoteDesktopHasPassword") ? _("A password is set.")
-                    : _("No password is set yet.");
+                password_status.label = client.flag("RemoteDesktopHasPassword") ? _("Password set.")
+                    : _("No password set.");
             sessions_group.clear();
             var sessions = client.sessions();
             foreach (var session in sessions) {
-                var row = new ActionRow(session.peer, session.control ? _("Can use the mouse and keyboard") : _("Can only watch"),
+                var row = new ActionRow(session.peer, session.control ? _("Can use the mouse and keyboard") : _("View only"),
                     "video-display-symbolic");
                 row.activatable = false;
                 var stop = new Button.with_label(_("Stop"));
@@ -480,7 +480,7 @@ namespace Singularity.SidebarPages {
         private void sync_screens(string current, bool on) {
             string[] ids = { "all" };
             string[] labels = { _("All Screens") };
-            string[] details = { _("Every screen, arranged as in Displays") };
+            string[] details = { _("Arranged as in Displays") };
             string key = "";
             var v = client.raw("Screens");
             if (v != null && v.is_of_type(new VariantType("a(ssiiiid)"))) {

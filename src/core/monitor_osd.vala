@@ -1,29 +1,29 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
     public class MonitorOsd : Object {
-        private Gtk.Window[] _osds = {};
+        private Sit.Window[] _osds = {};
 
-        public void show(Gtk.Application app, GLib.List<DisplayManager.Monitor> monitors) {
+        public void show(Sit.Application app, GLib.List<DisplayManager.Monitor> monitors) {
             hide();
             int idx = 0;
             foreach (var mon in monitors) {
                 if (!mon.enabled) { idx++; continue; }
-                var win = new Gtk.Window();
+                var win = new Sit.Window();
                 win.set_application(app);
-                GtkLayerShell.init_for_window(win);
-                GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY);
-                GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, false);
-                GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.BOTTOM, false);
-                GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, false);
-                GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.RIGHT, false);
+                Sit.LayerShell.init_for_window(win);
+                Sit.LayerShell.set_layer(win, Sit.LayerShell.Layer.OVERLAY);
+                Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.TOP, false);
+                Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.BOTTOM, false);
+                Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.LEFT, false);
+                Sit.LayerShell.set_anchor(win, Sit.LayerShell.Edge.RIGHT, false);
                 var gdk_mon = find_gdk_monitor_by_name(mon.name);
-                if (gdk_mon != null) GtkLayerShell.set_monitor(win, gdk_mon);
+                if (gdk_mon != null) Sit.LayerShell.set_monitor(win, gdk_mon);
                 win.add_css_class("singularity");
                 win.add_css_class("monitor-osd");
-                var lbl = new Gtk.Label((idx + 1).to_string());
+                var lbl = new Sit.Label((idx + 1).to_string());
                 lbl.add_css_class("monitor-osd-number");
                 win.set_child(lbl);
                 win.present();
@@ -37,13 +37,13 @@ namespace Singularity {
             _osds = {};
         }
 
-        private Gdk.Monitor? find_gdk_monitor_by_name(string name) {
-            var display = Gdk.Display.get_default();
+        private Sit.Monitor? find_gdk_monitor_by_name(string name) {
+            var display = Sit.Display.get_default();
             if (display == null) return null;
             var mons = display.get_monitors();
             uint n = mons.get_n_items();
             for (uint i = 0; i < n; i++) {
-                var mon = (Gdk.Monitor) mons.get_item(i);
+                var mon = (Sit.Monitor) mons.get_item(i);
                 if (mon.get_connector() == name) return mon;
             }
             return null;

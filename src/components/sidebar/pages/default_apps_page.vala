@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -195,7 +195,7 @@ namespace Singularity.SidebarPages {
 
             var mime_row = new ActionRow(_("MIME Type"));
             var mime_entry = new Entry();
-            mime_entry.placeholder_text = _("e.g. application/x-custom");
+            mime_entry.placeholder_text = _("application/x-custom");
             mime_entry.hexpand = true;
             mime_entry.valign = Align.CENTER;
             mime_row.add_suffix(mime_entry);
@@ -210,7 +210,7 @@ namespace Singularity.SidebarPages {
             AppInfo? chosen_app = null;
             app_btn.clicked.connect(() => {
                 var dialog = new AppChooserDialog.for_content_type(
-                    get_root() as Gtk.Window ?? null,
+                    get_root() as Sit.Window ?? null,
                     DialogFlags.MODAL,
                     mime_entry.get_text() == "" ? "*" : mime_entry.get_text()
                 );

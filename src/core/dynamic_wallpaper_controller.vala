@@ -255,11 +255,11 @@ namespace Singularity {
         private static void target_size(out int w, out int h) {
             w = 0;
             h = 0;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display != null) {
                 var monitors = display.get_monitors();
                 for (uint i = 0; i < monitors.get_n_items(); i++) {
-                    var monitor = monitors.get_item(i) as Gdk.Monitor;
+                    var monitor = monitors.get_item(i) as Sit.Monitor;
                     if (monitor == null) continue;
                     w = int.max(w, monitor.geometry.width * monitor.scale_factor);
                     h = int.max(h, monitor.geometry.height * monitor.scale_factor);

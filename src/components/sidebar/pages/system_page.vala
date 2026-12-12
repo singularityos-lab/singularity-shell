@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -131,10 +131,10 @@ namespace Singularity.SidebarPages {
 
             _components = {};
             var comp_group = new PreferencesGroup(null,
-                _("Versions, licenses and build details of the components the session relies on"));
+                "");
             load_components.begin(comp_group);
             components_page.add_group(comp_group);
-            details_group.add_row(subpages.link(_("System Components"), _("Versions and licenses of what the session relies on"),
+            details_group.add_row(subpages.link(_("System Components"), "",
                 "application-x-addon-symbolic", components_page, "system-components"));
 
             var graphics_group = new PreferencesGroup(_("Advanced"));
@@ -146,7 +146,7 @@ namespace Singularity.SidebarPages {
             for (int i = 0; i < gfx_values.length; i++)
                 if (gfx_values[i] == cur_mode) cur_label = gfx_labels[i];
             var gfx_row = new SelectionRow(_("Rendering"), gfx_labels, cur_label);
-            gfx_row.subtitle = _("Software is a safe fallback if the screen glitches or crashes. Restart to apply.");
+            gfx_row.subtitle = _("Software rendering for screen glitches or crashes. Applies after a restart.");
             gfx_row.selected.connect((val) => {
                 for (int i = 0; i < gfx_labels.length; i++)
                     if (gfx_labels[i] == val) gfx_settings.set_string("rendering-mode", gfx_values[i]);
@@ -157,10 +157,10 @@ namespace Singularity.SidebarPages {
             var preview_group = graphics_group;
             var settings = new GLib.Settings("dev.sinty.desktop");
             bool preview_enabled = settings.get_boolean("preview-features-enabled");
-            var preview_row = new SwitchRow(_("Preview Features"), _("Enable experimental features like Auto-Tiling"), preview_enabled);
+            var preview_row = new SwitchRow(_("Preview Features"), _("Experimental features such as Auto-Tiling"), preview_enabled);
             settings.bind("preview-features-enabled", preview_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             preview_group.add_row(preview_row);
-            var dev_row = new SwitchRow(_("Developer Mode"), _("Show the Developer settings page"), settings.get_boolean("developer-mode"));
+            var dev_row = new SwitchRow(_("Developer Mode"), "", settings.get_boolean("developer-mode"));
             settings.bind("developer-mode", dev_row.switch_btn, "active", SettingsBindFlags.DEFAULT);
             preview_group.add_row(dev_row);
         }
@@ -309,7 +309,7 @@ namespace Singularity.SidebarPages {
         internal string get_distro_icon_name() {
             string? logo_icon = HardwareInfo.os_release("LOGO");
             string? distro_id = HardwareInfo.os_release("ID");
-            var icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            var icon_theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
             if (logo_icon != null && logo_icon != "" && icon_theme.has_icon(logo_icon)) {
                 return logo_icon;
             }

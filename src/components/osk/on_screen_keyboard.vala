@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class OnScreenKeyboard : Gtk.Window {
+    public class OnScreenKeyboard : Sit.Window {
         private const uint SHIFT = 1;
         private const uint CTRL = 2;
         private const uint ALT = 4;
@@ -118,18 +118,18 @@ namespace Singularity {
         public bool remote { get; private set; default = false; }
         public signal void remote_done(bool accepted);
 
-        public OnScreenKeyboard(Gtk.Application app) {
+        public OnScreenKeyboard(Sit.Application app) {
             Object(application: app);
             current = this;
             settings = new GLib.Settings("dev.sinty.desktop");
 
             init_for_window(this);
             set_namespace(this, "singularity-osk");
-            set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             auto_exclusive_zone_enable(this);
 
             add_css_class("singularity");
@@ -360,7 +360,7 @@ namespace Singularity {
             sync_local_focus();
         }
 
-        private void track_local_window(Gtk.Window window) {
+        private void track_local_window(Sit.Window window) {
             if (window == this || window.get_data<bool>("osk-tracked")) return;
             window.set_data<bool>("osk-tracked", true);
             window.notify["focus-widget"].connect(sync_local_focus);
@@ -380,8 +380,8 @@ namespace Singularity {
         }
 
         private static bool takes_text(Widget? widget) {
-            if (widget is Gtk.Text) return ((Gtk.Text) widget).editable;
-            if (widget is Gtk.TextView) return ((Gtk.TextView) widget).editable;
+            if (widget is Sit.Text) return ((Sit.Text) widget).editable;
+            if (widget is Sit.TextView) return ((Sit.TextView) widget).editable;
             return false;
         }
 
@@ -467,9 +467,9 @@ namespace Singularity {
         }
 
         private static bool compact_screen() {
-            var monitors = Gdk.Display.get_default().get_monitors();
+            var monitors = Sit.Display.get_default().get_monitors();
             if (monitors.get_n_items() == 0) return false;
-            var monitor = (Gdk.Monitor) monitors.get_item(0);
+            var monitor = (Sit.Monitor) monitors.get_item(0);
             var area = monitor.geometry;
             return area.width < 640 || area.height > area.width;
         }
@@ -743,7 +743,7 @@ namespace Singularity {
             close_accents();
             var ime = InputMethodService.get_default();
             ime.osk_other_key();
-            if (!ime.commit_text(text)) Singularity.osk_press_keysym(Gdk.unicode_to_keyval(text.get_char()), 0);
+            if (!ime.commit_text(text)) Singularity.osk_press_keysym(Sit.unicode_to_keyval(text.get_char()), 0);
             latched = 0;
             refresh();
         }

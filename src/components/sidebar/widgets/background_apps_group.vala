@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -7,7 +7,7 @@ namespace Singularity {
         private BackgroundApps apps;
 
         public BackgroundAppsGroup() {
-            Object(title: _("Background Apps"), description: _("Running with no open windows."));
+            Object(title: _("Background Apps"), description: "");
             add_css_class("background-apps-group");
             visible = false;
             apps = BackgroundApps.get_default();

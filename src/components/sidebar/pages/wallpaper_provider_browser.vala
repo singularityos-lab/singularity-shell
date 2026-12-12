@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Gee;
 using Singularity.Widgets;
 
@@ -241,7 +241,7 @@ namespace Singularity.Shell {
             }
             rebuild_provider_row(first_provider);
             if (first_provider != "") select_provider(first_provider);
-            else status.label = _("Enable a wallpaper source plugin to browse additional wallpapers.");
+            else status.label = _("Requires a wallpaper source plugin.");
         }
 
         private void rebuild_provider_row(string current) {
@@ -278,7 +278,7 @@ namespace Singularity.Shell {
                 if (gen != generation) return;
                 photo_page_count = result.page_count;
                 foreach (var item in result.items) add_card(item);
-                result_status = result.stale ? _("Showing cached %s results; refresh failed.").printf(provider.display_name)
+                result_status = result.stale ? _("Refresh failed, showing cached %s results.").printf(provider.display_name)
                     : _("%s · page %d of %d · %d images").printf(provider.display_name, photo_page, photo_page_count, cards.size);
             } catch (Error e) {
                 result_status = _("%s search failed: %s").printf(provider.display_name, e.message);
@@ -343,12 +343,12 @@ namespace Singularity.Shell {
                     active_category_id = categories[0].id;
                     browse_category.begin(active_category_id);
                 } else {
-                    status.label = _("Select a category to browse.");
+                    status.label = "";
                 }
             } catch (Error e) {
                 if (gen != generation) return;
                 loading = false;
-                status.label = _("Could not load %s choices: %s").printf(provider.display_name, e.message);
+                status.label = _("Couldn't load %s choices: %s").printf(provider.display_name, e.message);
                 update_controls();
             }
         }
@@ -377,7 +377,7 @@ namespace Singularity.Shell {
                 reset_thumbnail_loading();
                 grid.remove_all();
                 loading = false;
-                status.label = _("Select a category to browse.");
+                status.label = "";
                 update_controls();
                 return;
             }
@@ -398,7 +398,7 @@ namespace Singularity.Shell {
             }
             if (provider_row.current_value == "") {
                 loading = false;
-                status.label = _("No usable wallpaper providers.");
+                status.label = _("No wallpaper providers.");
                 update_controls();
                 return;
             }
@@ -425,7 +425,7 @@ namespace Singularity.Shell {
             var cancel = request;
             if (provider_row.current_value == "") {
                 loading = false;
-                status.label = _("No usable wallpaper providers.");
+                status.label = _("No wallpaper providers.");
                 update_controls();
                 return;
             }
@@ -782,7 +782,7 @@ namespace Singularity.Shell {
             queue_viewport_thumbnails();
             if (!loading && active_import_key == "") {
                 if (cards.size == 0) status.label = _("No importable wallpapers for this category.");
-                else if (count == 0) status.label = _("No matches among loaded wallpapers. Clear the filter or refresh.");
+                else if (count == 0) status.label = _("No matches. Clear the filter or refresh.");
                 else status.label = _("%d wallpapers shown · %d loaded").printf(count, cards.size);
             }
         }
@@ -861,7 +861,7 @@ namespace Singularity.Shell {
                 card.button = new Button.with_label(_("Set as Wallpaper"));
                 card.button.clicked.connect(() => {
                     if (LocalWallpaper.apply(card.item.local_path)) status.label = _("Wallpaper changed.");
-                    else status.label = _("This image is no longer available.");
+                    else status.label = _("Image no longer available.");
                 });
             } else {
                 card.button = new Button.with_label(imported_keys.contains(item.key) ? _("Added") : _("Import"));
@@ -1035,7 +1035,7 @@ namespace Singularity.Shell {
                 int captured_index = i;
                 Idle.add(() => {
                     if (gen == generation && thumbnail_requested.contains(captured_index) && captured_card.card != null)
-                        captured_card.card.set_paintable(Gdk.Texture.for_pixbuf(captured_pb));
+                        captured_card.card.set_paintable(Singularity.Imaging.texture_from_pixbuf(captured_pb));
                     return GLib.Source.REMOVE;
                 });
             }

@@ -1,9 +1,9 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.LockScreen {
 
-    public class LockScreenApp : Gtk.Application {
+    public class LockScreenApp : Sit.Application {
         public LockScreenWindow? window;
 
         public LockScreenApp() {
@@ -19,10 +19,10 @@ namespace Singularity.LockScreen {
             Singularity.Style.StyleManager.get_default().apply_accent_color(
                 settings.get_string("accent-color"));
 
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             var monitors = display.get_monitors();
             for (uint i = 0; i < monitors.get_n_items(); i++) {
-                var mon = (Gdk.Monitor) monitors.get_item(i);
+                var mon = (Sit.Monitor) monitors.get_item(i);
                 window = new LockScreenWindow(this, mon);
                 window.present();
             }
@@ -51,29 +51,29 @@ namespace Singularity.LockScreen {
         });
     }
 
-    public class LockScreenWindow : Gtk.Window {
+    public class LockScreenWindow : Sit.Window {
         private PasswordEntry _password_entry;
         private Label _status_label;
         private Label _big_time;
         private Label _date_label;
-        private Gtk.Image _avatar;
+        private Sit.Image _avatar;
         private uint _clock_timer_id = 0;
         private bool _authenticating = false;
 
-        public LockScreenWindow(Gtk.Application app, Gdk.Monitor monitor) {
+        public LockScreenWindow(Sit.Application app, Sit.Monitor monitor) {
             Object(application: app);
 
             add_css_class("lock-screen-window");
 
-            GtkLayerShell.init_for_window(this);
-            GtkLayerShell.set_monitor(this, monitor);
-            GtkLayerShell.set_layer(this, GtkLayerShell.Layer.OVERLAY);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.TOP, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.LEFT, true);
-            GtkLayerShell.set_anchor(this, GtkLayerShell.Edge.RIGHT, true);
-            GtkLayerShell.set_exclusive_zone(this, -1);
-            GtkLayerShell.set_keyboard_mode(this, GtkLayerShell.KeyboardMode.EXCLUSIVE);
+            Sit.LayerShell.init_for_window(this);
+            Sit.LayerShell.set_monitor(this, monitor);
+            Sit.LayerShell.set_layer(this, Sit.LayerShell.Layer.OVERLAY);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.TOP, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.LEFT, true);
+            Sit.LayerShell.set_anchor(this, Sit.LayerShell.Edge.RIGHT, true);
+            Sit.LayerShell.set_exclusive_zone(this, -1);
+            Sit.LayerShell.set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.EXCLUSIVE);
 
             decorated = false;
             resizable = false;
@@ -85,7 +85,7 @@ namespace Singularity.LockScreen {
             bg.add_css_class("lock-screen-bg");
             bg.hexpand = true;
             bg.vexpand = true;
-            var bg_picture = new Gtk.Picture();
+            var bg_picture = new Sit.Picture();
             bg_picture.hexpand = true;
             bg_picture.vexpand = true;
             bg_picture.content_fit = ContentFit.COVER;
@@ -135,7 +135,7 @@ namespace Singularity.LockScreen {
             }
         }
 
-        private Gtk.Widget build_user_card() {
+        private Sit.Widget build_user_card() {
             var card_outer = new Overlay();
             card_outer.halign = Align.CENTER;
 
@@ -174,7 +174,7 @@ namespace Singularity.LockScreen {
 
             card_outer.set_child(card);
 
-            _avatar = new Gtk.Image();
+            _avatar = new Sit.Image();
             _avatar.pixel_size = 112;
             _avatar.add_css_class("greeter-avatar");
             _avatar.halign = Align.CENTER;
@@ -246,7 +246,7 @@ namespace Singularity.LockScreen {
             });
         }
 
-        private void load_wallpaper(Gtk.Picture picture) {
+        private void load_wallpaper(Sit.Picture picture) {
             try {
                 var s = new GLib.Settings("dev.sinty.desktop");
                 string uri = s.get_string("background-picture-uri");

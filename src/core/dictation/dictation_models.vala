@@ -295,7 +295,7 @@ namespace Singularity.Dictation {
             }
             if (checksum.get_string() != info.sha256) {
                 FileUtils.unlink(part);
-                throw new IOError.INVALID_DATA(_("The downloaded file did not match its checksum"));
+                throw new IOError.INVALID_DATA(_("The download failed checksum verification"));
             }
             if (info.archive) {
                 yield extract(part, dir, info);
@@ -311,7 +311,7 @@ namespace Singularity.Dictation {
             var process = new Subprocess(SubprocessFlags.STDERR_SILENCE, helper, "--extract", archive, dir);
             yield process.wait_async(cancellable);
             if (!process.get_successful() || !ModelCatalog.is_vosk_model(info.install_path())) {
-                throw new IOError.FAILED(_("The model archive could not be unpacked"));
+                throw new IOError.FAILED(_("Couldn't unpack the model archive"));
             }
         }
 

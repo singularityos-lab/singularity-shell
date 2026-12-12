@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -43,14 +43,14 @@ namespace Singularity.SidebarPages {
                 var missing = new StatusPage();
                 missing.icon_name = "aegis-security";
                 missing.title = _("Sinty Aegis Is Not Running");
-                missing.description = _("Public alerts and the emergency screen need the Sinty Aegis service.");
+                missing.description = _("Public alerts and the emergency screen require Sinty Aegis.");
                 add_widget(missing);
                 return;
             }
 
             var alerts = new PreferencesGroup(_("Public Alerts"),
-                _("Official warnings and earthquakes for the place this computer is in. A danger turns the top bar red and stays for five minutes. Everything else is a quiet line in the top bar."));
-            enabled = new SwitchRow(_("Follow Public Alerts"), _("From the authorities of your country and two earthquake catalogues"));
+                _("Official warnings and earthquakes for this location. Dangers turn the top bar red for five minutes, other alerts show a line in the top bar."));
+            enabled = new SwitchRow(_("Follow Public Alerts"), _("National authorities and two earthquake catalogues"));
             enabled.switch_btn.notify["active"].connect(() => changed());
             alerts.add_row(enabled);
             severity = new SelectionRow.with_options(_("Show Alerts From"), options({
@@ -61,31 +61,31 @@ namespace Singularity.SidebarPages {
             magnitude = new SelectionRow.with_options(_("Earthquakes From Magnitude"), options({
                 { "3", "3.0" }, { "3.5", "3.5" }, { "4", "4.0" }, { "4.5", "4.5" }, { "5", "5.0" }
             }), "3.5");
-            magnitude.subtitle = _("Only earthquakes that can be felt where you are");
+            magnitude.subtitle = _("Only earthquakes felt at your location");
             magnitude.selected.connect((id) => changed());
             alerts.add_row(magnitude);
-            sources = new ActionRow(_("Sources"), _("Looking for the authorities of your country"), "network-server-symbolic");
+            sources = new ActionRow(_("Sources"), _("Finding national authorities…"), "network-server-symbolic");
             alerts.add_row(sources);
             add_group(alerts);
 
             var place = new PreferencesGroup(_("Your Place"),
-                _("Leave these empty to use the country and city of your time zone."));
+                _("Empty uses the country and city of the time zone."));
             country = new EntryRow(_("Country"));
-            country.placeholder_text = _("Two letters, like it or us");
+            country.placeholder_text = _("Two letters, such as it or us");
             country.entry_changed.connect(() => changed());
             place.add_row(country);
             places = new EntryRow(_("Regions"));
-            places.placeholder_text = _("Names used by your authority, separated by commas");
+            places.placeholder_text = _("Names used by the authority, separated by commas");
             places.entry_changed.connect(() => changed());
             place.add_row(places);
             position = new EntryRow(_("Position"));
-            position.placeholder_text = _("Latitude and longitude, like 41.90, 12.50");
+            position.placeholder_text = _("Latitude and longitude, such as 41.90, 12.50");
             position.entry_changed.connect(() => changed());
             place.add_row(position);
             add_group(place);
 
             var emergency = new PreferencesGroup(_("Emergency Call"),
-                _("Shown on the emergency screen, which you can open from any alert."));
+                _("Shown on the emergency screen, reachable from any alert."));
             numbers = new ActionRow(_("Emergency Numbers Here"), "", "call-start-symbolic");
             emergency.add_row(numbers);
             contact_name = new EntryRow(_("Emergency Contact"));
@@ -97,7 +97,7 @@ namespace Singularity.SidebarPages {
             add_group(emergency);
 
             var medical = new PreferencesGroup(_("Medical Details"),
-                _("What someone helping you should know. Kept on this computer only."));
+                _("Stored on this computer only."));
             medical_name = new EntryRow(_("Name"));
             blood = new EntryRow(_("Blood Type"));
             allergies = new EntryRow(_("Allergies"));
@@ -108,13 +108,13 @@ namespace Singularity.SidebarPages {
                 r.entry_changed.connect(() => changed());
                 medical.add_row(r);
             }
-            on_lock = new SwitchRow(_("Show on the Emergency Screen"), _("Anyone can read these details from the emergency screen"));
+            on_lock = new SwitchRow(_("Show on the Emergency Screen"), _("Readable by anyone from the emergency screen"));
             on_lock.switch_btn.notify["active"].connect(() => changed());
             medical.add_row(on_lock);
             add_group(medical);
 
             var test = new PreferencesGroup(_("Try It"));
-            var loud = new ActionRow(_("Send a Test Danger"), _("The red top bar and the alert card, for five minutes"), "aegis-national-symbolic");
+            var loud = new ActionRow(_("Send a Test Danger"), _("Red top bar and alert card for five minutes"), "aegis-national-symbolic");
             loud.activatable = true;
             loud.activated.connect(() => client.test.begin("national"));
             test.add_row(loud);
@@ -183,7 +183,7 @@ namespace Singularity.SidebarPages {
                 numbers.subtitle = "%s  ·  %s".printf(member(o, "country").up(), string.joinv(", ", list));
                 string[] names = {};
                 foreach (var n in o.get_array_member("sources").get_elements()) names += n.get_string();
-                sources.subtitle = names.length > 0 ? string.joinv(", ", names) : _("No authority of this country publishes alerts online. Earthquakes still work.");
+                sources.subtitle = names.length > 0 ? string.joinv(", ", names) : _("No online alerts from this country's authorities. Earthquakes still work.");
             } catch (Error e) {
                 numbers.subtitle = "112";
             }

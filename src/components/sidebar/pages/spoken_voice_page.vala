@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -35,20 +35,20 @@ namespace Singularity.SidebarPages {
             missing = new StatusPage();
             missing.icon_name = "audio-speakers";
             missing.title = _("Speech Not Available");
-            missing.description = _("The speech service of the system is not running, so text cannot be read aloud.");
+            missing.description = _("The speech service is not running.");
             missing.compact = true;
             missing.visible = false;
             add_widget(missing);
 
             voice_group = new PreferencesGroup(_("Reading Aloud"));
-            voice_group.description = _("The voice apps use to read text aloud. Automatic picks a voice for the language of the system.");
+            voice_group.description = _("Automatic matches the system language.");
             voice_row = new SelectionRow.with_options(_("Voice"), new Gee.ArrayList<Singularity.Core.AppSettingOption>(), "");
             voice_row.selected.connect((id) => {
                 if (syncing) return;
                 set_property_value("Voice", new Variant.string(id));
             });
             voice_group.add_row(voice_row);
-            var try_row = new ActionRow(_("Try the Voice"), _("Hear a short sentence"));
+            var try_row = new ActionRow(_("Try the Voice"), "");
             try_row.activatable = false;
             var try_btn = new Button.with_label(_("Play"));
             try_btn.valign = Align.CENTER;
@@ -58,13 +58,13 @@ namespace Singularity.SidebarPages {
             add_group(voice_group);
 
             speech_group = new PreferencesGroup(_("Speech"));
-            rate_scale = slider(speech_group, _("Speed"), _("How fast the voice speaks"), 0.5, 2.5, 0.05, "%.2f×");
-            pitch_scale = slider(speech_group, _("Pitch"), _("How high the voice sounds"), 0.5, 2, 0.05, "%.2f×");
-            volume_scale = slider(speech_group, _("Volume"), _("How loud the voice is, next to the other sounds"), 0, 1.5, 0.05, "%.0f%%", 100);
+            rate_scale = slider(speech_group, _("Speed"), "", 0.5, 2.5, 0.05, "%.2f×");
+            pitch_scale = slider(speech_group, _("Pitch"), "", 0.5, 2, 0.05, "%.2f×");
+            volume_scale = slider(speech_group, _("Volume"), _("Relative to other sounds"), 0, 1.5, 0.05, "%.0f%%", 100);
             add_group(speech_group);
 
             natural_group = new PreferencesGroup(_("Natural Voices"));
-            natural_group.description = _("Voices that sound like a person. Each one is a download of tens of megabytes, checked before it is installed, and then works without a connection.");
+            natural_group.description = _("Human-sounding voices. Each is a verified download of tens of megabytes and works offline.");
             natural_group.visible = false;
             add_group(natural_group);
 
@@ -209,7 +209,7 @@ namespace Singularity.SidebarPages {
                 else others.add(opt);
             }
             var options = new Gee.ArrayList<Singularity.Core.AppSettingOption>();
-            options.add(option("", _("Automatic"), _("A voice for the language of the system")));
+            options.add(option("", _("Automatic"), ""));
             options.add_all(natural);
             options.add_all(local);
             options.add_all(others);
@@ -257,7 +257,7 @@ namespace Singularity.SidebarPages {
             natural_group.visible = true;
             var reply = yield call("AvailableVoices", new Variant("(s)", ""));
             if (reply == null) {
-                var row = new ActionRow(_("The list of voices cannot be downloaded right now"), _("Check the connection and open this page again."));
+                var row = new ActionRow(_("Couldn't download the voice list"), _("Check the connection and reopen this page."));
                 row.activatable = false;
                 natural_group.add_row(row);
                 natural_rows += row;
@@ -265,7 +265,7 @@ namespace Singularity.SidebarPages {
             }
             var list = reply.get_child_value(0);
             if (list.n_children() == 0) {
-                var row = new ActionRow(_("No natural voice speaks the language of the system yet"), null);
+                var row = new ActionRow(_("No natural voice for the system language"), null);
                 row.activatable = false;
                 natural_group.add_row(row);
                 natural_rows += row;

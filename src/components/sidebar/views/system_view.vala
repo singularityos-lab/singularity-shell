@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -88,7 +88,7 @@ namespace Singularity {
             header.append(snap_btn);
             snap_btn.clicked.connect(() => {
                 hide_sidebar();
-                var app = (Gtk.Application) GLib.Application.get_default();
+                var app = (Sit.Application) GLib.Application.get_default();
                 var tool = Singularity.ScreenshotTool.get_default(app);
                 if (!tool.ensure_screenshots()) return;
                 // prepare_for_invocation() resolves _target_monitor/_target_connector
@@ -402,10 +402,10 @@ namespace Singularity {
                             string ssid, pw; bool wpa3;
                             NetworkPage.ensure_hotspot_credentials(hs, out ssid, out pw, out wpa3);
                             if (network.hotspot_needs_disconnect()) {
-                                var app = GLib.Application.get_default() as Gtk.Application;
+                                var app = GLib.Application.get_default() as Sit.Application;
                                 var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Start Wi-Fi Hotspot?"),
                                     "network-wireless-hotspot-symbolic",
-                                    _("Your current Wi-Fi connection will be disconnected, because the adapter can only join a network or host a hotspot, not both."),
+                                    _("This disconnects the current Wi-Fi. The adapter cannot join a network and host a hotspot at once."),
                                     _("Start Hotspot"), Singularity.Widgets.ConfirmDialog.ActionStyle.SUGGESTED);
                                 dlg.response.connect((r) => {
                                     if (r == Singularity.Widgets.ConfirmDialog.Response.PRIMARY)
@@ -486,7 +486,7 @@ namespace Singularity {
                         _inactive_tile_grid.add_css_class("quick-settings-inactive-grid");
 
                         var compact_row = new SwitchRow(_("Compact Mode"),
-                            _("Show quick settings as icon controls"),
+                            _("Icon-only quick settings"),
                             settings.get_boolean("quick-settings-compact"));
                         settings.bind("quick-settings-compact", compact_row.switch_btn,
                             "active", SettingsBindFlags.DEFAULT);
@@ -702,7 +702,7 @@ namespace Singularity {
 
         private void confirm_session_action(string title, string icon, string description,
                                             string button_label, owned PowerConfirmDialog.ConfirmCallback action) {
-            var app = (Gtk.Application) GLib.Application.get_default();
+            var app = (Sit.Application) GLib.Application.get_default();
             var dlg = new PowerConfirmDialog(app, title, icon, description, button_label, (owned) action);
             dlg.open_dialog();
         }
@@ -761,17 +761,17 @@ namespace Singularity {
             item.editor.add_overlay(action);
 
             var drag = item.drag;
-            drag.actions = Gdk.DragAction.MOVE;
-            drag.prepare.connect((x, y) => new Gdk.ContentProvider.for_value(id));
+            drag.actions = Sit.DragAction.MOVE;
+            drag.prepare.connect((x, y) => new Sit.ContentProvider.for_value(id));
             drag.drag_begin.connect((source) => item.editor.add_css_class("dragging"));
             drag.drag_end.connect((source, action_taken, delete_data) =>
                 item.editor.remove_css_class("dragging"));
             item.editor.add_controller(drag);
 
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.enter.connect((x, y) => {
                 set_drop_target(item);
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect(() => clear_tile_drop_target());
             drop.drop.connect((value, x, y) => {
@@ -920,7 +920,7 @@ namespace Singularity {
                 item.action.visible = _editing_tiles;
                 item.action.can_target = _editing_tiles;
                 item.drag.actions = _editing_tiles
-                    ? Gdk.DragAction.MOVE : (Gdk.DragAction) 0;
+                    ? Sit.DragAction.MOVE : (Sit.DragAction) 0;
                 item.tile.can_target = !_editing_tiles;
                 item.wrapper.can_target = !_editing_tiles;
                 if (active) _tile_grid.append(item.editor);
@@ -1031,7 +1031,7 @@ namespace Singularity {
         }
 
         private void configure_tile_drop_target(FlowBox grid, bool active) {
-            var drop = new DropTarget(typeof(string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget(typeof(string), Sit.DragAction.MOVE);
             drop.drop.connect((value, x, y) => {
                 string? dragged = value.get_string();
                 clear_tile_drop_target();

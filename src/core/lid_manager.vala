@@ -50,7 +50,7 @@ namespace Singularity {
                 UnixFDList out_fds;
                 var reply = yield bus.call_with_unix_fd_list("org.freedesktop.login1", "/org/freedesktop/login1",
                     "org.freedesktop.login1.Manager", "Inhibit",
-                    new Variant("(ssss)", "handle-lid-switch", "Singularity", _("The desktop decides what closing the lid does"), "block"),
+                    new Variant("(ssss)", "handle-lid-switch", "Singularity", _("Set by the desktop"), "block"),
                     new VariantType("(h)"), DBusCallFlags.NONE, -1, null, null, out out_fds);
                 int32 index;
                 reply.get("(h)", out index);

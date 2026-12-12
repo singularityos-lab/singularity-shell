@@ -1,9 +1,9 @@
-using Gtk;
-using GtkLayerShell;
+using Sit;
+using Sit.LayerShell;
 
 namespace Singularity {
 
-    public class PhoneNavBar : Gtk.Window {
+    public class PhoneNavBar : Sit.Window {
         private const double HOME_SWIPE = 40.0;
         private const double PULL_SLOP = 12.0;
         private const double SWITCH_SWIPE = 70.0;
@@ -30,16 +30,16 @@ namespace Singularity {
 
         public HomeGesture? gesture { get; set; default = null; }
 
-        public PhoneNavBar(Gtk.Application app, Gdk.Monitor monitor, bool handle_only = false) {
+        public PhoneNavBar(Sit.Application app, Sit.Monitor monitor, bool handle_only = false) {
             Object(application: app);
             init_for_window(this);
             set_monitor(this, monitor);
             set_namespace(this, "singularity-phone-nav");
-            set_layer(this, handle_only ? GtkLayerShell.Layer.OVERLAY : GtkLayerShell.Layer.TOP);
-            set_anchor(this, GtkLayerShell.Edge.BOTTOM, true);
-            set_anchor(this, GtkLayerShell.Edge.LEFT, !handle_only);
-            set_anchor(this, GtkLayerShell.Edge.RIGHT, !handle_only);
-            set_keyboard_mode(this, GtkLayerShell.KeyboardMode.NONE);
+            set_layer(this, handle_only ? Sit.LayerShell.Layer.OVERLAY : Sit.LayerShell.Layer.TOP);
+            set_anchor(this, Sit.LayerShell.Edge.BOTTOM, true);
+            set_anchor(this, Sit.LayerShell.Edge.LEFT, !handle_only);
+            set_anchor(this, Sit.LayerShell.Edge.RIGHT, !handle_only);
+            set_keyboard_mode(this, Sit.LayerShell.KeyboardMode.NONE);
             if (!handle_only) auto_exclusive_zone_enable(this);
             add_css_class("singularity");
             add_css_class("singularity-shell");
@@ -53,7 +53,7 @@ namespace Singularity {
             var home = new Button();
             home.add_css_class("phone-nav-home");
             home.tooltip_text = _("Home");
-            home.update_property(Gtk.AccessibleProperty.LABEL, _("Home"), -1);
+            home.update_property(Sit.AccessibleProperty.LABEL, _("Home"), -1);
             var pill = new Box(Orientation.HORIZONTAL, 0);
             pill.add_css_class("phone-nav-pill");
             _pill_motion = new Singularity.Animation.MotionBin(pill);
@@ -228,7 +228,7 @@ namespace Singularity {
             var b = new Button.from_icon_name(icon);
             b.add_css_class("phone-nav-button");
             b.tooltip_text = label;
-            b.update_property(Gtk.AccessibleProperty.LABEL, label, -1);
+            b.update_property(Sit.AccessibleProperty.LABEL, label, -1);
             return b;
         }
     }

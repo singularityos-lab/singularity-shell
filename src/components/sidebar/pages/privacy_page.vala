@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -30,53 +30,53 @@ namespace Singularity.SidebarPages {
 
         public static PrivacyCategory[] all() {
             var camera = new PrivacyCategory("camera", _("Camera"), "camera-web-symbolic", "camera-web",
-                _("Apps that asked to use a camera. Turn an app off to block it."),
-                _("No Camera Requests"), _("Apps that ask to use a camera appear here."));
+                "",
+                _("No Camera Requests"), "");
             camera.master_key = "privacy-camera-enabled";
             camera.master_title = _("Camera Access");
-            camera.master_subtitle = _("Let apps ask to use cameras");
+            camera.master_subtitle = "";
 
             var microphone = new PrivacyCategory("microphone", _("Microphone"), "audio-input-microphone-symbolic",
                 "audio-input-microphone",
-                _("Apps allowed to record sound. Blocking depends on the audio system of this computer."),
-                _("No Microphone Requests"), _("Apps that ask to record sound appear here."));
+                _("Blocking depends on the audio system."),
+                _("No Microphone Requests"), "");
             microphone.master_key = "privacy-microphone-enabled";
             microphone.master_title = _("Microphone Access");
-            microphone.master_subtitle = _("Let apps ask to record sound");
+            microphone.master_subtitle = "";
 
             var location = new PrivacyCategory("location", _("Location"), "find-location-symbolic", "find-location",
-                _("Apps that asked for your location."),
-                _("No Location Requests"), _("Apps that ask where you are appear here."));
+                "",
+                _("No Location Requests"), "");
             location.master_key = "privacy-location-enabled";
             location.master_title = _("Location Services");
-            location.master_subtitle = _("Let apps ask for your location");
+            location.master_subtitle = "";
 
             return {
                 camera,
                 microphone,
                 location,
                 new PrivacyCategory("screenshot", _("Screenshots"), "applets-screenshooter-symbolic", "applets-screenshooter",
-                    _("Apps allowed to take screenshots without asking each time."),
-                    _("No Screenshot Requests"), _("Apps that ask to take screenshots appear here.")),
+                    _("Allowed without asking each time."),
+                    _("No Screenshot Requests"), ""),
                 new PrivacyCategory("screencast", _("Screen Sharing"), "video-display-symbolic", "video-display",
-                    _("Apps that can share or record your screen again without asking."),
-                    _("No Saved Screen Sharing"), _("Apps you let share your screen appear here when they remember the choice.")),
+                    _("Allowed without asking again."),
+                    _("No Saved Screen Sharing"), ""),
                 new PrivacyCategory("background", _("Background Activity"), "system-run-symbolic", "system-run",
-                    _("Apps allowed to keep running with no open windows."),
-                    _("No Background Apps"), _("Apps that keep running after you close them appear here.")),
+                    _("Allowed to run without windows."),
+                    _("No Background Apps"), ""),
                 new PrivacyCategory("autostart", _("Autostart"), "system-run-symbolic", "singularity-autostart",
-                    _("Apps that asked to start when you log in."),
-                    _("No Apps Start at Login"), _("Apps that ask to start when you log in appear here.")),
+                    "",
+                    _("No Apps Start at Login"), ""),
                 new PrivacyCategory("shortcuts", _("Global Shortcuts"), "input-keyboard-symbolic", "input-keyboard",
-                    _("Keyboard shortcuts that work while the app is in the background."),
-                    _("No Global Shortcuts"), _("Apps that ask for shortcuts that work everywhere appear here.")),
+                    _("Shortcuts that work while the app is in the background."),
+                    _("No Global Shortcuts"), ""),
                 new PrivacyCategory("notifications", _("Notifications"), "preferences-system-notifications-symbolic",
                     "preferences-system-notifications",
-                    _("Apps allowed to show notifications through the notification portal."),
-                    _("No Notification Requests"), _("Sandboxed apps that send notifications appear here.")),
+                    _("Through the notification portal."),
+                    _("No Notification Requests"), ""),
                 new PrivacyCategory("files", _("File Access"), "folder-symbolic", "folder",
-                    _("Folders sandboxed apps can open without asking. Open an app to change them."),
-                    _("No Sandboxed Apps"), _("Flatpak apps and the folders they can open appear here."))
+                    _("Folders sandboxed apps open without asking."),
+                    _("No Sandboxed Apps"), "")
             };
         }
     }
@@ -99,7 +99,7 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.go_home());
 
             in_use_group = new PreferencesGroup(_("In Use Now"),
-                _("Apps using your camera or microphone, or running in the background."));
+                "");
             in_use_group.visible = false;
             add_group(in_use_group);
 
@@ -109,16 +109,16 @@ namespace Singularity.SidebarPages {
 
             var log_group = new PreferencesGroup(null);
             var log_row = new ActionRow(_("Access Log"),
-                _("When apps used the camera, the microphone or your location"), "document-open-recent-symbolic");
+                "", "document-open-recent-symbolic");
             log_row.activatable = true;
             log_row.add_suffix(PermissionRows.chevron());
             log_row.activated.connect(() => view.navigate_to(PrivacyLogPage.PAGE));
             log_group.add_row(log_row);
             add_group(log_group);
-            add_search_action(_("Access Log"), _("When apps used the camera, the microphone or your location"),
+            add_search_action(_("Access Log"), "",
                 () => view.navigate_to(PrivacyLogPage.PAGE));
 
-            var devices = new PreferencesGroup(_("Devices"), _("Choose which apps can use your hardware."));
+            var devices = new PreferencesGroup(_("Devices"), "");
             add_category_rows(devices, { "camera", "microphone", "location" });
             add_group(devices);
 
@@ -126,7 +126,7 @@ namespace Singularity.SidebarPages {
             add_category_rows(screen, { "screenshot", "screencast" });
             add_group(screen);
 
-            var activity = new PreferencesGroup(_("Activity"), _("What apps can do when you are not using them."));
+            var activity = new PreferencesGroup(_("Activity"), "");
             add_category_rows(activity, { "background", "autostart", "shortcuts", "notifications" });
             add_group(activity);
 
@@ -138,7 +138,7 @@ namespace Singularity.SidebarPages {
             add_search_action(_("One-Time Codes"), _("Codes from messages in text fields"), () => view.navigate_to("privacy"));
 
             add_group(new CrashReportsGroup());
-            add_search_action(_("Crash Reports"), _("What happens when an app quits unexpectedly"), () => view.navigate_to("privacy"));
+            add_search_action(_("Crash Reports"), "", () => view.navigate_to("privacy"));
 
             foreach (var category in PrivacyCategory.all()) {
                 string id = category.id;

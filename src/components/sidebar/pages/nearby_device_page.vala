@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.SidebarPages {
@@ -46,7 +46,7 @@ namespace Singularity.SidebarPages {
             add_widget(card);
 
             files_group = new PreferencesGroup(_("Files"));
-            always_row = new SwitchRow(_("Accept Files Without Asking"), _("Files from this device go straight to the Received Files folder"), false);
+            always_row = new SwitchRow(_("Accept Files Without Asking"), _("Saved straight to Received Files"), false);
             always_row.switch_btn.notify["active"].connect(() => {
                 if (syncing) return;
                 client.simple.begin("SetAlwaysAllowFiles", new Variant("(sb)", device_id, always_row.switch_btn.active));
@@ -98,20 +98,20 @@ namespace Singularity.SidebarPages {
                 var open = new Button.with_label(_("Open in Nearby"));
                 open.add_css_class("pill");
                 open.add_css_class("suggested-action");
-                open.tooltip_text = _("Send files, read messages and notifications, ring the device and control its media");
+                open.tooltip_text = "";
                 open.clicked.connect(() => NearbyClient.open_app(device_id));
                 actions.append(open);
             }
             actions.visible = actions.get_first_child() != null;
 
             more_group.clear();
-            var features = new ActionRow(_("Features"), _("Choose what this device can do"), "preferences-system-symbolic");
+            var features = new ActionRow(_("Features"), "", "preferences-system-symbolic");
             features.activatable = true;
             features.add_suffix(chevron());
             features.activated.connect(() => view.open_subpage(new NearbyFeaturesPage(view, device_id), "nearby-features"));
             more_group.add_row(features);
             if (d.has_plugin("runcommand")) {
-                var commands = new ActionRow(_("Commands"), _("Commands the device can run on this computer"), "utilities-terminal-symbolic");
+                var commands = new ActionRow(_("Commands"), "", "utilities-terminal-symbolic");
                 commands.activatable = true;
                 commands.add_suffix(chevron());
                 commands.activated.connect(() => view.open_subpage(new NearbyCommandsPage(view, device_id), "nearby-commands"));
@@ -130,9 +130,9 @@ namespace Singularity.SidebarPages {
         private void confirm_unpair() {
             var d = device;
             if (d == null) return;
-            var app = GLib.Application.get_default() as Gtk.Application;
+            var app = GLib.Application.get_default() as Sit.Application;
             var dlg = new Singularity.Shell.ShellConfirmDialog(app, _("Unpair %s?").printf(d.name), d.icon_name,
-                _("It will no longer share files, the clipboard or notifications with this computer until you pair again."),
+                _("Files, clipboard and notifications stop until you pair again."),
                 _("Unpair"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.response.connect((r) => {
                 if (r == ConfirmDialog.Response.PRIMARY) client.simple.begin("Unpair", new Variant("(s)", device_id));
@@ -148,7 +148,7 @@ namespace Singularity.SidebarPages {
             back_clicked.connect(() => view.show_page_name("nearby-device"));
             var client = NearbyClient.get_default();
             var d = client.find(device_id);
-            var group = new PreferencesGroup(_("On This Computer"), _("Turned off features ignore everything the device sends for them."));
+            var group = new PreferencesGroup(_("On This Computer"), _("Data for features turned off is ignored."));
             foreach (string plugin in client.features_for_settings(d)) {
                 var row = new SwitchRow(NearbyClient.feature_title(plugin), NearbyClient.feature_description(plugin), d != null && d.has_plugin(plugin));
                 string p = plugin;
@@ -168,7 +168,7 @@ namespace Singularity.SidebarPages {
             base(_("Commands"));
             back_btn.visible = true;
             back_clicked.connect(() => view.show_page_name("nearby-device"));
-            list_group = new PreferencesGroup(_("Allowed Commands"), _("The device can start these commands on this computer. Add only commands you trust."));
+            list_group = new PreferencesGroup(_("Allowed Commands"), _("The device can run these commands here. Add only commands you trust."));
             add_group(list_group);
             var add_group_widget = new PreferencesGroup(_("New Command"));
             var name = new EntryRow(_("Name"));
@@ -195,7 +195,7 @@ namespace Singularity.SidebarPages {
             var list = yield NearbyClient.get_default().list("ListCommands");
             list_group.clear();
             if (list.length == 0) {
-                var empty = new ActionRow(_("No Commands"), _("Add one below."), "utilities-terminal-symbolic");
+                var empty = new ActionRow(_("No Commands"), "", "utilities-terminal-symbolic");
                 list_group.add_row(empty);
                 return;
             }

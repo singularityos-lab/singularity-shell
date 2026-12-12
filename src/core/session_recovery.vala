@@ -167,7 +167,7 @@ namespace Singularity {
             var info = app_system.get_app_info(app_id) as DesktopAppInfo;
             if (info == null) return;
             try {
-                var ctx = Gdk.Display.get_default().get_app_launch_context();
+                var ctx = Sit.Display.get_default().get_app_launch_context();
                 info.launch(null, ctx);
             } catch (Error e) {
                 warning("session restore launch %s: %s", app_id, e.message);

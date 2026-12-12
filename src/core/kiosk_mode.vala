@@ -66,7 +66,7 @@ namespace Singularity {
         private void launch() {
             _started = get_monotonic_time();
             try {
-                _app.launch_uris_as_manager(new List<string>(), Gdk.Display.get_default().get_app_launch_context(),
+                _app.launch_uris_as_manager(new List<string>(), Sit.Display.get_default().get_app_launch_context(),
                     SpawnFlags.SEARCH_PATH | SpawnFlags.DO_NOT_REAP_CHILD, null, (info, pid) => {
                         _child_alive = true;
                         ChildWatch.add(pid, (child, status) => {

@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -16,7 +16,7 @@ namespace Singularity {
         private string current = "";
         private uint tick = 0;
 
-        public AegisDialog(Gtk.Application app) {
+        public AegisDialog(Sit.Application app) {
             Object(
                 application: app,
                 anchor_top: true,
@@ -244,9 +244,7 @@ namespace Singularity {
                 return;
             }
             bool line = o.get_int_member("lines") > 0;
-            var note = new Label(line
-                ? _("Choose a number to call it from this computer.")
-                : _("This computer has no phone line. Call one of these numbers from a phone."));
+            var note = new Label(line ? "" : _("This computer has no phone line. Call one of these numbers from a phone."));
             note.justify = Justification.CENTER;
             note.max_width_chars = 72;
             note.wrap = true;
@@ -276,7 +274,7 @@ namespace Singularity {
             }
             sos_box.append(row);
             if (o.get_boolean_member("located")) {
-                var where = new Label(_("Your position: %.4f, %.4f").printf(o.get_double_member("lat"), o.get_double_member("lon")));
+                var where = new Label(_("Position: %.4f, %.4f").printf(o.get_double_member("lat"), o.get_double_member("lon")));
                 where.selectable = true;
                 sos_box.append(where);
             }
@@ -313,10 +311,10 @@ namespace Singularity {
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_data(CSS.data);
             StyleContext.add_provider_for_display(display, provider, STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
         }

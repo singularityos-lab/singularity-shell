@@ -167,7 +167,7 @@ namespace Singularity {
     public void wayland_reset_night_light();
 
     [CCode (cname = "singularity_wayland_get_window_monitor", cheader_filename = "wayland_integration.h")]
-    public Gdk.Monitor? wayland_get_window_monitor(void* handle);
+    public Sit.Monitor? wayland_get_window_monitor(void* handle);
 
     [CCode (has_target = false)]
     public delegate void WindowOutputChangedCallback(void* handle, void* data);
@@ -204,7 +204,7 @@ namespace Singularity {
     public string wayland_list_globals();
 
     [CCode (cname = "singularity_surface_set_input_passthrough", cheader_filename = "blur_surface.h")]
-    public void surface_set_input_passthrough(Gtk.Widget widget);
+    public void surface_set_input_passthrough(Sit.Widget widget);
 
     [CCode (cname = "singularity_type_text", cheader_filename = "vkbd.h")]
     public void type_text(string text);
@@ -259,7 +259,7 @@ namespace Singularity {
     public void ime_popup_hide();
 
     [CCode (cname = "singularity_xwayland_icon", cheader_filename = "xwl_icon.h")]
-    public Gdk.Texture? xwayland_icon(string? app_id, string? title);
+    public Sit.Texture? xwayland_icon(string? app_id, string? title);
 
     [CCode (cname = "singularity_xwayland_active_window", cheader_filename = "xwl_icon.h")]
     public uint32 xwayland_active_window();

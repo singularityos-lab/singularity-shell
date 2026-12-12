@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity {
@@ -58,7 +58,7 @@ namespace Singularity {
             get { return uris.length > 0 ? uris[index] : null; }
         }
 
-        public PreviewDialog(Gtk.Application app) {
+        public PreviewDialog(Sit.Application app) {
             Object(application: app, card: true);
         }
 
@@ -162,28 +162,28 @@ namespace Singularity {
             base.close_dialog();
         }
 
-        private bool on_key_pressed(uint keyval, uint keycode, Gdk.ModifierType state) {
-            if (get_focus() is Editable && keyval != Gdk.Key.Escape) return false;
+        private bool on_key_pressed(uint keyval, uint keycode, Sit.ModifierType state) {
+            if (get_focus() is Editable && keyval != Sit.Key.Escape) return false;
             switch (keyval) {
-                case Gdk.Key.space:
-                case Gdk.Key.Escape:
+                case Sit.Key.space:
+                case Sit.Key.Escape:
                     close_dialog();
                     return true;
-                case Gdk.Key.Left:
-                case Gdk.Key.Up:
+                case Sit.Key.Left:
+                case Sit.Key.Up:
                     step(-1);
                     return true;
-                case Gdk.Key.Right:
-                case Gdk.Key.Down:
+                case Sit.Key.Right:
+                case Sit.Key.Down:
                     step(1);
                     return true;
-                case Gdk.Key.Return:
-                case Gdk.Key.KP_Enter:
+                case Sit.Key.Return:
+                case Sit.Key.KP_Enter:
                     open_with(default_app);
                     return true;
-                case Gdk.Key.Page_Up:
+                case Sit.Key.Page_Up:
                     return show_pdf_page(pdf_page - 1);
-                case Gdk.Key.Page_Down:
+                case Sit.Key.Page_Down:
                     return show_pdf_page(pdf_page + 1);
                 default:
                     return false;
@@ -298,11 +298,11 @@ namespace Singularity {
             max_w = STAGE_MAX_W;
             max_h = STAGE_MAX_H;
             var display = get_display();
-            Gdk.Monitor? monitor = null;
+            Sit.Monitor? monitor = null;
             var surface = get_surface();
             if (surface != null) monitor = display.get_monitor_at_surface(surface);
             if (monitor == null && display.get_monitors().get_n_items() > 0) {
-                monitor = (Gdk.Monitor) display.get_monitors().get_item(0);
+                monitor = (Sit.Monitor) display.get_monitors().get_item(0);
             }
             if (monitor != null) {
                 var geometry = monitor.geometry;
@@ -339,7 +339,7 @@ namespace Singularity {
             var icon = new Image.from_icon_name("dialog-warning");
             icon.pixel_size = 96;
             page.append(icon);
-            var label = new Label(_("This file cannot be previewed"));
+            var label = new Label(_("No preview for this file"));
             label.add_css_class("title-3");
             page.append(label);
             var detail = new Label(message);
@@ -402,7 +402,7 @@ namespace Singularity {
             bool animated = mime == "image/gif" || mime == "image/webp";
             var target = file;
             Async.dispatch(this, Async.Qos.INTERACTIVE, (c) => {
-                Gdk.Texture? texture = null;
+                Sit.Texture? texture = null;
                 Gdk.PixbufAnimation? animation = null;
                 try {
                     if (animated && path != null) {
@@ -413,7 +413,7 @@ namespace Singularity {
                             animation = anim;
                         }
                     }
-                    if (texture == null && animation == null) texture = Gdk.Texture.from_file(target);
+                    if (texture == null && animation == null) texture = Sit.Texture.from_file(target);
                 } catch (Error e) {
                     texture = null;
                 }
@@ -574,7 +574,7 @@ namespace Singularity {
                       "%s\n%d\n%dx%d".printf(pdf_identity, page_index, w, h).data), render)
                 : render();
             if (pixels.length != stride * h) return true;
-            pdf_picture.paintable = new Gdk.MemoryTexture(w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(pixels), stride);
+            pdf_picture.paintable = new Sit.MemoryTexture(w, h, Sit.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes(pixels), stride);
             return true;
         }
 
@@ -615,7 +615,7 @@ namespace Singularity {
             var language = GtkSource.LanguageManager.get_default().guess_language(file.get_basename(), content_type);
             if (language != null) source_buffer.language = language;
             source_buffer.highlight_syntax = language != null;
-            bool dark = Gtk.Settings.get_default().gtk_application_prefer_dark_theme;
+            bool dark = Sit.Settings.get_default().sit_application_prefer_dark_theme;
             var schemes = GtkSource.StyleSchemeManager.get_default();
             var scheme = dark ? (schemes.get_scheme("classic-dark") ?? schemes.get_scheme("oblivion"))
                               : schemes.get_scheme("classic");
@@ -938,12 +938,12 @@ namespace Singularity {
         private void copy_file() {
             if (file == null) return;
             string uri = file.get_uri();
-            var list = new Gdk.FileList.from_array({ file });
-            var provider = new Gdk.ContentProvider.union({
-                new Gdk.ContentProvider.for_value(list),
-                new Gdk.ContentProvider.for_bytes("text/uri-list", new Bytes((uri + "\r\n").data)),
-                new Gdk.ContentProvider.for_bytes("x-special/gnome-copied-files", new Bytes(("copy\n" + uri).data)),
-                new Gdk.ContentProvider.for_bytes("text/plain;charset=utf-8", new Bytes((file.get_path() ?? uri).data))
+            var list = new Sit.FileList.from_array({ file });
+            var provider = new Sit.ContentProvider.union({
+                new Sit.ContentProvider.for_value(list),
+                new Sit.ContentProvider.for_bytes("text/uri-list", new Bytes((uri + "\r\n").data)),
+                new Sit.ContentProvider.for_bytes("x-special/gnome-copied-files", new Bytes(("copy\n" + uri).data)),
+                new Sit.ContentProvider.for_bytes("text/plain;charset=utf-8", new Bytes((file.get_path() ?? uri).data))
             });
             get_clipboard().set_content(provider);
             copy_button.label = _("Copied");
@@ -967,7 +967,7 @@ namespace Singularity {
 
         private static void install_css() {
             if (css_installed) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             css_installed = true;
             var provider = new CssProvider();
@@ -1035,7 +1035,7 @@ namespace Singularity {
             get { return zoom > 0 && Math.fabs(zoom - 1.0) < 0.001; }
         }
 
-        private Gdk.Paintable? paintable = null;
+        private Sit.Paintable? paintable = null;
         private Gdk.PixbufAnimationIter? frames = null;
         private uint frame_id = 0;
         private double zoom = 0;
@@ -1101,12 +1101,12 @@ namespace Singularity {
             add_controller(click);
         }
 
-        public static Gdk.Texture texture_for(Gdk.Pixbuf pixbuf) {
-            var format = pixbuf.has_alpha ? Gdk.MemoryFormat.R8G8B8A8 : Gdk.MemoryFormat.R8G8B8;
-            return new Gdk.MemoryTexture(pixbuf.width, pixbuf.height, format, pixbuf.read_pixel_bytes(), pixbuf.rowstride);
+        public static Sit.Texture texture_for(Gdk.Pixbuf pixbuf) {
+            var format = pixbuf.has_alpha ? Sit.MemoryFormat.R8G8B8A8 : Sit.MemoryFormat.R8G8B8;
+            return new Sit.MemoryTexture(pixbuf.width, pixbuf.height, format, pixbuf.read_pixel_bytes(), pixbuf.rowstride);
         }
 
-        public void set_texture(Gdk.Texture texture) {
+        public void set_texture(Sit.Texture texture) {
             stop();
             paintable = texture;
             image_width = texture.get_width();
@@ -1226,7 +1226,7 @@ namespace Singularity {
             }
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             if (paintable == null || image_width == 0) return;
             double scale = current_scale();
             double left, top;
@@ -1235,9 +1235,9 @@ namespace Singularity {
             double h = image_height * scale;
             var bounds = Graphene.Rect();
             bounds.init((float) left, (float) top, (float) w, (float) h);
-            var texture = paintable as Gdk.Texture;
+            var texture = paintable as Sit.Texture;
             if (texture != null) {
-                var filter = scale >= 2.0 ? Gsk.ScalingFilter.NEAREST : Gsk.ScalingFilter.TRILINEAR;
+                var filter = scale >= 2.0 ? Sit.ScalingFilter.NEAREST : Sit.ScalingFilter.TRILINEAR;
                 snapshot.append_scaled_texture(texture, filter, bounds);
             } else {
                 snapshot.save();

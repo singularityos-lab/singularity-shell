@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity {
 
@@ -69,7 +69,7 @@ namespace Singularity {
 
         private bool animations_enabled() {
             var settings = get_settings();
-            return settings == null || settings.gtk_enable_animations;
+            return settings == null || settings.sit_enable_animations;
         }
 
         private void ensure_ticking() {
@@ -100,7 +100,7 @@ namespace Singularity {
             kick_level = 0;
         }
 
-        private bool on_tick(Widget widget, Gdk.FrameClock clock_source) {
+        private bool on_tick(Widget widget, Sit.FrameClock clock_source) {
             int64 now = clock_source.get_frame_time();
             double dt = last_frame == 0 ? 0.016 : double.min(0.05, (now - last_frame) / 1000000.0);
             last_frame = now;
@@ -135,8 +135,8 @@ namespace Singularity {
             minimum_baseline = natural_baseline = -1;
         }
 
-        private static Gdk.RGBA rgba(double r, double g, double b, double a) {
-            var c = Gdk.RGBA();
+        private static Sit.RGBA rgba(double r, double g, double b, double a) {
+            var c = Sit.RGBA();
             c.red = (float) r;
             c.green = (float) g;
             c.blue = (float) b;
@@ -144,24 +144,24 @@ namespace Singularity {
             return c;
         }
 
-        private Gdk.RGBA tone(double r, double g, double b, double a) {
+        private Sit.RGBA tone(double r, double g, double b, double a) {
             double grey = 0.3 * r + 0.59 * g + 0.11 * b;
             return rgba(grey + (r - grey) * color, grey + (g - grey) * color, grey + (b - grey) * color, a);
         }
 
-        private static Gsk.ColorStop stop(float offset, Gdk.RGBA c) {
-            var s = Gsk.ColorStop();
+        private static Sit.ColorStop stop(float offset, Sit.RGBA c) {
+            var s = Sit.ColorStop();
             s.offset = offset;
             s.color = c;
             return s;
         }
 
-        private void blob(Snapshot snapshot, float cx, float cy, float radius, Gdk.RGBA c) {
+        private void blob(Snapshot snapshot, float cx, float cy, float radius, Sit.RGBA c) {
             var clear = c;
             clear.alpha = 0;
             var core = c;
             var bounds = Graphene.Rect().init(cx - radius, cy - radius, radius * 2, radius * 2);
-            Gsk.ColorStop[] stops = { stop(0, core), stop(0.3f, core), stop(1, clear) };
+            Sit.ColorStop[] stops = { stop(0, core), stop(0.3f, core), stop(1, clear) };
             snapshot.append_radial_gradient(bounds, Graphene.Point().init(cx, cy), radius, radius, 0, 1, stops);
         }
 
@@ -176,7 +176,7 @@ namespace Singularity {
 
             float halo = (float) (r * (1.55 + 0.35 * g));
             var halo_bounds = Graphene.Rect().init(cx - halo, cy - halo, halo * 2, halo * 2);
-            Gsk.ColorStop[] halo_stops = {
+            Sit.ColorStop[] halo_stops = {
                 stop(0, tone(0.47, 0.59, 1, 0.55 * g)),
                 stop(0.55f, tone(1, 0.48, 0.72, 0.22 * g)),
                 stop(1, rgba(1, 0.48, 0.72, 0))
@@ -188,7 +188,7 @@ namespace Singularity {
             double t = clock * 2.3;
             float[] corner = new float[8];
             for (int i = 0; i < 8; i++) corner[i] = (float) (r * 2 * (0.5 + m * Math.sin(t + i * 1.7)));
-            var clip = Gsk.RoundedRect();
+            var clip = Sit.RoundedRect();
             clip.init(orb,
                 Graphene.Size() { width = corner[0], height = corner[4] },
                 Graphene.Size() { width = corner[1], height = corner[5] },
@@ -200,7 +200,7 @@ namespace Singularity {
             snapshot.push_blur(r * 0.32);
             float big = r * 1.7f;
             var wide = Graphene.Rect().init(cx - big, cy - big, big * 2, big * 2);
-            Gsk.ColorStop[] ring = {
+            Sit.ColorStop[] ring = {
                 stop(0, tone(0.31, 0.61, 1, 1)),
                 stop(0.14f, tone(0.49, 0.55, 1, 1)),
                 stop(0.28f, tone(0.63, 0.49, 1, 1)),
@@ -224,7 +224,7 @@ namespace Singularity {
             float shine = r * 0.95f;
             float sx = cx - r * 0.32f;
             float sy = cy - r * 0.48f;
-            Gsk.ColorStop[] light = { stop(0, rgba(1, 1, 1, 0.78)), stop(1, rgba(1, 1, 1, 0)) };
+            Sit.ColorStop[] light = { stop(0, rgba(1, 1, 1, 0.78)), stop(1, rgba(1, 1, 1, 0)) };
             snapshot.append_radial_gradient(Graphene.Rect().init(sx - shine, sy - shine, shine * 2, shine * 2),
                 Graphene.Point().init(sx, sy), shine, shine, 0, 1, light);
             snapshot.pop();

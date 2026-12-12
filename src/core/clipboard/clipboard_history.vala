@@ -49,7 +49,7 @@ namespace Singularity {
             if (watching) return;
             watching = clipboard_watch_start(on_selection);
             if (!watching) {
-                var display = Gdk.Display.get_default();
+                var display = Sit.Display.get_default();
                 if (display == null) return;
                 var clipboard = display.get_clipboard();
                 _gdk_handler = clipboard.changed.connect(() => read_gdk(clipboard));
@@ -77,13 +77,13 @@ namespace Singularity {
             model.add(mime, data, get_real_time());
         }
 
-        private void read_gdk(Gdk.Clipboard clipboard) {
+        private void read_gdk(Sit.Clipboard clipboard) {
             var formats = clipboard.get_formats();
             if (formats == null || formats.contain_mime_type("x-kde-passwordManagerHint")) {
                 skipped_sensitive++;
                 return;
             }
-            if (formats.contain_gtype(typeof(Gdk.Texture))) {
+            if (formats.contain_gtype(typeof(Sit.Texture))) {
                 clipboard.read_texture_async.begin(null, (obj, res) => {
                     try {
                         var tex = clipboard.read_texture_async.end(res);
@@ -109,11 +109,11 @@ namespace Singularity {
 
         public bool copy(ClipboardEntry entry) {
             if (watching && clipboard_set(entry.mime, entry.data)) return true;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return false;
             if (entry.is_image) {
                 try {
-                    var tex = Gdk.Texture.from_bytes(entry.data);
+                    var tex = Sit.Texture.from_bytes(entry.data);
                     display.get_clipboard().set_texture(tex);
                 } catch (Error e) {
                     return false;
