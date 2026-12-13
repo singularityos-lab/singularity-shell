@@ -1,0 +1,278 @@
+package fancontrol
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit.glib
+import std.format
+import texts
+
+struct failure {
+    code String
+    message String
+}
+
+fn problem(code String, message String) Result<void, failure> {
+    .Err(failure { code = code + "" message = message + "" })
+}
+
+struct controller {
+    root String
+    config String
+    state String
+    channels col.Vec<channel>
+    activity i64
+
+    fn touch(&self) void {
+        self.activity = glib.GetMonotonicTime()
+    }
+
+    fn idle(self) bool {
+        glib.GetMonotonicTime() - self.activity >= 120000000
+    }
+
+    fn find(&self, id String) i32 {
+        var i = 0
+        while i < self.channels.Len() {
+            const ch = self.channels.Take(i)
+            const same = ch.id == id
+            self.channels.Put(i, $ch)
+            if same return i
+            i += 1
+        }
+        -1
+    }
+
+    fn scan(&self) void {
+        var found = col.NewVec<channel>()
+        const base = self.root + "/sys/class/hwmon"
+        const nodes = sinty.FolderNames(base)
+        var i = 0
+        while i < nodes.Len() {
+            const node = nodes.At(i)
+            const path = base + "/" + node
+            var chip = texts.Trim(sinty.ReadTextFile(path + "/name"))
+            if chip == "" { chip = node + "" }
+            const driver = linkName(path + "/device/driver")
+            var device = linkName(path + "/device")
+            if device == "" { device = chip + "" }
+            var pwm = 1
+            while pwm <= 16 {
+                const suffix = "pwm" + format.I32(pwm)
+                const output = path + "/" + suffix
+                if sinty.FileExists(output) && sinty.FileExists(output +
+                    "_enable") {
+                    found.Push(self.detect(device + "-" + suffix, path, chip,
+                        driver, pwm))
+                }
+                pwm += 1
+            }
+            i += 1
+        }
+        self.channels = $found
+    }
+
+    fn detect(
+        &self,
+        id String,
+        path String,
+        chip String,
+        driver String,
+        pwm i32
+    ) channel {
+        const index = self.find(id)
+        var ch = if index < 0 { newChannel(id, path,
+            pwm) } else { self.channels.RemoveAt(index) }
+        ch.path = path + ""
+        const n = format.I32(pwm)
+        const label = texts.Trim(sinty.ReadTextFile(path + "/fan" + n +
+            "_label"))
+        ch.label = if label == "" { chip + " fan " + n } else { chip + " " +
+            label }
+        if index < 0 {
+            const reason = ch.probe(self.root, chip, driver)
+            ch.reason = $reason
+        }
+        ch
+    }
+
+    fn critical(self) i32 {
+        var monitor = system.NewSensorMonitor()
+        monitor.SysfsRoot = self.root + ""
+        monitor.GpuSampling = false
+        monitor.Refresh()
+        var readings = monitor.Readings()
+        var limit = 0
+        while readings.Len() > 0 {
+            const reading = match readings.Dequeue() { Some(
+                found): found None: { break } }
+            if !reading.Kind.Same(.Cpu) continue
+            if limit == 0 || reading.LimitMillidegrees < limit {
+                limit = reading.LimitMillidegrees
+            }
+        }
+        if limit > 0 return limit
+        system.FallbackLimit(.Cpu)
+    }
+
+    fn temperature(self) i32 {
+        var monitor = system.NewSensorMonitor()
+        monitor.SysfsRoot = self.root + ""
+        monitor.GpuSampling = false
+        monitor.Refresh()
+        if monitor.CpuMillidegrees > 0 return monitor.CpuMillidegrees
+        monitor.SystemMillidegrees
+    }
+
+    fn apply(&self, id String, $settings curve) Result<void, failure> {
+        self.touch()
+        const index = self.find(id)
+        if index < 0 {
+            return problem("UnknownChannel", "No fan channel named " + id)
+        }
+        var ch = self.channels.Take(index)
+        const result = self.configure(&ch, $settings)
+        self.channels.Put(index, $ch)
+        result
+    }
+
+    fn configure(self, &ch channel, $settings curve) Result<void, failure> {
+        if ch.method == "" return problem("Unsupported", ch.reason)
+        const crit = self.critical()
+        const invalid = settings.validate(ch.limit, crit)
+        if invalid != "" return problem("InvalidCurve", invalid)
+        snapshot(self.config + "/firmware.conf", ch)
+        if ch.method == "hardware" {
+            if !programChip(ch, settings, crit) {
+                restoreFirmware(self.config + "/firmware.conf", &ch)
+                return problem("WriteFailed",
+                    "The fan chip did not accept the curve; firmware control " +
+                    "was restored")
+            }
+            ch.settings = $settings
+            ch.active = "hardware"
+        } else {
+            recordManual(self.state, ch, true)
+            if !writeValue(ch.enable(), 1) {
+                recordManual(self.state, ch, false)
+                return problem("WriteFailed",
+                    "The fan controller refused manual mode")
+            }
+            ch.settings = $settings
+            ch.active = "software"
+            ch.last = 100
+            drive(self.state, &ch, self.temperature(), self.critical())
+        }
+        saveCurve(self.config + "/curves.conf", ch)
+        .Ok
+    }
+
+    fn reset(&self, id String) Result<void, failure> {
+        self.touch()
+        const index = self.find(id)
+        if index < 0 {
+            return problem("UnknownChannel", "No fan channel named " + id)
+        }
+        var ch = self.channels.Take(index)
+        if ch.method == "" {
+            const result = problem("Unsupported", ch.reason)
+            self.channels.Put(index, $ch)
+            return result
+        }
+        if ch.active == "software" { release(self.state, &ch) }
+        restoreFirmware(self.config + "/firmware.conf", &ch)
+        ch.settings = emptyCurve()
+        ch.active = "firmware"
+        saveCurve(self.config + "/curves.conf", ch)
+        self.channels.Put(index, $ch)
+        .Ok
+    }
+
+    fn software(&self) bool {
+        var i = 0
+        while i < self.channels.Len() {
+            const ch = self.channels.Take(i)
+            const active = ch.active == "software"
+            self.channels.Put(i, $ch)
+            if active return true
+            i += 1
+        }
+        false
+    }
+
+    fn tick(&self) bool {
+        if !self.software() return false
+        const temp = self.temperature()
+        const crit = self.critical()
+        var dropped = false
+        var i = 0
+        while i < self.channels.Len() {
+            var ch = self.channels.Take(i)
+            if ch.active == "software" {
+                if readInt(ch.enable(), -1) != 1 {
+                    ch.active = "firmware"
+                    recordManual(self.state, ch, false)
+                } else {
+                    drive(self.state, &ch, temp, crit)
+                }
+                if ch.active != "software" { dropped = true }
+            }
+            self.channels.Put(i, $ch)
+            i += 1
+        }
+        dropped
+    }
+
+    fn releaseAll(&self) bool {
+        var changed = false
+        var i = 0
+        while i < self.channels.Len() {
+            var ch = self.channels.Take(i)
+            if ch.active == "software" {
+                release(self.state, &ch)
+                changed = true
+            }
+            self.channels.Put(i, $ch)
+            i += 1
+        }
+        changed
+    }
+
+    fn reapply(&self) i32 {
+        const file = load(self.config + "/curves.conf")
+        var count = 0
+        var i = 0
+        while i < self.channels.Len() {
+            const ch = self.channels.Take(i)
+            const id = ch.id + ""
+            const saved = ch.method != "" && file.HasGroup(id)
+            self.channels.Put(i, $ch)
+            i += 1
+            if !saved continue
+            const settings = curve {
+                temps = values(file, id, "temps")
+                percents = values(file, id, "percents")
+            }
+            match self.apply(id, $settings) {
+                Ok: { count += 1 }
+                Err(error): {
+                    glib.Warning("",
+                        "fan control: cannot restore the saved curve for " +
+                            id +
+                        ": " + error.message)
+                }
+            }
+        }
+        count
+    }
+}
+
+fn newController(root String, config String, state String) controller {
+    controller {
+        root = root + ""
+        config = config + ""
+        state = state + ""
+        channels = col.NewVec<channel>()
+        activity = glib.GetMonotonicTime()
+    }
+}

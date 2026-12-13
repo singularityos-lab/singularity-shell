@@ -1,0 +1,250 @@
+package recorder
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.glib
+import sit.gobject
+import sit.gst
+
+struct busWatch {
+    bus gst.Bus
+    playing u64
+    error u64
+    eos u64
+
+    fn drop(&self) void {
+        self.bus.RemoveSignalWatch()
+        gobject.Disconnect(self.bus.Pointer(), self.playing)
+        gobject.Disconnect(self.bus.Pointer(), self.error)
+        gobject.Disconnect(self.bus.Pointer(), self.eos)
+    }
+}
+
+fn watchBus(
+    graph gst.Element,
+    emitter sinty.Emitter,
+    code u64
+) Option<busWatch> {
+    const bus = match graph.GetBus() {
+        Some(found): found
+        None: { return .None }
+    }
+    const owner = gst.ElementFrom(graph.Pointer(), false)
+    const playing = gst.ConnectMessageOf(bus, "state-changed",
+        fn(message gst.Message) void capture($owner, emitter, code) {
+            if !gst.PostedBy(message, owner) return
+            match message.ParseStateChanged().Newstate {
+                Playing: emitter.Emit(code)
+                _: {}
+            }
+        })
+    const error = gst.ConnectMessageOf(bus, "error",
+        fn(message gst.Message) void capture(emitter, code) {
+            const detail = gst.ErrorDiagnostic(message)
+            glib.Warning("", "pipeline error from " + detail.Source + ": " +
+                detail.Message + " (" + detail.Debug + ")")
+            emitter.EmitWith(code + 1, sinty.NewTextItem(detail.Message))
+        })
+    const eos = gst.ConnectMessageOf(bus, "eos",
+        fn(message gst.Message) void capture(emitter, code) {
+            discard message
+            emitter.Emit(code + 2)
+        })
+    bus.AddSignalWatch()
+    .Some(busWatch { bus = $bus playing = playing error = error eos = eos })
+}
+
+fn drain(
+    graph gst.Element,
+    emitter sinty.Emitter,
+    code u64
+) u32 {
+    discard gst.SendEos(graph)
+    glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(emitter, code) {
+        emitter.Emit(code + 3)
+        false
+    })
+}
+
+fn hasData(path String) bool {
+    const info = linux.Status(path) else { return false }
+    info.Size > 1024
+}
+
+fn discardOutput(path String) void {
+    // A rejected encoder may never have opened the output.
+    discard linux.RemovePath(path)
+    // Only the fast-start muxer creates a part file.
+    discard linux.RemovePath(partPath(path))
+}
+
+enum outcome {
+    Retry(String)
+    Failed(String)
+    Saved
+}
+
+struct attempt {
+    path String
+    code u64
+    announced bool
+    stopping bool
+    drainTimer u32
+
+    fn receive(
+        &self,
+        graph gst.Element,
+        queue sinty.EventQueue
+    ) Option<String> {
+        while true {
+            const event = nextEvent(queue)
+            if event.Code == 1 && !self.stopping {
+                self.stopping = true
+                self.drainTimer = drain(graph, queue.Emitter(), self.code)
+            }
+            if event.Code == self.code && !self.announced {
+                self.announced = true
+                emit("recording " + self.path)
+            }
+            if event.Code == self.code + 1 {
+                const item = gobject.ObjectFrom(event.ItemPointer(), false)
+                return .Some(sinty.ItemText(item))
+            }
+            if event.Code == self.code + 2 break
+            if event.Code == self.code + 3 {
+                self.drainTimer = 0
+                glib.Warning("", "pipeline did not drain in time")
+                break
+            }
+        }
+        .None
+    }
+
+    fn result(self, problem Option<String>, frames i32) outcome {
+        match problem {
+            Some(message): {
+                if frames == 0 && !self.stopping {
+                    return .Retry(message + "")
+                }
+                if !self.stopping || frames == 0 {
+                    return .Failed(i18n.Fill1(
+                        i18n.Tr("Recording stopped because of an error: %s"),
+                        message))
+                }
+            }
+            None: {}
+        }
+        if frames == 0 || !hasData(self.path) {
+            return .Failed(
+                i18n.Tr("Nothing recorded, the screen sent no frames."))
+        }
+        .Saved
+    }
+
+    fn play(
+        &self,
+        graph gst.Element,
+        queue sinty.EventQueue,
+        encoder String,
+        area geometry
+    ) outcome {
+        const failed = i18n.Fill1(i18n.Tr("Couldn't start the %s encoder."),
+            encoder)
+        const crop = match watchCrop(graph, area) {
+            Some(found): found
+            None: { return .Retry(failed) }
+        }
+        const frames = match watchFrames(graph) {
+            Some(found): found
+            None: { return .Retry(failed) }
+        }
+        const watch = match watchBus(graph, queue.Emitter(), self.code) {
+            Some(found): found
+            None: { return .Retry(failed) }
+        }
+        match graph.SetState(.Playing) {
+            Failure: {
+                discard graph.SetState(.Null)
+                return .Retry(failed)
+            }
+            _: {}
+        }
+        const problem = self.receive(graph, queue)
+        if self.drainTimer != 0 { discard glib.SourceRemove(self.drainTimer) }
+        discard watch
+        discard graph.SetState(.Null)
+        discard crop
+        self.result(problem, frames.Count())
+    }
+
+    fn start(
+        &self,
+        queue sinty.EventQueue,
+        session captureSession,
+        plan EncoderPlan,
+        audio bool
+    ) outcome {
+        const graph = gst.ParseLaunch(description(plan, audio)) else error {
+            return .Retry(error.Message + "")
+        }
+        if !configure(graph, plan, self.path, session.node, audio) {
+            return .Retry(i18n.Fill1(
+                i18n.Tr("Couldn't start the %s encoder."), plan.Encoder))
+        }
+        self.play(graph, queue, plan.Encoder, session.area)
+    }
+}
+
+fn runPlans(
+    queue sinty.EventQueue,
+    session captureSession,
+    base String,
+    plans col.Vec<EncoderPlan>,
+    withAudio bool
+) Result<String, String> {
+    var audio = withAudio
+    var index = 0
+    var announced = false
+    var code u64 = 10
+    while index < plans.Len() {
+        const plan = col.At(plans, index)
+        const path = base + "." + plan.Extension
+        var current = attempt {
+            path = path + ""
+            code = code
+            announced = announced
+            stopping = false
+            drainTimer = 0
+        }
+        const result = current.start(queue, session, plan, audio)
+        announced = current.announced
+        code += 4
+        match result {
+            Saved: { return .Ok(path) }
+            Failed(message): {
+                discardOutput(path)
+                return .Err(message + "")
+            }
+            Retry(reason): {
+                discardOutput(path)
+                if audio {
+                    glib.Warning("", "recording with audio failed (" + reason +
+                        "), retrying without audio")
+                    audio = false
+                    emit("warning " + i18n.Tr("Couldn't record system audio."))
+                    continue
+                }
+                index += 1
+                if index == plans.Len() {
+                    return .Err(i18n.Fill1(
+                        i18n.Tr("Couldn't start recording: %s"), reason))
+                }
+                glib.Warning("", "encoder " + plan.Encoder + " failed (" +
+                    reason + "), trying " + col.At(plans, index).Encoder)
+            }
+        }
+    }
+    .Err(noEncoder())
+}

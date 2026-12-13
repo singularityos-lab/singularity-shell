@@ -1,0 +1,251 @@
+package heic
+
+import reals
+import sinty.collections as col
+import std.bytes
+import std.format
+import texts
+
+struct object {
+    kind u64
+    pos u64
+    count u64
+}
+
+fn read(data bytes.Bytes, at u64, size u64) u64 {
+    var value u64 = 0
+    var i u64 = 0
+    while i < size {
+        const c = data.At(at + i) else { return 0 }
+        value = value * 256 + c
+        i += 1
+    }
+    value
+}
+
+fn power(info u64) u64 {
+    var n u64 = 1
+    var i u64 = 0
+    while i < info {
+        n *= 2
+        i += 1
+    }
+    n
+}
+
+fn floatValue(raw u64) f64 {
+    const sign = raw / 2147483648
+    const exponent = (raw / 8388608) % 256
+    const fraction = raw % 8388608
+    if exponent == 0 {
+        const small = reals.OfUnsigned(fraction) * 1.401298464324817e-45
+        return if sign == 0 { small } else { -small }
+    }
+    const biased = if exponent != 255 { exponent + 896 } else { 2047 }
+    const prefix = sign * 2048 + biased
+    reals.FromBits(prefix * 4503599627370496 + fraction * 536870912)
+}
+
+fn nan() f64 {
+    reals.FromBits(9221120237041090560)
+}
+
+struct plist {
+    data own bytes.Bytes
+    offsets u64
+    objects u64
+    root u64
+    stride u64
+    width u64
+
+    fn inspect(self, index u64) Result<object, String> {
+        if index >= self.objects return .Err("Bad object reference")
+        const at = self.offsets + index * self.stride
+        const start = read(self.data, at, self.stride)
+        if start >= self.offsets return .Err("Property list overflow")
+        const marker = read(self.data, start, 1)
+        const kind = marker / 16
+        const info = marker % 16
+        if kind == 4 || kind == 5 || kind == 6 || kind == 10 || kind == 13 {
+            return self.sequence(kind, start + 1, info)
+        }
+        var size = power(info)
+        if kind == 1 && size > 8 { size = 8 }
+        if kind == 2 && size != 4 && size != 8 return .Err("Bad real size")
+        if (kind == 1 || kind == 2) && size > self.offsets - start - 1 {
+            return .Err("Property list overflow")
+        }
+        .Ok(object {
+            kind = kind
+            pos = start + 1
+            count = if kind == 0 { info } else { size }
+        })
+    }
+
+    fn sequence(self, kind u64, start u64, info u64) Result<object, String> {
+        var count = info
+        var pos = start
+        if info == 15 {
+            const marker = read(self.data, pos, 1)
+            if marker / 16 != 1 return .Err("Bad count")
+            const size = power(marker % 16)
+            if size > 8 return .Err("Bad count")
+            count = read(self.data, pos + 1, size)
+            pos += size + 1
+        }
+        const unit = self.unitSize(kind)
+        if pos > self.offsets || count > (self.offsets - pos) / unit {
+            return .Err("String overflow")
+        }
+        .Ok(object {
+            kind = kind
+            pos = pos
+            count = count
+        })
+    }
+
+    fn unitSize(self, kind u64) u64 {
+        if kind == 6 return 2
+        if kind == 10 return self.width
+        if kind == 13 return 2 * self.width
+        1
+    }
+
+    fn refAt(self, list object, i u64) u64 {
+        read(self.data, list.pos + i * self.width, self.width)
+    }
+
+    fn lookup(self, index u64) object {
+        const item = self.inspect(index) else {
+            return object {
+                kind = 0
+                pos = 0
+                count = 0
+            }
+        }
+        item
+    }
+
+    fn key(self, index u64) String {
+        const item = self.lookup(index)
+        if item.kind != 5 && item.kind != 6 return ""
+        if item.count > 2 return ""
+        const unit = self.unitSize(item.kind)
+        var i u64 = 0
+        var key = ""
+        while i < item.count {
+            const c = read(self.data, item.pos + i * unit, unit)
+            if c > 127 return ""
+            key = key + texts.FromCode(c)
+            i += 1
+        }
+        key
+    }
+
+    fn get(self, dict object, name String) object {
+        if dict.kind != 13 return self.lookup(self.objects)
+        var i = dict.count
+        while i > 0 {
+            i -= 1
+            if self.key(self.refAt(dict, i)) == name {
+                return self.lookup(self.refAt(dict, dict.count + i))
+            }
+        }
+        self.lookup(self.objects)
+    }
+
+    fn number(self, dict object, key String) f64 {
+        const item = self.get(dict, key)
+        if item.kind == 0 && item.count == 8 return 0.0
+        if item.kind == 0 && item.count == 9 return 1.0
+        if item.kind != 1 && item.kind != 2 return nan()
+        const raw = read(self.data, item.pos, item.count)
+        if item.kind == 1 {
+            const positive = i64.From(raw) else { return -1.0 }
+            return reals.Of(positive)
+        }
+        if item.count == 4 return floatValue(raw)
+        reals.FromBits(raw)
+    }
+
+    fn highest(self, dict object, start i32) i32 {
+        var best = start
+        var i u64 = 0
+        while i < dict.count {
+            const key = self.key(self.refAt(dict, i))
+            const item = self.lookup(self.refAt(dict, dict.count + i))
+            i += 1
+            if key != "i" && key != "l" && key != "d" continue
+            if item.kind != 1 continue
+            const value = i32.From(read(self.data, item.pos, item.count)) else {
+                continue
+            }
+            if value > best && value < 2147483647 { best = value }
+        }
+        best
+    }
+
+    fn visit(
+        self,
+        index u64,
+        depth i32,
+        &state traversal
+    ) Result<void, String> {
+        if depth > 64 return .Err("Property list too deep")
+        const id = format.U64(index)
+        if state.done.Has(id) return .Ok
+        const item = self.inspect(index) else problem { return .Err($problem) }
+        if item.kind == 13 { state.best = self.highest(item, state.best) }
+        const n = references(item)
+        var i u64 = 0
+        while i < n {
+            self.visit(self.refAt(item, i), depth + 1, &state) else problem {
+                return .Err($problem)
+            }
+            i += 1
+        }
+        state.done.Set(id, true)
+        .Ok
+    }
+}
+
+fn references(item object) u64 {
+    if item.kind == 13 return item.count * 2
+    if item.kind == 10 return item.count
+    0
+}
+
+struct traversal {
+    done col.Map<bool>
+    best i32
+}
+
+fn parse(encoded String) Result<plist, String> {
+    const data = bytes.DecodeBase64(encoded) else {
+        return .Err("Not a binary property list")
+    }
+    const size = data.Len() else { return .Err("Not a binary property list") }
+    if size < 40 || read(data, 0, 8) != 7093288613272891440 {
+        return .Err("Not a binary property list")
+    }
+    const t = size - 32
+    const stride = read(data, t + 6, 1)
+    const width = read(data, t + 7, 1)
+    if stride < 1 || stride > 8 || width < 1 || width > 8 {
+        return .Err("Bad property list trailer")
+    }
+    const count = read(data, t + 8, 8)
+    const root = read(data, t + 16, 8)
+    const offsets = read(data, t + 24, 8)
+    if offsets > t || count > (t - offsets) / stride || root >= count {
+        return .Err("Bad property list offsets")
+    }
+    .Ok(plist {
+        data = $data
+        offsets = offsets
+        objects = count
+        root = root
+        stride = stride
+        width = width
+    })
+}

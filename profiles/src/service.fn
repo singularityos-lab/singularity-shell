@@ -1,0 +1,200 @@
+package profiles
+
+import sinty
+import sinty.collections as col
+import std.text
+import texts
+
+fn interfaceXml() String {
+    const input = "<arg type='s' direction='in'/>"
+    const output = "<arg type='s' direction='out'/>"
+    const statusArg = "<arg type='a{sv}' direction='out'/>"
+    return "<node><interface name='dev.sinty.Profiles1'>" +
+        "<property name='ActiveProfile' type='s' access='read'/>" +
+        "<property name='Reason' type='s' access='read'/>" +
+        "<signal name='StatusChanged'><arg type='a{sv}'/></signal>" +
+        "<signal name='ProfilesChanged'/>" +
+        "<method name='ListProfiles'>" + output + "</method>" +
+        "<method name='ListAreas'>" + output + "</method>" +
+        "<method name='CurrentFacts'>" + output + "</method>" +
+        "<method name='SaveProfile'>" + input + output + "</method>" +
+        "<method name='DeleteProfile'>" + input + "</method>" +
+        "<method name='CaptureCurrent'>" + input + output + "</method>" +
+        "<method name='Activate'>" + input + "</method>" +
+        "<method name='ActivateFrom'>" + input + input + "</method>" +
+        "<method name='Deactivate'/>" +
+        "<method name='Status'>" + statusArg + "</method>" +
+        "<method name='RegisterArea'>" + input +
+        "<arg type='o' direction='in'/></method>" +
+        "<method name='UnregisterArea'>" + input + "</method>" +
+        "</interface></node>"
+}
+
+fn invalid(call sinty.Invocation, message String) void {
+    call.Fail("org.freedesktop.DBus.Error.InvalidArgs", message)
+}
+
+fn answer(call sinty.Invocation, result String) void {
+    call.Return(sinty.VariantTuple1(sinty.VariantText(result)))
+}
+
+fn propertyRequest(
+    state session,
+    call sinty.Invocation,
+    args sinty.Variant
+) void {
+    if args.At(0).Text() != sinty.ProfilesServiceInterface() {
+        call.Fail("org.freedesktop.DBus.Error.UnknownInterface",
+            args.At(0).Text())
+        return
+    }
+    if call.Method == "GetAll" {
+        call.Return(sinty.VariantTuple1(properties(state)))
+        return
+    }
+    if call.Method == "Set" {
+        call.Fail("org.freedesktop.DBus.Error.PropertyReadOnly",
+            args.At(1).Text())
+        return
+    }
+    const key = args.At(1).Text()
+    const value = match properties(state).Lookup(key) {
+        Some(found): $found
+        None: {
+            call.Fail("org.freedesktop.DBus.Error.UnknownProperty", key)
+            return
+        }
+    }
+    call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+}
+
+struct profileService {
+    model engine
+    bus sinty.Bus
+    emitter sinty.Emitter
+    watches col.Map<u32>
+}
+
+methods profileService {
+    fn request(
+        &self,
+        call sinty.Invocation,
+        args sinty.Variant
+    ) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            propertyRequest(self.model.state, call, args)
+            return
+        }
+        match Option.Some(text.Copy(call.Method)) {
+            Some("ListProfiles"): answer(call, self.model.catalog.ToData())
+            Some("ListAreas"): answer(call, self.model.areas())
+            Some("CurrentFacts"): answer(call, self.model.currentFacts())
+            Some("Status"): call.Return(sinty.VariantTuple1(
+                    status(self.model.state)))
+            Some("Deactivate"): {
+                self.model.deactivate()
+                call.ReturnEmpty()
+            }
+            _: self.profileRequest(call, args)
+        }
+    }
+
+    fn profileRequest(
+        &self,
+        call sinty.Invocation,
+        args sinty.Variant
+    ) void {
+        if args.Len() == 0 {
+            call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+            return
+        }
+        const id = args.At(0).Text()
+        match Option.Some(text.Copy(call.Method)) {
+            Some("SaveProfile"): self.saveProfile(call, id)
+            Some("DeleteProfile"): self.deleteProfile(call, id)
+            Some("CaptureCurrent"): {
+                answer(call, self.model.captureCurrent(id).ToData())
+            }
+            Some("Activate"): self.activate(call, id, "")
+            Some("ActivateFrom"): self.activate(call, id, args.At(1).Text())
+            Some("RegisterArea"): self.register(call, id, args.At(1).Text())
+            Some("UnregisterArea"): {
+                self.model.unregister(id, call.Sender, false)
+                call.ReturnEmpty()
+            }
+            _: call.Fail("org.freedesktop.DBus.Error.UnknownMethod",
+                call.Method)
+        }
+    }
+
+    fn saveProfile(&self, call sinty.Invocation, data String) void {
+        const profile = match sinty.ProfileFromData(data) {
+            Some(found): $found
+            None: {
+                invalid(call, "Unreadable profile")
+                return
+            }
+        }
+        match self.model.save(profile) {
+            Ok(id): answer(call, id)
+            Err(problem): invalid(call, problem)
+        }
+    }
+
+    fn deleteProfile(&self, call sinty.Invocation, id String) void {
+        if self.model.catalog.Find(id) < 0 {
+            invalid(call, "No profile named " + id)
+            return
+        }
+        self.model.remove(id) else problem {
+            call.Fail("org.freedesktop.DBus.Error.AccessDenied", problem)
+            return
+        }
+        call.ReturnEmpty()
+    }
+
+    fn activate(&self, call sinty.Invocation, id String, source String) void {
+        if self.model.catalog.Find(id) < 0 {
+            invalid(call, "No profile named " + id)
+            return
+        }
+        self.model.activate(id, source)
+        call.ReturnEmpty()
+    }
+
+    fn register(&self, call sinty.Invocation, id String, path String) void {
+        if texts.Trim(id) == "" {
+            invalid(call, "An area needs an id")
+            return
+        }
+        const owner = text.Copy(call.Sender)
+        const handle = match connectArea(self.bus, id, path, owner, false,
+            self.emitter) {
+            Some(found): $found
+            None: {
+                call.Fail("org.freedesktop.DBus.Error.Failed",
+                    "The area " + id + " does not answer")
+                return
+            }
+        }
+        if !self.watches.Has(owner) {
+            const watch = watchOwner(self.bus, owner, self.emitter)
+            self.watches.Set(owner, watch)
+        }
+        if self.bus.HasOwner(owner) {
+            self.model.add($handle)
+        } else {
+            handle.release()
+            self.ownerGone(owner)
+        }
+        call.ReturnEmpty()
+    }
+
+    fn ownerGone(&self, owner String) void {
+        self.model.removeOwner(owner, false)
+        match self.watches.Remove(owner) {
+            Some(watch): self.bus.Unsubscribe(watch)
+            None: {}
+        }
+    }
+}

@@ -1,0 +1,270 @@
+package profiles
+
+import sinty
+import sinty.collections as col
+import sit.gio
+import sit.glib
+import std.text
+import texts
+
+struct localAccess {
+    read fn(String) Option<String>
+    write fn(String, String) void
+}
+
+struct endpoint {
+    bus sinty.Bus
+    name String
+    path String
+    subscription u32
+
+    fn call(self, method String, args sinty.Variant) Option<sinty.Variant> {
+        const response = sinty.NewStateObject()
+        const state = response.Pointer()
+        const context = self.name + " " + method
+        self.bus.CallWith(self.name, self.path, sinty.ProfileAreaInterface(),
+            method, args, sinty.BusCallNoAutoStart(), -1,
+            fn(reply Option<sinty.Variant>, problem String) void
+            capture(state, $context) {
+                match reply {
+                    Some(value): sinty.SetObjectVariant(state, "result", value)
+                    None: glib.Warning("", "profiles: " + context + ": " +
+                        problem)
+                }
+                sinty.SetObjectText(state, "done", "1")
+            })
+        // Keep dispatching GIO, but queue engine work until this call returns.
+        while !sinty.ObjectHas(state, "done") { discard glib.Iterate(true) }
+        sinty.ObjectVariant(state, "result")
+    }
+}
+
+enum backend {
+    Local(localAccess)
+    Remote(endpoint)
+}
+
+fn releaseEndpoint(provider backend) void {
+    match provider {
+        Remote(peer): peer.bus.Unsubscribe(peer.subscription)
+        Local(_): {}
+    }
+}
+
+fn snapshotArea(
+    handle area,
+    provider backend,
+    keys texts.List
+) sinty.Profile {
+    match provider {
+        Local(store): {
+            if keys.Len() == 0 {
+                return readLocal(handle.id, handle.keys(false), store.read)
+            }
+            readLocal(handle.id, keys, store.read)
+        }
+        Remote(peer): {
+            var values = emptyValues()
+            const args = sinty.VariantTuple1(sinty.VariantStrings(keys))
+            match peer.call("Snapshot", args) {
+                Some(reply): readRemote(&values, handle.id, reply)
+                None: {}
+            }
+            values
+        }
+    }
+}
+
+fn applyArea(provider backend, items col.Vec<sinty.ProfileValue>) void {
+    if items.Len() == 0 return
+    match provider {
+        Local(store): writeLocal(items, store.write)
+        Remote(peer): {
+            discard peer.call("Apply", sinty.VariantTuple1(changes(items)))
+        }
+    }
+}
+
+struct area {
+    id String
+    owner String
+    system bool
+    rank i32
+    info sinty.ProfileAreaInfo
+    provider backend
+
+    fn release(self) void {
+        releaseEndpoint(self.provider)
+    }
+
+    fn writable(self, key String) bool {
+        const index = self.info.Find(key)
+        index >= 0 && !col.At(self.info.Options, index).ReadOnly
+    }
+
+    fn keys(self, writableOnly bool) texts.List {
+        var list = texts.NewList()
+        var i = 0
+        while i < self.info.Options.Len() {
+            const item = col.At(self.info.Options, i)
+            i += 1
+            if !writableOnly || !item.ReadOnly {
+                list.Append(text.Copy(item.Key))
+            }
+        }
+        list
+    }
+
+    fn snapshot(self, keys texts.List) sinty.Profile {
+        snapshotArea(self, self.provider, keys)
+    }
+
+    fn apply(self, values sinty.Profile) void {
+        applyArea(self.provider, values.ValuesFor(self.id))
+    }
+}
+
+fn emptyValues() sinty.Profile { sinty.NewProfile("", "", "", false) }
+
+fn localArea(
+    info sinty.ProfileAreaInfo,
+    $read fn(String) Option<String>,
+    $write fn(String, String) void
+) area {
+    area {
+        id = text.Copy(info.Id)
+        owner = ""
+        system = false
+        rank = 1
+        info = info.Clone()
+        provider = .Local(localAccess { read = $read write = $write })
+    }
+}
+
+fn readLocal(
+    id String,
+    keys texts.List,
+    read fn(String) Option<String>
+) sinty.Profile {
+    var values = emptyValues()
+    var i = 0
+    while i < keys.Len() {
+        const key = keys.At(i)
+        match read(key) {
+            Some(value): values.SetValue(id, key, value)
+            None: {}
+        }
+        i += 1
+    }
+    values
+}
+
+fn writeLocal(
+    items col.Vec<sinty.ProfileValue>,
+    write fn(String, String) void
+) void {
+    var i = 0
+    while i < items.Len() {
+        const item = col.At(items, i)
+        write(item.Key, item.Json)
+        i += 1
+    }
+}
+
+fn readRemote(&values sinty.Profile, id String, reply sinty.Variant) void {
+    if !reply.Is("(a{ss})") return
+    const entries = reply.At(0)
+    var i = 0
+    while i < entries.Len() {
+        const pair = entries.At(i)
+        values.SetValue(id, pair.At(0).Text(), pair.At(1).Text())
+        i += 1
+    }
+}
+
+fn changes(items col.Vec<sinty.ProfileValue>) sinty.Variant {
+    var builder = sinty.NewVariantBuilder("a{ss}")
+    var i = 0
+    while i < items.Len() {
+        const item = col.At(items, i)
+        var pair = sinty.NewVariantBuilder("{ss}")
+        pair.Add(sinty.VariantText(item.Key))
+        pair.Add(sinty.VariantText(item.Json))
+        builder.Add(pair.End())
+        i += 1
+    }
+    builder.End()
+}
+
+fn appSetting(app String, key String) Option<gio.Settings> {
+    const descriptor = match sinty.LoadAppSettings(app) {
+        Some(found): $found
+        None: { return .None }
+    }
+    var i = 0
+    while i < descriptor.Items.Len() {
+        const item = col.At(descriptor.Items, i)
+        if item.Key == key && item.Profile {
+            return sinty.AppSettingsFor(descriptor, item)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn readSetting(app String, key String) Option<String> {
+    const settings = match appSetting(app, key) {
+        Some(found): $found
+        None: { return .None }
+    }
+    match sinty.SettingsValue(settings, key) {
+        Some(value): .Some(sinty.VariantToJson(value))
+        None: .None
+    }
+}
+
+fn writeSetting(app String, key String, data String) void {
+    const settings = match appSetting(app, key) {
+        Some(found): $found
+        None: { return }
+    }
+    const current = match sinty.SettingsValue(settings, key) {
+        Some(found): $found
+        None: { return }
+    }
+    match sinty.VariantFromJson(data, current.TypeString()) {
+        Some(value): {
+            // GSettings can reject a key that has become read-only.
+            discard sinty.SetSettingsValue(settings, key, value)
+        }
+        None: glib.Warning("", "profiles: bad value for " + app + "." + key)
+    }
+}
+
+fn describedArea(id String) Option<area> {
+    var name = text.Copy(id)
+    var icon = "application-x-executable"
+    match gio.DesktopAppInfoNew(id + ".desktop") {
+        Some(app): {
+            name = app.GetDisplayName()
+            match app.GetIcon() {
+                Some(found): { icon = found.ToString() }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const described = match sinty.DescribedAppArea(id, name, icon) {
+        Some(found): $found
+        None: { return .None }
+    }
+    const reader = text.Copy(id)
+    const writer = text.Copy(id)
+    .Some(localArea(described.Info(),
+            fn(key String) Option<String> capture($reader) {
+            readSetting(reader, key)
+        },
+            fn(key String, data String) void capture($writer) {
+            writeSetting(writer, key, data)
+        }))
+}

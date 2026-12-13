@@ -1,0 +1,167 @@
+package profiles
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.glib
+import sit.gobject
+import std.path
+
+fn quitCode() u64 { 1 }
+fn tickCode() u64 { 2 }
+fn requestCode() u64 { 3 }
+fn ownerCode() u64 { 4 }
+fn factsCode() u64 { 5 }
+fn powerCode() u64 { 6 }
+fn networkCode() u64 { 7 }
+fn turnOffCode() u64 { 8 }
+
+fn scheduleTick(emitter sinty.Emitter) u32 {
+    const remaining = u32.From(60 - glib.LocalNow().Second) else { return 0 }
+    var wait = remaining
+    if wait == 0 { wait = 60 }
+    glib.TimeoutAddSecondsFull(0, wait, fn() bool capture(emitter) {
+        emitter.Emit(tickCode())
+        false
+    })
+}
+
+methods profileService {
+    fn receive(&self, code u64, payload Option<gobject.Object>) void {
+        match payload {
+            Some(item): {
+                if code == requestCode() {
+                    const call = sinty.CallOf(item)
+                    self.request(call.Invocation, call.Parameters)
+                }
+                if code == ownerCode() {
+                    self.ownerGone(sinty.ItemText(item))
+                }
+                if code == factsCode() {
+                    self.model.stateChanged(sinty.ItemText(item))
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn dispatch(&self, event sinty.Event, system Option<sinty.Bus>) void {
+        if event.Code == turnOffCode() { self.model.deactivate() return }
+        if event.HasItem() {
+            self.receive(event.Code, event.Item)
+            return
+        }
+        match system {
+            Some(bus): {
+                if event.Code == powerCode() {
+                    self.model.systemArea(bus, sinty.ProfileAreaEnergy(),
+                        powerName(), self.emitter)
+                }
+                if event.Code == networkCode() {
+                    self.model.systemArea(bus, sinty.ProfileAreaVpn(),
+                        networkName(), self.emitter)
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn run(&self, queue sinty.EventQueue, system Option<sinty.Bus>) void {
+        var tick = scheduleTick(self.emitter)
+        while true {
+            const event = match queue.Next() {
+                Some(found): $found
+                None: {
+                    discard glib.Iterate(true)
+                    continue
+                }
+            }
+            if event.Code == quitCode() break
+            if event.Code == tickCode() {
+                self.model.evaluate(false)
+                tick = scheduleTick(self.emitter)
+                continue
+            }
+            self.dispatch(event, system)
+        }
+        if tick != 0 { discard glib.SourceRemove(tick) }
+    }
+
+    fn close(&self) void {
+        while self.model.candidates.Len() > 0 {
+            match self.model.candidates.Pop() {
+                Some(handle): handle.release()
+                None: { break }
+            }
+        }
+        while self.watches.Len() > 0 {
+            const owner = self.watches.KeyAt(0)
+            match self.watches.Remove(owner) {
+                Some(id): self.bus.Unsubscribe(id)
+                None: { break }
+            }
+        }
+    }
+}
+
+fn serve(&server profileService, queue sinty.EventQueue) void {
+    const emitter = server.emitter
+    const bus = server.bus
+    const exported = sinty.ExportCalls(bus, sinty.ProfilesServicePath(),
+        interfaceXml(), sinty.ProfilesServiceInterface(), emitter,
+        requestCode()) else problem {
+        glib.Warning("", "profiles: could not export the service: " + problem)
+        return
+    }
+    const notice = watchActions(bus, server.model.notice, emitter)
+    const name = bus.OwnNameWith(sinty.ProfilesServiceName(), 0,
+        fn() void capture(emitter) {
+            glib.Warning("", "profiles: lost " + sinty.ProfilesServiceName())
+            emitter.Emit(quitCode())
+        })
+    const signal = sinty.WatchUnixSignal(15, emitter.Handler(quitCode()))
+    const system = sinty.SystemBus()
+    match system {
+        Some(connection): {
+            const power = watchSystem(connection, powerName(), emitter,
+                powerCode())
+            const vpn = watchSystem(connection, networkName(), emitter,
+                networkCode())
+            server.run(queue, system)
+            connection.Unsubscribe(power)
+            connection.Unsubscribe(vpn)
+        }
+        None: server.run(queue, system)
+    }
+    server.close()
+    bus.Unsubscribe(notice)
+    sinty.UnownBusName(name)
+    discard glib.SourceRemove(signal)
+    discard exported
+}
+
+fn main() i32 {
+    var locale = glib.Getenv("SINGULARITY_LOCALEDIR")
+    if locale == "" { locale = "/usr/share" }
+    i18n.SetLocale("singularity-desktop", path.Join(locale, "locale"))
+    const queue = sinty.NewEventQueue()
+    var model = newEngine(path.Join(glib.GetUserConfigDir(), "singularity"),
+        path.Join(glib.GetUserStateDir(), "singularity"))
+    model.addApps()
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            glib.Warning("", "profiles: lost " + sinty.ProfilesServiceName())
+            return 0
+        }
+    }
+    model.bus = .Some(bus)
+    var server = profileService {
+        model = $model
+        bus = bus
+        emitter = queue.Emitter()
+        watches = col.NewMap<u32>()
+    }
+    serve(&server, queue)
+    0
+}

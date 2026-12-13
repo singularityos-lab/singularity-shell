@@ -1,0 +1,202 @@
+package profiles
+
+import sinty
+import sinty.collections as col
+import sit.glib
+import sit.gobject
+import std.path
+import std.text
+import texts
+
+fn sourceText(source String) String {
+    if source == "menu" return tr("Turned on from the system menu")
+    if source == "shortcut" return tr("Turned on with its keyboard shortcut")
+    if source == "settings" return tr("Turned on in Settings")
+    if source == "agent" return tr("Turned on by Sinty AI")
+    tr("Turned on by hand")
+}
+
+struct engine {
+    file String
+    sessionFile String
+    catalog sinty.ProfileSet
+    state session
+    facts sinty.ProfileFacts
+    knownWifi texts.List
+    candidates col.Vec<area>
+    bus Option<sinty.Bus>
+    notice gobject.Object
+
+    fn profile(self, id String) sinty.Profile {
+        const index = self.catalog.Find(id)
+        if index < 0 return emptyValues()
+        col.At(self.catalog.Profiles, index)
+    }
+
+    fn activate(&self, id String, source String) void {
+        if self.catalog.Find(id) < 0 return
+        self.state.manual = text.Copy(id)
+        self.state.source = text.Copy(source)
+        self.state.suppressed = ""
+        self.evaluate(false)
+    }
+
+    fn deactivate(&self) void {
+        if self.state.active != "" && self.state.reason != "manual" {
+            self.state.suppressed = text.Copy(self.state.active)
+        }
+        self.state.manual = ""
+        self.evaluate(false)
+    }
+
+    fn transition(&self, profile sinty.Profile) void {
+        var ids = self.state.applied.Areas()
+        const areas = profile.Areas()
+        var i = 0
+        while i < areas.Len() {
+            const id = areas.At(i)
+            if !ids.Contains(id) { ids.Append($id) }
+            i += 1
+        }
+        const ordered = ids.Sorted()
+        i = 0
+        while i < ordered.Len() {
+            const index = self.elected(ordered.At(i))
+            i += 1
+            if index < 0 continue
+            const handle = self.candidates.Take(index)
+            self.state.change(handle, profile)
+            self.candidates.Put(index, $handle)
+        }
+    }
+
+    fn choose(&self) sinty.ProfileSelection {
+        self.facts.Now = glib.LocalNow()
+        if self.state.suppressed != "" {
+            const hidden = self.profile(self.state.suppressed)
+            if hidden.MatchingRule(self.facts) < 0 {
+                self.state.suppressed = ""
+            }
+        }
+        self.catalog.Choose(self.state.manual, self.state.suppressed,
+            self.facts)
+    }
+
+    fn evaluate(&self, arrived bool) void {
+        const choice = self.choose()
+        var profile = emptyValues()
+        var reason = ""
+        var detail = ""
+        if choice.Profile >= 0 {
+            profile = col.At(self.catalog.Profiles, choice.Profile)
+            if choice.Manual {
+                reason = "manual"
+                detail = sourceText(self.state.source)
+            } else {
+                reason = "rule"
+                detail = sinty.ProfileDescribeRule(
+                    col.At(profile.Rules, choice.Rule))
+            }
+        }
+        const changed = profile.Id != self.state.active
+        if changed || arrived {
+            self.transition(profile)
+        } else {
+            if reason == self.state.reason && detail == self.state.detail {
+                return
+            }
+        }
+        self.state.active = text.Copy(profile.Id)
+        self.state.reason = $reason
+        self.state.detail = $detail
+        self.state.save(self.sessionFile)
+        self.publish(profile, changed)
+    }
+
+    fn captureCurrent(&self, id String) sinty.Profile {
+        var profile = self.profile(id)
+        if profile.Id == "" {
+            profile = sinty.NewProfile(id, id, "focus-custom-symbolic", false)
+        }
+        const ids = self.ids()
+        var i = 0
+        while i < ids.Len() {
+            const index = self.elected(ids.At(i))
+            const handle = self.candidates.Take(index)
+            captureArea(&profile, handle)
+            self.candidates.Put(index, $handle)
+            i += 1
+        }
+        profile
+    }
+
+    fn changed(self) void {
+        persist(self.file, self.catalog.ToData())
+        match self.bus {
+            Some(bus): bus.Emit(sinty.ProfilesServicePath(),
+                sinty.ProfilesServiceInterface(), "ProfilesChanged",
+                sinty.VariantTuple0())
+            None: {}
+        }
+    }
+
+    fn save(&self, incoming sinty.Profile) Result<String, String> {
+        if texts.Trim(incoming.Name) == "" {
+            return .Err("A profile needs a name")
+        }
+        var profile = incoming.Clone()
+        if profile.Id == "" || (self.catalog.Find(profile.Id) < 0 &&
+            !text.StartsWith(profile.Id, "custom")) {
+            profile.Id = self.catalog.UniqueId(profile.Name)
+        }
+        const id = text.Copy(profile.Id)
+        const index = self.catalog.Find(id)
+        if index < 0 {
+            profile.Builtin = false
+            self.catalog.Profiles.Push($profile)
+        } else {
+            profile.Builtin = col.At(self.catalog.Profiles, index).Builtin
+            self.catalog.Profiles.Put(index, $profile)
+        }
+        self.changed()
+        if self.state.active == id {
+            const active = self.profile(id)
+            self.transition(active)
+            self.state.save(self.sessionFile)
+        } else {
+            self.evaluate(false)
+        }
+        .Ok($id)
+    }
+
+    fn remove(&self, id String) Result<void, String> {
+        const index = self.catalog.Find(id)
+        if index < 0 return .Err("No profile named " + id)
+        if col.At(self.catalog.Profiles, index).Builtin {
+            return .Err("Built-in profiles can be changed but not removed")
+        }
+        if self.state.manual == id { self.state.manual = "" }
+        if self.state.suppressed == id { self.state.suppressed = "" }
+        discard self.catalog.Profiles.RemoveAt(index)
+        self.changed()
+        self.evaluate(false)
+        .Ok
+    }
+}
+
+fn newEngine(config String, stateDir String) engine {
+    const file = path.Join(stateDir, "profiles-session.json")
+    const catalog = loadProfiles(config)
+    const state = loadSession(file, catalog)
+    engine {
+        file = path.Join(config, "profiles.json")
+        sessionFile = $file
+        catalog = $catalog
+        state = $state
+        facts = sinty.NewProfileFacts()
+        knownWifi = texts.NewList()
+        candidates = col.NewVec<area>()
+        bus = .None
+        notice = sinty.NewStateObject()
+    }
+}

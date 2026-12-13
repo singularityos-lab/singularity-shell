@@ -1,0 +1,294 @@
+package shell
+
+import sinty
+import sinty.i18n
+import sit.gio as gio
+import sit.glib
+import std.collections
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+
+fn desktopCaptureBeginCode() u64 { 120 }
+fn desktopCaptureTimerCode() u64 { 121 }
+fn desktopRecordingStatusCode() u64 { 122 }
+
+fn desktopRecordingResultCode() u64 { 222 }
+fn desktopRecordingRetryCode() u64 { 223 }
+
+fn screenshotCompanion(name String) String {
+    const helper = path.Join(ExecutableDirectory(), name)
+    if glib.FileTest(helper, glib.FileTestIsExecutable()) return helper
+    glib.FindProgramInPath(name)
+}
+
+fn recorderOutputBase() String {
+    var directory = glib.GetUserSpecialDir(.DirectoryVideos)
+    if directory == "" || directory == glib.GetHomeDir() {
+        directory = path.Join(glib.GetHomeDir(), "Videos")
+    }
+    if glib.MkdirWithParents(directory, 493) != 0 return ""
+    const now = glib.FormatLocalTime(glib.LocalNow(), "%Y-%m-%d %H-%M-%S")
+    const stem = path.Join(directory, "Recording " + now)
+    if glib.FileTest(stem + ".mp4", glib.FileTestExists()) ||
+        glib.FileTest(stem + ".webm", glib.FileTestExists()) {
+        return stem + " " + glib.UuidStringRandom()
+    }
+    stem
+}
+
+fn validRecorderOutput(state *void, file String) bool {
+    const base = sinty.ObjectText(state, "recorder-base")
+    if base == "" || !text.StartsWith(file, base + ".") return false
+    const extension = shortcutSuffix(file, text.ByteLen(base) + 1)
+    extension == "webm" || extension == "mp4" || extension == "mkv"
+}
+
+fn emitRecorderResult(
+    state *void,
+    kind String,
+    file String,
+    detail String,
+    emitter sinty.Emitter
+) void {
+    if sinty.ObjectHas(state, "recorder-reported") return
+    sinty.SetObjectText(state, "recorder-reported", "1")
+    if kind == "" return
+    const event = gio.NewCancellable()
+    const item = event.Pointer()
+    sinty.SetObjectText(item, "kind", kind)
+    sinty.SetObjectText(item, "file", file)
+    sinty.SetObjectText(item, "detail", detail)
+    emitter.EmitWith(desktopRecordingResultCode(), event)
+}
+
+fn clearRecorder(state *void, emitter sinty.Emitter) void {
+    if !sinty.ObjectHas(state, "recorder-exited") ||
+        !sinty.ObjectHas(state, "recorder-eof") { return }
+    const killed = screenshotSourceId(state, "recorder-timeout")
+    if killed != 0 { discard glib.SourceRemove(killed) }
+    const started = sinty.ObjectText(state, "recorder-output")
+    if validRecorderOutput(state, started) {
+        const part = path.Join(glib.PathGetDirname(started),
+            "." + glib.PathGetBasename(started) + ".part")
+        // The recorder may have removed the partial output.
+        discard fs.RemoveFile(part)
+    }
+    emitRecorderResult(state, "failed", "",
+        i18n.Tr("The recorder exited before saving the video."), emitter)
+    for key in ["recorder-child", "recorder-timeout", "recorder-output",
+        "recorder-exited", "recorder-eof", "recorder-reported",
+        "recorder-running", "recorder-stopping", "recorder-base",
+        "recorder-warnings"] {
+        sinty.ForgetObjectData(state, key)
+    }
+    emitter.Emit(desktopRecordingStatusCode())
+}
+
+fn recorderStatusLine(state *void, line String, emitter sinty.Emitter) void {
+    const split = match text.Find(line, " ") {
+        Some(found): found
+        None: { return }
+    }
+    const verb = texts.Slice(line, 0, split)
+    const value = shortcutSuffix(line, split + 1)
+    if verb == "recording" && validRecorderOutput(state, value) {
+        sinty.SetObjectText(state, "recorder-output", value)
+        if !sinty.ObjectHas(state, "recorder-stopping") {
+            sinty.SetObjectText(state, "recorder-running", "1")
+            emitter.Emit(desktopRecordingStatusCode())
+        }
+        return
+    }
+    if verb == "warning" {
+        const warnings = sinty.ObjectText(state, "recorder-warnings")
+        if text.ByteLen(warnings) < 2048 {
+            sinty.SetObjectText(state, "recorder-warnings",
+                warnings + "\n" + value)
+        }
+        return
+    }
+    if verb == "saved" && validRecorderOutput(state, value) {
+        const notes = sinty.ObjectText(state, "recorder-warnings")
+        emitRecorderResult(state, "saved", value, notes, emitter)
+    }
+    if verb == "cancelled" { emitRecorderResult(state, "", "", "", emitter) }
+    if verb == "error" {
+        emitRecorderResult(state, "failed", "", value, emitter)
+    }
+}
+
+fn readScreenRecorder(
+    state gio.Cancellable,
+    child sinty.CommandProcess,
+    emitter sinty.Emitter
+) void {
+    const guard = gio.CancellableFrom(state.Pointer(), false)
+    const reader = sinty.CommandProcessFrom(child.Pointer())
+    child.ReadLine(fn(line Option<String>) void capture($guard, $reader,
+        emitter) {
+        const value = match line {
+            Some(found): text.Copy(found)
+            None: {
+                sinty.SetObjectText(guard.Pointer(), "recorder-eof", "1")
+                clearRecorder(guard.Pointer(), emitter)
+                return
+            }
+        }
+        if value == "cancelled" {
+            emitRecorderResult(guard.Pointer(), "", "", "", emitter)
+        } else {
+            recorderStatusLine(guard.Pointer(), value, emitter)
+        }
+        readScreenRecorder(guard, reader, emitter)
+    })
+}
+
+fn recorderMonitor(
+    state gio.Cancellable,
+    child sinty.CommandProcess,
+    emitter sinty.Emitter
+) void {
+    const guard = gio.CancellableFrom(state.Pointer(), false)
+    child.WaitStatus(fn(status i32, problem String) void capture($guard,
+        emitter) {
+        discard status
+        if problem != "" { warning(problem) }
+        sinty.SetObjectText(guard.Pointer(), "recorder-exited", "1")
+        clearRecorder(guard.Pointer(), emitter)
+    })
+}
+
+fn stopScreenRecorder(state gio.Cancellable, emitter sinty.Emitter) void {
+    const pointer = state.Pointer()
+    const child = sinty.ObjectPointer(pointer, "recorder-child")
+    if isNull(child) || sinty.ObjectHas(pointer, "recorder-stopping") return
+    sinty.SetObjectText(pointer, "recorder-stopping", "1")
+    sinty.ForgetObjectData(pointer, "recorder-running")
+    emitter.Emit(desktopRecordingStatusCode())
+    sinty.CloseCommandInput(sinty.CommandProcessFrom(child))
+    const retained = gio.CancellableFrom(pointer, false)
+    const timer = glib.TimeoutAddSecondsFull(0, 20, fn() bool capture($retained,
+        emitter) {
+        const carrier = retained.Pointer()
+        sinty.SetObjectNumber(carrier, "recorder-timeout", 0.0)
+        const current = sinty.ObjectPointer(carrier, "recorder-child")
+        if isNull(current) return false
+        emitRecorderResult(carrier, "failed", "",
+            i18n.Tr("The recorder did not finish saving the video."), emitter)
+        sinty.CommandProcessFrom(current).ForceExit()
+        false
+    })
+    sinty.SetObjectNumber(pointer, "recorder-timeout", f64.From(timer))
+}
+
+fn recordingSize(output String) String {
+    const monitor = match desktopMonitorByConnector(output) {
+        Some(found): found
+        None: { return "" }
+    }
+    const bounds = monitor.GetGeometry()
+    if bounds.Width <= 0 || bounds.Height <= 0 return ""
+    format.I32(bounds.Width) + "x" + format.I32(bounds.Height)
+}
+
+fn rememberRecorderRequest(
+    state *void,
+    output String,
+    windowApp String,
+    title String,
+    crop String,
+    size String,
+    cursor bool,
+    audio bool
+) void {
+    var values = sinty.NewVariantBuilder("(sssssbb)")
+    values.Add(sinty.VariantText(output))
+    values.Add(sinty.VariantText(windowApp))
+    values.Add(sinty.VariantText(title))
+    values.Add(sinty.VariantText(crop))
+    values.Add(sinty.VariantText(size))
+    values.Add(sinty.VariantBool(cursor))
+    values.Add(sinty.VariantBool(audio))
+    sinty.SetObjectVariant(state, "recorder-retry", values.End())
+}
+
+fn retryScreenRecorder(state gio.Cancellable, emitter sinty.Emitter) void {
+    if shellPromptLocked() return
+    match sinty.ObjectVariant(state.Pointer(), "recorder-retry") {
+        Some(args): {
+            if !args.Is("(sssssbb)") return
+            if !startScreenRecorder(state, args.At(0).Text(), args.At(1).Text(),
+                args.At(2).Text(), args.At(3).Text(), args.At(4).Text(),
+                args.At(5).Bool(), args.At(6).Bool(), emitter) {
+                emitRecorderResult(state.Pointer(), "failed", "",
+                    i18n.Tr("Could not start recording for this selection."),
+                    emitter)
+            }
+        }
+        None: {}
+    }
+}
+
+fn recorderArguments(
+    program String,
+    base String,
+    output String,
+    windowApp String,
+    title String,
+    crop String,
+    size String,
+    cursor bool,
+    audio bool
+) own collections.List<String> {
+    var list = collections.NewList<String>()
+    list.PushFront(text.Copy(base))
+    if audio { list.PushFront("--audio") }
+    if cursor { list.PushFront("--cursor") }
+    if size != "" { list.PushFront("--output-size=" + size) }
+    if crop != "" { list.PushFront("--crop=" + crop) }
+    if windowApp != "" {
+        if title != "" { list.PushFront("--window-title=" + title) }
+        list.PushFront("--window-app-id=" + windowApp)
+    }
+    if output != "" { list.PushFront("--output=" + output) }
+    list.PushFront(text.Copy(program))
+    $list
+}
+
+fn startScreenRecorder(
+    state gio.Cancellable,
+    output String,
+    windowApp String,
+    title String,
+    crop String,
+    size String,
+    cursor bool,
+    audio bool,
+    emitter sinty.Emitter
+) bool {
+    const pointer = state.Pointer()
+    if !isNull(sinty.ObjectPointer(pointer, "recorder-child")) return false
+    if crop != "" && size == "" return false
+    sinty.ForgetObjectData(pointer, "recorder-reported")
+    rememberRecorderRequest(pointer, output, windowApp, title, crop, size,
+        cursor, audio)
+    const program = screenshotCompanion("singularity-recorder")
+    const base = recorderOutputBase()
+    if program == "" || base == "" return false
+    const args = recorderArguments(program, base, output, windowApp,
+        title, crop, size, cursor, audio)
+    const child = sinty.LaunchCommand($args, .Control) else problem {
+        warning(problem)
+        return false
+    }
+    sinty.SetObjectText(pointer, "recorder-base", base)
+    sinty.SetObjectReference(pointer, "recorder-child", child.Pointer())
+    readScreenRecorder(state, child, emitter)
+    recorderMonitor(state, child, emitter)
+    emitter.Emit(desktopRecordingStatusCode())
+    true
+}

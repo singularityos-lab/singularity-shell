@@ -1,0 +1,224 @@
+package fancontrol
+
+import sinty
+import sinty.collections as col
+import sit.glib
+import sit.gobject
+
+fn objectPath() String { "/dev/sinty/FanControl" }
+
+fn interfaceName() String { "dev.sinty.FanControl1" }
+
+fn interfaceXml() String {
+    "<node><interface name='dev.sinty.FanControl1'>" +
+    "<method name='GetChannels'><arg direction='out' type='aa{sv}'/></method>" +
+    "<method name='SetCurve'><arg name='id' direction='in' type='s'/>" +
+    "<arg name='temps' direction='in' type='ai'/>" +
+    "<arg name='percents' direction='in' type='ai'/></method>" +
+    "<method name='ResetFirmware'><arg name='id' direction='in' " +
+    "type='s'/></method>" +
+    "<signal name='ChannelsChanged'/></interface></node>"
+}
+
+fn changed(bus sinty.Bus) void {
+    bus.Emit(objectPath(), interfaceName(), "ChannelsChanged",
+        sinty.VariantTuple0())
+}
+
+fn authorization(sender String) sinty.Variant {
+    var properties = sinty.NewVariantBuilder("a{sv}")
+    properties.AddEntry("name", sinty.VariantText(sender))
+    const subject = sinty.VariantTuple2(sinty.VariantText("system-bus-name"),
+        properties.End())
+    var details = sinty.NewVariantBuilder("a{ss}")
+    var args = sinty.NewVariantBuilder("((sa{sv})sa{ss}us)")
+    args.Add(subject)
+    args.Add(sinty.VariantText("dev.sinty.fan-control.configure"))
+    args.Add(details.End())
+    args.Add(sinty.VariantUint32(1))
+    args.Add(sinty.VariantText(""))
+    args.End()
+}
+
+fn authorized(reply Option<sinty.Variant>) bool {
+    match reply {
+        Some(value): value.Is("((bba{ss}))") && value.At(0).At(0).Bool()
+        None: false
+    }
+}
+
+fn authorize(
+    bus sinty.Bus,
+    sender String,
+    emitter sinty.Emitter,
+    token u64
+) void {
+    bus.CallWith("org.freedesktop.PolicyKit1",
+        "/org/freedesktop/PolicyKit1/Authority",
+        "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
+        authorization(sender),
+        0, 2147483647,
+        fn(reply Option<sinty.Variant>, error String) void capture(emitter,
+            token) {
+            if authorized(reply) {
+                emitter.Emit(token)
+            } else {
+                emitter.EmitWith(token, sinty.NewTextItem(error))
+            }
+        })
+}
+
+fn execute(&control controller, call sinty.Call) Result<void, failure> {
+    const id = call.Parameters.At(0).Text()
+    if call.Invocation.Method == "ResetFirmware" return control.reset(id)
+    const settings = curve {
+        temps = readArray(call.Parameters.At(1))
+        percents = readArray(call.Parameters.At(2))
+    }
+    control.apply(id, $settings)
+}
+
+struct pending {
+    token u64
+    call sinty.Call
+}
+
+struct requests {
+    next u64
+    waiting col.Vec<pending>
+
+    fn receive(
+        &self,
+        &control controller,
+        bus sinty.Bus,
+        emitter sinty.Emitter,
+        event sinty.Event
+    ) void {
+        const call = sinty.CallOf(gobject.ObjectFrom(event.ItemPointer(),
+            false))
+        control.touch()
+        const method = call.Invocation.Method + ""
+        if method == "GetChannels" {
+            call.Invocation.Return(describe(&control))
+            return
+        }
+        if method != "SetCurve" && method != "ResetFirmware" {
+            call.Invocation.Fail(sinty.BusErrorUnknownMethod(), method)
+            return
+        }
+        self.next += 1
+        authorize(bus, call.Invocation.Sender, emitter, self.next)
+        self.waiting.Push(pending { token = self.next call = $call })
+    }
+
+    fn finish(
+        &self,
+        &control controller,
+        bus sinty.Bus,
+        event sinty.Event
+    ) void {
+        var i = 0
+        while i < self.waiting.Len() {
+            const request = self.waiting.Take(i)
+            if request.token == event.Code {
+                self.waiting.Put(i, $request)
+                const matched = self.waiting.RemoveAt(i)
+                finishRequest(&control, bus, matched.call, event)
+                return
+            }
+            self.waiting.Put(i, $request)
+            i += 1
+        }
+    }
+
+    fn stop(&self) void {
+        while !self.waiting.IsEmpty() {
+            const request = self.waiting.RemoveAt(0)
+            request.call.Invocation.Fail(sinty.BusErrorFailed(),
+                "Fan control is stopping")
+        }
+    }
+}
+
+fn finishRequest(
+    &control controller,
+    bus sinty.Bus,
+    call sinty.Call,
+    event sinty.Event
+) void {
+    if event.HasItem() {
+        const error = sinty.ItemText(gobject.ObjectFrom(event.ItemPointer(),
+            false))
+        if error != "" {
+            call.Invocation.Fail(sinty.BusErrorFailed(), error)
+        } else {
+            call.Invocation.Fail(interfaceName() + ".Error.NotAuthorized",
+                "Changing the fan curve was not authorized")
+        }
+        return
+    }
+    match execute(&control, call) {
+        Ok: {
+            changed(bus)
+            call.Invocation.ReturnEmpty()
+        }
+        Err(error): call.Invocation.Fail(interfaceName() + ".Error." +
+            error.code, error.message)
+    }
+}
+
+fn sleepWatch(bus sinty.Bus, emitter sinty.Emitter) u32 {
+    bus.Subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager",
+        "PrepareForSleep", "/org/freedesktop/login1", "",
+        fn(sender String, parameters sinty.Variant) void capture(emitter) {
+            discard sender
+            if !parameters.Is("(b)") return
+            if parameters.At(0).Bool() { emitter.Emit(4) } else { emitter.Emit(
+                5) }
+        })
+}
+
+fn handleSleep(
+    &control controller,
+    bus sinty.Bus,
+    emitter sinty.Emitter,
+    code u64
+) void {
+    if code == 4 && control.releaseAll() { changed(bus) }
+    if code == 5 {
+        discard glib.TimeoutAddSecondsFull(0, 10, fn() bool capture(emitter) {
+            emitter.Emit(6)
+            false
+        })
+    }
+    if code == 6 {
+        var restored = control.reapply()
+        while restored > 0 {
+            changed(bus)
+            restored -= 1
+        }
+    }
+}
+
+fn dispatch(&control controller, bus sinty.Bus, queue sinty.EventQueue) void {
+    const emitter = queue.Emitter()
+    var pendingCalls = requests { next = 100 waiting = col.NewVec<pending>() }
+    while true {
+        const event = match queue.Next() {
+            Some(found): found
+            None: {
+                discard glib.Iterate(true)
+                continue
+            }
+        }
+        if event.Code == 1 break
+        if event.Code == 2 && control.tick() { changed(bus) }
+        if event.Code == 3 && control.idle() && !control.software() break
+        handleSleep(&control, bus, emitter, event.Code)
+        if event.Code == 7 {
+            pendingCalls.receive(&control, bus, emitter, event)
+        }
+        if event.Code > 100 { pendingCalls.finish(&control, bus, event) }
+    }
+    pendingCalls.stop()
+}

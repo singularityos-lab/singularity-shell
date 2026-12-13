@@ -8,22 +8,23 @@ The desktop shell for the Singularity Desktop Environment: the panel, dock,
 overview, sidebar, notifications, run dialog, app switcher, lock screen, and
 the compositor integration that drives `labwc`.
 
-This builds the main `singularity-desktop` executable along with the
-`singularity-region-picker`, `singularity-keyboard-reset`, and
-`singularity-screenshot` helpers.
+The Foundation workspace builds `singularity-desktop` and the keyboard
+reset, region picker, fan control, markup, profiles and recorder tools.
+Meson also builds the lock screen and screenshot helper.
 
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) >= 0.59
-- [Vala](https://vala.dev/) compiler
-- GTK4, gtk4-layer-shell, wayland-client, wayland-scanner
-- VTE (`vte-2.91-gtk4`), GtkSourceView 5, poppler-glib
-- NetworkManager (`libnm`), UPower, PulseAudio
-- singularity-accounts (online accounts service, D-Bus activated)
-- polkit, gnome-desktop-4, libsoup-3.0, json-glib, libpeas-2
-- dbusmenu-glib, atspi-2, tracker-sparql-3.0, gudev-1.0
-- PAM (`libpam`, lock screen authentication)
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- Foundation SDK 1.4.8 or later
+- SIT, libsinty, libsingularity (sinty-system-1), singularity-loginui, Iride
+- wayland-client, wayland-scanner, xkbcommon, XCB
+- GLib, GIO, GObject, libsoup-3.0, polkit, libxcrypt
+- GStreamer, Cairo, Pango, GdkPixbuf, libpng
+- PAM for lock screen authentication
+
+The previous implementation and its tests live in `legacy/`. To build
+them, configure Meson with `-Dlegacy_vala=true` and install the Vala
+dependencies listed in `legacy/meson.build`.
 
 ## Build & Install
 
@@ -145,8 +146,8 @@ meson install -C build
 
 ## Third-party code
 
-- `src/vapi/polkit-agent-1.vapi`: the polkit agent bindings shipped with [Vala](https://vala.dev/), GNU LGPL 2.1 or later.
-- `src/vapi/dbusmenu-glib-0.4.vapi` and `src/vapi/libpeas-2-copy.vapi`: Vala bindings generated with vapigen from the libdbusmenu and libpeas introspection data.
+- `legacy/src/vapi/polkit-agent-1.vapi`: the polkit agent bindings shipped with [Vala](https://vala.dev/), GNU LGPL 2.1 or later.
+- `legacy/src/vapi/dbusmenu-glib-0.4.vapi` and `legacy/src/vapi/libpeas-2-copy.vapi`: Vala bindings generated with vapigen from the libdbusmenu and libpeas introspection data.
 - `protocols/ext-*.xml`, `protocols/wlr-*.xml`, `protocols/xdg-output-unstable-v1.xml`, `protocols/input-method-unstable-v2.xml` and `protocols/virtual-keyboard-unstable-v1.xml`: Wayland protocol definitions from [wayland-protocols](https://gitlab.freedesktop.org/wayland/wayland-protocols) and [wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols), under the licenses stated in each file.
 
 ## License
