@@ -3,7 +3,10 @@ package shell
 import sinty
 import sinty.i18n
 import sinty.numeric as numeric
+import sinty.plugins as plugins
+import sinty.services as services
 import sinty.system
+import sinty.wayland as compositor
 import sit
 import sit.display
 import sit.gio as gio
@@ -291,18 +294,91 @@ struct desktopDock {
         self.syncReservation(reserve, position, room)
         self.bar.arrange(self.Window, self.monitor, settings, self.app,
             position, size, editing)
+        const extended = dockExtendedMode(settings)
+        var shownWindows = texts.NewList()
+        if extended {
+            shownWindows = dockExtendedWindows(windows, output, self.primary)
+        }
         const current = texts.Join(pins, "\n") + "|" + texts.Join(running,
-            " ") +
+            " ") + "|" + texts.Join(shownWindows, " ") +
             "|" + position + "|" + align + "|" + format.I32(size) +
             "|" + dockSettingsString(settings, "dock-style", "floating") +
             "|" + windows.AppId(windows.Focused()) +
             "|" + format.I32(tilingSetting(settings, "dock-gap", 0))
-        if current == self.snapshot return
+        if current == self.snapshot {
+            if extended { dockUpdateWindowTitles(self.entries, windows, catalog) }
+            return
+        }
         self.snapshot = text.Copy(current)
         self.position = text.Copy(position)
         self.align(settings, position)
+        if extended {
+            self.fillExtendedEntries(windows, catalog, pins, shownWindows,
+                pause, size, emitter, position, pointer)
+            return
+        }
         self.fillDockEntries(windows, catalog, pins, running, pause, size,
             emitter, position, pointer)
+    }
+
+    fn fillExtendedEntries(
+        self,
+        windows AppWindows,
+        catalog DesktopAppCatalog,
+        pins texts.List,
+        shown texts.List,
+        pause AppPause,
+        size i32,
+        emitter sinty.Emitter,
+        position String,
+        pointer *void
+    ) void {
+        dockDismissPreviews(self.Window.Pointer(), emitter)
+        clearRecentsBox(self.entries)
+        const vertical = position == "left" || position == "right"
+        if vertical {
+            sinty.SetObjectText(self.entries.Pointer(), "dock-order-vertical",
+                "1")
+        }
+        else { sinty.ForgetObjectData(self.entries.Pointer(),
+            "dock-order-vertical") }
+        match sinty.FormFactorAt(self.monitor) {
+            Tablet: { self.entries.Append(dockAppsItem(size, vertical,
+                emitter)) }
+            _: {}
+        }
+        self.entries.Append(dockWorkspacesItem(size, vertical, emitter))
+        var pinnedCount = 0
+        if self.primary {
+            const policy = ReadDesktopLaunchPolicy()
+            var at = 0
+            while at < pins.Len() {
+                const key = pins.At(at)
+                at += 1
+                if !text.StartsWith(key, "pin:") continue
+                const info = match catalog.Resolve(dockEntryValue(key)) {
+                    Some(found): $found
+                    None: { continue }
+                }
+                const id = info.GetId()
+                if !policy.Visible(id) continue
+                pinnedCount += 1
+                if dockWindowsForApp(windows, catalog, id).Len() > 0 continue
+                self.entries.Append(dockQuickLaunchButton(self.Window,
+                    catalog, id, pause, size, emitter))
+            }
+        }
+        if self.primary && shown.Len() > 0 && pinnedCount > 0 {
+            self.entries.Append(dockSeparator())
+        }
+        var next = 0
+        while next < shown.Len() {
+            const key = shown.At(next)
+            next += 1
+            self.entries.Append(dockWindowButton(self.Window, windows, catalog,
+                key, pause, size, emitter))
+        }
+        queueDockRegion(pointer)
     }
 
     fn fillDockEntries(
@@ -317,6 +393,7 @@ struct desktopDock {
         position String,
         pointer *void
     ) void {
+        dockDismissPreviews(self.Window.Pointer(), emitter)
         clearRecentsBox(self.entries)
         var added = texts.NewList()
         var at = 0
@@ -328,6 +405,12 @@ struct desktopDock {
         else { sinty.ForgetObjectData(self.entries.Pointer(),
             "dock-order-vertical") }
         const policy = ReadDesktopLaunchPolicy()
+        match sinty.FormFactorAt(self.monitor) {
+            Tablet: { self.entries.Append(dockAppsItem(size, vertical,
+                emitter)) }
+            _: {}
+        }
+        self.entries.Append(dockWorkspacesItem(size, vertical, emitter))
         while at < pins.Len() {
             const key = pins.At(at)
             const item = dockEntryValue(key)
@@ -349,10 +432,15 @@ struct desktopDock {
             added.Append($id)
         }
         at = 0
+        var separated = false
         while at < running.Len() {
             const id = running.At(at)
             at += 1
             if added.Contains(id) continue
+            if self.primary && !separated {
+                self.entries.Append(dockSeparator())
+                separated = true
+            }
             self.entries.Append(dockApplicationButton(
                     self.Window, windows, catalog, id, false, pause,
                     size, emitter, vertical, "pin:" + id
@@ -411,77 +499,148 @@ fn addDockMenuButton(
     list.Append(button)
 }
 
+fn dockMenuItem(
+    menu sinty.ContextMenu,
+    emitter sinty.Emitter,
+    label String,
+    icon String,
+    id String,
+    code u64
+) void {
+    const value = text.Copy(id)
+    const source = menu.Popover.Pointer()
+    menu.AddItem(label, icon, fn() void capture(emitter, source, $value,
+        code) {
+        if code == desktopDockNewCode() || code == desktopDockAppCode() {
+            dockMotionMenuLaunch(source, value)
+        }
+        desktopTextEvent(emitter, code, value)
+    })
+}
+
 fn dockApplicationMenu(
     window sit.Window,
     catalog DesktopAppCatalog,
     button sit.Button,
     id String,
     pinned bool,
-    running bool,
+    windowCount i32,
     pause AppPause,
     emitter sinty.Emitter
 ) void {
-    const popover = sit.NewPopover()
-    popover.AddCssClass("dock-folder-popover")
-    const list = sit.NewBox(.Vertical, 0)
+    const dock = window.Pointer()
+    const owner = button.Pointer()
+    const app = text.Copy(id)
+    const info = catalog.Resolve(id)
+    const paused = pause.IsPaused(id)
+    const pausable = pause.CanPause(id)
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.ConnectPressed(fn(count i32, x f64,
+        y f64) void capture(dock, owner, $app, pinned, windowCount, $info,
+        paused, pausable, emitter) {
+        discard count
+        discard x
+        discard y
+        dockDismissPreviews(dock, emitter)
+        dockShowApplicationMenu(dock, owner, app, pinned, windowCount, info,
+            paused, pausable, emitter, "")
+    })
+    button.AddController(click)
+}
+
+fn dockShowApplicationMenu(
+    dock *void,
+    owner *void,
+    id String,
+    pinned bool,
+    windowCount i32,
+    info Option<gio.AppInfo>,
+    paused bool,
+    pausable bool,
+    emitter sinty.Emitter,
+    window String
+) void {
+    const running = windowCount > 0
+    const menu = sinty.NewContextMenu(sit.WidgetFrom(owner, false))
+    menu.Popover.SetPosition(.Top)
+    var displayName = text.Copy(id)
+    match info {
+        Some(found): { displayName = found.GetDisplayName() }
+        None: {}
+    }
+    dockSuffixMenu(menu, owner, id)
+    const request = plugins.DockMenuRequest {
+        AppId = text.Copy(id)
+        DisplayName = displayName
+        IsRunning = running
+        IsPinned = pinned
+        WindowCount = windowCount
+    }
+    var added = dockPeerMenu(menu, id)
+    if dockPluginMenu(menu, request) { added = true }
+    if added { menu.AddSeparator() }
     if running {
-        addDockMenuButton(list, emitter, i18n.Tr("New Window"), id,
+        dockMenuItem(menu, emitter, "New Window", "window-new-symbolic", id,
             desktopDockNewCode())
     } else {
-        addDockMenuButton(list, emitter, i18n.Tr("Open"), id,
+        dockMenuItem(menu, emitter, "Open", "system-run-symbolic", id,
             desktopDockAppCode())
     }
-    dockPeerMenu(list, popover, button)
-    dockAdditionalActions(list, popover, id, catalog, running, emitter)
+    dockLoadActions(menu, info, running)
+    if running {
+        var continued = texts.NewList()
+        continued.Append(text.Copy(id))
+        discard services.AppendContinueMenu(menu, continued)
+    }
+    menu.AddSeparator()
     if pinned {
-        addDockMenuButton(list, emitter, i18n.Tr("Remove from Dock"), id,
-            desktopDockPinCode())
+        dockMenuItem(menu, emitter, "Remove from Dock", "list-remove-symbolic",
+            id, desktopDockPinCode())
     } else {
-        addDockMenuButton(list, emitter, i18n.Tr("Keep in Dock"), id,
-            desktopDockPinCode())
+        if running {
+            dockMenuItem(menu, emitter, "Keep in Dock", "starred-symbolic", id,
+                desktopDockPinCode())
+        }
     }
     if running {
-        if pause.IsPaused(id) {
-            addDockMenuButton(list, emitter, i18n.Tr("Resume"), id,
-                desktopDockResumeCode())
+        menu.AddSeparator()
+        if window != "" {
+            const closing = text.Copy(window)
+            menu.AddItem(i18n.Tr("Close Window"), "window-close-symbolic",
+                fn() void capture($closing) {
+                    compositor.CloseWindow(closing)
+                })
+        }
+        if paused {
+            dockMenuItem(menu, emitter, i18n.Tr("Resume"),
+                "media-playback-start-symbolic", id, desktopDockResumeCode())
         } else {
-            if pause.CanPause(id) {
-                addDockMenuButton(list, emitter, i18n.Tr("Pause"), id,
+            if pausable {
+                dockMenuItem(menu, emitter, i18n.Tr("Pause"),
+                    "media-playback-pause-symbolic", id,
                     desktopDockPauseCode())
             }
         }
-        addDockMenuButton(list, emitter, i18n.Tr("Quit"), id,
+        dockMenuItem(menu, emitter, "Quit", "application-exit-symbolic", id,
             desktopDockCloseCode())
     }
-    dockSuffixMenu(list, button, id)
-    popover.SetChild(list)
-    popover.SetParent(button)
-    const dock = window.Pointer()
+    dockShiftActions(menu, id, info, running, emitter)
+    const popover = menu.Popover.Pointer()
     const menuId = text.Copy(id)
-    discard gobject.ConnectBareAfter(popover.Pointer(), "map",
+    discard gobject.ConnectBareAfter(popover, "map",
         fn() void capture(dock, $menuId, emitter) {
             sinty.SetObjectText(dock, "dock-menu-open", menuId)
             emitter.Emit(refreshDesktopCode())
         })
     const closedId = text.Copy(id)
-    discard gobject.ConnectBareAfter(popover.Pointer(), "unmap",
+    discard gobject.ConnectBareAfter(popover, "unmap",
         fn() void capture(dock, $closedId, emitter) {
             if sinty.ObjectText(dock, "dock-menu-open") != closedId return
             sinty.ForgetObjectData(dock, "dock-menu-open")
             dockRevealGrace(dock, emitter, 150)
         })
-    const click = sit.NewGestureClick()
-    click.SetButton(3)
-    const parent = popover.Pointer()
-    discard click.ConnectPressed(fn(count i32, x f64,
-        y f64) void capture(parent) {
-        discard count
-        discard x
-        discard y
-        const menu = sit.PopoverFrom(parent, false)
-        menu.Popup()
-    })
-    button.AddController(click)
+    menu.Popup()
 }
 
 fn dockApplicationButton(
@@ -552,9 +711,11 @@ fn dockApplicationButton(
         } else { dockActivateIcon(source) }
         desktopTextEvent(emitter, desktopDockAppCode(), value)
     })
-    dockApplicationMenu(window, catalog, button, id, pinned, handles.Len() > 0,
+    dockApplicationMenu(window, catalog, button, id, pinned, handles.Len(),
         pause, emitter)
     const wrapper = dockPill(button, vertical)
+    dockPreviewHover(owner, sinty.ObjectPointer(source, "pill"), id,
+        sinty.ObjectText(source, "dock-window-class"), emitter)
     dockDragEntry(wrapper, button, key, pinned)
     sinty.SetObjectText(wrapper.Pointer(), "motion-app-id", id)
     sinty.SetObjectText(wrapper.Pointer(), "motion-wm-class",

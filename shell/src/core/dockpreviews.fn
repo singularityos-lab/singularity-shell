@@ -1,0 +1,343 @@
+package shell
+
+import reals
+import sinty
+import sinty.i18n
+import sinty.wayland as compositor
+import sit
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.text
+import texts
+
+fn dockPreviewWidth() i32 { 240 }
+
+fn dockPreviewHeight() i32 { 150 }
+
+fn dockPreviewSource(dock *void, key String) u32 {
+    const value = u32.From(sinty.ObjectNumber(dock, key, 0.0)) else {
+        return 0
+    }
+    value
+}
+
+fn dockStopPreviewSource(dock *void, key String) void {
+    const source = dockPreviewSource(dock, key)
+    if source == 0 return
+    sinty.ForgetObjectData(dock, key)
+    discard glib.SourceRemove(source)
+}
+
+fn dockCancelPreviewDismiss(dock *void) void {
+    dockStopPreviewSource(dock, "dock-preview-dismiss")
+}
+
+fn dockCancelPreviewShow(dock *void) void {
+    dockStopPreviewSource(dock, "dock-preview-show")
+}
+
+fn dockSchedulePreviewDismiss(dock *void, emitter sinty.Emitter) void {
+    dockCancelPreviewDismiss(dock)
+    const source = glib.TimeoutAddFull(0, 120, fn() bool capture(dock,
+        emitter) {
+        sinty.ForgetObjectData(dock, "dock-preview-dismiss")
+        dockDismissPreviews(dock, emitter)
+        false
+    })
+    sinty.SetObjectNumber(dock, "dock-preview-dismiss", f64.From(source))
+}
+
+fn dockPreviewKey(id String, window String) String {
+    id + ":" + window
+}
+
+fn dockPreviewsEnabled() bool {
+    const settings = gio.NewSettings(desktopIdentifier())
+    notificationSettingBool(settings, "dock-window-previews", true)
+}
+
+// Shows the window previews of an app after the pointer rests on its icon.
+fn dockArmPreview(
+    dock *void,
+    anchor *void,
+    id String,
+    windowClass String,
+    window String,
+    emitter sinty.Emitter
+) void {
+    if !dockPreviewsEnabled() return
+    const key = dockPreviewKey(id, window)
+    const open = sinty.ObjectHas(dock, "dock-preview-open")
+    if open && sinty.ObjectText(dock, "dock-preview-key") != key {
+        dockDismissPreviews(dock, emitter)
+    } else {
+        if open || dockPreviewSource(dock, "dock-preview-show") != 0 return
+    }
+    const app = text.Copy(id)
+    const wmClass = text.Copy(windowClass)
+    const only = text.Copy(window)
+    const source = glib.TimeoutAddFull(0, 350, fn() bool capture(dock, anchor,
+        $app, $wmClass, $only, emitter) {
+        sinty.ForgetObjectData(dock, "dock-preview-show")
+        dockShowPreviews(dock, anchor, app, wmClass, only, emitter)
+        false
+    })
+    sinty.SetObjectNumber(dock, "dock-preview-show", f64.From(source))
+}
+
+// Leaves the previews open while the pointer moves from the icon to them.
+fn dockLeavePreviewAnchor(dock *void, emitter sinty.Emitter) void {
+    dockCancelPreviewShow(dock)
+    if sinty.ObjectHas(dock, "dock-preview-popover") {
+        dockSchedulePreviewDismiss(dock, emitter)
+    }
+}
+
+// Arms the previews while the pointer is over an app icon.
+fn dockPreviewHover(
+    dock *void,
+    pill *void,
+    id String,
+    windowClass String,
+    emitter sinty.Emitter
+) void {
+    if isNull(pill) return
+    const app = text.Copy(id)
+    const wmClass = text.Copy(windowClass)
+    const motion = sit.NewEventControllerMotion()
+    discard motion.ConnectEnter(fn(x f64, y f64) void capture(dock, pill,
+        $app, $wmClass, emitter) {
+        discard x
+        discard y
+        dockCancelPreviewDismiss(dock)
+        dockArmPreview(dock, pill, app, wmClass, "", emitter)
+    })
+    const again = text.Copy(id)
+    const againClass = text.Copy(windowClass)
+    discard motion.ConnectMotion(fn(x f64, y f64) void capture(dock, pill,
+        $again, $againClass, emitter) {
+        discard x
+        discard y
+        dockCancelPreviewDismiss(dock)
+        dockArmPreview(dock, pill, again, againClass, "", emitter)
+    })
+    discard motion.ConnectLeave(fn() void capture(dock, emitter) {
+        dockLeavePreviewAnchor(dock, emitter)
+    })
+    sit.WidgetFrom(pill, false).AddController(motion)
+}
+
+fn dockClosePreviewPopover(popover sit.Popover) void {
+    popover.Popdown()
+    popover.Unparent()
+}
+
+// Hides the open window previews.
+fn dockDismissPreviews(dock *void, emitter sinty.Emitter) void {
+    dockCancelPreviewDismiss(dock)
+    dockCancelPreviewShow(dock)
+    sinty.ForgetObjectData(dock, "dock-preview-key")
+    const pointer = sinty.ObjectPointer(dock, "dock-preview-popover")
+    if !isNull(pointer) {
+        const popover = sit.PopoverFrom(pointer, false)
+        sinty.ForgetObjectData(dock, "dock-preview-popover")
+        const child = sinty.ObjectPointer(pointer, "dock-preview-revealer")
+        const revealer = sit.RevealerFromNullable(child)
+        if !isNull(child) && revealer.GetRevealChild() {
+            revealer.SetRevealChild(false)
+            discard glib.TimeoutAddFull(0, revealer.GetTransitionDuration(),
+                fn() bool capture($popover) {
+                    dockClosePreviewPopover(popover)
+                    false
+                })
+        } else {
+            dockClosePreviewPopover(popover)
+        }
+    }
+    if sinty.ObjectHas(dock, "dock-preview-open") {
+        sinty.ForgetObjectData(dock, "dock-preview-open")
+        emitter.Emit(refreshDesktopCode())
+    }
+}
+
+fn dockPreviewWindows(
+    dock *void,
+    id String,
+    windowClass String,
+    window String
+) texts.List {
+    const tracker = appWindowTracker(sinty.ObjectPointer(dock,
+        "motion-tracker"))
+    const known = tracker.Windows()
+    var matches = texts.NewList()
+    var at = 0
+    while at < known.Len() {
+        const key = known.At(at)
+        at += 1
+        if window != "" && key != window continue
+        const current = tracker.AppId(key)
+        if current == "" continue
+        if !DesktopAppIdsMatch(current, id, "", windowClass) continue
+        matches.Append(text.Copy(key))
+    }
+    matches
+}
+
+fn dockPreviewTile(
+    dock *void,
+    key String,
+    title String,
+    scale i32,
+    emitter sinty.Emitter
+) sit.Overlay {
+    const overlay = sit.NewOverlay()
+    overlay.AddCssClass("dock-window-preview")
+    overlay.SetSizeRequest(dockPreviewWidth(), dockPreviewHeight())
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Contain)
+    overlay.SetChild(picture)
+    const maxWidth = dockPreviewWidth() * scale
+    const maxHeight = dockPreviewHeight() * scale
+    const target = sit.PictureFrom(picture.Pointer(), false)
+    RequestShellPreview(key, maxWidth, maxHeight,
+        fn(texture display.Texture) void capture($target, maxWidth,
+            maxHeight) {
+            target.SetPaintable(sinty.ShrinkTexture(texture, maxWidth,
+                maxHeight))
+        })
+
+    const label = sit.NewLabel(title)
+    label.AddCssClass("dock-window-preview-title")
+    label.SetEllipsize(.End)
+    label.SetHalign(.Start)
+    label.SetValign(.End)
+    label.SetMaxWidthChars(18)
+    overlay.AddOverlay(label)
+
+    const close = sinty.NewCircularButton("window-close-symbolic",
+        i18n.Tr("Close"), 12)
+    close.Button.SetHalign(.End)
+    close.Button.SetValign(.Start)
+    close.Button.SetMarginTop(4)
+    close.Button.SetMarginEnd(4)
+    const closing = text.Copy(key)
+    discard close.Button.ConnectClicked(fn() void capture($closing, dock,
+        emitter) {
+        compositor.CloseWindow(closing)
+        discard glib.IdleAddFull(200, fn() bool capture(dock, emitter) {
+            dockDismissPreviews(dock, emitter)
+            false
+        })
+    })
+    overlay.AddOverlay(close.Button)
+
+    const click = sit.NewGestureClick()
+    const activating = text.Copy(key)
+    discard click.ConnectPressed(fn(count i32, x f64, y f64) void capture(
+        $activating, dock, emitter) {
+        discard count
+        discard x
+        discard y
+        compositor.ActivateWindow(activating)
+        dockDismissPreviews(dock, emitter)
+    })
+    picture.AddController(click)
+    overlay
+}
+
+fn dockPreviewPosition(position String) sit.PositionType {
+    if position == "left" return .Right
+    if position == "right" return .Left
+    .Top
+}
+
+fn dockPreviewTransition(position String) sit.RevealerTransitionType {
+    if position == "left" return .SlideRight
+    if position == "right" return .SlideLeft
+    if position == "top" return .SlideDown
+    .SlideUp
+}
+
+fn dockShowPreviews(
+    dock *void,
+    anchor *void,
+    id String,
+    windowClass String,
+    window String,
+    emitter sinty.Emitter
+) void {
+    if sinty.ObjectHas(dock, "dock-menu-open") return
+    const shown = dockPreviewWindows(dock, id, windowClass, window)
+    if shown.Len() == 0 return
+    const host = match sit.WindowFrom(dock, false).GetChild() {
+        Some(found): found
+        None: { return }
+    }
+    const area = match sinty.WidgetBounds(sit.WidgetFrom(anchor, false),
+        host) {
+        Some(found): found
+        None: { return }
+    }
+    const left = sinty.RoundToInt(reals.Floor(area.X))
+    const top = sinty.RoundToInt(reals.Floor(area.Y))
+    const spot = display.Rectangle {
+        X = left
+        Y = top
+        Width = sinty.RoundToInt(-reals.Floor(-area.Width))
+        Height = sinty.RoundToInt(-reals.Floor(-area.Height))
+    }
+
+    dockDismissPreviews(dock, emitter)
+
+    const settings = gio.NewSettings(desktopIdentifier())
+    const position = dockSettingsString(settings, "dock-position", "bottom")
+    const popover = sit.NewPopover()
+    popover.SetAutohide(false)
+    popover.SetHasArrow(false)
+    popover.AddCssClass("dock-window-previews")
+    popover.SetPosition(dockPreviewPosition(position))
+
+    const tracker = appWindowTracker(sinty.ObjectPointer(dock,
+        "motion-tracker"))
+    const scale = host.GetScaleFactor()
+    const row = sit.NewBox(.Horizontal, 8)
+    row.AddCssClass("dock-window-previews-row")
+    var at = 0
+    while at < shown.Len() {
+        const key = shown.At(at)
+        at += 1
+        var title = tracker.Title(key)
+        if title == "" { title = tracker.AppId(key) }
+        row.Append(dockPreviewTile(dock, key, title, scale, emitter))
+    }
+
+    const revealer = sit.NewRevealer()
+    revealer.SetTransitionDuration(160)
+    revealer.SetTransitionType(dockPreviewTransition(position))
+    revealer.SetRevealChild(false)
+    revealer.SetChild(row)
+    popover.SetChild(revealer)
+    sinty.SetObjectPointer(popover.Pointer(), "dock-preview-revealer",
+        revealer.Pointer())
+
+    const motion = sit.NewEventControllerMotion()
+    discard motion.ConnectEnter(fn(x f64, y f64) void capture(dock) {
+        discard x
+        discard y
+        dockCancelPreviewDismiss(dock)
+    })
+    discard motion.ConnectLeave(fn() void capture(dock, emitter) {
+        dockSchedulePreviewDismiss(dock, emitter)
+    })
+    popover.AddController(motion)
+
+    popover.SetParent(host)
+    popover.SetPointingTo(.Some(spot))
+    sinty.SetObjectPointer(dock, "dock-preview-popover", popover.Pointer())
+    sinty.SetObjectText(dock, "dock-preview-open", "1")
+    sinty.SetObjectText(dock, "dock-preview-key", dockPreviewKey(id, window))
+    emitter.Emit(refreshDesktopCode())
+    revealer.SetRevealChild(true)
+    popover.Popup()
+}

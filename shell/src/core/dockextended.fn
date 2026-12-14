@@ -1,0 +1,225 @@
+package shell
+
+import sinty
+import sinty.wayland as compositor
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+// Tells whether the panel dock shows one button per window.
+fn dockExtendedMode(settings gio.Settings) bool {
+    dockSettingsString(settings, "dock-style", "floating") == "panel" &&
+        notificationSettingBool(settings, "dock-extended-mode", false)
+}
+
+// Lists the windows on active workspaces that a dock shows in extended mode.
+fn dockExtendedWindows(
+    windows AppWindows,
+    output String,
+    primary bool
+) texts.List {
+    const spaces = windows.Workspaces()
+    const known = windows.Windows()
+    var shown = texts.NewList()
+    var space = 0
+    while space < spaces.Len() {
+        const workspace = spaces.At(space)
+        space += 1
+        if !windows.WorkspaceActive(workspace) continue
+        var at = 0
+        while at < known.Len() {
+            const key = known.At(at)
+            at += 1
+            if windows.WorkspaceFor(key) != workspace continue
+            if !primary && output != "" && windows.Connector(key) != output {
+                continue
+            }
+            shown.Append(text.Copy(key))
+        }
+    }
+    shown
+}
+
+fn dockTitleIsRawId(title String, appId String) bool {
+    title == "" || title == appId || texts.Lower(title) == texts.Lower(appId) ||
+        text.StartsWith(title, "dev.sinty.") ||
+        (text.Contains(title, ".") && !text.Contains(title, " "))
+}
+
+// Picks the label of a window button, falling back to the app name.
+fn dockWindowTitle(
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String
+) String {
+    const appId = windows.AppId(key)
+    var title = windows.Title(key)
+    if dockTitleIsRawId(title, appId) {
+        match catalog.Lookup(dockResolveId(catalog, appId)) {
+            Some(info): { title = info.GetDisplayName() }
+            None: {}
+        }
+    }
+    if title == "" { title = text.Copy(appId) }
+    title
+}
+
+// Refreshes the titles of window buttons without rebuilding the dock.
+fn dockUpdateWindowTitles(
+    entries sit.Box,
+    windows AppWindows,
+    catalog DesktopAppCatalog
+) void {
+    var child = entries.GetFirstChild()
+    while true {
+        const item = match child {
+            Some(found): $found
+            None: { break }
+        }
+        child = item.GetNextSibling()
+        const key = sinty.ObjectText(item.Pointer(), "dock-window-key")
+        if key == "" continue
+        const label = sinty.ObjectPointer(item.Pointer(), "dock-title-label")
+        if isNull(label) continue
+        const title = dockWindowTitle(windows, catalog, key)
+        const current = sit.LabelFrom(label, false)
+        if current.GetLabel() != title { current.SetLabel(title) }
+    }
+}
+
+fn dockAppIcon(catalog DesktopAppCatalog, id String, size i32) sit.Image {
+    const image = sit.NewImageFromIconName("application-x-executable")
+    image.SetPixelSize(size)
+    match catalog.Lookup(id) {
+        Some(info): {
+            match info.GetIcon() {
+                Some(icon): { image.SetFromGicon(icon) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    image
+}
+
+// Builds the quick launch button of a pinned app that is not running.
+fn dockQuickLaunchButton(
+    window sit.Window,
+    catalog DesktopAppCatalog,
+    id String,
+    pause AppPause,
+    size i32,
+    emitter sinty.Emitter
+) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("dock-item")
+    button.AddCssClass("dock-item-quick-launch")
+    button.SetHasFrame(false)
+    button.SetSizeRequest(size + 4, size + 4)
+    sinty.SetObjectText(button.Pointer(), "dock-app-id", id)
+    button.SetChild(dockAppIcon(catalog, id, size))
+    match catalog.Lookup(id) {
+        Some(info): { button.SetTooltipText(info.GetDisplayName()) }
+        None: {}
+    }
+    const value = text.Copy(id)
+    const owner = window.Pointer()
+    discard button.ConnectClicked(fn() void capture(emitter, $value, owner) {
+        dockMotionLaunch(owner, value)
+        desktopTextEvent(emitter, desktopDockAppCode(), value)
+    })
+    dockApplicationMenu(window, catalog, button, id, true, 0, pause, emitter)
+    button
+}
+
+// Builds the button of one window in extended mode.
+fn dockWindowButton(
+    window sit.Window,
+    windows AppWindows,
+    catalog DesktopAppCatalog,
+    key String,
+    pause AppPause,
+    size i32,
+    emitter sinty.Emitter
+) sit.Button {
+    const appId = windows.AppId(key)
+    const id = dockResolveId(catalog, appId)
+    const button = sit.NewButton()
+    button.AddCssClass("dock-item")
+    button.AddCssClass("dock-item-extended")
+    button.SetHasFrame(false)
+    sinty.SetObjectText(button.Pointer(), "dock-window-key", key)
+    sinty.SetObjectText(button.Pointer(), "dock-app-id", id)
+    const box = sit.NewBox(.Horizontal, 8)
+    box.SetValign(.Center)
+    box.Append(dockAppIcon(catalog, id, size))
+    const label = sit.NewLabel(dockWindowTitle(windows, catalog, key))
+    label.AddCssClass("dock-item-title")
+    label.SetEllipsize(.End)
+    label.SetMaxWidthChars(15)
+    sinty.SetObjectPointer(button.Pointer(), "dock-title-label",
+        label.Pointer())
+    box.Append(label)
+    button.SetChild(box)
+    button.AddCssClass("running")
+    if key == windows.Focused() { button.AddCssClass("focused") }
+
+    const activating = text.Copy(key)
+    discard button.ConnectClicked(fn() void capture($activating) {
+        compositor.ActivateWindow(activating)
+    })
+
+    const dock = window.Pointer()
+    const anchor = button.Pointer()
+    const hovered = text.Copy(id)
+    const hoveredKey = text.Copy(key)
+    const motion = sit.NewEventControllerMotion()
+    discard motion.ConnectEnter(fn(x f64, y f64) void capture(dock, anchor,
+        $hovered, $hoveredKey, emitter) {
+        discard x
+        discard y
+        dockCancelPreviewDismiss(dock)
+        dockArmPreview(dock, anchor, hovered, "", hoveredKey, emitter)
+    })
+    discard motion.ConnectLeave(fn() void capture(dock, emitter) {
+        dockCancelPreviewShow(dock)
+        dockSchedulePreviewDismiss(dock, emitter)
+    })
+    button.AddController(motion)
+
+    const info = catalog.Lookup(id)
+    const count = dockWindowsForApp(windows, catalog, id).Len()
+    const pinned = PinnedApplications(gio.NewSettings(
+        desktopIdentifier())).Contains(id)
+    const paused = pause.IsPaused(id)
+    const pausable = pause.CanPause(id)
+    const menuId = text.Copy(id)
+    const menuKey = text.Copy(key)
+    const context = sit.NewGestureClick()
+    context.SetButton(3)
+    discard context.ConnectPressed(fn(n i32, x f64, y f64) void capture(dock,
+        anchor, $menuId, $menuKey, pinned, count, $info, paused, pausable,
+        emitter) {
+        discard n
+        discard x
+        discard y
+        dockDismissPreviews(dock, emitter)
+        dockShowApplicationMenu(dock, anchor, menuId, pinned, count, info,
+            paused, pausable, emitter, menuKey)
+    })
+    button.AddController(context)
+
+    const closing = text.Copy(key)
+    const middle = sit.NewGestureClick()
+    middle.SetButton(2)
+    discard middle.ConnectPressed(fn(n i32, x f64, y f64) void capture(
+        $closing) {
+        discard n
+        discard x
+        discard y
+        compositor.CloseWindow(closing)
+    })
+    button.AddController(middle)
+    button
+}
