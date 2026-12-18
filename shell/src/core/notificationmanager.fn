@@ -1,0 +1,1000 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+
+struct notificationDecisionEntry {
+    id u32
+    decision NotificationDecision
+}
+
+struct notificationCall {
+    caller String
+    at i64
+}
+
+/// The new_notification signal.
+struct NotificationArrival {
+    Id u32
+    AppName String
+    Summary String
+    Body String
+    Icon String
+    Actions col.Vec<String>
+}
+
+/// The notification_closed signal.
+struct NotificationClosure {
+    Id u32
+    Reason u32
+}
+
+/// The action_invoked and notification_replied signals: the notification and the action key or the reply text.
+struct NotificationAnswer {
+    Id u32
+    Value String
+}
+
+struct notificationManagerState {
+    nextId u32
+    history col.Vec<Notification>
+    settings gio.Settings
+    file NotificationHistoryFile
+    saveId u32
+    decisions col.Vec<notificationDecisionEntry>
+    sound NotificationSound
+    recentCalls col.Vec<notificationCall>
+    criticalIds col.Vec<u32>
+    digestId u32
+    connection Option<sinty.Bus>
+    export Option<own sinty.Export>
+    newNotification sinty.HandlersOf<NotificationArrival>
+    closeNotificationRequest sinty.HandlersOf<u32>
+    notificationClosed sinty.HandlersOf<NotificationClosure>
+    actionInvoked sinty.HandlersOf<NotificationAnswer>
+    notificationReplied sinty.HandlersOf<NotificationAnswer>
+    historyChanged sinty.Handlers
+}
+
+@threadlocal
+var notificationManagers col.Vec<notificationManagerState> = col.NewVec<notificationManagerState>()
+
+fn notificationManagerWith<R>(handle i32, change fn(&notificationManagerState) R) R {
+    var result Option<R> = .None
+    notificationManagers.Edit(fn(&managers col.Vec<notificationManagerState>) void capture(handle, change, &result) {
+        var state = managers.Take(handle)
+        result = .Some(change(&state))
+        managers.Put(handle, $state)
+    })
+    match result {
+        Some(value): value
+        None: panic("notification manager state missing")
+    }
+}
+
+/// NotificationManager.REPEATED_CALL_WINDOW.
+fn NotificationManagerRepeatedCallWindow() i64 { 180 }
+
+/// NotificationManager: the org.freedesktop.Notifications server.
+struct NotificationManager {
+    handle i32
+}
+
+/// new NotificationManager().
+fn NewNotificationManager() NotificationManager {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const file = NewNotificationHistoryFile(NotificationHistoryDefaultPath())
+    const handle = notificationManagers.Edit(fn(&managers col.Vec<notificationManagerState>) i32 capture(settings, file) {
+        managers.Push(notificationManagerState {
+            nextId = 1 history = col.NewVec<Notification>() settings = settings file = file saveId = 0
+            decisions = col.NewVec<notificationDecisionEntry>() sound = NewNotificationSound()
+            recentCalls = col.NewVec<notificationCall>() criticalIds = col.NewVec<u32>() digestId = 0
+            connection = .None export = .None newNotification = sinty.NewHandlersOf<NotificationArrival>()
+            closeNotificationRequest = sinty.NewHandlersOf<u32>() notificationClosed = sinty.NewHandlersOf<NotificationClosure>()
+            actionInvoked = sinty.NewHandlersOf<NotificationAnswer>() notificationReplied = sinty.NewHandlersOf<NotificationAnswer>()
+            historyChanged = sinty.NewHandlers()
+        })
+        managers.Len() - 1
+    })
+    const manager = NotificationManager { handle = handle }
+    manager.construct()
+    manager
+}
+
+fn notificationHintString(hints sinty.Variant, key String) Option<String> {
+    const v = hints.Lookup(key) else { return .None }
+    if !v.Is("s") return .None
+    .Some(v.Text())
+}
+
+fn notificationHintBool(hints sinty.Variant, key String) bool {
+    const v = hints.Lookup(key) else { return false }
+    if v.Is("b") return v.Bool()
+    if v.Is("y") return v.Byte() != 0
+    if v.Is("i") return v.Int32() != 0
+    false
+}
+
+/// NotificationManager.resolve_notification_icon.
+fn NotificationManagerResolveIcon(appIcon String, hints Option<sinty.Variant>, id u32) String {
+    const table = hints else { return text.Copy(appIcon) }
+    var ip = table.Lookup("image-path")
+    if ip.IsNone() { ip = table.Lookup("image_path") }
+    match ip {
+        Some(value): {
+            if value.Is("s") {
+                const s = value.Text()
+                if text.ByteLen(s) > 0 return s
+            }
+        }
+        None: {}
+    }
+    var idata = table.Lookup("image-data")
+    if idata.IsNone() { idata = table.Lookup("image_data") }
+    if idata.IsNone() { idata = table.Lookup("icon_data") }
+    match idata {
+        Some(value): {
+            match notificationSaveImageData(value, id) {
+                Some(path): { return path }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    text.Copy(appIcon)
+}
+
+fn notificationSaveImageData(v sinty.Variant, id u32) Option<String> {
+    if !v.Is("(iiibiiay)") {
+        sit.Warning("", "notify: image-data has unexpected type " + v.TypeString())
+        return .None
+    }
+    const width = v.At(0).Int32()
+    const height = v.At(1).Int32()
+    const rowstride = v.At(2).Int32()
+    const hasAlpha = v.At(3).Bool()
+    const bitsPerSample = v.At(4).Int32()
+    if width <= 0 || height <= 0 || rowstride <= 0 return .None
+    const data = v.At(6).DataAsBytes()
+    const size = data.Len() else { 0 }
+    var channels i64 = 3
+    if hasAlpha { channels = 4 }
+    const needed = i64.From(rowstride) * i64.From(height - 1) + i64.From(width) * channels
+    const have = i64.From(size) else { 0 }
+    if have < needed {
+        sit.Warning("", gio.StrdupPrintf("notify: image-data buffer too small (%" + "zu < %dx%d)",
+            [gio.PrintfU(size), gio.PrintfD(i64.From(width)), gio.PrintfD(i64.From(height))]))
+        return .None
+    }
+    if bitsPerSample != 8 {
+        sit.Warning("", "notify: save_image_data_to_tmp failed: unsupported bits per sample")
+        return .None
+    }
+    var format = sit.MemoryFormat.R8G8B8
+    if hasAlpha { format = sit.MemoryFormat.R8G8B8A8 }
+    const stride = u64.From(rowstride) else { 0 }
+    const texture = sit.NewMemoryTexture(width, height, format, data, stride)
+    const dir = gio.BuildFilename(gio.PathDirname(NotificationHistoryDefaultPath()), "icons")
+    discard gio.MkdirWithParents(dir, 448)
+    const name = gio.StrdupPrintf("notif-%u-%s.png", [gio.PrintfU(u64.From(id)), gio.PrintfS(gio.StrdupPrintf("%" + "lld", [gio.PrintfD(gio.GetRealTime())]))])
+    const path = gio.BuildFilename(dir, name)
+    const png = texture.SaveToPngBytes() else problem {
+        sit.Warning("", "notify: save_image_data_to_tmp failed: " + problem.Message)
+        return .None
+    }
+    match gio.FileSetContentsFull(path, png, 0, 438) {
+        Ok: .Some(path)
+        Err(problem): {
+            sit.Warning("", "notify: save_image_data_to_tmp failed: " + problem.Message)
+            .None
+        }
+    }
+}
+
+fn notificationCapabilities() col.Vec<String> {
+    var list = col.NewVec<String>()
+    list.Push("body")
+    list.Push("actions")
+    list.Push("icon-static")
+    list.Push("persistence")
+    list.Push("inline-reply")
+    list.Push("sound")
+    list.Push("x-kde-reply-placeholder-text")
+    list
+}
+
+fn notificationServerXml() String {
+    "<node><interface name=\"org.freedesktop.Notifications\">" +
+        "<method name=\"Notify\"><arg type=\"s\" name=\"app_name\" direction=\"in\"/><arg type=\"u\" name=\"replaces_id\" direction=\"in\"/>" +
+        "<arg type=\"s\" name=\"app_icon\" direction=\"in\"/><arg type=\"s\" name=\"summary\" direction=\"in\"/>" +
+        "<arg type=\"s\" name=\"body\" direction=\"in\"/><arg type=\"as\" name=\"actions\" direction=\"in\"/>" +
+        "<arg type=\"a{sv}\" name=\"hints\" direction=\"in\"/><arg type=\"i\" name=\"timeout\" direction=\"in\"/>" +
+        "<arg type=\"u\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"IsCritical\"><arg type=\"u\" name=\"id\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"CloseNotification\"><arg type=\"u\" name=\"id\" direction=\"in\"/></method>" +
+        "<method name=\"GetCapabilities\"><arg type=\"as\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"GetServerInformation\"><arg type=\"s\" name=\"name\" direction=\"out\"/><arg type=\"s\" name=\"vendor\" direction=\"out\"/>" +
+        "<arg type=\"s\" name=\"version\" direction=\"out\"/><arg type=\"s\" name=\"spec_version\" direction=\"out\"/></method>" +
+        "<method name=\"InvokeAction\"><arg type=\"u\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"action_key\" direction=\"in\"/></method>" +
+        "<method name=\"ReportClosed\"><arg type=\"u\" name=\"id\" direction=\"in\"/><arg type=\"u\" name=\"reason\" direction=\"in\"/></method>" +
+        "<signal name=\"NewNotification\"><arg type=\"u\" name=\"id\"/><arg type=\"s\" name=\"app_name\"/><arg type=\"s\" name=\"summary\"/>" +
+        "<arg type=\"s\" name=\"body\"/><arg type=\"s\" name=\"icon\"/><arg type=\"as\" name=\"actions\"/></signal>" +
+        "<signal name=\"CloseNotificationRequest\"><arg type=\"u\" name=\"id\"/></signal>" +
+        "<signal name=\"NotificationClosed\"><arg type=\"u\" name=\"id\"/><arg type=\"u\" name=\"reason\"/></signal>" +
+        "<signal name=\"ActionInvoked\"><arg type=\"u\" name=\"id\"/><arg type=\"s\" name=\"action_key\"/></signal>" +
+        "<signal name=\"NotificationReplied\"><arg type=\"u\" name=\"id\"/><arg type=\"s\" name=\"text\"/></signal>" +
+        "<signal name=\"HistoryChanged\"></signal>" +
+        "</interface></node>"
+}
+
+fn notificationStrings(values col.Vec<String>) sinty.Variant {
+    var list = sinty.NewVariantBuilder("as")
+    values.Each(fn(index i32, value String) void capture(&list) {
+        discard index
+        list.Add(sinty.VariantText(value))
+    })
+    list.End()
+}
+
+methods NotificationManager {
+    fn construct(self) void {
+        self.restoreHistory()
+        const manager = NotificationManager { handle = self.handle }
+        const ns = AppNotificationSettingsDefault()
+        if ns.Available() {
+            discard ns.Settings().OnChanged("history-retention-days", fn(key String) void capture(manager) {
+                discard key
+                discard manager.pruneHistory()
+                manager.scheduleSave()
+            })
+        }
+        const signals = [15, 2, 1]
+        var index = 0
+        while index < 3 {
+            const signum = signals[index]
+            discard sit.UnixSignalAdd(0, signum, fn() bool capture(manager, signum) {
+                manager.SaveNow()
+                sit.RaiseUnixSignalDefault(signum)
+                false
+            })
+            index += 1
+        }
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 3600, fn() bool capture(manager) {
+            if manager.pruneHistory() { manager.scheduleSave() }
+            true
+        })
+        discard OneTimeCodeServiceDefault().OnReleased(fn(release OneTimeCodeRelease) void capture(manager) {
+            const found = notificationManagerWith(manager.handle, fn(&s notificationManagerState) bool capture(release) {
+                var index = 0
+                while index < s.history.Len() {
+                    if col.At(s.history, index).Id == release.Notification {
+                        s.history.Edit(index, fn(&n Notification) void capture(release) {
+                            n.Body = release.Match.Mask(n.Body)
+                            n.Secrets = col.NewVec<String>()
+                        })
+                        return true
+                    }
+                    index += 1
+                }
+                false
+            })
+            if !found return
+            manager.emitHistoryChanged()
+            manager.scheduleSave()
+        })
+        discard OneTimeCodeServiceDefault().OnCloseRequested(fn(nid u32) void capture(manager) { manager.CloseNotification(nid) })
+        self.scheduleDigest()
+        if ns.Available() && ns.Settings().GetSettingsSchema().HasKey("digest-times") {
+            discard ns.Settings().OnChanged("digest-times", fn(key String) void capture(manager) {
+                discard key
+                manager.scheduleDigest()
+            })
+        }
+    }
+
+    fn retentionDays(self) i32 {
+        const ns = AppNotificationSettingsDefault()
+        if ns.Available() return ns.Settings().GetInt("history-retention-days")
+        0
+    }
+
+    fn historyLimit(self) i32 {
+        const ns = AppNotificationSettingsDefault()
+        var limit = NotificationHistoryDefaultLimit()
+        if ns.Available() { limit = ns.Settings().GetInt("history-limit") }
+        if limit > 0 return limit
+        NotificationHistoryDefaultLimit()
+    }
+
+    fn restoreHistory(self) void {
+        const file = notificationManagerWith(self.handle, fn(&s notificationManagerState) NotificationHistoryFile { s.file })
+        const loadedNext = file.LoadNextId()
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(loadedNext) {
+            if loadedNext > s.nextId { s.nextId = loadedNext }
+        })
+        if self.retentionDays() <= 0 {
+            const next = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 { s.nextId })
+            file.Save(col.NewVec<Notification>(), next)
+            file.ClearIcons(col.NewVec<Notification>())
+            return
+        }
+        const loaded = PruneNotifications(file.Load(), self.retentionDays(), gio.GetRealTime(), self.historyLimit())
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(loaded) {
+            loaded.Each(fn(index i32, n Notification) void capture(s) {
+                discard index
+                s.history.Push(n.Clone())
+                if n.Id >= s.nextId { s.nextId = n.Id + 1 }
+            })
+        })
+    }
+
+    fn historyList(self) col.Vec<Notification> {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) col.Vec<Notification> { col.CloneVec<Notification>(s.history) })
+    }
+
+    fn pruneHistory(self) bool {
+        var days = self.retentionDays()
+        if days < 0 { days = 0 }
+        const kept = PruneNotifications(self.historyList(), days, gio.GetRealTime(), self.historyLimit())
+        const changed = notificationManagerWith(self.handle, fn(&s notificationManagerState) bool capture(kept) {
+            if kept.Len() == s.history.Len() return false
+            s.history = col.CloneVec<Notification>(kept)
+            true
+        })
+        if !changed return false
+        self.emitHistoryChanged()
+        true
+    }
+
+    fn scheduleSave(self) void {
+        if notificationManagerWith(self.handle, fn(&s notificationManagerState) bool { s.saveId != 0 }) return
+        const manager = NotificationManager { handle = self.handle }
+        const id = sit.AddTimeout(sit.PriorityDefault(), 700, fn() bool capture(manager) {
+            notificationManagerWith(manager.handle, fn(&s notificationManagerState) void { s.saveId = 0 })
+            manager.writeHistory()
+            false
+        })
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) { s.saveId = id })
+    }
+
+    fn writeHistory(self) void {
+        var items = col.NewVec<Notification>()
+        if self.retentionDays() > 0 { items = self.historyList() }
+        const file = notificationManagerWith(self.handle, fn(&s notificationManagerState) NotificationHistoryFile { s.file })
+        const next = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 { s.nextId })
+        file.Save(col.CloneVec<Notification>(items), next)
+        file.ClearIcons(items)
+    }
+
+    /// NotificationManager.save_now.
+    fn SaveNow(self) void {
+        const pending = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 {
+            const id = s.saveId
+            s.saveId = 0
+            id
+        })
+        if pending != 0 { sit.RemoveSource(pending) }
+        self.writeHistory()
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) NotificationHistoryFile { s.file }).Flush()
+    }
+
+    /// NotificationManager.get_history.
+    fn History(self) col.Vec<Notification> { self.historyList() }
+
+    /// NotificationManager.next_id.
+    fn NextId(self) u32 { notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 { s.nextId }) }
+
+    /// Changes a notification of the history in place, as code holding a history entry does.
+    fn EditNotification(self, id u32, change fn(&Notification) void) bool {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) bool capture(id, change) {
+            var index = 0
+            while index < s.history.Len() {
+                if col.At(s.history, index).Id == id {
+                    s.history.Edit(index, change)
+                    return true
+                }
+                index += 1
+            }
+            false
+        })
+    }
+
+    /// NotificationManager.find.
+    fn Find(self, id u32) Option<Notification> {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) Option<Notification> capture(id) {
+            var found Option<Notification> = .None
+            s.history.Each(fn(index i32, n Notification) void capture(id, &found) {
+                discard index
+                if found.IsNone() && n.Id == id { found = .Some(n.Clone()) }
+            })
+            found
+        })
+    }
+
+    /// NotificationManager.clear_history.
+    fn ClearHistory(self) void {
+        const live = notificationManagerWith(self.handle, fn(&s notificationManagerState) col.Vec<u32> {
+            var live = col.NewVec<u32>()
+            s.history.Each(fn(index i32, n Notification) void capture(&live) {
+                discard index
+                if !n.Restored { live.Push(n.Id) }
+            })
+            s.history = col.NewVec<Notification>()
+            live
+        })
+        const manager = NotificationManager { handle = self.handle }
+        live.Each(fn(index i32, id u32) void capture(manager) {
+            discard index
+            manager.emitNotificationClosed(id, 2)
+        })
+        self.emitHistoryChanged()
+        self.scheduleSave()
+    }
+
+    /// NotificationManager.remove_from_history.
+    fn RemoveFromHistory(self, id u32) void {
+        const removed = notificationManagerWith(self.handle, fn(&s notificationManagerState) bool capture(id) {
+            var index = 0
+            while index < s.history.Len() {
+                if col.At(s.history, index).Id == id {
+                    discard s.history.RemoveAt(index)
+                    return true
+                }
+                index += 1
+            }
+            false
+        })
+        if !removed return
+        self.emitHistoryChanged()
+        self.scheduleSave()
+    }
+
+    /// NotificationManager.should_show_banner.
+    fn ShouldShowBanner(self, id u32) bool {
+        const decided = notificationManagerWith(self.handle, fn(&s notificationManagerState) Option<bool> capture(id) {
+            var found Option<bool> = .None
+            s.decisions.Each(fn(index i32, entry notificationDecisionEntry) void capture(id, &found) {
+                discard index
+                if entry.id == id { found = .Some(entry.decision.Banner) }
+            })
+            found
+        })
+        match decided {
+            Some(banner): banner
+            None: !FocusManagerDefault().State().Active()
+        }
+    }
+
+    fn setDecision(self, id u32, decision NotificationDecision) void {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id, decision) {
+            var index = 0
+            while index < s.decisions.Len() {
+                if col.At(s.decisions, index).id == id {
+                    s.decisions.Put(index, notificationDecisionEntry { id = id decision = decision.Clone() })
+                    return
+                }
+                index += 1
+            }
+            s.decisions.Push(notificationDecisionEntry { id = id decision = decision.Clone() })
+        })
+    }
+
+    fn noteCall(self, caller String) bool {
+        const now = gio.GetMonotonicTime() / 1000000
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) bool capture(caller, now) {
+            var index = 0
+            while index < s.recentCalls.Len() {
+                if now - col.At(s.recentCalls, index).at > NotificationManagerRepeatedCallWindow() {
+                    discard s.recentCalls.RemoveAt(index)
+                    continue
+                }
+                index += 1
+            }
+            var repeated = false
+            index = 0
+            while index < s.recentCalls.Len() {
+                if col.At(s.recentCalls, index).caller == caller {
+                    repeated = true
+                    s.recentCalls.Put(index, notificationCall { caller = text.Copy(caller) at = now })
+                    break
+                }
+                index += 1
+            }
+            if !repeated { s.recentCalls.Push(notificationCall { caller = text.Copy(caller) at = now }) }
+            repeated
+        })
+    }
+
+    /// NotificationManager.notify.
+    fn Notify(self, appName String, replacesId u32, appIcon String, summary String, body String, actions col.Vec<String>, hints sinty.Variant, expireTimeout i32) u32 {
+        discard expireTimeout
+        var id = replacesId
+        if id == 0 {
+            id = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 {
+                const next = s.nextId
+                s.nextId += 1
+                next
+            })
+        }
+        var urgencyLevel u8 = 1
+        match hints.Lookup("urgency") {
+            Some(urgency): {
+                if urgency.Is("y") { urgencyLevel = urgency.Byte() }
+            }
+            None: {}
+        }
+        if urgencyLevel == 2 {
+            notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) {
+                var present = false
+                s.criticalIds.Each(fn(index i32, known u32) void capture(id, &present) {
+                    discard index
+                    if known == id { present = true }
+                })
+                if !present { s.criticalIds.Push(id) }
+            })
+            if IdleManagerDefault().Blanked() { IdleManagerDefault().Wake() }
+        }
+        if urgencyLevel != 2 {
+            notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) {
+                var index = 0
+                while index < s.criticalIds.Len() {
+                    if col.At(s.criticalIds, index) == id {
+                        discard s.criticalIds.RemoveAt(index)
+                        return
+                    }
+                    index += 1
+                }
+            })
+        }
+
+        const effectiveIcon = NotificationManagerResolveIcon(appIcon, .Some(hints), id)
+
+        const desktopEntry = notificationHintString(hints, "desktop-entry")
+        const key = NotificationRulesAppKeyFor(appName, desktopEntry)
+        const appSettings = AppNotificationSettingsDefault()
+        const policy = appSettings.PolicyFor(key)
+        var facts = NewNotificationFacts()
+        facts.AppKey = text.Copy(key)
+        facts.Summary = text.Copy(summary)
+        facts.Body = text.Copy(body)
+        facts.Urgency = urgencyLevel
+        facts.SuppressSound = notificationHintBool(hints, "suppress-sound")
+        facts.Transient = notificationHintBool(hints, "transient")
+        facts.Muted = FocusManagerDefault().MuteSounds()
+        facts.Thread = NotificationRulesThreadOf(summary, notificationHintString(hints, "x-sinty-thread"))
+        if NotificationRulesIsCall(notificationHintString(hints, "category")) {
+            facts.RepeatedCall = self.noteCall(key + "\n" + summary)
+        }
+        const focus = FocusManagerDefault().State()
+        const decision = NotificationRulesDecide(policy, focus.Mode, facts)
+        self.setDecision(id, decision)
+        appSettings.Remember(key, appName, appIcon)
+        sit.Debug("", gio.StrdupPrintf("notify: %u app=%s store=%s banner=%s sound=%s silenced=%s", [
+            gio.PrintfU(u64.From(id)), gio.PrintfS(key), gio.PrintfS(notificationFlag(decision.Store)),
+            gio.PrintfS(notificationFlag(decision.Banner)), gio.PrintfS(notificationFlag(decision.Sound)),
+            gio.PrintfS(notificationFlag(decision.Silenced))
+        ]))
+
+        var entry = ""
+        match desktopEntry {
+            Some(found): { entry = text.Copy(found) }
+            None: {}
+        }
+        const code = OneTimeCodeServiceDefault().Offer(id, key, entry, summary, body, hints)
+
+        if !decision.Store && !decision.Banner return id
+
+        var notif = NewNotification(id, appName, summary, body, effectiveIcon, col.CloneTexts(actions))
+        match code {
+            Some(found): {
+                var secrets = col.NewVec<String>()
+                secrets.Push(text.Copy(found.Token))
+                secrets.Push(text.Copy(found.Code))
+                notif.Secrets = secrets
+            }
+            None: {}
+        }
+        notif.AppKey = text.Copy(key)
+        notif.DesktopEntry = text.Copy(entry)
+        notif.Silenced = decision.Silenced
+        notif.Held = decision.Held
+        notif.QuietReason = text.Copy(decision.QuietReason)
+        notif.Thread = text.Copy(facts.Thread)
+        notif.TimeSensitive = decision.TimeSensitive
+        notif.LockScreen = text.Copy(decision.LockScreen)
+        notif.Grouping = text.Copy(policy.Grouping)
+        notif.ReplyPlaceholder = notificationHintOr(hints, "x-kde-reply-placeholder-text")
+        notif.ReplySubmit = notificationHintOr(hints, "x-kde-reply-submit-button-text")
+
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) {
+            var index = 0
+            while index < s.history.Len() {
+                if col.At(s.history, index).Id == id {
+                    discard s.history.RemoveAt(index)
+                    return
+                }
+                index += 1
+            }
+        })
+        if decision.Store {
+            const limit = self.historyLimit()
+            notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(notif, limit) {
+                s.history.Insert(0, notif.Clone())
+                while s.history.Len() > limit {
+                    discard s.history.RemoveAt(s.history.Len() - 1)
+                }
+            })
+            self.emitHistoryChanged()
+            self.scheduleSave()
+        }
+
+        if decision.Sound && !self.awayElsewhere(appSettings) {
+            notificationManagerWith(self.handle, fn(&s notificationManagerState) NotificationSound { s.sound }).Play(.Some(hints))
+        }
+        self.emitNewNotification(id, appName, summary, body, effectiveIcon, actions)
+        id
+    }
+
+    fn awayElsewhere(self, appSettings AppNotificationSettings) bool {
+        if !appSettings.SoundOnActiveDevice() return false
+        if IdleManagerDefault().Present() return false
+        services.NearbyClientDefault().InUseElsewhere().IsSome()
+    }
+
+    fn scheduleDigest(self) void {
+        const previous = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 {
+            const id = s.digestId
+            s.digestId = 0
+            id
+        })
+        if previous != 0 { sit.RemoveSource(previous) }
+        const now = gio.NewDateTimeNowLocal() else { return }
+        var wait i64 = -1
+        const times = AppNotificationSettingsDefault().DigestTimes()
+        var index = 0
+        while index < times.Len() {
+            const s = NotificationDigestSecondsUntil(now, times.At(index))
+            if s >= 0 && (wait < 0 || s < wait) { wait = s }
+            index += 1
+        }
+        if wait < 0 return
+        if wait < 1 { wait = 1 }
+        const seconds = u32.From(wait & 4294967295) else { 1 }
+        const manager = NotificationManager { handle = self.handle }
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(manager) {
+            notificationManagerWith(manager.handle, fn(&s notificationManagerState) void { s.digestId = 0 })
+            manager.AnnounceDigest()
+            manager.scheduleDigest()
+            false
+        })
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) { s.digestId = id })
+    }
+
+    /// NotificationManager.held_notifications.
+    fn HeldNotifications(self) col.Vec<Notification> {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) col.Vec<Notification> {
+            var list = col.NewVec<Notification>()
+            s.history.Each(fn(index i32, n Notification) void capture(&list) {
+                discard index
+                if n.Held { list.Push(n.Clone()) }
+            })
+            list
+        })
+    }
+
+    /// NotificationManager.announce_digest.
+    fn AnnounceDigest(self) void {
+        const held = self.HeldNotifications()
+        if held.Len() == 0 return
+        var apps = col.NewVec<String>()
+        held.Each(fn(index i32, n Notification) void capture(&apps) {
+            discard index
+            if !col.HasText(apps, n.AppName) { apps.Push(text.Copy(n.AppName)) }
+        })
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void {
+            var index = 0
+            while index < s.history.Len() {
+                if col.At(s.history, index).Held {
+                    s.history.Edit(index, fn(&n Notification) void { n.Held = false })
+                }
+                index += 1
+            }
+        })
+        self.emitHistoryChanged()
+        self.scheduleSave()
+        const id = notificationManagerWith(self.handle, fn(&s notificationManagerState) u32 {
+            const next = s.nextId
+            s.nextId += 1
+            next
+        })
+        var digest = NewNotification(id, gio.Gettext("Notification Summary"), NotificationDigestTitle(held.Len()),
+            NotificationDigestBody(apps), "preferences-system-notifications-symbolic", col.NewVec<String>())
+        digest.AppKey = "notification-summary"
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(digest) { s.history.Insert(0, digest.Clone()) })
+        self.emitHistoryChanged()
+        if !FocusManagerDefault().State().Active() {
+            self.setDecision(id, NewNotificationDecision())
+            if !FocusManagerDefault().MuteSounds() {
+                notificationManagerWith(self.handle, fn(&s notificationManagerState) NotificationSound { s.sound }).Play(.Some(sinty.NewVariantBuilder("a{sv}").End()))
+            }
+            self.emitNewNotification(id, digest.AppName, digest.Summary, digest.Body, digest.Icon, col.NewVec<String>())
+        }
+    }
+
+    /// NotificationManager.mute_thread.
+    fn MuteThread(self, n Notification, muted bool) void {
+        if n.AppKey == "" || n.Thread == "" return
+        AppNotificationSettingsDefault().MuteThread(n.AppKey, n.Thread, muted)
+    }
+
+    /// NotificationManager.do_not_disturb_active.
+    fn DoNotDisturbActive(self) bool { FocusManagerDefault().State().Active() }
+
+    /// NotificationManager.is_critical.
+    fn IsCritical(self, id u32) bool {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) bool capture(id) {
+            var present = false
+            s.criticalIds.Each(fn(index i32, known u32) void capture(id, &present) {
+                discard index
+                if known == id { present = true }
+            })
+            present
+        })
+    }
+
+    /// NotificationManager.close_notification.
+    fn CloseNotification(self, id u32) void {
+        self.emitCloseNotificationRequest(id)
+        self.emitNotificationClosed(id, 3)
+        self.RemoveFromHistory(id)
+    }
+
+    /// NotificationManager.get_capabilities.
+    fn GetCapabilities(self) col.Vec<String> { notificationCapabilities() }
+
+    /// NotificationManager.invoke_action.
+    fn InvokeAction(self, id u32, actionKey String) void { self.emitActionInvoked(id, actionKey) }
+
+    /// NotificationManager.report_closed.
+    fn ReportClosed(self, id u32, reason u32) void { self.emitNotificationClosed(id, reason) }
+
+    /// NotificationManager.reply.
+    fn Reply(self, id u32, value String, reportClose bool) void {
+        if gio.StrStrip(value) == "" return
+        self.emitNotificationReplied(id, value)
+        if reportClose { self.emitNotificationClosed(id, 2) }
+        self.RemoveFromHistory(id)
+    }
+
+    fn OnNewNotification(self, $handler fn(NotificationArrival) void) i32 {
+        var pending Option<fn(NotificationArrival) void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.newNotification.Add($callback)
+        })
+    }
+
+    fn OnCloseNotificationRequest(self, $handler fn(u32) void) i32 {
+        var pending Option<fn(u32) void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.closeNotificationRequest.Add($callback)
+        })
+    }
+
+    fn OnNotificationClosed(self, $handler fn(NotificationClosure) void) i32 {
+        var pending Option<fn(NotificationClosure) void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.notificationClosed.Add($callback)
+        })
+    }
+
+    fn OnActionInvoked(self, $handler fn(NotificationAnswer) void) i32 {
+        var pending Option<fn(NotificationAnswer) void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.actionInvoked.Add($callback)
+        })
+    }
+
+    fn OnNotificationReplied(self, $handler fn(NotificationAnswer) void) i32 {
+        var pending Option<fn(NotificationAnswer) void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.notificationReplied.Add($callback)
+        })
+    }
+
+    fn DisconnectHistoryChanged(self, id i32) void {
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(id) { s.historyChanged.Remove(id) })
+    }
+
+    fn OnHistoryChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.historyChanged.Add($callback)
+        })
+    }
+
+    fn emitBus(self, member String, parameters sinty.Variant) void {
+        const bus = notificationManagerWith(self.handle, fn(&s notificationManagerState) Option<sinty.Bus> {
+            if s.export.IsNone() return .None
+            s.connection
+        }) else { return }
+        bus.Emit("/org/freedesktop/Notifications", "org.freedesktop.Notifications", member, parameters)
+    }
+
+    fn emitNewNotification(self, id u32, appName String, summary String, body String, icon String, actions col.Vec<String>) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatchOf<NotificationArrival> { s.newNotification.Take() })
+        handlers.Call(NotificationArrival {
+            Id = id AppName = text.Copy(appName) Summary = text.Copy(summary) Body = text.Copy(body) Icon = text.Copy(icon)
+            Actions = col.CloneTexts(actions)
+        })
+        var back Option<sinty.HandlerBatchOf<NotificationArrival>> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.newNotification.Restore($restored)
+        })
+        var parameters = sinty.NewVariantBuilder("(usssas)")
+        parameters.Add(sinty.VariantUint32(id))
+        parameters.Add(sinty.VariantText(appName))
+        parameters.Add(sinty.VariantText(summary))
+        parameters.Add(sinty.VariantText(body))
+        parameters.Add(sinty.VariantText(icon))
+        parameters.Add(notificationStrings(actions))
+        self.emitBus("NewNotification", parameters.End())
+    }
+
+    fn emitCloseNotificationRequest(self, id u32) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatchOf<u32> { s.closeNotificationRequest.Take() })
+        handlers.Call(id)
+        var back Option<sinty.HandlerBatchOf<u32>> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.closeNotificationRequest.Restore($restored)
+        })
+        self.emitBus("CloseNotificationRequest", sinty.VariantTuple1(sinty.VariantUint32(id)))
+    }
+
+    fn emitNotificationClosed(self, id u32, reason u32) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatchOf<NotificationClosure> { s.notificationClosed.Take() })
+        handlers.Call(NotificationClosure { Id = id Reason = reason })
+        var back Option<sinty.HandlerBatchOf<NotificationClosure>> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.notificationClosed.Restore($restored)
+        })
+        self.emitBus("NotificationClosed", sinty.VariantTuple2(sinty.VariantUint32(id), sinty.VariantUint32(reason)))
+    }
+
+    fn emitActionInvoked(self, id u32, actionKey String) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatchOf<NotificationAnswer> { s.actionInvoked.Take() })
+        handlers.Call(NotificationAnswer { Id = id Value = text.Copy(actionKey) })
+        var back Option<sinty.HandlerBatchOf<NotificationAnswer>> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.actionInvoked.Restore($restored)
+        })
+        self.emitBus("ActionInvoked", sinty.VariantTuple2(sinty.VariantUint32(id), sinty.VariantText(actionKey)))
+    }
+
+    fn emitNotificationReplied(self, id u32, value String) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatchOf<NotificationAnswer> { s.notificationReplied.Take() })
+        handlers.Call(NotificationAnswer { Id = id Value = text.Copy(value) })
+        var back Option<sinty.HandlerBatchOf<NotificationAnswer>> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.notificationReplied.Restore($restored)
+        })
+        self.emitBus("NotificationReplied", sinty.VariantTuple2(sinty.VariantUint32(id), sinty.VariantText(value)))
+    }
+
+    fn emitHistoryChanged(self) void {
+        const handlers = notificationManagerWith(self.handle, fn(&s notificationManagerState) sinty.HandlerBatch { s.historyChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.historyChanged.Restore($restored)
+        })
+        self.emitBus("HistoryChanged", sinty.VariantTuple0())
+    }
+
+    /// conn.register_object<NotificationManager>("/org/freedesktop/Notifications", this).
+    fn RegisterObject(self, bus sinty.Bus) Result<void, String> {
+        const manager = NotificationManager { handle = self.handle }
+        const export = bus.Export("/org/freedesktop/Notifications", notificationServerXml(), "org.freedesktop.Notifications",
+            fn(call sinty.Invocation, parameters sinty.Variant) void capture(manager) {
+                manager.answer(call, parameters)
+            }) else problem {
+            return .Err(problem)
+        }
+        var pending Option<own sinty.Export> = .Some(export)
+        notificationManagerWith(self.handle, fn(&s notificationManagerState) void capture(&pending, bus) {
+            s.export = replace pending with .None
+            s.connection = .Some(bus)
+        })
+        .Ok
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            if call.Method == "GetAll" {
+                call.ReturnPropertiesAll(sinty.NewVariantBuilder("a{sv}").End())
+                return
+            }
+            call.FailNoSuchProperty(parameters.At(1).Text())
+            return
+        }
+        if call.Method == "Notify" {
+            var actions = col.NewVec<String>()
+            const list = parameters.At(5)
+            var index = 0
+            while index < list.Len() {
+                actions.Push(list.At(index).Text())
+                index += 1
+            }
+            const id = self.Notify(parameters.At(0).Text(), parameters.At(1).Uint32(), parameters.At(2).Text(), parameters.At(3).Text(),
+                parameters.At(4).Text(), actions, parameters.At(6), parameters.At(7).Int32())
+            call.Return(sinty.VariantTuple1(sinty.VariantUint32(id)))
+            return
+        }
+        if call.Method == "IsCritical" {
+            call.Return(sinty.VariantTuple1(sinty.VariantBool(self.IsCritical(parameters.At(0).Uint32()))))
+            return
+        }
+        if call.Method == "CloseNotification" {
+            self.CloseNotification(parameters.At(0).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "GetCapabilities" {
+            call.Return(sinty.VariantTuple1(notificationStrings(self.GetCapabilities())))
+            return
+        }
+        if call.Method == "GetServerInformation" {
+            var info = sinty.NewVariantBuilder("(ssss)")
+            info.Add(sinty.VariantText("Singularity"))
+            info.Add(sinty.VariantText("Singularity"))
+            info.Add(sinty.VariantText("1.0"))
+            info.Add(sinty.VariantText("1.2"))
+            call.Return(info.End())
+            return
+        }
+        if call.Method == "InvokeAction" {
+            self.InvokeAction(parameters.At(0).Uint32(), parameters.At(1).Text())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "ReportClosed" {
+            self.ReportClosed(parameters.At(0).Uint32(), parameters.At(1).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+}
+
+fn notificationFlag(value bool) String {
+    if value return "true"
+    "false"
+}
+
+fn notificationHintOr(hints sinty.Variant, key String) String {
+    const found = notificationHintString(hints, key) else { return "" }
+    found
+}
+
+/// An a{sv} hints dictionary from a map, as the HashTable<string, Variant> callers pass to notify.
+fn NotificationHints(entries col.Map<sinty.Variant>) sinty.Variant {
+    var builder = sinty.NewVariantBuilder("a{sv}")
+    entries.Each(fn(key String, value sinty.Variant) void capture(&builder) { builder.AddEntry(key, value) })
+    builder.End()
+}

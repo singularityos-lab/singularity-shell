@@ -1,0 +1,456 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn wallpaperRotatorFavoriteWeight() i32 { 3 }
+fn wallpaperRotatorAspectTolerance() f64 { 0.15 }
+
+struct wallpaperRotatorRecord {
+    currentUri Option<String>
+    armedIntervalSeconds i32
+    collectionRoots col.Vec<String>
+    configDir String
+    tickId u32
+    restartId u32
+    stateMonitor Option<sinty.FileWatch>
+    selectionSettings Option<gio.Settings>
+    favorites Option<WallpaperFavorites>
+    defaultMinWidth i32
+    defaultMinHeight i32
+    defaultMatchAspect bool
+    defaultFavorFavorites bool
+    targetAspectRatio f64
+    wallpaperSelected sinty.HandlersOf<String>
+}
+
+struct wallpaperRotatorTable {
+    next u64
+    defaultId u64
+    records col.Map<wallpaperRotatorRecord>
+}
+
+@threadlocal
+var wallpaperRotators wallpaperRotatorTable = wallpaperRotatorTable { next = 0 defaultId = 0 records = col.NewMap<wallpaperRotatorRecord>() }
+
+/// WallpaperRotator: selects rotation timing and images; WallpaperManager applies the signal.
+struct WallpaperRotator {
+    id u64
+}
+
+/// new WallpaperRotator(configDir, collectionRoots).
+fn NewWallpaperRotator(configDir String, collectionRoots col.Vec<String>) WallpaperRotator {
+    const roots = col.CloneTexts(collectionRoots)
+    var pending Option<col.Vec<String>> = .Some(roots)
+    const id = wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) u64 capture(configDir, &pending) {
+        t.next += 1
+        const list = replace pending with .None else { return t.next }
+        t.records.Set(format.U64(t.next), wallpaperRotatorRecord {
+            currentUri = .None armedIntervalSeconds = 0 collectionRoots = list configDir = text.Copy(configDir) tickId = 0 restartId = 0
+            stateMonitor = .None selectionSettings = .None favorites = .None defaultMinWidth = 1280 defaultMinHeight = 720
+            defaultMatchAspect = false defaultFavorFavorites = true targetAspectRatio = 0.0 wallpaperSelected = sinty.NewHandlersOf<String>()
+        })
+        t.next
+    })
+    WallpaperRotator { id = id }
+}
+
+/// WallpaperRotator.get_default.
+fn WallpaperRotatorDefault() WallpaperRotator {
+    const existing = wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) u64 { t.defaultId })
+    if existing != 0 return WallpaperRotator { id = existing }
+    const rotator = NewWallpaperRotator(WallpaperRotationStateDefaultConfigDir(), WallpaperCollectionsDefaultSearchRoots())
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const favorites = NewWallpaperFavorites(.Some(settings))
+    rotator.mutate(fn(&r wallpaperRotatorRecord) void capture(settings, favorites) {
+        r.selectionSettings = .Some(settings)
+        r.favorites = .Some(favorites)
+    })
+    const id = rotator.id
+    wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(id) { t.defaultId = id })
+    rotator
+}
+
+methods WallpaperRotator {
+    fn key(self) String { format.U64(self.id) }
+
+    fn mutate(self, apply fn(&wallpaperRotatorRecord) void) void {
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, apply) {
+            discard t.records.Edit(key, apply)
+        })
+    }
+
+    fn state(self) WallpaperRotationState {
+        var dir = ""
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, &dir) {
+            discard t.records.Visit(key, fn(r wallpaperRotatorRecord) void capture(&dir) { dir = text.Copy(r.configDir) })
+        })
+        NewWallpaperRotationState(dir)
+    }
+
+    /// WallpaperRotator.current_uri.
+    fn CurrentUri(self) Option<String> {
+        var found Option<String> = .None
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, &found) {
+            discard t.records.Visit(key, fn(r wallpaperRotatorRecord) void capture(&found) { found = r.currentUri })
+        })
+        found
+    }
+
+    fn SetCurrentUri(self, uri Option<String>) void {
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(uri) { r.currentUri = uri })
+    }
+
+    /// WallpaperRotator.armed_interval_seconds.
+    fn ArmedIntervalSeconds(self) i32 {
+        var found = 0
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, &found) {
+            discard t.records.Visit(key, fn(r wallpaperRotatorRecord) void capture(&found) { found = r.armedIntervalSeconds })
+        })
+        found
+    }
+
+    /// WallpaperRotator.target_aspect_ratio.
+    fn TargetAspectRatio(self) f64 {
+        var found = 0.0
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, &found) {
+            discard t.records.Visit(key, fn(r wallpaperRotatorRecord) void capture(&found) { found = r.targetAspectRatio })
+        })
+        found
+    }
+
+    fn SetTargetAspectRatio(self, ratio f64) void {
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(ratio) { r.targetAspectRatio = ratio })
+    }
+
+    /// Signal wallpaper_selected.
+    fn OnWallpaperSelected(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var slot = -1
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&pending, &slot) {
+            const callback = replace pending with .None else { return }
+            slot = r.wallpaperSelected.Add($callback)
+        })
+        slot
+    }
+
+    fn DisconnectWallpaperSelected(self, id i32) void {
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(id) { r.wallpaperSelected.Remove(id) })
+    }
+
+    fn emitWallpaperSelected(self, uri String) void {
+        var taken Option<sinty.HandlerBatchOf<String>> = .None
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&taken) { taken = .Some(r.wallpaperSelected.Take()) })
+        const handlers = taken else { return }
+        handlers.Call(text.Copy(uri))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&back) {
+            const restored = replace back with .None else { return }
+            r.wallpaperSelected.Restore($restored)
+        })
+    }
+
+    /// WallpaperRotator.configure_selection.
+    fn ConfigureSelection(self, minWidth i32, minHeight i32, matchAspect bool, favorFavorites bool, targetAspect f64, favorites Option<WallpaperFavorites>) void {
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(minWidth, minHeight, matchAspect, favorFavorites, targetAspect, favorites) {
+            r.defaultMinWidth = minWidth
+            r.defaultMinHeight = minHeight
+            r.defaultMatchAspect = matchAspect
+            r.defaultFavorFavorites = favorFavorites
+            r.targetAspectRatio = targetAspect
+            r.favorites = favorites
+        })
+    }
+
+    /// WallpaperRotator.start.
+    fn Start(self) void {
+        self.watchStateDir()
+        self.Reschedule()
+    }
+
+    /// WallpaperRotator.stop.
+    fn Stop(self) void {
+        self.cancelTick()
+        var restart u32 = 0
+        var monitor Option<sinty.FileWatch> = .None
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&restart, &monitor) {
+            restart = r.restartId
+            r.restartId = 0
+            monitor = replace r.stateMonitor with .None
+        })
+        if restart != 0 { discard sit.RemoveSource(restart) }
+        match monitor {
+            Some(watch): { watch.Stop() }
+            None: {}
+        }
+    }
+
+    fn cancelTick(self) void {
+        var tick u32 = 0
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&tick) {
+            tick = r.tickId
+            r.tickId = 0
+            r.armedIntervalSeconds = 0
+        })
+        if tick != 0 { discard sit.RemoveSource(tick) }
+    }
+
+    /// WallpaperRotator.reschedule.
+    fn Reschedule(self) void {
+        self.cancelTick()
+        const state = self.state()
+        if !state.GetRotateEnabled() return
+        const interval = state.GetRotateIntervalSeconds()
+        const seconds = u32.From(interval) else { 0 }
+        const rotator = WallpaperRotator { id = self.id }
+        const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(rotator) {
+            rotator.mutate(fn(&r wallpaperRotatorRecord) void {
+                r.tickId = 0
+                r.armedIntervalSeconds = 0
+            })
+            if rotator.state().GetRotateEnabled() { rotator.RotateAsync() }
+            rotator.Reschedule()
+            false
+        })
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(interval, tick) {
+            r.armedIntervalSeconds = interval
+            r.tickId = tick
+        })
+    }
+
+    fn snapshot(self) wallpaperRotatorChoice {
+        var choice = wallpaperRotatorChoice {
+            roots = col.NewVec<String>() configDir = "" settings = .None favorites = .None minWidth = 1280 minHeight = 720
+            matchAspect = false favorFavorites = true targetAspect = 0.0
+        }
+        const key = self.key()
+        wallpaperRotators.Edit(fn(&t wallpaperRotatorTable) void capture(key, &choice) {
+            discard t.records.Visit(key, fn(r wallpaperRotatorRecord) void capture(&choice) {
+                choice.roots = col.CloneTexts(r.collectionRoots)
+                choice.configDir = text.Copy(r.configDir)
+                choice.settings = r.selectionSettings
+                choice.favorites = r.favorites
+                choice.minWidth = r.defaultMinWidth
+                choice.minHeight = r.defaultMinHeight
+                choice.matchAspect = r.defaultMatchAspect
+                choice.favorFavorites = r.defaultFavorFavorites
+                choice.targetAspect = r.targetAspectRatio
+            })
+        })
+        choice
+    }
+
+    /// WallpaperRotator.rotate_async: keeps collection scanning off the main loop.
+    fn RotateAsync(self) void {
+        const current = self.CurrentUri()
+        const choice = self.snapshot()
+        const rotator = WallpaperRotator { id = self.id }
+        discard sinty.RunWithResult<Option<String>>(fn() Option<String> capture(current, $choice) {
+            choice.chooseNextFor(current)
+        }, fn(picked Option<String>) void capture(rotator) {
+            const uri = picked else { return }
+            rotator.SetCurrentUri(.Some(text.Copy(uri)))
+            rotator.emitWallpaperSelected(uri)
+        })
+    }
+
+    /// WallpaperRotator.rotate_now.
+    fn RotateNow(self) void {
+        const uri = self.ChooseNext() else { return }
+        self.SetCurrentUri(.Some(text.Copy(uri)))
+        self.emitWallpaperSelected(uri)
+    }
+
+    /// WallpaperRotator.choose_next.
+    fn ChooseNext(self) Option<String> {
+        self.ChooseNextFor(self.CurrentUri())
+    }
+
+    /// WallpaperRotator.choose_next_for.
+    fn ChooseNextFor(self, current Option<String>) Option<String> {
+        self.snapshot().chooseNextFor(current)
+    }
+
+    fn watchStateDir(self) void {
+        const choice = self.snapshot()
+        var watching = false
+        self.mutate(fn(&r wallpaperRotatorRecord) void capture(&watching) { watching = r.stateMonitor.IsSome() })
+        if watching return
+        discard gio.MkdirWithParents(choice.configDir, 448)
+        const rotator = WallpaperRotator { id = self.id }
+        const watch = sinty.WatchPath(choice.configDir, true, fn(name String, other String, event sinty.FileEvent) void capture(rotator) {
+            discard name
+            discard other
+            discard event
+            var pending = false
+            rotator.mutate(fn(&r wallpaperRotatorRecord) void capture(&pending) { pending = r.restartId != 0 })
+            if pending return
+            const restart = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool capture(rotator) {
+                rotator.mutate(fn(&r wallpaperRotatorRecord) void { r.restartId = 0 })
+                rotator.Reschedule()
+                false
+            })
+            rotator.mutate(fn(&r wallpaperRotatorRecord) void capture(restart) { r.restartId = restart })
+        })
+        match watch {
+            Some(found): {
+                var held Option<sinty.FileWatch> = .Some(found)
+                self.mutate(fn(&r wallpaperRotatorRecord) void capture(&held) { r.stateMonitor = replace held with .None })
+            }
+            None: {
+                sit.Warning("", "wallpaper rotator: cannot watch " + choice.configDir)
+            }
+        }
+    }
+}
+
+struct wallpaperRotatorChoice {
+    roots col.Vec<String>
+    configDir String
+    settings Option<gio.Settings>
+    favorites Option<WallpaperFavorites>
+    minWidth i32
+    minHeight i32
+    matchAspect bool
+    favorFavorites bool
+    targetAspect f64
+
+    fn settingInt(self, key String, fallback i32) i32 {
+        const settings = self.settings else { return fallback }
+        if !settings.GetSettingsSchema().HasKey(key) return fallback
+        settings.GetInt(key)
+    }
+
+    fn settingBool(self, key String, fallback bool) bool {
+        const settings = self.settings else { return fallback }
+        if !settings.GetSettingsSchema().HasKey(key) return fallback
+        settings.GetBoolean(key)
+    }
+
+    fn chooseNextFor(self, current Option<String>) Option<String> {
+        const collections = WallpaperCollectionsParse(self.roots)
+        if collections.Len() == 0 return .None
+        const selectedId = NewWallpaperRotationState(self.configDir).GetSelectedCollection("")
+        var scanDir Option<String> = .None
+        collections.Each(fn(index i32, collection WallpaperCollectionInfo) void capture(selectedId, &scanDir) {
+            discard index
+            if scanDir.IsNone() && collection.Id == selectedId { scanDir = .Some(text.Copy(collection.Dir)) }
+        })
+        if scanDir.IsNone() {
+            collections.Visit(0, fn(collection WallpaperCollectionInfo) void capture(&scanDir) { scanDir = .Some(text.Copy(collection.Dir)) })
+        }
+        var allDirs = col.NewVec<String>()
+        collections.Each(fn(index i32, collection WallpaperCollectionInfo) void capture(&allDirs) {
+            discard index
+            allDirs.Push(text.Copy(collection.Dir))
+        })
+        const candidates = WallpaperGalleryScan(scanDir, allDirs, col.NewVec<String>())
+        if candidates.Len() == 0 return .None
+        const minWidth = self.settingInt("wallpaper-rotation-min-width", self.minWidth)
+        const minHeight = self.settingInt("wallpaper-rotation-min-height", self.minHeight)
+        const matchAspect = self.settingBool("wallpaper-rotation-match-aspect", self.matchAspect)
+        const favorFavorites = self.settingBool("wallpaper-rotation-favor-favorites", self.favorFavorites)
+        const regarded = WallpaperRotatorRegard(candidates, minWidth, minHeight, matchAspect, self.targetAspect)
+        WallpaperRotatorPickCandidates(regarded, current, gio.RandomInt(), favorFavorites, self.favorites)
+    }
+}
+
+/// WallpaperRotator.regard.
+fn WallpaperRotatorRegard(candidates col.Vec<WallpaperCandidate>, minWidth i32, minHeight i32, matchAspect bool, targetAspect f64) col.Vec<WallpaperCandidate> {
+    var sized = col.NewVec<WallpaperCandidate>()
+    candidates.Each(fn(index i32, candidate WallpaperCandidate) void capture(minWidth, minHeight, &sized) {
+        discard index
+        if candidate.Width >= minWidth && candidate.Height >= minHeight { sized.Push(candidate.Clone()) }
+    })
+    if sized.Len() == 0 && candidates.Len() > 0 {
+        sit.Debug("", "wallpaper rotator: minimum resolution excluded every candidate; using unfiltered collection")
+        sized = col.CloneVec(candidates)
+    }
+    if !matchAspect || targetAspect <= 0.0 return sized
+    var matched = col.NewVec<WallpaperCandidate>()
+    sized.Each(fn(index i32, candidate WallpaperCandidate) void capture(targetAspect, &matched) {
+        discard index
+        if candidate.Width <= 0 || candidate.Height <= 0 return
+        const aspect = f64.From(candidate.Width) / f64.From(candidate.Height)
+        if reals.Abs(aspect - targetAspect) / targetAspect <= wallpaperRotatorAspectTolerance() { matched.Push(candidate.Clone()) }
+    })
+    if matched.Len() == 0 {
+        sit.Debug("", "wallpaper rotator: aspect preference matched no candidates; using resolution-filtered collection")
+        return sized
+    }
+    matched
+}
+
+fn wallpaperRotatorIsFavorite(candidate WallpaperCandidate, favorFavorites bool, favorites Option<WallpaperFavorites>) bool {
+    if !favorFavorites return false
+    const owner = favorites else { return false }
+    const found = gio.FilenameFromUri(candidate.Uri) else { return false }
+    owner.IsFavorite(found.Filename)
+}
+
+fn wallpaperRotatorSameUri(uri String, current Option<String>) bool {
+    match current {
+        Some(value): text.Equal(uri, value)
+        None: false
+    }
+}
+
+/// WallpaperRotator.pick_candidates.
+fn WallpaperRotatorPickCandidates(candidates col.Vec<WallpaperCandidate>, currentUri Option<String>, roll u32, favorFavorites bool, favorites Option<WallpaperFavorites>) Option<String> {
+    var choices = col.NewVec<WallpaperCandidate>()
+    const single = candidates.Len() == 1
+    candidates.Each(fn(index i32, candidate WallpaperCandidate) void capture(single, currentUri, &choices) {
+        discard index
+        if single || !wallpaperRotatorSameUri(candidate.Uri, currentUri) { choices.Push(candidate.Clone()) }
+    })
+    if choices.Len() == 0 {
+        if candidates.Len() == 0 return .None
+        return .Some(col.At(candidates, 0).Uri)
+    }
+    var totalWeight = 0
+    choices.Each(fn(index i32, candidate WallpaperCandidate) void capture(favorFavorites, favorites, &totalWeight) {
+        discard index
+        totalWeight += if wallpaperRotatorIsFavorite(candidate, favorFavorites, favorites) { wallpaperRotatorFavoriteWeight() } else { 1 }
+    })
+    const total = u32.From(totalWeight) else { 1 }
+    const rolled = i32.From(roll % total) else { 0 }
+    var selected = rolled
+    var picked Option<String> = .None
+    choices.Each(fn(index i32, candidate WallpaperCandidate) void capture(favorFavorites, favorites, &selected, &picked) {
+        discard index
+        if picked.IsSome() return
+        const weight = if wallpaperRotatorIsFavorite(candidate, favorFavorites, favorites) { wallpaperRotatorFavoriteWeight() } else { 1 }
+        if selected < weight {
+            picked = .Some(text.Copy(candidate.Uri))
+            return
+        }
+        selected -= weight
+    })
+    if picked.IsSome() return picked
+    .Some(col.At(choices, 0).Uri)
+}
+
+/// WallpaperRotator.pick.
+fn WallpaperRotatorPick(uris col.Vec<String>, currentUri Option<String>, roll u32) Option<String> {
+    if uris.Len() == 0 return .None
+    if uris.Len() == 1 return .Some(col.TextAt(uris, 0))
+    var choices = col.NewVec<String>()
+    uris.Each(fn(index i32, uri String) void capture(currentUri, &choices) {
+        discard index
+        if !wallpaperRotatorSameUri(uri, currentUri) { choices.Push(text.Copy(uri)) }
+    })
+    if choices.Len() == 0 return .Some(col.TextAt(uris, 0))
+    const count = u32.From(choices.Len()) else { 1 }
+    const index = i32.From(roll % count) else { 0 }
+    .Some(col.TextAt(choices, index))
+}

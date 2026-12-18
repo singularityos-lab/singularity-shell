@@ -2,447 +2,982 @@ package shell
 
 import sinty
 import sinty.collections as col
-import sinty.i18n
+import sinty.services as services
 import sit
-import sit.pango as pango
-import std.format as format
+import sit.gio as gio
+import std.format
 import std.text
 
-// Active turn-by-turn navigation status rendered by CarNavCard and CarGuidance.
-struct CarNavState {
-    // True when a route is actively being guided.
-    Active bool
-    // Icon name for the next turn maneuver.
-    ManeuverIcon String
-    // Formatted distance to the next maneuver.
-    ManeuverDistance String
-    // Next turn instruction text.
-    Instruction String
-    // Destination name.
-    Destination String
-    // Current or upcoming street name.
-    Street String
-    // Formatted arrival time label.
-    ArrivalLabel String
-    // Formatted remaining route distance.
-    RemainingDistance String
+struct carSignalState {
+    sig i32
+    tick u32
+    wanted bool
+    call Option<services.Call>
+    first sinty.Handlers
 }
 
-// Active telephony call snapshot rendered by CarCallScreen.
-struct CarCallState {
-    // True while a call is live (ringing, dialing, active or held).
-    Live bool
-    // Caller phone number or contact name.
-    Number String
-    // Call phase ("ringing-in", "waiting", "dialing", "active", "held").
-    Phase String
-    // True when microphone mute is available.
-    CanMute bool
-    // True when microphone is currently muted.
-    Muted bool
-    // Active call duration in seconds.
-    DurationSeconds i64
+@threadlocal
+var carWidgets col.Map<carSignalState> = col.NewMap<carSignalState>()
+
+fn carRegister(widget sit.Widget) String {
+    const key = sinty.WidgetKey(widget)
+    carWidgets.Edit(fn(&table col.Map<carSignalState>) void capture(key) {
+        table.Set(text.Copy(key), carSignalState { sig = 0 tick = 0 wanted = true call = .None first = sinty.NewHandlers() })
+    })
+    key
 }
 
-// Returns the responsive artwork cover size in pixels for CarHome height.
-fn CarHomeCoverFor(height i32) i32 {
+fn carChange(key String, apply fn(&carSignalState) void) void {
+    carWidgets.Edit(fn(&table col.Map<carSignalState>) void capture(key, apply) {
+        discard table.Edit(key, fn(&state carSignalState) void capture(apply) { apply(&state) })
+    })
+}
+
+fn carSnapshot(key String) carSignalState {
+    carWidgets.Edit(fn(&table col.Map<carSignalState>) carSignalState capture(key) {
+        var found = carSignalState { sig = 0 tick = 0 wanted = true call = .None first = sinty.NewHandlers() }
+        discard table.Visit(key, fn(state carSignalState) void capture(&found) {
+            found = carSignalState { sig = state.sig tick = state.tick wanted = state.wanted call = state.call first = sinty.NewHandlers() }
+        })
+        found
+    })
+}
+
+fn carForget(key String) void {
+    carWidgets.Edit(fn(&table col.Map<carSignalState>) void capture(key) { discard table.Remove(key) })
+}
+
+fn carConnect(key String, $handler fn() void) i32 {
+    var pending Option<fn() void> = .Some($handler)
+    var id = -1
+    carChange(key, fn(&state carSignalState) void capture(&pending, &id) {
+        const taken = replace pending with .None
+        match taken {
+            Some(callback): { id = state.first.Add($callback) }
+            None: {}
+        }
+    })
+    id
+}
+
+fn carEmit(key String) void {
+    var taken Option<sinty.HandlerBatch> = .None
+    carChange(key, fn(&state carSignalState) void capture(&taken) { taken = .Some(state.first.Take()) })
+    const batch = taken else { return }
+    batch.Call()
+    var pending Option<sinty.HandlerBatch> = .Some($batch)
+    carChange(key, fn(&state carSignalState) void capture(&pending) {
+        const back = replace pending with .None
+        match back {
+            Some(value): state.first.Restore($value)
+            None: {}
+        }
+    })
+}
+
+/// CarNavCard.
+struct CarNavCard {
+    Root sit.Box
+    maneuver sit.Image
+    distance sit.Label
+    instruction sit.Label
+    street sit.Label
+    destination sit.Label
+    arrival sit.Label
+    remaining sit.Label
+    route sit.Box
+    idle sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    /// Signal open_maps.
+    fn OnOpenMaps(self, $handler fn() void) i32 { carConnect(self.key(), $handler) }
+
+    fn update(self) void {
+        const nav = services.NavigationStatusDefault()
+        const active = nav.Active()
+        self.route.SetVisible(active)
+        self.idle.SetVisible(!active)
+        if !active return
+        self.maneuver.SetFromIconName(nav.ManeuverIcon())
+        self.distance.SetLabel(services.NavigationStatusFormatDistance(nav.ManeuverDistance()))
+        self.instruction.SetLabel(nav.Instruction())
+        const destination = nav.Destination()
+        self.destination.SetLabel(if destination != "" { gio.StrdupPrintf(gio.Gettext("To %s"), [gio.PrintfS(destination)]) } else { "" })
+        self.destination.SetVisible(destination != "")
+        const street = nav.Street()
+        self.street.SetLabel(street)
+        self.street.SetVisible(street != "")
+        const eta = nav.ArrivalLabel()
+        self.arrival.SetLabel(if eta != "" { gio.StrdupPrintf(gio.Gettext("Arrive at %s"), [gio.PrintfS(eta)]) } else { "" })
+        self.remaining.SetLabel(services.NavigationStatusFormatDistance(nav.RemainingDistance()))
+    }
+}
+
+/// new CarNavCard().
+fn NewCarNavCard() CarNavCard {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("car-card")
+    root.AddCssClass("car-nav-card")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const route = sit.NewBox(.Vertical, 0)
+    route.SetVexpand(true)
+    const destination = sit.NewLabel("")
+    destination.AddCssClass("car-nav-destination")
+    destination.SetXalign(0.0)
+    destination.SetEllipsize(.End)
+    route.Append(destination)
+    const focus = sit.NewBox(.Vertical, 0)
+    focus.SetVexpand(true)
+    focus.SetValign(.Center)
+    const turn = sit.NewBox(.Horizontal, 0)
+    turn.AddCssClass("car-nav-turn")
+    const maneuver = sit.NewImage()
+    maneuver.AddCssClass("car-nav-maneuver")
+    turn.Append(maneuver)
+    const words = sit.NewBox(.Vertical, 0)
+    words.SetValign(.Center)
+    const distance = sit.NewLabel("")
+    distance.AddCssClass("car-nav-distance")
+    distance.SetXalign(0.0)
+    const instruction = sit.NewLabel("")
+    instruction.AddCssClass("car-nav-instruction")
+    instruction.SetXalign(0.0)
+    instruction.SetWrap(true)
+    instruction.SetLines(2)
+    instruction.SetEllipsize(.End)
+    words.Append(distance)
+    words.Append(instruction)
+    turn.Append(words)
+    focus.Append(turn)
+    const street = sit.NewLabel("")
+    street.AddCssClass("car-nav-street")
+    street.SetXalign(0.0)
+    street.SetEllipsize(.End)
+    focus.Append(street)
+    route.Append(focus)
+    const trip = sit.NewBox(.Horizontal, 0)
+    trip.AddCssClass("car-nav-trip")
+    const arrival = sit.NewLabel("")
+    arrival.AddCssClass("car-nav-arrival")
+    arrival.SetHexpand(true)
+    arrival.SetXalign(0.0)
+    const remaining = sit.NewLabel("")
+    remaining.AddCssClass("car-nav-remaining")
+    trip.Append(arrival)
+    trip.Append(remaining)
+    route.Append(trip)
+    root.Append(route)
+    const idle = sit.NewBox(.Vertical, 0)
+    idle.SetVexpand(true)
+    idle.SetValign(.Center)
+    const where = sit.NewLabel(gio.Gettext("Where to?"))
+    where.AddCssClass("car-card-title")
+    where.SetXalign(0.0)
+    idle.Append(where)
+    const maps = sit.NewButtonWithLabel(gio.Gettext("Open Maps"))
+    maps.AddCssClass("suggested-action")
+    maps.AddCssClass("car-pill")
+    maps.SetHalign(.Start)
+    idle.Append(maps)
+    root.Append(idle)
+    const card = CarNavCard {
+        Root = root maneuver = maneuver distance = distance instruction = instruction street = street
+        destination = destination arrival = arrival remaining = remaining route = route idle = idle
+    }
+    const key = carRegister(root)
+    const forMaps = text.Copy(key)
+    discard maps.OnClicked(fn() void capture($forMaps) { carEmit(forMaps) })
+    const click = sit.NewGestureClick()
+    const forClick = text.Copy(key)
+    discard click.OnReleased(fn(n i32, x f64, y f64) void capture($forClick, route) {
+        discard n
+        discard x
+        discard y
+        if route.GetVisible() { carEmit(forClick) }
+    })
+    route.AddController(click)
+    const sig = services.NavigationStatusDefault().ConnectChanged(fn() void capture(card) { card.update() })
+    carChange(key, fn(&state carSignalState) void capture(sig) { state.sig = sig })
+    const forDispose = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forDispose) {
+        const found = carSnapshot(forDispose).sig
+        if found != 0 { services.NavigationStatusDefault().DisconnectChanged(found) }
+        carForget(forDispose)
+    })
+    card.update()
+    card
+}
+
+/// CarGuidanceBanner.
+struct CarGuidanceBanner {
+    Root sit.Box
+    maneuver sit.Image
+    distance sit.Label
+    instruction sit.Label
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    /// CarGuidanceBanner.wanted.
+    fn Wanted(self) bool { carSnapshot(self.key()).wanted }
+
+    fn SetWanted(self, value bool) void {
+        var same = false
+        carChange(self.key(), fn(&state carSignalState) void capture(value, &same) {
+            same = state.wanted == value
+            state.wanted = value
+        })
+        if same return
+        self.update()
+    }
+
+    fn update(self) void {
+        const nav = services.NavigationStatusDefault()
+        const visible = self.Wanted() && nav.Active()
+        self.Root.SetVisible(visible)
+        if !visible return
+        self.maneuver.SetFromIconName(nav.ManeuverIcon())
+        self.distance.SetLabel(services.NavigationStatusFormatDistance(nav.ManeuverDistance()))
+        self.instruction.SetLabel(nav.Instruction())
+    }
+}
+
+/// new CarGuidanceBanner().
+fn NewCarGuidanceBanner() CarGuidanceBanner {
+    const root = sit.NewBox(.Horizontal, 0)
+    root.AddCssClass("car-guidance")
+    root.SetHalign(.Fill)
+    root.SetValign(.Start)
+    const maneuver = sit.NewImage()
+    maneuver.AddCssClass("car-guidance-maneuver")
+    root.Append(maneuver)
+    const distance = sit.NewLabel("")
+    distance.AddCssClass("car-guidance-distance")
+    root.Append(distance)
+    const instruction = sit.NewLabel("")
+    instruction.AddCssClass("car-guidance-instruction")
+    instruction.SetHexpand(true)
+    instruction.SetXalign(0.0)
+    instruction.SetEllipsize(.End)
+    root.Append(instruction)
+    const banner = CarGuidanceBanner { Root = root maneuver = maneuver distance = distance instruction = instruction }
+    const key = carRegister(root)
+    const sig = services.NavigationStatusDefault().ConnectChanged(fn() void capture(banner) { banner.update() })
+    carChange(key, fn(&state carSignalState) void capture(sig) { state.sig = sig })
+    const forDispose = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forDispose) {
+        const found = carSnapshot(forDispose).sig
+        if found != 0 { services.NavigationStatusDefault().DisconnectChanged(found) }
+        carForget(forDispose)
+    })
+    banner.update()
+    banner
+}
+
+fn carMessagesShown() i32 { 3 }
+
+/// CarMessages.
+struct CarMessages {
+    Root sit.Box
+    list sit.Box
+    empty sit.Label
+
+    fn fill(self) void {
+        while true {
+            const child = self.list.GetFirstChild() else { break }
+            self.list.Remove(child)
+        }
+        var shown = 0
+        const list = self.list
+        SystemMonitorDefault().Notifications().History().Each(fn(index i32, n Notification) void capture(list, &shown) {
+            discard index
+            if shown >= carMessagesShown() return
+            list.Append(carMessageRow(n))
+            shown += 1
+        })
+        self.empty.SetVisible(shown == 0)
+        self.list.SetVisible(shown > 0)
+    }
+}
+
+fn carMessageRow(n Notification) sit.Widget {
+    const box = sit.NewBox(.Horizontal, 0)
+    box.AddCssClass("car-message")
+    const icon = sit.NewImage()
+    icon.AddCssClass("car-message-icon")
+    LoadNotificationIcon(icon, n.Icon, n.AppName)
+    box.Append(icon)
+    const words = sit.NewBox(.Vertical, 0)
+    words.SetHexpand(true)
+    words.SetValign(.Center)
+    const who = sit.NewLabel(n.Summary)
+    who.AddCssClass("car-message-title")
+    who.SetXalign(0.0)
+    who.SetEllipsize(.End)
+    const what = sit.NewLabel(n.MaskedBody())
+    what.AddCssClass("car-message-body")
+    what.SetXalign(0.0)
+    what.SetEllipsize(.End)
+    words.Append(who)
+    words.Append(what)
+    box.Append(words)
+    box.AsWidget()
+}
+
+/// new CarMessages().
+fn NewCarMessages() CarMessages {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("car-card")
+    root.AddCssClass("car-messages")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const title = sit.NewLabel(gio.Gettext("Recent"))
+    title.AddCssClass("car-card-heading")
+    title.SetXalign(0.0)
+    root.Append(title)
+    const list = sit.NewBox(.Vertical, 0)
+    list.SetVexpand(true)
+    root.Append(list)
+    const empty = sit.NewLabel(gio.Gettext("No new messages"))
+    empty.AddCssClass("car-card-subtitle")
+    empty.SetXalign(0.0)
+    empty.SetVexpand(true)
+    empty.SetValign(.Center)
+    root.Append(empty)
+    const messages = CarMessages { Root = root list = list empty = empty }
+    const key = carRegister(root)
+    const manager = SystemMonitorDefault().Notifications()
+    const sig = manager.OnHistoryChanged(fn() void capture(messages) { messages.fill() })
+    carChange(key, fn(&state carSignalState) void capture(sig) { state.sig = sig })
+    const forDispose = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forDispose) {
+        const found = carSnapshot(forDispose).sig
+        if found != 0 { SystemMonitorDefault().Notifications().DisconnectHistoryChanged(found) }
+        carForget(forDispose)
+    })
+    messages.fill()
+    messages
+}
+
+/// CarDialer.
+struct CarDialer {
+    Root sit.Box
+    number sit.Label
+    errorLabel sit.Label
+
+    fn dial(self) void {
+        const number = gio.StrStrip(self.number.GetLabel())
+        if number == "" return
+        self.errorLabel.SetVisible(false)
+        const voice = services.VoiceDefault()
+        const dialer = CarDialer { Root = self.Root number = self.number errorLabel = self.errorLabel }
+        voice.Start(fn() void capture(voice, dialer, $number) {
+            voice.Dial(number, fn(result Result<services.Call, String>) void capture(dialer) {
+                match result {
+                    Ok(call): {
+                        discard call
+                        dialer.number.SetLabel("")
+                    }
+                    Err(problem): {
+                        dialer.errorLabel.SetLabel(problem)
+                        dialer.errorLabel.SetVisible(true)
+                    }
+                }
+            })
+        })
+    }
+}
+
+fn carRoundButton(icon String, label String) sit.Button {
+    const button = sit.NewButton()
+    button.SetChild(sit.NewImageFromIconName(icon))
+    button.AddCssClass("car-round")
+    button.SetTooltipText(label)
+    button.UpdateProperty(.Label, sit.AccessibleString(label))
+    button
+}
+
+/// new CarDialer().
+fn NewCarDialer() CarDialer {
+    const root = sit.NewBox(.Horizontal, 0)
+    root.AddCssClass("car-dialer")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const left = sit.NewBox(.Vertical, 0)
+    left.SetHexpand(true)
+    left.SetValign(.Center)
+    const number = sit.NewLabel("")
+    number.AddCssClass("car-dialer-number")
+    number.SetXalign(0.0)
+    number.SetEllipsize(.Start)
+    left.Append(number)
+    const hint = sit.NewLabel(gio.Gettext("Enter a number or say who to call"))
+    hint.AddCssClass("glance-subtitle")
+    hint.SetXalign(0.0)
+    hint.SetWrap(true)
+    left.Append(hint)
+    discard number.OnNotify("label", fn() void capture(number, hint) { hint.SetVisible(number.GetLabel() == "") })
+    const errorLabel = sit.NewLabel("")
+    errorLabel.AddCssClass("car-card-subtitle")
+    errorLabel.SetXalign(0.0)
+    errorLabel.SetWrap(true)
+    errorLabel.SetVisible(false)
+    left.Append(errorLabel)
+    const dialer = CarDialer { Root = root number = number errorLabel = errorLabel }
+    const actions = sit.NewBox(.Horizontal, 0)
+    actions.AddCssClass("car-dialer-actions")
+    const call = sit.NewButton()
+    call.SetChild(sit.NewImageFromIconName("call-start-symbolic"))
+    call.AddCssClass("car-call-accept")
+    call.AddCssClass("car-round")
+    call.SetTooltipText(gio.Gettext("Call"))
+    call.UpdateProperty(.Label, sit.AccessibleString(gio.Gettext("Call")))
+    discard call.OnClicked(fn() void capture(dialer) { dialer.dial() })
+    const erase = sit.NewButton()
+    erase.SetChild(sit.NewImageFromIconName("edit-clear-symbolic"))
+    erase.AddCssClass("car-round")
+    erase.SetTooltipText(gio.Gettext("Delete"))
+    erase.UpdateProperty(.Label, sit.AccessibleString(gio.Gettext("Delete")))
+    discard erase.OnClicked(fn() void capture(number) {
+        const current = number.GetLabel()
+        const length = text.ByteLen(current)
+        if length > 0 { number.SetLabel(text.Slice(current, 0, length - 1)) }
+    })
+    actions.Append(call)
+    actions.Append(erase)
+    left.Append(actions)
+    root.Append(left)
+    const keys = sit.NewGrid()
+    keys.AddCssClass("car-keypad")
+    keys.SetHalign(.End)
+    keys.SetValign(.Center)
+    keys.SetRowHomogeneous(true)
+    keys.SetColumnHomogeneous(true)
+    const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
+    var i = 0
+    while i < 12 {
+        const d = text.Copy(digits[i])
+        const key = sit.NewButtonWithLabel(d)
+        key.AddCssClass("car-key")
+        discard key.OnClicked(fn() void capture(number, $d) { number.SetLabel(number.GetLabel() + d) })
+        keys.Attach(key, i % 3, i / 3, 1, 1)
+        i += 1
+    }
+    root.Append(keys)
+    dialer
+}
+
+/// CarCallScreen.
+struct CarCallScreen {
+    Root sit.Box
+    who sit.Label
+    stateLabel sit.Label
+    accept sit.Button
+    mute sit.Button
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    /// Signal finished.
+    fn OnFinished(self, $handler fn() void) i32 { carConnect(self.key(), $handler) }
+
+    fn current(self) Option<services.Call> { carSnapshot(self.key()).call }
+
+    fn showCall(self, call services.Call) void {
+        const key = self.key()
+        const mine = self.current()
+        const same = match mine {
+            Some(found): found.Path == call.Path
+            None: false
+        }
+        if !call.State.IsLive() {
+            if same {
+                carChange(key, fn(&state carSignalState) void { state.call = .None })
+                self.stopTicking()
+                self.Root.SetVisible(false)
+                carEmit(key)
+            }
+            return
+        }
+        const stored = call.Clone()
+        carChange(key, fn(&state carSignalState) void capture(stored) { state.call = .Some(stored.Clone()) })
+        self.Root.SetVisible(true)
+        self.who.SetLabel(if call.Number != "" { call.Number } else { gio.Gettext("Unknown Caller") })
+        self.accept.SetVisible(call.State == .RingingIn || call.State == .Waiting)
+        self.mute.SetVisible(call.CanMute && !self.accept.GetVisible())
+        if call.Muted {
+            self.mute.AddCssClass("active")
+        } else {
+            self.mute.RemoveCssClass("active")
+        }
+        self.updateState()
+        if call.State == .Active && carSnapshot(key).tick == 0 {
+            const screen = self.share()
+            const tick = sit.AddTimeoutSeconds(1, fn() bool capture(screen) {
+                screen.updateState()
+                true
+            })
+            carChange(key, fn(&state carSignalState) void capture(tick) { state.tick = tick })
+        }
+    }
+
+    fn share(self) CarCallScreen {
+        CarCallScreen { Root = self.Root who = self.who stateLabel = self.stateLabel accept = self.accept mute = self.mute }
+    }
+
+    fn updateState(self) void {
+        const call = self.current() else { return }
+        if call.State == .RingingIn || call.State == .Waiting {
+            self.stateLabel.SetLabel(gio.Gettext("Incoming call"))
+            return
+        }
+        if call.State == .Dialing || call.State == .RingingOut {
+            self.stateLabel.SetLabel(gio.Gettext("Calling…"))
+            return
+        }
+        if call.State == .Held {
+            self.stateLabel.SetLabel(gio.Gettext("On hold"))
+            return
+        }
+        const secs = if call.Answered > 0 { gio.GetRealTime() / 1000000 - call.Answered } else { 0 }
+        self.stateLabel.SetLabel(gio.StrdupPrintf("%d:%02d", [gio.PrintfD(secs / 60), gio.PrintfD(secs % 60)]))
+    }
+
+    fn stopTicking(self) void {
+        const key = self.key()
+        const tick = carSnapshot(key).tick
+        if tick == 0 return
+        sit.RemoveSource(tick)
+        carChange(key, fn(&state carSignalState) void { state.tick = 0 })
+    }
+}
+
+fn carCallRound(icon String, label String, css String) sit.Button {
+    const button = carRoundButton(icon, label)
+    button.AddCssClass(css)
+    button
+}
+
+/// new CarCallScreen().
+fn NewCarCallScreen() CarCallScreen {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("car-call")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    root.SetVisible(false)
+    const avatar = sit.NewImageFromIconName("avatar-default-symbolic")
+    avatar.AddCssClass("car-call-avatar")
+    avatar.SetVexpand(true)
+    avatar.SetValign(.End)
+    root.Append(avatar)
+    const who = sit.NewLabel("")
+    who.AddCssClass("car-call-who")
+    who.SetEllipsize(.End)
+    root.Append(who)
+    const stateLabel = sit.NewLabel("")
+    stateLabel.AddCssClass("car-call-state")
+    root.Append(stateLabel)
+    const actions = sit.NewBox(.Horizontal, 0)
+    actions.AddCssClass("car-call-actions")
+    actions.SetHalign(.Center)
+    actions.SetVexpand(true)
+    actions.SetValign(.Start)
+    const mute = carCallRound("microphone-sensitivity-muted-symbolic", gio.Gettext("Mute"), "car-call-mute")
+    const accept = carCallRound("call-start-symbolic", gio.Gettext("Answer"), "car-call-accept")
+    const hang = carCallRound("call-stop-symbolic", gio.Gettext("End Call"), "car-call-end")
+    const screen = CarCallScreen { Root = root who = who stateLabel = stateLabel accept = accept mute = mute }
+    const key = carRegister(root)
+    discard mute.OnClicked(fn() void capture(screen) {
+        const call = screen.current() else { return }
+        services.VoiceDefault().SetMute(call, !call.Muted, fn(result Result<void, String>) void { discard result })
+    })
+    discard accept.OnClicked(fn() void capture(screen) {
+        const call = screen.current() else { return }
+        services.VoiceDefault().Accept(call, fn(result Result<void, String>) void { discard result })
+    })
+    discard hang.OnClicked(fn() void capture(screen) {
+        const call = screen.current() else { return }
+        services.VoiceDefault().HangUp(call, fn(result Result<void, String>) void { discard result })
+    })
+    actions.Append(mute)
+    actions.Append(accept)
+    actions.Append(hang)
+    root.Append(actions)
+    const voice = services.VoiceDefault()
+    discard voice.OnCallAdded(fn(call services.Call) void capture(screen) { screen.showCall(call) })
+    discard voice.OnCallChanged(fn(call services.Call) void capture(screen) {
+        const mine = screen.current()
+        const show = match mine {
+            Some(found): found.Path == call.Path
+            None: true
+        }
+        if show { screen.showCall(call) }
+    })
+    voice.Start(fn() void {})
+    const forDispose = text.Copy(key)
+    discard root.OnDestroy(fn() void capture(screen, $forDispose) {
+        screen.stopTicking()
+        carForget(forDispose)
+    })
+    screen
+}
+
+fn carMapsApp() String { "dev.sinty.maps.desktop" }
+fn carFormFactorsKey() String { "X-Sinty-FormFactors" }
+
+fn carCategories() [8]String { ["Audio", "Music", "Player", "Maps", "Telephony", "Weather", "News", "Feed"] }
+
+struct carHomeState {
+    railButtons col.Map<sit.ToggleButton>
+    clockSig i32
+    cover i32
+    sizeClass String
+    geometry Option<sit.Subscription>
+    mediaCard Option<GlanceMedia>
+    mediaPage Option<GlanceMedia>
+}
+
+@threadlocal
+var carHomes col.Map<carHomeState> = col.NewMap<carHomeState>()
+
+/// CarHome.
+struct CarHome {
+    Window sit.Window
+    pages sit.Stack
+    clock sit.Label
+    banner CarGuidanceBanner
+    call CarCallScreen
+    apps sit.FlowBox
+    monitor sit.Monitor
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn change(self, apply fn(&carHomeState) void) void {
+        const key = self.key()
+        carHomes.Edit(fn(&table col.Map<carHomeState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state carHomeState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn cover(self) i32 {
+        var found = 0
+        self.change(fn(&state carHomeState) void capture(&found) { found = state.cover })
+        found
+    }
+
+    fn fit(self, monitor sit.Monitor) void {
+        const height = monitor.GetGeometry().Height
+        const wanted = carSizeClass(height)
+        var previous = ""
+        self.change(fn(&state carHomeState) void capture(&previous) { previous = text.Copy(state.sizeClass) })
+        if wanted != previous {
+            self.Window.RemoveCssClass(previous)
+            self.change(fn(&state carHomeState) void capture(wanted) { state.sizeClass = text.Copy(wanted) })
+            self.Window.AddCssClass(wanted)
+        }
+        const cover = carCoverFor(height)
+        var card Option<GlanceMedia> = .None
+        var page Option<GlanceMedia> = .None
+        self.change(fn(&state carHomeState) void capture(cover, &card, &page) {
+            state.cover = cover
+            card = state.mediaCard
+            page = state.mediaPage
+        })
+        match card {
+            Some(media): media.SetCoverSize(cover)
+            None: {}
+        }
+        match page {
+            Some(media): media.SetCoverSize(cover * 2)
+            None: {}
+        }
+    }
+
+    fn dispose(self) void {
+        var geometry Option<sit.Subscription> = .None
+        var clockSig = 0
+        self.change(fn(&state carHomeState) void capture(&geometry, &clockSig) {
+            geometry = state.geometry
+            state.geometry = .None
+            clockSig = state.clockSig
+            state.clockSig = 0
+        })
+        match geometry {
+            Some(subscription): subscription.Cancel()
+            None: {}
+        }
+        if clockSig != 0 { sinty.SharedClockDefault().Disconnect(clockSig) }
+        const key = self.key()
+        carHomes.Edit(fn(&table col.Map<carHomeState>) void capture(key) { discard table.Remove(key) })
+    }
+
+    /// CarHome.show_page.
+    fn ShowPage(self, name String) void {
+        self.pages.SetVisibleChildName(name)
+        self.banner.SetWanted(!self.call.Root.GetVisible() && name != "home")
+        self.syncRail()
+    }
+
+    fn syncRail(self) void {
+        const visible = self.pages.GetVisibleChildName()
+        self.change(fn(&state carHomeState) void capture(visible) {
+            state.railButtons.Each(fn(page String, button sit.ToggleButton) void capture(visible) { button.SetActive(page == visible) })
+        })
+    }
+
+    fn share(self) CarHome {
+        CarHome { Window = self.Window pages = self.pages clock = self.clock banner = self.banner call = self.call apps = self.apps monitor = self.monitor }
+    }
+
+    fn buildRail(self) sit.Widget {
+        const rail = sit.NewBox(.Vertical, 0)
+        rail.AddCssClass("car-rail")
+        rail.Append(self.clock)
+        self.updateClock()
+        const forClock = self.share()
+        const clockSig = sinty.SharedClockDefault().ConnectMinuteChanged(fn() void capture(forClock) { forClock.updateClock() })
+        self.change(fn(&state carHomeState) void capture(clockSig) { state.clockSig = clockSig })
+        rail.Append(self.railButton("home", "go-home-symbolic", gio.Gettext("Home")))
+        const maps = carRailAction("mark-location-symbolic", gio.Gettext("Maps"))
+        discard maps.OnClicked(fn() void { carOpenMaps() })
+        rail.Append(maps)
+        rail.Append(self.railButton("media", "audio-x-generic-symbolic", gio.Gettext("Music")))
+        rail.Append(self.railButton("phone", "call-start-symbolic", gio.Gettext("Phone")))
+        rail.Append(self.railButton("apps", "view-app-grid-symbolic", gio.Gettext("Apps")))
+        const spacer = sit.NewBox(.Vertical, 0)
+        spacer.SetVexpand(true)
+        rail.Append(spacer)
+        const voice = carRailAction("audio-input-microphone-symbolic", gio.Gettext("Voice"))
+        voice.AddCssClass("car-voice")
+        discard voice.OnClicked(fn() void { SystemMonitorDefault().Shortcuts().ExecuteAction("toggle_agent") })
+        rail.Append(voice)
+        rail.AsWidget()
+    }
+
+    fn updateClock(self) void {
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const shown = now.Format("%H:%M") else { "" }
+        self.clock.SetLabel(shown)
+    }
+
+    fn railButton(self, page String, icon String, label String) sit.ToggleButton {
+        const button = sit.NewToggleButton()
+        button.SetChild(sit.NewImageFromIconName(icon))
+        button.AddCssClass("car-rail-button")
+        button.SetTooltipText(label)
+        button.UpdateProperty(.Label, sit.AccessibleString(label))
+        const home = self.share()
+        const target = text.Copy(page)
+        discard button.OnClicked(fn() void capture(home, $target) { home.ShowPage(target) })
+        const name = text.Copy(page)
+        self.change(fn(&state carHomeState) void capture(name, button) { state.railButtons.Set(text.Copy(name), button) })
+        button
+    }
+
+    fn buildDashboard(self) sit.Widget {
+        const grid = sit.NewBox(.Horizontal, 0)
+        grid.AddCssClass("car-dashboard")
+        const nav = NewCarNavCard()
+        discard nav.OnOpenMaps(fn() void { carOpenMaps() })
+        grid.Append(nav.Root)
+        const side = sit.NewBox(.Vertical, 0)
+        side.AddCssClass("car-side")
+        side.SetHexpand(true)
+        const media = NewGlanceMedia(false, self.cover(), "car-card")
+        self.change(fn(&state carHomeState) void capture(media) { state.mediaCard = .Some(media.share()) })
+        const home = self.share()
+        discard media.OnExpand(fn() void capture(home) { home.ShowPage("media") })
+        side.Append(media.Root)
+        side.Append(NewCarMessages().Root)
+        grid.Append(side)
+        grid.AsWidget()
+    }
+
+    fn buildPhone(self) sit.Widget {
+        const page = sit.NewBox(.Vertical, 0)
+        page.AddCssClass("car-page")
+        page.Append(NewCarDialer().Root)
+        page.AsWidget()
+    }
+
+    fn buildApps(self) sit.Widget {
+        const page = sit.NewBox(.Vertical, 0)
+        page.AddCssClass("car-page")
+        const apps = self.apps
+        apps.AddCssClass("car-apps")
+        apps.SetSelectionMode(.None)
+        apps.SetHomogeneous(true)
+        apps.SetActivateOnSingleClick(true)
+        apps.SetValign(.Start)
+        discard apps.OnChildActivated(fn(child sit.FlowBoxChild) void {
+            const id = sinty.WidgetData(child, "car-app") else { return }
+            const info = gio.NewDesktopAppInfo(id) else { return }
+            AppSystemLaunchApp(info, col.NewVec<String>(), false)
+        })
+        const scroll = sit.NewScrolledWindow()
+        scroll.SetPolicy(.Never, .Automatic)
+        scroll.SetVexpand(true)
+        scroll.SetChild(apps)
+        page.Append(scroll)
+        self.fillApps()
+        const home = self.share()
+        discard AppSystemDefault().OnAppsChanged(fn() void capture(home) { home.fillApps() })
+        page.AsWidget()
+    }
+
+    fn fillApps(self) void {
+        while true {
+            const child = self.apps.GetFirstChild() else { break }
+            self.apps.Remove(child)
+        }
+        var list = col.NewVec<gio.AppInfo>()
+        gio.AppInfoGetAll().Each(fn(index i32, info gio.AppInfo) void capture(&list) {
+            discard index
+            if info.ShouldShow() && carForCar(info) { list.Push(gio.CloneAppInfo(info)) }
+        })
+        list.Sort(fn(a gio.AppInfo, b gio.AppInfo) i32 { gio.Utf8Collate(a.GetDisplayName(), b.GetDisplayName()) })
+        const apps = self.apps
+        list.Each(fn(index i32, info gio.AppInfo) void capture(apps) {
+            discard index
+            const tile = sit.NewBox(.Vertical, 0)
+            tile.AddCssClass("car-app")
+            const icon = sit.NewImage()
+            const gicon = info.GetIcon() else { gio.Icon.Themed(gio.NewThemedIcon("application-x-executable")) }
+            icon.SetFromGicon($gicon)
+            icon.AddCssClass("car-app-icon")
+            tile.Append(icon)
+            const name = sit.NewLabel(info.GetDisplayName())
+            name.AddCssClass("car-app-name")
+            name.SetEllipsize(.End)
+            tile.Append(name)
+            const item = sit.NewFlowBoxChild()
+            item.SetChild(tile)
+            sinty.SetWidgetData(item, "car-app", info.GetId())
+            item.UpdateProperty(.Label, sit.AccessibleString(info.GetDisplayName()))
+            apps.Append(item)
+        })
+    }
+}
+
+fn carCoverFor(height i32) i32 {
     if height < 600 return 112
     if height < 900 return 168
     248
 }
 
-// Returns the responsive CSS size class for CarHome height.
-fn CarHomeSizeClass(height i32) String {
+fn carSizeClass(height i32) String {
     if height < 600 return "car-small"
     if height < 900 return "car-medium"
     "car-large"
 }
 
-// Formats a live call duration in M:SS format.
-fn FormatCarCallDuration(secs i64) String {
-    var clamped = secs
-    if clamped < 0 {
-        clamped = 0
-    }
-    const mins = clamped / 60
-    const rem = clamped % 60
-    if rem < 10 return format.I64(mins) + ":0" + format.I64(rem)
-    format.I64(mins) + ":" + format.I64(rem)
+fn carRailAction(icon String, label String) sit.Button {
+    const button = sit.NewButton()
+    button.SetChild(sit.NewImageFromIconName(icon))
+    button.AddCssClass("car-rail-button")
+    button.SetTooltipText(label)
+    button.UpdateProperty(.Label, sit.AccessibleString(label))
+    button
 }
 
-fn newCarRailButton(
-    iconName String,
-    tooltip String,
-    $onClick fn() void
-) sit.ToggleButton {
-    const btn = sit.NewToggleButton()
-    btn.SetChild(sit.NewImageFromIconName(iconName))
-    btn.AddCssClass("car-rail-button")
-    btn.SetTooltipText(tooltip)
-    discard btn.ConnectClicked(fn() void capture($onClick) {
-        onClick()
+fn carForCar(info gio.AppInfo) bool {
+    if info.HasKey(carFormFactorsKey()) {
+        const factors = info.GetString(carFormFactorsKey()) else { "" }
+        var found = false
+        gio.StrSplit(factors, ";").Each(fn(index i32, f String) void capture(&found) {
+            discard index
+            if gio.StrStrip(f) == "car" { found = true }
+        })
+        return found
+    }
+    const cats = info.GetCategories() else { return false }
+    const known = carCategories()
+    var inCategory = false
+    gio.StrSplit(cats, ";").Each(fn(index i32, c String) void capture(known, &inCategory) {
+        discard index
+        for name in known {
+            if name == c { inCategory = true }
+        }
     })
-    btn
+    inCategory
 }
 
-fn newCarRailAction(
-    iconName String,
-    tooltip String,
-    $onClick fn() void
-) sit.Button {
-    const btn = sit.NewButton()
-    btn.SetChild(sit.NewImageFromIconName(iconName))
-    btn.AddCssClass("car-rail-button")
-    btn.SetTooltipText(tooltip)
-    discard btn.ConnectClicked(fn() void capture($onClick) {
-        onClick()
-    })
-    btn
+fn carOpenMaps() void {
+    const info = gio.NewDesktopAppInfo(carMapsApp()) else { return }
+    AppSystemLaunchApp(info, col.NewVec<String>(), false)
 }
 
-// Automotive infotainment home screen with side rail, nav, media, phone, apps.
-struct CarHome {
-    // Bottom-layer window spanning the car display.
-    Window sit.Window
-    // Main page stack ("home", "media", "phone", "apps").
-    Pages sit.Stack
-    // Side rail clock label.
-    ClockLabel sit.Label
-    // Persistent top guidance banner shown off the home page.
-    GuidanceBanner sit.Box
-    // Guidance banner maneuver icon.
-    BannerIcon sit.Image
-    // Guidance banner distance label.
-    BannerDistance sit.Label
-    // Guidance banner instruction label.
-    BannerInstruction sit.Label
-    // Dashboard navigation card route box.
-    NavRouteBox sit.Box
-    // Dashboard navigation card idle box.
-    NavIdleBox sit.Box
-    // Dashboard navigation destination label.
-    NavDestLabel sit.Label
-    // Dashboard navigation instruction label.
-    NavInstLabel sit.Label
-    // Dashboard messages container box.
-    MessagesBox sit.Box
-    // Full-screen incoming/active call overlay.
-    CallOverlay sit.Box
-    // Call overlay caller label.
-    CallWhoLabel sit.Label
-    // Call overlay status/timer label.
-    CallStateLabel sit.Label
-    // Car apps FlowBox grid.
-    AppsGrid sit.FlowBox
-    // Current active CSS size class ("car-small"/"car-medium"/"car-large").
-    SizeClass String
-    // Current active page name.
-    ActivePage String
-    // True when a call is currently live.
-    CallLive bool
-
-    // Switches the active page and updates guidance banner visibility.
-    fn ShowPage(&self, name String) void {
-        self.ActivePage = text.Copy(name)
-        carShowPage(self.Window.Pointer(), name)
-    }
-
-    // Updates the side rail clock text.
-    fn SetClock(self, clockText String) void {
-        self.ClockLabel.SetText(clockText)
-    }
-
-    // Updates responsive size class when display height changes.
-    fn Fit(&self, height i32) void {
-        const wanted = CarHomeSizeClass(height)
-        if wanted != self.SizeClass {
-            self.Window.RemoveCssClass(self.SizeClass)
-            self.SizeClass = wanted
-            self.Window.AddCssClass(self.SizeClass)
-        }
-    }
-
-    // Updates both dashboard navigation card and top guidance banner.
-    fn UpdateNav(self, nav CarNavState) void {
-        self.NavRouteBox.SetVisible(nav.Active)
-        self.NavIdleBox.SetVisible(!nav.Active)
-        self.GuidanceBanner.SetVisible(
-            nav.Active && !self.CallLive && self.ActivePage != "home"
-        )
-        if !nav.Active return
-        self.BannerIcon.SetFromIconName(nav.ManeuverIcon)
-        self.BannerDistance.SetText(nav.ManeuverDistance)
-        self.BannerInstruction.SetText(nav.Instruction)
-        self.NavDestLabel.SetText(nav.Destination)
-        self.NavInstLabel.SetText(nav.Instruction)
-    }
-
-    // Updates the full-screen call overlay state.
-    fn UpdateCall(&self, call CarCallState) void {
-        self.CallLive = call.Live
-        self.CallOverlay.SetVisible(call.Live)
-        if !call.Live return
-        var who = text.Copy(call.Number)
-        if who == "" {
-            who = i18n.Tr("Unknown Caller")
-        }
-        self.CallWhoLabel.SetText(who)
-        if call.Phase == "ringing-in" || call.Phase == "waiting" {
-            self.CallStateLabel.SetText(i18n.Tr("Incoming call"))
-            return
-        }
-        if call.Phase == "dialing" {
-            self.CallStateLabel.SetText(i18n.Tr("Calling..."))
-            return
-        }
-        if call.Phase == "held" {
-            self.CallStateLabel.SetText(i18n.Tr("On hold"))
-            return
-        }
-        self.CallStateLabel.SetText(FormatCarCallDuration(call.DurationSeconds))
-    }
-
-    // Populates the car-filtered application grid.
-    fn FillApps(self, apps col.Vec<TvAppEntry>) void {
-        clearFlowBox(self.AppsGrid)
-        var i = 0
-        while i < apps.Len() {
-            const app = col.At(apps, i)
-            const tile = sit.NewBox(.Vertical, 6)
-            tile.AddCssClass("car-app")
-            var ico = text.Copy(app.IconName)
-            if ico == "" {
-                ico = "application-x-executable"
-            }
-            const img = sit.NewImageFromIconName(ico)
-            img.AddCssClass("car-app-icon")
-            img.SetPixelSize(56)
-            const lbl = sit.NewLabel(app.DisplayName)
-            lbl.AddCssClass("car-app-name")
-            lbl.SetEllipsize(pango.EllipsizeMode.End)
-            tile.Append(img)
-            tile.Append(lbl)
-            const item = sit.NewFlowBoxChild()
-            item.SetChild(tile)
-            self.AppsGrid.Append(item)
-            i += 1
-        }
-    }
-}
-
-fn carRailPage(
-    rail sit.Box,
-    owner *void,
-    name String,
-    icon String,
-    title String
-) void {
-    const page = text.Copy(name)
-    const button = newCarRailButton(icon, title, fn() void capture(owner,
-        $page) {
-        carShowPage(owner, page)
-    })
-    sinty.SetObjectPointer(owner, "rail-" + name, button.Pointer())
-    rail.Append(button)
-}
-
-fn buildCarRail(
-    owner *void,
-    clock sit.Label,
-    $maps fn() void,
-    $voice fn() void
-) sit.Box {
-    const rail = sit.NewBox(.Vertical, 0)
-    rail.AddCssClass("car-rail")
-    clock.AddCssClass("car-clock")
-    rail.Append(clock)
-    carRailPage(rail, owner, "home", "go-home-symbolic", i18n.Tr("Home"))
-    rail.Append(newCarRailAction("mark-location-symbolic", i18n.Tr("Maps"),
-        $maps))
-    carRailPage(rail, owner, "media", "audio-x-generic-symbolic",
-        i18n.Tr("Music"))
-    carRailPage(rail, owner, "phone", "call-start-symbolic", i18n.Tr("Phone"))
-    carRailPage(rail, owner, "apps", "view-app-grid-symbolic", i18n.Tr("Apps"))
-    const spacer = sit.NewBox(.Vertical, 0)
-    spacer.SetVexpand(true)
-    rail.Append(spacer)
-    const mic = newCarRailAction("audio-input-microphone-symbolic",
-        i18n.Tr("Voice"), $voice)
-    mic.AddCssClass("car-voice")
-    rail.Append(mic)
-    rail
-}
-
-// Constructs a CarHome bottom-layer automotive dashboard window.
-fn NewCarHome(
-    app sit.Application,
-    height i32,
-    $onMaps fn() void,
-    $onVoice fn() void
-) CarHome {
-    const win = sit.NewApplicationWindow(app)
-    sit.LayerInitForWindow(win)
-    sit.LayerSetNamespace(win, "singularity-car-home")
-    sit.LayerSetLayer(win, .Bottom)
-    sit.LayerSetAnchor(win, .Top, true)
-    sit.LayerSetAnchor(win, .Bottom, true)
-    sit.LayerSetAnchor(win, .Left, true)
-    sit.LayerSetAnchor(win, .Right, true)
-    sit.LayerSetExclusiveZone(win, -1)
-    sit.LayerSetKeyboardMode(win, .OnDemand)
-    win.AddCssClass("singularity")
-    win.AddCssClass("singularity-shell")
-    win.AddCssClass("car-home")
-    const sizeCls = CarHomeSizeClass(height)
-    win.AddCssClass(sizeCls)
-
-    const clockLbl = sit.NewLabel("")
-    const owner = win.Pointer()
-    sinty.OnObjectEvent(owner, "open-maps", $onMaps)
-    const rail = buildCarRail(owner, clockLbl, fn() void capture(owner) {
-        sinty.EmitObjectEvent(owner, "open-maps")
-    }, $onVoice)
-    const banner = sit.NewBox(.Horizontal, 8)
-    banner.AddCssClass("car-guidance")
-    banner.SetVisible(false)
-    const bannerIcon = sit.NewImage()
-    const bannerDist = sit.NewLabel("")
-    const bannerInst = sit.NewLabel("")
-    bannerInst.SetHexpand(true)
-    bannerInst.SetXalign(0.0)
-    banner.Append(bannerIcon)
-    banner.Append(bannerDist)
-    banner.Append(bannerInst)
-
-    const navRoute = sit.NewBox(.Vertical, 6)
-    navRoute.SetVisible(false)
-    const navDest = sit.NewLabel("")
-    const navInst = sit.NewLabel("")
-    carNavDetails(owner, navRoute, navDest, navInst)
-    const route = sit.NewButton()
-    route.AddCssClass("flat")
-    route.SetChild(navRoute)
-    discard route.ConnectClicked(fn() void capture(owner) {
-        sinty.EmitObjectEvent(owner, "open-maps")
-    })
-
-    const navIdle = sit.NewBox(.Vertical, 6)
-    navIdle.Append(sit.NewLabel(i18n.Tr("Where to?")))
-    const open = sit.NewButtonWithLabel(i18n.Tr("Open Maps"))
-    discard open.ConnectClicked(fn() void capture(owner) {
-        sinty.EmitObjectEvent(owner, "open-maps")
-    })
-    navIdle.Append(open)
-    const navCard = sit.NewBox(.Vertical, 0)
-    navCard.AddCssClass("car-card")
-    navCard.AddCssClass("car-nav-card")
-    navCard.SetHexpand(true)
-    navCard.Append(route)
-    navCard.Append(navIdle)
-
-    const msgBox = sit.NewBox(.Vertical, 6)
-    msgBox.AddCssClass("car-card")
-    msgBox.AddCssClass("car-messages")
-    const heading = sit.NewLabel(i18n.Tr("Recent"))
-    heading.AddCssClass("car-card-heading")
-    heading.SetXalign(0.0)
-    msgBox.Append(heading)
-    const list = sit.NewBox(.Vertical, 0)
-    msgBox.Append(list)
-    sinty.SetObjectPointer(owner, "car-messages", list.Pointer())
-
-    const dash = sit.NewBox(.Horizontal, 16)
-    dash.AddCssClass("car-dashboard")
-    dash.Append(navCard)
-    const side = sit.NewBox(.Vertical, 0)
-    side.AddCssClass("car-side")
-    side.SetHexpand(true)
-    const cover = CarHomeCoverFor(height)
-    const compact = carMedia(owner, false, cover, "car-card")
-    const media = carMedia(owner, true, cover * 2, "car-media-page")
-    side.Append(compact.Root)
-    side.Append(msgBox)
-    dash.Append(side)
-
-
-    const appsGrid = sit.NewFlowBox()
-    appsGrid.AddCssClass("car-apps")
-    appsGrid.SetSelectionMode(.None)
-    appsGrid.SetHomogeneous(true)
-    appsGrid.SetActivateOnSingleClick(true)
-    appsGrid.SetValign(.Start)
-
+/// new CarHome(app, monitor).
+fn NewCarHome(app sit.Application, monitor sit.Monitor) CarHome {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetMonitor(window, monitor)
+    sit.LayerSetNamespace(window, "singularity-car-home")
+    sit.LayerSetLayer(window, .Bottom)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .OnDemand)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("car-home")
     const pages = sit.NewStack()
-    pages.SetTransitionType(.Crossfade)
-    pages.AddCssClass("car-pages")
-    pages.SetVexpand(true)
-    discard pages.AddNamed(dash, "home")
-    discard pages.AddNamed(media.Root, "media")
-    carBindMedia(owner, $compact, $media)
-    discard pages.AddNamed(carDialer(owner), "phone")
-    const scroll = sit.NewScrolledWindow()
-    scroll.SetPolicy(.Never, .Automatic)
-    scroll.SetVexpand(true)
-    scroll.SetChild(appsGrid)
-    discard pages.AddNamed(scroll, "apps")
-    pages.SetVisibleChildName("home")
-
-    const callOverlay = sit.NewBox(.Vertical, 12)
-    callOverlay.AddCssClass("car-call")
-    callOverlay.SetVisible(false)
-    const callWho = sit.NewLabel("")
-    callWho.AddCssClass("car-call-who")
-    const callState = sit.NewLabel("")
-    callState.AddCssClass("car-call-state")
-    callOverlay.Append(callWho)
-    callOverlay.Append(callState)
-    carCallButtons(owner, callOverlay)
-
-    const colBox = sit.NewBox(.Vertical, 0)
-    colBox.Append(banner)
-    colBox.Append(pages)
-
+    const clock = sit.NewLabel("")
+    clock.AddCssClass("car-clock")
+    const banner = NewCarGuidanceBanner()
+    const callScreen = NewCarCallScreen()
+    const apps = sit.NewFlowBox()
+    const home = CarHome { Window = window pages = pages clock = clock banner = banner call = callScreen apps = apps monitor = monitor }
+    const key = home.key()
+    const cover = carCoverFor(monitor.GetGeometry().Height)
+    carHomes.Edit(fn(&table col.Map<carHomeState>) void capture(key, cover) {
+        table.Set(key, carHomeState {
+            railButtons = col.NewMap<sit.ToggleButton>() clockSig = 0 cover = cover sizeClass = ""
+            geometry = .None mediaCard = .None mediaPage = .None
+        })
+    })
+    const root = sit.NewBox(.Horizontal, 0)
+    root.Append(home.buildRail())
     const content = sit.NewOverlay()
     content.SetHexpand(true)
     content.SetVexpand(true)
-    content.SetChild(colBox)
-    content.AddOverlay(callOverlay)
-
-    const root = sit.NewBox(.Horizontal, 0)
-    root.Append(rail)
+    const column = sit.NewBox(.Vertical, 0)
+    pages.SetTransitionType(.Crossfade)
+    pages.AddCssClass("car-pages")
+    discard pages.AddNamed(home.buildDashboard(), "home")
+    const mediaPage = NewGlanceMedia(true, cover * 2, "car-media-page")
+    home.change(fn(&state carHomeState) void capture(mediaPage) { state.mediaPage = .Some(mediaPage.share()) })
+    discard pages.AddNamed(mediaPage.Root, "media")
+    discard pages.AddNamed(home.buildPhone(), "phone")
+    discard pages.AddNamed(home.buildApps(), "apps")
+    column.Append(banner.Root)
+    pages.SetVexpand(true)
+    column.Append(pages)
+    content.SetChild(column)
+    discard callScreen.Root.OnNotify("visible", fn() void capture(banner, callScreen, pages) {
+        const visible = pages.GetVisibleChildName()
+        banner.SetWanted(!callScreen.Root.GetVisible() && visible != "home")
+    })
+    content.AddOverlay(callScreen.Root)
     root.Append(content)
-    win.SetChild(root)
-
-    sinty.SetObjectPointer(owner, "pages", pages.Pointer())
-    sinty.SetObjectPointer(owner, "guidance", banner.Pointer())
-    sinty.SetObjectPointer(owner, "turn", bannerIcon.Pointer())
-    sinty.SetObjectPointer(owner, "distance", bannerDist.Pointer())
-    sinty.SetObjectPointer(owner, "instruction", bannerInst.Pointer())
-    sinty.SetObjectPointer(owner, "route", route.Pointer())
-    sinty.SetObjectPointer(owner, "idle", navIdle.Pointer())
-    sinty.SetObjectPointer(owner, "call", callOverlay.Pointer())
-    sinty.SetObjectPointer(owner, "caller", callWho.Pointer())
-    sinty.SetObjectPointer(owner, "phase", callState.Pointer())
-    carBindDashboard(owner)
-    CarHome {
-        Window = sit.WindowFrom(win.Pointer(), false)
-        Pages = pages
-        ClockLabel = clockLbl
-        GuidanceBanner = banner
-        BannerIcon = bannerIcon
-        BannerDistance = bannerDist
-        BannerInstruction = bannerInst
-        NavRouteBox = navRoute
-        NavIdleBox = navIdle
-        NavDestLabel = navDest
-        NavInstLabel = navInst
-        MessagesBox = msgBox
-        CallOverlay = callOverlay
-        CallWhoLabel = callWho
-        CallStateLabel = callState
-        AppsGrid = appsGrid
-        SizeClass = sizeCls
-        ActivePage = "home"
-        CallLive = false
-    }
+    window.SetChild(root)
+    const forPages = home.share()
+    discard pages.OnNotify("visible-child-name", fn() void capture(forPages) {
+        const visible = forPages.pages.GetVisibleChildName()
+        forPages.banner.SetWanted(!forPages.call.Root.GetVisible() && visible != "home")
+        forPages.syncRail()
+    })
+    home.ShowPage("home")
+    const sizeClass = carSizeClass(monitor.GetGeometry().Height)
+    home.change(fn(&state carHomeState) void capture(sizeClass) { state.sizeClass = text.Copy(sizeClass) })
+    window.AddCssClass(sizeClass)
+    const forFit = home.share()
+    const geometry = monitor.OnNotify("geometry", fn() void capture(forFit, monitor) { forFit.fit(monitor) })
+    home.change(fn(&state carHomeState) void capture(geometry) { state.geometry = .Some(geometry) })
+    const forDispose = home.share()
+    discard window.OnDestroy(fn() void capture(forDispose) { forDispose.dispose() })
+    home
 }

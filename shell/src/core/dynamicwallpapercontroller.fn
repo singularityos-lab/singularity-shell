@@ -1,0 +1,528 @@
+package shell
+
+import std.fs
+import reals
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.text
+
+/// DynamicWallpaperController.PICTURE_KEY.
+fn DynamicWallpaperControllerPictureKey() String { "background-picture-uri" }
+/// DynamicWallpaperController.DYNAMIC_KEY.
+fn DynamicWallpaperControllerDynamicKey() String { "background-dynamic-uri" }
+/// DynamicWallpaperController.COORDINATES_KEY.
+fn DynamicWallpaperControllerCoordinatesKey() String { "dynamic-wallpaper-coordinates" }
+/// DynamicWallpaperController.BLEND_STEPS.
+fn DynamicWallpaperControllerBlendSteps() i32 { 12 }
+
+fn dynamicControllerTickSeconds() u32 { 60 }
+
+struct dynamicControllerState {
+    started bool
+    available bool
+    settings Option<gio.Settings>
+    current Option<DynamicWallpaper>
+    lastWritten String
+    loadedUri String
+    renderSerial i32
+    pendingTarget String
+    tickSource u32
+    locationSource String
+    stateChanged sinty.Handlers
+}
+
+@threadlocal
+var dynamicController dynamicControllerState = dynamicControllerState {
+    started = false available = false settings = .None current = .None lastWritten = "" loadedUri = "" renderSerial = 0
+    pendingTarget = "" tickSource = 0 locationSource = "" stateChanged = sinty.NewHandlers()
+}
+
+/// A latitude and longitude pair, the out parameters of parse_coordinates and resolve_location.
+struct DynamicWallpaperLocation {
+    Latitude f64
+    Longitude f64
+}
+
+/// DynamicWallpaperController.
+struct DynamicWallpaperController {
+    marker u8
+
+    /// DynamicWallpaperController.available.
+    fn Available(self) bool {
+        dynamicController.Edit(fn(&state dynamicControllerState) bool { state.available })
+    }
+
+    /// DynamicWallpaperController.location_source.
+    fn LocationSource(self) String {
+        dynamicController.Edit(fn(&state dynamicControllerState) String { text.Copy(state.locationSource) })
+    }
+
+    /// DynamicWallpaperController.wallpaper.
+    fn Wallpaper(self) Option<DynamicWallpaper> {
+        dynamicController.Edit(fn(&state dynamicControllerState) Option<DynamicWallpaper> {
+            match state.current {
+                Some(found): .Some(found.Clone())
+                None: .None
+            }
+        })
+    }
+
+    fn settingsValue(self) Option<gio.Settings> {
+        dynamicController.Edit(fn(&state dynamicControllerState) Option<gio.Settings> { state.settings })
+    }
+
+    /// Signal state_changed.
+    fn OnStateChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        dynamicController.Edit(fn(&state dynamicControllerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.stateChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectStateChanged(self, id i32) void {
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(id) { state.stateChanged.Remove(id) })
+    }
+
+    fn emitStateChanged(self) void {
+        const batch = dynamicController.Edit(fn(&state dynamicControllerState) sinty.HandlerBatch { state.stateChanged.Take() })
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.stateChanged.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    fn start(self) void {
+        const desktop = "dev.sinty.desktop"
+        if !gio.SchemaHasKey(desktop, DynamicWallpaperControllerDynamicKey()) return
+        const settings = gio.NewSettings(desktop)
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(settings) {
+            state.available = true
+            state.settings = .Some(settings)
+        })
+        discard settings.OnChanged(DynamicWallpaperControllerPictureKey(), fn(key String) void {
+            discard key
+            dynamicControllerDefer(fn() void { DynamicWallpaperControllerDefault().onPictureChanged() })
+        })
+        discard settings.OnChanged(DynamicWallpaperControllerDynamicKey(), fn(key String) void {
+            discard key
+            dynamicControllerDefer(fn() void { DynamicWallpaperControllerDefault().loadActive() })
+        })
+        if gio.SchemaHasKey(desktop, DynamicWallpaperControllerCoordinatesKey()) {
+            discard settings.OnChanged(DynamicWallpaperControllerCoordinatesKey(), fn(key String) void {
+                discard key
+                DynamicWallpaperControllerDefault().Refresh()
+            })
+        }
+        discard sinty.ConnectThemeModeChanged(fn() void { DynamicWallpaperControllerDefault().Refresh() })
+        self.loadActive()
+        self.onPictureChanged()
+        var tick = dynamicControllerTickSeconds()
+        match gio.GetenvValue("SINGULARITY_DYNAMIC_WALLPAPER_TICK") {
+            Some(envTick): {
+                const parsed = gio.AsciiStrtoll(envTick, 10).Value
+                if parsed > 0 {
+                    const narrowed = u32.From(parsed) else { dynamicControllerTickSeconds() }
+                    tick = narrowed
+                }
+            }
+            None: {}
+        }
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), tick, fn() bool {
+            DynamicWallpaperControllerDefault().Refresh()
+            true
+        })
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(source) { state.tickSource = source })
+    }
+
+    /// DynamicWallpaperController.is_dynamic_uri.
+    fn IsDynamicUri(self, uri String) bool {
+        if uri == "" return false
+        const path = dynamicControllerUriPath(uri) else { return false }
+        DynamicWallpaperIsDynamicPath(path)
+    }
+
+    /// DynamicWallpaperController.selected_uri.
+    fn SelectedUri(self) String {
+        const settings = self.settingsValue() else { return "" }
+        const dyn = settings.GetString(DynamicWallpaperControllerDynamicKey())
+        if dyn != "" return dyn
+        settings.GetString(DynamicWallpaperControllerPictureKey())
+    }
+
+    fn isOurOutput(self, uri String) bool {
+        const lastWritten = dynamicController.Edit(fn(&state dynamicControllerState) String { text.Copy(state.lastWritten) })
+        if uri == lastWritten return true
+        const path = dynamicControllerUriPath(uri) else { return false }
+        if text.StartsWith(path, DynamicWallpaperControllerCacheDir() + "/") return true
+        match self.Wallpaper() {
+            Some(current): {
+                if col.HasText(current.Images(), path) return true
+            }
+            None: {}
+        }
+        false
+    }
+
+    fn onPictureChanged(self) void {
+        const settings = self.settingsValue() else { return }
+        const uri = settings.GetString(DynamicWallpaperControllerPictureKey())
+        const lastWritten = dynamicController.Edit(fn(&state dynamicControllerState) String { text.Copy(state.lastWritten) })
+        if uri == lastWritten return
+        if self.IsDynamicUri(uri) {
+            if settings.GetString(DynamicWallpaperControllerDynamicKey()) != uri {
+                discard settings.SetString(DynamicWallpaperControllerDynamicKey(), uri)
+            } else {
+                self.loadActive()
+            }
+            return
+        }
+        if settings.GetString(DynamicWallpaperControllerDynamicKey()) != "" && !self.isOurOutput(uri) {
+            discard settings.SetString(DynamicWallpaperControllerDynamicKey(), "")
+        }
+    }
+
+    fn loadActive(self) void {
+        const settings = self.settingsValue() else { return }
+        const uri = settings.GetString(DynamicWallpaperControllerDynamicKey())
+        if uri == "" {
+            dynamicController.Edit(fn(&state dynamicControllerState) void {
+                state.current = .None
+                state.loadedUri = ""
+                state.renderSerial += 1
+            })
+            self.emitStateChanged()
+            return
+        }
+        const needsLoad = dynamicController.Edit(fn(&state dynamicControllerState) bool capture(uri) {
+            !text.Equal(uri, state.loadedUri) || state.current.IsNone()
+        })
+        if needsLoad {
+            const path = dynamicControllerUriPath(uri) else { "" }
+            match DynamicWallpaperLoad(path) {
+                Ok(loaded): {
+                    sit.Message("", gio.StrdupPrintf("Dynamic wallpaper: %s (%s)", [gio.PrintfS(loaded.DisplayName()), gio.PrintfS(loaded.Kind.ToToken())]))
+                    var held Option<DynamicWallpaper> = .Some(loaded)
+                    dynamicController.Edit(fn(&state dynamicControllerState) void capture(uri, &held) {
+                        state.current = replace held with .None
+                        state.loadedUri = text.Copy(uri)
+                    })
+                }
+                Err(problem): {
+                    sit.Warning("", gio.StrdupPrintf("Dynamic wallpaper %s could not be loaded: %s", [gio.PrintfS(uri), gio.PrintfS(problem)]))
+                    dynamicController.Edit(fn(&state dynamicControllerState) void {
+                        state.current = .None
+                        state.loadedUri = ""
+                    })
+                    self.emitStateChanged()
+                    return
+                }
+            }
+        }
+        self.Refresh()
+        self.emitStateChanged()
+    }
+
+    /// DynamicWallpaperController.now.
+    fn Now(self) Option<gio.DateTime> {
+        match gio.GetenvValue("SINGULARITY_DYNAMIC_WALLPAPER_CLOCK") {
+            Some(clockFile): {
+                match fs.ReadTextSync(clockFile, 1048576) {
+                    Ok(content): {
+                        match gio.NewDateTimeFromIso8601(gio.StrStrip(content), .Some(gio.NewTimeZoneLocal())) {
+                            Some(parsed): {
+                                match parsed.ToLocal() {
+                                    Some(local): { return .Some(local) }
+                                    None: {}
+                                }
+                            }
+                            None: {}
+                        }
+                    }
+                    Err(problem): { discard problem }
+                }
+            }
+            None: {}
+        }
+        gio.NewDateTimeNowLocal()
+    }
+
+    /// DynamicWallpaperController.resolve_location.
+    fn ResolveLocation(self) DynamicWallpaperLocation {
+        match self.settingsValue() {
+            Some(settings): {
+                if gio.SchemaHasKey(settings.GetSchemaId(), DynamicWallpaperControllerCoordinatesKey()) {
+                    match DynamicWallpaperControllerParseCoordinates(settings.GetString(DynamicWallpaperControllerCoordinatesKey())) {
+                        Some(found): {
+                            self.setLocationSource("manual")
+                            return found
+                        }
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+        const tz = system.LocalTimezoneId()
+        if tz != "" {
+            match system.TimezoneCoordinates(tz, "") {
+                Some(coordinates): {
+                    self.setLocationSource("timezone")
+                    return DynamicWallpaperLocation { Latitude = coordinates.Latitude Longitude = coordinates.Longitude }
+                }
+                None: {}
+            }
+        }
+        var offsetHours = 0.0
+        match gio.NewDateTimeNowLocal() {
+            Some(local): { offsetHours = f64.From(local.GetUtcOffset()) / 3600000000.0 }
+            None: {}
+        }
+        self.setLocationSource("approximate")
+        DynamicWallpaperLocation { Latitude = 40.0 Longitude = numeric.Clamp(offsetHours * 15.0, -180.0, 180.0) }
+    }
+
+    fn setLocationSource(self, source String) void {
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(source) { state.locationSource = text.Copy(source) })
+    }
+
+    /// DynamicWallpaperController.current_state.
+    fn CurrentState(self) Option<DynamicWallpaperState> {
+        const current = self.Wallpaper() else { return .None }
+        const location = self.ResolveLocation()
+        const dark = sinty.ThemeShellDark()
+        const now = self.Now() else { return .None }
+        .Some(current.Evaluate(now, dark, true, location.Latitude, location.Longitude))
+    }
+
+    /// DynamicWallpaperController.refresh.
+    fn Refresh(self) void {
+        const current = self.Wallpaper() else { return }
+        if self.settingsValue().IsNone() return
+        const raw = self.CurrentState() else { return }
+        var blended = raw.Quantized(DynamicWallpaperControllerBlendSteps())
+        if blended.From == "" {
+            const img = current.PreviewImage(sinty.ThemeShellDark())
+            blended = NewDynamicWallpaperState(img, img, 0.0, -1)
+        }
+        if !blended.IsBlend() {
+            dynamicController.Edit(fn(&state dynamicControllerState) void {
+                state.renderSerial += 1
+                state.pendingTarget = ""
+            })
+            self.writeUri(gio.LocalFileUri(blended.SingleImage()))
+            return
+        }
+        const digest = gio.ComputeChecksumForString(.Sha1, blended.Key())
+        const short = text.Slice(digest, 0, 16) else { text.Copy(digest) }
+        const target = gio.BuildFilename(DynamicWallpaperControllerCacheDir(), "blend-" + short + ".png")
+        if gio.FileTest(target, gio.FileTestExists()) {
+            dynamicController.Edit(fn(&state dynamicControllerState) void {
+                state.renderSerial += 1
+                state.pendingTarget = ""
+            })
+            self.writeUri(gio.LocalFileUri(target))
+            return
+        }
+        const already = dynamicController.Edit(fn(&state dynamicControllerState) bool capture(target) { text.Equal(target, state.pendingTarget) })
+        if already return
+        const serial = dynamicController.Edit(fn(&state dynamicControllerState) i32 capture(target) {
+            state.pendingTarget = text.Copy(target)
+            state.renderSerial += 1
+            state.renderSerial
+        })
+        const size = dynamicControllerTargetSize()
+        const from = text.Copy(blended.From)
+        const to = text.Copy(blended.To)
+        const progress = blended.Progress
+        const workTarget = text.Copy(target)
+        const doneTarget = text.Copy(target)
+        const doneFrom = text.Copy(from)
+        const doneTo = text.Copy(to)
+        discard sinty.RunWithResult<bool>(fn() bool capture($from, $to, progress, size, $workTarget) {
+            DynamicWallpaperControllerRenderBlend(from, to, progress, size[0], size[1], workTarget)
+        }, fn(ok bool) void capture($doneTarget, $doneFrom, $doneTo, progress, serial) {
+            const stale = dynamicController.Edit(fn(&state dynamicControllerState) bool capture(doneTarget, serial) {
+                if text.Equal(state.pendingTarget, doneTarget) { state.pendingTarget = "" }
+                serial != state.renderSerial
+            })
+            if stale return
+            const controller = DynamicWallpaperControllerDefault()
+            if ok {
+                controller.writeUri(gio.LocalFileUri(doneTarget))
+                return
+            }
+            const fallback = if progress >= 0.5 { text.Copy(doneTo) } else { text.Copy(doneFrom) }
+            controller.writeUri(gio.LocalFileUri(fallback))
+        })
+    }
+
+    fn writeUri(self, uri String) void {
+        const settings = self.settingsValue() else { return }
+        dynamicController.Edit(fn(&state dynamicControllerState) void capture(uri) { state.lastWritten = text.Copy(uri) })
+        if settings.GetString(DynamicWallpaperControllerPictureKey()) == uri return
+        discard settings.SetString(DynamicWallpaperControllerPictureKey(), uri)
+        dynamicControllerPruneCache(uri)
+    }
+}
+
+/// DynamicWallpaperController.get_default.
+fn DynamicWallpaperControllerDefault() DynamicWallpaperController {
+    const controller = DynamicWallpaperController { marker = 0 }
+    const first = dynamicController.Edit(fn(&state dynamicControllerState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if first { controller.start() }
+    controller
+}
+
+fn dynamicControllerDefer($step fn() void) void {
+    var pending Option<fn() void> = .Some($step)
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(&pending) {
+        const run = replace pending with .None else { return false }
+        run()
+        false
+    })
+}
+
+fn dynamicControllerUriPath(uri String) Option<String> {
+    const found = gio.FilenameFromUri(uri) else { return .None }
+    .Some(text.Copy(found.Filename))
+}
+
+/// DynamicWallpaperController.cache_dir.
+fn DynamicWallpaperControllerCacheDir() String {
+    gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity", "dynamic-wallpaper")
+}
+
+/// DynamicWallpaperController.parse_coordinates.
+fn DynamicWallpaperControllerParseCoordinates(value String) Option<DynamicWallpaperLocation> {
+    const parts = gio.StrSplit(gio.StrStrip(value), ",")
+    if parts.Len() != 2 return .None
+    const lat = dynamicControllerParseDouble(gio.StrStrip(col.TextAt(parts, 0))) else { return .None }
+    const lon = dynamicControllerParseDouble(gio.StrStrip(col.TextAt(parts, 1))) else { return .None }
+    if lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 return .None
+    .Some(DynamicWallpaperLocation { Latitude = lat Longitude = lon })
+}
+
+fn dynamicControllerParseDouble(value String) Option<f64> {
+    if value == "" return .None
+    const parsed = gio.AsciiStrtod(value)
+    if parsed.Errno != 0 || parsed.End != text.ByteLen(value) return .None
+    .Some(parsed.Value)
+}
+
+fn dynamicControllerPruneCache(keepUri String) void {
+    const keep = dynamicControllerUriPath(keepUri) else { "" }
+    const dir = DynamicWallpaperControllerCacheDir()
+    const opened = fs.OpenDir(dir) else { return }
+    var reader = opened
+    var victims = col.NewVec<String>()
+    while true {
+        const next = reader.Next() else { break }
+        const entry = next else { break }
+        const name = entry
+        if !text.StartsWith(name, "blend-") || !text.EndsWith(name, ".png") continue
+        const full = gio.BuildFilename(dir, name)
+        if full != keep { victims.Push(full) }
+    }
+    discard reader.Close()
+    if victims.Len() > 2 {
+        victims.Each(fn(index i32, victim String) void {
+            discard index
+            discard gio.Unlink(victim)
+        })
+    }
+}
+
+fn dynamicControllerTargetSize() [2]i32 {
+    var w = 0
+    var h = 0
+    match sit.DisplayGetDefault() {
+        Some(display): {
+            const monitors = display.GetMonitors()
+            var i = 0
+            while i < monitors.Len() {
+                const monitor = monitors.At(i)
+                const geometry = monitor.GetGeometry()
+                const scale = monitor.GetScaleFactor()
+                if geometry.Width * scale > w { w = geometry.Width * scale }
+                if geometry.Height * scale > h { h = geometry.Height * scale }
+                i += 1
+            }
+        }
+        None: {}
+    }
+    if w <= 0 || h <= 0 {
+        w = 1920
+        h = 1080
+    }
+    [w, h]
+}
+
+/// DynamicWallpaperController.render_blend.
+fn DynamicWallpaperControllerRenderBlend(from String, to String, progress f64, w i32, h i32, target String) bool {
+    discard gio.MkdirWithParents(gio.PathDirname(target), 448)
+    const a = dynamicControllerSource(from, w, h) else problem {
+        sit.Warning("", "Dynamic wallpaper blend failed: " + problem)
+        return false
+    }
+    const b = dynamicControllerSource(to, w, h) else problem {
+        sit.Warning("", "Dynamic wallpaper blend failed: " + problem)
+        return false
+    }
+    const output = sit.NewImageSurface(w, h)
+    if output.Status() != 0 {
+        sit.Warning("", "Dynamic wallpaper blend failed: cannot allocate surface")
+        return false
+    }
+    const canvas = sit.NewCanvas(output)
+    dynamicControllerPaintCover(canvas, a, w, h, 1.0)
+    const alpha = numeric.Round(numeric.Clamp(progress, 0.0, 1.0) * 255.0) / 255.0
+    dynamicControllerPaintCover(canvas, b, w, h, alpha)
+    const tmp = target + ".part"
+    if !output.WritePng(tmp) {
+        sit.Warning("", "Dynamic wallpaper blend failed: cannot write " + tmp)
+        return false
+    }
+    if gio.Rename(tmp, target) != 0 {
+        sit.Warning("", "Dynamic wallpaper blend failed: cannot rename " + tmp)
+        return false
+    }
+    true
+}
+
+fn dynamicControllerSource(path String, w i32, h i32) Result<own sit.ImageSurface, String> {
+    const texture = sinty.LoadScaledTexture(path, w, h, true) else problem { return .Err(text.Copy(problem.Message)) }
+    const pixels = texture.Download(.B8G8R8A8_PREMULTIPLIED) else { return .Err("cannot read " + path) }
+    const surface = sit.NewImageSurface(texture.GetWidth(), texture.GetHeight())
+    surface.SetPixels(pixels.Data, pixels.Stride)
+    .Ok(surface)
+}
+
+fn dynamicControllerPaintCover(canvas sit.Canvas, source sit.ImageSurface, w i32, h i32, alpha f64) void {
+    const sw = source.Width()
+    const sh = source.Height()
+    if sw <= 0 || sh <= 0 return
+    const scale = reals.Larger(f64.From(w) / f64.From(sw), f64.From(h) / f64.From(sh))
+    const scaledW = sinty.RoundToInt(reals.Larger(f64.From(w), reals.Ceil(f64.From(sw) * scale)))
+    const scaledH = sinty.RoundToInt(reals.Larger(f64.From(h), reals.Ceil(f64.From(sh) * scale)))
+    canvas.Save()
+    canvas.Translate(-f64.From((scaledW - w) / 2), -f64.From((scaledH - h) / 2))
+    canvas.Scale(f64.From(scaledW) / f64.From(sw), f64.From(scaledH) / f64.From(sh))
+    canvas.SetSourceSurface(source, 0.0, 0.0)
+    canvas.SetFilter(.Bilinear)
+    canvas.PaintWithAlpha(alpha)
+    canvas.Restore()
+}

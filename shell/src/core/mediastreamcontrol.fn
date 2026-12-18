@@ -6,174 +6,113 @@ import sit.gio as gio
 import std.text
 import texts
 
-// Bridges AudioManager stream mute/lookup to MediaPlayerCard.
-struct ShellMediaStreamControl {
-    // Underlying PulseAudio/PipeWire audio manager.
-    Audio services.AudioManager
-
-    // Registers a handler called whenever app streams change.
-    fn OnStreamsChanged(self, $handler fn() void) void {
-        self.Audio.OnMixerChanged($handler)
-    }
-
-    // Looks up active audio streams matching pid or hint strings.
-    fn FindStreams(self, pid i32, hints texts.List) services.StreamsFound {
-        self.Audio.FindStreams(pid, hints)
-    }
-
-    // Mutes or unmutes all audio streams matching pid or hint strings.
-    fn SetStreamsMuted(self, pid i32, hints texts.List, muted bool) void {
-        self.Audio.SetStreamsMuted(pid, hints, muted)
-    }
+/// new ShellMediaStreamControl(audio), set as MediaPlayerCard.stream_control.
+fn NewShellMediaStreamControl(audio services.AudioManager) void {
+    const owner = audio
+    sinty.SetMediaStreamControl(fn(pid i32, hints texts.List) sinty.MediaStreams capture(owner) {
+        const found = owner.FindStreams(pid, hints)
+        sinty.MediaStreams { Found = found.Found Muted = found.Muted }
+    }, fn(pid i32, hints texts.List, muted bool) void capture(owner) {
+        owner.SetStreamsMuted(pid, hints, muted)
+    })
+    audio.OnMixerChanged(fn() void { sinty.MediaStreamsChanged() })
 }
 
-// Constructs a ShellMediaStreamControl bound to the given AudioManager.
-fn NewShellMediaStreamControl(
-    audio services.AudioManager
-) ShellMediaStreamControl {
-    ShellMediaStreamControl { Audio = audio }
-}
-
-// Pauses competing players while exclusive playback is enabled.
+/// MediaPlaybackGuard.
 struct MediaPlaybackGuard {
-    bus Option<sinty.Bus>
-    subscription u32
-
-    // Removes the MPRIS property subscription.
-    fn Stop(self) void {
-        if self.subscription == 0 return
-        match self.bus {
-            Some(bus): bus.Unsubscribe(self.subscription)
-            None: {}
-        }
-    }
+    settings gio.Settings
 }
 
-// Watches MPRIS players for changes to playback state.
+/// new MediaPlaybackGuard().
 fn NewMediaPlaybackGuard() MediaPlaybackGuard {
-    const bus = match sinty.SessionBus() {
-        Some(found): found
-        None: { return MediaPlaybackGuard { bus = .None subscription = 0 } }
-    }
-    const settings = match sinty.SafeSettings("dev.sinty.desktop") {
-        Some(found): found
-        None: { return MediaPlaybackGuard { bus = .None subscription = 0 } }
-    }
-    if !gio.SettingsHasKey(settings, "media-exclusive-playback") {
-        return MediaPlaybackGuard { bus = .None subscription = 0 }
-    }
-    const subscription = bus.Subscribe(
-        "",
-        "org.freedesktop.DBus.Properties",
-        "PropertiesChanged",
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player",
-        fn(sender String, parameters sinty.Variant) void capture(
-            bus, $settings
-        ) {
-            if !parameters.Is("(sa{sv}as)") return
-            if !settings.GetBoolean("media-exclusive-playback") return
-            const status = parameters.At(1).LookupText("PlaybackStatus", "")
-            if status == "Playing" { guardPauseOthers(bus, sender) }
-        }
-    )
-    MediaPlaybackGuard { bus = .Some(bus) subscription = subscription }
+    const guard = MediaPlaybackGuard { settings = gio.NewSettings("dev.sinty.desktop") }
+    guard.start()
+    guard
 }
 
-fn guardPauseOthers(bus sinty.Bus, playingOwner String) void {
-    const ownerCopy = text.Copy(playingOwner)
-    bus.Call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "ListNames",
-        sinty.VariantTuple0(),
-        1000,
-        fn(reply Option<sinty.Variant>, problem String) void capture(
-            bus,
-            $ownerCopy
-        ) {
-            discard problem
-            const found = match reply {
-                Some(v): v.Copy()
-                None: { return }
-            }
-            const names = found.At(0).Strings()
-            var i = 0
-            while i < names.Len() {
-                const name = names.At(i)
-                i += 1
-                if !text.StartsWith(name, "org.mpris.MediaPlayer2.") continue
-                guardCheckAndPause(bus, name, ownerCopy)
-            }
-        }
-    )
-}
-
-fn guardCheckAndPause(
-    bus sinty.Bus,
-    name String,
-    playingOwner String
-) void {
-    const playerName = text.Copy(name)
-    const activeOwner = text.Copy(playingOwner)
-    bus.Call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "GetNameOwner",
-        sinty.VariantTuple1(sinty.VariantText(name)),
-        500,
-        fn(reply Option<sinty.Variant>, problem String) void capture(
-            bus,
-            $playerName,
-            $activeOwner
-        ) {
-            discard problem
-            const found = match reply {
-                Some(v): v.Copy()
-                None: { return }
-            }
-            if found.At(0).Text() == activeOwner return
-            guardPauseIfPlaying(bus, playerName)
-        }
-    )
-}
-
-fn guardPauseIfPlaying(bus sinty.Bus, playerName String) void {
-    const target = text.Copy(playerName)
-    bus.Call(
-        playerName,
-        "/org/mpris/MediaPlayer2",
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        sinty.VariantTuple2(
-            sinty.VariantText("org.mpris.MediaPlayer2.Player"),
-            sinty.VariantText("PlaybackStatus")
-        ),
-        500,
-        fn(reply Option<sinty.Variant>, problem String) void capture(
-            bus,
-            $target
-        ) {
-            discard problem
-            const found = match reply {
-                Some(v): v.Copy()
-                None: { return }
-            }
-            if found.At(0).Unboxed().Text() != "Playing" return
-            bus.Call(
-                target,
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-                "Pause",
-                sinty.VariantTuple0(),
-                1000,
-                fn(r Option<sinty.Variant>, e String) void {
-                    discard r
-                    discard e
+methods MediaPlaybackGuard {
+    fn start(self) void {
+        const bus = sinty.SessionBus() else { return }
+        const settings = self.settings
+        discard bus.Subscribe("", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+            fn(sender String, parameters sinty.Variant) void capture(bus, settings) {
+                const status = parameters.At(1).Lookup("PlaybackStatus") else { return }
+                if !status.Is("s") return
+                if status.Text() == "Playing" && settings.GetBoolean("media-exclusive-playback") {
+                    mediaGuardPauseOthers(bus, sender)
                 }
-            )
-        }
-    )
+            })
+    }
+}
+
+fn mediaGuardPauseOthers(bus sinty.Bus, playingOwner String) void {
+    const owner = text.Copy(playingOwner)
+    bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames",
+        sinty.VariantTuple0(), 0, 1000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, owner) {
+            discard problem
+            const names = reply else { return }
+            if !names.Is("(as)") return
+            mediaGuardPauseNext(bus, names.At(0).Strings(), 0, owner)
+        })
+}
+
+fn mediaGuardPauseNext(bus sinty.Bus, names texts.List, index i32, playingOwner String) void {
+    var at = index
+    while at < names.Len() && !text.StartsWith(names.At(at), "org.mpris.MediaPlayer2.") { at += 1 }
+    if at >= names.Len() return
+    const name = text.Copy(names.At(at))
+    const rest = mediaGuardCopyList(names)
+    const next = at + 1
+    const owner = text.Copy(playingOwner)
+    bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+        sinty.VariantTuple1(sinty.VariantText(name)), 0, 500,
+        fn(reply Option<sinty.Variant>, problem String) void capture(bus, name, rest, next, owner) {
+            discard problem
+            const found = reply else {
+                mediaGuardPauseNext(bus, rest, next, owner)
+                return
+            }
+            if !found.Is("(s)") || found.At(0).Text() == owner {
+                mediaGuardPauseNext(bus, rest, next, owner)
+                return
+            }
+            mediaGuardPauseIfPlaying(bus, name, rest, next, owner)
+        })
+}
+
+fn mediaGuardPauseIfPlaying(bus sinty.Bus, name String, names texts.List, next i32, playingOwner String) void {
+    const player = text.Copy(name)
+    const rest = mediaGuardCopyList(names)
+    const owner = text.Copy(playingOwner)
+    bus.CallWith(player, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText("org.mpris.MediaPlayer2.Player"), sinty.VariantText("PlaybackStatus")), 0, 500,
+        fn(reply Option<sinty.Variant>, problem String) void capture(bus, player, rest, next, owner) {
+            discard problem
+            const found = reply else {
+                mediaGuardPauseNext(bus, rest, next, owner)
+                return
+            }
+            const status = found.At(0).Unboxed()
+            if !found.Is("(v)") || !status.Is("s") || status.Text() != "Playing" {
+                mediaGuardPauseNext(bus, rest, next, owner)
+                return
+            }
+            bus.CallWith(player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Pause",
+                sinty.VariantTuple0(), 0, 1000, fn(done Option<sinty.Variant>, failure String) void capture(bus, rest, next, owner) {
+                    discard done
+                    discard failure
+                    mediaGuardPauseNext(bus, rest, next, owner)
+                })
+        })
+}
+
+fn mediaGuardCopyList(items texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < items.Len() {
+        copied.Append(text.Copy(items.At(index)))
+        index += 1
+    }
+    copied
 }

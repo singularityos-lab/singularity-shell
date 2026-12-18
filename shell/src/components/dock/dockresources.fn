@@ -1,0 +1,428 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs
+import std.text
+import texts
+
+struct dockResourcesState {
+    changed sinty.Handlers
+}
+
+@threadlocal
+var dockResourcesStates col.Vec<dockResourcesState> = col.NewVec<dockResourcesState>()
+
+struct dockThumbJob {
+    path String
+    image sit.Image
+}
+
+/// Singularity.DockResourcesArea: files, folders and web links kept on the dock in dock-resources.
+struct DockResourcesArea {
+    settings gio.Settings
+    slot i32
+
+    fn change(self, apply fn(&dockResourcesState) void) void {
+        const slot = self.slot
+        dockResourcesStates.Edit(slot, fn(&state dockResourcesState) void capture(apply) { apply(&state) })
+    }
+
+    /// DockResourcesArea::changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dockResourcesState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.changed.Add($run)
+        })
+        id
+    }
+
+    /// DockResourcesArea.disconnect_changed.
+    fn DisconnectChanged(self, handlerId i32) void {
+        self.change(fn(&state dockResourcesState) void capture(handlerId) { state.changed.Remove(handlerId) })
+    }
+
+    fn emitChanged(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state dockResourcesState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call()
+        var back Option<sinty.HandlerBatch> = .Some($run)
+        self.change(fn(&state dockResourcesState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.changed.Restore($kept)
+        })
+    }
+
+    fn Uris(self) texts.List { self.settings.GetStrv("dock-resources") }
+
+    fn IsEmpty(self) bool { self.Uris().Len() == 0 }
+
+    fn AddUri(self, uri String) void {
+        var current = self.settings.GetStrv("dock-resources")
+        if current.Contains(uri) return
+        current.Append(text.Copy(uri))
+        discard self.settings.SetStrv("dock-resources", current)
+        self.emitChanged()
+    }
+
+    fn RemoveUri(self, uri String) void {
+        const keep = self.settings.GetStrv("dock-resources").Without(uri)
+        discard self.settings.SetStrv("dock-resources", keep)
+        self.emitChanged()
+    }
+
+    /// Moves uri to index within the resource list.
+    fn MoveUri(self, uri String, index i32) void {
+        const without = self.settings.GetStrv("dock-resources").Without(uri)
+        const target = math.MaxInt(0, math.MinInt(index, without.Len()))
+        var result = texts.NewList()
+        var at = 0
+        while at < without.Len() {
+            if at == target { result.Append(text.Copy(uri)) }
+            result.Append(without.At(at))
+            at += 1
+        }
+        if result.Len() == without.Len() { result.Append(text.Copy(uri)) }
+        discard self.settings.SetStrv("dock-resources", result)
+        self.emitChanged()
+    }
+
+    fn IsWeb(self, uri String) bool { text.StartsWith(uri, "http://") || text.StartsWith(uri, "https://") }
+
+    fn TooltipFor(self, uri String) String {
+        if self.IsWeb(uri) return text.Copy(uri)
+        dockResourceBasename(uri)
+    }
+
+    /// The icon visual of a resource.
+    fn MakeVisual(self, uri String, iconSize i32) sit.WidgetRef {
+        if self.IsWeb(uri) {
+            const image = sit.NewImage()
+            image.SetPixelSize(iconSize)
+            var name = "emblem-web-symbolic"
+            match sit.DisplayGetDefault() {
+                Some(display): {
+                    const theme = sit.IconThemeGetForDisplay(display)
+                    if theme.HasIcon("applications-internet") { name = "applications-internet" }
+                    if theme.HasIcon("web-browser") { name = "web-browser" }
+                }
+                None: {}
+            }
+            image.SetIconName(name)
+            return image.AsWidget()
+        }
+        const path = dockResourcePath(uri)
+        if gio.FileTest(path, gio.FileTestIsDir()) return self.buildFolderVisual(path, iconSize)
+        const image = sit.NewImage()
+        image.SetPixelSize(iconSize)
+        self.setFileVisual(image, path, iconSize)
+        image.AsWidget()
+    }
+
+    fn Activate(self, uri String, anchor sit.Widget) void {
+        if self.IsWeb(uri) {
+            dockResourceLaunchUri(uri)
+            return
+        }
+        const path = dockResourcePath(uri)
+        if gio.FileTest(path, gio.FileTestIsDir()) {
+            self.openFolderPopover(anchor, path)
+            return
+        }
+        dockResourceLaunchUri(uri)
+    }
+
+    fn ShowMenu(self, uri String, anchor sit.Widget, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(anchor)
+        menu.PointAt(sinty.TruncateToInt(x), sinty.TruncateToInt(y))
+        const area = self
+        if !self.IsWeb(uri) {
+            const openUri = text.Copy(uri)
+            menu.AddItem("Open", "document-open-symbolic", fn() void capture($openUri) { dockResourceLaunchUri(openUri) })
+            const revealUri = text.Copy(uri)
+            menu.AddItem("Show in Files", "folder-open-symbolic", fn() void capture($revealUri) { dockResourceRevealInFiles(revealUri) })
+            menu.AddSeparator()
+        }
+        const removeUri = text.Copy(uri)
+        menu.AddItem("Remove from Dock", "edit-delete-symbolic", fn() void capture(area, $removeUri) { area.RemoveUri(removeUri) })
+        menu.Popup()
+    }
+
+    fn setFileVisual(self, image sit.Image, path String, iconSize i32) void {
+        const kind = dockResourceContentType(path)
+        if system.CanPreviewImage(kind) {
+            match sinty.LoadScaledTexture(path, iconSize, iconSize, true) {
+                Ok(texture): {
+                    image.SetFromPaintable(texture)
+                    image.AddCssClass("dock-resource-thumb")
+                    return
+                }
+                Err(error): { discard error }
+            }
+        }
+        image.SetFromGicon(dockResourceGicon(path, kind))
+    }
+
+    fn buildFolderVisual(self, path String, iconSize i32) sit.WidgetRef {
+        const media = dockResourceCollectMedia(path, 3)
+        const total = dockResourceCountEntries(path)
+        if media.Len() >= 2 && media.Len() * 2 >= math.MinInt(total, 6) return self.buildPolaroidFan(media, iconSize)
+        const image = sit.NewImage()
+        image.SetPixelSize(iconSize)
+        image.SetFromGicon(dockResourceGicon(path, "inode/directory"))
+        image.AsWidget()
+    }
+
+    fn buildPolaroidFan(self, mediaPaths col.Vec<String>, iconSize i32) sit.WidgetRef {
+        const overlay = sit.NewOverlay()
+        overlay.SetSizeRequest(iconSize, iconSize)
+        overlay.AddCssClass("dock-polaroid-fan")
+        const shown = math.MinInt(3, mediaPaths.Len())
+        const thumb = sinty.TruncateToInt(f64.From(iconSize) * 0.74)
+        const offx [3]i32 = [-6, 2, 8]
+        const offy [3]i32 = [6, 0, -5]
+        var i = 0
+        while i < shown {
+            const picture = sit.NewPicture()
+            picture.SetContentFit(.Cover)
+            picture.SetCanShrink(true)
+            picture.SetSizeRequest(thumb, thumb)
+            picture.AddCssClass("dock-polaroid")
+            picture.SetOverflow(.Hidden)
+            picture.SetHalign(.Center)
+            picture.SetValign(.Center)
+            const at = usize.From(i) else { 0 }
+            picture.SetMarginStart(math.MaxInt(0, offx[at]))
+            picture.SetMarginEnd(math.MaxInt(0, -offx[at]))
+            picture.SetMarginTop(math.MaxInt(0, offy[at]))
+            picture.SetMarginBottom(math.MaxInt(0, -offy[at]))
+            match sinty.LoadScaledTexture(col.TextAt(mediaPaths, i), thumb, thumb, true) {
+                Ok(texture): picture.SetPaintable(.Some(texture))
+                Err(error): { discard error }
+            }
+            if i == 0 {
+                overlay.SetChild(.Some(picture.AsWidget()))
+            } else {
+                overlay.AddOverlay(picture)
+            }
+            i += 1
+        }
+        overlay.AsWidget()
+    }
+
+    fn openFolderPopover(self, anchor sit.Widget, dir String) void {
+        const popover = sit.NewPopover()
+        popover.SetParent(anchor)
+        popover.AddCssClass("dock-folder-popover")
+        const scroller = sit.NewScrolledWindow()
+        scroller.SetMaxContentHeight(360)
+        scroller.SetMinContentWidth(320)
+        scroller.SetPropagateNaturalHeight(true)
+        scroller.SetPolicy(.Never, .Automatic)
+        const flow = sit.NewFlowBox()
+        flow.SetMaxChildrenPerLine(4)
+        flow.SetMinChildrenPerLine(4)
+        flow.SetSelectionMode(.None)
+        flow.SetHomogeneous(true)
+        flow.SetMarginStart(8)
+        flow.SetMarginEnd(8)
+        flow.SetMarginTop(8)
+        flow.SetMarginBottom(8)
+        var pending = col.NewVec<dockThumbJob>()
+        var readable = false
+        match fs.OpenDir(dir) {
+            Ok(opened): {
+                readable = true
+                var reader = opened
+                var shown = 0
+                while shown < 64 {
+                    const next = reader.Next() else { break }
+                    const name = next else { break }
+                    const child = gio.BuildFilename(dir, name)
+                    if gio.FileIsHidden(child) continue
+                    var kind = ""
+                    var icon Option<gio.Icon> = .None
+                    match gio.FileQueryContentInfo(child) {
+                        Some(info): {
+                            kind = text.Copy(info.Content)
+                            icon = gio.IconCopy(info.Icon)
+                        }
+                        None: {}
+                    }
+                    const image = sit.NewImage()
+                    image.SetPixelSize(56)
+                    match icon {
+                        Some(found): image.SetFromGicon(found)
+                        None: image.SetFromGicon(dockResourceIconForContentType(kind))
+                    }
+                    flow.Append(dockResourcePopoverEntry(child, name, image, popover))
+                    if system.CanPreviewImage(kind) { pending.Push(dockThumbJob { path = text.Copy(child) image = image }) }
+                    shown += 1
+                }
+                discard reader.Close()
+            }
+            Err(error): { discard error }
+        }
+        if !readable { flow.Append(sit.NewLabel(gio.Gettext("Couldn't read folder"))) }
+        scroller.SetChild(.Some(flow.AsWidget()))
+        popover.SetChild(.Some(scroller.AsWidget()))
+        popover.Popup()
+        var index = 0
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($pending, &index) {
+            if index >= pending.Len() return false
+            const at = index
+            index += 1
+            pending.Visit(at, fn(job dockThumbJob) void {
+                    match sinty.LoadScaledTexture(job.path, 56, 56, true) {
+                        Ok(texture): job.image.SetFromPaintable(texture)
+                        Err(error): { discard error }
+                    }
+                })
+            true
+        })
+    }
+}
+
+/// new DockResourcesArea().
+fn NewDockResourcesArea() DockResourcesArea {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const slot = dockResourcesStates.Len()
+    dockResourcesStates.Push(dockResourcesState { changed = sinty.NewHandlers() })
+    const area = DockResourcesArea { settings = settings slot = slot }
+    discard settings.OnChanged("dock-resources", fn(key String) void capture(area) {
+        discard key
+        area.emitChanged()
+    })
+    area
+}
+
+fn dockResourcePopoverEntry(file String, name String, image sit.Image, popover sit.Popover) sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 4)
+    box.AddCssClass("dock-folder-entry")
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetChild(.Some(image.AsWidget()))
+    const target = text.Copy(file)
+    discard button.OnClicked(fn() void capture($target, popover) {
+        if text.ByteLen(target) > 0 && gio.FileTest(target, gio.FileTestIsDir()) {
+            dockResourceOpenInFiles(target)
+        } else {
+            dockResourceLaunchUri(gio.LocalFileUri(target))
+        }
+        popover.Popdown()
+    })
+    box.Append(button)
+    const label = sit.NewLabel(name)
+    label.SetEllipsize(.Middle)
+    label.SetMaxWidthChars(10)
+    label.AddCssClass("caption")
+    box.Append(label)
+    box.AsWidget()
+}
+
+fn dockResourcePath(uri String) String {
+    match gio.FilenameFromUri(uri) {
+        Some(found): { return text.Copy(found.Filename) }
+        None: {}
+    }
+    ""
+}
+
+fn dockResourceBasename(uri String) String {
+    const path = dockResourcePath(uri)
+    if text.ByteLen(path) > 0 return gio.PathBasename(path)
+    text.Copy(uri)
+}
+
+fn dockResourceContentType(path String) String {
+    match gio.FileQueryContentInfo(path) {
+        Some(info): { return text.Copy(info.Content) }
+        None: {}
+    }
+    ""
+}
+
+fn dockResourceGicon(path String, kind String) gio.Icon {
+    match gio.FileQueryContentInfo(path) {
+        Some(info): {
+            match gio.IconCopy(info.Icon) {
+                Some(icon): { return icon }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    dockResourceIconForContentType(kind)
+}
+
+fn dockResourceIconForContentType(kind String) gio.Icon {
+    if text.ByteLen(kind) == 0 return .Themed(gio.NewThemedIcon("text-x-generic"))
+    gio.ContentTypeGetIcon(kind)
+}
+
+fn dockResourceCollectMedia(dirPath String, max i32) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const opened = fs.OpenDir(dirPath) else { return result }
+    var reader = opened
+    while result.Len() < max {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        const child = gio.BuildFilename(dirPath, name)
+        if gio.FileIsHidden(child) continue
+        if system.CanPreviewImage(dockResourceContentType(child)) { result.Push(child) }
+    }
+    discard reader.Close()
+    result
+}
+
+fn dockResourceCountEntries(dirPath String) i32 {
+    var n = 0
+    const opened = fs.OpenDir(dirPath) else { return 0 }
+    var reader = opened
+    while n < 50 {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        if !gio.FileIsHidden(gio.BuildFilename(dirPath, name)) { n += 1 }
+    }
+    discard reader.Close()
+    n
+}
+
+fn dockResourceLaunchUri(uri String) void {
+    if text.StartsWith(uri, "file://") {
+        sinty.OpenFile(dockResourcePath(uri), .None)
+        return
+    }
+    match gio.AppInfoLaunchDefaultForUri(uri, gio.NewAppLaunchContext()) {
+        Ok: {}
+        Err(error): sit.Warning("", "dock resource: launch " + uri + ": " + error.Message)
+    }
+}
+
+fn dockResourceOpenInFiles(dirPath String) void {
+    match gio.SpawnCommandLineAsync(ResolveCompanionBin("singularity-files") + " " + gio.ShellQuote(dirPath)) {
+        Ok: {}
+        Err(error): sit.Warning("", "open_in_files: " + error.Message)
+    }
+}
+
+fn dockResourceRevealInFiles(uri String) void {
+    const path = dockResourcePath(uri)
+    if text.ByteLen(path) == 0 return
+    var target = gio.PathDirname(path)
+    if path == "/" { target = text.Copy(path) }
+    match gio.SpawnCommandLineAsync(ResolveCompanionBin("singularity-files") + " " + gio.ShellQuote(target)) {
+        Ok: {}
+        Err(error): sit.Warning("", "reveal: " + error.Message)
+    }
+}

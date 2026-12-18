@@ -1,360 +1,722 @@
 package shell
 
-import sinty.wayland as compositor
-import linux
+import reals
 import sinty
-import sinty.system as system
+import sinty.collections as col
+import sit
 import sit.gio as gio
-import sit.glib
-import std.bytes
 import std.format
 import std.fs
 import std.text
 import texts
 
-fn desktopScopeOpenedCode() u64 { 106 }
-fn desktopScopeResumeCode() u64 { 107 }
-fn desktopScopeChangedCode() u64 { 108 }
-fn desktopScopePruneCode() u64 { 109 }
+fn appPauseSampleSeconds() u32 { 10 }
+fn appPauseSustainedSamples() i32 { 2 }
+fn appPauseCpuPressure() f64 { 50.0 }
+fn appPauseMemoryPressure() f64 { 15.0 }
+fn appPauseHotMillidegrees() i32 { 90000 }
+fn appPauseBusyCoreShare() f64 { 0.15 }
+fn appPauseBusyMemory() u64 { 300 * 1024 * 1024 }
+fn appPauseCooldownUs() i64 { 10 * 60 * 1000000 }
+fn appPauseMaxSuggested() i32 { 3 }
 
-fn appPausePath() String { "/dev/sinty/Shell/AppPause" }
-fn appPauseInterface() String { "dev.sinty.Shell.AppPause" }
+/// AppPause.Group: one app scope under the session slice.
+struct AppPauseGroup {
+    AppId String
+    Path String
+    Paused bool
+    CpuUsec u64
+    Memory u64
+    Swapped u64
+    CoreShare f64
 
-fn appScopeName(app String) String {
-    var id = text.Copy(app)
-    if text.EndsWith(id, ".desktop") {
-        id = texts.Slice(id, 0, text.ByteLen(id) - 8)
+    fn Clone(self) AppPauseGroup {
+        AppPauseGroup {
+            AppId = text.Copy(self.AppId) Path = text.Copy(self.Path) Paused = self.Paused CpuUsec = self.CpuUsec
+            Memory = self.Memory Swapped = self.Swapped CoreShare = self.CoreShare
+        }
+    }
+}
+
+/// The arguments of AppPause.changed.
+struct AppPauseChange {
+    AppId String
+    Paused bool
+}
+
+struct appPauseState {
+    cgroupRoot String
+    session String
+    slice String
+    available bool
+    lastCpu col.Map<u64>
+    lastSample i64
+    strained i32
+    quietUntil i64
+    suggestion u32
+    suggestedAt i64
+    suggested col.Vec<String>
+    procs ProcessTerminator
+    changed sinty.HandlersOf<AppPauseChange>
+}
+
+struct appPauseHub {
+    next u64
+    defaultId u64
+    instances col.Map<appPauseState>
+}
+
+@threadlocal
+var appPauses appPauseHub = appPauseHub { next = 0 defaultId = 0 instances = col.NewMap<appPauseState>() }
+
+fn appPauseWith<R>(id u64, fallback R, change fn(&appPauseState) R) R {
+    const key = format.U64(id)
+    appPauses.Edit(fn(&hub appPauseHub) R capture(key, fallback, change) {
+        var result = fallback
+        discard hub.instances.Edit(key, fn(&state appPauseState) void capture(change, &result) { result = change(&state) })
+        result
+    })
+}
+
+/// AppPause.get_default.
+fn AppPauseDefault() AppPause {
+    const existing = appPauses.Edit(fn(&hub appPauseHub) u64 { hub.defaultId })
+    if existing != 0 return AppPause { id = existing }
+    const made = NewAppPause("/sys/fs/cgroup", "/proc")
+    appPauses.Edit(fn(&hub appPauseHub) void capture(made) { hub.defaultId = made.id })
+    made
+}
+
+/// new AppPause (cgroup_root, proc_root): available only when the shell runs in its own scope of the user's slice.
+fn NewAppPause(cgroupRoot String, procRoot String) AppPause {
+    const procs = NewProcessTerminator(3000, procRoot, cgroupRoot)
+    const id = appPauses.Edit(fn(&hub appPauseHub) u64 capture(cgroupRoot, procs) {
+        hub.next += 1
+        hub.instances.Set(format.U64(hub.next), appPauseState {
+            cgroupRoot = text.Copy(cgroupRoot) session = "" slice = "" available = false lastCpu = col.NewMap<u64>()
+            lastSample = 0 strained = 0 quietUntil = 0 suggestion = 0 suggestedAt = 0 suggested = col.NewVec<String>()
+            procs = procs changed = sinty.NewHandlersOf<AppPauseChange>()
+        })
+        hub.next
+    })
+    const pause = AppPause { id = id }
+    const ownGroup = procs.CgroupOf(gio.CurrentProcessId()) else { return pause }
+    if ownGroup == "/" return pause
+    const parent = gio.PathDirname(ownGroup)
+    if gio.PathBasename(parent) != "user-" + format.U64(u64.From(gio.CurrentUserId())) + ".slice" return pause
+    const st = gio.Stat(cgroupRoot + parent) else { return pause }
+    if st.Uid != gio.CurrentUserId() return pause
+    if gio.Access(cgroupRoot + parent + "/cgroup.procs", 2) != 0 return pause
+    discard appPauseWith<bool>(id, false, fn(&s appPauseState) bool capture(ownGroup, parent) {
+        s.session = text.Copy(ownGroup)
+        s.slice = text.Copy(parent)
+        s.available = true
+        true
+    })
+    pause
+}
+
+/// AppPause.join: moves the calling process into the scope whose cgroup.procs file is given.
+fn AppPauseJoin(procsFile String) void {
+    discard sinty.WriteKernelFile(procsFile, "0")
+}
+
+/// AppPause.scope_name: the systemd-style scope name for a desktop id.
+fn AppPauseScopeName(desktopId String) String {
+    var appId = text.Copy(desktopId)
+    if text.EndsWith(desktopId, ".desktop") {
+        appId = texts.Slice(desktopId, 0, text.ByteLen(desktopId) - 8)
     }
     var name = ""
-    var index u64 = 0
-    while index < text.ByteLen(id) {
-        const rune = texts.RuneAt(id, index)
-        const code = rune.Code
-        if rune.Width == 0 break
-        const ascii = (code >= 48 && code <= 57) ||
-            (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
-            code == 45 || code == 46 || code == 95
-        if ascii { name += texts.Slice(id, index, index + 1) }
-        else { name += "_" }
-        index += rune.Width
-        if text.ByteLen(name) >= 240 { break }
+    var offset u64 = 0
+    const total = text.ByteLen(appId)
+    while offset < total {
+        const rune = texts.RuneAt(appId, offset)
+        offset += rune.Width
+        const c = rune.Code
+        const plain = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95
+        if plain {
+            name = name + texts.FromCode(c)
+        } else {
+            name = name + "_"
+        }
     }
-    if name == "" { name = "unknown" }
+    if text.ByteLen(name) == 0 { name = "unknown" }
     "app-" + name + ".scope"
 }
 
-fn writeCgroupValue(file String, value String) bool {
-    const fd = linux.OpenToWrite(file) else { return false }
-    const result = linux.WriteAll(fd, bytes.FromText(value))
-    linux.CloseDescriptor(fd)
-    match result {
-        Ok: true
-        Err(problem): {
-            discard problem
-            false
-        }
-    }
-}
-
-fn appScopeValue(path String, key String) u64 {
-    const payload = fs.ReadTextSync(path, 65536) else { return 0 }
-    if key == "" return unsignedOf(texts.Trim(payload))
-    const prefix = key + " "
-    const lines = texts.Lines(payload)
-    var index = 0
-    while index < lines.Len() {
-        const line = lines.At(index)
-        index += 1
-        if text.StartsWith(line, prefix) {
-            return unsignedOf(texts.Trim(shortcutSuffix(line,
-                        text.ByteLen(prefix))))
-        }
-    }
-    0
-}
-
-fn appScopeSession(procs ProcessTerminator) String {
-    const path = match procs.CgroupOf(selfPid()) {
-        Some(found): found
-        None: { return "" }
-    }
-    if !text.StartsWith(path, "/") || path == "/" return ""
-    const parent = glib.PathGetDirname(path)
-    if glib.PathGetBasename(parent) != "user-" + format.U32(linux.UserId()) +
-        ".slice" { return "" }
-    const fd = linux.OpenDirectory(procs.CgroupRoot + parent) else { return "" }
-    const status = linux.DescriptorStatus(fd)
-    linux.CloseDescriptor(fd)
-    match status {
-        Ok(info): {
-            if info.User != linux.UserId() return ""
-        }
-        Err(problem): {
-            discard problem
-            return ""
-        }
-    }
-    const limit = linux.OpenToWrite(procs.CgroupRoot + parent + "/cgroup.procs")
-    else { return "" }
-    linux.CloseDescriptor(limit)
-    path
-}
-
-// Controls suspension of per-application scopes.
+/// AppPause: freezes and thaws app scopes and suggests pausing busy apps under pressure.
 struct AppPause {
-    procs ProcessTerminator
-    session String
-    slice String
-    carrier gio.Cancellable
+    id u64
 
-    // Checks whether application suspension is available.
-    fn Available(self) bool {
-        self.session != ""
+    fn Available(self) bool { appPauseWith<bool>(self.id, false, fn(&s appPauseState) bool { s.available }) }
+    fn SessionPath(self) String { appPauseWith<String>(self.id, "", fn(&s appPauseState) String { text.Copy(s.session) }) }
+    fn cgroupRoot(self) String { appPauseWith<String>(self.id, "/sys/fs/cgroup", fn(&s appPauseState) String { text.Copy(s.cgroupRoot) }) }
+    fn slice(self) String { appPauseWith<String>(self.id, "", fn(&s appPauseState) String { text.Copy(s.slice) }) }
+    fn procs(self) ProcessTerminator { appPauseWith<ProcessTerminator>(self.id, ProcessTerminator { id = 0 }, fn(&s appPauseState) ProcessTerminator { s.procs }) }
+
+    fn OnChanged(self, $handler fn(AppPauseChange) void) i32 {
+        var pending Option<fn(AppPauseChange) void> = .Some(handler)
+        appPauseWith<i32>(self.id, -1, fn(&s appPauseState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
     }
 
-    // Returns the scope directory for an application.
-    fn Location(self, app String) String {
-        if !self.Available() || app == "" return ""
-        self.procs.CgroupRoot + self.slice + "/" + appScopeName(app)
+    fn DisconnectChanged(self, handlerId i32) void {
+        discard appPauseWith<bool>(self.id, false, fn(&s appPauseState) bool capture(handlerId) {
+            s.changed.Remove(handlerId)
+            true
+        })
     }
 
-    fn isSessionMember(self, pid i32) bool {
-        if !self.procs.MaySignal(pid) return false
-        match self.procs.CgroupOf(pid) {
-            Some(path): path == self.session
-            None: false
-        }
+    fn emitChanged(self, appId String, paused bool) void {
+        const batch = appPauseWith<Option<sinty.HandlerBatchOf<AppPauseChange>>>(self.id, .None,
+            fn(&s appPauseState) Option<sinty.HandlerBatchOf<AppPauseChange>> { .Some(s.changed.Take()) })
+        const handlers = batch else { return }
+        handlers.Call(AppPauseChange { AppId = text.Copy(appId) Paused = paused })
+        var restored Option<sinty.HandlerBatchOf<AppPauseChange>> = .Some(handlers)
+        discard appPauseWith<bool>(self.id, false, fn(&s appPauseState) bool capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return false }
+            s.changed.Restore($found)
+            true
+        })
     }
 
-    fn sessionDescendants(self, pid i32) texts.List {
-        const processes = system.DirectoryNames(self.procs.ProcRoot)
-        var descendants = texts.NewList()
-        descendants.Append(format.I32(pid))
-        var cursor = 0
-        while cursor < descendants.Len() {
-            const parent = descendants.At(cursor)
-            cursor += 1
-            var index = 0
-            while index < processes.Len() {
-                const child = processes.At(index)
-                index += 1
-                const value = signedOf(child)
-                if value <= 1 || descendants.Contains(child) continue
-                if format.I32(self.procs.parentOf(value)) == parent &&
-                    self.isSessionMember(value) {
-                    descendants.Append(text.Copy(child))
-                }
-            }
-        }
-        descendants
-    }
-
-    fn sessionStart(self, pid i32) u64 {
-        if !self.isSessionMember(pid) return 0
-        self.procs.StartTime(pid)
-    }
-
-    // Assigns a window's process to its application scope.
-    fn Place(self, windows AppWindows, key String) void {
-        if !self.Available() || !windows.Windows().Contains(key) return
-        const app = windows.AppId(key)
-        const directory = self.Location(app)
-        if directory == "" return
-        const pid = compositor.WindowPid(key)
-        const started = self.sessionStart(pid)
-        if started == 0 return
-        if !glib.FileTest(directory, glib.FileTestIsDir()) {
-            match linux.MakeDirectory(directory, 493) {
-                Ok: {}
-                Err(error): {
-                    match error {
-                        Exists: {}
-                        _: { return }
-                    }
-                }
-            }
-        }
-        const file = directory + "/cgroup.procs"
-        const descendants = self.sessionDescendants(pid)
-        if self.procs.StartTime(pid) != started return
-        var cursor = 0
-        while cursor < descendants.Len() {
-            const member = descendants.At(cursor)
-            cursor += 1
-            if !self.isSessionMember(signedOf(member)) continue
-            discard writeCgroupValue(file, member)
-        }
-        sinty.SetObjectText(self.carrier.Pointer(), appScopeName(app), app)
-    }
-
-    // Reads the current suspension state.
-    fn IsPaused(self, app String) bool {
-        const directory = self.Location(app)
-        directory != "" && appScopeValue(directory + "/cgroup.events",
-            "frozen") == 1
-    }
-
-    // Reports whether this application's scope has live processes to pause.
-    fn CanPause(self, app String) bool {
-        const directory = self.Location(app)
-        directory != "" &&
-            appScopeValue(directory + "/cgroup.events", "populated") == 1
-    }
-
-    // Updates the suspension state of an application.
-    fn Change(self, app String, freeze bool) bool {
-        const directory = self.Location(app)
-        if directory == "" || self.IsPaused(app) == freeze return false
-        if appScopeValue(directory + "/cgroup.events", "populated") == 0 {
-            return false
-        }
-        var state = "0"
-        if freeze { state = "1" }
-        if !writeCgroupValue(directory + "/cgroup.freeze", state) return false
-        match sinty.SessionBus() {
-            Some(bus): bus.Emit(appPausePath(), appPauseInterface(), "Changed",
-                sinty.VariantTuple2(sinty.VariantText(app),
-                    sinty.VariantBool(freeze)))
+    fn Start(self) void {
+        if !self.Available() return
+        const css = sit.NewCssProvider()
+        css.LoadFromString(".dock-item.paused image { filter: grayscale(1); opacity: 0.55; }")
+        match sit.DisplayGetDefault() {
+            Some(display): sit.StyleContextAddProviderForDisplay(display, css, sit.StyleProviderPriorityApplication())
             None: {}
+        }
+        const pause = AppPause { id = self.id }
+        const apps = AppSystemDefault()
+        discard apps.OnAppOpened(fn(handle String, appId String) void capture(pause) {
+            const window = text.Copy(handle)
+            const app = text.Copy(appId)
+            discard sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool capture(pause, $window, $app) {
+                pause.PlaceWindow(window, app)
+                false
+            })
+        })
+        discard apps.OnAppClosed(fn(handle String) void capture(pause) {
+            discard handle
+            discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 2, fn() bool capture(pause) {
+                pause.prune()
+                false
+            })
+        })
+        self.prune()
+        apps.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(pause) {
+            discard index
+            pause.PlaceWindow(win.Handle(), win.AppId())
+        })
+        discard ProcessInfoWatchResume(fn(toplevel String) void capture(pause) { pause.onResumeRequested(toplevel) })
+        const notifications = SystemMonitorDefault().Notifications()
+        discard notifications.OnActionInvoked(fn(notificationId u32, actionKey String) void capture(pause, notifications) {
+            const mine = appPauseWith<bool>(pause.id, false, fn(&s appPauseState) bool capture(notificationId) {
+                if notificationId != s.suggestion return false
+                s.suggestion = 0
+                true
+            })
+            if !mine return
+            if actionKey == "pause" {
+                const apps = appPauseWith<col.Vec<String>>(pause.id, col.NewVec<String>(), fn(&s appPauseState) col.Vec<String> {
+                    var copy = col.NewVec<String>()
+                    s.suggested.Each(fn(index i32, app String) void capture(&copy) {
+                        discard index
+                        copy.Push(text.Copy(app))
+                    })
+                    copy
+                })
+                apps.Each(fn(index i32, app String) void capture(pause) {
+                    discard index
+                    discard pause.Pause(app)
+                })
+            } else {
+                const until = gio.GetMonotonicTime() + appPauseCooldownUs()
+                discard appPauseWith<bool>(pause.id, false, fn(&s appPauseState) bool capture(until) {
+                    s.quietUntil = until
+                    true
+                })
+            }
+            notifications.CloseNotification(notificationId)
+        })
+        discard notifications.OnNotificationClosed(fn(notificationId u32, reason u32) void capture(pause) {
+            discard reason
+            const until = gio.GetMonotonicTime() + appPauseCooldownUs()
+            discard appPauseWith<bool>(pause.id, false, fn(&s appPauseState) bool capture(notificationId, until) {
+                if notificationId != s.suggestion return false
+                s.suggestion = 0
+                if until > s.quietUntil { s.quietUntil = until }
+                true
+            })
+        })
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), appPauseSampleSeconds(), fn() bool capture(pause) {
+            pause.sample()
+            true
+        })
+    }
+
+    fn onResumeRequested(self, toplevel String) void {
+        var handled = false
+        const pause = AppPause { id = self.id }
+        AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(pause, toplevel, &handled) {
+            discard index
+            if handled return
+            if text.Equal(win.Handle(), toplevel) {
+                discard pause.Resume(win.AppId())
+                handled = true
+            }
+        })
+        if handled return
+        const process = ProcessInfoGetPid(toplevel) else { return }
+        const path = self.procs().AppScopeOf(process.Pid) else { return }
+        discard self.write(path + "/cgroup.freeze", "0")
+    }
+
+    fn PrepareLaunch(self, appId String) Option<String> {
+        if !self.Available() || text.ByteLen(appId) == 0 return .None
+        const path = self.scopePath(appId)
+        const root = self.cgroupRoot()
+        if gio.Mkdir(root + path, 493) != 0 && gio.CurrentErrno() != 17 return .None
+        .Some(root + path + "/cgroup.procs")
+    }
+
+    fn scopePath(self, appId String) String {
+        self.slice() + "/" + AppPauseScopeName(appId)
+    }
+
+    fn PlaceWindow(self, handle String, appId String) void {
+        if !self.Available() || text.ByteLen(appId) == 0 return
+        const process = ProcessInfoGetPid(handle) else { return }
+        const pid = process.Pid
+        const procs = self.procs()
+        if !procs.MaySignal(pid) return
+        const group = procs.CgroupOf(pid) else { return }
+        if !text.Equal(group, self.SessionPath()) return
+        const path = self.scopePath(appId)
+        if gio.Mkdir(self.cgroupRoot() + path, 493) != 0 {
+            const errno = gio.CurrentErrno()
+            if errno != 17 {
+                sit.Warning("", "app-pause: cannot create " + path + ": " + gio.ErrorStringForErrno(errno))
+                return
+            }
+        }
+        var moved = 0
+        const pause = AppPause { id = self.id }
+        self.treeOf(pid).Each(fn(index i32, member i32) void capture(pause, path, &moved) {
+            discard index
+            if pause.write(path + "/cgroup.procs", format.I64(i64.From(member))) { moved += 1 }
+        })
+        sit.Message("", gio.StrdupPrintf("app-pause: %s placed in %s (%d processes)",
+            [gio.PrintfS(appId), gio.PrintfS(path), gio.PrintfD(i64.From(moved))]))
+    }
+
+    fn treeOf(self, root i32) col.Vec<i32> {
+        var tree = col.NewVec<i32>()
+        tree.Push(root)
+        const procs = self.procs()
+        const opened = fs.OpenDir(procs.ProcRoot()) else { return tree }
+        var dir = opened
+        var parents = col.NewVec<i32>()
+        var childPids = col.NewVec<i32>()
+        const session = self.SessionPath()
+        while true {
+            const next = dir.Next() else { break }
+            const name = next else { break }
+            const pid = sinty.ParseInt(name)
+            if pid <= 1 || pid == root || !procs.MaySignal(pid) continue
+            const group = procs.CgroupOf(pid) else { continue }
+            if !text.Equal(group, session) continue
+            parents.Push(self.parentOf(pid))
+            childPids.Push(pid)
+        }
+        dir.Close()
+        var i = 0
+        while i < tree.Len() {
+            var current = 0
+            tree.Visit(i, fn(value i32) void capture(&current) { current = value })
+            var j = 0
+            while j < parents.Len() {
+                var parent = 0
+                parents.Visit(j, fn(value i32) void capture(&parent) { parent = value })
+                if parent == current {
+                    var child = 0
+                    childPids.Visit(j, fn(value i32) void capture(&child) { child = value })
+                    tree.Push(child)
+                }
+                j += 1
+            }
+            i += 1
+        }
+        tree
+    }
+
+    fn parentOf(self, pid i32) i32 {
+        const stat = processReadText(self.procs().ProcRoot() + "/" + format.I64(i64.From(pid)) + "/stat") else { return 0 }
+        const fields = processStatTail(stat) else { return 0 }
+        if fields.Len() > 1 return sinty.ParseInt(col.TextAt(fields, 1))
+        0
+    }
+
+    fn write(self, relative String, value String) bool {
+        sinty.WriteKernelFile(self.cgroupRoot() + relative, value)
+    }
+
+    fn read(self, relative String) Option<String> {
+        processReadText(self.cgroupRoot() + relative)
+    }
+
+    fn readKey(self, relative String, key String) u64 {
+        const contents = self.read(relative) else { return 0 }
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const line = col.TextAt(lines, index)
+            index += 1
+            if text.StartsWith(line, key + " ") {
+                return sinty.ParseUint64(texts.Slice(line, text.ByteLen(key) + 1, text.ByteLen(line)))
+            }
+        }
+        0
+    }
+
+    fn readNumber(self, relative String) u64 {
+        const contents = self.read(relative) else { return 0 }
+        sinty.ParseUint64(gio.StrStrip(contents))
+    }
+
+    fn Groups(self) col.Vec<AppPauseGroup> {
+        var list = col.NewVec<AppPauseGroup>()
+        if !self.Available() return list
+        const slice = self.slice()
+        const opened = fs.OpenDir(self.cgroupRoot() + slice) else { return list }
+        var dir = opened
+        var ids = col.NewMap<String>()
+        AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(&ids) {
+            discard index
+            ids.Set(AppPauseScopeName(win.AppId()), win.AppId())
+        })
+        while true {
+            const next = dir.Next() else { break }
+            const name = next else { break }
+            if !text.StartsWith(name, "app-") || !text.EndsWith(name, ".scope") continue
+            const path = slice + "/" + name
+            var appId = texts.Slice(name, 4, text.ByteLen(name) - 6)
+            discard ids.Visit(name, fn(found String) void capture(&appId) { appId = text.Copy(found) })
+            list.Push(AppPauseGroup {
+                AppId = appId
+                Path = path
+                Paused = self.readKey(path + "/cgroup.events", "frozen") == 1
+                CpuUsec = self.readKey(path + "/cpu.stat", "usage_usec")
+                Memory = self.readNumber(path + "/memory.current")
+                Swapped = self.readNumber(path + "/memory.swap.current")
+                CoreShare = 0.0
+            })
+        }
+        dir.Close()
+        list
+    }
+
+    fn IsPaused(self, appId String) bool {
+        self.Available() && self.readKey(self.scopePath(appId) + "/cgroup.events", "frozen") == 1
+    }
+
+    fn CanPause(self, appId String) bool {
+        self.Available() && self.readKey(self.scopePath(appId) + "/cgroup.events", "populated") == 1
+    }
+
+    fn Pause(self, appId String) bool {
+        if !self.CanPause(appId) || self.IsPaused(appId) return false
+        const path = self.scopePath(appId)
+        if !self.write(path + "/cgroup.freeze", "1") return false
+        sit.Message("", "app-pause: paused " + appId)
+        self.emitChanged(appId, true)
+        const memory = self.readNumber(path + "/memory.current")
+        const target = self.cgroupRoot() + path + "/memory.reclaim"
+        if memory > 0 && gio.FileTest(target, gio.FileTestExists()) {
+            const amount = format.U64(memory)
+            discard sinty.RunWithResult<bool>(fn() bool capture($target, $amount) {
+                discard sinty.WriteKernelFile(target, amount)
+                true
+            }, fn(done bool) void { discard done })
         }
         true
     }
 
-    // Lists known application scope names.
-    fn ScopeNames(self) texts.List {
-        if !self.Available() return texts.NewList()
-        system.DirectoryNames(self.procs.CgroupRoot + self.slice)
+    fn Resume(self, appId String) bool {
+        if !self.IsPaused(appId) return false
+        if !self.write(self.scopePath(appId) + "/cgroup.freeze", "0") return false
+        sit.Message("", "app-pause: resumed " + appId)
+        self.emitChanged(appId, false)
+        true
     }
 
-    // Extracts the application identifier from a scope name.
-    fn ScopeId(self, name String) String {
-        if !text.StartsWith(name, "app-") || !text.EndsWith(name, ".scope") {
-            return ""
+    fn prune(self) void {
+        const pause = AppPause { id = self.id }
+        const root = self.cgroupRoot()
+        self.Groups().Each(fn(index i32, group AppPauseGroup) void capture(pause, root) {
+            discard index
+            if pause.readKey(group.Path + "/cgroup.events", "populated") == 0 {
+                discard gio.Remove(root + group.Path)
+                const path = text.Copy(group.Path)
+                discard appPauseWith<bool>(pause.id, false, fn(&s appPauseState) bool capture(path) {
+                    discard s.lastCpu.Remove(path)
+                    true
+                })
+            }
+        })
+    }
+
+    fn pressure(self, resource String) f64 {
+        const contents = processReadText("/proc/pressure/" + resource) else { return 0.0 }
+        const first = col.TextAt(gio.StrSplit(contents, "\n"), 0)
+        const parts = gio.StrSplit(first, " ")
+        var index = 0
+        while index < parts.Len() {
+            const part = col.TextAt(parts, index)
+            index += 1
+            if text.StartsWith(part, "avg10=") return sinty.ParseDouble(texts.Slice(part, 6, text.ByteLen(part)))
         }
-        const saved = sinty.ObjectText(self.carrier.Pointer(), name)
-        if saved != "" return saved
-        texts.Slice(name, 4, text.ByteLen(name) - 6)
+        0.0
     }
 
-    // Removes entries for scopes that no longer exist.
-    fn Prune(self) void {
-        const entries = self.ScopeNames()
-        var at = 0
-        while at < entries.Len() {
-            const name = entries.At(at)
-            at += 1
-            if self.ScopeId(name) == "" continue
-            const dir = self.procs.CgroupRoot + self.slice + "/" + name
-            if appScopeValue(dir + "/cgroup.events", "populated") != 0 continue
-            // A scope can acquire new members during pruning.
-            discard linux.RemoveEmptyDirectory(dir)
-            sinty.ForgetObjectData(self.carrier.Pointer(), name)
+    fn hottest(self) i32 {
+        var max = 0
+        var i = 0
+        while i < 64 {
+            const contents = processReadText("/sys/class/thermal/thermal_zone" + format.I64(i64.From(i)) + "/temp") else { break }
+            const value = sinty.ParseInt(gio.StrStrip(contents))
+            if value > max { max = value }
+            i += 1
         }
+        max
     }
 
-    // Lists suspended applications.
-    fn List(self) sinty.Variant {
-        var listed = sinty.NewVariantBuilder("aa{sv}")
-        const entries = self.ScopeNames()
-        var at = 0
-        while at < entries.Len() {
-            const name = entries.At(at)
-            at += 1
-            const app = self.ScopeId(name)
-            if app == "" continue
-            const directory = self.procs.CgroupRoot + self.slice + "/" + name
-            var row = sinty.NewVariantBuilder("a{sv}")
-            row.AddEntry("app-id", sinty.VariantText(app))
-            row.AddEntry("paused", sinty.VariantBool(appScopeValue(
-                        directory + "/cgroup.events", "frozen") == 1))
-            row.AddEntry("cpu-usec", sinty.VariantUint64(appScopeValue(
-                        directory + "/cpu.stat", "usage_usec")))
-            row.AddEntry("memory", sinty.VariantUint64(appScopeValue(
-                        directory + "/memory.current", "")))
-            row.AddEntry("swapped", sinty.VariantUint64(appScopeValue(
-                        directory + "/memory.swap.current", "")))
-            listed.Add(row.End())
+    fn UsesMedia(self, path String) bool {
+        self.playsMedia(path)
+    }
+
+    fn playsMedia(self, path String) bool {
+        const members = self.read(path + "/cgroup.procs") else { return false }
+        const audio = SystemMonitorDefault().Audio()
+        const procRoot = self.procs().ProcRoot()
+        const lines = gio.StrSplit(members, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const pid = sinty.ParseInt(gio.StrStrip(col.TextAt(lines, index)))
+            index += 1
+            if pid <= 0 continue
+            if audio.FindStreams(pid, texts.NewList()).Found return true
+            const fdDir = procRoot + "/" + format.I64(i64.From(pid)) + "/fd"
+            const opened = fs.OpenDir(fdDir) else { continue }
+            var fds = opened
+            var media = false
+            while true {
+                const next = fds.Next() else { break }
+                const fd = next else { break }
+                const target = gio.FileReadLink(fdDir + "/" + fd) else { break }
+                if text.StartsWith(target, "/dev/video") || text.StartsWith(target, "/dev/snd/") {
+                    media = true
+                    break
+                }
+            }
+            fds.Close()
+            if media return true
         }
-        sinty.VariantTuple1(listed.End())
+        false
     }
 
-    // Releases the application pause service.
-    fn Stop(self) void {
-        compositor.StopResume(self.carrier)
-    }
-}
-
-// Initializes application scope management.
-fn StartAppPause(emitter sinty.Emitter) AppPause {
-    const procs = NewProcessTerminator()
-    const carrier = gio.NewCancellable()
-    const session = appScopeSession(procs)
-    var slice = ""
-    if session != "" {
-        slice = glib.PathGetDirname(session)
-        const owner = carrier.Pointer()
-        sinty.OnObjectText(owner, "desktop-scope-resume",
-            fn(key String) void capture(emitter) {
-                desktopTextEvent(emitter, desktopScopeResumeCode(), key)
+    fn sample(self) void {
+        const now = gio.GetMonotonicTime()
+        const last = appPauseWith<i64>(self.id, 0, fn(&s appPauseState) i64 capture(now) {
+            const before = s.lastSample
+            s.lastSample = now
+            before
+        })
+        var elapsed = 0.0
+        if last != 0 { elapsed = reals.Of(now - last) / 1000000.0 }
+        var list = self.Groups()
+        var index = 0
+        while index < list.Len() {
+            var path = ""
+            var cpu u64 = 0
+            list.Visit(index, fn(group AppPauseGroup) void capture(&path, &cpu) {
+                path = text.Copy(group.Path)
+                cpu = group.CpuUsec
             })
-        compositor.WatchResume(carrier)
+            const before = appPauseWith<Option<u64>>(self.id, .None, fn(&s appPauseState) Option<u64> capture(path, cpu) {
+                var found Option<u64> = .None
+                discard s.lastCpu.Visit(path, fn(value u64) void capture(&found) { found = .Some(value) })
+                s.lastCpu.Set(path, cpu)
+                found
+            })
+            match before {
+                Some(previous): {
+                    if elapsed > 0.0 && cpu >= previous {
+                        const share = reals.OfUnsigned(cpu - previous) / (elapsed * 1000000.0)
+                        list.Edit(index, fn(&group AppPauseGroup) void capture(share) { group.CoreShare = share })
+                    }
+                }
+                None: {}
+            }
+            index += 1
+        }
+
+        const memoryStrain = self.pressure("memory") >= appPauseMemoryPressure()
+        const cpuStrain = self.pressure("cpu") >= appPauseCpuPressure() || self.hottest() >= appPauseHotMillidegrees()
+        const blocked = appPauseWith<bool>(self.id, true, fn(&s appPauseState) bool capture(memoryStrain, cpuStrain, now) {
+            s.strained = if memoryStrain || cpuStrain { s.strained + 1 } else { 0 }
+            if s.strained < appPauseSustainedSamples() || now < s.quietUntil return true
+            s.suggestion != 0 && now < s.suggestedAt + appPauseCooldownUs()
+        })
+        if blocked return
+
+        const focused = AppSystemDefault().GetFocusedAppId() else { "" }
+        const focusedScope = AppPauseScopeName(focused)
+        var busy = col.NewVec<AppPauseGroup>()
+        const pause = AppPause { id = self.id }
+        list.Each(fn(position i32, group AppPauseGroup) void capture(pause, focusedScope, cpuStrain, memoryStrain, &busy) {
+            discard position
+            if group.Paused || text.Equal(focusedScope, AppPauseScopeName(group.AppId)) return
+            const heavy = (cpuStrain && group.CoreShare >= appPauseBusyCoreShare()) || (memoryStrain && group.Memory >= appPauseBusyMemory())
+            if heavy && !pause.playsMedia(group.Path) { busy.Push(group.Clone()) }
+        })
+        if busy.Len() == 0 return
+        const byMemory = memoryStrain && !cpuStrain
+        var i = 0
+        while i < busy.Len() {
+            var j = i + 1
+            while j < busy.Len() {
+                var leftMemory u64 = 0
+                var leftShare = 0.0
+                busy.Visit(i, fn(group AppPauseGroup) void capture(&leftMemory, &leftShare) {
+                    leftMemory = group.Memory
+                    leftShare = group.CoreShare
+                })
+                var rightMemory u64 = 0
+                var rightShare = 0.0
+                busy.Visit(j, fn(group AppPauseGroup) void capture(&rightMemory, &rightShare) {
+                    rightMemory = group.Memory
+                    rightShare = group.CoreShare
+                })
+                const swap = if byMemory { rightMemory > leftMemory } else { rightShare > leftShare }
+                if swap { busy.Swap(i, j) }
+                j += 1
+            }
+            i += 1
+        }
+        var names = col.NewVec<String>()
+        var suggested = col.NewVec<String>()
+        var k = 0
+        while k < busy.Len() && k < appPauseMaxSuggested() {
+            var appId = ""
+            busy.Visit(k, fn(group AppPauseGroup) void capture(&appId) { appId = text.Copy(group.AppId) })
+            suggested.Push(text.Copy(appId))
+            var shown = text.Copy(appId)
+            match AppSystemDefault().ResolveAppForId(appId) {
+                Some(info): { shown = info.GetDisplayName() }
+                None: {}
+            }
+            names.Push(shown)
+            k += 1
+        }
+        const count = u64.From(names.Len()) else { 0 }
+        const title = if cpuStrain && !memoryStrain {
+            gio.Gettext("The Computer Is Working Hard")
+        } else {
+            gio.Gettext("Memory Is Running Low")
+        }
+        const body = gio.StrdupPrintf(gio.Ngettext("%s is using a lot of resources. Pause it until you need it again?",
+            "%s are using a lot of resources. Pause them?", count), [gio.PrintfS(gio.StrJoinv(", ", names))])
+        var actions = col.NewVec<String>()
+        actions.Push("pause")
+        actions.Push(gio.Ngettext("Pause App", "Pause Apps", count))
+        actions.Push("later")
+        actions.Push(gio.Gettext("Not Now"))
+        const previous = appPauseWith<u32>(self.id, 0, fn(&s appPauseState) u32 { s.suggestion })
+        const id = SystemMonitorDefault().Notifications().Notify(gio.Gettext("System"), previous,
+            "media-playback-pause-symbolic", title, body, actions, NotificationHints(col.NewMap<sinty.Variant>()), -1)
+        discard appPauseWith<bool>(self.id, false, fn(&s appPauseState) bool capture(id, now, &suggested) {
+            s.suggestion = id
+            s.suggested = replace suggested with col.NewVec<String>()
+            s.suggestedAt = now
+            s.strained = 0
+            true
+        })
     }
-    AppPause { procs = procs session = text.Copy(session) slice = slice
-        carrier = carrier }
 }
 
-// Exports the application pause interface.
-fn ExportAppPause(
-    pause AppPause,
-    emitter sinty.Emitter
-) Option<own sinty.Export> {
-    const xml = "<node><interface name='dev.sinty.Shell.AppPause'>" +
-        "<property name='Available' type='b' access='read'/>" +
-        "<method name='ListApps'>" +
-        "<arg type='aa{sv}' direction='out'/></method>" +
-        "<method name='Pause'><arg type='s'/><arg type='b' " +
-        "direction='out'/></method><method name='Resume'><arg type='s'/>" +
-        "<arg type='b' direction='out'/></method>" +
-        "<signal name='Changed'><arg type='s'/><arg type='b'/></signal>" +
-        "</interface></node>"
-    const bus = match sinty.SessionBus() {
-        Some(found): found
-        None: { return .None }
-    }
-    const procs = NewProcessTerminator()
-    const state = AppPause {
-        procs = procs session = text.Copy(pause.session)
-        slice = text.Copy(pause.slice)
-        carrier = gio.CancellableFrom(pause.carrier.Pointer(), false)
-    }
-    const handle = bus.Export(appPausePath(), xml, appPauseInterface(),
-        fn(call sinty.Invocation, args sinty.Variant) void capture($state,
-            emitter) {
-            if call.Method == "ListApps" {
-                call.Return(state.List())
-                return
-            }
-            if call.Method == "Get" && args.Is("(ss)") &&
-                args.At(0).Text() == appPauseInterface() &&
-                args.At(1).Text() == "Available" {
-                call.Return(sinty.VariantTuple1(
-                        sinty.VariantBoxed(sinty.VariantBool(
-                                state.Available()))))
-                return
-            }
-            if (call.Method == "Pause" || call.Method == "Resume") &&
-                args.Is("(s)") {
-                const changed = state.Change(args.At(0).Text(),
-                    call.Method == "Pause")
-                if changed { emitter.Emit(desktopScopeChangedCode()) }
-                call.Return(sinty.VariantTuple1(sinty.VariantBool(changed)))
-                return
-            }
-            call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+fn appPauseServiceInterface() String { "dev.sinty.Shell.AppPause" }
+
+/// AppPauseService introspection, as the Vala D-Bus export generates it.
+fn AppPauseServiceXml() String {
+    "<interface name=\"dev.sinty.Shell.AppPause\">" +
+        "<method name=\"ListApps\"><arg type=\"aa{sv}\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Pause\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Resume\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "<signal name=\"Changed\"><arg type=\"s\" name=\"app_id\"/><arg type=\"b\" name=\"paused\"/></signal>" +
+        "<property type=\"b\" name=\"Available\" access=\"read\"/>" +
+        "</interface>"
+}
+
+/// AppPauseService.list_apps.
+fn AppPauseServiceListApps() sinty.Variant {
+    var apps = sinty.NewVariantBuilder("aa{sv}")
+    AppPauseDefault().Groups().Each(fn(index i32, group AppPauseGroup) void capture(&apps) {
+        discard index
+        var row = sinty.NewVariantBuilder("a{sv}")
+        row.AddEntry("app-id", sinty.VariantText(group.AppId))
+        row.AddEntry("paused", sinty.VariantBool(group.Paused))
+        row.AddEntry("cpu-usec", sinty.VariantUint64(group.CpuUsec))
+        row.AddEntry("memory", sinty.VariantUint64(group.Memory))
+        row.AddEntry("swapped", sinty.VariantUint64(group.Swapped))
+        apps.Add(row.End())
+    })
+    apps.End()
+}
+
+/// AppPauseService: answers the exported dev.sinty.Shell.AppPause object.
+fn AppPauseServiceAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Interface == "org.freedesktop.DBus.Properties" {
+        if call.Method == "GetAll" {
+            var props = sinty.NewVariantBuilder("a{sv}")
+            props.AddEntry("Available", sinty.VariantBool(AppPauseDefault().Available()))
+            call.ReturnPropertiesAll(props.End())
+            return
         }
-    ) else problem {
-        warning("App pause: " + problem)
-        return .None
+        if call.Method == "Get" && parameters.At(1).Text() == "Available" {
+            call.Return(sinty.VariantTuple1(sinty.VariantBoxed(sinty.VariantBool(AppPauseDefault().Available()))))
+            return
+        }
+        if call.Method == "Set" && parameters.At(1).Text() == "Available" {
+            call.FailPropertyNotWritable("Available")
+            return
+        }
+        call.FailNoSuchProperty(parameters.At(1).Text())
+        return
     }
-    .Some($handle)
+    if call.Method == "ListApps" {
+        call.Return(sinty.VariantTuple1(AppPauseServiceListApps()))
+        return
+    }
+    if call.Method == "Pause" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBool(AppPauseDefault().Pause(parameters.At(0).Text()))))
+        return
+    }
+    if call.Method == "Resume" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBool(AppPauseDefault().Resume(parameters.At(0).Text()))))
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+/// AppPauseService.changed, emitted on the connection that exports the service.
+fn AppPauseServiceEmitChanged(bus sinty.Bus, appId String, paused bool) void {
+    bus.Emit("/dev/sinty/Shell/AppPause", appPauseServiceInterface(), "Changed",
+        sinty.VariantTuple2(sinty.VariantText(appId), sinty.VariantBool(paused)))
 }

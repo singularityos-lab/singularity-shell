@@ -1,0 +1,327 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+fn resizeFrameRadius() f64 { 22.0 }
+fn resizeFrameRing() f64 { 2.0 }
+fn resizeFrameGrip() f64 { 5.0 }
+fn resizeFrameBar() f64 { 30.0 }
+fn resizeFrameSnapUsec() i64 { 160000 }
+fn resizeFrameFadeUsec() i64 { 180000 }
+
+fn resizeFrameEmptyRect() sit.WidgetBounds { sit.WidgetBounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 } }
+
+fn resizeFrameSameRect(a sit.WidgetBounds, b sit.WidgetBounds) bool {
+    a.X == b.X && a.Y == b.Y && a.Width == b.Width && a.Height == b.Height
+}
+
+struct resizeFrameState {
+    anchor Option<sit.WidgetRef>
+    dragging bool
+    live sit.WidgetBounds
+    snapFrom sit.WidgetBounds
+    snapTo sit.WidgetBounds
+    snapNow sit.WidgetBounds
+    snapStart i64
+    settleFrom sit.WidgetBounds
+    settleTo sit.WidgetBounds
+    settleStart i64
+    settling bool
+    alpha f64
+    alphaFrom f64
+    alphaTo f64
+    alphaStart i64
+    tick u32
+}
+
+fn newResizeFrameState() resizeFrameState {
+    const empty = resizeFrameEmptyRect()
+    resizeFrameState {
+        anchor = .None dragging = false live = empty snapFrom = empty snapTo = empty snapNow = empty snapStart = 0
+        settleFrom = empty settleTo = empty settleStart = 0 settling = false alpha = 0.0 alphaFrom = 0.0 alphaTo = 0.0
+        alphaStart = 0 tick = 0
+    }
+}
+
+@threadlocal
+var resizeFrames col.Map<resizeFrameState> = col.NewMap<resizeFrameState>()
+
+fn resizeFrameWith<R>(key String, $fallback R, change fn(&resizeFrameState) R) R {
+    var result Option<R> = .None
+    resizeFrames.Edit(fn(&table col.Map<resizeFrameState>) void capture(key, change, &result) {
+        discard table.Edit(key, fn(&state resizeFrameState) void capture(change, &result) { result = .Some(change(&state)) })
+    })
+    result else { $fallback }
+}
+
+fn resizeFrameEase(t f64) f64 {
+    const u = 1.0 - t
+    1.0 - u * u * u
+}
+
+fn resizeFrameLerp(a sit.WidgetBounds, b sit.WidgetBounds, t f64) sit.WidgetBounds {
+    sit.WidgetBounds {
+        X = a.X + (b.X - a.X) * t Y = a.Y + (b.Y - a.Y) * t
+        Width = a.Width + (b.Width - a.Width) * t Height = a.Height + (b.Height - a.Height) * t
+    }
+}
+
+fn resizeFrameProgress(now i64, start i64, length i64) f64 {
+    math.Clamp(sinty.FloatOf(now - start) / sinty.FloatOf(length), 0.0, 1.0)
+}
+
+/// Singularity.ResizeFrame: the accent ring, snap fill and grips drawn over a window being resized in the overview.
+struct ResizeFrame {
+    Widget sit.WidgetRef
+    fn key(self) String { sinty.WidgetKey(self.Widget) }
+
+    fn state(self) resizeFrameState {
+        resizeFrameWith<resizeFrameState>(self.key(), newResizeFrameState(), fn(&state resizeFrameState) resizeFrameState { state })
+    }
+
+    fn change(self, apply fn(&resizeFrameState) void) void {
+        const key = self.key()
+        resizeFrames.Edit(fn(&table col.Map<resizeFrameState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state resizeFrameState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// ResizeFrame.active.
+    fn Active(self) bool {
+        const state = self.state()
+        state.anchor.IsSome() || state.settling || state.alpha > 0.0
+    }
+
+    /// ResizeFrame.show_for.
+    fn ShowFor(self, anchor sit.WidgetRef) void {
+        self.change(fn(&state resizeFrameState) void capture(anchor) {
+            state.anchor = .Some(anchor)
+            state.dragging = false
+            state.settling = false
+        })
+        self.fadeTo(1.0)
+    }
+
+    /// ResizeFrame.begin_drag.
+    fn BeginDrag(self) void {
+        const rect = self.anchorRect() else { return }
+        self.change(fn(&state resizeFrameState) void capture(rect) {
+            state.dragging = true
+            state.live = rect
+            state.snapNow = rect
+            state.snapFrom = rect
+            state.snapTo = rect
+            state.snapStart = 0
+        })
+        self.Widget.QueueDraw()
+    }
+
+    /// ResizeFrame.track: the live rectangle under the pointer and the one it snaps to.
+    fn Track(self, live sit.WidgetBounds, snapped sit.WidgetBounds) void {
+        const moved = resizeFrameWith<bool>(self.key(), false, fn(&state resizeFrameState) bool capture(live, snapped) {
+            state.live = live
+            if resizeFrameSameRect(state.snapTo, snapped) return false
+            state.snapFrom = state.snapNow
+            state.snapTo = snapped
+            true
+        })
+        if moved {
+            var start = gio.GetMonotonicTime()
+            match self.Widget.GetFrameClock() {
+                Some(clock): { start = clock.GetFrameTime() }
+                None: {}
+            }
+            self.change(fn(&state resizeFrameState) void capture(start) { state.snapStart = start })
+            self.ensureTick()
+        }
+        self.Widget.QueueDraw()
+    }
+
+    /// ResizeFrame.settle: glides the frame onto anchor, or onto the last snap, and fades it out.
+    fn Settle(self, anchor Option<sit.WidgetRef>) void {
+        var to = self.state().snapTo
+        match anchor {
+            Some(found): {
+                match found.ComputeBounds(self.Widget) {
+                    Some(rect): { to = rect }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const now = gio.GetMonotonicTime()
+        self.change(fn(&state resizeFrameState) void capture(to, now) {
+            state.dragging = false
+            state.anchor = .None
+            state.settleFrom = state.live
+            state.settleTo = to
+            state.settling = true
+            state.settleStart = now
+        })
+        self.fadeTo(0.0)
+    }
+
+    /// ResizeFrame.dismiss.
+    fn Dismiss(self) void {
+        const settling = resizeFrameWith<bool>(self.key(), false, fn(&state resizeFrameState) bool {
+            state.anchor = .None
+            state.dragging = false
+            state.settling
+        })
+        if !settling { self.fadeTo(0.0) }
+    }
+
+    /// ResizeFrame.refresh.
+    fn Refresh(self) void {
+        if self.Active() { self.Widget.QueueDraw() }
+    }
+
+    fn anchorRect(self) Option<sit.WidgetBounds> {
+        const anchor = self.state().anchor else { return .None }
+        if !anchor.GetMapped() return .None
+        anchor.ComputeBounds(self.Widget)
+    }
+
+    fn fadeTo(self, target f64) void {
+        const now = gio.GetMonotonicTime()
+        self.change(fn(&state resizeFrameState) void capture(target, now) {
+            state.alphaFrom = state.alpha
+            state.alphaTo = target
+            state.alphaStart = now
+        })
+        self.ensureTick()
+        self.Widget.QueueDraw()
+    }
+
+    fn ensureTick(self) void {
+        if self.state().tick != 0 return
+        const frame = self
+        const id = self.Widget.AddTickCallback(fn(clock sit.FrameClock) bool capture(frame) {
+            discard clock
+            const now = gio.GetMonotonicTime()
+            const keep = resizeFrameWith<bool>(frame.key(), false, fn(&state resizeFrameState) bool capture(now) {
+                var busy = false
+                const ta = resizeFrameProgress(now, state.alphaStart, resizeFrameFadeUsec())
+                state.alpha = state.alphaFrom + (state.alphaTo - state.alphaFrom) * resizeFrameEase(ta)
+                if ta < 1.0 { busy = true }
+                if state.snapStart != 0 {
+                    const ts = resizeFrameProgress(now, state.snapStart, resizeFrameSnapUsec())
+                    state.snapNow = resizeFrameLerp(state.snapFrom, state.snapTo, resizeFrameEase(ts))
+                    if ts < 1.0 {
+                        busy = true
+                    } else {
+                        state.snapStart = 0
+                    }
+                }
+                if state.settling {
+                    const tt = resizeFrameProgress(now, state.settleStart, resizeFrameSnapUsec())
+                    state.live = resizeFrameLerp(state.settleFrom, state.settleTo, resizeFrameEase(tt))
+                    state.snapNow = state.live
+                    if tt < 1.0 {
+                        busy = true
+                    } else {
+                        if state.alpha <= 0.0 { state.settling = false }
+                    }
+                }
+                if busy || state.settling return true
+                state.tick = 0
+                false
+            })
+            frame.Widget.QueueDraw()
+            keep
+        })
+        self.change(fn(&state resizeFrameState) void capture(id) { state.tick = id })
+    }
+
+    fn draw(self, snapshot sit.Snapshot) void {
+        const state = self.state()
+        if state.alpha <= 0.001 return
+        var frame = state.live
+        if !state.dragging && !state.settling {
+            const rect = self.anchorRect() else { return }
+            frame = rect
+        }
+        const accent = self.Widget.GetColor()
+        snapshot.PushOpacity(state.alpha)
+        if state.dragging || state.settling {
+            const fill = sit.Rgba { Red = accent.Red Green = accent.Green Blue = accent.Blue Alpha = 0.16 }
+            const snap = state.snapNow
+            snapshot.PushRoundedClip(snap.X, snap.Y, snap.Width, snap.Height, resizeFrameRadius())
+            snapshot.AppendColor(fill, snap.X, snap.Y, snap.Width, snap.Height)
+            snapshot.Pop()
+        }
+        const ring = resizeFrameRing()
+        snapshot.AppendBorder(
+            frame.X - ring, frame.Y - ring, frame.Width + 2.0 * ring, frame.Height + 2.0 * ring, resizeFrameRadius() + ring,
+            [ring, ring, ring, ring], [accent, accent, accent, accent]
+        )
+        self.drawGrips(snapshot, frame, accent)
+        snapshot.Pop()
+    }
+
+    fn drawGrips(self, snapshot sit.Snapshot, frame sit.WidgetBounds, accent sit.Rgba) void {
+        const x = frame.X
+        const y = frame.Y
+        const w = frame.Width
+        const h = frame.Height
+        const r = math.Min(resizeFrameRadius(), math.Min(w, h) / 2.0)
+        const inset = resizeFrameRing() + resizeFrameGrip() / 2.0 + 3.0
+        var b = sit.NewPathBuilder()
+        const cx = x + w - r
+        const cy = y + h - r
+        const rr = r + inset
+        b.MoveTo(cx + rr, cy - r * 0.55)
+        b.LineTo(cx + rr, cy)
+        b.SvgArcTo(rr, rr, 0.0, false, true, cx, cy + rr)
+        b.LineTo(cx - r * 0.55, cy + rr)
+        const my = y + h / 2.0
+        b.MoveTo(x + w + inset, my - resizeFrameBar() / 2.0)
+        b.LineTo(x + w + inset, my + resizeFrameBar() / 2.0)
+        const mx = x + w / 2.0
+        b.MoveTo(mx - resizeFrameBar() / 2.0, y + h + inset)
+        b.LineTo(mx + resizeFrameBar() / 2.0, y + h + inset)
+        const path = b.ToPath()
+        var halo = sit.NewStroke(resizeFrameGrip() + 3.0)
+        halo.SetLineCap(.Round)
+        halo.SetLineJoin(.Round)
+        const shade = sit.Rgba { Red = 1.0 Green = 1.0 Blue = 1.0 Alpha = 0.55 }
+        snapshot.AppendStroke(path, halo, shade)
+        var stroke = sit.NewStroke(resizeFrameGrip())
+        stroke.SetLineCap(.Round)
+        stroke.SetLineJoin(.Round)
+        snapshot.AppendStroke(path, stroke, accent)
+    }
+
+    fn dispose(self) void {
+        const tick = self.state().tick
+        if tick != 0 { self.Widget.RemoveTickCallback(tick) }
+        const key = self.key()
+        resizeFrames.Edit(fn(&table col.Map<resizeFrameState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new ResizeFrame().
+fn NewResizeFrame() ResizeFrame {
+    const custom = sit.NewCustomWidget("resizeframe")
+    const widget = custom.AsWidget()
+    widget.AddCssClass("overview-resize-frame")
+    widget.SetCanTarget(false)
+    widget.SetCanFocus(false)
+    widget.SetHexpand(true)
+    widget.SetVexpand(true)
+    const key = sinty.WidgetKey(widget)
+    resizeFrames.Edit(fn(&table col.Map<resizeFrameState>) void capture(key) { table.Set(text.Copy(key), newResizeFrameState()) })
+    const frame = ResizeFrame { Widget = widget }
+    custom.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(frame) {
+        discard width
+        discard height
+        frame.draw(snapshot)
+    })
+    discard widget.OnDestroy(fn() void capture(frame) { frame.dispose() })
+    frame
+}

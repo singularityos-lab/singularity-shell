@@ -1,222 +1,735 @@
 package shell
 
+import reals
 import sinty
-import sinty.wayland as compositor
+import sinty.collections as col
+import sinty.json as json
+import sinty.wayland as wayland
+import sit
 import sit.gio as gio
-import std.format
-import std.parse
+import std.bytes
+import std.json as tree
+import std.text
 import texts
 
-fn displayAddress() *void {
-    match compositor.ActiveOutputs() {
-        Some(receiver): receiver.Pointer()
-        None: pointerNull()
-    }
-}
+fn displayMinScale() f64 { 1.0 }
+fn displayHandheldDpiPerScale() f64 { 160.0 }
+fn displayHandheldMaxScale() f64 { 3.0 }
+fn displayDesktopHidpi() f64 { 192.0 }
+fn displayMaxScale() f64 { 16.0 }
 
-fn displayModeId(width i32, height i32, refresh i32) String {
-    format.I32(width) + "x" + format.I32(height) + "@" + format.I32(refresh)
-}
-
-// Stores the compositor's advertised outputs and available modes.
-struct DisplayManager {
-    borrowed bool
-    carrier gio.Cancellable
-
-    // Returns the compositor's current head keys.
-    fn Heads(self) texts.List {
-        appTrackList(self.carrier.Pointer(), "display-heads")
-    }
-
-    // Returns the connector name of a head.
-    fn Connector(self, id String) String {
-        sinty.ObjectText(self.carrier.Pointer(), "display-name." + id)
-    }
-
-    // Reports whether the compositor has enabled this output.
-    fn Enabled(self, id String) bool {
-        shellHeadInteger(self.carrier.Pointer(), "display-enabled", id) != 0
-    }
-
-    // Returns the modes advertised for the given head.
-    fn Modes(self, id String) texts.List {
-        appTrackList(self.carrier.Pointer(), "display-modes." + id)
-    }
-
-    // Returns the last complete configuration serial.
-    fn Serial(self) u32 {
-        const value = sinty.ObjectText(
-            self.carrier.Pointer(), "display-configuration-serial"
-        )
-        const serial = parse.U32(value) else { return 0 }
-        serial
-    }
-
-    // Runs the handler when a configuration or output changes.
-    fn OnChange(self, $handler fn() void) void {
-        sinty.OnObjectEvent(
-            self.carrier.Pointer(), "display-heads-changed", $handler
-        )
-    }
-
-    fn drop(&self) void {
-        if self.borrowed return
-        compositor.DetachOutputs(self.carrier)
-    }
-}
-
-// Creates the desktop's display manager before the Wayland roundtrip.
-fn NewDisplayManager() DisplayManager {
-    const carrier = gio.NewCancellable()
-    compositor.AttachOutputs(carrier)
-    DisplayManager {
-        carrier = carrier
-        borrowed = false
-    }
-}
-
-// A compositor mode in pixels and millihertz.
-struct ShellDisplayMode {
-    // Width in pixels.
+/// DisplayManager.Mode.
+struct DisplayMode {
     Width i32
-    // Height in pixels.
     Height i32
-    // Refresh rate in millihertz.
     Refresh i32
+    Preferred bool
 }
 
-fn readShellDisplayMode(value String) Option<ShellDisplayMode> {
-    const dimensions = texts.Split(value, 120)
-    if dimensions.Len() != 2 return .None
-    const vertical = texts.Split(dimensions.At(1), 64)
-    if vertical.Len() != 2 return .None
-    const width = parse.I32(dimensions.At(0)) else { return .None }
-    const height = parse.I32(vertical.At(0)) else { return .None }
-    const refresh = parse.I32(vertical.At(1)) else { return .None }
-    if width <= 0 || height <= 0 || refresh < 0 return .None
-    .Some(ShellDisplayMode { Width = width Height = height Refresh = refresh })
+fn copyDisplayMode(mode DisplayMode) DisplayMode {
+    DisplayMode { Width = mode.Width Height = mode.Height Refresh = mode.Refresh Preferred = mode.Preferred }
 }
 
-fn shellHeadInteger(store *void, field String, key String) i32 {
-    const value = parse.I32(sinty.ObjectText(store, field + "." + key)) else {
-        return 0
-    }
-    value
-}
-
-fn shellHeadScale(store *void, key String) f64 {
-    const value = parse.F64(sinty.ObjectText(store, "display-scale." + key))
-    else { return 1.0 }
-    if value <= 0.0 return 1.0
-    value
-}
-
-fn submitShellHead(
-    store *void,
-    key String,
-    changedMode String,
-    mode String,
-    enabled i32,
+struct displayMonitorRecord {
+    id u64
+    head String
+    name String
+    description String
+    make String
+    model String
+    serial String
+    physWidth i32
+    physHeight i32
+    x i32
+    y i32
+    scale f64
+    scaleFromConfig bool
     transform i32
-) void {
-    var current = sinty.ObjectText(store, "display-current-mode." + key)
-    if key == changedMode { current = mode + "" }
-    if current == "" || current == "0x0@0" {
-        current = sinty.ObjectText(store, "display-preferred-mode." + key)
-    }
-    const dimensions = match readShellDisplayMode(current) {
-        Some(found): found
-        None: ShellDisplayMode { Width = 0 Height = 0 Refresh = 0 }
-    }
-    compositor.ConfigureOutput(
-        key, enabled,
-        shellHeadInteger(store, "display-x", key),
-        shellHeadInteger(store, "display-y", key),
-        shellHeadScale(store, key), transform,
-        dimensions.Width, dimensions.Height, dimensions.Refresh, 2
-    )
+    enabled bool
+    vrrSupported bool
+    vrrEnabled bool
+    restoreRefresh i32
+    modes col.Vec<DisplayMode>
+    currentMode Option<DisplayMode>
 }
 
-methods DisplayManager {
-    // Returns the selected mode of an enabled output.
-    fn CurrentMode(self, key String) Option<ShellDisplayMode> {
-        const name = "display-current-mode." + key
-        readShellDisplayMode(sinty.ObjectText(self.carrier.Pointer(), name))
-    }
+struct displayManagerState {
+    started bool
+    session Option<wayland.Session>
+    monitors col.Vec<displayMonitorRecord>
+    nextId u64
+    shellMonitorName String
+    serial u32
+    topologyChanged bool
+    restoreTimeoutId u32
+    monitorsChanged sinty.Handlers
+}
 
-    // Submits an advertised mode and preserves the other outputs.
-    fn SelectMode(self, key String, mode ShellDisplayMode) bool {
-        const name = displayModeId(mode.Width, mode.Height, mode.Refresh)
-        const heads = self.Heads()
-        if !heads.Contains(key) || !self.Modes(key).Contains(name) return false
-        const serial = self.Serial()
-        const store = self.carrier.Pointer()
-        compositor.BeginOutputs(serial)
-        var index = 0
-        while index < heads.Len() {
-            const id = heads.At(index)
-            submitShellHead(store, id, key, name,
-                shellHeadInteger(store, "display-enabled", id),
-                self.Transform(id))
-            index += 1
-        }
-        compositor.FinishOutputs()
+@threadlocal
+var displayManager displayManagerState = displayManagerState {
+    started = false
+    session = .None
+    monitors = col.NewVec<displayMonitorRecord>()
+    nextId = 0
+    shellMonitorName = ""
+    serial = 0
+    topologyChanged = true
+    restoreTimeoutId = 0
+    monitorsChanged = sinty.NewHandlers()
+}
+
+/// DisplayManager.dpi_default_scale: a starting scale for a display with no saved setting, 1.0 whenever the
+/// reported size cannot be trusted.
+fn DisplayManagerDpiDefaultScale(physWidthMm i32, physHeightMm i32, pxWidth i32, pxHeight i32) f64 {
+    if physWidthMm <= 0 || physHeightMm <= 0 || pxWidth <= 0 || pxHeight <= 0 return 1.0
+    const w = reals.Of(i64.From(physWidthMm))
+    const h = reals.Of(i64.From(physHeightMm))
+    const diagMm = reals.Sqrt(w * w + h * h)
+    const diagIn = diagMm / 25.4
+    if diagIn < 1.0 return 1.0
+    const pw = reals.Of(i64.From(pxWidth))
+    const ph = reals.Of(i64.From(pxHeight))
+    const diagPx = reals.Sqrt(pw * pw + ph * ph)
+    const dpi = diagPx / diagIn
+    if sinty.FormFactorKindIsHandheld(sinty.FormFactorClassify("", physWidthMm, physHeightMm)) {
+        const steps = reals.Floor(dpi / displayHandheldDpiPerScale() * 4.0) / 4.0
+        return reals.Larger(1.0, reals.Smaller(displayHandheldMaxScale(), steps))
+    }
+    if dpi >= displayDesktopHidpi() return 2.0
+    1.0
+}
+
+fn displayClampScale(value f64) f64 {
+    if !(value >= displayMinScale()) return displayMinScale()
+    if !(value <= displayMaxScale()) return displayMaxScale()
+    value
+}
+
+fn displayTransformName(t i32) String {
+    if t == 1 return "90"
+    if t == 2 return "180"
+    if t == 3 return "270"
+    if t == 4 return "flipped"
+    if t == 5 return "flipped-90"
+    if t == 6 return "flipped-180"
+    if t == 7 return "flipped-270"
+    "normal"
+}
+
+/// DisplayManager.get_default: attaches to the compositor's output manager on first use.
+fn DisplayManagerDefault() DisplayManager {
+    const fresh = displayManager.Edit(fn(&state displayManagerState) bool {
+        if state.started return false
+        state.started = true
         true
+    })
+    if fresh {
+        const session = wayland.NewSession()
+        displayManager.Edit(fn(&state displayManagerState) void capture(session) { state.session = .Some(session) })
+        wayland.AttachOutputs(session, fn($event wayland.OutputEvent) void { DisplayManager {}.onOutputEvent(event) })
     }
+    DisplayManager {}
 }
 
-// Policy for configuring a connected display head.
-struct DisplayHeadPolicy {
-    enabled i32
-    transform i32
+fn displayEachMonitor(visit fn(DisplayMonitor) void) void {
+    const ids = displayManager.Edit(fn(&state displayManagerState) col.Vec<u64> {
+        var found = col.NewVec<u64>()
+        state.monitors.Each(fn(index i32, record displayMonitorRecord) void capture(&found) {
+            discard index
+            found.Push(record.id)
+        })
+        found
+    })
+    ids.Each(fn(index i32, id u64) void capture(visit) {
+        discard index
+        visit(DisplayMonitor { id = id })
+    })
 }
 
-methods DisplayManager {
-    // Selects the output transform.
-    fn Transform(self, id String) i32 {
-        shellHeadInteger(self.carrier.Pointer(), "display-transform", id)
-    }
+fn displayMonitorByHead(key String) Option<DisplayMonitor> {
+    displayManager.Edit(fn(&state displayManagerState) Option<DisplayMonitor> capture(key) {
+        var found Option<DisplayMonitor> = .None
+        state.monitors.Each(fn(index i32, record displayMonitorRecord) void capture(key, &found) {
+            discard index
+            if found.IsNone() && text.Equal(record.head, key) { found = .Some(DisplayMonitor { id = record.id }) }
+        })
+        found
+    })
+}
 
-    // Chooses a preferred display mode.
-    fn PreferredMode(self, id String) Option<ShellDisplayMode> {
-        readShellDisplayMode(sinty.ObjectText(self.carrier.Pointer(),
-                "display-preferred-mode." + id))
-    }
-
-    // Applies the display policy to the connected heads.
-    fn ApplyPolicy(
-        self,
-        choose fn(String, String, i32, i32) DisplayHeadPolicy
-    ) void {
-        const store = self.carrier.Pointer()
-        const heads = self.Heads()
-        var values = texts.NewList()
-        var changed = false
-        var live = 0
+fn displayEditMonitor<R>(id u64, fallback R, change fn(&displayMonitorRecord) R) R {
+    displayManager.Edit(fn(&state displayManagerState) R capture(id, fallback, change) {
         var index = 0
-        while index < heads.Len() {
-            const id = heads.At(index)
-            index += 1
-            const enabled = shellHeadInteger(store, "display-enabled", id)
-            const transform = self.Transform(id)
-            const next = choose(id, self.Connector(id), enabled, transform)
-            if next.enabled != enabled || next.transform != transform {
-                changed = true
+        while index < state.monitors.Len() {
+            var matched = false
+            state.monitors.Visit(index, fn(record displayMonitorRecord) void capture(id, &matched) { matched = record.id == id })
+            if matched {
+                var result = fallback
+                state.monitors.Edit(index, fn(&record displayMonitorRecord) void capture(change, &result) { result = change(&record) })
+                return result
             }
-            if next.enabled != 0 { live += 1 }
-            values.Append(format.I32(next.enabled) + " " +
-                format.I32(next.transform))
-        }
-        if !changed || live == 0 return
-        compositor.BeginOutputs(self.Serial())
-        index = 0
-        while index < heads.Len() {
-            const id = heads.At(index)
-            const update = texts.Split(values.At(index), 32)
-            submitShellHead(store, id, "", "", signedOf(update.At(0)),
-                signedOf(update.At(1)))
             index += 1
         }
-        compositor.FinishOutputs()
+        fallback
+    })
+}
+
+fn displayChangeMonitor(id u64, change fn(&displayMonitorRecord) void) void {
+    discard displayEditMonitor<bool>(id, false, fn(&record displayMonitorRecord) bool capture(change) {
+        change(&record)
+        true
+    })
+}
+
+/// DisplayManager.Monitor: one output as the shell sees and edits it.
+struct DisplayMonitor {
+    id u64
+
+    fn Same(self, other DisplayMonitor) bool { self.id == other.id }
+
+    fn HeadKey(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.head) }) }
+    fn Name(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.name) }) }
+    fn Description(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.description) }) }
+    fn Make(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.make) }) }
+    fn Model(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.model) }) }
+    fn Serial(self) String { displayEditMonitor<String>(self.id, "", fn(&m displayMonitorRecord) String { text.Copy(m.serial) }) }
+    fn PhysWidth(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.physWidth }) }
+    fn PhysHeight(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.physHeight }) }
+    fn X(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.x }) }
+    fn Y(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.y }) }
+    fn Scale(self) f64 { displayEditMonitor<f64>(self.id, 1.0, fn(&m displayMonitorRecord) f64 { m.scale }) }
+    fn ScaleFromConfig(self) bool { displayEditMonitor<bool>(self.id, false, fn(&m displayMonitorRecord) bool { m.scaleFromConfig }) }
+    fn Transform(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.transform }) }
+    fn Enabled(self) bool { displayEditMonitor<bool>(self.id, false, fn(&m displayMonitorRecord) bool { m.enabled }) }
+    fn VrrSupported(self) bool { displayEditMonitor<bool>(self.id, false, fn(&m displayMonitorRecord) bool { m.vrrSupported }) }
+    fn VrrEnabled(self) bool { displayEditMonitor<bool>(self.id, false, fn(&m displayMonitorRecord) bool { m.vrrEnabled }) }
+    fn RestoreRefresh(self) i32 { displayEditMonitor<i32>(self.id, 0, fn(&m displayMonitorRecord) i32 { m.restoreRefresh }) }
+
+    fn SetX(self, value i32) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.x = value }) }
+    fn SetY(self, value i32) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.y = value }) }
+    fn SetScale(self, value f64) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.scale = value }) }
+    fn SetScaleFromConfig(self, value bool) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.scaleFromConfig = value }) }
+    fn SetTransform(self, value i32) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.transform = value }) }
+    fn SetEnabled(self, value bool) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.enabled = value }) }
+    fn SetVrrSupported(self, value bool) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.vrrSupported = value }) }
+    fn SetVrrEnabled(self, value bool) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.vrrEnabled = value }) }
+    fn SetRestoreRefresh(self, value i32) void { displayChangeMonitor(self.id, fn(&m displayMonitorRecord) void capture(value) { m.restoreRefresh = value }) }
+
+    fn Modes(self) col.Vec<DisplayMode> {
+        displayEditMonitor<col.Vec<DisplayMode>>(self.id, col.NewVec<DisplayMode>(), fn(&m displayMonitorRecord) col.Vec<DisplayMode> {
+            var copy = col.NewVec<DisplayMode>()
+            m.modes.Each(fn(index i32, mode DisplayMode) void capture(&copy) {
+                discard index
+                copy.Push(copyDisplayMode(mode))
+            })
+            copy
+        })
     }
+
+    fn CurrentMode(self) Option<DisplayMode> {
+        displayEditMonitor<Option<DisplayMode>>(self.id, .None, fn(&m displayMonitorRecord) Option<DisplayMode> {
+            match m.currentMode {
+                Some(mode): .Some(copyDisplayMode(mode))
+                None: .None
+            }
+        })
+    }
+
+    fn SetCurrentMode(self, mode Option<DisplayMode>) void {
+        discard displayEditMonitor<bool>(self.id, false, fn(&m displayMonitorRecord) bool capture(mode) {
+            m.currentMode = match mode {
+                Some(found): .Some(copyDisplayMode(found))
+                None: .None
+            }
+            true
+        })
+    }
+
+    /// Monitor.saved_refresh.
+    fn SavedRefresh(self) i32 {
+        const current = self.CurrentMode() else { return 0 }
+        const restore = self.RestoreRefresh()
+        if restore > 0 return restore
+        current.Refresh
+    }
+}
+
+/// DisplayManager: the outputs the compositor reports, the saved layout and its application.
+struct DisplayManager {
+    fn OnMonitorsChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        displayManager.Edit(fn(&state displayManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.monitorsChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectMonitorsChanged(self, handlerId i32) void {
+        displayManager.Edit(fn(&state displayManagerState) void capture(handlerId) { state.monitorsChanged.Remove(handlerId) })
+    }
+
+    fn emitMonitorsChanged(self) void {
+        const handlers = displayManager.Edit(fn(&state displayManagerState) sinty.HandlerBatch { state.monitorsChanged.Take() })
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        displayManager.Edit(fn(&state displayManagerState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.monitorsChanged.Restore($found)
+        })
+    }
+
+    fn ShellMonitorName(self) String {
+        displayManager.Edit(fn(&state displayManagerState) String { text.Copy(state.shellMonitorName) })
+    }
+
+    fn SetShellMonitorName(self, name String) void {
+        displayManager.Edit(fn(&state displayManagerState) void capture(name) { state.shellMonitorName = text.Copy(name) })
+    }
+
+    fn applyDpiDefaults(self) void {
+        displayEachMonitor(fn(m DisplayMonitor) void {
+            if m.ScaleFromConfig() return
+            var pw = 0
+            var ph = 0
+            match m.CurrentMode() {
+                Some(mode): {
+                    pw = mode.Width
+                    ph = mode.Height
+                }
+                None: {}
+            }
+            const d = DisplayManagerDpiDefaultScale(m.PhysWidth(), m.PhysHeight(), pw, ph)
+            if d != m.Scale() {
+                sit.Message("", gio.StrdupPrintf("DisplayManager: %s has no saved scale, defaulting to %.2f (%dx%d px, %dx%d mm)", [
+                    gio.PrintfS(m.Name()), gio.PrintfF(d), gio.PrintfD(i64.From(pw)), gio.PrintfD(i64.From(ph)),
+                    gio.PrintfD(i64.From(m.PhysWidth())), gio.PrintfD(i64.From(m.PhysHeight()))
+                ]))
+                m.SetScale(d)
+            }
+        })
+    }
+
+    fn onOutputEvent(self, event wayland.OutputEvent) void {
+        match event {
+            HeadAdded(key): self.HandleAddHead(key)
+            HeadIdentified(key): {
+                var make = ""
+                var model = ""
+                var serial = ""
+                discard wayland.VisitOutputHead(key, fn(head wayland.OutputHead) void capture(&make, &model, &serial) {
+                    make = text.Copy(head.Make)
+                    model = text.Copy(head.Model)
+                    serial = text.Copy(head.SerialNumber)
+                })
+                self.HandleUpdateHeadInfo(key, make, model, serial)
+            }
+            HeadUpdated(key): {
+                var found Option<wayland.OutputHead> = .None
+                discard wayland.VisitOutputHead(key, fn(head wayland.OutputHead) void capture(&found) {
+                    found = .Some(wayland.OutputHead {
+                        Key = text.Copy(head.Key) Name = text.Copy(head.Name) Description = text.Copy(head.Description)
+                        Make = "" Model = "" SerialNumber = ""
+                        PhysicalWidth = head.PhysicalWidth PhysicalHeight = head.PhysicalHeight X = head.X Y = head.Y
+                        Transform = head.Transform Scale = head.Scale Enabled = head.Enabled
+                        Modes = col.NewVec<wayland.OutputMode>() CurrentMode = .None PreferredMode = .None AdaptiveSync = 0
+                    })
+                })
+                const head = found else { return }
+                self.HandleUpdateHead(key, head.Name, head.Description, head.PhysicalWidth, head.PhysicalHeight,
+                    head.X, head.Y, head.Transform, head.Scale, head.Enabled)
+            }
+            ModeAdded(added): self.HandleAddMode(added.Key, added.Mode.Width, added.Mode.Height, added.Mode.Refresh, added.Preferred)
+            CurrentModeChanged(current): self.HandleSetCurrentMode(current.Key, current.Mode.Width, current.Mode.Height, current.Mode.Refresh)
+            HeadRemoved(key): self.HandleRemoveHead(key)
+            AdaptiveSyncChanged(key): {
+                var sync u32 = 0
+                discard wayland.VisitOutputHead(key, fn(head wayland.OutputHead) void capture(&sync) { sync = head.AdaptiveSync })
+                self.HandleAdaptiveSyncChanged(key, sync)
+            }
+            Done(serial): self.HandleSetSerial(serial)
+        }
+    }
+
+    fn HandleAddHead(self, head String) void {
+        displayManager.Edit(fn(&state displayManagerState) void capture(head) {
+            state.nextId += 1
+            state.monitors.Push(displayMonitorRecord {
+                id = state.nextId head = text.Copy(head) name = "" description = "" make = "" model = "" serial = ""
+                physWidth = 0 physHeight = 0 x = 0 y = 0 scale = 1.0 scaleFromConfig = false transform = 0 enabled = true
+                vrrSupported = false vrrEnabled = false restoreRefresh = 0 modes = col.NewVec<DisplayMode>() currentMode = .None
+            })
+            state.topologyChanged = true
+        })
+        self.emitMonitorsChanged()
+    }
+
+    fn HandleUpdateHeadInfo(self, head String, make String, model String, serial String) void {
+        const m = displayMonitorByHead(head) else { return }
+        discard displayEditMonitor<bool>(m.id, false, fn(&r displayMonitorRecord) bool capture(make, model, serial) {
+            r.make = text.Copy(make)
+            r.model = text.Copy(model)
+            r.serial = text.Copy(serial)
+            true
+        })
+        self.emitMonitorsChanged()
+    }
+
+    fn HandleUpdateHead(
+        self, head String, name String, description String, physW i32, physH i32, x i32, y i32, transform i32,
+        scale f64, enabled bool
+    ) void {
+        const m = displayMonitorByHead(head) else { return }
+        discard displayEditMonitor<bool>(m.id, false, fn(&r displayMonitorRecord) bool capture(name, description, physW, physH, x, y,
+            transform, scale, enabled) {
+            r.name = text.Copy(name)
+            r.description = text.Copy(description)
+            r.physWidth = physW
+            r.physHeight = physH
+            r.x = x
+            r.y = y
+            r.transform = transform
+            r.scale = displayClampScale(scale)
+            r.enabled = enabled
+            true
+        })
+        self.emitMonitorsChanged()
+    }
+
+    fn HandleAddMode(self, head String, width i32, height i32, refresh i32, preferred bool) void {
+        const m = displayMonitorByHead(head) else { return }
+        discard displayEditMonitor<bool>(m.id, false, fn(&r displayMonitorRecord) bool capture(width, height, refresh, preferred) {
+            const mode = DisplayMode { Width = width Height = height Refresh = refresh Preferred = preferred }
+            r.modes.Push(copyDisplayMode(mode))
+            if preferred && r.currentMode.IsNone() { r.currentMode = .Some(mode) }
+            true
+        })
+    }
+
+    fn HandleSetCurrentMode(self, head String, width i32, height i32, refresh i32) void {
+        const m = displayMonitorByHead(head) else { return }
+        discard displayEditMonitor<bool>(m.id, false, fn(&r displayMonitorRecord) bool capture(width, height, refresh) {
+            var chosen Option<DisplayMode> = .None
+            r.modes.Each(fn(index i32, mode DisplayMode) void capture(width, height, refresh, &chosen) {
+                discard index
+                if chosen.IsNone() && mode.Width == width && mode.Height == height && mode.Refresh == refresh {
+                    chosen = .Some(copyDisplayMode(mode))
+                }
+            })
+            match chosen {
+                Some(mode): { r.currentMode = .Some(mode) }
+                None: {}
+            }
+            true
+        })
+    }
+
+    fn HandleRemoveHead(self, head String) void {
+        const removed = displayManager.Edit(fn(&state displayManagerState) bool capture(head) {
+            var index = 0
+            while index < state.monitors.Len() {
+                var matched = false
+                state.monitors.Visit(index, fn(record displayMonitorRecord) void capture(head, &matched) {
+                    matched = text.Equal(record.head, head)
+                })
+                if matched {
+                    discard state.monitors.RemoveAt(index)
+                    state.topologyChanged = true
+                    return true
+                }
+                index += 1
+            }
+            false
+        })
+        if removed { self.emitMonitorsChanged() }
+    }
+
+    fn HandleAdaptiveSyncChanged(self, head String, sync u32) void {
+        const m = displayMonitorByHead(head) else { return }
+        m.SetVrrSupported(true)
+        m.SetVrrEnabled(sync == 1)
+        self.emitMonitorsChanged()
+    }
+
+    fn HandleSetSerial(self, serial u32) void {
+        const schedule = displayManager.Edit(fn(&state displayManagerState) bool capture(serial) {
+            state.serial = serial
+            if !state.topologyChanged return false
+            state.topologyChanged = false
+            if state.restoreTimeoutId != 0 { discard sit.RemoveSource(state.restoreTimeoutId) }
+            state.restoreTimeoutId = 0
+            true
+        })
+        if !schedule return
+        const id = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool {
+            displayManager.Edit(fn(&state displayManagerState) void { state.restoreTimeoutId = 0 })
+            DisplayManager {}.LoadAndApplySaved()
+            false
+        })
+        displayManager.Edit(fn(&state displayManagerState) void capture(id) { state.restoreTimeoutId = id })
+    }
+
+    fn GetMonitors(self) col.Vec<DisplayMonitor> {
+        var list = col.NewVec<DisplayMonitor>()
+        displayEachMonitor(fn(m DisplayMonitor) void capture(&list) { list.Push(m) })
+        list
+    }
+
+    fn configPath(self) String {
+        gio.BuildFilename(gio.BuildFilename(gio.XdgUserConfigDir(), "singularity"), "displays.json")
+    }
+
+    fn saveLabwcOutputXml(self) void {
+        var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<outputs>\n"
+        displayEachMonitor(fn(m DisplayMonitor) void capture(&xml) {
+            var mw = 0
+            var mh = 0
+            var mr = 0
+            match m.CurrentMode() {
+                Some(mode): {
+                    mw = mode.Width
+                    mh = mode.Height
+                    mr = m.SavedRefresh()
+                }
+                None: {}
+            }
+            xml = xml + "  <output name=\"" + m.Name() + "\">\n"
+            xml = xml + gio.StrdupPrintf("    <mode width=\"%d\" height=\"%d\" refresh=\"%d\"/>\n",
+                [gio.PrintfD(i64.From(mw)), gio.PrintfD(i64.From(mh)), gio.PrintfD(i64.From(mr))])
+            xml = xml + gio.StrdupPrintf("    <position x=\"%d\" y=\"%d\"/>\n", [gio.PrintfD(i64.From(m.X())), gio.PrintfD(i64.From(m.Y()))])
+            xml = xml + gio.StrdupPrintf("    <scale>%.4f</scale>\n", [gio.PrintfF(m.Scale())])
+            xml = xml + "    <transform>" + displayTransformName(m.Transform()) + "</transform>\n"
+            const enabled = if m.Enabled() { "yes" } else { "no" }
+            xml = xml + "    <enabled>" + enabled + "</enabled>\n"
+            const sync = if m.VrrEnabled() { "yes" } else { "no" }
+            xml = xml + "    <adaptiveSync>" + sync + "</adaptiveSync>\n"
+            DisplayColorDefault().AppendOutputXml(&xml, m)
+            xml = xml + "  </output>\n"
+        })
+        xml = xml + "</outputs>\n"
+        if LabwcBackendDefault().WriteConfig("output.xml", xml) { sit.Message("", "DisplayManager: saved labwc output.xml") }
+    }
+
+    fn ApplyColor(self) void {
+        self.saveLabwcOutputXml()
+        LabwcBackendDefault().Reconfigure()
+    }
+
+    fn SaveConfiguration(self) void {
+        const dir = gio.BuildFilename(gio.XdgUserConfigDir(), "singularity")
+        discard gio.MkdirWithParents(dir, 493)
+        var writer = json.NewWriter(true)
+        writer.BeginObject()
+        writer.SetMemberName("shell_monitor")
+        writer.AddStringValue(self.ShellMonitorName())
+        writer.SetMemberName("monitors")
+        writer.BeginArray()
+        displayEachMonitor(fn(m DisplayMonitor) void capture(&writer) {
+            writer.BeginObject()
+            writer.SetMemberName("name")
+            writer.AddStringValue(m.Name())
+            writer.SetMemberName("x")
+            writer.AddIntValue(i64.From(m.X()))
+            writer.SetMemberName("y")
+            writer.AddIntValue(i64.From(m.Y()))
+            writer.SetMemberName("scale")
+            writer.AddDoubleValue(m.Scale())
+            writer.SetMemberName("transform")
+            writer.AddIntValue(i64.From(m.Transform()))
+            writer.SetMemberName("enabled")
+            writer.AddBooleanValue(m.Enabled())
+            writer.SetMemberName("vrr_enabled")
+            writer.AddBooleanValue(m.VrrEnabled())
+            match m.CurrentMode() {
+                Some(mode): {
+                    writer.SetMemberName("mode_w")
+                    writer.AddIntValue(i64.From(mode.Width))
+                    writer.SetMemberName("mode_h")
+                    writer.AddIntValue(i64.From(mode.Height))
+                    writer.SetMemberName("mode_r")
+                    writer.AddIntValue(i64.From(m.SavedRefresh()))
+                }
+                None: {}
+            }
+            writer.EndObject()
+        })
+        writer.EndArray()
+        writer.EndObject()
+        const path = self.configPath()
+        match gio.FileSetContents(path, bytes.FromText(writer.Text())) {
+            Ok(_): sit.Message("", "DisplayManager: config saved to " + path)
+            Err(problem): sit.Warning("", "DisplayManager: save failed: " + problem.Message)
+        }
+        self.saveLabwcOutputXml()
+    }
+
+    fn LoadAndApplySaved(self) void {
+        const path = self.configPath()
+        if !gio.FileTest(path, gio.FileTestExists()) {
+            self.applyDpiDefaults()
+            self.ApplyConfiguration()
+            return
+        }
+        const data = match gio.FileGetContents(path) {
+            Ok(found): found
+            Err(problem): {
+                sit.Warning("", "DisplayManager: load failed: " + problem.Message)
+                return
+            }
+        }
+        const source = data.Text() else {
+            sit.Warning("", "DisplayManager: load failed: " + path + ": invalid UTF-8")
+            return
+        }
+        if text.ByteLen(texts.Trim(source)) == 0 {
+            sit.Warning("", "DisplayManager: malformed config")
+            return
+        }
+        const root = match tree.Parse(source) {
+            Ok(value): value
+            Err(problem): {
+                const described = json.ErrorText(source, problem)
+                const tail = text.Slice(described, 6, text.ByteLen(described)) else { described }
+                sit.Warning("", "DisplayManager: load failed: " + path + tail)
+                return
+            }
+        }
+        var entries = match root {
+            Object(object): {
+                var top = object
+                match top.Take("shell_monitor") {
+                    Some(value): {
+                        const name = json.TextOf(value) else { "" }
+                        self.SetShellMonitorName(name)
+                    }
+                    None: {}
+                }
+                match json.TakeArray(&top, "monitors") {
+                    Some(list): list
+                    None: {
+                        sit.Warning("", "DisplayManager: malformed config (no monitors key)")
+                        return
+                    }
+                }
+            }
+            Array(list): list
+            _: {
+                sit.Warning("", "DisplayManager: malformed config")
+                return
+            }
+        }
+        while true {
+            const next = entries.PopFront() else { break }
+            match next {
+                Object(found): self.applySavedEntry(found)
+                _: {}
+            }
+        }
+        self.applyDpiDefaults()
+        sit.Message("", "DisplayManager: loaded saved config from " + path)
+        self.ApplyConfiguration()
+    }
+
+    fn applySavedEntry(self, $entry tree.Object) void {
+        var obj = entry
+        const nameValue = obj.Take("name") else { return }
+        const name = json.TextOf(nameValue) else { "" }
+        const target = displayFindByName(name) else { return }
+        target.SetX(sinty.CastI32(json.TakeInt(&obj, "x", 0)))
+        target.SetY(sinty.CastI32(json.TakeInt(&obj, "y", 0)))
+        var scale = 0.0
+        match obj.Take("scale") {
+            Some(value): { scale = json.DoubleOf(value) }
+            None: {}
+        }
+        target.SetScale(displayClampScale(scale))
+        target.SetScaleFromConfig(true)
+        target.SetTransform(sinty.CastI32(json.TakeInt(&obj, "transform", 0)))
+        var enabled = false
+        match obj.Take("enabled") {
+            Some(value): { enabled = json.BoolOf(value) }
+            None: {}
+        }
+        target.SetEnabled(enabled)
+        match obj.Take("vrr_enabled") {
+            Some(value): target.SetVrrEnabled(json.BoolOf(value))
+            None: {}
+        }
+        match obj.Take("mode_w") {
+            Some(value): {
+                const mw = sinty.CastI32(json.IntOf(value))
+                const mh = sinty.CastI32(json.TakeInt(&obj, "mode_h", 0))
+                const mr = sinty.CastI32(json.TakeInt(&obj, "mode_r", 0))
+                var chosen Option<DisplayMode> = .None
+                target.Modes().Each(fn(index i32, mode DisplayMode) void capture(mw, mh, mr, &chosen) {
+                    discard index
+                    if chosen.IsNone() && mode.Width == mw && mode.Height == mh && mode.Refresh == mr {
+                        chosen = .Some(copyDisplayMode(mode))
+                    }
+                })
+                match chosen {
+                    Some(mode): target.SetCurrentMode(.Some(mode))
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn ApplyConfiguration(self) void {
+        const serial = displayManager.Edit(fn(&state displayManagerState) u32 { state.serial })
+        wayland.BeginOutputs(serial)
+        displayEachMonitor(fn(m DisplayMonitor) void {
+            var modeW = 0
+            var modeH = 0
+            var modeR = 0
+            match m.CurrentMode() {
+                Some(mode): {
+                    modeW = mode.Width
+                    modeH = mode.Height
+                    modeR = mode.Refresh
+                }
+                None: {}
+            }
+            var vrr = 2
+            if m.VrrSupported() { vrr = if m.VrrEnabled() { 1 } else { 0 } }
+            const enabled = if m.Enabled() { 1 } else { 0 }
+            wayland.ConfigureOutput(m.HeadKey(), enabled, m.X(), m.Y(), m.Scale(), m.Transform(), modeW, modeH, modeR, vrr)
+        })
+        wayland.FinishOutputs()
+    }
+
+    fn ResizeNestedOutput(self, width i32, height i32) bool {
+        const serial = displayManager.Edit(fn(&state displayManagerState) u32 { state.serial })
+        var done = false
+        displayEachMonitor(fn(m DisplayMonitor) void capture(serial, width, height, &done) {
+            if done return
+            if !m.Enabled() || !text.StartsWith(m.Name(), "WL-") return
+            wayland.BeginOutputs(serial)
+            wayland.ConfigureOutput(m.HeadKey(), 1, m.X(), m.Y(), m.Scale(), m.Transform(), width, height, 0, 2)
+            wayland.FinishOutputs()
+            done = true
+        })
+        done
+    }
+
+    fn GetShellMonitor(self) Option<DisplayMonitor> {
+        const name = self.ShellMonitorName()
+        if text.ByteLen(name) == 0 return .None
+        displayFindByName(name)
+    }
+
+    fn ApplyShellMonitor(self) void {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        discard settings.SetString("shell-monitor", self.ShellMonitorName())
+        self.SaveConfiguration()
+    }
+}
+
+fn displayFindByName(name String) Option<DisplayMonitor> {
+    var found Option<DisplayMonitor> = .None
+    displayEachMonitor(fn(m DisplayMonitor) void capture(name, &found) {
+        if found.IsNone() && text.Equal(m.Name(), name) { found = .Some(m) }
+    })
+    found
 }

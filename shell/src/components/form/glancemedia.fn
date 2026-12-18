@@ -1,250 +1,288 @@
 package shell
 
-import sinty.i18n
+import sinty
+import sinty.collections as col
+import sinty.services as services
 import sit
-import sit.pango as pango
+import sit.gio as gio
 import std.text
 
-// Snapshot of active MPRIS playback state rendered by GlanceMedia.
-struct GlanceMediaState {
-    // True when a media player is active.
-    Active bool
-    // True when currently playing (false when paused).
-    Playing bool
-    // Track title.
-    Title String
-    // Track artist.
-    Artist String
-    // Source player display name.
-    SourceName String
-    // Local file path to cached album art, if available.
-    CoverPath String
-    // Current playback position in microseconds.
-    PositionUs i64
-    // Total track duration in microseconds.
-    LengthUs i64
+struct glanceMediaState {
+    sig i32
+    tick u32
+    coverSerial u32
+    expand sinty.Handlers
 }
 
-fn newMediaControlButton(
-    iconName String,
-    tooltip String,
-    $onClick fn() void
-) sit.Button {
-    const img = sit.NewImageFromIconName(iconName)
-    const btn = sit.NewButton()
-    btn.SetChild(img)
-    btn.AddCssClass("glance-round")
-    btn.SetTooltipText(tooltip)
-    discard btn.ConnectClicked(fn() void capture($onClick) {
-        onClick()
-    })
-    btn
-}
+@threadlocal
+var glanceMedias col.Map<glanceMediaState> = col.NewMap<glanceMediaState>()
 
-// Compact or full-size now-playing card used on Car and Smart Display forms.
+/// GlanceMedia.
 struct GlanceMedia {
-    // Root vertical container box.
     Root sit.Box
-    // True for full-size mode with progress bar.
-    Full bool
-    // Album artwork image widget.
-    Artwork sit.Image
-    // Source application label.
-    SourceLabel sit.Label
-    // Track title label.
-    TitleLabel sit.Label
-    // Track artist label.
-    ArtistLabel sit.Label
-    // Playback progress bar (visible only in Full mode).
-    Progress sit.ProgressBar
-    // Play/pause button icon updated with playback state.
-    PlayIcon sit.Image
-    // Container holding track metadata and controls.
-    InfoBox sit.Box
-    // Empty placeholder shown when nothing is playing.
-    EmptyBox sit.Box
-    // Configured artwork square size in pixels.
-    CoverSize i32
+    artwork sinty.MediaArtwork
+    title sit.Label
+    artist sit.Label
+    source sit.Label
+    progress sit.ProgressBar
+    playIcon sit.Image
+    controls sit.Box
+    empty sit.Box
+    info sit.Box
+    full bool
 
-    // Updates artwork pixel size.
-    fn SetCoverSize(&self, size i32) void {
-        self.CoverSize = size
-        self.Artwork.SetPixelSize(size)
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    fn share(self) GlanceMedia {
+        GlanceMedia {
+            Root = self.Root artwork = self.artwork title = self.title artist = self.artist source = self.source
+            progress = self.progress playIcon = self.playIcon controls = self.controls empty = self.empty info = self.info full = self.full
+        }
     }
 
-    fn updateProgress(self, state GlanceMediaState) void {
-        if !self.Full || state.LengthUs <= 0 return
-        const pos = f64.From(state.PositionUs) else {
-            return
-        }
-        const total = f64.From(state.LengthUs) else {
-            return
-        }
-        var frac = pos / total
-        if frac < 0.0 {
-            frac = 0.0
-        }
-        if frac > 1.0 {
-            frac = 1.0
-        }
-        self.Progress.SetFraction(frac)
+    fn change(self, apply fn(&glanceMediaState) void) void {
+        const key = self.key()
+        glanceMedias.Edit(fn(&table col.Map<glanceMediaState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state glanceMediaState) void capture(apply) { apply(&state) })
+        })
     }
 
-    // Updates visible widgets, labels, cover art and progress from state.
-    fn Update(self, state GlanceMediaState) void {
-        const active = state.Active && (state.Title != "" || state.Artist != "")
-        self.Artwork.SetVisible(active)
-        self.InfoBox.SetVisible(active)
-        self.EmptyBox.SetVisible(!active)
-        if !active return
+    fn snapshot(self) glanceMediaState {
+        const key = self.key()
+        glanceMedias.Edit(fn(&table col.Map<glanceMediaState>) glanceMediaState capture(key) {
+            var found = glanceMediaState { sig = 0 tick = 0 coverSerial = 0xFFFFFFFF expand = sinty.NewHandlers() }
+            discard table.Visit(key, fn(state glanceMediaState) void capture(&found) {
+                found = glanceMediaState { sig = state.sig tick = state.tick coverSerial = state.coverSerial expand = sinty.NewHandlers() }
+            })
+            found
+        })
+    }
 
-        var title = text.Copy(state.Title)
-        if title == "" {
-            title = i18n.Tr("Unknown Title")
+    /// GlanceMedia.cover_size.
+    fn CoverSize(self) i32 { self.artwork.Size() }
+
+    fn SetCoverSize(self, value i32) void { self.artwork.SetSize(value) }
+
+    /// Signal expand.
+    fn OnExpand(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state glanceMediaState) void capture(&pending, &id) {
+            const taken = replace pending with .None
+            match taken {
+                Some(callback): { id = state.expand.Add($callback) }
+                None: {}
+            }
+        })
+        id
+    }
+
+    fn DisconnectExpand(self, id i32) void {
+        self.change(fn(&state glanceMediaState) void capture(id) { state.expand.Remove(id) })
+    }
+
+    fn emitExpand(self) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state glanceMediaState) void capture(&taken) { taken = .Some(state.expand.Take()) })
+        const batch = taken else { return }
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        self.change(fn(&state glanceMediaState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.expand.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    fn dispose(self) void {
+        self.stopTicking()
+        const sig = self.snapshot().sig
+        if sig != 0 {
+            services.NowPlayingCacheDefault().DisconnectChanged(sig)
+            self.change(fn(&state glanceMediaState) void { state.sig = 0 })
         }
-        self.TitleLabel.SetText(title)
-        self.ArtistLabel.SetText(state.Artist)
-        self.ArtistLabel.SetVisible(state.Artist != "")
+        const key = self.key()
+        glanceMedias.Edit(fn(&table col.Map<glanceMediaState>) void capture(key) { discard table.Remove(key) })
+    }
 
-        var src = text.Copy(state.SourceName)
-        if src == "" {
-            src = i18n.Tr("Now Playing")
+    fn update(self) void {
+        const np = services.NowPlayingCacheDefault()
+        const active = np.Active() && (np.Title() != "" || np.Artist() != "")
+        self.artwork.Widget.SetVisible(active)
+        self.info.SetVisible(active)
+        self.empty.SetVisible(!active)
+        if !active {
+            self.stopTicking()
+            return
         }
-        self.SourceLabel.SetText(src)
-
-        if state.CoverPath != "" {
-            self.Artwork.SetFromFile(state.CoverPath)
+        const title = np.Title()
+        self.title.SetLabel(if title != "" { title } else { gio.Gettext("Unknown Title") })
+        const artist = np.Artist()
+        self.artist.SetLabel(artist)
+        self.artist.SetVisible(artist != "")
+        const appId = np.AppId()
+        var sourceName = gio.Gettext("Now Playing")
+        if appId != "" {
+            const desktopId = if text.EndsWith(appId, ".desktop") { text.Copy(appId) } else { appId + ".desktop" }
+            match gio.NewDesktopAppInfo(desktopId) {
+                Some(found): { sourceName = found.GetDisplayName() }
+                None: {}
+            }
+        }
+        self.source.SetLabel(sourceName)
+        self.artwork.SetApp(appId)
+        const serial = np.CoverSerial()
+        if serial != self.snapshot().coverSerial {
+            self.change(fn(&state glanceMediaState) void capture(serial) { state.coverSerial = serial })
+            var cover Option<sit.Paintable> = .None
+            const path = np.CoverPath()
+            if path != "" {
+                match sit.NewTextureFromFilename(path) {
+                    Ok(texture): { cover = .Some(texture.AsPaintable()) }
+                    Err(problem): { discard problem }
+                }
+            }
+            self.artwork.SetCover(cover)
+        }
+        self.playIcon.SetFromIconName(if np.Playing() { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+        self.updatePosition()
+        if self.full && np.Playing() && np.LengthUs() > 0 && self.Root.GetMapped() {
+            if self.snapshot().tick == 0 {
+                const media = self.share()
+                const tick = sit.AddTimeoutSeconds(1, fn() bool capture(media) {
+                    media.updatePosition()
+                    true
+                })
+                self.change(fn(&state glanceMediaState) void capture(tick) { state.tick = tick })
+            }
         } else {
-            self.Artwork.SetFromIconName("audio-x-generic-symbolic")
+            self.stopTicking()
         }
+    }
 
-        if state.Playing {
-            self.PlayIcon.SetFromIconName("media-playback-pause-symbolic")
-        } else {
-            self.PlayIcon.SetFromIconName("media-playback-start-symbolic")
-        }
-        self.updateProgress(state)
+    fn updatePosition(self) void {
+        const np = services.NowPlayingCacheDefault()
+        const length = np.LengthUs()
+        if !self.full || length <= 0 return
+        var fraction = f64.From(np.PositionUs()) / f64.From(length)
+        if fraction < 0.0 { fraction = 0.0 }
+        if fraction > 1.0 { fraction = 1.0 }
+        self.progress.SetFraction(fraction)
+    }
+
+    fn stopTicking(self) void {
+        const tick = self.snapshot().tick
+        if tick == 0 return
+        sit.RemoveSource(tick)
+        self.change(fn(&state glanceMediaState) void { state.tick = 0 })
     }
 }
 
-// Constructs a GlanceMedia widget wired to playback control callbacks.
-fn NewGlanceMedia(
-    full bool,
-    coverSize i32,
-    cardClass String,
-    $onPrev fn() void,
-    $onPlayPause fn() void,
-    $onNext fn() void
-) GlanceMedia {
+fn glanceMediaControl(icon String, label String, $onClick fn() void) sit.Button {
+    const image = sit.NewImageFromIconName(icon)
+    const button = sit.NewButton()
+    button.SetChild(image)
+    button.AddCssClass("glance-round")
+    button.SetTooltipText(label)
+    button.UpdateProperty(.Label, sit.AccessibleString(label))
+    discard button.OnClicked(fn() void capture($onClick) { onClick() })
+    button
+}
+
+/// new GlanceMedia(full, cover, cardClass).
+fn NewGlanceMedia(full bool, cover i32, cardClass String) GlanceMedia {
     const root = sit.NewBox(.Vertical, 0)
     root.AddCssClass(cardClass)
     root.AddCssClass("glance-media")
-    if full {
-        root.AddCssClass("glance-media-full")
-    }
+    if full { root.AddCssClass("glance-media-full") }
     root.SetHexpand(true)
     root.SetVexpand(true)
-
     const body = sit.NewBox(.Horizontal, 0)
     body.AddCssClass("glance-media-body")
     body.SetVexpand(true)
     body.SetHexpand(true)
-
-    const artwork = sit.NewImageFromIconName("audio-x-generic-symbolic")
-    artwork.SetPixelSize(coverSize)
-    artwork.AddCssClass("glance-media-art")
-    artwork.SetHalign(.Start)
-    artwork.SetValign(.Center)
-    body.Append(artwork)
-
+    const artwork = sinty.NewMediaArtwork(cover, if full { 32 } else { 20 })
+    artwork.Widget.AddCssClass("glance-media-art")
+    artwork.Widget.SetHalign(.Start)
+    artwork.Widget.SetValign(.Center)
+    body.Append(artwork.Widget)
     const info = sit.NewBox(.Vertical, 0)
     info.AddCssClass("glance-media-info")
     info.SetHexpand(true)
     info.SetValign(.Center)
-
     const source = sit.NewLabel("")
     source.AddCssClass("glance-media-source")
     source.SetXalign(0.0)
     const title = sit.NewLabel("")
     title.AddCssClass("glance-media-title")
     title.SetXalign(0.0)
-    title.SetEllipsize(pango.EllipsizeMode.End)
+    title.SetEllipsize(.End)
     const artist = sit.NewLabel("")
     artist.AddCssClass("glance-media-artist")
     artist.SetXalign(0.0)
-    artist.SetEllipsize(pango.EllipsizeMode.End)
+    artist.SetEllipsize(.End)
     info.Append(source)
     info.Append(title)
     info.Append(artist)
-
     const progress = sit.NewProgressBar()
     progress.AddCssClass("glance-media-progress")
     progress.SetVisible(full)
     info.Append(progress)
-
     const controls = sit.NewBox(.Horizontal, 0)
     controls.AddCssClass("glance-media-controls")
     controls.SetHalign(.Start)
-    controls.Append(
-        newMediaControlButton(
-            "media-skip-backward-symbolic",
-            i18n.Tr("Previous"),
-            $onPrev
-        )
-    )
-
+    controls.Append(glanceMediaControl("media-skip-backward-symbolic", gio.Gettext("Previous"), fn() void { services.NowPlayingCacheDefault().Previous() }))
     const playIcon = sit.NewImageFromIconName("media-playback-start-symbolic")
-    const playBtn = sit.NewButton()
-    playBtn.SetChild(playIcon)
-    playBtn.AddCssClass("glance-round")
-    playBtn.AddCssClass("glance-media-play")
-    playBtn.SetTooltipText(i18n.Tr("Play"))
-    discard playBtn.ConnectClicked(fn() void capture($onPlayPause) {
-        onPlayPause()
-    })
-    controls.Append(playBtn)
-
-    controls.Append(
-        newMediaControlButton(
-            "media-skip-forward-symbolic",
-            i18n.Tr("Next"),
-            $onNext
-        )
-    )
+    const play = sit.NewButton()
+    play.SetChild(playIcon)
+    play.AddCssClass("glance-round")
+    play.SetTooltipText(gio.Gettext("Play"))
+    play.UpdateProperty(.Label, sit.AccessibleString(gio.Gettext("Play")))
+    discard play.OnClicked(fn() void { services.NowPlayingCacheDefault().PlayPause() })
+    play.AddCssClass("glance-media-play")
+    controls.Append(play)
+    controls.Append(glanceMediaControl("media-skip-forward-symbolic", gio.Gettext("Next"), fn() void { services.NowPlayingCacheDefault().Next() }))
     info.Append(controls)
     body.Append(info)
     root.Append(body)
-
     const empty = sit.NewBox(.Vertical, 0)
     empty.SetVexpand(true)
     empty.SetValign(.Center)
-    const nothing = sit.NewLabel(i18n.Tr("Nothing playing"))
+    const nothing = sit.NewLabel(gio.Gettext("Nothing playing"))
     nothing.AddCssClass("glance-title")
     nothing.SetXalign(0.0)
     empty.Append(nothing)
-    const hint = sit.NewLabel(
-        i18n.Tr("Music, podcasts and radio show up here.")
-    )
-    hint.AddCssClass("glance-subtitle")
-    hint.SetXalign(0.0)
-    hint.SetWrap(true)
-    empty.Append(hint)
     root.Append(empty)
-
-    artwork.SetVisible(false)
-    info.SetVisible(false)
-
-    GlanceMedia {
-        Root = root
-        Full = full
-        Artwork = artwork
-        SourceLabel = source
-        TitleLabel = title
-        ArtistLabel = artist
-        Progress = progress
-        PlayIcon = playIcon
-        InfoBox = info
-        EmptyBox = empty
-        CoverSize = coverSize
+    const media = GlanceMedia {
+        Root = root artwork = artwork title = title artist = artist source = source
+        progress = progress playIcon = playIcon controls = controls empty = empty info = info full = full
     }
+    const key = media.key()
+    glanceMedias.Edit(fn(&table col.Map<glanceMediaState>) void capture(key) {
+        table.Set(key, glanceMediaState { sig = 0 tick = 0 coverSerial = 0xFFFFFFFF expand = sinty.NewHandlers() })
+    })
+    if !full {
+        const click = sit.NewGestureClick()
+        const forExpand = media.share()
+        discard click.OnReleased(fn(n i32, x f64, y f64) void capture(forExpand) {
+            discard n
+            discard x
+            discard y
+            forExpand.emitExpand()
+        })
+        artwork.Widget.AddController(click)
+    }
+    const forChanged = media.share()
+    const sig = services.NowPlayingCacheDefault().ConnectChanged(fn() void capture(forChanged) { forChanged.update() })
+    media.change(fn(&state glanceMediaState) void capture(sig) { state.sig = sig })
+    const forMap = media.share()
+    discard root.OnMap(fn() void capture(forMap) { forMap.update() })
+    const forUnmap = media.share()
+    discard root.OnUnmap(fn() void capture(forUnmap) { forUnmap.stopTicking() })
+    const forDispose = media.share()
+    discard root.OnDestroy(fn() void capture(forDispose) { forDispose.dispose() })
+    media.update()
+    media
 }

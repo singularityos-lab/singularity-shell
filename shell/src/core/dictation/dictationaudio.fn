@@ -1,0 +1,269 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn audioCaptureChunkBytes() i32 { DictationSampleRate() * 2 / 10 }
+
+struct audioCaptureState {
+    fileSource String
+    running bool
+    process Option<sinty.CommandProcess>
+    timer u32
+    filePcm col.Vec<u8>
+    filePos i32
+    generation u64
+    chunk sinty.HandlersOf<col.Vec<u8>>
+    failed sinty.HandlersOf<String>
+}
+
+@threadlocal
+var audioCaptures col.Map<audioCaptureState> = col.NewMap<audioCaptureState>()
+
+/// AudioCapture.recorder_argv: pw-record, else parec, reading 16 kHz mono s16 from the default source.
+fn AudioCaptureRecorderArgv() Option<col.Vec<String>> {
+    const pw = gio.FindProgramInPath("pw-record")
+    if pw != "" {
+        var argv = col.NewVec<String>()
+        argv.Push(pw)
+        argv.Push("--rate")
+        argv.Push(format.I64(i64.From(DictationSampleRate())))
+        argv.Push("--channels")
+        argv.Push("1")
+        argv.Push("--format")
+        argv.Push("s16")
+        argv.Push("-P")
+        argv.Push("{ \"application.name\": \"Dictation\", \"application.id\": \"dev.sinty.desktop\", \"media.role\": \"Communication\" }")
+        argv.Push("-")
+        return .Some(argv)
+    }
+    const parec = gio.FindProgramInPath("parec")
+    if parec != "" {
+        var argv = col.NewVec<String>()
+        argv.Push(parec)
+        argv.Push("--raw")
+        argv.Push("--rate=" + format.I64(i64.From(DictationSampleRate())))
+        argv.Push("--channels=1")
+        argv.Push("--format=s16le")
+        argv.Push("--client-name=Dictation")
+        return .Some(argv)
+    }
+    .None
+}
+
+/// Singularity.Dictation.AudioCapture: microphone or WAV file samples in 100 ms chunks.
+struct AudioCapture {
+    key String
+
+    fn change(self, apply fn(&audioCaptureState) void) void {
+        const key = self.key
+        audioCaptures.Edit(fn(&table col.Map<audioCaptureState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state audioCaptureState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn Running(self) bool {
+        var found = false
+        self.change(fn(&state audioCaptureState) void capture(&found) { found = state.running })
+        found
+    }
+
+    /// AudioCapture::chunk.
+    fn OnChunk(self, $handler fn(col.Vec<u8>) void) i32 {
+        var pending Option<fn(col.Vec<u8>) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state audioCaptureState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.chunk.Add($run)
+        })
+        id
+    }
+
+    /// AudioCapture::failed.
+    fn OnFailed(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state audioCaptureState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.failed.Add($run)
+        })
+        id
+    }
+
+    fn emitChunk(self, piece col.Vec<u8>) void {
+        var batch Option<sinty.HandlerBatchOf<col.Vec<u8>>> = .None
+        self.change(fn(&state audioCaptureState) void capture(&batch) { batch = .Some(state.chunk.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(piece)
+        var back Option<sinty.HandlerBatchOf<col.Vec<u8>>> = .Some($run)
+        self.change(fn(&state audioCaptureState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.chunk.Restore($kept)
+        })
+    }
+
+    fn emitFailed(self, message String) void {
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        self.change(fn(&state audioCaptureState) void capture(&batch) { batch = .Some(state.failed.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(text.Copy(message))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($run)
+        self.change(fn(&state audioCaptureState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.failed.Restore($kept)
+        })
+    }
+
+    /// AudioCapture.start.
+    fn Start(self) Result<void, String> {
+        if self.Running() return .Ok
+        var source = ""
+        var generation u64 = 0
+        self.change(fn(&state audioCaptureState) void capture(&source, &generation) {
+            source = text.Copy(state.fileSource)
+            state.generation += 1
+            generation = state.generation
+        })
+        if source != "" {
+            match self.startFile(source) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        } else {
+            const argv = AudioCaptureRecorderArgv() else { return .Err(gio.Gettext("No audio recorder")) }
+            const process = sinty.LaunchSubprocess(argv, 36, gio.ProcessEnvironment()) else error { return .Err(error) }
+            self.change(fn(&state audioCaptureState) void capture(process) { state.process = .Some(process.Clone()) })
+            self.change(fn(&state audioCaptureState) void { state.running = true })
+            self.readLoop(process, generation, col.NewVec<u8>())
+            return .Ok
+        }
+        self.change(fn(&state audioCaptureState) void { state.running = true })
+        .Ok
+    }
+
+    /// AudioCapture.stop.
+    fn Stop(self) void {
+        if !self.Running() return
+        var timer u32 = 0
+        var process Option<sinty.CommandProcess> = .None
+        self.change(fn(&state audioCaptureState) void capture(&timer, &process) {
+            state.running = false
+            state.generation += 1
+            timer = state.timer
+            state.timer = 0
+            match state.process {
+                Some(found): { process = .Some(found.Clone()) }
+                None: {}
+            }
+            state.process = .None
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        match process {
+            Some(found): found.Terminate()
+            None: {}
+        }
+    }
+
+    fn startFile(self, path String) Result<void, String> {
+        const data = gio.FileGetContents(path) else error { return .Err(error.Message) }
+        const decoded = WavDecode(PcmFromBytes(data)) else { return .Err(gio.Gettext("The audio file is not a 16-bit PCM WAV file")) }
+        const pcm = WavResample(WavToMono(decoded.Pcm, decoded.Channels), decoded.Rate, DictationSampleRate())
+        self.change(fn(&state audioCaptureState) void capture(pcm) {
+            state.filePcm = pcm
+            state.filePos = 0
+        })
+        const recorder = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(recorder) {
+            var running = false
+            var piece = col.NewVec<u8>()
+            recorder.change(fn(&state audioCaptureState) void capture(&running, &piece) {
+                running = state.running
+                if !running {
+                    state.timer = 0
+                    return
+                }
+                if state.filePos < state.filePcm.Len() {
+                    const end = math.MinInt(state.filePos + audioCaptureChunkBytes(), state.filePcm.Len())
+                    piece = pcmSlice(state.filePcm, state.filePos, end)
+                    state.filePos = end
+                    return
+                }
+                var silent = 0
+                while silent < audioCaptureChunkBytes() {
+                    piece.Push(0)
+                    silent += 1
+                }
+            })
+            if !running return false
+            recorder.emitChunk(piece)
+            true
+        })
+        self.change(fn(&state audioCaptureState) void capture(id) { state.timer = id })
+        .Ok
+    }
+
+    fn readLoop(self, process sinty.CommandProcess, generation u64, $pending col.Vec<u8>) void {
+        const recorder = self
+        const child = process.Clone()
+        var carried Option<col.Vec<u8>> = .Some($pending)
+        const kept = replace carried with .None else { return }
+        const want = u64.From(audioCaptureChunkBytes()) else { 0 }
+        process.ReadBytes(want, fn(data Option<own bytes.Bytes>) void capture(recorder, child, generation, $kept) {
+            var current = false
+            recorder.change(fn(&state audioCaptureState) void capture(generation, &current) { current = state.running && state.generation == generation })
+            if !current return
+            var buffer = kept
+            var ended = true
+            match data {
+                Some(found): {
+                    const size = found.Len() else { 0 }
+                    if size > 0 {
+                        ended = false
+                        pcmAppend(&buffer, PcmFromBytes(found))
+                    }
+                }
+                None: {}
+            }
+            if ended {
+                recorder.emitFailed(gio.Gettext("The microphone stopped"))
+                return
+            }
+            while buffer.Len() >= audioCaptureChunkBytes() {
+                recorder.emitChunk(pcmSlice(buffer, 0, audioCaptureChunkBytes()))
+                buffer = pcmSlice(buffer, audioCaptureChunkBytes(), buffer.Len())
+            }
+            recorder.readLoop(child, generation, $buffer)
+        })
+    }
+
+    fn Release(self) void {
+        self.Stop()
+        const key = self.key
+        audioCaptures.Edit(fn(&table col.Map<audioCaptureState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new AudioCapture(file_source).
+fn NewAudioCapture(fileSource String) AudioCapture {
+    const key = format.U64(sinty.NewStateId())
+    audioCaptures.Edit(fn(&table col.Map<audioCaptureState>) void capture(key, fileSource) {
+        table.Set(text.Copy(key), audioCaptureState {
+            fileSource = text.Copy(fileSource) running = false process = .None timer = 0 filePcm = col.NewVec<u8>()
+            filePos = 0 generation = 0 chunk = sinty.NewHandlersOf<col.Vec<u8>>() failed = sinty.NewHandlersOf<String>()
+        })
+    })
+    AudioCapture { key = key }
+}

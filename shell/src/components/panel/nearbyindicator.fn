@@ -1,99 +1,114 @@
 package shell
 
 import sinty
-import sinty.services
+import sinty.collections as col
+import sinty.services as services
 import sit
-import sit.gio
+import sit.gio as gio
+import std.text
 
-fn panelDeviceVisibility(button sit.Button, visible bool) void {
-    const state = button.Pointer()
-    if visible == sinty.ObjectHas(state, "shown") return
-    const motion = sit.WidgetFrom(sinty.ObjectPointer(state, "motion-bin"),
-        false)
-    if visible {
-        sinty.SetObjectNumber(state, "shown", 1)
-        button.SetVisible(true)
-        discard sinty.Reveal(motion, .ScaleFade, 0)
-        return
-    }
-    sinty.ForgetObjectData(state, "shown")
-    const animation = sinty.Conceal(motion, .ScaleFade, 0)
-    const held = sit.ButtonFrom(state, false)
-    animation.OnDone(fn() void capture($held) {
-        if !sinty.ObjectHas(held.Pointer(), "shown") { held.SetVisible(false) }
-    })
+struct nearbyIndicatorTable {
+    shown col.Map<bool>
 }
 
-fn panelNearbySync(client services.NearbyClient, state *void) void {
-    const button = sit.ButtonFrom(state, false)
-    const icon = sit.ImageFrom(sinty.ObjectPointer(state, "device"), false)
-    const battery = sit.ImageFrom(sinty.ObjectPointer(state, "battery"), false)
-    var devices = client.UsableDevices()
-    var count = 0
-    var first = ""
-    var label = ""
-    var index = 0
-    while index < devices.Len() {
-        const device = devices.Take(index)
-        index += 1
-        if device.IsComputer() continue
-        count += 1
-        if count == 1 {
-            first = device.Id + ""
-            label = device.Name + ", " + device.StatusText()
-            icon.SetFromIconName(device.IconName)
-            battery.SetFromIconName(device.BatteryIcon())
-            battery.SetVisible(device.Battery >= 0)
-        }
-    }
-    if count > 1 {
-        first = ""
-        label = sharingCount(count, "%d device connected",
-            "%d devices connected")
-    }
-    sinty.SetObjectText(state, "nearby-device", first)
-    button.SetTooltipText(label)
-    sit.UpdateAccessibleText(button, .Label, label)
-    panelDeviceVisibility(button, count > 0)
-}
+@threadlocal
+var nearbyIndicators nearbyIndicatorTable = nearbyIndicatorTable { shown = col.NewMap<bool>() }
 
-fn panelNearbyIndicator(nearby NearbyBridge) sit.Button {
-    const button = panelIndicatorButton("nearby-indicator")
-    const row = sit.NewBox(.Horizontal, 2)
-    const icon = sit.NewImageFromIconName("phone-symbolic")
-    const battery = sit.NewImageFromIconName("battery-good-symbolic")
-    icon.SetPixelSize(16)
-    battery.SetPixelSize(16)
-    row.Append(icon)
-    row.Append(battery)
-    const bin = sinty.NewMotionBin(row)
-    button.SetChild(bin.Widget)
-    const state = button.Pointer()
-    sinty.SetObjectPointer(state, "device", icon.Pointer())
-    sinty.SetObjectPointer(state, "battery", battery.Pointer())
-    sinty.SetObjectPointer(state, "motion-bin", bin.Widget.Pointer())
-    if !nearby.active return button
-    const client = nearby.client
-    const bridge = nearby.state.Pointer()
-    if !sinty.ObjectHas(bridge, "panel-nearby-connected") {
-        sinty.SetObjectNumber(bridge, "panel-nearby-connected", 1)
-        const held = gio.CancellableFrom(bridge, false)
-        client.OnChanged(fn() void capture($held) {
-            if sinty.ObjectHas(held.Pointer(), "nearby-running") {
-                sinty.EmitObjectEvent(held.Pointer(), "panel-nearby-changed")
-            }
+/// NearbyIndicator.
+struct NearbyIndicator {
+    Button sit.Button
+    deviceIcon sit.Image
+    batteryIcon sit.Image
+    bin sinty.MotionBin
+
+    fn key(self) String { sinty.WidgetKey(self.Button) }
+
+    fn shown(self) bool {
+        const key = self.key()
+        nearbyIndicators.Edit(fn(&t nearbyIndicatorTable) bool capture(key) {
+            var found = false
+            discard t.shown.Visit(key, fn(value bool) void capture(&found) { found = value })
+            found
         })
     }
-    const watch = sinty.ConnectObjectEvent(bridge, "panel-nearby-changed",
-        fn() void capture(client, state) {
-        panelNearbySync(client, state)
+
+    fn setShown(self, value bool) void {
+        const key = self.key()
+        nearbyIndicators.Edit(fn(&t nearbyIndicatorTable) void capture(key, value) { t.shown.Set(key, value) })
+    }
+
+    fn sync(self, client services.NearbyClient) void {
+        const usable = nearbyOwnDevices(client)
+        const show = usable.Len() > 0
+        if show {
+            const d = col.At(usable, 0)
+            self.deviceIcon.SetFromIconName(d.IconName)
+            self.batteryIcon.SetVisible(d.Battery >= 0)
+            self.batteryIcon.SetFromIconName(d.BatteryIcon())
+            var label = d.StatusText()
+            if usable.Len() != 1 {
+                const count = u64.From(usable.Len()) else { 0 }
+                label = gio.StrdupPrintf(gio.Ngettext("%d device connected", "%d devices connected", count), [gio.PrintfD(i64.From(usable.Len()))])
+            }
+            var tooltip = text.Copy(label)
+            if usable.Len() == 1 { tooltip = gio.StrdupPrintf("%s, %s", [gio.PrintfS(d.Name), gio.PrintfS(label)]) }
+            self.Button.SetTooltipText(tooltip)
+            self.Button.UpdateProperty(.Label, sit.AccessibleString(tooltip))
+        }
+        if show == self.shown() return
+        self.setShown(show)
+        if show {
+            self.Button.SetVisible(true)
+            discard sinty.Reveal(self.bin.Widget, .ScaleFade, 0)
+            return
+        }
+        const indicator = NearbyIndicator { Button = self.Button deviceIcon = self.deviceIcon batteryIcon = self.batteryIcon bin = self.bin }
+        sinty.Conceal(self.bin.Widget, .ScaleFade, 0).OnDone(fn() void capture(indicator) {
+            if !indicator.shown() { indicator.Button.SetVisible(false) }
+        })
+    }
+}
+
+fn nearbyOwnDevices(client services.NearbyClient) col.Vec<services.NearbyDevice> {
+    var result = col.NewVec<services.NearbyDevice>()
+    client.UsableDevices().Each(fn(index i32, d services.NearbyDevice) void capture(&result) {
+        discard index
+        if !d.IsComputer() { result.Push(d.Clone()) }
     })
-    discard button.ConnectDestroy(fn() void capture(bridge, watch) {
-        sinty.DisconnectObjectEvent(bridge, "panel-nearby-changed", watch)
+    result
+}
+
+/// new NearbyIndicator().
+fn NewNearbyIndicator() NearbyIndicator {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetValign(.Center)
+    button.SetVisible(false)
+    button.AddCssClass("system-pill-button")
+    button.AddCssClass("nearby-indicator")
+    const box = sit.NewBox(.Horizontal, 2)
+    const deviceIcon = sit.NewImageFromIconName("phone-symbolic")
+    deviceIcon.SetPixelSize(16)
+    box.Append(deviceIcon)
+    const batteryIcon = sit.NewImageFromIconName("battery-good-symbolic")
+    batteryIcon.SetPixelSize(16)
+    box.Append(batteryIcon)
+    const bin = sinty.NewMotionBin(box)
+    button.SetChild(bin.Widget)
+    const indicator = NearbyIndicator { Button = button deviceIcon = deviceIcon batteryIcon = batteryIcon bin = bin }
+    const client = services.NearbyClientDefault()
+    discard button.OnClicked(fn() void capture(client) {
+        const usable = nearbyOwnDevices(client)
+        var device = ""
+        if usable.Len() == 1 { device = col.At(usable, 0).Id }
+        services.OpenNearbyApp(device, "")
     })
-    discard button.ConnectClicked(fn() void capture(state) {
-        services.OpenNearbyApp(sinty.ObjectText(state, "nearby-device"), "")
+    const changedId = client.ConnectChanged(fn() void capture(indicator, client) { indicator.sync(client) })
+    const key = indicator.key()
+    discard button.OnDestroy(fn() void capture(client, changedId, key) {
+        client.DisconnectChanged(changedId)
+        nearbyIndicators.Edit(fn(&t nearbyIndicatorTable) void capture(key) { discard t.shown.Remove(key) })
     })
-    panelNearbySync(client, state)
-    button
+    indicator.sync(client)
+    indicator
 }

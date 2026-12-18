@@ -1,0 +1,489 @@
+package shell
+
+import keyfile
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.bytes
+import std.fs
+import std.json as tree
+import std.text
+
+/// WallpaperCollectionInfo.
+struct WallpaperCollectionInfo implements col.Cloner<WallpaperCollectionInfo> {
+    Id String
+    Name String
+    Artist String
+    Dir String
+    Type String
+    Origin String
+    RegistryPath String
+    ThemePack bool
+    Deletable bool
+    deletionHome String
+
+    fn Clone(self) WallpaperCollectionInfo {
+        WallpaperCollectionInfo {
+            Id = text.Copy(self.Id) Name = text.Copy(self.Name) Artist = text.Copy(self.Artist) Dir = text.Copy(self.Dir)
+            Type = text.Copy(self.Type) Origin = text.Copy(self.Origin) RegistryPath = text.Copy(self.RegistryPath)
+            ThemePack = self.ThemePack Deletable = self.Deletable deletionHome = text.Copy(self.deletionHome)
+        }
+    }
+
+    /// WallpaperCollectionInfo.contains_uri.
+    fn ContainsUri(self, uri String) bool {
+        const found = gio.FilenameFromUri(uri) else { return false }
+        wallpaperPathIsWithin(found.Filename, self.Dir)
+    }
+
+    /// WallpaperCollectionInfo.can_delete_now.
+    fn CanDeleteNow(self) bool {
+        gio.StrStrip(self.Origin) != "" && self.RegistryPath != "" &&
+            wallpaperPathIsWithin(self.Dir, self.deletionHome) && wallpaperPathIsWithin(self.RegistryPath, self.deletionHome)
+    }
+}
+
+/// new WallpaperCollectionInfo(id, name, artist, dir, type, origin, registryPath, userHome).
+fn NewWallpaperCollectionInfo(
+    id String,
+    name String,
+    artist String,
+    dir String,
+    kind String,
+    origin String,
+    registryPath String,
+    userHome Option<String>
+) WallpaperCollectionInfo {
+    const home = userHome else { gio.HomeDirectory() }
+    var info = WallpaperCollectionInfo {
+        Id = text.Copy(id) Name = text.Copy(name) Artist = text.Copy(artist) Dir = text.Copy(dir) Type = text.Copy(kind)
+        Origin = text.Copy(origin) RegistryPath = text.Copy(registryPath) ThemePack = false Deletable = false deletionHome = text.Copy(home)
+    }
+    info.Deletable = info.CanDeleteNow()
+    info.ThemePack = id == "pling" || id == "kde-look" || id == "gnome-look" || id == "bing" || id == "ocs" ||
+        id == "openverse" || id == "unsplash" || id == "imported-ocs" || text.StartsWith(id, "ocs-")
+    info
+}
+
+fn wallpaperRealpath(path String) Option<String> {
+    match fs.Canonicalize(path) {
+        Ok(real): .Some(real)
+        Err(problem): {
+            discard problem
+            .None
+        }
+    }
+}
+
+fn wallpaperPathIsWithin(path String, parent String) bool {
+    const realPath = wallpaperRealpath(path) else { return false }
+    const realParent = wallpaperRealpath(parent) else { return false }
+    realPath == realParent || text.StartsWith(realPath, realParent + "/")
+}
+
+/// WallpaperCollections.default_search_roots.
+fn WallpaperCollectionsDefaultSearchRoots() col.Vec<String> {
+    var roots = col.NewVec<String>()
+    gio.XdgSystemDataDirs().Each(fn(index i32, d String) void capture(&roots) {
+        discard index
+        roots.Push(gio.BuildFilename3(d, "singularity", "wallpaper-collections"))
+    })
+    roots.Push(gio.BuildFilename3(gio.XdgUserDataDir(), "singularity", "wallpaper-collections"))
+    roots
+}
+
+fn wallpaperBuiltinDirectory() Option<String> {
+    var candidates = col.NewVec<String>()
+    gio.XdgSystemDataDirs().Each(fn(index i32, d String) void capture(&candidates) {
+        discard index
+        candidates.Push(gio.BuildFilename3(d, "backgrounds", "singularity"))
+    })
+    candidates.Push(gio.BuildFilename3(gio.XdgUserDataDir(), "backgrounds", "singularity"))
+    const cwd = gio.GetCurrentDir()
+    candidates.Push(gio.BuildFilename3(cwd, "subprojects", "singularity-wallpapers"))
+    candidates.Push(gio.BuildFilename4(cwd, "..", "subprojects", "singularity-wallpapers"))
+    match gio.FileReadLink("/proc/self/exe") {
+        Ok(exe): {
+            const exeDir = gio.PathDirname(exe)
+            candidates.Push(gio.BuildFilename4(exeDir, "..", "share", "backgrounds") + "/singularity")
+            candidates.Push(gio.BuildFilename4(exeDir, "..", "..", "subprojects") + "/singularity-wallpapers")
+        }
+        Err(problem): { discard problem }
+    }
+    var found Option<String> = .None
+    candidates.Each(fn(index i32, candidate String) void capture(&found) {
+        discard index
+        if found.IsSome() return
+        if gio.FileTest(candidate, gio.FileTestIsDir()) { found = .Some(text.Copy(candidate)) }
+    })
+    found
+}
+
+fn wallpaperCollectionField(kf keyfile.KeyFile, key String) Option<String> {
+    match kf.String("Collection", key) {
+        Ok(value): .Some(gio.StrStrip(value))
+        Err(problem): {
+            discard problem
+            .None
+        }
+    }
+}
+
+/// WallpaperCollections.parse.
+fn WallpaperCollectionsParse(searchRoots col.Vec<String>) col.Vec<WallpaperCollectionInfo> {
+    var results = col.NewVec<WallpaperCollectionInfo>()
+    var seenIds = col.NewMap<bool>()
+    var useBuiltinFallback = false
+    WallpaperCollectionsDefaultSearchRoots().Each(fn(index i32, defaultRoot String) void capture(searchRoots, &useBuiltinFallback) {
+        discard index
+        if useBuiltinFallback return
+        if col.HasText(searchRoots, defaultRoot) { useBuiltinFallback = true }
+    })
+    searchRoots.Each(fn(index i32, root String) void capture(&results, &seenIds) {
+        discard index
+        if !gio.FileTest(root, gio.FileTestExists()) return
+        const opened = fs.OpenDir(root) else { return }
+        var dir = opened
+        while true {
+            const next = dir.Next() else { break }
+            const filename = next else { break }
+            if !text.EndsWith(filename, ".collection") continue
+            const registry = gio.BuildFilename(root, filename)
+            const kf = match keyfile.Open(registry, keyfile.NoFlags()) {
+                Ok(parsed): parsed
+                Err(problem): {
+                    discard problem
+                    continue
+                }
+            }
+            const collectionDir = wallpaperCollectionField(kf, "Dir") else { continue }
+            if collectionDir == "" continue
+            const idField = wallpaperCollectionField(kf, "Id") else { "" }
+            var id = idField
+            if id == "" {
+                const stem = text.Slice(filename, 0, text.ByteLen(filename) - text.ByteLen(".collection")) else { "" }
+                id = stem
+            }
+            if seenIds.Has(id) continue
+            seenIds.Set(id, true)
+            const nameField = wallpaperCollectionField(kf, "Name") else { "" }
+            var name = nameField
+            if name == "" { name = text.Copy(id) }
+            const artist = wallpaperCollectionField(kf, "Artist") else { "" }
+            const kindField = wallpaperCollectionField(kf, "Type") else { "" }
+            var kind = kindField
+            if kind == "" { kind = "static" }
+            const origin = wallpaperCollectionField(kf, "Origin") else { "" }
+            results.Push(NewWallpaperCollectionInfo(id, name, artist, collectionDir, kind, origin, registry, .None))
+        }
+        discard dir.Close()
+    })
+    if !useBuiltinFallback return results
+    var builtinIndex = -1
+    results.Each(fn(index i32, info WallpaperCollectionInfo) void capture(&builtinIndex) {
+        if builtinIndex < 0 && info.Id == "singularity" { builtinIndex = index }
+    })
+    match wallpaperBuiltinDirectory() {
+        Some(builtinDir): {
+            const builtin = NewWallpaperCollectionInfo("singularity", "Singularity", "Singularity", builtinDir, "static", "", "", .None)
+            if builtinIndex >= 0 {
+                results.Put(builtinIndex, builtin)
+            } else {
+                results.Insert(0, builtin)
+            }
+        }
+        None: {}
+    }
+    results
+}
+
+fn wallpaperRemoveTree(path String) Result<void, String> {
+    const kind = fs.Kind(path) else { return .Err("cannot query " + path) }
+    if kind == .Directory {
+        const opened = fs.OpenDir(path) else { return .Err("cannot open " + path) }
+        var dir = opened
+        while true {
+            const next = dir.Next() else { break }
+            const name = next else { break }
+            match wallpaperRemoveTree(gio.BuildFilename(path, name)) {
+                Ok: {}
+                Err(problem): {
+                    discard dir.Close()
+                    return .Err(problem)
+                }
+            }
+        }
+        discard dir.Close()
+    }
+    wallpaperDeleteFile(path)
+}
+
+fn wallpaperDeleteFile(path String) Result<void, String> {
+    if gio.Remove(path) != 0 return .Err("Error removing file " + path)
+    .Ok
+}
+
+fn wallpaperImageCount(dir String) Result<i32, String> {
+    const opened = fs.OpenDir(dir) else { return .Err("cannot open " + dir) }
+    var reader = opened
+    var count = 0
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        const child = gio.BuildFilename(dir, name)
+        if !gio.FileTest(child, gio.FileTestIsRegular()) continue
+        match gio.FileQueryContentInfo(child) {
+            Some(info): {
+                if text.StartsWith(info.Content, "image/") { count += 1 }
+            }
+            None: {}
+        }
+    }
+    discard reader.Close()
+    .Ok(count)
+}
+
+fn wallpaperUpdateLegacyManifest(dir String, basename String) Result<void, String> {
+    const path = gio.BuildFilename(dir, "pack.json")
+    if !gio.FileTest(path, gio.FileTestIsRegular()) return .Ok
+    const contents = gio.FileGetContents(path) else problem { return .Err(text.Copy(problem.Message)) }
+    const source = contents.Text() else { return .Err("pack.json is not valid UTF-8") }
+    const root = tree.Parse(source) else problem { return .Err(json.ErrorText(source, problem)) }
+    const object = match root {
+        Object(found): found
+        _: { return .Ok }
+    }
+    var members = json.MembersOf($object)
+    const kept = tree.NewArray()
+    var filtered = kept
+    const previous = members.Exchange("images", tree.Value.Null) else { return .Ok }
+    var images = match previous {
+        Array(found): found
+        _: {
+            discard members.Exchange("images", previous)
+            return .Ok
+        }
+    }
+    while true {
+        const node = images.PopFront() else { break }
+        var drop = false
+        match node {
+            Object(entry): {
+                var probe = json.MembersOf($entry)
+                if probe.Has("file") {
+                    const file = probe.Take("file") else { tree.Value.Null }
+                    const named = json.TextOf(file) else { "" }
+                    drop = named == basename
+                    probe.Set("file", file)
+                }
+                if !drop {
+                    filtered.Add(tree.Value.Object(json.MembersObject($probe)))
+                }
+            }
+            _: { filtered.Add(node) }
+        }
+    }
+    discard members.Exchange("images", tree.Value.Array(filtered))
+    const output = json.MembersText($members, false)
+    match gio.FileSetContents(path, bytes.FromText(output)) {
+        Ok: .Ok
+        Err(problem): .Err(text.Copy(problem.Message))
+    }
+}
+
+/// WallpaperCollections.delete_pack.
+fn WallpaperCollectionsDeletePack(collection WallpaperCollectionInfo) Result<void, String> {
+    if !collection.CanDeleteNow() return .Err("Protected wallpaper collection")
+    match wallpaperRemoveTree(collection.Dir) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    wallpaperDeleteFile(collection.RegistryPath)
+}
+
+/// WallpaperCollections.needs_background_fallback.
+fn WallpaperCollectionsNeedsBackgroundFallback(collection WallpaperCollectionInfo, activeUri String) bool {
+    activeUri != "" && collection.ContainsUri(activeUri)
+}
+
+/// WallpaperCollections.is_dynamic_entry.
+fn WallpaperCollectionsIsDynamicEntry(uri String) bool {
+    const found = gio.FilenameFromUri(uri) else { return false }
+    DynamicWallpaperIsDynamicPath(found.Filename)
+}
+
+fn wallpaperRealLocation(path String) Option<String> {
+    const parent = wallpaperRealpath(gio.PathDirname(path)) else { return .None }
+    .Some(gio.BuildFilename(parent, gio.PathBasename(path)))
+}
+
+fn wallpaperIsRemovable(path String) bool {
+    const kind = fs.Kind(path) else { return false }
+    kind == .File || kind == .SymbolicLink
+}
+
+fn wallpaperFindDynamicManifests(dir String, depth i32, &found col.Vec<String>) void {
+    const opened = fs.OpenDir(dir) else { return }
+    var reader = opened
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        const child = gio.BuildFilename(dir, name)
+        const kind = fs.Kind(child) else { continue }
+        if kind == .Directory {
+            if depth < 2 { wallpaperFindDynamicManifests(child, depth + 1, &found) }
+            continue
+        }
+        if kind == .File && DynamicWallpaperIsDynamicPath(child) { found.Push(child) }
+    }
+    discard reader.Close()
+}
+
+fn wallpaperTreeHasFiles(dir String) bool {
+    const opened = fs.OpenDir(dir) else { return true }
+    var reader = opened
+    var result = false
+    while true {
+        const next = reader.Next() else {
+            result = true
+            break
+        }
+        const name = next else { break }
+        const child = gio.BuildFilename(dir, name)
+        const kind = fs.Kind(child) else {
+            result = true
+            break
+        }
+        if kind != .Directory || wallpaperTreeHasFiles(child) {
+            result = true
+            break
+        }
+    }
+    discard reader.Close()
+    result
+}
+
+fn wallpaperDynamicImages(wp DynamicWallpaper) col.Vec<String> {
+    var list = wp.Images()
+    if wp.Preview != "" { list.Push(text.Copy(wp.Preview)) }
+    list
+}
+
+/// WallpaperCollections.dynamic_files_to_delete.
+fn WallpaperCollectionsDynamicFilesToDelete(collection WallpaperCollectionInfo, manifest String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const realManifest = wallpaperRealLocation(manifest) else { return result }
+    const realRoot = wallpaperRealpath(collection.Dir) else { return result }
+    const realOwner = wallpaperRealpath(gio.PathDirname(manifest)) else { return result }
+    if realOwner != realRoot && !text.StartsWith(realOwner, realRoot + "/") return result
+    const wp = DynamicWallpaperLoad(manifest) else { return result }
+    var shared = col.NewMap<bool>()
+    var others = col.NewVec<String>()
+    wallpaperFindDynamicManifests(collection.Dir, 0, &others)
+    others.Each(fn(index i32, other String) void capture(realManifest, &shared) {
+        discard index
+        const realOther = wallpaperRealLocation(other) else { return }
+        if realOther == realManifest return
+        const loaded = DynamicWallpaperLoad(other) else { return }
+        wallpaperDynamicImages(loaded).Each(fn(i i32, img String) void capture(&shared) {
+            discard i
+            match wallpaperRealLocation(img) {
+                Some(r): { shared.Set(r, true) }
+                None: {}
+            }
+        })
+    })
+    wallpaperDynamicImages(wp).Each(fn(index i32, img String) void capture(realManifest, realOwner, shared, &result) {
+        discard index
+        if img == "" || !gio.PathIsAbsolute(img) return
+        const realImg = wallpaperRealLocation(img) else { return }
+        if realImg == realManifest return
+        if !text.StartsWith(realImg, realOwner + "/") return
+        if shared.Has(realImg) || col.HasText(result, realImg) return
+        if !wallpaperIsRemovable(realImg) return
+        result.Push(realImg)
+    })
+    result
+}
+
+fn wallpaperDeleteDynamic(collection WallpaperCollectionInfo, manifest String) Result<bool, String> {
+    const frames = WallpaperCollectionsDynamicFilesToDelete(collection, manifest)
+    var failure = ""
+    frames.Each(fn(index i32, frame String) void capture(&failure) {
+        discard index
+        if failure != "" return
+        match wallpaperDeleteFile(frame) {
+            Ok: {}
+            Err(problem): { failure = problem }
+        }
+    })
+    if failure != "" return .Err(failure)
+    match wallpaperDeleteFile(manifest) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    const realRoot = wallpaperRealpath(collection.Dir)
+    const realOwner = wallpaperRealpath(gio.PathDirname(manifest))
+    match realRoot {
+        Some(root): {
+            match realOwner {
+                Some(owner): {
+                    if owner != root && text.StartsWith(owner, root + "/") && !wallpaperTreeHasFiles(owner) {
+                        match wallpaperRemoveTree(owner) {
+                            Ok: {}
+                            Err(problem): { return .Err(problem) }
+                        }
+                    }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if !wallpaperTreeHasFiles(collection.Dir) {
+        match WallpaperCollectionsDeletePack(collection) {
+            Ok: { return .Ok(true) }
+            Err(problem): { return .Err(problem) }
+        }
+    }
+    .Ok(false)
+}
+
+/// WallpaperCollections.delete_image: true when deleting the final image also removed the empty pack.
+fn WallpaperCollectionsDeleteImage(collection WallpaperCollectionInfo, uri String) Result<bool, String> {
+    if !collection.CanDeleteNow() || !collection.ContainsUri(uri) return .Err("Protected wallpaper image")
+    const found = gio.FilenameFromUri(uri) else { return .Err("Wallpaper image is not a regular file") }
+    const path = text.Copy(found.Filename)
+    const basename = gio.PathBasename(path)
+    const kind = fs.Kind(path) else { return .Err("Wallpaper image is not a regular file") }
+    if basename == "" || kind != .File return .Err("Wallpaper image is not a regular file")
+    if DynamicWallpaperIsDynamicPath(path) return wallpaperDeleteDynamic(collection, path)
+    match wallpaperDeleteFile(path) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    const dot = gio.Utf8Strrchr(basename, 46)
+    if dot > 0 {
+        const cut = u64.From(dot) else { 0 }
+        const stem = text.Slice(basename, 0, cut) else { "" }
+        const sidecar = gio.BuildFilename(collection.Dir, stem + ".json")
+        if gio.FileTest(sidecar, gio.FileTestExists()) {
+            match wallpaperDeleteFile(sidecar) {
+                Ok: {}
+                Err(problem): { return .Err(problem) }
+            }
+        }
+    }
+    match wallpaperUpdateLegacyManifest(collection.Dir, basename) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    const remaining = wallpaperImageCount(collection.Dir) else problem { return .Err(problem) }
+    if remaining == 0 {
+        match WallpaperCollectionsDeletePack(collection) {
+            Ok: { return .Ok(true) }
+            Err(problem): { return .Err(problem) }
+        }
+    }
+    .Ok(false)
+}

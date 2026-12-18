@@ -2,236 +2,280 @@ package shell
 
 import sinty
 import sinty.collections as col
-import sinty.i18n
-import sinty.numeric
-import sinty.system
+import sinty.numeric as math
+import sinty.services as services
 import sit
-import sit.gio
-import sit.glib
-import sit.gobject
+import sit.gio as gio
 import std.text
 import texts
 
-fn panelMicrophoneIndicator(emitter sinty.Emitter) sit.Button {
-    const button = panelIndicatorButton("microphone-indicator")
-    button.SetChild(panelSmallImage("audio-input-microphone-symbolic"))
-    const dictation = sinty.ObjectPointer(desktopApplicationPointer(),
-        "panel-dictation")
-    discard button.ConnectClicked(fn() void capture(dictation, emitter) {
-        if inputNumber(dictation, "dictation-stage") != 0 {
-            emitter.Emit(desktopDictationStopCode())
-        }
+@threadlocal
+var microphoneIndicatorStyled bool = false
+
+fn inputIndicatorCss() String {
+    "
+.system-pill-button.microphone-indicator {
+    background-color: alpha(@warning_color, 0.9);
+}
+.system-pill-button.microphone-indicator image {
+    color: #1c1c1c;
+}
+.input-indicator .input-source {
+    font-weight: 600;
+    font-feature-settings: \"tnum\";
+}
+"
+}
+
+fn microphoneIndicatorEnsureStyle() void {
+    if microphoneIndicatorStyled.Edit(fn(&styled bool) bool { styled }) return
+    const display = sit.DisplayGetDefault() else { return }
+    microphoneIndicatorStyled.Edit(fn(&styled bool) void { styled = true })
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(inputIndicatorCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser())
+}
+
+/// Singularity.MicrophoneIndicator: the panel pill shown while any client records from the microphone.
+struct MicrophoneIndicator {
+    Button sit.Button
+
+    fn sync(self, usage services.MicrophoneClients) void {
+        self.Button.SetVisible(usage.InUse())
+        const names = texts.Join(usage.Labels(), ", ")
+        const tooltip = gio.StrdupPrintf(gio.Gettext("Microphone in use by %s"), [gio.PrintfS(names)])
+        self.Button.SetTooltipText(tooltip)
+        self.Button.UpdateProperty(.Label, sit.AccessibleString(tooltip))
+    }
+}
+
+/// new MicrophoneIndicator().
+fn NewMicrophoneIndicator() MicrophoneIndicator {
+    microphoneIndicatorEnsureStyle()
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetValign(.Center)
+    button.SetVisible(false)
+    button.AddCssClass("system-pill-button")
+    button.AddCssClass("microphone-indicator")
+    const icon = sit.NewImageFromIconName("audio-input-microphone-symbolic")
+    icon.SetPixelSize(16)
+    button.SetChild(icon)
+    discard button.OnClicked(fn() void {
+        const dictation = DictationServiceDefault()
+        if dictation.Busy() { dictation.Stop() }
     })
-    button
+    const indicator = MicrophoneIndicator { Button = button }
+    const usage = services.MicrophoneClientsDefault()
+    const changedId = usage.ConnectChanged(fn() void capture(indicator, usage) { indicator.sync(usage) })
+    discard button.OnDestroy(fn() void capture(usage, changedId) { usage.DisconnectChanged(changedId) })
+    indicator.sync(usage)
+    indicator
 }
 
-fn panelMicrophoneSync(button sit.Button) void {
-    const active = dictationMicrophoneInUse()
-    button.SetVisible(active)
-    if !active return
-    const names = texts.Join(dictationMicrophoneLabels(), ", ")
-    const tip = i18n.Fill1(i18n.Tr("Microphone in use by %s"), names)
-    if button.GetTooltipText() != tip { panelIndicatorTip(button, tip) }
+fn inputIndicatorBars() i32 { 4 }
+
+struct inputIndicatorState {
+    frameTimer u32
+    sourcesId i32
+    dictationId i32
+    imeId i32
+    settingsIds col.Vec<u64>
 }
 
-fn panelInputLevels(dictation *void) sit.Widget {
-    const area = sinty.NewCustomWidget("input-levels")
-    area.Widget.SetSizeRequest(20, 16)
-    area.Widget.SetValign(.Center)
-    area.OnDraw(fn(snapshot sinty.Snapshot, width i32,
-        height i32) void capture(dictation) {
-        discard width
-        const sample = sinty.ObjectNumber(dictation, dictationBarName(4), 0.0)
-        const level = numeric.Min(1.0, sample * 3.0)
-        const reduced = sinty.MotionReduced()
-        const clock = sinty.FloatOf(glib.GetMonotonicTime()) / 180000.0
-        const accent = sinty.CurrentAccent()
-        var i = 0
-        while i < 4 {
-            const index = f64.From(i)
-            var wobble = 0.5
-            if !reduced {
-                wobble = 0.35 + 0.65 * numeric.Abs(numeric.Sin(clock +
-                    index * 1.3))
-            }
-            const h = 4.0 + (f64.From(height) - 4.0) * level * wobble
-            const x = index * 5.0
-            const y = (f64.From(height) - h) / 2.0
-            snapshot.PushRoundedClip(x, y, 3.0, h, 1.5)
-            snapshot.Fill(accent, x, y, 3.0, h)
-            snapshot.Pop()
-            i += 1
-        }
-    })
-    sit.WidgetFrom(area.Widget.Pointer(), false)
-}
+@threadlocal
+var inputIndicators col.Map<inputIndicatorState> = col.NewMap<inputIndicatorState>()
 
-fn panelLayoutSymbol(settings gio.Settings) String {
-    var selected = ""
-    if gio.SettingsHasUserValue(settings, "xkb-layout") {
-        selected = settings.GetString("xkb-layout")
+/// Singularity.InputIndicator: the panel pill for the input source, spelling and live dictation.
+struct InputIndicator {
+    Button sit.Button
+    sourceLabel sit.Label
+    spellIcon sit.Image
+    levels sit.DrawingArea
+    previewLabel sit.Label
+    settings gio.Settings
+
+    fn key(self) String { sinty.WidgetKey(self.Button) }
+
+    fn change(self, apply fn(&inputIndicatorState) void) void {
+        const key = self.key()
+        inputIndicators.Edit(fn(&table col.Map<inputIndicatorState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state inputIndicatorState) void capture(apply) { apply(&state) })
+        })
     }
-    const layout = system.EffectiveKeyboardLayout(selected,
-        settings.GetString("xkb-variant"))
-    if layout.Before == "" return "EN"
-    if text.ByteLen(layout.Before) <= 2 return notifUpperAscii(layout.Before)
-    const prefix = text.Slice(layout.Before, 0, 2) else { return "EN" }
-    notifUpperAscii(prefix)
-}
 
-fn panelInputSource(pointer *void, ime *void, settings gio.Settings) void {
-    const engine = sinty.ObjectText(ime, "ime-engine-id")
-    if sinty.ObjectHas(pointer, "panel-input-ready") &&
-        sinty.ObjectText(pointer, "panel-input-engine") == engine { return }
-    sinty.SetObjectNumber(pointer, "panel-input-ready", 1.0)
-    sinty.SetObjectText(pointer, "panel-input-engine", engine)
-    sinty.ForgetObjectData(pointer, "panel-input-available")
-    if !settings.GetBoolean("input-method-show-indicator") ||
-        configuredInputMethods(settings).Len() == 0 ||
-            installedInputFrameworks(settings).Len() == 0 { return }
-    sinty.SetObjectNumber(pointer, "panel-input-available", 1.0)
-    const source = sit.LabelFrom(sinty.ObjectPointer(pointer, "input-source"),
-        false)
-    var symbol = "?"
-    var name = engine + ""
-    if engine == "" {
-        symbol = panelLayoutSymbol(settings)
-        name = i18n.Tr("Keyboard Layout")
-    } else {
-        const items = availableInputMethods(settings)
-        var index = 0
-        while index < items.Len() {
-            const item = col.At(items, index)
-            index += 1
-            if item.id() != engine continue
-            symbol = item.shortLabel()
-            name = item.label + ""
-            break
-        }
+    fn frameTimer(self) u32 {
+        var found u32 = 0
+        self.change(fn(&state inputIndicatorState) void capture(&found) { found = state.frameTimer })
+        found
     }
-    source.SetText(symbol)
-    sinty.SetObjectText(pointer, "panel-input-name",
-        i18n.Fill1(i18n.Tr("Input: %s"), name))
-}
 
-fn panelEngineContext(ime *void) bool {
-    if !inputContext(ime) || sinty.ObjectText(ime, "ime-engine-id") == "" ||
-        sinty.ObjectText(ime, "ime-engine-path") == "" { return false }
-    const purpose = inputNumber(ime, "ime-purpose")
-    purpose <= 1 || purpose == 5 || purpose == 6 || purpose == 7 ||
-        purpose == 13
-}
-
-fn panelInputSync(pointer *void) void {
-    const owner = desktopApplicationPointer()
-    if isNull(owner) return
-    const dictation = sinty.ObjectPointer(owner, "panel-dictation")
-    const ime = sinty.ObjectPointer(owner, "panel-ime")
-    const microphone = sit.ButtonFrom(sinty.ObjectPointer(pointer, "panel-mic"),
-        false)
-    panelMicrophoneSync(microphone)
-    const settings = gio.SettingsFrom(sinty.ObjectPointer(pointer,
-        "input-settings"), false)
-    const listening = inputNumber(dictation, "dictation-stage") != 0
-    const button = sit.ButtonFrom(pointer, false)
-    const levels = sit.WidgetFrom(sinty.ObjectPointer(pointer, "input-levels"),
-        false)
-    const preview = sit.LabelFrom(sinty.ObjectPointer(pointer, "input-preview"),
-        false)
-    const spell = sit.ImageFrom(sinty.ObjectPointer(pointer, "input-spell"),
-        false)
-    const source = sit.LabelFrom(sinty.ObjectPointer(pointer, "input-source"),
-        false)
-    panelInputSource(pointer, ime, settings)
-    const engines = sinty.ObjectHas(pointer, "panel-input-available")
-    const spelling = inputActive(ime) && inputNumber(ime, "ime-active") != 0 &&
-        settings.GetBoolean("spell-check-all-apps") && !inputOwnClient(ime) &&
-            !panelEngineContext(ime)
-    levels.SetVisible(listening)
-    preview.SetVisible(listening)
-    spell.SetVisible(spelling && !listening)
-    source.SetVisible(engines && !listening)
-    button.SetVisible(listening || engines || spelling)
-    var tip = ""
-    if listening {
-        levels.QueueDraw()
-        var draft = texts.TrimSpace(sinty.ObjectText(dictation,
-            "dictation-preview"))
-        if draft == "" { draft = i18n.Tr("Listening") }
-        if draft != preview.GetText() { preview.SetText(draft) }
-        tip = i18n.Tr("Dictation is listening, click to stop")
-    } else {
-        if preview.GetText() != "" { preview.SetText("") }
-        tip = panelInputTip(pointer, engines, spelling)
-    }
-    if tip != button.GetTooltipText() { panelIndicatorTip(button, tip) }
-}
-
-fn panelInputTip(pointer *void, engines bool, spelling bool) String {
-    var parts = texts.NewList()
-    if engines { parts.Append(sinty.ObjectText(pointer, "panel-input-name")) }
-    if spelling { parts.Append(i18n.Tr("Checking spelling in this app")) }
-    texts.Join(parts, "\n")
-}
-
-fn panelInputIndicator(
-    scope *void,
-    settings gio.Settings,
-    microphone sit.Button,
-    emitter sinty.Emitter
-) sit.Button {
-    const owner = desktopApplicationPointer()
-    const ime = sinty.ObjectPointer(owner, "panel-ime")
-    const dictation = sinty.ObjectPointer(owner, "panel-dictation")
-    const button = panelIndicatorButton("input-indicator")
-    if isNull(ime) || isNull(dictation) return button
-    const pointer = button.Pointer()
-    const box = sit.NewBox(.Horizontal, 6)
-    const levels = panelInputLevels(dictation)
-    const preview = sit.NewLabel("")
-    preview.SetEllipsize(.Start)
-    preview.SetMaxWidthChars(24)
-    preview.SetWidthChars(1)
-    const spell = panelSmallImage("tools-check-spelling-symbolic")
-    const source = sit.NewLabel("")
-    source.AddCssClass("input-source")
-    box.Append(levels)
-    box.Append(preview)
-    box.Append(spell)
-    box.Append(source)
-    button.SetChild(box)
-    const prefs = settings.Pointer()
-    sinty.SetObjectReference(pointer, "input-settings", prefs)
-    sinty.SetObjectReference(pointer, "panel-mic", microphone.Pointer())
-    sinty.SetObjectReference(pointer, "input-levels", levels.Pointer())
-    sinty.SetObjectReference(pointer, "input-preview", preview.Pointer())
-    sinty.SetObjectReference(pointer, "input-spell", spell.Pointer())
-    sinty.SetObjectReference(pointer, "input-source", source.Pointer())
-    discard button.ConnectClicked(fn() void capture(dictation, ime, emitter) {
-        if inputNumber(dictation, "dictation-stage") != 0 {
-            emitter.Emit(desktopDictationStopCode())
+    fn onClicked(self) void {
+        const dictation = DictationServiceDefault()
+        if dictation.Busy() {
+            dictation.Stop()
             return
         }
-        if inputActive(ime) { discard cycleInputFramework(ime) }
-    })
-    panelStopOnDestroy(scope, button)
-    for name in ["input-method-show-indicator", "input-method-engines",
-    "input-method-framework",
-        "xkb-layout", "xkb-variant"] {
-        const changed = sinty.WatchSetting(settings, name,
-            fn() void capture(pointer) {
-            sinty.ForgetObjectData(pointer, "panel-input-ready")
-        })
-        onPanelStop(scope, fn() void capture(prefs, changed) {
-            gobject.Disconnect(prefs, changed)
-        })
+        const sources = InputSourcesDefault()
+        if sources.Configured().Len() > 0 { sources.Cycle() }
     }
-    panelInputSync(pointer)
-    const timer = glib.TimeoutAddFull(0, 100, fn() bool capture(pointer) {
-        panelInputSync(pointer)
-        true
+
+    fn sync(self) void {
+        const sources = InputSourcesDefault()
+        const dictation = DictationServiceDefault()
+        const ime = InputMethodServiceDefault()
+        const listening = dictation.Busy()
+        const hasEngines = sources.Configured().Len() > 0 && self.settings.GetBoolean("input-method-show-indicator") &&
+            sources.InstalledFrameworks().Len() > 0
+        const spelling = ime.Active() && self.settings.GetBoolean("spell-check-all-apps") && !ime.OwnClient() && !ime.EngineContext()
+
+        self.levels.SetVisible(listening)
+        self.previewLabel.SetVisible(listening)
+        const preview = dictation.Preview()
+        self.previewLabel.SetLabel(if preview != "" { gio.StrStrip(preview) } else { gio.Gettext("Listening") })
+        self.sourceLabel.SetVisible(hasEngines && !listening)
+        self.sourceLabel.SetLabel(sources.LabelFor(sources.Current()))
+        self.spellIcon.SetVisible(spelling && !listening)
+        self.Button.SetVisible(listening || hasEngines || spelling)
+
+        var tooltip = ""
+        if listening {
+            tooltip = gio.Gettext("Dictation is listening, click to stop")
+            self.startFrames()
+        } else {
+            self.stopFrames()
+            var parts = texts.NewList()
+            if hasEngines { parts.Append(gio.StrdupPrintf(gio.Gettext("Input: %s"), [gio.PrintfS(sources.NameFor(sources.Current()))])) }
+            if spelling { parts.Append(gio.Gettext("Checking spelling in this app")) }
+            tooltip = texts.Join(parts, "\n")
+        }
+        self.Button.SetTooltipText(tooltip)
+        self.Button.UpdateProperty(.Label, sit.AccessibleString(tooltip))
+    }
+
+    fn startFrames(self) void {
+        if self.frameTimer() != 0 return
+        const levels = self.levels
+        const id = sit.AddTimeout(sit.PriorityDefault(), sinty.DurationMs(.Micro), fn() bool capture(levels) {
+            levels.QueueDraw()
+            true
+        })
+        self.change(fn(&state inputIndicatorState) void capture(id) { state.frameTimer = id })
+    }
+
+    fn stopFrames(self) void {
+        const id = self.frameTimer()
+        if id == 0 return
+        discard sit.RemoveSource(id)
+        self.change(fn(&state inputIndicatorState) void { state.frameTimer = 0 })
+    }
+}
+
+fn inputIndicatorDrawLevels(area sit.DrawingArea, cr sit.Canvas, width i32, height i32) void {
+    discard area
+    discard width
+    const black = sit.Rgba { Red = 0.0 Green = 0.0 Blue = 0.0 Alpha = 1.0 }
+    const accent = sit.ParseRgba(sit.ThemeAccent()) else { black }
+    const level = DictationServiceDefault().Level()
+    const reduced = sinty.MotionReduced()
+    const pi = math.Pi()
+    const tall = f64.From(height)
+    var i = 0
+    while i < inputIndicatorBars() {
+        const wobble = if reduced { 0.5 } else { 0.35 + 0.65 * math.Abs(math.Sin(f64.From(gio.GetMonotonicTime()) / 180000.0 + f64.From(i) * 1.3)) }
+        const h = 4.0 + (tall - 4.0) * math.Min(1.0, level * 3.0) * wobble
+        const x = f64.From(i) * 5.0
+        const y = (tall - h) / 2.0
+        cr.NewSubPath()
+        cr.Arc(x + 1.5, y + 1.5, 1.5, pi, 3.0 * pi / 2.0)
+        cr.Arc(x + 1.5, y + 1.5, 1.5, 3.0 * pi / 2.0, 2.0 * pi)
+        cr.Arc(x + 1.5, y + h - 1.5, 1.5, 0.0, pi / 2.0)
+        cr.Arc(x + 1.5, y + h - 1.5, 1.5, pi / 2.0, pi)
+        cr.ClosePath()
+        cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+        cr.Fill()
+        i += 1
+    }
+}
+
+/// new InputIndicator().
+fn NewInputIndicator() InputIndicator {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetValign(.Center)
+    button.SetVisible(false)
+    button.AddCssClass("system-pill-button")
+    button.AddCssClass("input-indicator")
+    const settings = gio.NewSettings("dev.sinty.desktop")
+
+    const box = sit.NewBox(.Horizontal, 6)
+    const levels = sit.NewDrawingArea()
+    levels.SetContentWidth(inputIndicatorBars() * 5)
+    levels.SetContentHeight(16)
+    levels.SetValign(.Center)
+    levels.SetDrawFunc(fn(area sit.DrawingArea, cr sit.Canvas, width i32, height i32) void {
+        inputIndicatorDrawLevels(area, cr, width, height)
     })
-    onPanelStop(scope,
-        fn() void capture(timer) { discard glib.SourceRemove(timer) })
-    button
+    box.Append(levels)
+    const previewLabel = sit.NewLabel("")
+    previewLabel.SetEllipsize(.Start)
+    previewLabel.SetMaxWidthChars(24)
+    previewLabel.SetWidthChars(1)
+    box.Append(previewLabel)
+    const spellIcon = sit.NewImageFromIconName("tools-check-spelling-symbolic")
+    spellIcon.SetPixelSize(16)
+    box.Append(spellIcon)
+    const sourceLabel = sit.NewLabel("")
+    sourceLabel.AddCssClass("input-source")
+    box.Append(sourceLabel)
+    button.SetChild(box)
+
+    const indicator = InputIndicator {
+        Button = button sourceLabel = sourceLabel spellIcon = spellIcon levels = levels previewLabel = previewLabel settings = settings
+    }
+    const key = indicator.key()
+    inputIndicators.Edit(fn(&table col.Map<inputIndicatorState>) void capture(key) {
+        table.Set(text.Copy(key), inputIndicatorState { frameTimer = 0 sourcesId = -1 dictationId = -1 imeId = -1 settingsIds = col.NewVec<u64>() })
+    })
+    discard button.OnClicked(fn() void capture(indicator) { indicator.onClicked() })
+
+    const sources = InputSourcesDefault()
+    const dictation = DictationServiceDefault()
+    const ime = InputMethodServiceDefault()
+    const sourcesId = sources.OnChanged(fn() void capture(indicator) { indicator.sync() })
+    const dictationId = dictation.OnNotify(fn(name String) void capture(indicator) {
+        if name == "state" || name == "preview" { indicator.sync() }
+    })
+    const imeId = ime.OnNotify(fn(name String) void capture(indicator) {
+        if name == "active" || name == "has-surrounding" { indicator.sync() }
+    })
+    const spellId = settings.OnChanged("spell-check-all-apps", fn(changed String) void capture(indicator) {
+        discard changed
+        indicator.sync()
+    })
+    const showId = settings.OnChanged("input-method-show-indicator", fn(changed String) void capture(indicator) {
+        discard changed
+        indicator.sync()
+    })
+    indicator.change(fn(&state inputIndicatorState) void capture(sourcesId, dictationId, imeId, spellId, showId) {
+        state.sourcesId = sourcesId
+        state.dictationId = dictationId
+        state.imeId = imeId
+        state.settingsIds.Push(spellId)
+        state.settingsIds.Push(showId)
+    })
+    discard button.OnDestroy(fn() void capture(indicator, key, settings) {
+        indicator.stopFrames()
+        const found = inputIndicators.Edit(fn(&table col.Map<inputIndicatorState>) Option<inputIndicatorState> capture(key) { table.Remove(key) })
+        const state = found else { return }
+        InputSourcesDefault().DisconnectChanged(state.sourcesId)
+        DictationServiceDefault().DisconnectNotify(state.dictationId)
+        InputMethodServiceDefault().DisconnectNotify(state.imeId)
+        state.settingsIds.Each(fn(index i32, id u64) void capture(settings) {
+            discard index
+            settings.Disconnect(id)
+        })
+    })
+    indicator.sync()
+    indicator
 }

@@ -1,0 +1,190 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+
+struct handControlState {
+    started bool
+    settings Option<gio.Settings>
+    process Option<sinty.CommandProcess>
+    generation u32
+    availabilityChanged sinty.Handlers
+}
+
+@threadlocal
+var handControl handControlState = handControlState {
+    started = false
+    settings = .None
+    process = .None
+    generation = 0
+    availabilityChanged = sinty.NewHandlers()
+}
+
+/// HandControlManager.get_default.
+fn HandControlManagerDefault() HandControlManager {
+    const fresh = handControl.Edit(fn(&s handControlState) bool {
+        if s.started return false
+        s.started = true
+        true
+    })
+    const manager = HandControlManager {}
+    if fresh {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        handControl.Edit(fn(&s handControlState) void capture(settings) { s.settings = .Some(settings) })
+        discard settings.OnChanged("hand-control-enabled", fn(key String) void capture(manager) {
+            discard key
+            manager.sync()
+        })
+        manager.sync()
+    }
+    manager
+}
+
+/// HandControlManager: runs singularity-hand-control while hand-control-enabled is on.
+struct HandControlManager {
+    /// HandControlManager.availability_changed.
+    fn OnAvailabilityChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        handControl.Edit(fn(&s handControlState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.availabilityChanged.Add($callback)
+        })
+    }
+
+    fn emitAvailabilityChanged(self) void {
+        const handlers = handControl.Edit(fn(&s handControlState) sinty.HandlerBatch { s.availabilityChanged.Take() })
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        handControl.Edit(fn(&s handControlState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            s.availabilityChanged.Restore($found)
+        })
+    }
+
+    fn enabled(self) bool {
+        const settings = handControl.Edit(fn(&s handControlState) Option<gio.Settings> { s.settings }) else { return false }
+        settings.GetBoolean("hand-control-enabled")
+    }
+
+    fn process(self) Option<sinty.CommandProcess> {
+        handControl.Edit(fn(&s handControlState) Option<sinty.CommandProcess> {
+            match s.process {
+                Some(found): .Some(found.Clone())
+                None: .None
+            }
+        })
+    }
+
+    fn setProcess(self, value Option<sinty.CommandProcess>) void {
+        handControl.Edit(fn(&s handControlState) void capture(value) { s.process = value })
+    }
+
+    /// HandControlManager.available.
+    fn Available(self) bool {
+        const binary = self.resolveBinary()
+        if gio.PathIsAbsolute(binary) return gio.FileTest(binary, gio.FileTestIsExecutable())
+        gio.FindProgramInPath(binary) != ""
+    }
+
+    /// HandControlManager.calibrate.
+    fn Calibrate(self) void {
+        if !SafeModeDefault().Allows(.HandControl) return
+        if !self.Available() return
+        var argv = col.NewVec<String>()
+        argv.Push(self.resolveBinary())
+        argv.Push("--calibrate")
+        self.launchCommand(argv)
+    }
+
+    fn resolveBinary(self) String {
+        const overridePath = gio.GetenvValue("SINGULARITY_HAND_CONTROL")
+        match overridePath {
+            Some(found): {
+                if found != "" return found
+            }
+            None: {}
+        }
+        ResolveCompanionBin("singularity-hand-control")
+    }
+
+    fn sync(self) void {
+        if !SafeModeDefault().Allows(.HandControl) {
+            match self.process() {
+                Some(found): found.ForceExit()
+                None: {}
+            }
+            self.setProcess(.None)
+            self.emitAvailabilityChanged()
+            return
+        }
+        if self.enabled() {
+            self.start()
+        } else {
+            self.stop()
+        }
+        self.emitAvailabilityChanged()
+    }
+
+    fn start(self) void {
+        if self.process().IsSome() || !self.Available() return
+        const currentGeneration = handControl.Edit(fn(&s handControlState) u32 {
+            s.generation += 1
+            s.generation
+        })
+        const startedAt = gio.GetMonotonicTime()
+        var argv = col.NewVec<String>()
+        argv.Push(self.resolveBinary())
+        const started = sinty.LaunchSubprocess(argv, 8, gio.ProcessEnvironment()) else problem {
+            sit.Warning("", "Could not start hand control: " + problem)
+            self.setProcess(.None)
+            return
+        }
+        self.setProcess(.Some(started.Clone()))
+        const manager = HandControlManager {}
+        const startedId = started.Identifier()
+        started.WaitStatus(fn(code i32, reason String) void capture(manager, currentGeneration, startedAt, startedId) {
+            if reason != "" { sit.Warning("", "Hand control process: " + reason) }
+            const generation = handControl.Edit(fn(&s handControlState) u32 { s.generation })
+            if currentGeneration != generation return
+            const current = manager.process() else { return }
+            if current.Identifier() != startedId return
+            manager.setProcess(.None)
+            const failed = code != 0
+            const wasPrimary = gio.GetMonotonicTime() - startedAt > 1000000
+            if SafeModeDefault().Allows(.HandControl) && manager.enabled() && (failed || wasPrimary) {
+                discard sit.AddTimeoutSeconds(0, 1, fn() bool capture(manager) {
+                    manager.start()
+                    false
+                })
+            }
+        })
+    }
+
+    fn stop(self) void {
+        handControl.Edit(fn(&s handControlState) void { s.generation += 1 })
+        if !self.Available() {
+            match self.process() {
+                Some(found): found.ForceExit()
+                None: {}
+            }
+            self.setProcess(.None)
+            return
+        }
+        var argv = col.NewVec<String>()
+        argv.Push(self.resolveBinary())
+        argv.Push("--quit")
+        self.launchCommand(argv)
+        self.setProcess(.None)
+    }
+
+    fn launchCommand(self, argv col.Vec<String>) void {
+        match sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) {
+            Ok(_): {}
+            Err(problem): sit.Warning("", "Hand control command: " + problem)
+        }
+    }
+}

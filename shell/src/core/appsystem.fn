@@ -1,0 +1,3349 @@
+package shell
+
+import gvariant
+import sinty
+import sinty.collections as col
+import sinty.wayland as wayland
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.env
+import std.fs
+import std.format
+import sinty.json as json
+import std.json as tree
+import std.path as paths
+import std.text
+import texts
+
+/// OverviewWidgetSettingsStore: keeps overview widget configuration in the desktop settings.
+struct OverviewWidgetSettingsStore {
+    fn LoadConfig(self, instanceId String) Option<gvariant.Variant> {
+        AppSystemDefault().GetOverviewWidgetConfig(instanceId)
+    }
+
+    fn SaveConfig(self, instanceId String, config Option<gvariant.Variant>) void {
+        const appSystem = AppSystemDefault()
+        const printed = match config {
+            Some(found): found.Print(true)
+            None: ""
+        }
+        appSystem.UpdateOverviewWidgetConfig(instanceId, printed)
+        appSystem.emitAppsChanged()
+    }
+}
+
+struct appWindowRecord {
+    handle String
+    appId String
+    title String
+    iconName String
+    gicon Option<gio.Icon>
+    isMaximized bool
+    isFullscreen bool
+    isMinimized bool
+    snapType u32
+    scrollingTiled bool
+    scrollingFloating bool
+    workspaceIndex i32
+}
+
+struct appWorkspaceRecord {
+    handle String
+    synthetic bool
+    name String
+    active bool
+    windows col.Vec<String>
+}
+
+/// AppSystem.Window: an open toplevel, addressed by its handle.
+struct AppSystemWindow {
+    key String
+
+    fn Handle(self) String { text.Copy(self.key) }
+    fn AppId(self) String { appWindowText(self.key, fn(&r appWindowRecord) String { text.Copy(r.appId) }) }
+    fn Title(self) String { appWindowText(self.key, fn(&r appWindowRecord) String { text.Copy(r.title) }) }
+    fn IconName(self) String { appWindowText(self.key, fn(&r appWindowRecord) String { text.Copy(r.iconName) }) }
+    fn Gicon(self) Option<gio.Icon> {
+        appWindowWith<Option<gio.Icon>>(self.key, .None, fn(&r appWindowRecord) Option<gio.Icon> {
+            match r.gicon {
+                Some(icon): gio.IconCopy(icon)
+                None: .None
+            }
+        })
+    }
+    fn IsMaximized(self) bool { appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool { r.isMaximized }) }
+    fn IsFullscreen(self) bool { appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool { r.isFullscreen }) }
+    fn IsMinimized(self) bool { appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool { r.isMinimized }) }
+    fn SnapType(self) u32 { appWindowWith<u32>(self.key, 0, fn(&r appWindowRecord) u32 { r.snapType }) }
+    fn SetSnapType(self, value u32) void {
+        discard appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool capture(value) {
+            r.snapType = value
+            true
+        })
+    }
+    fn ScrollingTiled(self) bool { appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool { r.scrollingTiled }) }
+    fn SetScrollingTiled(self, value bool) void {
+        discard appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool capture(value) {
+            r.scrollingTiled = value
+            true
+        })
+    }
+    fn ScrollingFloating(self) bool { appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool { r.scrollingFloating }) }
+    fn SetScrollingFloating(self, value bool) void {
+        discard appWindowWith<bool>(self.key, false, fn(&r appWindowRecord) bool capture(value) {
+            r.scrollingFloating = value
+            true
+        })
+    }
+    fn Equal(self, other AppSystemWindow) bool { text.Equal(self.key, other.key) }
+}
+
+/// AppSystem.Workspace: a compositor workspace and the windows placed on it.
+struct AppSystemWorkspace {
+    key String
+
+    fn Handle(self) Option<String> {
+        appWorkspaceWith<Option<String>>(self.key, .None, fn(&r appWorkspaceRecord) Option<String> {
+            if r.synthetic return .None
+            .Some(text.Copy(r.handle))
+        })
+    }
+    fn Name(self) String {
+        appWorkspaceWith<String>(self.key, "", fn(&r appWorkspaceRecord) String { text.Copy(r.name) })
+    }
+    fn Active(self) bool { appWorkspaceWith<bool>(self.key, false, fn(&r appWorkspaceRecord) bool { r.active }) }
+    fn Connector(self) Option<String> {
+        const handle = self.Handle() else { return .None }
+        const connector = wayland.WorkspaceConnector(handle)
+        if text.ByteLen(connector) == 0 return .None
+        .Some(connector)
+    }
+    fn Windows(self) col.Vec<AppSystemWindow> {
+        const keys = appWorkspaceWith<col.Vec<String>>(self.key, col.NewVec<String>(), fn(&r appWorkspaceRecord) col.Vec<String> {
+            appKeysCopy(r.windows)
+        })
+        appWindowsOf(keys)
+    }
+    fn Equal(self, other AppSystemWorkspace) bool { text.Equal(self.key, other.key) }
+}
+
+/// AppSystem.AppFolder.
+struct AppFolder {
+    Id String
+    Name String
+    AppIds col.Vec<String>
+
+    fn Clone(self) AppFolder { AppFolder { Id = text.Copy(self.Id) Name = text.Copy(self.Name) AppIds = appKeysCopy(self.AppIds) } }
+}
+
+/// AppSystem.OverviewWidgetInstance.
+struct OverviewWidgetInstance {
+    InstanceId String
+    ProviderId String
+    W i32
+    H i32
+    ConfigJson String
+}
+
+struct appSystemState {
+    created bool
+    settings Option<gio.Settings>
+    installedAppsMap col.Map<gio.AppInfo>
+    steamAppMap col.Map<gio.AppInfo>
+    installedAppsList col.Vec<gio.AppInfo>
+    runningAppsList col.Vec<String>
+    pinnedApps col.Vec<String>
+    dockPosition String
+    dynamicWorkspaces bool
+    workspaceCount i32
+    isContainer bool
+    currentMenuModel Option<sit.MenuModel>
+    currentActionGroup Option<sit.ActionGroup>
+    currentAppActionGroup Option<sinty.DBusActionGroup>
+    currentWinActionGroup Option<sinty.DBusActionGroup>
+    menuGeneration i32
+    menuPromoted bool
+    settingGridOrder bool
+    currentMenuAppId String
+    dbusmenuClient Option<sinty.DbusmenuClient>
+    busMenuMap col.Map<String>
+    registrar Option<AppMenuRegistrar>
+    currentFocusedWindowHandle Option<String>
+    currentFocusedAppId Option<String>
+    appRescanTimer u32
+    activateNextCreatedWorkspace bool
+    windowToMoveToNewWorkspace Option<String>
+    shellPanelHeight i32
+    shellDockHeight i32
+    workspaces col.Vec<String>
+    workspaceRecords col.Map<appWorkspaceRecord>
+    syntheticWorkspaces i32
+    windows col.Vec<String>
+    windowRecords col.Map<appWindowRecord>
+    orphanWindows col.Vec<String>
+    mruWindows col.Vec<String>
+    wsChangedPending bool
+    runningChangedPending bool
+    atspiUsable i32
+    atspiNoMenu col.Vec<String>
+    dbusWindowGroups col.Map<appDBusWindowGroup>
+    folders gio.StrHashTable<AppFolder>
+    session wayland.Session
+    configChanged sinty.HandlersOf<String>
+    appsChanged sinty.Handlers
+    runningAppsChanged sinty.Handlers
+    windowOutputChanged sinty.HandlersOf<String>
+    windowGeometryChanged sinty.HandlersOf<String>
+    appFocused sinty.HandlersOf<Option<String>>
+    windowFocused sinty.HandlersOf<Option<String>>
+    windowStateChanged sinty.HandlersOf<String>
+    appOpened sinty.HandlersOf<AppOpenedEvent>
+    appClosed sinty.HandlersOf<String>
+    menuModelChanged sinty.HandlersOf<Option<sit.MenuModel>>
+    desktopActionRequested sinty.HandlersOf<String>
+    pulseAppRequested sinty.HandlersOf<String>
+    workspacesChanged sinty.Handlers
+    shellPanelHeightChanged sinty.Handlers
+    shellDockHeightChanged sinty.Handlers
+    appTitleChanged sinty.HandlersOf<AppSystemWindow>
+    anyMaximizedChanged sinty.Handlers
+    anyFullscreenChanged sinty.Handlers
+    foldersChanged sinty.Handlers
+    notifyPinnedApps sinty.Handlers
+}
+
+/// The arguments of AppSystem.app_opened.
+struct AppOpenedEvent {
+    Handle String
+    AppId String
+}
+
+@threadlocal
+var appSystem appSystemState = appSystemState {
+    created = false
+    settings = .None
+    installedAppsMap = col.NewMap<gio.AppInfo>()
+    steamAppMap = col.NewMap<gio.AppInfo>()
+    installedAppsList = col.NewVec<gio.AppInfo>()
+    runningAppsList = col.NewVec<String>()
+    pinnedApps = col.NewVec<String>()
+    dockPosition = ""
+    dynamicWorkspaces = false
+    workspaceCount = 0
+    isContainer = false
+    currentMenuModel = .None
+    currentActionGroup = .None
+    currentAppActionGroup = .None
+    currentWinActionGroup = .None
+    menuGeneration = 0
+    menuPromoted = false
+    settingGridOrder = false
+    currentMenuAppId = ""
+    dbusmenuClient = .None
+    busMenuMap = col.NewMap<String>()
+    registrar = .None
+    currentFocusedWindowHandle = .None
+    currentFocusedAppId = .None
+    appRescanTimer = 0
+    activateNextCreatedWorkspace = false
+    windowToMoveToNewWorkspace = .None
+    shellPanelHeight = 32
+    shellDockHeight = 56
+    workspaces = col.NewVec<String>()
+    workspaceRecords = col.NewMap<appWorkspaceRecord>()
+    syntheticWorkspaces = 0
+    windows = col.NewVec<String>()
+    windowRecords = col.NewMap<appWindowRecord>()
+    orphanWindows = col.NewVec<String>()
+    mruWindows = col.NewVec<String>()
+    wsChangedPending = false
+    runningChangedPending = false
+    atspiUsable = -1
+    atspiNoMenu = col.NewVec<String>()
+    dbusWindowGroups = col.NewMap<appDBusWindowGroup>()
+    folders = gio.NewStrHashTable<AppFolder>()
+    session = wayland.NewSession()
+    configChanged = sinty.NewHandlersOf<String>()
+    appsChanged = sinty.NewHandlers()
+    runningAppsChanged = sinty.NewHandlers()
+    windowOutputChanged = sinty.NewHandlersOf<String>()
+    windowGeometryChanged = sinty.NewHandlersOf<String>()
+    appFocused = sinty.NewHandlersOf<Option<String>>()
+    windowFocused = sinty.NewHandlersOf<Option<String>>()
+    windowStateChanged = sinty.NewHandlersOf<String>()
+    appOpened = sinty.NewHandlersOf<AppOpenedEvent>()
+    appClosed = sinty.NewHandlersOf<String>()
+    menuModelChanged = sinty.NewHandlersOf<Option<sit.MenuModel>>()
+    desktopActionRequested = sinty.NewHandlersOf<String>()
+    pulseAppRequested = sinty.NewHandlersOf<String>()
+    workspacesChanged = sinty.NewHandlers()
+    shellPanelHeightChanged = sinty.NewHandlers()
+    shellDockHeightChanged = sinty.NewHandlers()
+    appTitleChanged = sinty.NewHandlersOf<AppSystemWindow>()
+    anyMaximizedChanged = sinty.NewHandlers()
+    anyFullscreenChanged = sinty.NewHandlers()
+    foldersChanged = sinty.NewHandlers()
+    notifyPinnedApps = sinty.NewHandlers()
+}
+
+fn appSystemWith<R>(fallback R, reader fn(&appSystemState) R) R {
+    var result = fallback
+    appSystem.Edit(fn(&s appSystemState) void capture(reader, &result) { result = reader(&s) })
+    result
+}
+
+fn appWindowWith<R>(key String, fallback R, reader fn(&appWindowRecord) R) R {
+    appSystem.Edit(fn(&s appSystemState) R capture(key, fallback, reader) {
+        var result = fallback
+        discard s.windowRecords.Edit(key, fn(&record appWindowRecord) void capture(reader, &result) { result = reader(&record) })
+        result
+    })
+}
+
+fn appWindowText(key String, reader fn(&appWindowRecord) String) String { appWindowWith<String>(key, "", reader) }
+
+fn appWorkspaceWith<R>(key String, fallback R, reader fn(&appWorkspaceRecord) R) R {
+    appSystem.Edit(fn(&s appSystemState) R capture(key, fallback, reader) {
+        var result = fallback
+        discard s.workspaceRecords.Edit(key, fn(&record appWorkspaceRecord) void capture(reader, &result) { result = reader(&record) })
+        result
+    })
+}
+
+fn appKeysCopy(keys col.Vec<String>) col.Vec<String> {
+    var copy = col.NewVec<String>()
+    keys.Each(fn(index i32, key String) void capture(&copy) {
+        discard index
+        copy.Push(text.Copy(key))
+    })
+    copy
+}
+
+fn appKeysHas(keys col.Vec<String>, key String) bool {
+    var found = false
+    keys.Each(fn(index i32, item String) void capture(key, &found) {
+        discard index
+        if text.Equal(item, key) { found = true }
+    })
+    found
+}
+
+fn appKeysRemove(&keys col.Vec<String>, key String) bool {
+    var index = 0
+    while index < keys.Len() {
+        if text.Equal(col.TextAt(keys, index), key) {
+            discard keys.RemoveAt(index)
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+fn appWindowsOf(keys col.Vec<String>) col.Vec<AppSystemWindow> {
+    var list = col.NewVec<AppSystemWindow>()
+    keys.Each(fn(index i32, key String) void capture(&list) {
+        discard index
+        list.Push(AppSystemWindow { key = text.Copy(key) })
+    })
+    list
+}
+
+fn appWorkspacesOf(keys col.Vec<String>) col.Vec<AppSystemWorkspace> {
+    var list = col.NewVec<AppSystemWorkspace>()
+    keys.Each(fn(index i32, key String) void capture(&list) {
+        discard index
+        list.Push(AppSystemWorkspace { key = text.Copy(key) })
+    })
+    list
+}
+
+fn appSettings() gio.Settings {
+    const stored = appSystem.Edit(fn(&s appSystemState) Option<gio.Settings> { s.settings })
+    match stored {
+        Some(settings): settings
+        None: gio.NewSettings("dev.sinty.desktop")
+    }
+}
+
+fn appEmit(take fn(&appSystemState) sinty.HandlerBatch, restore fn(&appSystemState, $sinty.HandlerBatch) void) void {
+    const handlers = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatch capture(take) { take(&s) })
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    appSystem.Edit(fn(&s appSystemState) void capture(restore, &back) {
+        const found = replace back with .None else { return }
+        restore(&s, $found)
+    })
+}
+
+fn appEmitText(take fn(&appSystemState) sinty.HandlerBatchOf<String>, restore fn(&appSystemState, $sinty.HandlerBatchOf<String>) void, value String) void {
+    const handlers = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatchOf<String> capture(take) { take(&s) })
+    handlers.Call(value)
+    var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+    appSystem.Edit(fn(&s appSystemState) void capture(restore, &back) {
+        const found = replace back with .None else { return }
+        restore(&s, $found)
+    })
+}
+
+fn appEmitOptionalText(take fn(&appSystemState) sinty.HandlerBatchOf<Option<String>>, restore fn(&appSystemState, $sinty.HandlerBatchOf<Option<String>>) void, value Option<String>) void {
+    const handlers = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatchOf<Option<String>> capture(take) { take(&s) })
+    handlers.Call(value)
+    var back Option<sinty.HandlerBatchOf<Option<String>>> = .Some(handlers)
+    appSystem.Edit(fn(&s appSystemState) void capture(restore, &back) {
+        const found = replace back with .None else { return }
+        restore(&s, $found)
+    })
+}
+
+/// AppSystem.activate_next_created_workspace.
+fn AppSystemSetActivateNextCreatedWorkspace(value bool) void {
+    appSystem.Edit(fn(&s appSystemState) void capture(value) { s.activateNextCreatedWorkspace = value })
+}
+
+/// AppSystem.window_to_move_to_new_workspace.
+fn AppSystemSetWindowToMoveToNewWorkspace(window Option<AppSystemWindow>) void {
+    const handle = match window {
+        Some(found): .Some(found.Handle())
+        None: .None
+    }
+    appSystem.Edit(fn(&s appSystemState) void capture(handle) { s.windowToMoveToNewWorkspace = handle })
+}
+
+/// AppSystem.get_default.
+fn AppSystemDefault() AppSystem {
+    const fresh = appSystem.Edit(fn(&s appSystemState) bool {
+        if s.created return false
+        s.created = true
+        true
+    })
+    if fresh { appSystemConstruct() }
+    AppSystem {}
+}
+
+fn appSystemConstruct() void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    appSystem.Edit(fn(&s appSystemState) void capture(settings) { s.settings = .Some(settings) })
+    const system = AppSystem {}
+    system.loadSettings()
+    system.loadFolders()
+    if gio.FileTest("/run/.containerenv", gio.FileTestExists()) || gio.FileTest("/.dockerenv", gio.FileTestExists()) {
+        appSystem.Edit(fn(&s appSystemState) void { s.isContainer = true })
+    }
+    discard sit.AddIdle(sit.PriorityLow(), fn() bool capture(system) {
+        system.ScanApps()
+        false
+    })
+    discard sit.AddIdle(sit.PriorityLow(), fn() bool capture(system) {
+        system.enableAtspiIfNeeded()
+        false
+    })
+    discard ParentalEnforcerDefault().OnPolicyChanged(fn() void capture(system) { system.ScanApps() })
+    discard gio.AppInfoMonitorGet().OnChanged(fn() void capture(system) {
+        const previous = appSystem.Edit(fn(&s appSystemState) u32 { s.appRescanTimer })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const timer = sit.AddTimeout(sit.PriorityDefault(), 700, fn() bool capture(system) {
+            appSystem.Edit(fn(&s appSystemState) void { s.appRescanTimer = 0 })
+            system.ScanApps()
+            false
+        })
+        appSystem.Edit(fn(&s appSystemState) void capture(timer) { s.appRescanTimer = timer })
+    })
+    discard settings.OnChanged("", fn(key String) void capture(system) {
+        system.loadSettings()
+        appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.configChanged.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.configChanged.Restore($b) }, key)
+        if key == "app-folders" { system.loadFolders() }
+        if key == "dynamic-workspaces" || key == "workspace-count" { system.updateWorkspacesConfig() }
+    })
+    const session = appSystem.Edit(fn(&s appSystemState) wayland.Session { s.session })
+    wayland.TrackWindows(session, wayland.WindowEvents {
+        Opened = fn(handle String, appId String) void capture(system) { system.addRunningApp(handle, appId) }
+        Closed = fn(handle String) void capture(system) { system.removeRunningApp(handle) }
+        Focused = fn(handle String) void capture(system) { system.handleAppFocused(handle) }
+        Titled = fn(handle String, title String) void capture(system) { system.onAppTitleChanged(handle, title) }
+        StateChanged = fn(handle String, maximized bool, fullscreen bool, minimized bool) void capture(system) {
+            system.onAppStateChanged(handle, maximized, fullscreen, minimized)
+        }
+        WorkspaceOpened = fn(handle String, name String) void capture(system) { system.onWorkspaceCreated(handle, name) }
+        WorkspaceClosed = fn(handle String) void capture(system) { system.onWorkspaceDestroyed(handle) }
+        WorkspaceChanged = fn(handle String, state u32) void capture(system) { system.onWorkspaceState(handle, state) }
+        OutputChanged = fn(handle String) void capture(system) { system.onWindowOutputChanged(handle) }
+        GeometryChanged = fn(handle String) void {
+            appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.windowGeometryChanged.Take() },
+                fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.windowGeometryChanged.Restore($b) }, handle)
+        }
+    })
+    system.updateWorkspacesConfig()
+}
+
+/// AppSystem: installed apps, running windows, workspaces, the global menu, pinned apps, folders and the grid.
+struct AppSystem {
+    fn PinnedApps(self) col.Vec<String> { appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { appKeysCopy(s.pinnedApps) }) }
+    fn DockPosition(self) String { appSystemWith<String>("", fn(&s appSystemState) String { text.Copy(s.dockPosition) }) }
+    fn DynamicWorkspaces(self) bool { appSystemWith<bool>(false, fn(&s appSystemState) bool { s.dynamicWorkspaces }) }
+    fn WorkspaceCount(self) i32 { appSystemWith<i32>(0, fn(&s appSystemState) i32 { s.workspaceCount }) }
+    fn IsContainer(self) bool { appSystemWith<bool>(false, fn(&s appSystemState) bool { s.isContainer }) }
+    fn CurrentMenuModel(self) Option<sit.MenuModel> { appSystemWith<Option<sit.MenuModel>>(.None, fn(&s appSystemState) Option<sit.MenuModel> { s.currentMenuModel }) }
+    fn CurrentActionGroup(self) Option<sit.ActionGroup> { appSystemWith<Option<sit.ActionGroup>>(.None, fn(&s appSystemState) Option<sit.ActionGroup> { s.currentActionGroup }) }
+    fn CurrentAppActionGroup(self) Option<sinty.DBusActionGroup> { appSystemWith<Option<sinty.DBusActionGroup>>(.None, fn(&s appSystemState) Option<sinty.DBusActionGroup> { s.currentAppActionGroup }) }
+    fn CurrentWinActionGroup(self) Option<sinty.DBusActionGroup> { appSystemWith<Option<sinty.DBusActionGroup>>(.None, fn(&s appSystemState) Option<sinty.DBusActionGroup> { s.currentWinActionGroup }) }
+    fn ShellPanelHeight(self) i32 { appSystemWith<i32>(32, fn(&s appSystemState) i32 { s.shellPanelHeight }) }
+    fn SetShellPanelHeight(self, value i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(value) { s.shellPanelHeight = value })
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.shellPanelHeightChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.shellPanelHeightChanged.Restore($b) })
+    }
+    /// notify::shell-panel-height.
+    fn OnNotifyShellPanelHeight(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.shellPanelHeightChanged.Add($callback)
+        })
+    }
+    fn DisconnectNotifyShellPanelHeight(self, id i32) void { appSystem.Edit(fn(&s appSystemState) void capture(id) { s.shellPanelHeightChanged.Remove(id) }) }
+    fn ShellDockHeight(self) i32 { appSystemWith<i32>(56, fn(&s appSystemState) i32 { s.shellDockHeight }) }
+    fn SetShellDockHeight(self, value i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(value) { s.shellDockHeight = value })
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.shellDockHeightChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.shellDockHeightChanged.Restore($b) })
+    }
+    /// notify::shell-dock-height.
+    fn OnNotifyShellDockHeight(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.shellDockHeightChanged.Add($callback)
+        })
+    }
+    fn DisconnectNotifyShellDockHeight(self, id i32) void { appSystem.Edit(fn(&s appSystemState) void capture(id) { s.shellDockHeightChanged.Remove(id) }) }
+
+    fn OnConfigChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.configChanged.Add($callback)
+        })
+    }
+    fn OnAppsChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appsChanged.Add($callback)
+        })
+    }
+    fn OnRunningAppsChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.runningAppsChanged.Add($callback)
+        })
+    }
+    fn OnWindowOutputChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.windowOutputChanged.Add($callback)
+        })
+    }
+    fn OnWindowGeometryChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.windowGeometryChanged.Add($callback)
+        })
+    }
+    fn OnAppFocused(self, $handler fn(Option<String>) void) i32 {
+        var pending Option<fn(Option<String>) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appFocused.Add($callback)
+        })
+    }
+    fn OnWindowFocused(self, $handler fn(Option<String>) void) i32 {
+        var pending Option<fn(Option<String>) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.windowFocused.Add($callback)
+        })
+    }
+    fn OnWindowStateChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.windowStateChanged.Add($callback)
+        })
+    }
+    fn DisconnectConfigChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.configChanged.Remove(id) })
+    }
+    fn DisconnectAppsChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.appsChanged.Remove(id) })
+    }
+    fn DisconnectRunningAppsChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.runningAppsChanged.Remove(id) })
+    }
+    fn DisconnectWindowOutputChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.windowOutputChanged.Remove(id) })
+    }
+    fn DisconnectWindowGeometryChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.windowGeometryChanged.Remove(id) })
+    }
+    fn DisconnectAppFocused(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.appFocused.Remove(id) })
+    }
+    fn DisconnectWindowFocused(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.windowFocused.Remove(id) })
+    }
+    fn DisconnectWindowStateChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.windowStateChanged.Remove(id) })
+    }
+    fn DisconnectMenuModelChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.menuModelChanged.Remove(id) })
+    }
+    fn DisconnectDesktopActionRequested(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.desktopActionRequested.Remove(id) })
+    }
+    fn DisconnectPulseAppRequested(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.pulseAppRequested.Remove(id) })
+    }
+    fn DisconnectWorkspacesChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.workspacesChanged.Remove(id) })
+    }
+    fn DisconnectAppTitleChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.appTitleChanged.Remove(id) })
+    }
+    fn DisconnectAnyMaximizedChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.anyMaximizedChanged.Remove(id) })
+    }
+    fn DisconnectAnyFullscreenChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.anyFullscreenChanged.Remove(id) })
+    }
+    fn DisconnectFoldersChanged(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.foldersChanged.Remove(id) })
+    }
+    fn DisconnectNotifyPinnedApps(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.notifyPinnedApps.Remove(id) })
+    }
+    fn DisconnectAppOpened(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.appOpened.Remove(id) })
+    }
+    fn DisconnectAppClosed(self, id i32) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id) { s.appClosed.Remove(id) })
+    }
+    fn OnAppOpened(self, $handler fn(String, String) void) i32 {
+        var pending Option<fn(String, String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appOpened.Add(fn(event AppOpenedEvent) void capture($callback) { callback(event.Handle, event.AppId) })
+        })
+    }
+    fn OnAppClosed(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appClosed.Add($callback)
+        })
+    }
+    fn OnMenuModelChanged(self, $handler fn(Option<sit.MenuModel>) void) i32 {
+        var pending Option<fn(Option<sit.MenuModel>) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.menuModelChanged.Add($callback)
+        })
+    }
+    fn OnDesktopActionRequested(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.desktopActionRequested.Add($callback)
+        })
+    }
+    fn OnPulseAppRequested(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.pulseAppRequested.Add($callback)
+        })
+    }
+    fn EmitPulseAppRequested(self, appId String) void {
+        appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.pulseAppRequested.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.pulseAppRequested.Restore($b) }, appId)
+    }
+    fn OnWorkspacesChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.workspacesChanged.Add($callback)
+        })
+    }
+    fn OnAppTitleChanged(self, $handler fn(AppSystemWindow) void) i32 {
+        var pending Option<fn(AppSystemWindow) void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appTitleChanged.Add($callback)
+        })
+    }
+    fn OnAnyMaximizedChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.anyMaximizedChanged.Add($callback)
+        })
+    }
+    fn OnAnyFullscreenChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.anyFullscreenChanged.Add($callback)
+        })
+    }
+    fn OnFoldersChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.foldersChanged.Add($callback)
+        })
+    }
+    fn OnNotifyPinnedApps(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appSystem.Edit(fn(&s appSystemState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.notifyPinnedApps.Add($callback)
+        })
+    }
+
+    fn emitAppsChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.appsChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.appsChanged.Restore($b) })
+    }
+    fn emitRunningAppsChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.runningAppsChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.runningAppsChanged.Restore($b) })
+    }
+    fn emitWorkspacesChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.workspacesChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.workspacesChanged.Restore($b) })
+    }
+    fn emitAnyMaximizedChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.anyMaximizedChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.anyMaximizedChanged.Restore($b) })
+    }
+    fn emitAnyFullscreenChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.anyFullscreenChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.anyFullscreenChanged.Restore($b) })
+    }
+    fn emitFoldersChanged(self) void {
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.foldersChanged.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.foldersChanged.Restore($b) })
+    }
+    fn emitAppFocused(self, appId Option<String>) void {
+        appEmitOptionalText(fn(&s appSystemState) sinty.HandlerBatchOf<Option<String>> { s.appFocused.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<Option<String>>) void { s.appFocused.Restore($b) }, appId)
+    }
+    fn emitWindowFocused(self, handle Option<String>) void {
+        appEmitOptionalText(fn(&s appSystemState) sinty.HandlerBatchOf<Option<String>> { s.windowFocused.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<Option<String>>) void { s.windowFocused.Restore($b) }, handle)
+    }
+    fn emitDesktopActionRequested(self, requested String) void {
+        appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.desktopActionRequested.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.desktopActionRequested.Restore($b) }, requested)
+    }
+    fn emitMenuModelChanged(self, model Option<sit.MenuModel>) void {
+        const handlers = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatchOf<Option<sit.MenuModel>> { s.menuModelChanged.Take() })
+        handlers.Call(model)
+        var back Option<sinty.HandlerBatchOf<Option<sit.MenuModel>>> = .Some(handlers)
+        appSystem.Edit(fn(&s appSystemState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.menuModelChanged.Restore($found)
+        })
+    }
+
+    fn GetRunningApps(self) col.Vec<String> {
+        appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { appKeysCopy(s.runningAppsList) })
+    }
+
+    fn GetWindows(self) col.Vec<AppSystemWindow> {
+        appWindowsOf(appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { appKeysCopy(s.windows) }))
+    }
+
+    fn workspaceKeys(self) col.Vec<String> {
+        appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { appKeysCopy(s.workspaces) })
+    }
+
+    fn GetActiveWorkspaceWindows(self) col.Vec<AppSystemWindow> {
+        var list = col.NewVec<AppSystemWindow>()
+        appWorkspacesOf(self.workspaceKeys()).Each(fn(index i32, ws AppSystemWorkspace) void capture(&list) {
+            discard index
+            if !ws.Active() return
+            ws.Windows().Each(fn(position i32, win AppSystemWindow) void capture(&list) {
+                discard position
+                list.Push(win)
+            })
+        })
+        list
+    }
+
+    fn WorkspacesPerMonitor(self) bool {
+        const keys = self.workspaceKeys()
+        if keys.Len() == 0 return false
+        const first = AppSystemWorkspace { key = col.TextAt(keys, 0) }
+        const firstGroup = appWorkspaceGroup(first)
+        var found = false
+        appWorkspacesOf(keys).Each(fn(index i32, ws AppSystemWorkspace) void capture(firstGroup, &found) {
+            discard index
+            if found return
+            if ws.Connector().IsSome() && !text.Equal(appWorkspaceGroup(ws), firstGroup) { found = true }
+        })
+        found
+    }
+
+    fn GetActiveMonitor(self) Option<sit.Monitor> {
+        const focused = appSystemWith<Option<String>>(.None, fn(&s appSystemState) Option<String> { s.currentFocusedWindowHandle })
+        match focused {
+            Some(handle): {
+                match wayland.WindowMonitor(handle) {
+                    Some(monitor): { return .Some(monitor) }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const display = sit.DisplayGetDefault() else { return .None }
+        const monitors = display.GetMonitors()
+        if monitors.Len() == 0 return .None
+        .Some(monitors.At(0))
+    }
+
+    fn GetWorkspacesForMonitor(self, monitor Option<sit.Monitor>) col.Vec<AppSystemWorkspace> {
+        var list = col.NewVec<AppSystemWorkspace>()
+        const perMonitor = self.WorkspacesPerMonitor()
+        var target = monitor
+        if perMonitor && target.IsNone() { target = self.GetActiveMonitor() }
+        const connector = match target {
+            Some(found): found.GetConnector()
+            None: .None
+        }
+        appWorkspacesOf(self.workspaceKeys()).Each(fn(index i32, ws AppSystemWorkspace) void capture(perMonitor, connector, &list) {
+            discard index
+            if !perMonitor {
+                list.Push(ws)
+                return
+            }
+            match connector {
+                Some(name): {
+                    match ws.Connector() {
+                        Some(wsConnector): { if text.Equal(wsConnector, name) { list.Push(ws) } }
+                        None: {}
+                    }
+                }
+                None: list.Push(ws)
+            }
+        })
+        list
+    }
+
+    fn GetActiveWorkspaceOn(self, monitor Option<sit.Monitor>) Option<AppSystemWorkspace> {
+        var found Option<AppSystemWorkspace> = .None
+        self.GetWorkspacesForMonitor(monitor).Each(fn(index i32, ws AppSystemWorkspace) void capture(&found) {
+            discard index
+            if found.IsSome() return
+            if ws.Active() { found = .Some(ws) }
+        })
+        found
+    }
+
+    fn indexInGroup(self, target AppSystemWorkspace) i32 {
+        const group = appWorkspaceGroup(target)
+        var idx = 0
+        var result = -1
+        appWorkspacesOf(self.workspaceKeys()).Each(fn(index i32, ws AppSystemWorkspace) void capture(target, group, &idx, &result) {
+            discard index
+            if result >= 0 return
+            if ws.Equal(target) {
+                result = idx
+                return
+            }
+            if text.Equal(appWorkspaceGroup(ws), group) { idx += 1 }
+        })
+        result
+    }
+
+    fn WorkspaceIndexOf(self, win AppSystemWindow) i32 {
+        const ws = self.workspaceOf(win) else { return -1 }
+        self.indexInGroup(ws)
+    }
+
+    fn OutputOf(self, win AppSystemWindow) Option<String> {
+        const geometry = wayland.ReadWindow(win.Handle()) else { return .None }
+        if text.ByteLen(geometry.Connector) == 0 return .None
+        .Some(geometry.Connector)
+    }
+
+    fn PlaceWindowOn(self, win AppSystemWindow, connector Option<String>, workspaceIndex i32) void {
+        match connector {
+            Some(name): { if text.ByteLen(name) > 0 { self.moveWindowToConnector(win, connector, true) } }
+            None: {}
+        }
+        if workspaceIndex < 0 return
+        const monitor = self.monitorForConnector(connector)
+        const candidates = self.GetWorkspacesForMonitor(monitor)
+        if workspaceIndex >= candidates.Len() return
+        self.MoveWindowToWorkspace(.Some(win), col.At(candidates, workspaceIndex))
+    }
+
+    fn workspaceOf(self, win AppSystemWindow) Option<AppSystemWorkspace> {
+        const handle = win.Handle()
+        const key = appSystem.Edit(fn(&s appSystemState) Option<String> capture(handle) {
+            var found Option<String> = .None
+            s.workspaces.Each(fn(index i32, wsKey String) void capture(handle, &s, &found) {
+                discard index
+                if found.IsSome() return
+                discard s.workspaceRecords.Visit(wsKey, fn(record appWorkspaceRecord) void capture(handle, wsKey, &found) {
+                    if appKeysHas(record.windows, handle) { found = .Some(text.Copy(wsKey)) }
+                })
+            })
+            found
+        }) else { return .None }
+        .Some(AppSystemWorkspace { key = key })
+    }
+
+    fn followWindowMonitor(self, handle String) void {
+        if !self.WorkspacesPerMonitor() return
+        const win = self.GetWindowByHandle(handle) else { return }
+        const monitor = wayland.WindowMonitor(handle) else { return }
+        match self.workspaceOf(win) {
+            Some(current): {
+                const name = monitor.GetConnector()
+                const wsConnector = current.Connector()
+                if appOptionalTextEqual(wsConnector, name) return
+            }
+            None: {}
+        }
+        const target = self.GetActiveWorkspaceOn(.Some(monitor)) else { return }
+        self.placeWindow(win, target)
+    }
+
+    fn adoptOrphanWindows(self) void {
+        const pending = appSystem.Edit(fn(&s appSystemState) col.Vec<String> {
+            if s.orphanWindows.Len() == 0 || s.workspaces.Len() == 0 return col.NewVec<String>()
+            replace s.orphanWindows with col.NewVec<String>()
+        })
+        pending.Each(fn(index i32, handle String) void capture(self) {
+            discard index
+            const tracked = appSystem.Edit(fn(&s appSystemState) bool capture(handle) { appKeysHas(s.windows, handle) })
+            if !tracked return
+            const wanted = appWindowWith<i32>(handle, 0, fn(&r appWindowRecord) i32 { r.workspaceIndex })
+            const monitor = wayland.WindowMonitor(handle)
+            const candidates = self.GetWorkspacesForMonitor(monitor)
+            var target Option<AppSystemWorkspace> = .None
+            if wanted >= 0 && wanted < candidates.Len() { target = .Some(col.At(candidates, wanted)) }
+            if target.IsNone() { target = self.GetActiveWorkspaceOn(monitor) }
+            const found = target else { return }
+            appWorkspaceAppend(found.key, handle)
+        })
+    }
+
+    fn placeWindow(self, win AppSystemWindow, ws AppSystemWorkspace) void {
+        match self.workspaceOf(win) {
+            Some(current): {
+                if current.Equal(ws) return
+                appWorkspaceDrop(current.key, win.Handle())
+            }
+            None: {}
+        }
+        appWorkspaceAppend(ws.key, win.Handle())
+        self.scheduleWorkspacesChanged()
+    }
+
+    fn GetFocusedAppId(self) Option<String> {
+        appSystemWith<Option<String>>(.None, fn(&s appSystemState) Option<String> {
+            match s.currentFocusedAppId {
+                Some(id): .Some(text.Copy(id))
+                None: .None
+            }
+        })
+    }
+
+    fn GetFocusedWindowHandle(self) Option<String> {
+        appSystemWith<Option<String>>(.None, fn(&s appSystemState) Option<String> {
+            match s.currentFocusedWindowHandle {
+                Some(handle): .Some(text.Copy(handle))
+                None: .None
+            }
+        })
+    }
+
+    fn scheduleWorkspacesChanged(self) void {
+        const fresh = appSystem.Edit(fn(&s appSystemState) bool {
+            if s.wsChangedPending return false
+            s.wsChangedPending = true
+            true
+        })
+        if !fresh return
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(self) {
+            appSystem.Edit(fn(&s appSystemState) void { s.wsChangedPending = false })
+            self.adoptOrphanWindows()
+            self.emitWorkspacesChanged()
+            false
+        })
+    }
+
+    fn scheduleRunningAppsChanged(self) void {
+        const fresh = appSystem.Edit(fn(&s appSystemState) bool {
+            if s.runningChangedPending return false
+            s.runningChangedPending = true
+            true
+        })
+        if !fresh return
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(self) {
+            appSystem.Edit(fn(&s appSystemState) void { s.runningChangedPending = false })
+            self.emitRunningAppsChanged()
+            false
+        })
+    }
+
+    fn SetRegistrar(self, registrar AppMenuRegistrar) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(registrar) { s.registrar = .Some(registrar) })
+        discard registrar.OnMenuRegistered(fn(id u32, bus String, path String) void {
+            discard id
+            appSystem.Edit(fn(&s appSystemState) void capture(bus, path) { s.busMenuMap.Set(text.Copy(bus), text.Copy(path)) })
+        })
+    }
+
+    fn onAppTitleChanged(self, handle String, title String) void {
+        const safeTitle = text.Copy(title)
+        const known = appWindowWith<bool>(handle, false, fn(&r appWindowRecord) bool capture(safeTitle) {
+            r.title = text.Copy(safeTitle)
+            true
+        })
+        if !known return
+        const win = AppSystemWindow { key = text.Copy(handle) }
+        const handlers = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatchOf<AppSystemWindow> { s.appTitleChanged.Take() })
+        handlers.Call(win)
+        var back Option<sinty.HandlerBatchOf<AppSystemWindow>> = .Some(handlers)
+        appSystem.Edit(fn(&s appSystemState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.appTitleChanged.Restore($found)
+        })
+    }
+
+    fn onAppStateChanged(self, handle String, maximized bool, fullscreen bool, minimized bool) void {
+        var wasMaximized = false
+        var wasFullscreen = false
+        var wasMinimized = false
+        var appId = ""
+        const known = appWindowWith<bool>(handle, false, fn(&r appWindowRecord) bool capture(maximized, fullscreen, minimized, &wasMaximized, &wasFullscreen, &wasMinimized, &appId) {
+            wasMaximized = r.isMaximized
+            wasFullscreen = r.isFullscreen
+            wasMinimized = r.isMinimized
+            r.isMaximized = maximized
+            r.isFullscreen = fullscreen
+            r.isMinimized = minimized
+            appId = text.Copy(r.appId)
+            true
+        })
+        if !known return
+        if !wasMinimized && minimized && appOptionalTextEqual(self.GetFocusedWindowHandle(), .Some(handle)) {
+            self.NotifyDesktopFocused()
+        }
+        if wasMaximized != maximized || wasMinimized != minimized { self.emitAnyMaximizedChanged() }
+        if wasFullscreen != fullscreen {
+            self.emitAnyFullscreenChanged()
+            services.GameModeManagerDefault().OnFullscreenApp(appId, fullscreen)
+        }
+        appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.windowStateChanged.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.windowStateChanged.Restore($b) }, handle)
+    }
+
+    fn HasAnyMaximizedWindow(self) bool {
+        var found = false
+        self.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(&found) {
+            discard index
+            if win.IsMaximized() && !win.IsMinimized() { found = true }
+        })
+        found
+    }
+
+    fn HasMaximizedWindowOnMonitor(self, monitor sit.Monitor) bool {
+        const display = sit.DisplayGetDefault()
+        match display {
+            Some(screen): { if screen.GetMonitors().Len() <= 1 return self.HasAnyMaximizedWindow() }
+            None: {}
+        }
+        const targetConn = monitor.GetConnector()
+        var targetIsPrimary = false
+        match display {
+            Some(screen): {
+                const monitors = screen.GetMonitors()
+                if monitors.Len() > 0 {
+                    const primary = monitors.At(0)
+                    targetIsPrimary = primary.Equal(monitor) || (targetConn.IsSome() && appOptionalTextEqual(primary.GetConnector(), targetConn))
+                }
+            }
+            None: {}
+        }
+        var found = false
+        self.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(monitor, targetConn, targetIsPrimary, &found) {
+            discard index
+            if found return
+            if !win.IsMaximized() || win.IsMinimized() return
+            match wayland.WindowMonitor(win.Handle()) {
+                Some(wmon): {
+                    if wmon.Equal(monitor) {
+                        found = true
+                        return
+                    }
+                    if targetConn.IsSome() && appOptionalTextEqual(wmon.GetConnector(), targetConn) { found = true }
+                }
+                None: { if targetIsPrimary { found = true } }
+            }
+        })
+        found
+    }
+
+    fn HasAnyFullscreenWindow(self) bool {
+        var found = false
+        self.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(&found) {
+            discard index
+            if win.IsFullscreen() { found = true }
+        })
+        found
+    }
+
+    fn IsFocusedWindowFullscreen(self) bool {
+        const handle = self.GetFocusedWindowHandle() else { return false }
+        appWindowWith<bool>(handle, false, fn(&r appWindowRecord) bool { r.isFullscreen })
+    }
+
+    fn onWorkspaceCreated(self, handle String, name String) void {
+        const exists = appSystem.Edit(fn(&s appSystemState) bool capture(handle) { s.workspaceRecords.Has(handle) })
+        if exists return
+        var displayName = text.Copy(name)
+        if name == "Workspace" || name == "" {
+            const count = appSystem.Edit(fn(&s appSystemState) i32 { s.workspaces.Len() })
+            displayName = format.I64(i64.From(count + 1))
+        }
+        const recordName = displayName
+        appSystem.Edit(fn(&s appSystemState) void capture(handle, recordName) {
+            s.workspaceRecords.Set(text.Copy(handle), appWorkspaceRecord {
+                handle = text.Copy(handle) synthetic = false name = text.Copy(recordName) active = false windows = col.NewVec<String>()
+            })
+            s.workspaces.Push(text.Copy(handle))
+        })
+        self.scheduleWorkspacesChanged()
+        const created = AppSystemWorkspace { key = text.Copy(handle) }
+        const moving = appSystem.Edit(fn(&s appSystemState) Option<String> {
+            const pending = replace s.windowToMoveToNewWorkspace with .None
+            pending
+        })
+        match moving {
+            Some(winHandle): self.MoveWindowToWorkspace(.Some(AppSystemWindow { key = winHandle }), created)
+            None: {}
+        }
+        const activate = appSystem.Edit(fn(&s appSystemState) bool {
+            if !s.activateNextCreatedWorkspace return false
+            s.activateNextCreatedWorkspace = false
+            true
+        })
+        if activate {
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(self, created) {
+                self.ActivateWorkspace(created)
+                false
+            })
+        }
+    }
+
+    fn onWorkspaceDestroyed(self, handle String) void {
+        const exists = appSystem.Edit(fn(&s appSystemState) bool capture(handle) { s.workspaceRecords.Has(handle) })
+        if !exists return
+        const found = AppSystemWorkspace { key = text.Copy(handle) }
+        var index = self.indexInGroup(found)
+        if index < 0 { index = 0 }
+        const keep = index
+        const members = appWorkspaceWith<col.Vec<String>>(handle, col.NewVec<String>(), fn(&r appWorkspaceRecord) col.Vec<String> { appKeysCopy(r.windows) })
+        members.Each(fn(position i32, winHandle String) void capture(keep) {
+            discard position
+            discard appWindowWith<bool>(winHandle, false, fn(&r appWindowRecord) bool capture(keep) {
+                r.workspaceIndex = keep
+                true
+            })
+            appSystem.Edit(fn(&s appSystemState) void capture(winHandle) { s.orphanWindows.Push(text.Copy(winHandle)) })
+        })
+        appSystem.Edit(fn(&s appSystemState) void capture(handle) {
+            discard appKeysRemove(&s.workspaces, handle)
+            discard s.workspaceRecords.Remove(handle)
+        })
+        self.scheduleWorkspacesChanged()
+    }
+
+    fn onWorkspaceState(self, handle String, state u32) void {
+        const isActive = (state & 1) != 0
+        discard appWorkspaceWith<bool>(handle, false, fn(&r appWorkspaceRecord) bool capture(isActive) {
+            r.active = isActive
+            true
+        })
+        self.scheduleWorkspacesChanged()
+    }
+
+    fn GetWorkspaces(self) col.Vec<AppSystemWorkspace> { appWorkspacesOf(self.workspaceKeys()) }
+
+    fn ActivateWorkspace(self, ws AppSystemWorkspace) void {
+        const handle = ws.Handle() else { return }
+        const session = appSystem.Edit(fn(&s appSystemState) wayland.Session { s.session })
+        wayland.ActivateWorkspace(session, handle)
+    }
+
+    fn MoveWindowToWorkspaceByIndex(self, win Option<AppSystemWindow>, workspaceIndex i32) void {
+        const found = win else { return }
+        const monitor = wayland.WindowMonitor(found.Handle())
+        const candidates = self.GetWorkspacesForMonitor(monitor)
+        if workspaceIndex < 0 || workspaceIndex >= candidates.Len() return
+        const target = col.At(candidates, workspaceIndex)
+        const index = u32.From(workspaceIndex) else { return }
+        wayland.MoveWindow(found.Handle(), index)
+        self.placeWindow(found, target)
+    }
+
+    fn onWindowOutputChanged(self, handle String) void {
+        const owned = text.Copy(handle)
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(self, owned) {
+            self.followWindowMonitor(owned)
+            appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.windowOutputChanged.Take() },
+                fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.windowOutputChanged.Restore($b) }, owned)
+            self.emitRunningAppsChanged()
+            false
+        })
+    }
+
+    fn MoveWindowToWorkspace(self, win Option<AppSystemWindow>, ws AppSystemWorkspace) void {
+        const found = win else { return }
+        const targetIndex = self.indexInGroup(ws)
+        if targetIndex < 0 return
+        self.moveWindowToConnector(found, ws.Connector(), false)
+        const index = u32.From(targetIndex) else { return }
+        wayland.MoveWindow(found.Handle(), index)
+        self.placeWindow(found, ws)
+    }
+
+    fn moveWindowToConnector(self, win AppSystemWindow, connector Option<String>, always bool) void {
+        const wanted = connector else { return }
+        if !always && !self.WorkspacesPerMonitor() return
+        const geometry = wayland.ReadWindow(win.Handle()) else { return }
+        if text.Equal(geometry.Connector, wanted) || geometry.Maximized || geometry.Fullscreen return
+        const currentConnector = if text.ByteLen(geometry.Connector) == 0 { Option<String>.None } else { Option<String>.Some(text.Copy(geometry.Connector)) }
+        const from = self.monitorForConnector(currentConnector) else { return }
+        const to = self.monitorForConnector(connector) else { return }
+        const src = from.GetGeometry()
+        const dst = to.GetGeometry()
+        const x = geometry.Bounds.X
+        const y = geometry.Bounds.Y
+        const w = geometry.Bounds.Width
+        const h = geometry.Bounds.Height
+        var maxX = dst.X + dst.Width - w
+        if maxX < dst.X { maxX = dst.X }
+        var maxY = dst.Y + dst.Height - h
+        if maxY < dst.Y { maxY = dst.Y }
+        var nx = dst.X + x - src.X
+        if nx < dst.X { nx = dst.X }
+        if nx > maxX { nx = maxX }
+        var ny = dst.Y + y - src.Y
+        if ny < dst.Y { ny = dst.Y }
+        if ny > maxY { ny = maxY }
+        wayland.PlaceWindow(win.Handle(), sit.Rectangle { X = nx Y = ny Width = w Height = h })
+    }
+
+    fn monitorForConnector(self, connector Option<String>) Option<sit.Monitor> {
+        const wanted = connector else { return .None }
+        const display = sit.DisplayGetDefault() else { return .None }
+        const monitors = display.GetMonitors()
+        var index = 0
+        while index < monitors.Len() {
+            const monitor = monitors.At(index)
+            if appOptionalTextEqual(monitor.GetConnector(), .Some(wanted)) return .Some(monitor)
+            index += 1
+        }
+        .None
+    }
+
+    fn GetWindowByHandle(self, handle String) Option<AppSystemWindow> {
+        const tracked = appSystem.Edit(fn(&s appSystemState) bool capture(handle) { appKeysHas(s.windows, handle) })
+        if !tracked return .None
+        .Some(AppSystemWindow { key = text.Copy(handle) })
+    }
+
+    fn NotifyDesktopFocused(self) void {
+        appSystem.Edit(fn(&s appSystemState) void {
+            s.currentFocusedAppId = .Some("")
+            s.currentFocusedWindowHandle = .None
+        })
+        self.emitAppFocused(.None)
+        self.emitWindowFocused(.None)
+        self.updateMenuModel("")
+    }
+
+    fn handleAppFocused(self, handle String) void {
+        const found = self.GetWindowByHandle(handle)
+        appSystem.Edit(fn(&s appSystemState) void capture(handle) { s.currentFocusedWindowHandle = .Some(text.Copy(handle)) })
+        self.emitWindowFocused(.Some(handle))
+        match found {
+            Some(win): {
+                appSystem.Edit(fn(&s appSystemState) void capture(handle) {
+                    discard appKeysRemove(&s.mruWindows, handle)
+                    s.mruWindows.Insert(0, text.Copy(handle))
+                })
+                const cleanId = appCleanString(win.AppId())
+                if appOptionalTextEqual(self.GetFocusedAppId(), .Some(cleanId)) return
+                appSystem.Edit(fn(&s appSystemState) void capture(cleanId) { s.currentFocusedAppId = .Some(text.Copy(cleanId)) })
+                if text.ByteLen(cleanId) > 0 {
+                    self.emitAppFocused(.Some(cleanId))
+                } else {
+                    self.emitAppFocused(.None)
+                }
+                self.updateMenuModel(cleanId)
+            }
+            None: {
+                if !appOptionalTextEqual(self.GetFocusedAppId(), .Some("")) {
+                    appSystem.Edit(fn(&s appSystemState) void { s.currentFocusedAppId = .Some("") })
+                    self.emitAppFocused(.None)
+                    self.updateMenuModel("")
+                }
+            }
+        }
+    }
+
+    fn GetMruWindows(self) col.Vec<AppSystemWindow> {
+        const keys = appSystem.Edit(fn(&s appSystemState) col.Vec<String> {
+            var list = col.NewVec<String>()
+            s.mruWindows.Each(fn(index i32, key String) void capture(&s, &list) {
+                discard index
+                if appKeysHas(s.windows, key) { list.Push(text.Copy(key)) }
+            })
+            s.windows.Each(fn(index i32, key String) void capture(&list) {
+                discard index
+                if !appKeysHas(list, key) { list.Push(text.Copy(key)) }
+            })
+            list
+        })
+        appWindowsOf(keys)
+    }
+}
+
+fn appWorkspaceGroup(ws AppSystemWorkspace) String {
+    match ws.Handle() {
+        Some(handle): wayland.WorkspaceGroup(handle)
+        None: wayland.WorkspaceGroup("")
+    }
+}
+
+fn appWorkspaceAppend(key String, handle String) void {
+    discard appWorkspaceWith<bool>(key, false, fn(&r appWorkspaceRecord) bool capture(handle) {
+        r.windows.Push(text.Copy(handle))
+        true
+    })
+}
+
+fn appWorkspaceDrop(key String, handle String) void {
+    discard appWorkspaceWith<bool>(key, false, fn(&r appWorkspaceRecord) bool capture(handle) { appKeysRemove(&r.windows, handle) })
+}
+
+fn appOptionalTextEqual(left Option<String>, right Option<String>) bool {
+    match left {
+        Some(a): {
+            match right {
+                Some(b): text.Equal(a, b)
+                None: false
+            }
+        }
+        None: right.IsNone()
+    }
+}
+
+fn appCleanString(input String) String {
+    if text.ByteLen(input) == 0 return ""
+    var builder = text.NewBuilder()
+    var index u64 = 0
+    const length = text.ByteLen(input)
+    while index < length {
+        const c = text.ByteAt(input, index) else { 0 }
+        const allowed = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95
+        if allowed {
+            builder.AppendByte(c)
+        } else {
+            if c == 0 || c < 32 break
+        }
+        index += 1
+    }
+    const result = gio.StrStrip(builder.Finish())
+    if text.ByteLen(result) > 0 return result
+    ""
+}
+
+fn appWindowPathAction() String { "active-window-path" }
+
+fn appMenuGenerationIs(gen i32) bool { appSystemWith<bool>(false, fn(&s appSystemState) bool capture(gen) { s.menuGeneration == gen }) }
+
+fn appMenuPromoted() bool { appSystemWith<bool>(false, fn(&s appSystemState) bool { s.menuPromoted }) }
+
+fn appPromoteMenu(appGroup sinty.DBusActionGroup, winGroup sinty.DBusActionGroup) void {
+    appSystem.Edit(fn(&s appSystemState) void capture(appGroup, winGroup) {
+        s.menuPromoted = true
+        s.currentAppActionGroup = .Some(appGroup)
+        s.currentWinActionGroup = .Some(winGroup)
+    })
+}
+
+fn appFindLast(value String, part String) Option<u64> {
+    if text.ByteLen(part) == 0 return .None
+    var found Option<u64> = .None
+    var from u64 = 0
+    while from <= text.ByteLen(value) {
+        const rest = text.Slice(value, from, text.ByteLen(value)) else { return found }
+        match text.Find(rest, part) {
+            Some(at): {
+                found = .Some(from + at)
+                from = from + at + 1
+            }
+            None: { return found }
+        }
+    }
+    found
+}
+
+fn appSimpleAction(group sit.ActionGroup, name String, $activated fn() void) void {
+    const created = sit.NewSimpleAction(name, .None)
+    discard created.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($activated) {
+        discard parameter
+        activated()
+    })
+    group.AddAction(created)
+}
+
+fn appStripDesktopSuffix(id String) String {
+    if text.EndsWith(id, ".desktop") {
+        const stem = text.Slice(id, 0, text.ByteLen(id) - 8) else { return text.Copy(id) }
+        return stem
+    }
+    text.Copy(id)
+}
+
+/// AppSystem.resolve_window_path: the object path of the window the application's GtkApplication exports.
+fn AppSystemResolveWindowPath(bus sinty.Bus, owner String, appPath String) String {
+    if !gvariant.ObjectPathValid(appPath) || !gvariant.ObjectPathValid(appPath + "/window") || !(gio.DbusIsName(owner) || gio.DbusIsUniqueName(owner)) {
+        return text.Copy(appPath)
+    }
+    match bus.CallSyncWith(owner, appPath, "org.gtk.Actions", "Describe",
+        sinty.VariantTuple1(sinty.VariantText(appWindowPathAction())), 0, 250) {
+        Ok(reply): {
+            if reply.Is("((bgav))") {
+                const states = reply.At(0).At(2)
+                if states.Len() > 0 {
+                    const state = states.At(0).Unboxed()
+                    if state.Is("s") {
+                        const path = state.Text()
+                        if path != "" && gvariant.ObjectPathValid(path) return path
+                    }
+                }
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    match bus.CallSyncWith(owner, appPath + "/window", "org.freedesktop.DBus.Introspectable", "Introspect",
+        sinty.VariantTuple0(), 0, 250) {
+        Ok(reply): {
+            if reply.Is("(s)") {
+                match gio.NewDBusNodeInfoForXml(reply.At(0).Text()) {
+                    Ok(info): {
+                        var best u64 = 0
+                        match info.Nodes {
+                            Some(nodes): {
+                                nodes.Each(fn(index i32, node gio.DBusNodeInfo) void capture(&best) {
+                                    discard index
+                                    const path = node.Path else { return }
+                                    const parsed = gio.AsciiStrtoull(path, 10)
+                                    if parsed.End != text.ByteLen(path) || parsed.Errno != 0 return
+                                    const id = parsed.Unsigned
+                                    if id > 0 && (best == 0 || id < best) { best = id }
+                                })
+                            }
+                            None: {}
+                        }
+                        if best > 0 return appPath + "/window/" + texts.FormatUnsigned(best, 10)
+                    }
+                    Err(problem): { discard problem }
+                }
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    appPath + "/window/1"
+}
+
+fn appObjectPath(busName String) String {
+    "/" + gio.StrReplace(gio.StrReplace(busName, ".", "/"), "-", "_")
+}
+
+fn appIsValidDbusName(name String) bool {
+    if text.ByteLen(name) == 0 return false
+    const parts = gio.StrSplit(name, ".")
+    if parts.Len() < 2 return false
+    var ok = true
+    parts.Each(fn(index i32, part String) void capture(&ok) {
+        discard index
+        if !ok return
+        const length = text.ByteLen(part)
+        if length == 0 {
+            ok = false
+            return
+        }
+        var i u64 = 0
+        while i < length {
+            const c = text.ByteAt(part, i) else { 0 }
+            const allowed = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 || (i > 0 && c >= 48 && c <= 57)
+            if !allowed {
+                ok = false
+                return
+            }
+            i += 1
+        }
+    })
+    ok
+}
+
+fn appGlobalMenuDenylisted(appId String) bool {
+    const lid = gio.Utf8Strdown(appId)
+    text.Contains(lid, "firefox") || text.Contains(lid, "mozilla")
+}
+
+fn appModelHasSubmenu(model sit.MenuModel) bool {
+    const n = model.GetNItems()
+    var i = 0
+    while i < n {
+        if model.GetItemLink(i, sit.MenuLinkSubmenu()).IsSome() return true
+        i += 1
+    }
+    false
+}
+
+fn appWindowSection() sit.Menu {
+    const winMenu = sit.NewMenu()
+    winMenu.Append(.Some("Minimize"), .Some("dbusmenu.minimize"))
+    winMenu.Append(.Some("Maximize"), .Some("dbusmenu.maximize"))
+    winMenu.Append(.Some("Snap Left"), .Some("dbusmenu.snap-left"))
+    winMenu.Append(.Some("Snap Right"), .Some("dbusmenu.snap-right"))
+    winMenu.Append(.Some(gio.Gettext("Show on Another Screen…")), .Some("dbusmenu.show-on-screen"))
+    winMenu
+}
+
+fn appFindDbusmenuItem(item Option<sinty.DbusmenuMenuitem>, id i32) Option<sinty.DbusmenuMenuitem> {
+    const current = item else { return .None }
+    if current.GetId() == id return .Some(current)
+    var found Option<sinty.DbusmenuMenuitem> = .None
+    const count = sinty.DbusmenuMenuitemChildCount(current)
+    var childIndex = 0
+    while childIndex < count {
+        const child = sinty.DbusmenuMenuitemChild(current, childIndex) else { childIndex += 1 continue }
+        childIndex += 1
+        if found.IsSome() continue
+        found = appFindDbusmenuItem(.Some(child), id)
+    }
+    found
+}
+
+methods AppSystem {
+    fn updateMenuModel(self, appId String) void {
+        var safeId = appCleanString(appId)
+        if text.EndsWith(safeId, ".desktop") { safeId = appStripDesktopSuffix(safeId) }
+        const cached = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(safeId) {
+            text.Equal(safeId, s.currentMenuAppId) && s.currentActionGroup.IsSome()
+        })
+        if cached return
+        const gen = appSystem.Edit(fn(&s appSystemState) i32 {
+            s.menuGeneration += 1
+            s.currentActionGroup = .None
+            s.currentAppActionGroup = .None
+            s.currentWinActionGroup = .None
+            s.dbusmenuClient = .None
+            s.currentMenuModel = .None
+            s.menuGeneration
+        })
+        const group = sit.NewActionGroup()
+        const quitAppId = text.Copy(safeId)
+        appSimpleAction(group, "quit", fn() void capture(quitAppId) {
+            AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(quitAppId) {
+                discard index
+                const id = win.AppId()
+                if text.Equal(id, quitAppId) || text.StartsWith(id, quitAppId + ".") || text.EndsWith(id, "." + quitAppId) {
+                    wayland.CloseWindow(win.Handle())
+                }
+            })
+        })
+        const menuWin = self.GetFocusedWindowHandle()
+        appSimpleAction(group, "minimize", fn() void capture(menuWin) {
+            match menuWin {
+                Some(handle): wayland.Minimize(handle, true)
+                None: {}
+            }
+        })
+        appSimpleAction(group, "show-on-screen", fn() void {
+            NewShowOnDialog(sit.ApplicationGetDefault()).Present()
+        })
+        appSimpleAction(group, "maximize", fn() void capture(menuWin) {
+            match menuWin {
+                Some(handle): wayland.Snap(handle, sinty.TilingLayoutSnapMaximize())
+                None: {}
+            }
+        })
+        appSimpleAction(group, "snap-left", fn() void capture(menuWin) {
+            match menuWin {
+                Some(handle): wayland.Snap(handle, sinty.TilingLayoutSnapLeft())
+                None: {}
+            }
+        })
+        appSimpleAction(group, "snap-right", fn() void capture(menuWin) {
+            match menuWin {
+                Some(handle): wayland.Snap(handle, sinty.TilingLayoutSnapRight())
+                None: {}
+            }
+        })
+        appSystem.Edit(fn(&s appSystemState) void capture(group, safeId) {
+            s.currentActionGroup = .Some(group)
+            s.currentMenuAppId = text.Copy(safeId)
+        })
+        self.emitMenu(gen, .None, group)
+        if text.ByteLen(safeId) == 0 return
+        const busName = self.deriveBusName(safeId) else {
+            self.tryDbusmenu(gen, safeId, group)
+            return
+        }
+        const bus = sinty.SessionBus() else {
+            sit.Warning("", "Menu GTK4 lookup error: Cannot connect to the session bus")
+            self.tryDbusmenu(gen, safeId, group)
+            return
+        }
+        const appPath = appObjectPath(busName)
+        if !gvariant.ObjectPathValid(appPath) {
+            sit.Warning("", "Menu GTK4 lookup error: invalid object path " + appPath)
+            self.tryDbusmenu(gen, safeId, group)
+            return
+        }
+        const menuPath = appPath + "/menus/menubar"
+        var owner = text.Copy(busName)
+        match bus.CallSyncWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+            sinty.VariantTuple1(sinty.VariantText(busName)), 0, 250) {
+            Ok(reply): { if reply.Is("(s)") { owner = reply.At(0).Text() } }
+            Err(problem): { discard problem }
+        }
+        const gtk4Model = sinty.DBusMenuModelGet(owner, menuPath)
+        const appAg = sinty.DBusActionGroupGet(owner, appPath)
+        var winPath = AppSystemResolveWindowPath(bus, owner, appPath)
+        const winAgFirst = sinty.DBusActionGroupGet(owner, winPath)
+        const holder = AppSystemDBusWindowGroup { owner = text.Copy(owner) }
+        holder.set(winPath, winAgFirst)
+        const ownerName = text.Copy(owner)
+        discard appAg.OnActionStateChanged(fn(name String, state gvariant.Variant) void capture(gen, ownerName, appAg, holder) {
+            if name != appWindowPathAction() || !appMenuGenerationIs(gen) return
+            if !state.Is("s") return
+            const path = state.Text()
+            if path == "" || text.Equal(path, holder.path()) || !gvariant.ObjectPathValid(path) return
+            const winAg = sinty.DBusActionGroupGet(ownerName, path)
+            holder.set(path, winAg)
+            const promotedHere = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(appAg) {
+                if !s.menuPromoted return false
+                match s.currentAppActionGroup {
+                    Some(current): current.Equal(appAg)
+                    None: false
+                }
+            })
+            if promotedHere {
+                appSystem.Edit(fn(&s appSystemState) void capture(winAg) { s.currentWinActionGroup = .Some(winAg) })
+                const system = AppSystemDefault()
+                system.emitMenuModelChanged(system.CurrentMenuModel())
+            }
+        })
+        discard appAg.ListActions()
+        discard gtk4Model.GetNItems()
+        appSystem.Edit(fn(&s appSystemState) void { s.menuPromoted = false })
+        discard gtk4Model.OnItemsChanged(fn(position i32, removed i32, added i32) void capture(gen, gtk4Model, appAg, holder, group) {
+            discard position
+            discard removed
+            discard added
+            if !appMenuGenerationIs(gen) || appMenuPromoted() return
+            if gtk4Model.GetNItems() > 0 {
+                appPromoteMenu(appAg, holder.group())
+                AppSystemDefault().emitMenu(gen, .Some(gtk4Model), group)
+            }
+        })
+        const capturedBus = text.Copy(busName)
+        discard sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(gen, gtk4Model, appAg, holder, group, capturedBus, safeId) {
+            if !appMenuGenerationIs(gen) return false
+            if !appMenuPromoted() && gtk4Model.GetNItems() > 0 {
+                appPromoteMenu(appAg, holder.group())
+                AppSystemDefault().emitMenu(gen, .Some(gtk4Model), group)
+                return false
+            }
+            if !appMenuPromoted() {
+                const fallbackId = text.Copy(safeId)
+                GtkActionsMenuProviderBuildMenuAsync(capturedBus, fn(actionsMenu Option<sit.MenuModel>) void capture(gen, appAg, holder, group, fallbackId) {
+                    if !appMenuGenerationIs(gen) || appMenuPromoted() return
+                    match actionsMenu {
+                        Some(menu): {
+                            if menu.GetNItems() > 0 {
+                                appPromoteMenu(appAg, holder.group())
+                                AppSystemDefault().emitMenu(gen, .Some(menu), group)
+                                return
+                            }
+                        }
+                        None: {}
+                    }
+                    AppSystemDefault().tryDbusmenu(gen, fallbackId, group)
+                })
+            }
+            false
+        })
+    }
+
+    fn BusNameForApp(self, appId String) Option<String> {
+        var safeId = appCleanString(appId)
+        if text.EndsWith(safeId, ".desktop") { safeId = appStripDesktopSuffix(safeId) }
+        self.deriveBusName(safeId)
+    }
+
+    fn deriveBusName(self, safeId String) Option<String> {
+        if text.ByteLen(safeId) == 0 return .None
+        if text.Contains(safeId, ".") {
+            if appIsValidDbusName(safeId) return .Some(text.Copy(safeId))
+            return .None
+        }
+        const info = self.GetAppInfo(safeId) else { return .None }
+        const rawId = info.GetId() else { return .None }
+        var id = rawId
+        if text.EndsWith(id, ".desktop") { id = appStripDesktopSuffix(id) }
+        if text.Contains(id, ".") && appIsValidDbusName(id) return .Some(id)
+        .None
+    }
+
+    fn tryDbusmenu(self, gen i32, safeId String, group sit.ActionGroup) void {
+        if !appMenuGenerationIs(gen) return
+        const registrar = appSystemWith<Option<AppMenuRegistrar>>(.None, fn(&s appSystemState) Option<AppMenuRegistrar> { s.registrar }) else {
+            self.tryAtspi(gen, safeId, group)
+            return
+        }
+        var bus Option<String> = .None
+        var path Option<String> = .None
+        const xid = wayland.ActiveXwaylandWindow()
+        if xid != 0 {
+            bus = registrar.GetBusForWindow(xid)
+            path = registrar.GetPathForWindow(xid)
+        }
+        var nameToTry = text.Copy(safeId)
+        if text.Contains(safeId, ".") {
+            const parts = gio.StrSplit(safeId, ".")
+            nameToTry = gio.Utf8Strdown(col.TextAt(parts, parts.Len() - 1))
+        }
+        if bus.IsNone() || path.IsNone() {
+            bus = registrar.GetBusForApp(nameToTry)
+            path = registrar.GetPathForApp(nameToTry)
+        }
+        match bus {
+            Some(busName): {
+                match path {
+                    Some(objectPath): {
+                        const client = sinty.NewDbusmenuClient(busName, objectPath)
+                        appSystem.Edit(fn(&s appSystemState) void capture(client) { s.dbusmenuClient = .Some(client) })
+                        const dbusModel = NewDBusMenuAdapter(client, .None, true)
+                        const activate = sit.NewSimpleAction("activate", .Some("i"))
+                        discard activate.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(client) {
+                            const value = parameter else { return }
+                            const id = i32.From(value.Signed()) else { return }
+                            match appFindDbusmenuItem(client.GetRoot(), id) {
+                                Some(item): item.HandleEvent(sinty.DbusmenuMenuitemEventActivated(), sinty.VariantInt32(0), 0)
+                                None: {}
+                            }
+                        })
+                        group.AddAction(activate)
+                        self.emitMenu(gen, .Some(dbusModel.AsMenuModel()), group)
+                        return
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        self.tryAtspi(gen, safeId, group)
+    }
+
+    fn enableAtspiIfNeeded(self) void {
+        const bus = sinty.SessionBus() else { return }
+        bus.CallWith("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+            sinty.VariantTuple3(sinty.VariantText("org.a11y.Status"), sinty.VariantText("IsEnabled"), sinty.VariantBoxed(sinty.VariantBool(true))),
+            0, 1000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
+
+    fn atspiBusUsable(self) bool {
+        const known = appSystemWith<i32>(-1, fn(&s appSystemState) i32 { s.atspiUsable })
+        if known >= 0 return known == 1
+        appSystem.Edit(fn(&s appSystemState) void { s.atspiUsable = 0 })
+        const bus = sinty.SessionBus() else {
+            sit.Warning("", "AT-SPI bus not usable, disabling menu scan: Cannot connect to the session bus")
+            return false
+        }
+        match bus.CallSyncWith("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", sinty.VariantTuple0(), 0, 1000) {
+            Ok(reply): {
+                if !reply.Is("(s)") {
+                    sit.Warning("", "AT-SPI bus not usable, disabling menu scan: Method “GetAddress” returned type “" + reply.TypeString() + "”, but expected “(s)”")
+                    return false
+                }
+                const address = reply.At(0).Text()
+                if text.ByteLen(address) == 0 return false
+                match sinty.BusProbeAddress(address) {
+                    Ok(_): {
+                        appSystem.Edit(fn(&s appSystemState) void { s.atspiUsable = 1 })
+                        return true
+                    }
+                    Err(problem): {
+                        sit.Warning("", "AT-SPI bus not usable, disabling menu scan: " + problem)
+                        return false
+                    }
+                }
+            }
+            Err(problem): {
+                sit.Warning("", "AT-SPI bus not usable, disabling menu scan: " + problem)
+                false
+            }
+        }
+    }
+
+    fn tryAtspi(self, gen i32, safeId String, group sit.ActionGroup) void {
+        if !appMenuGenerationIs(gen) return
+        const listed = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(safeId) { appKeysHas(s.atspiNoMenu, safeId) })
+        if listed return
+        if appGlobalMenuDenylisted(safeId) {
+            appSystem.Edit(fn(&s appSystemState) void capture(safeId) { s.atspiNoMenu.Push(text.Copy(safeId)) })
+            return
+        }
+        if !self.atspiBusUsable() return
+        const capturedId = text.Copy(safeId)
+        AtSpiMenuProviderBuildMenuAsync(capturedId, group, fn(menu Option<sit.MenuModel>) void capture(gen, capturedId, group) {
+            if !appMenuGenerationIs(gen) return
+            var real = false
+            match menu {
+                Some(found): { real = appModelHasSubmenu(found) }
+                None: {}
+            }
+            if real {
+                AppSystemDefault().emitMenu(gen, menu, group)
+                return
+            }
+            appSystem.Edit(fn(&s appSystemState) void capture(capturedId) { s.atspiNoMenu.Push(text.Copy(capturedId)) })
+        })
+    }
+
+    fn buildDesktopOsMenu(self, finalMenu sit.Menu, group sit.ActionGroup) void {
+        const osName = LoadOsIdentity().MenuLabel()
+        const osMenu = sit.NewMenu()
+        const aboutSec = sit.NewMenu()
+        aboutSec.Append(.Some("About This Device"), .Some("dbusmenu.desktop-about"))
+        aboutSec.Append(.Some("System Preferences…"), .Some("dbusmenu.desktop-settings"))
+        osMenu.AppendSection(.None, aboutSec)
+        const sessionSec = sit.NewMenu()
+        sessionSec.Append(.Some("Sleep"), .Some("dbusmenu.desktop-sleep"))
+        sessionSec.Append(.Some("Lock Screen"), .Some("dbusmenu.desktop-lock"))
+        osMenu.AppendSection(.None, sessionSec)
+        const powerSec = sit.NewMenu()
+        powerSec.Append(.Some("Log Out…"), .Some("dbusmenu.desktop-logout"))
+        powerSec.Append(.Some("Restart…"), .Some("dbusmenu.desktop-restart"))
+        powerSec.Append(.Some("Shut Down…"), .Some("dbusmenu.desktop-shutdown"))
+        osMenu.AppendSection(.None, powerSec)
+        finalMenu.AppendSubmenu(.Some(osName), osMenu)
+        appSimpleAction(group, "desktop-about", fn() void { AppSystemDefault().emitDesktopActionRequested("about") })
+        appSimpleAction(group, "desktop-settings", fn() void { AppSystemDefault().emitDesktopActionRequested("settings") })
+        appSimpleAction(group, "desktop-sleep", fn() void {
+            const bus = sinty.SystemBus() else {
+                sit.Warning("", "Sleep failed: Cannot connect to the system bus")
+                return
+            }
+            match bus.CallSyncWith("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Suspend",
+                sinty.VariantTuple1(sinty.VariantBool(true)), 0, -1) {
+                Ok(_): {}
+                Err(problem): sit.Warning("", "Sleep failed: " + problem)
+            }
+        })
+        appSimpleAction(group, "desktop-lock", fn() void { services.SessionManagerDefault().LockScreen() })
+        appSimpleAction(group, "desktop-logout", fn() void { services.SessionManagerDefault().Logout() })
+        appSimpleAction(group, "desktop-restart", fn() void { services.SessionManagerDefault().Reboot() })
+        appSimpleAction(group, "desktop-shutdown", fn() void { services.SessionManagerDefault().Shutdown() })
+    }
+
+    fn emitMenu(self, gen i32, appModel Option<sit.MenuModel>, group sit.ActionGroup) void {
+        if !appMenuGenerationIs(gen) return
+        const finalMenu = sit.NewMenu()
+        var windowMerged = false
+        match appModel {
+            Some(model): {
+                const n = model.GetNItems()
+                var fileIndex = -1
+                var i = 0
+                while i < n && fileIndex < 0 {
+                    match model.GetItemAttribute(i, sit.MenuAttributeLabel()) {
+                        Some(label): {
+                            const plain = gio.StrReplace(label, "_", "")
+                            if (plain == "File" || plain == gio.Gettext("File")) && model.GetItemLink(i, sit.MenuLinkSubmenu()).IsSome() { fileIndex = i }
+                        }
+                        None: {}
+                    }
+                    i += 1
+                }
+                i = 0
+                while i < n && fileIndex < 0 {
+                    if model.GetItemLink(i, sit.MenuLinkSubmenu()).IsSome() { fileIndex = i }
+                    i += 1
+                }
+                const entrySection = self.desktopEntryActions(group)
+                i = 0
+                while i < n {
+                    const label = model.GetItemAttribute(i, sit.MenuAttributeLabel())
+                    const mi = sit.NewMenuItem(label, .None)
+                    const sub = model.GetItemLink(i, sit.MenuLinkSubmenu())
+                    const plain = match label {
+                        Some(found): gio.StrReplace(found, "_", "")
+                        None: ""
+                    }
+                    var handled = false
+                    match sub {
+                        Some(submenu): {
+                            if !windowMerged && (plain == "Window" || plain == gio.Gettext("Window")) {
+                                const merged = sit.NewMenu()
+                                merged.AppendSection(.None, submenu)
+                                merged.AppendSection(.None, appWindowSection())
+                                mi.SetSubmenu(.Some(merged.AsModel()))
+                                windowMerged = true
+                                handled = true
+                            }
+                            if !handled && i == fileIndex {
+                                match entrySection {
+                                    Some(entries): {
+                                        const merged = sit.NewMenu()
+                                        merged.AppendSection(.None, entries)
+                                        merged.AppendSection(.None, submenu)
+                                        mi.SetSubmenu(.Some(merged.AsModel()))
+                                        handled = true
+                                    }
+                                    None: {}
+                                }
+                            }
+                            if !handled { mi.SetSubmenu(.Some(submenu)) }
+                        }
+                        None: {
+                            match model.GetItemLink(i, sit.MenuLinkSection()) {
+                                Some(section): mi.SetSection(.Some(section))
+                                None: {}
+                            }
+                        }
+                    }
+                    finalMenu.AppendItem(mi)
+                    i += 1
+                }
+            }
+            None: {
+                const desktop = appSystemWith<bool>(false, fn(&s appSystemState) bool { text.ByteLen(s.currentMenuAppId) == 0 })
+                if desktop {
+                    self.buildDesktopOsMenu(finalMenu, group)
+                    const published = finalMenu.AsModel()
+                    appSystem.Edit(fn(&s appSystemState) void capture(published) { s.currentMenuModel = .Some(published) })
+                    self.emitMenuModelChanged(.Some(published))
+                    return
+                }
+                const fileMenu = sit.NewMenu()
+                match self.desktopEntryActions(group) {
+                    Some(entries): fileMenu.AppendSection(.None, entries)
+                    None: {}
+                }
+                fileMenu.Append(.Some("Quit"), .Some("dbusmenu.quit"))
+                finalMenu.AppendSubmenu(.Some("File"), fileMenu)
+            }
+        }
+        if !windowMerged { finalMenu.AppendSubmenu(.Some("Window"), appWindowSection()) }
+        const published = finalMenu.AsModel()
+        appSystem.Edit(fn(&s appSystemState) void capture(published) { s.currentMenuModel = .Some(published) })
+        self.emitMenuModelChanged(.Some(published))
+    }
+
+    fn desktopEntryActions(self, group sit.ActionGroup) Option<sit.Menu> {
+        const menuAppId = appSystemWith<String>("", fn(&s appSystemState) String { text.Copy(s.currentMenuAppId) })
+        if text.ByteLen(menuAppId) == 0 return .None
+        const dai = self.GetAppInfo(menuAppId) else { return .None }
+        const entryActions = dai.ListActions()
+        if entryActions.Len() == 0 return .None
+        const section = sit.NewMenu()
+        var entryCounter = 0
+        entryActions.Each(fn(index i32, actionId String) void capture(dai, group, section, &entryCounter) {
+            discard index
+            const capturedAid = text.Copy(actionId)
+            entryCounter += 1
+            const gactId = "entry-" + format.I64(i64.From(entryCounter))
+            if !group.HasAction(gactId) {
+                const launcher = gio.CloneAppInfo(dai)
+                appSimpleAction(group, gactId, fn() void capture(launcher, capturedAid) {
+                    if !ParentalEnforcerDefault().Allows(launcher) return
+                    const display = sit.DisplayGetDefault() else { return }
+                    launcher.LaunchAction(capturedAid, display.GetAppLaunchContext())
+                })
+            }
+            section.Append(.Some(dai.GetActionName(capturedAid)), .Some("dbusmenu." + gactId))
+        })
+        .Some(section)
+    }
+}
+
+/// The window action group of a GTK4 menu, replaced when the application reports another active window.
+struct AppSystemDBusWindowGroup {
+    owner String
+
+    fn set(self, path String, group sinty.DBusActionGroup) void {
+        const owner = self.owner
+        appSystem.Edit(fn(&s appSystemState) void capture(owner, path, group) {
+            s.dbusWindowGroups.Set(text.Copy(owner), appDBusWindowGroup { path = text.Copy(path) group = group })
+        })
+    }
+
+    fn path(self) String {
+        const owner = self.owner
+        appSystemWith<String>("", fn(&s appSystemState) String capture(owner) {
+            var found = ""
+            discard s.dbusWindowGroups.Visit(owner, fn(entry appDBusWindowGroup) void capture(&found) { found = text.Copy(entry.path) })
+            found
+        })
+    }
+
+    fn group(self) sinty.DBusActionGroup {
+        const owner = self.owner
+        const stored = appSystemWith<Option<sinty.DBusActionGroup>>(.None, fn(&s appSystemState) Option<sinty.DBusActionGroup> capture(owner) {
+            var found Option<sinty.DBusActionGroup> = .None
+            discard s.dbusWindowGroups.Visit(owner, fn(entry appDBusWindowGroup) void capture(&found) { found = .Some(entry.group) })
+            found
+        })
+        match stored {
+            Some(found): found
+            None: sinty.DBusActionGroupGet(owner, "/")
+        }
+    }
+}
+
+struct appDBusWindowGroup {
+    path String
+    group sinty.DBusActionGroup
+}
+
+fn appIsDigit(c u64) bool { c >= 48 && c <= 57 }
+
+fn appExtractDigitsAfter(value String, marker String) Option<String> {
+    const pos = text.Find(value, marker) else { return .None }
+    const start = pos + text.ByteLen(marker)
+    const length = text.ByteLen(value)
+    if start >= length return .None
+    const first = text.ByteAt(value, start) else { return .None }
+    if !appIsDigit(first) return .None
+    var end = start
+    while end < length {
+        const c = text.ByteAt(value, end) else { break }
+        if !appIsDigit(c) break
+        end += 1
+    }
+    const digits = text.Slice(value, start, end) else { return .None }
+    .Some(text.Copy(digits))
+}
+
+fn appExtractSteamAppid(value Option<String>) Option<String> {
+    const found = value else { return .None }
+    if text.ByteLen(found) == 0 return .None
+    const lower = gio.Utf8Strdown(found)
+    match appExtractDigitsAfter(lower, "steam://rungameid/") {
+        Some(appid): { return .Some(appid) }
+        None: {}
+    }
+    match appExtractDigitsAfter(lower, "steam://run/") {
+        Some(appid): { return .Some(appid) }
+        None: {}
+    }
+    appExtractDigitsAfter(lower, "steam_app_")
+}
+
+fn appSteamRuntimeId(appId String) Option<String> {
+    if text.ByteLen(appId) == 0 return .None
+    var lower = gio.Utf8Strdown(appId)
+    if text.EndsWith(lower, ".desktop") { lower = appStripDesktopSuffix(lower) }
+    if !text.StartsWith(lower, "steam_app_") return .None
+    const start u64 = 10
+    const length = text.ByteLen(lower)
+    if start >= length return .None
+    var i = start
+    while i < length {
+        const c = text.ByteAt(lower, i) else { return .None }
+        if !appIsDigit(c) return .None
+        i += 1
+    }
+    .Some(lower)
+}
+
+fn appStripDesktopId(id String) String {
+    const lower = gio.Utf8Strdown(id)
+    if text.EndsWith(lower, ".desktop") return appStripDesktopSuffix(lower)
+    lower
+}
+
+fn appDotSeparators(value String) String {
+    gio.StrReplace(gio.StrReplace(value, "-", "."), "_", ".")
+}
+
+fn appHasControlBytes(value String) bool {
+    var limit = text.ByteLen(value)
+    if limit > 64 { limit = 64 }
+    var i u64 = 0
+    while i < limit {
+        const c = text.ByteAt(value, i) else { return false }
+        if c < 32 || c >= 128 return true
+        i += 1
+    }
+    false
+}
+
+fn appIconNameFor(info gio.AppInfo, fallback String) String {
+    match info.GetIcon() {
+        Some(icon): {
+            match icon {
+                Themed(themed): {
+                    const names = themed.Names()
+                    if names.Len() > 0 return col.TextAt(names, 0)
+                }
+                File(path): { discard path }
+                Bytes(data): { discard data }
+            }
+        }
+        None: {}
+    }
+    text.Copy(fallback)
+}
+
+fn appPinnedList(apps col.Vec<String>) texts.List {
+    var list = texts.NewList()
+    apps.Each(fn(index i32, id String) void capture(&list) {
+        discard index
+        list.Append(text.Copy(id))
+    })
+    list
+}
+
+fn appStorePinned(apps col.Vec<String>) void {
+    discard appSettings().SetStrv("pinned-apps", appPinnedList(apps))
+    gio.SettingsSync()
+}
+
+/// AppSystem.resolve_companion_bin: a sibling executable of the shell binary, else the bare name for PATH lookup.
+fn ResolveCompanionBin(name String) String {
+    match gio.FileReadLink("/proc/self/exe") {
+        Ok(exe): {
+            const candidate = gio.BuildFilename(gio.PathDirname(exe), name)
+            if gio.FileTest(candidate, gio.FileTestIsExecutable()) return candidate
+        }
+        Err(problem): { discard problem }
+    }
+    text.Copy(name)
+}
+
+methods AppSystem {
+    fn indexSteamApp(self, info gio.AppInfo) void {
+        var appid = appExtractSteamAppid(info.GetStartupWMClass())
+        if appid.IsNone() { appid = appExtractSteamAppid(info.GetString("Exec")) }
+        if appid.IsNone() { appid = appExtractSteamAppid(info.GetId()) }
+        if appid.IsNone() { appid = appExtractSteamAppid(info.GetFilename()) }
+        const found = appid else { return }
+        const runtimeId = "steam_app_" + found
+        appSystem.Edit(fn(&s appSystemState) void capture(runtimeId, info) {
+            if !s.steamAppMap.Has(runtimeId) { s.steamAppMap.Set(text.Copy(runtimeId), gio.CloneAppInfo(info)) }
+        })
+    }
+
+    fn resolveSteamAppForId(self, appId String) Option<gio.AppInfo> {
+        const runtimeId = appSteamRuntimeId(appId) else { return .None }
+        appSystemWith<Option<gio.AppInfo>>(.None, fn(&s appSystemState) Option<gio.AppInfo> capture(runtimeId) {
+            var found Option<gio.AppInfo> = .None
+            discard s.steamAppMap.Visit(runtimeId, fn(info gio.AppInfo) void capture(&found) { found = .Some(gio.CloneAppInfo(info)) })
+            found
+        })
+    }
+
+    fn AppIdsMatch(self, idA Option<String>, idB Option<String>) bool {
+        const a0 = idA else { return false }
+        const b0 = idB else { return false }
+        if text.ByteLen(a0) < 2 || text.ByteLen(b0) < 2 return false
+        if appHasControlBytes(a0) || appHasControlBytes(b0) return false
+        if text.Equal(a0, b0) return true
+        const a = appStripDesktopId(a0)
+        const b = appStripDesktopId(b0)
+        if text.Equal(a, b) return true
+        if text.EndsWith(a, "." + b) || text.EndsWith(b, "." + a) return true
+        const an = appDotSeparators(a)
+        const bn = appDotSeparators(b)
+        if text.Equal(an, bn) return true
+        if text.EndsWith(an, "." + bn) || text.EndsWith(bn, "." + an) return true
+        match self.ResolveAppForId(a0) {
+            Some(info): {
+                match info.GetStartupWMClass() {
+                    Some(wm): { if text.Equal(gio.Utf8Strdown(wm), b) return true }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        match self.ResolveAppForId(b0) {
+            Some(info): {
+                match info.GetStartupWMClass() {
+                    Some(wm): { if text.Equal(gio.Utf8Strdown(wm), a) return true }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        false
+    }
+
+    fn WindowAliases(self, appId String) col.Vec<String> {
+        var ids = col.NewVec<String>()
+        self.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(self, appId, &ids) {
+            discard index
+            const id = win.AppId()
+            if text.ByteLen(id) > 0 && self.AppIdsMatch(.Some(appId), .Some(id)) && !appKeysHas(ids, id) { ids.Push(id) }
+        })
+        ids
+    }
+
+    fn installedApps(self) col.Vec<gio.AppInfo> {
+        appSystemWith<col.Vec<gio.AppInfo>>(col.NewVec<gio.AppInfo>(), fn(&s appSystemState) col.Vec<gio.AppInfo> {
+            var copy = col.NewVec<gio.AppInfo>()
+            s.installedAppsList.Each(fn(index i32, info gio.AppInfo) void capture(&copy) {
+                discard index
+                copy.Push(gio.CloneAppInfo(info))
+            })
+            copy
+        })
+    }
+
+    fn ResolveAppForId(self, appId String) Option<gio.AppInfo> {
+        const iconName = gio.Utf8Strdown(appId)
+        match self.GetAppInfo(appId) {
+            Some(info): { return .Some(info) }
+            None: {}
+        }
+        match self.GetAppInfo(appId + ".desktop") {
+            Some(info): { return .Some(info) }
+            None: {}
+        }
+        const apps = self.installedApps()
+        var found Option<gio.AppInfo> = .None
+        apps.Each(fn(index i32, info gio.AppInfo) void capture(iconName, &found) {
+            discard index
+            if found.IsSome() return
+            match info.GetStartupWMClass() {
+                Some(wm): { if text.Equal(gio.Utf8Strdown(wm), iconName) { found = .Some(gio.CloneAppInfo(info)) } }
+                None: {}
+            }
+        })
+        if found.IsSome() return found
+        match self.resolveSteamAppForId(appId) {
+            Some(info): { return .Some(info) }
+            None: {}
+        }
+        if appSteamRuntimeId(appId).IsSome() return .None
+        apps.Each(fn(index i32, info gio.AppInfo) void capture(iconName, &found) {
+            discard index
+            if found.IsSome() return
+            const rawId = info.GetId() else { return }
+            const id = gio.Utf8Strdown(rawId)
+            if text.Contains(id, iconName) || text.Contains(iconName, id) { found = .Some(gio.CloneAppInfo(info)) }
+        })
+        if found.IsSome() return found
+        var bestLen u64 = 0
+        apps.Each(fn(index i32, info gio.AppInfo) void capture(iconName, &found, &bestLen) {
+            discard index
+            const rid = info.GetId() else { return }
+            var stem = gio.Utf8Strdown(rid)
+            if text.EndsWith(stem, ".desktop") { stem = appStripDesktopSuffix(stem) }
+            match appFindLast(stem, ".") {
+                Some(dot): {
+                    const tail = text.Slice(stem, dot + 1, text.ByteLen(stem)) else { return }
+                    stem = text.Copy(tail)
+                }
+                None: {}
+            }
+            const stemLen = text.ByteLen(stem)
+            if stemLen >= 4 && text.StartsWith(iconName, stem) && stemLen > bestLen {
+                found = .Some(gio.CloneAppInfo(info))
+                bestLen = stemLen
+            }
+        })
+        found
+    }
+
+    fn reresolveWindowIcons(self) void {
+        var runningIdsChanged = false
+        const keys = appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { appKeysCopy(s.windows) })
+        keys.Each(fn(index i32, handle String) void capture(self, &runningIdsChanged) {
+            discard index
+            const win = AppSystemWindow { key = text.Copy(handle) }
+            const oldAppId = win.AppId()
+            if win.Gicon().IsSome() && appSteamRuntimeId(oldAppId).IsNone() return
+            const info = self.ResolveAppForId(oldAppId) else { return }
+            const iconName = appIconNameFor(info, win.IconName())
+            const icon = info.GetIcon()
+            discard appWindowWith<bool>(handle, false, fn(&r appWindowRecord) bool capture(icon, iconName) {
+                r.gicon = icon
+                r.iconName = text.Copy(iconName)
+                true
+            })
+            const canonical = info.GetId() else { return }
+            if text.ByteLen(canonical) == 0 || text.Equal(canonical, oldAppId) return
+            discard appWindowWith<bool>(handle, false, fn(&r appWindowRecord) bool capture(canonical) {
+                r.appId = text.Copy(canonical)
+                true
+            })
+            runningIdsChanged = true
+            appSystem.Edit(fn(&s appSystemState) void capture(oldAppId, canonical) {
+                discard appKeysRemove(&s.runningAppsList, oldAppId)
+                if !appKeysHas(s.runningAppsList, canonical) { s.runningAppsList.Push(text.Copy(canonical)) }
+            })
+        })
+        if runningIdsChanged { self.scheduleRunningAppsChanged() }
+    }
+
+    fn addRunningApp(self, handle String, rawAppId String) void {
+        const tracked = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(handle) { appKeysHas(s.windows, handle) })
+        if tracked return
+        var appId = text.Copy(rawAppId)
+        if text.ByteLen(gio.StrStrip(appId)) == 0 { appId = "unknown-wayland-surface" }
+        const originalId = text.Copy(appId)
+        var iconName = gio.Utf8Strdown(appId)
+        const info = self.ResolveAppForId(appId)
+        var gicon Option<gio.Icon> = .None
+        match info {
+            Some(found): {
+                match found.GetId() {
+                    Some(canonical): { appId = canonical }
+                    None: {}
+                }
+                iconName = appIconNameFor(found, iconName)
+                gicon = found.GetIcon()
+            }
+            None: sit.Warning("", gio.StrdupPrintf("AppSystem: FAILED to resolve AppInfo for '%s'. Dock icon may be missing or generic.", [gio.PrintfS(originalId)]))
+        }
+        const finalId = appId
+        const finalIcon = iconName
+        appSystem.Edit(fn(&s appSystemState) void capture(handle, finalId, finalIcon, gicon) {
+            s.windowRecords.Set(text.Copy(handle), appWindowRecord {
+                handle = text.Copy(handle) appId = text.Copy(finalId) title = "" iconName = text.Copy(finalIcon) gicon = gicon
+                isMaximized = false isFullscreen = false isMinimized = false snapType = 0
+                scrollingTiled = false scrollingFloating = false workspaceIndex = -1
+            })
+            s.windows.Push(text.Copy(handle))
+        })
+        const opened = appSystem.Edit(fn(&s appSystemState) sinty.HandlerBatchOf<AppOpenedEvent> { s.appOpened.Take() })
+        opened.Call(AppOpenedEvent { Handle = text.Copy(handle) AppId = text.Copy(finalId) })
+        var back Option<sinty.HandlerBatchOf<AppOpenedEvent>> = .Some(opened)
+        appSystem.Edit(fn(&s appSystemState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.appOpened.Restore($found)
+        })
+        const monitor = wayland.WindowMonitor(handle)
+        var target = self.GetActiveWorkspaceOn(monitor)
+        const empty = appSystemWith<bool>(true, fn(&s appSystemState) bool { s.workspaces.Len() == 0 })
+        if empty {
+            const synthetic = appSystem.Edit(fn(&s appSystemState) String {
+                s.syntheticWorkspaces += 1
+                const key = "synthetic:" + format.I64(i64.From(s.syntheticWorkspaces))
+                s.workspaceRecords.Set(text.Copy(key), appWorkspaceRecord { handle = text.Copy(key) synthetic = true name = "1" active = true windows = col.NewVec<String>() })
+                s.workspaces.Push(text.Copy(key))
+                key
+            })
+            target = .Some(AppSystemWorkspace { key = synthetic })
+        } else {
+            if target.IsNone() {
+                const first = appSystemWith<String>("", fn(&s appSystemState) String { col.TextAt(s.workspaces, 0) })
+                target = .Some(AppSystemWorkspace { key = first })
+            }
+        }
+        match target {
+            Some(ws): {
+                appWorkspaceAppend(ws.key, handle)
+                self.scheduleWorkspacesChanged()
+            }
+            None: {}
+        }
+        const added = appSystem.Edit(fn(&s appSystemState) bool capture(finalId) {
+            if appKeysHas(s.runningAppsList, finalId) return false
+            s.runningAppsList.Push(text.Copy(finalId))
+            true
+        })
+        if added { self.scheduleRunningAppsChanged() }
+    }
+
+    fn removeRunningApp(self, handle String) void {
+        const tracked = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(handle) { appKeysHas(s.windows, handle) })
+        if !tracked return
+        const appId = appWindowText(handle, fn(&r appWindowRecord) String { text.Copy(r.appId) })
+        appSystem.Edit(fn(&s appSystemState) void capture(handle) {
+            discard appKeysRemove(&s.windows, handle)
+            discard appKeysRemove(&s.mruWindows, handle)
+        })
+        appEmitText(fn(&s appSystemState) sinty.HandlerBatchOf<String> { s.appClosed.Take() },
+            fn(&s appSystemState, $b sinty.HandlerBatchOf<String>) void { s.appClosed.Restore($b) }, handle)
+        if appOptionalTextEqual(self.GetFocusedWindowHandle(), .Some(handle)) {
+            appSystem.Edit(fn(&s appSystemState) void { s.currentFocusedWindowHandle = .None })
+            self.emitWindowFocused(.None)
+            self.emitAnyFullscreenChanged()
+            appSystem.Edit(fn(&s appSystemState) void { s.currentFocusedAppId = .Some("") })
+            self.emitAppFocused(.None)
+            self.updateMenuModel("")
+        }
+        const owner = self.workspaceOf(AppSystemWindow { key = text.Copy(handle) })
+        match owner {
+            Some(ws): {
+                appWorkspaceDrop(ws.key, handle)
+                self.scheduleWorkspacesChanged()
+            }
+            None: {}
+        }
+        appSystem.Edit(fn(&s appSystemState) void capture(handle) { discard s.windowRecords.Remove(handle) })
+        var stillRunning = false
+        self.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(appId, &stillRunning) {
+            discard index
+            if text.Equal(win.AppId(), appId) { stillRunning = true }
+        })
+        if stillRunning return
+        const removed = appSystem.Edit(fn(&s appSystemState) bool capture(appId) { appKeysRemove(&s.runningAppsList, appId) })
+        if removed { self.scheduleRunningAppsChanged() }
+    }
+
+    fn IsAppRunning(self, desktopId String) bool {
+        const search = gio.Utf8Strdown(desktopId)
+        var found = false
+        self.GetRunningApps().Each(fn(index i32, runningId String) void capture(search, &found) {
+            discard index
+            if found return
+            const r = gio.Utf8Strdown(runningId)
+            if text.Equal(r, search) || text.Equal(r + ".desktop", search) || text.Equal(r, search + ".desktop") {
+                found = true
+                return
+            }
+            if text.Contains(r, "-") {
+                const dotR = gio.StrReplace(r, "-", ".")
+                if text.EndsWith(search, "." + dotR + ".desktop") || text.Equal(search, dotR + ".desktop") {
+                    found = true
+                    return
+                }
+            }
+            if text.EndsWith(r, "." + search) || text.EndsWith(search, "." + r) { found = true }
+        })
+        found
+    }
+
+    fn IsPinned(self, desktopId String) bool {
+        const pinned = self.PinnedApps()
+        if appKeysHas(pinned, desktopId) return true
+        const info = self.GetAppInfo(desktopId) else { return false }
+        const canonical = info.GetId() else { return false }
+        var found = false
+        pinned.Each(fn(index i32, pinnedId String) void capture(self, canonical, &found) {
+            discard index
+            if found return
+            if text.Equal(pinnedId, canonical) {
+                found = true
+                return
+            }
+            match self.GetAppInfo(pinnedId) {
+                Some(pinnedInfo): {
+                    match pinnedInfo.GetId() {
+                        Some(id): { if text.Equal(id, canonical) { found = true } }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        })
+        found
+    }
+
+    fn PinApp(self, desktopId String) void {
+        if self.IsPinned(desktopId) return
+        var pinned = self.PinnedApps()
+        pinned.Push(text.Copy(desktopId))
+        appStorePinned(pinned)
+    }
+
+    fn UnpinApp(self, desktopId String) void {
+        if !self.IsPinned(desktopId) return
+        var kept = col.NewVec<String>()
+        var dropped = 0
+        self.PinnedApps().Each(fn(index i32, id String) void capture(desktopId, &kept, &dropped) {
+            discard index
+            if text.Equal(id, desktopId) {
+                dropped += 1
+                return
+            }
+            kept.Push(id)
+        })
+        if dropped == 0 {
+            const total = self.PinnedApps().Len()
+            if total > 0 { kept.Truncate(total - 1) }
+        }
+        appStorePinned(kept)
+    }
+
+    fn InsertPinnedApp(self, desktopId String, position i32) void {
+        if self.IsPinned(desktopId) return
+        var pinned = self.PinnedApps()
+        var index = position
+        if index < 0 { index = 0 }
+        if index > pinned.Len() { index = pinned.Len() }
+        pinned.Insert(index, text.Copy(desktopId))
+        appStorePinned(pinned)
+    }
+
+    fn MovePinnedApp(self, desktopId String, newPos i32) void {
+        if !self.IsPinned(desktopId) return
+        var list = self.PinnedApps()
+        if !appKeysRemove(&list, desktopId) return
+        var index = newPos
+        if index < 0 { index = 0 }
+        if index > list.Len() { index = list.Len() }
+        list.Insert(index, text.Copy(desktopId))
+        appStorePinned(list)
+    }
+
+    fn updateWorkspacesConfig(self) void {
+        discard sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(self) {
+            if self.DynamicWorkspaces() {
+                const empty = appSystemWith<bool>(true, fn(&s appSystemState) bool { s.workspaces.Len() == 0 })
+                if empty { self.CreateWorkspace("1") }
+                return false
+            }
+            const current = self.GetWorkspacesForMonitor(.None).Len()
+            const wanted = self.WorkspaceCount()
+            var i = current
+            while i < wanted {
+                self.CreateWorkspace(format.I64(i64.From(i + 1)))
+                i += 1
+            }
+            false
+        })
+    }
+
+    fn CreateWorkspace(self, name String) void {
+        const session = appSystem.Edit(fn(&s appSystemState) wayland.Session { s.session })
+        wayland.CreateWorkspace(session, name)
+    }
+
+    fn loadSettings(self) void {
+        const settings = appSettings()
+        const strv = settings.GetStrv("pinned-apps")
+        var pinned = col.NewVec<String>()
+        var i = 0
+        while i < strv.Len() {
+            pinned.Push(strv.At(i))
+            i += 1
+        }
+        const dock = settings.GetString("dock-position")
+        const dynamic = settings.GetBoolean("dynamic-workspaces")
+        const count = settings.GetInt("workspace-count")
+        var stored Option<col.Vec<String>> = .Some(pinned)
+        appSystem.Edit(fn(&s appSystemState) void capture(&stored, dock, dynamic, count) {
+            const list = replace stored with .None else { return }
+            s.pinnedApps = list
+            s.dockPosition = text.Copy(dock)
+            s.dynamicWorkspaces = dynamic
+            s.workspaceCount = count
+        })
+        appEmit(fn(&s appSystemState) sinty.HandlerBatch { s.notifyPinnedApps.Take() }, fn(&s appSystemState, $b sinty.HandlerBatch) void { s.notifyPinnedApps.Restore($b) })
+    }
+
+    fn ScanApps(self) void {
+        const all = gio.AppInfoGetAll()
+        appSystem.Edit(fn(&s appSystemState) void {
+            s.installedAppsMap = col.NewMap<gio.AppInfo>()
+            s.steamAppMap = col.NewMap<gio.AppInfo>()
+            s.installedAppsList = col.NewVec<gio.AppInfo>()
+        })
+        all.Each(fn(index i32, info gio.AppInfo) void capture(self) {
+            discard index
+            const id = info.GetId() else { return }
+            if ParentalEnforcerDefault().Hides(id) return
+            self.registerApp(id, info)
+        })
+        self.scanDesktopAppDirs()
+        self.reresolveWindowIcons()
+        self.emitAppsChanged()
+    }
+
+    fn registerApp(self, id String, info gio.AppInfo) void {
+        appSystem.Edit(fn(&s appSystemState) void capture(id, info) {
+            s.installedAppsMap.Set(text.Copy(id), gio.CloneAppInfo(info))
+            s.installedAppsList.Push(gio.CloneAppInfo(info))
+        })
+        self.indexSteamApp(info)
+    }
+
+    fn knowsApp(self, id String) bool {
+        appSystemWith<bool>(false, fn(&s appSystemState) bool capture(id) { s.installedAppsMap.Has(id) })
+    }
+
+    fn scanDesktopAppDirs(self) void {
+        var dataDirs = col.NewVec<String>()
+        const dataHome = gio.Getenv("XDG_DATA_HOME")
+        if text.ByteLen(dataHome) > 0 {
+            dataDirs.Push(dataHome)
+        } else {
+            dataDirs.Push(gio.BuildFilename3(gio.HomeDirectory(), ".local", "share"))
+        }
+        gio.XdgSystemDataDirs().Each(fn(index i32, dir String) void capture(&dataDirs) {
+            discard index
+            dataDirs.Push(text.Copy(dir))
+        })
+        dataDirs.Each(fn(index i32, dataDir String) void capture(self) {
+            discard index
+            const applicationsDir = gio.BuildFilename(dataDir, "applications")
+            var reader = match fs.OpenDir(applicationsDir) {
+                Ok(value): value
+                Err(problem): {
+                    discard problem
+                    return
+                }
+            }
+            var running = true
+            while running {
+                match reader.Next() {
+                    Ok(entry): {
+                        match entry {
+                            None: { running = false }
+                            Some(nameValue): {
+                                const name = text.Copy(nameValue)
+                                const path = gio.BuildFilename(applicationsDir, name)
+                                if gio.FileTest(path, gio.FileTestIsRegular()) && text.EndsWith(name, ".desktop") && !self.knowsApp(name) {
+                                    match gio.NewDesktopAppInfoFromFilename(path) {
+                                        Some(desktopApp): {
+                                            match desktopApp.GetId() {
+                                                Some(id): {
+                                                    if !self.knowsApp(id) && !ParentalEnforcerDefault().Hides(id) { self.registerApp(id, desktopApp) }
+                                                }
+                                                None: {}
+                                            }
+                                        }
+                                        None: {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(problem): {
+                        discard problem
+                        running = false
+                    }
+                }
+            }
+        })
+    }
+
+    fn GetAllApps(self) col.Vec<gio.AppInfo> { self.installedApps() }
+}
+
+fn appGridOrder() col.Vec<String> {
+    const strv = appSettings().GetStrv("app-grid-order")
+    var order = col.NewVec<String>()
+    var i = 0
+    while i < strv.Len() {
+        order.Push(strv.At(i))
+        i += 1
+    }
+    order
+}
+
+fn appStoreGridOrder(order col.Vec<String>) void {
+    discard appSettings().SetStrv("app-grid-order", appPinnedList(order))
+}
+
+fn appFolderKeys() col.Vec<String> {
+    appSystemWith<col.Vec<String>>(col.NewVec<String>(), fn(&s appSystemState) col.Vec<String> { s.folders.Keys() })
+}
+
+fn appFolderOf(folderId String) Option<AppFolder> {
+    appSystemWith<Option<AppFolder>>(.None, fn(&s appSystemState) Option<AppFolder> capture(folderId) {
+        var found Option<AppFolder> = .None
+        discard s.folders.Visit(folderId, fn(folder AppFolder) void capture(&found) { found = .Some(folder.Clone()) })
+        found
+    })
+}
+
+fn appFolderApps() col.Vec<String> {
+    var apps = col.NewVec<String>()
+    appFolderKeys().Each(fn(index i32, fid String) void capture(&apps) {
+        discard index
+        match appFolderOf(fid) {
+            Some(folder): {
+                folder.AppIds.Each(fn(position i32, appId String) void capture(&apps) {
+                    discard position
+                    apps.Push(text.Copy(appId))
+                })
+            }
+            None: {}
+        }
+    })
+    apps
+}
+
+fn appParseFolder(folderId String, $node tree.Value) Option<AppFolder> {
+    var folderObject = match node {
+        Object(found): found
+        Null: { return .None }
+        Bool(flag): {
+            discard flag
+            return .None
+        }
+        Number(digits): {
+            discard digits
+            return .None
+        }
+        Text(content): {
+            discard content
+            return .None
+        }
+        Array(items): {
+            discard items
+            return .None
+        }
+    }
+    var name = text.Copy(folderId)
+    match folderObject.Take("name") {
+        Some(value): {
+            match json.TextOf(value) {
+                Some(found): { name = found }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    var ids = col.NewVec<String>()
+    match json.TakeArray(&folderObject, "apps") {
+        Some(found): {
+            var items = found
+            var running = true
+            while running {
+                match items.PopFront() {
+                    Some(element): {
+                        match json.TextOf(element) {
+                            Some(id): ids.Push(id)
+                            None: ids.Push("")
+                        }
+                    }
+                    None: { running = false }
+                }
+            }
+        }
+        None: {}
+    }
+    .Some(AppFolder { Id = text.Copy(folderId) Name = name AppIds = ids })
+}
+
+fn appWidgetEntry(instance OverviewWidgetInstance) gvariant.Variant {
+    var entry = gvariant.NewTuple()
+    entry.Add(gvariant.String(instance.InstanceId))
+    entry.Add(gvariant.String(instance.ProviderId))
+    entry.Add(gvariant.Int32(instance.W))
+    entry.Add(gvariant.Int32(instance.H))
+    entry.Add(gvariant.String(instance.ConfigJson))
+    entry.Tuple()
+}
+
+fn appStoreWidgets(widgets col.Vec<OverviewWidgetInstance>) void {
+    var builder = gvariant.NewArray()
+    widgets.Each(fn(index i32, instance OverviewWidgetInstance) void capture(&builder) {
+        discard index
+        builder.Add(appWidgetEntry(instance))
+    })
+    SettingsGuardStore(appSettings(), "overview-widgets", builder.Array("(ssiis)"))
+}
+
+fn appChildText(value gvariant.Variant, index u64) String { value.Child(index).Text() }
+
+fn appChildInt(value gvariant.Variant, index u64) i32 {
+    const number = i32.From(value.Child(index).Signed()) else { return 0 }
+    number
+}
+
+methods AppSystem {
+    fn loadFolders(self) void {
+        appSystem.Edit(fn(&s appSystemState) void { s.folders.RemoveAll() })
+        const source = appSettings().GetString("app-folders")
+        match tree.Parse(source) {
+            Ok(root): {
+                var rootObject = match root {
+                    Object(found): found
+                    Null: {
+                        self.sanitizeGridOrder()
+                        return
+                    }
+                    Bool(flag): {
+                        discard flag
+                        self.sanitizeGridOrder()
+                        return
+                    }
+                    Number(digits): {
+                        discard digits
+                        self.sanitizeGridOrder()
+                        return
+                    }
+                    Text(content): {
+                        discard content
+                        self.sanitizeGridOrder()
+                        return
+                    }
+                    Array(items): {
+                        discard items
+                        self.sanitizeGridOrder()
+                        return
+                    }
+                }
+                var running = true
+                while running {
+                    match rootObject.PopFront() {
+                        Some(member): {
+                            const tree.ObjectEntry { Key as folderId Value as node } = member
+                            match appParseFolder(folderId, $node) {
+                                Some(folder): {
+                                    var pending Option<AppFolder> = .Some(folder)
+                                    appSystem.Edit(fn(&s appSystemState) void capture(folderId, &pending) {
+                                        const value = replace pending with .None else { return }
+                                        s.folders.Insert(folderId, $value)
+                                    })
+                                }
+                                None: {}
+                            }
+                        }
+                        None: { running = false }
+                    }
+                }
+            }
+            Err(problem): sit.Warning("", "Failed to load app folders: " + json.ErrorText(source, problem))
+        }
+        self.sanitizeGridOrder()
+    }
+
+    fn sanitizeGridOrder(self) void {
+        const order = appGridOrder()
+        const folderApps = appFolderApps()
+        if folderApps.Len() == 0 return
+        var newOrder = col.NewVec<String>()
+        var changed = false
+        order.Each(fn(index i32, item String) void capture(folderApps, &newOrder, &changed) {
+            discard index
+            if !text.StartsWith(item, "folder:") && appKeysHas(folderApps, item) {
+                changed = true
+                return
+            }
+            newOrder.Push(text.Copy(item))
+        })
+        if changed { appStoreGridOrder(newOrder) }
+    }
+
+    fn saveFolders(self) void {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        appFolderKeys().Each(fn(index i32, folderId String) void capture(&writer) {
+            discard index
+            const folder = appFolderOf(folderId) else { return }
+            writer.SetMemberName(folderId)
+            writer.BeginObject()
+            writer.SetMemberName("name")
+            writer.AddStringValue(folder.Name)
+            writer.SetMemberName("apps")
+            writer.BeginArray()
+            folder.AppIds.Each(fn(position i32, appId String) void capture(&writer) {
+                discard position
+                writer.AddStringValue(appId)
+            })
+            writer.EndArray()
+            writer.EndObject()
+        })
+        writer.EndObject()
+        discard appSettings().SetString("app-folders", writer.Text())
+    }
+
+    fn GetFolders(self) col.Vec<AppFolder> {
+        var list = col.NewVec<AppFolder>()
+        appFolderKeys().Each(fn(index i32, folderId String) void capture(&list) {
+            discard index
+            match appFolderOf(folderId) {
+                Some(folder): list.Push(folder)
+                None: {}
+            }
+        })
+        list
+    }
+
+    fn GetFolder(self, folderId String) Option<AppFolder> { appFolderOf(folderId) }
+
+    fn putFolder(self, folder AppFolder) void {
+        var pending Option<AppFolder> = .Some(folder)
+        const id = text.Copy(folder.Id)
+        appSystem.Edit(fn(&s appSystemState) void capture(id, &pending) {
+            const value = replace pending with .None else { return }
+            s.folders.Insert(id, $value)
+        })
+    }
+
+    fn CreateFolder(self, name String, appId1 String, appId2 String) String {
+        const folderId = gio.StrdupPrintf("folder-%lld", [gio.PrintfD(gio.GetRealTime())])
+        var ids = col.NewVec<String>()
+        ids.Push(text.Copy(appId1))
+        ids.Push(text.Copy(appId2))
+        self.putFolder(AppFolder { Id = text.Copy(folderId) Name = text.Copy(name) AppIds = ids })
+        const order = appGridOrder()
+        var pos = -1
+        var i = 0
+        while i < order.Len() {
+            if text.Equal(col.TextAt(order, i), appId1) {
+                pos = i
+                break
+            }
+            i += 1
+        }
+        var newOrder = col.NewVec<String>()
+        order.Each(fn(index i32, item String) void capture(appId1, appId2, folderId, &newOrder) {
+            discard index
+            if text.Equal(item, appId2) return
+            if text.Equal(item, appId1) {
+                newOrder.Push("folder:" + folderId)
+                return
+            }
+            newOrder.Push(text.Copy(item))
+        })
+        if pos < 0 { newOrder.Push("folder:" + folderId) }
+        appStoreGridOrder(newOrder)
+        self.saveFolders()
+        self.emitFoldersChanged()
+        folderId
+    }
+
+    fn RenameFolder(self, folderId String, name String) void {
+        const changed = appSystem.Edit(fn(&s appSystemState) bool capture(folderId, name) {
+            s.folders.Edit(folderId, fn(&folder AppFolder) void capture(name) { folder.Name = text.Copy(name) })
+        })
+        if !changed return
+        self.saveFolders()
+        self.emitFoldersChanged()
+    }
+
+    fn DeleteFolder(self, folderId String) void {
+        const folder = appFolderOf(folderId) else { return }
+        var newOrder = col.NewVec<String>()
+        const key = "folder:" + folderId
+        appGridOrder().Each(fn(index i32, item String) void capture(folder, key, &newOrder) {
+            discard index
+            if text.Equal(item, key) {
+                folder.AppIds.Each(fn(position i32, appId String) void capture(&newOrder) {
+                    discard position
+                    newOrder.Push(text.Copy(appId))
+                })
+                return
+            }
+            newOrder.Push(text.Copy(item))
+        })
+        appStoreGridOrder(newOrder)
+        appSystem.Edit(fn(&s appSystemState) void capture(folderId) { discard s.folders.Remove(folderId) })
+        self.saveFolders()
+        self.emitFoldersChanged()
+    }
+
+    fn AddAppToFolder(self, folderId String, appId String) void {
+        const stored = appFolderOf(folderId) else { return }
+        var folder = stored
+        if appKeysHas(folder.AppIds, appId) return
+        folder.AppIds.Push(text.Copy(appId))
+        self.putFolder(folder)
+        var newOrder = col.NewVec<String>()
+        appGridOrder().Each(fn(index i32, item String) void capture(appId, &newOrder) {
+            discard index
+            if !text.Equal(item, appId) { newOrder.Push(text.Copy(item)) }
+        })
+        appStoreGridOrder(newOrder)
+        self.saveFolders()
+        self.emitFoldersChanged()
+    }
+
+    fn RemoveAppFromFolder(self, folderId String, appId String, insertPos i32) void {
+        discard insertPos
+        const stored = appFolderOf(folderId) else { return }
+        var folder = stored
+        var newIds = col.NewVec<String>()
+        folder.AppIds.Each(fn(index i32, id String) void capture(appId, &newIds) {
+            discard index
+            if !text.Equal(id, appId) { newIds.Push(text.Copy(id)) }
+        })
+        folder.AppIds = newIds
+        const empty = folder.AppIds.Len() == 0
+        self.putFolder(folder)
+        const folderKey = "folder:" + folderId
+        var newOrder = col.NewVec<String>()
+        var inserted = false
+        appGridOrder().Each(fn(index i32, item String) void capture(folderKey, appId, &newOrder, &inserted) {
+            discard index
+            newOrder.Push(text.Copy(item))
+            if !inserted && text.Equal(item, folderKey) {
+                newOrder.Push(text.Copy(appId))
+                inserted = true
+            }
+        })
+        if !inserted { newOrder.Push(text.Copy(appId)) }
+        appStoreGridOrder(newOrder)
+        if empty { appSystem.Edit(fn(&s appSystemState) void capture(folderId) { discard s.folders.Remove(folderId) }) }
+        self.saveFolders()
+        self.emitFoldersChanged()
+    }
+
+    fn AppInFolder(self, appId String) Option<String> {
+        var found Option<String> = .None
+        appFolderKeys().Each(fn(index i32, fid String) void capture(appId, &found) {
+            discard index
+            if found.IsSome() return
+            match appFolderOf(fid) {
+                Some(folder): { if appKeysHas(folder.AppIds, appId) { found = .Some(text.Copy(fid)) } }
+                None: {}
+            }
+        })
+        found
+    }
+
+    fn GetGridOrder(self) col.Vec<String> { appGridOrder() }
+
+    fn SetGridOrder(self, order col.Vec<String>) void {
+        const busy = appSystem.Edit(fn(&s appSystemState) bool {
+            if s.settingGridOrder return true
+            s.settingGridOrder = true
+            false
+        })
+        if busy return
+        appStoreGridOrder(order)
+        self.emitAppsChanged()
+        appSystem.Edit(fn(&s appSystemState) void { s.settingGridOrder = false })
+    }
+
+    fn ResetGridOrder(self) void {
+        var order = col.NewVec<String>()
+        appGridOrder().Each(fn(index i32, item String) void capture(&order) {
+            discard index
+            if text.StartsWith(item, "widget:") { order.Push(text.Copy(item)) }
+        })
+        var folders = self.GetFolders()
+        folders.SortBy(fn(a AppFolder, b AppFolder) i32 { gio.Utf8Collate(a.Name, b.Name) })
+        folders.Each(fn(index i32, folder AppFolder) void capture(&order) {
+            discard index
+            order.Push("folder:" + folder.Id)
+        })
+        const inFolder = appFolderApps()
+        var apps = col.NewVec<gio.AppInfo>()
+        self.installedApps().Each(fn(index i32, info gio.AppInfo) void capture(inFolder, &apps) {
+            discard index
+            const id = info.GetId() else { return }
+            if info.ShouldShow() && !appKeysHas(inFolder, id) { apps.Push(gio.CloneAppInfo(info)) }
+        })
+        apps.SortBy(fn(a gio.AppInfo, b gio.AppInfo) i32 {
+            gio.Utf8Collate(gio.Utf8Casefold(a.GetDisplayName()), gio.Utf8Casefold(b.GetDisplayName()))
+        })
+        apps.Each(fn(index i32, info gio.AppInfo) void capture(&order) {
+            discard index
+            match info.GetId() {
+                Some(id): order.Push(id)
+                None: {}
+            }
+        })
+        self.SetGridOrder(order)
+    }
+
+    fn SetGridOrderQuiet(self, order col.Vec<String>) void { appStoreGridOrder(order) }
+
+    fn GetOrderedGridItems(self) col.Vec<String> {
+        const saved = appGridOrder()
+        var seen = gio.NewStrHashTable<bool>()
+        var result = col.NewVec<String>()
+        appFolderApps().Each(fn(index i32, appId String) void capture(&seen) {
+            discard index
+            seen.Insert(appId, $true)
+        })
+        var widgetKeys = gio.NewStrHashTable<bool>()
+        self.GetOverviewWidgets().Each(fn(index i32, wi OverviewWidgetInstance) void capture(&widgetKeys) {
+            discard index
+            widgetKeys.Insert("widget:" + wi.InstanceId, $true)
+        })
+        saved.Each(fn(index i32, item String) void capture(self, widgetKeys, &seen, &result) {
+            discard index
+            if text.StartsWith(item, "folder:") {
+                const fid = text.Slice(item, 7, text.ByteLen(item)) else { return }
+                const known = appSystemWith<bool>(false, fn(&s appSystemState) bool capture(fid) { s.folders.Contains(fid) })
+                if known {
+                    result.Push(text.Copy(item))
+                    seen.Insert(item, $true)
+                }
+                return
+            }
+            if text.StartsWith(item, "widget:") {
+                if widgetKeys.Contains(item) && !seen.Contains(item) {
+                    result.Push(text.Copy(item))
+                    seen.Insert(item, $true)
+                }
+                return
+            }
+            if self.GetAppInfo(item).IsSome() && !seen.Contains(item) {
+                result.Push(text.Copy(item))
+                seen.Insert(item, $true)
+            }
+        })
+        appFolderKeys().Each(fn(index i32, fid String) void capture(&seen, &result) {
+            discard index
+            const key = "folder:" + fid
+            if !seen.Contains(key) {
+                result.Push(text.Copy(key))
+                seen.Insert(key, $true)
+            }
+        })
+        self.installedApps().Each(fn(index i32, info gio.AppInfo) void capture(&seen, &result) {
+            discard index
+            if !info.ShouldShow() return
+            const id = info.GetId() else { return }
+            if !seen.Contains(id) {
+                result.Push(text.Copy(id))
+                seen.Insert(id, $true)
+            }
+        })
+        self.GetOverviewWidgets().Each(fn(index i32, w OverviewWidgetInstance) void capture(&seen, &result) {
+            discard index
+            const key = "widget:" + w.InstanceId
+            if !seen.Contains(key) {
+                result.Push(text.Copy(key))
+                seen.Insert(key, $true)
+            }
+        })
+        result
+    }
+
+    fn GetOverviewWidgets(self) col.Vec<OverviewWidgetInstance> {
+        const v = SettingsGuardValue(appSettings(), "overview-widgets", "a(ssiis)")
+        var result = col.NewVec<OverviewWidgetInstance>()
+        var i u64 = 0
+        const n = v.Len()
+        while i < n {
+            const t = v.Child(i)
+            result.Push(OverviewWidgetInstance {
+                InstanceId = appChildText(t, 0)
+                ProviderId = appChildText(t, 1)
+                W = appChildInt(t, 2)
+                H = appChildInt(t, 3)
+                ConfigJson = appChildText(t, 4)
+            })
+            i += 1
+        }
+        result
+    }
+
+    fn GetOverviewWidget(self, instanceId String) Option<OverviewWidgetInstance> {
+        var found Option<OverviewWidgetInstance> = .None
+        self.GetOverviewWidgets().Each(fn(index i32, w OverviewWidgetInstance) void capture(instanceId, &found) {
+            discard index
+            if found.IsNone() && text.Equal(w.InstanceId, instanceId) { found = .Some(w) }
+        })
+        found
+    }
+
+    fn AddOverviewWidget(self, providerId String, w i32, h i32, configJson String, before Option<String>) void {
+        const iid = gio.StrdupPrintf("%s-%lld", [gio.PrintfS(providerId), gio.PrintfD(gio.GetRealTime())])
+        var widgets = self.GetOverviewWidgets()
+        widgets.Push(OverviewWidgetInstance { InstanceId = text.Copy(iid) ProviderId = text.Copy(providerId) W = w H = h ConfigJson = text.Copy(configJson) })
+        appStoreWidgets(widgets)
+        const key = "widget:" + iid
+        var order = col.NewVec<String>()
+        var inserted = false
+        const source = if before.IsSome() { self.GetOrderedGridItems() } else { appGridOrder() }
+        source.Each(fn(index i32, k String) void capture(key, before, &order, &inserted) {
+            discard index
+            if text.Equal(k, key) return
+            if !inserted && appOptionalTextEqual(.Some(k), before) {
+                order.Push(text.Copy(key))
+                inserted = true
+            }
+            order.Push(text.Copy(k))
+        })
+        if !inserted { order.Push(text.Copy(key)) }
+        self.SetGridOrder(order)
+    }
+
+    fn RemoveOverviewWidget(self, instanceId String) void {
+        var kept = col.NewVec<OverviewWidgetInstance>()
+        self.GetOverviewWidgets().Each(fn(index i32, existing OverviewWidgetInstance) void capture(instanceId, &kept) {
+            discard index
+            if !text.Equal(existing.InstanceId, instanceId) { kept.Push(existing) }
+        })
+        appStoreWidgets(kept)
+        const key = "widget:" + instanceId
+        var newOrder = col.NewVec<String>()
+        appGridOrder().Each(fn(index i32, k String) void capture(key, &newOrder) {
+            discard index
+            if !text.Equal(k, key) { newOrder.Push(text.Copy(k)) }
+        })
+        self.SetGridOrder(newOrder)
+    }
+
+    fn ResizeOverviewWidget(self, instanceId String, w i32, h i32) void {
+        var updated = col.NewVec<OverviewWidgetInstance>()
+        self.GetOverviewWidgets().Each(fn(index i32, existing OverviewWidgetInstance) void capture(instanceId, w, h, &updated) {
+            discard index
+            if text.Equal(existing.InstanceId, instanceId) {
+                updated.Push(OverviewWidgetInstance { InstanceId = existing.InstanceId ProviderId = existing.ProviderId W = w H = h ConfigJson = existing.ConfigJson })
+                return
+            }
+            updated.Push(existing)
+        })
+        appStoreWidgets(updated)
+        self.emitAppsChanged()
+    }
+
+    fn UpdateOverviewWidgetConfig(self, instanceId String, configJson String) void {
+        var updated = col.NewVec<OverviewWidgetInstance>()
+        self.GetOverviewWidgets().Each(fn(index i32, existing OverviewWidgetInstance) void capture(instanceId, configJson, &updated) {
+            discard index
+            if text.Equal(existing.InstanceId, instanceId) {
+                updated.Push(OverviewWidgetInstance { InstanceId = existing.InstanceId ProviderId = existing.ProviderId W = existing.W H = existing.H ConfigJson = text.Copy(configJson) })
+                return
+            }
+            updated.Push(existing)
+        })
+        appStoreWidgets(updated)
+    }
+
+    fn GetOverviewWidgetConfig(self, instanceId String) Option<gvariant.Variant> {
+        const inst = self.GetOverviewWidget(instanceId) else { return .None }
+        if text.ByteLen(inst.ConfigJson) == 0 return .None
+        match gvariant.Parse("", inst.ConfigJson) {
+            Ok(value): .Some(value)
+            Err(problem): {
+                discard problem
+                .None
+            }
+        }
+    }
+
+    fn GetAppInfo(self, desktopId String) Option<gio.AppInfo> {
+        if text.ByteLen(gio.StrStrip(desktopId)) == 0 return .None
+        if ParentalEnforcerDefault().Hides(desktopId) return .None
+        const exact = appSystemWith<Option<gio.AppInfo>>(.None, fn(&s appSystemState) Option<gio.AppInfo> capture(desktopId) {
+            var found Option<gio.AppInfo> = .None
+            discard s.installedAppsMap.Visit(desktopId, fn(info gio.AppInfo) void capture(&found) { found = .Some(gio.CloneAppInfo(info)) })
+            if found.IsSome() || text.EndsWith(desktopId, ".desktop") return found
+            discard s.installedAppsMap.Visit(desktopId + ".desktop", fn(info gio.AppInfo) void capture(&found) { found = .Some(gio.CloneAppInfo(info)) })
+            found
+        })
+        if exact.IsSome() return exact
+        const searchId = gio.Utf8Strdown(desktopId)
+        const searchDesktop = searchId + ".desktop"
+        var found Option<gio.AppInfo> = .None
+        self.installedApps().Each(fn(index i32, info gio.AppInfo) void capture(searchId, searchDesktop, &found) {
+            discard index
+            if found.IsSome() return
+            const rawId = info.GetId() else { return }
+            const id = gio.Utf8Strdown(rawId)
+            if text.Equal(id, searchId) || text.Equal(id, searchDesktop) || text.EndsWith(id, "." + searchDesktop) {
+                found = .Some(gio.CloneAppInfo(info))
+                return
+            }
+            if text.Contains(searchId, "-") {
+                const dotSearch = gio.StrReplace(searchId, "-", ".")
+                if text.Equal(id, dotSearch + ".desktop") || text.EndsWith(id, "." + dotSearch + ".desktop") {
+                    found = .Some(gio.CloneAppInfo(info))
+                    return
+                }
+            }
+            if text.ByteLen(searchId) > 2 && text.Contains(id, searchId) {
+                const validPartial = text.StartsWith(id, searchId + ".") || text.EndsWith(id, "." + searchDesktop) || text.Contains(id, "." + searchId + ".")
+                if validPartial { found = .Some(gio.CloneAppInfo(info)) }
+            }
+        })
+        found
+    }
+}
+
+/// AppSystem.add_app_to_desktop: copies the app's desktop file into the desktop directory and marks it executable.
+fn AppSystemAddAppToDesktop(app gio.AppInfo) bool {
+    const src = app.GetFilename() else { return false }
+    const desktopDir = XdgUserDirsDesktopDir() else { return false }
+    if !gio.FileTest(desktopDir, gio.FileTestExists()) {
+        if gio.MkdirWithParents(desktopDir, 493) != 0 {
+            sit.Warning("", "Failed to add app to desktop: cannot create " + desktopDir)
+            return false
+        }
+    }
+    const dest = gio.BuildFilename(desktopDir, gio.PathBasename(src))
+    gio.FileCopy(src, dest, gio.FileCopyFlagsOverwrite()) else problem {
+        sit.Warning("", "Failed to add app to desktop: " + problem.Message)
+        return false
+    }
+    discard gio.Chmod(dest, 493)
+    true
+}
+
+/// AppSystem.launch_app: launches an app with the GPU, MangoHud, pause scope and crash watcher setup of the shell.
+fn AppSystemLaunchApp(info gio.AppInfo, files col.Vec<String>, discreteGpu bool) void {
+    if !ParentalEnforcerDefault().Allows(info) return
+    const display = sit.DisplayGetDefault() else { return }
+    var ctx = display.GetAppLaunchContext()
+    if discreteGpu || GpuOffloadPrefers(info) { GpuOffloadDefault().Apply(&ctx) }
+    const shellSettings = gio.NewSettings("dev.sinty.desktop")
+    if shellSettings.GetBoolean("mangohud-auto") {
+        match info.GetCategories() {
+            Some(cats): { if text.Contains(cats, "Game") { ctx.Setenv("MANGOHUD", "1") } }
+            None: {}
+        }
+    }
+    if info.GetFilename().IsSome() {
+        var appId = match info.GetId() {
+            Some(id): id
+            None: ""
+        }
+        if text.EndsWith(appId, ".desktop") { appId = appStripDesktopSuffix(appId) }
+        const executable = match info.GetExecutable() {
+            Some(program): {
+                match gio.FindProgramInPath(program) {
+                    Some(found): found
+                    None: program
+                }
+            }
+            None: ""
+        }
+        const scope = AppPauseDefault().PrepareLaunch(appId)
+        if scope.IsSome() { AppIoClassesDefault().AppLaunching(appId) }
+        const watch = CrashReporterDefault().WatchesLaunches()
+        var flags = gio.SpawnSearchPath()
+        if watch { flags = flags | gio.SpawnDoNotReapChild() }
+        var setup Option<fn() void> = .None
+        match scope {
+            Some(procs): { setup = .Some(fn() void capture(procs) { AppPauseJoin(procs) }) }
+            None: {}
+        }
+        const launchedId = text.Copy(appId)
+        const pidCallback = fn(launched gio.AppInfo, pid i32) void capture(watch, launchedId, executable) {
+            discard launched
+            if watch { LaunchWatcherWatch(pid, launchedId, executable) }
+        }
+        match info.LaunchUrisAsManager(files, ctx, flags, setup, .Some(pidCallback)) {
+            Ok: {}
+            Err(problem): sit.Warning("", "launch_app: " + problem.Message)
+        }
+        return
+    }
+    match info.LaunchUris(files, ctx) {
+        Ok: {}
+        Err(problem): sit.Warning("", "launch_app: " + problem.Message)
+    }
+}

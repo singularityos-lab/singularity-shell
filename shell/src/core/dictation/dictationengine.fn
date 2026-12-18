@@ -1,0 +1,996 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+/// Singularity.Dictation.SAMPLE_RATE.
+fn DictationSampleRate() i32 { 16000 }
+
+fn dictationByte(value i64) u8 {
+    const byte = u8.From(value & 255) else { 0 }
+    byte
+}
+
+fn pcmAt(pcm col.Vec<u8>, index i32) i32 {
+    var value u8 = 0
+    pcm.Visit(index, fn(byte u8) void capture(&value) { value = byte })
+    i32.From(value)
+}
+
+fn pcmSample(pcm col.Vec<u8>, frame i32) i32 {
+    const raw = pcmAt(pcm, frame * 2) | (pcmAt(pcm, frame * 2 + 1) << 8)
+    if raw >= 32768 return raw - 65536
+    raw
+}
+
+fn pcmPushSample(&pcm col.Vec<u8>, value i32) void {
+    const word = value & 65535
+    pcm.Push(dictationByte(i64.From(word & 255)))
+    pcm.Push(dictationByte(i64.From((word >> 8) & 255)))
+}
+
+fn pcmToInt16(value f64) i32 {
+    const whole = sinty.TruncateToInt(value)
+    const word = whole & 65535
+    if word >= 32768 return word - 65536
+    word
+}
+
+/// The PCM bytes of a byte sequence.
+fn PcmFromBytes(data bytes.Bytes) col.Vec<u8> {
+    var pcm = col.NewVec<u8>()
+    const size = data.Len() else { return pcm }
+    var i u64 = 0
+    while i < size {
+        const byte = data.At(i) else { break }
+        pcm.Push(dictationByte(i64.From(byte)))
+        i += 1
+    }
+    pcm
+}
+
+/// The bytes of a PCM buffer.
+fn PcmToBytes(pcm col.Vec<u8>) own bytes.Bytes {
+    const capacity = u64.From(pcm.Len()) else { 0 }
+    const opened = bytes.NewBuilder(capacity) else { return bytes.FromText("") }
+    var builder = opened
+    pcm.Each(fn(index i32, byte u8) void capture(&builder) {
+        discard index
+        discard builder.WriteByte(u64.From(byte))
+    })
+    const finished = builder.Finish() else { return bytes.FromText("") }
+    finished
+}
+
+fn pcmSlice(pcm col.Vec<u8>, start i32, end i32) col.Vec<u8> {
+    var piece = col.NewVec<u8>()
+    var i = start
+    while i < end {
+        piece.Push(dictationByte(i64.From(pcmAt(pcm, i))))
+        i += 1
+    }
+    piece
+}
+
+fn pcmAppend(&buffer col.Vec<u8>, pcm col.Vec<u8>) void {
+    pcm.Each(fn(index i32, byte u8) void capture(&buffer) {
+        discard index
+        buffer.Push(byte)
+    })
+}
+
+fn wavPushU32(&out col.Vec<u8>, value i64) void {
+    out.Push(dictationByte(i64.From(value & 255)))
+    out.Push(dictationByte(i64.From((value >> 8) & 255)))
+    out.Push(dictationByte(i64.From((value >> 16) & 255)))
+    out.Push(dictationByte(i64.From((value >> 24) & 255)))
+}
+
+fn wavPushU16(&out col.Vec<u8>, value i64) void {
+    out.Push(dictationByte(i64.From(value & 255)))
+    out.Push(dictationByte(i64.From((value >> 8) & 255)))
+}
+
+fn wavPushText(&out col.Vec<u8>, value String) void {
+    const data = bytes.FromText(value)
+    const size = data.Len() else { return }
+    var i u64 = 0
+    while i < size {
+        const byte = data.At(i) else { return }
+        out.Push(dictationByte(i64.From(byte)))
+        i += 1
+    }
+}
+
+fn wavTagAt(data col.Vec<u8>, at i32, tag String) bool {
+    const expected = bytes.FromText(tag)
+    var i u64 = 0
+    while i < 4 {
+        const byte = expected.At(i) else { return false }
+        const offset = i32.From(i) else { return false }
+        if i64.From(pcmAt(data, at + offset)) != i64.From(byte) return false
+        i += 1
+    }
+    true
+}
+
+fn wavReadU32(data col.Vec<u8>, at i32) i64 {
+    i64.From(pcmAt(data, at)) | (i64.From(pcmAt(data, at + 1)) << 8) | (i64.From(pcmAt(data, at + 2)) << 16) | (i64.From(pcmAt(data, at + 3)) << 24)
+}
+
+fn wavReadU16(data col.Vec<u8>, at i32) i32 {
+    pcmAt(data, at) | (pcmAt(data, at + 1) << 8)
+}
+
+/// Wav.encode: a mono 16-bit PCM WAV file.
+fn WavEncode(pcm col.Vec<u8>, rate i32) col.Vec<u8> {
+    var out = col.NewVec<u8>()
+    const length = i64.From(pcm.Len())
+    wavPushText(&out, "RIFF")
+    wavPushU32(&out, 36 + length)
+    wavPushText(&out, "WAVEfmt ")
+    wavPushU32(&out, 16)
+    wavPushU16(&out, 1)
+    wavPushU16(&out, 1)
+    wavPushU32(&out, i64.From(rate))
+    wavPushU32(&out, i64.From(rate) * 2)
+    wavPushU16(&out, 2)
+    wavPushU16(&out, 16)
+    wavPushText(&out, "data")
+    wavPushU32(&out, length)
+    pcmAppend(&out, pcm)
+    out
+}
+
+/// What Wav.decode reads out of a WAV file.
+struct WavPcm {
+    Pcm col.Vec<u8>
+    Rate i32
+    Channels i32
+}
+
+/// Wav.decode: the samples of a 16-bit PCM WAV file, or None.
+fn WavDecode(data col.Vec<u8>) Option<WavPcm> {
+    const length = data.Len()
+    if length < 12 || !wavTagAt(data, 0, "RIFF") return .None
+    if !wavTagAt(data, 8, "WAVE") return .None
+    var bits = 0
+    var formatTag = 0
+    var channels = 0
+    var rate = 0
+    var pos i64 = 12
+    while pos + 8 <= i64.From(length) {
+        const at = i32.From(pos) else { return .None }
+        const size = wavReadU32(data, at + 4)
+        const body = pos + 8
+        const bodyAt = i32.From(body) else { return .None }
+        if wavTagAt(data, at, "fmt ") && body + 16 <= i64.From(length) {
+            formatTag = wavReadU16(data, bodyAt)
+            channels = wavReadU16(data, bodyAt + 2)
+            const readRate = i32.From(wavReadU32(data, bodyAt + 4)) else { 0 }
+            rate = readRate
+            bits = wavReadU16(data, bodyAt + 14)
+        } else {
+            if wavTagAt(data, at, "data") {
+                if formatTag != 1 || bits != 16 || channels < 1 return .None
+                const end = math.Min(body + size, i64.From(length))
+                const endAt = i32.From(end) else { return .None }
+                return .Some(WavPcm { Pcm = pcmSlice(data, bodyAt, endAt) Rate = rate Channels = channels })
+            }
+        }
+        pos = body + size + (size % 2)
+    }
+    .None
+}
+
+/// Wav.to_mono: averages the channels of interleaved samples.
+fn WavToMono(pcm col.Vec<u8>, channels i32) col.Vec<u8> {
+    if channels <= 1 return pcm
+    const frames = pcm.Len() / (2 * channels)
+    var mono = col.NewVec<u8>()
+    var f = 0
+    while f < frames {
+        var sum = 0
+        var c = 0
+        while c < channels {
+            sum += pcmSample(pcm, f * channels + c)
+            c += 1
+        }
+        pcmPushSample(&mono, pcmToInt16(f64.From(sum / channels)))
+        f += 1
+    }
+    mono
+}
+
+/// Wav.resample: linear interpolation from from_rate to to_rate.
+fn WavResample(pcm col.Vec<u8>, fromRate i32, toRate i32) col.Vec<u8> {
+    if fromRate == toRate || fromRate <= 0 return pcm
+    const frames = pcm.Len() / 2
+    const outFrames = i32.From(i64.From(frames) * i64.From(toRate) / i64.From(fromRate)) else { 0 }
+    var result = col.NewVec<u8>()
+    var i = 0
+    while i < outFrames {
+        const src = f64.From(i) * f64.From(fromRate) / f64.From(toRate)
+        const a = math.MinInt(sinty.TruncateToInt(src), frames - 1)
+        const b = math.MinInt(a + 1, frames - 1)
+        const t = src - f64.From(a)
+        const va = pcmSample(pcm, a)
+        const vb = pcmSample(pcm, b)
+        pcmPushSample(&result, pcmToInt16(f64.From(va) + f64.From(vb - va) * t))
+        i += 1
+    }
+    result
+}
+
+struct silenceDetectorState {
+    silenceMs u32
+    speechMs u32
+    heardSpeech bool
+    level f64
+    threshold f64
+    floor f64
+}
+
+/// Singularity.Dictation.SilenceDetector: tells speech from pauses in 16 kHz PCM.
+struct SilenceDetector {
+    state silenceDetectorState
+
+    fn SilenceMs(self) u32 { self.state.silenceMs }
+    fn SpeechMs(self) u32 { self.state.speechMs }
+    fn HeardSpeech(self) bool { self.state.heardSpeech }
+    fn Level(self) f64 { self.state.level }
+
+    fn Feed(&self, pcm col.Vec<u8>) f64 {
+        const frames = pcm.Len() / 2
+        if frames == 0 return self.state.level
+        var sum = 0.0
+        var i = 0
+        while i < frames {
+            const v = f64.From(pcmSample(pcm, i))
+            sum += v * v
+            i += 1
+        }
+        const rms = math.Sqrt(sum / f64.From(frames))
+        if self.state.floor < 0.0 || rms < self.state.floor {
+            self.state.floor = rms
+        } else {
+            self.state.floor = self.state.floor * 0.995 + rms * 0.005
+        }
+        const limit = math.Max(self.state.threshold, self.state.floor * 3.0)
+        const ms = u32.From(frames * 1000 / DictationSampleRate()) else { 0 }
+        if rms >= limit {
+            self.state.speechMs += ms
+            self.state.silenceMs = 0
+            if self.state.speechMs >= 120 { self.state.heardSpeech = true }
+        } else {
+            self.state.silenceMs += ms
+            if self.state.silenceMs > 300 { self.state.speechMs = 0 }
+        }
+        self.state.level = math.Min(1.0, rms / 6000.0)
+        self.state.level
+    }
+
+    fn ResetPause(&self) void { self.state.silenceMs = 0 }
+}
+
+/// new SilenceDetector().
+fn NewSilenceDetector() SilenceDetector {
+    SilenceDetector { state = silenceDetectorState { silenceMs = 0 speechMs = 0 heardSpeech = false level = 0.0 threshold = 500.0 floor = -1.0 } }
+}
+
+fn dictationDropMarkers(line String, open u64, close u64) String {
+    const data = bytes.FromText(line)
+    const size = data.Len() else { return text.Copy(line) }
+    var out = col.NewVec<u8>()
+    var i u64 = 0
+    while i < size {
+        const byte = data.At(i) else { break }
+        if byte == open {
+            var end u64 = i + 1
+            var found = false
+            while end < size {
+                const scan = data.At(end) else { break }
+                if scan == close {
+                    found = true
+                    break
+                }
+                end += 1
+            }
+            if found && end > i {
+                i = end + 1
+                continue
+            }
+        }
+        out.Push(dictationByte(i64.From(byte)))
+        i += 1
+    }
+    const result = PcmToBytes(out).Text() else { return "" }
+    result
+}
+
+/// EngineOutput.clean_whisper: the spoken words of whisper-cli output, without timestamps or sound markers.
+fn DictationCleanWhisper(output String) String {
+    var joined = ""
+    const lines = gio.StrSplit(output, "\n")
+    lines.Each(fn(index i32, raw String) void capture(&joined) {
+        discard index
+        var line = gio.StrStrip(raw)
+        if text.StartsWith(line, "[") && text.Contains(line, "-->") {
+            match text.Find(line, "]") {
+                Some(close): { line = gio.StrStrip(texts.Slice(line, close + 1, text.ByteLen(line))) }
+                None: { line = "" }
+            }
+        }
+        line = dictationDropMarkers(line, 91, 93)
+        line = dictationDropMarkers(line, 40, 41)
+        line = dictationDropMarkers(line, 42, 42)
+        line = gio.StrStrip(line)
+        if line == "" || line == "-" return
+        if text.ByteLen(joined) > 0 { joined = joined + " " }
+        joined = joined + line
+    })
+    gio.StrStrip(joined)
+}
+
+/// What EngineOutput.parse_stream_line reads out of one JSON line.
+struct DictationStreamLine {
+    Text String
+    IsFinal bool
+}
+
+/// EngineOutput.parse_stream_line: a {"text"} final or {"partial"} line of a streaming engine.
+fn DictationParseStreamLine(line String) Option<DictationStreamLine> {
+    const trimmed = gio.StrStrip(line)
+    if trimmed == "" return .None
+    const parsed = tree.Parse(trimmed) else { return .None }
+    var obj = match parsed {
+        Object(found): found
+        _: { return .None }
+    }
+    match obj.Take("text") {
+        Some(value): {
+            const found = json.TextOf(value) else { "" }
+            return .Some(DictationStreamLine { Text = gio.StrStrip(found) IsFinal = true })
+        }
+        None: {}
+    }
+    match obj.Take("partial") {
+        Some(value): {
+            const found = json.TextOf(value) else { "" }
+            return .Some(DictationStreamLine { Text = gio.StrStrip(found) IsFinal = false })
+        }
+        None: {}
+    }
+    .None
+}
+
+enum dictationEngineKind {
+    Whisper
+    Stream
+}
+
+struct dictationEngineState {
+    kind dictationEngineKind
+    engineId String
+    live bool
+    partial sinty.HandlersOf<String>
+    segmentReady sinty.HandlersOf<String>
+    finished sinty.Handlers
+    failed sinty.HandlersOf<String>
+    binary String
+    model String
+    threads i32
+    buffer col.Vec<u8>
+    sincePartial i32
+    busy bool
+    closing bool
+    cancelled bool
+    segmentPending bool
+    language String
+    workDir String
+    counter i32
+    generation u32
+    argv texts.List
+    process Option<sinty.CommandProcess>
+    pending col.Vec<col.Vec<u8>>
+    writing bool
+}
+
+@threadlocal
+var dictationEngines col.Map<dictationEngineState> = col.NewMap<dictationEngineState>()
+
+fn whisperPartialBytes() i32 { DictationSampleRate() * 2 * 3 / 2 }
+fn whisperMinBytes() i32 { DictationSampleRate() * 2 / 2 }
+
+fn newDictationEngineState(kind dictationEngineKind, engineId String) dictationEngineState {
+    dictationEngineState {
+        kind = kind engineId = text.Copy(engineId) live = true
+        partial = sinty.NewHandlersOf<String>() segmentReady = sinty.NewHandlersOf<String>()
+        finished = sinty.NewHandlers() failed = sinty.NewHandlersOf<String>()
+        binary = "" model = "" threads = 4 buffer = col.NewVec<u8>() sincePartial = 0 busy = false
+        closing = false cancelled = false segmentPending = false language = "auto" workDir = "" counter = 0
+        generation = 0 argv = texts.NewList() process = .None pending = col.NewVec<col.Vec<u8>>() writing = false
+    }
+}
+
+/// Singularity.Dictation.DictationEngine: whisper-cli on pauses, or a streaming recognizer fed PCM on stdin.
+struct DictationEngine {
+    key String
+
+    fn change(self, apply fn(&dictationEngineState) void) void {
+        const key = self.key
+        dictationEngines.Edit(fn(&table col.Map<dictationEngineState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state dictationEngineState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn flag(self, read fn(dictationEngineState) bool) bool {
+        var found = false
+        self.change(fn(&state dictationEngineState) void capture(read, &found) { found = read(state) })
+        found
+    }
+
+    fn isWhisper(self) bool {
+        self.flag(fn(state dictationEngineState) bool {
+            match state.kind {
+                Whisper: true
+                Stream: false
+            }
+        })
+    }
+
+    /// DictationEngine.id.
+    fn Id(self) String {
+        var found = ""
+        self.change(fn(&state dictationEngineState) void capture(&found) { found = text.Copy(state.engineId) })
+        found
+    }
+
+    fn Live(self) bool { self.flag(fn(state dictationEngineState) bool { state.live }) }
+
+    fn SetLive(self, value bool) void { self.change(fn(&state dictationEngineState) void capture(value) { state.live = value }) }
+
+    /// WhisperEngine.threads.
+    fn SetThreads(self, value i32) void { self.change(fn(&state dictationEngineState) void capture(value) { state.threads = value }) }
+
+    fn OnPartial(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dictationEngineState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.partial.Add($run)
+        })
+        id
+    }
+
+    fn OnSegmentReady(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dictationEngineState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.segmentReady.Add($run)
+        })
+        id
+    }
+
+    fn OnFinished(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dictationEngineState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.finished.Add($run)
+        })
+        id
+    }
+
+    fn OnFailed(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dictationEngineState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.failed.Add($run)
+        })
+        id
+    }
+
+    fn emitText(self, which i32, value String) void {
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        self.change(fn(&state dictationEngineState) void capture(which, &batch) {
+            if which == 0 { batch = .Some(state.partial.Take()) }
+            if which == 1 { batch = .Some(state.segmentReady.Take()) }
+            if which == 2 { batch = .Some(state.failed.Take()) }
+        })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(text.Copy(value))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($run)
+        self.change(fn(&state dictationEngineState) void capture(which, &back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            if which == 0 { state.partial.Restore($kept) }
+            if which == 1 { state.segmentReady.Restore($kept) }
+            if which == 2 { state.failed.Restore($kept) }
+        })
+    }
+
+    fn emitFinished(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state dictationEngineState) void capture(&batch) { batch = .Some(state.finished.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call()
+        var back Option<sinty.HandlerBatch> = .Some($run)
+        self.change(fn(&state dictationEngineState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.finished.Restore($kept)
+        })
+    }
+
+    fn failedUnexpectedly(self) void { self.emitText(2, gio.Gettext("The speech engine stopped unexpectedly")) }
+
+    /// DictationEngine.start.
+    fn Start(self, language String) Result<void, String> {
+        if self.isWhisper() {
+            const chosen = if language == "" { "auto" } else { text.Copy(language) }
+            var baseDir = gio.XdgUserRuntimeDir()
+            if baseDir == "" { baseDir = gio.GetTmpDir() }
+            const workDir = gio.BuildFilename(baseDir, "singularity-dictation")
+            discard gio.MkdirWithParents(workDir, 448)
+            self.change(fn(&state dictationEngineState) void capture(chosen, workDir) {
+                state.language = text.Copy(chosen)
+                state.workDir = text.Copy(workDir)
+            })
+            return .Ok
+        }
+        var argv texts.List = texts.NewList()
+        self.change(fn(&state dictationEngineState) void capture(&argv) { argv = dictationCopyList(state.argv) })
+        const replacement = if language == "" { "auto" } else { text.Copy(language) }
+        var command = col.NewVec<String>()
+        var i = 0
+        while i < argv.Len() {
+            command.Push(texts.Replace(argv.At(i), "%l", replacement))
+            i += 1
+        }
+        const process = sinty.LaunchSubprocess(command, 37, gio.ProcessEnvironment()) else error { return .Err(error) }
+        self.change(fn(&state dictationEngineState) void capture(process) { state.process = .Some(process.Clone()) })
+        self.readLines(process)
+        .Ok
+    }
+
+    /// DictationEngine.feed.
+    fn Feed(self, pcm col.Vec<u8>) void {
+        if self.isWhisper() {
+            var shouldRun = false
+            self.change(fn(&state dictationEngineState) void capture(pcm, &shouldRun) {
+                if state.closing || state.cancelled return
+                pcmAppend(&state.buffer, pcm)
+                state.sincePartial += pcm.Len()
+                shouldRun = state.live && !state.busy && state.sincePartial >= whisperPartialBytes() && state.buffer.Len() >= whisperMinBytes()
+            })
+            if shouldRun { self.run(false) }
+            return
+        }
+        var startWrite = false
+        self.change(fn(&state dictationEngineState) void capture(pcm, &startWrite) {
+            if state.closing || state.cancelled || state.process.IsNone() return
+            var copy = col.NewVec<u8>()
+            pcmAppend(&copy, pcm)
+            state.pending.Push(copy)
+            startWrite = !state.writing
+        })
+        if startWrite { self.writeNext() }
+    }
+
+    /// DictationEngine.pause_detected.
+    fn PauseDetected(self) void {
+        if !self.isWhisper() return
+        var shouldRun = false
+        self.change(fn(&state dictationEngineState) void capture(&shouldRun) {
+            if state.closing || state.cancelled || state.buffer.Len() < whisperMinBytes() return
+            if state.busy {
+                state.segmentPending = true
+                return
+            }
+            shouldRun = true
+        })
+        if shouldRun { self.run(true) }
+    }
+
+    /// DictationEngine.finish.
+    fn Finish(self) void {
+        var proceed = false
+        var busy = false
+        self.change(fn(&state dictationEngineState) void capture(&proceed, &busy) {
+            if state.closing || state.cancelled return
+            state.closing = true
+            proceed = true
+            match state.kind {
+                Whisper: { busy = state.busy }
+                Stream: { busy = state.writing }
+            }
+        })
+        if !proceed || busy return
+        if self.isWhisper() {
+            self.conclude()
+            return
+        }
+        self.closeInput()
+    }
+
+    /// DictationEngine.cancel.
+    fn Cancel(self) void {
+        var process Option<sinty.CommandProcess> = .None
+        self.change(fn(&state dictationEngineState) void capture(&process) {
+            state.cancelled = true
+            match state.process {
+                Some(found): { process = .Some(found.Clone()) }
+                None: {}
+            }
+        })
+        if self.isWhisper() return
+        match process {
+            Some(found): found.ForceExit()
+            None: {}
+        }
+    }
+
+    fn conclude(self) void {
+        var enough = false
+        self.change(fn(&state dictationEngineState) void capture(&enough) { enough = state.buffer.Len() >= whisperMinBytes() })
+        if enough {
+            self.run(true)
+            return
+        }
+        self.emitFinished()
+    }
+
+    fn run(self, finalSegment bool) void {
+        var pcm = col.NewVec<u8>()
+        var myGeneration u32 = 0
+        self.change(fn(&state dictationEngineState) void capture(finalSegment, &pcm, &myGeneration) {
+            state.busy = true
+            state.sincePartial = 0
+            pcmAppend(&pcm, state.buffer)
+            myGeneration = state.generation
+            if finalSegment {
+                state.buffer = col.NewVec<u8>()
+                state.generation += 1
+            }
+        })
+        const engine = self
+        self.transcribe(pcm, fn(result Option<String>) void capture(engine, finalSegment, myGeneration) {
+            var cancelled = false
+            var generation u32 = 0
+            engine.change(fn(&state dictationEngineState) void capture(&cancelled, &generation) {
+                state.busy = false
+                cancelled = state.cancelled
+                generation = state.generation
+            })
+            if cancelled return
+            const words = result else {
+                engine.failedUnexpectedly()
+                return
+            }
+            if finalSegment {
+                if words != "" { engine.emitText(1, words) }
+            } else {
+                if myGeneration == generation && words != "" { engine.emitText(0, words) }
+            }
+            var pendingSegment = false
+            var closing = false
+            var enough = false
+            var again = false
+            engine.change(fn(&state dictationEngineState) void capture(&pendingSegment, &closing, &enough, &again) {
+                pendingSegment = state.segmentPending
+                state.segmentPending = false
+                closing = state.closing
+                enough = state.buffer.Len() >= whisperMinBytes()
+                again = state.live && state.sincePartial >= whisperPartialBytes() && enough
+            })
+            if pendingSegment && enough {
+                engine.run(true)
+                return
+            }
+            if closing {
+                if enough {
+                    engine.run(true)
+                } else {
+                    engine.emitFinished()
+                }
+                return
+            }
+            if again { engine.run(false) }
+        })
+    }
+
+    /// WhisperEngine.arguments.
+    fn Arguments(self, wavPath String) texts.List {
+        var list = texts.NewList()
+        self.change(fn(&state dictationEngineState) void capture(wavPath, &list) {
+            list.Append(text.Copy(state.binary))
+            list.Append("-m")
+            list.Append(text.Copy(state.model))
+            list.Append("-f")
+            list.Append(text.Copy(wavPath))
+            list.Append("-l")
+            list.Append(text.Copy(state.language))
+            list.Append("-nt")
+            list.Append("-np")
+            list.Append("-t")
+            list.Append(format.I64(i64.From(state.threads)))
+        })
+        list
+    }
+
+    fn transcribe(self, pcm col.Vec<u8>, $done fn(Option<String>) void) void {
+        var path = ""
+        self.change(fn(&state dictationEngineState) void capture(&path) {
+            path = gio.BuildFilename(state.workDir, "segment-" + format.I64(i64.From(state.counter % 4)) + ".wav")
+            state.counter += 1
+        })
+        match gio.FileSetContents(path, PcmToBytes(WavEncode(pcm, DictationSampleRate()))) {
+            Ok: {}
+            Err(error): {
+                discard gio.Unlink(path)
+                sit.Warning("", "Dictation: whisper failed: " + error.Message)
+                done(.None)
+                return
+            }
+        }
+        const arguments = self.Arguments(path)
+        var command = col.NewVec<String>()
+        var i = 0
+        while i < arguments.Len() {
+            command.Push(arguments.At(i))
+            i += 1
+        }
+        match sinty.LaunchSubprocess(command, 36, gio.ProcessEnvironment()) {
+            Ok(process): {
+                const segmentPath = text.Copy(path)
+                process.Collect(.None, 18446744073709551615, fn(ok bool, output String) void capture($segmentPath, $done) {
+                    discard gio.Unlink(segmentPath)
+                    if !ok {
+                        done(.None)
+                        return
+                    }
+                    done(.Some(DictationCleanWhisper(output)))
+                })
+            }
+            Err(error): {
+                discard gio.Unlink(path)
+                sit.Warning("", "Dictation: whisper failed: " + error)
+                done(.None)
+            }
+        }
+    }
+
+    fn writeNext(self) void {
+        var next Option<col.Vec<u8>> = .None
+        var process Option<sinty.CommandProcess> = .None
+        var closing = false
+        self.change(fn(&state dictationEngineState) void capture(&next, &process, &closing) {
+            state.writing = true
+            closing = state.closing
+            if state.pending.Len() == 0 || state.cancelled return
+            next = .Some(state.pending.RemoveAt(0))
+            match state.process {
+                Some(found): { process = .Some(found.Clone()) }
+                None: {}
+            }
+        })
+        const chunk = next else {
+            self.change(fn(&state dictationEngineState) void { state.writing = false })
+            if closing { self.closeInput() }
+            return
+        }
+        const child = process else {
+            self.change(fn(&state dictationEngineState) void { state.writing = false })
+            return
+        }
+        const engine = self
+        child.WriteInput(PcmToBytes(chunk), fn(ok bool) void capture(engine) {
+            if !ok {
+                var cancelled = false
+                engine.change(fn(&state dictationEngineState) void capture(&cancelled) {
+                    state.writing = false
+                    cancelled = state.cancelled
+                })
+                if !cancelled { engine.failedUnexpectedly() }
+                return
+            }
+            engine.writeNext()
+        })
+    }
+
+    fn closeInput(self) void {
+        var process Option<sinty.CommandProcess> = .None
+        self.change(fn(&state dictationEngineState) void capture(&process) {
+            match state.process {
+                Some(found): { process = .Some(found.Clone()) }
+                None: {}
+            }
+        })
+        match process {
+            Some(found): sinty.CloseCommandInput(found)
+            None: {}
+        }
+    }
+
+    fn readLines(self, process sinty.CommandProcess) void {
+        const engine = self
+        const child = process.Clone()
+        process.ReadLine(fn(line Option<String>) void capture(engine, child) {
+            const cancelled = engine.flag(fn(state dictationEngineState) bool { state.cancelled })
+            match line {
+                Some(found): {
+                    match DictationParseStreamLine(found) {
+                        Some(parsed): {
+                            if !cancelled && parsed.Text != "" {
+                                engine.emitText(if parsed.IsFinal { 1 } else { 0 }, parsed.Text)
+                            }
+                        }
+                        None: {}
+                    }
+                    engine.readLines(child)
+                }
+                None: {
+                    if cancelled return
+                    child.WaitStatus(fn(code i32, reason String) void capture(engine) {
+                        const ok = reason == "" && code == 0
+                        var stop = false
+                        var closing = false
+                        engine.change(fn(&state dictationEngineState) void capture(&stop, &closing) {
+                            stop = state.cancelled
+                            closing = state.closing
+                        })
+                        if stop return
+                        if closing && ok {
+                            engine.emitFinished()
+                            return
+                        }
+                        engine.failedUnexpectedly()
+                    })
+                }
+            }
+        })
+    }
+
+    /// Drops the engine's state once nothing uses it.
+    fn Release(self) void {
+        const key = self.key
+        dictationEngines.Edit(fn(&table col.Map<dictationEngineState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+fn dictationCopyList(list texts.List) texts.List {
+    var copy = texts.NewList()
+    var i = 0
+    while i < list.Len() {
+        copy.Append(list.At(i))
+        i += 1
+    }
+    copy
+}
+
+fn newDictationEngine(state dictationEngineState) DictationEngine {
+    const key = format.U64(sinty.NewStateId())
+    var held Option<dictationEngineState> = .Some(state)
+    dictationEngines.Edit(fn(&table col.Map<dictationEngineState>) void capture(key, &held) {
+        const taken = replace held with .None
+        const found = taken else { return }
+        table.Set(text.Copy(key), found)
+    })
+    DictationEngine { key = key }
+}
+
+/// new WhisperEngine(binary, model).
+fn NewWhisperEngine(binary String, model String) DictationEngine {
+    var state = newDictationEngineState(.Whisper, "whisper")
+    state.binary = text.Copy(binary)
+    state.model = text.Copy(model)
+    newDictationEngine(state)
+}
+
+/// new StreamEngine(engine_id, argv).
+fn NewStreamEngine(engineId String, argv texts.List) DictationEngine {
+    var state = newDictationEngineState(.Stream, engineId)
+    state.argv = dictationCopyList(argv)
+    newDictationEngine(state)
+}
+
+fn fileTranscriberChunk() i32 { DictationSampleRate() * 2 / 10 }
+fn fileTranscriberMaxBytes() u64 { 1073741824 }
+
+/// FileTranscriber.load_pcm: the 16 kHz mono samples of a WAV recording.
+fn FileTranscriberLoadPcm(path String) Result<col.Vec<u8>, String> {
+    const status = gio.Stat(path) else { return .Err(gio.Gettext("Not a regular file")) }
+    if (status.Mode & 61440) != 32768 return .Err(gio.Gettext("Not a regular file"))
+    if status.Size > fileTranscriberMaxBytes() return .Err(gio.Gettext("The recording is too long"))
+    const data = gio.FileGetContents(path) else error { return .Err(error.Message) }
+    const decoded = WavDecode(PcmFromBytes(data)) else { return .Err(gio.Gettext("The audio file is not a 16-bit PCM WAV file")) }
+    .Ok(WavResample(WavToMono(decoded.Pcm, decoded.Channels), decoded.Rate, DictationSampleRate()))
+}
+
+/// FileTranscriber.transcribe: runs a whole recording through engine, handing partial results to partial.
+fn FileTranscriberTranscribe(engine DictationEngine, pcm col.Vec<u8>, language String, $partial fn(String) void, $done fn(Result<String, String>) void) void {
+    const store = format.U64(sinty.NewStateId())
+    fileTranscriptions.Edit(fn(&table col.Map<String>) void capture(store) { table.Set(text.Copy(store), "") })
+    engine.SetLive(false)
+    discard engine.OnPartial(fn(t String) void capture($partial) { partial(t) })
+    discard engine.OnSegmentReady(fn(t String) void capture(store) {
+        fileTranscriptions.Edit(fn(&table col.Map<String>) void capture(store, t) {
+            discard table.Edit(store, fn(&value String) void capture(t) {
+                if text.ByteLen(value) > 0 { value = value + " " }
+                value = value + gio.StrStrip(t)
+            })
+        })
+    })
+    var once Option<fn(Result<String, String>) void> = .Some($done)
+    fileTranscriberDone.Edit(fn(&table col.Map<fn(Result<String, String>) void>) void capture(store, &once) {
+        const taken = replace once with .None
+        const found = taken else { return }
+        table.Set(text.Copy(store), found)
+    })
+    discard engine.OnFinished(fn() void capture(store) { fileTranscriberFinish(store, .None) })
+    discard engine.OnFailed(fn(message String) void capture(store) { fileTranscriberFinish(store, .Some(text.Copy(message))) })
+    match engine.Start(if language == "" { "auto" } else { language }) {
+        Ok: {}
+        Err(error): {
+            fileTranscriberFinish(store, .Some(error))
+            return
+        }
+    }
+    var offset = 0
+    while offset < pcm.Len() {
+        engine.Feed(pcmSlice(pcm, offset, math.MinInt(offset + fileTranscriberChunk(), pcm.Len())))
+        offset += fileTranscriberChunk()
+    }
+    engine.Finish()
+}
+
+@threadlocal
+var fileTranscriptions col.Map<String> = col.NewMap<String>()
+
+@threadlocal
+var fileTranscriberDone col.Map<fn(Result<String, String>) void> = col.NewMap<fn(Result<String, String>) void>()
+
+fn fileTranscriberFinish(store String, failure Option<String>) void {
+    var pending Option<fn(Result<String, String>) void> = .None
+    fileTranscriberDone.Edit(fn(&table col.Map<fn(Result<String, String>) void>) void capture(store, &pending) { pending = table.Remove(store) })
+    const done = pending else { return }
+    var collected = ""
+    fileTranscriptions.Edit(fn(&table col.Map<String>) void capture(store, &collected) {
+        match table.Remove(store) {
+            Some(value): { collected = value }
+            None: {}
+        }
+    })
+    const message = match failure {
+        Some(found): found
+        None: ""
+    }
+    const isFailure = failure.IsSome()
+    const result = text.Copy(collected)
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($done, isFailure, $message, $result) {
+        if isFailure {
+            done(.Err(message))
+        } else {
+            done(.Ok(result))
+        }
+        false
+    })
+}

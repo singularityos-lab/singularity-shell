@@ -1,536 +1,1095 @@
 package shell
 
+import sinty.services as services
 import sinty
 import sinty.collections as col
-import sinty.i18n
-import sinty.numeric as numeric
 import sit
-import sit.glib
 import sit.gio as gio
-import sit.pango as pango
-import sinty.services as services
-import std.format as format
+import std.format
 import std.text
 import texts
 
-fn hubPeekEdgeWidth() i32 {
-    64
+fn hubViewPeekEdge() i32 { 64 }
+
+fn hubViewDockedAccounts() i32 { 300 }
+
+fn hubViewRowIcon() i32 { 32 }
+
+fn hubViewAccountColor(index i32) String {
+    const colors = ["#2f8fdd", "#e2a52b", "#3fae6a", "#d9534f", "#8e6bd8", "#1fa7a0", "#e0742f", "#c2499b"]
+    var at = index % 8
+    if at < 0 { at = 0 }
+    text.Copy(colors[at])
 }
 
-fn hubDockedAccountsWidth() i32 {
-    300
+struct hubViewState {
+    account Option<String>
+    unreadOnly bool
+    sidebarOpen bool
+    refreshSource u32
+    card Option<HubCard>
+    docked bool
+    detail Option<sit.Box>
+    detailEmpty Option<sinty.StatusPage>
+    empty Option<sinty.StatusPage>
+    closeRequested sinty.Handlers
+    undo col.Map<services.HubItem>
+    nextUndo u64
+    peekOrigin f64
+    peekActive bool
+    pullOrigin f64
+    pulling bool
 }
 
-// Main unified Hub inbox view with accounts drawer, agenda and item cards.
+@threadlocal
+var hubViews col.Map<hubViewState> = col.NewMap<hubViewState>()
+
+/// HubView.
 struct HubView {
-    // Root vertical container widget.
     Root sit.Box
-    // Active account filter (empty string means all accounts).
-    AccountFilter String
-    // True when showing only unread items.
-    UnreadOnly bool
-    // True when the accounts sidebar drawer is open.
-    SidebarOpen bool
-    // True on tablet layouts showing side-by-side detail pane.
-    Docked bool
-    // Header title label.
-    TitleLabel sit.Label
-    // Unread count badge label in the header.
-    CountLabel sit.Label
-    // Filter indicator banner label.
-    FilterNote sit.Label
-    // Container holding day-grouped item cards.
-    GroupsBox sit.Box
-    // Scrollable wrapper around GroupsBox.
-    Scroller sit.ScrolledWindow
-    // Accounts sidebar list container.
-    AccountsBox sit.Box
-    // Motion wrapper sliding the main sheet over AccountsBox.
-    Sheet sinty.MotionBin
-    // Pull-down 7-day calendar agenda drawer.
-    Agenda HubAgenda
-    // Detail pane container (used on tablet docked layouts).
-    DetailBox sit.Box
-    // Backing HubStore.
-    Store HubStore
+    title sit.Label
+    count sit.Label
+    groups sit.Box
+    scroller sit.ScrolledWindow
+    accounts sit.Box
+    sheet sinty.MotionBin
+    toasts sinty.ToastOverlay
+    filterNote sit.Label
+    sheetLayers sit.Overlay
+    listColumn sit.Box
+    agenda HubAgenda
 
-    // Computes horizontal slide distance for opening the accounts sidebar.
-    fn SidebarTravel(self) f64 {
-        const avail = numeric.Real(
-            numeric.MaxInt(0, self.Root.GetWidth() - hubPeekEdgeWidth())
-        )
-        if self.Docked {
-            const docked = numeric.Real(hubDockedAccountsWidth())
-            if docked < avail return docked
-            return avail
-        }
-        avail
-    }
+    fn key(self) String { sinty.WidgetKey(self.Root) }
 
-    // Opens or closes the accounts sidebar drawer.
-    fn SetSidebar(&self, open bool) void {
-        self.SidebarOpen = open
-        if open {
-            self.Sheet.SetTranslateX(self.SidebarTravel())
-        } else {
-            self.Sheet.SetTranslateX(0.0)
+    fn share(self) HubView {
+        HubView {
+            Root = self.Root title = self.title count = self.count groups = self.groups scroller = self.scroller
+            accounts = self.accounts sheet = self.sheet toasts = self.toasts filterNote = self.filterNote
+            sheetLayers = self.sheetLayers listColumn = self.listColumn agenda = self.agenda.share()
         }
     }
 
-    // Resets agenda, sidebar and scroll state when leaving Hub.
-    fn Reset(&self) void {
-        discard self.Agenda.SetReveal(0.0)
-        self.SidebarOpen = false
-        self.Sheet.SetTranslateX(0.0)
-    }
-
-    // Toggles unread-only filter mode.
-    fn SetUnreadOnly(&self, on bool) void {
-        self.UnreadOnly = on
-        self.FilterNote.SetVisible(on)
-    }
-
-    // Selects an account filter (empty string for unified Hub).
-    fn SelectAccount(&self, id String) void {
-        self.AccountFilter = text.Copy(id)
-        if id == "" {
-            self.TitleLabel.SetText(i18n.Tr("Hub"))
-        } else {
-            match self.Store.FindAccount(id) {
-                Some(acc): {
-                    self.TitleLabel.SetText(acc.Name)
-                }
-                None: {
-                    self.TitleLabel.SetText(i18n.Tr("Hub"))
-                }
-            }
-        }
-        self.SetSidebar(false)
-    }
-
-    // Returns items matching current account filter and unread-only toggle.
-    fn VisibleItems(self) col.Vec<HubItem> {
-        const all = self.Store.ListItems(self.AccountFilter)
-        var out = col.NewVec<HubItem>()
-        var i = 0
-        const hidden = NewHubConfig().HiddenAccounts()
-        while i < all.Len() {
-            const item = col.At(all, i)
-            if self.AccountFilter == "" && hidden.Contains(item.Account) {
-                i += 1
-                continue
-            }
-            if !self.UnreadOnly || item.Unread {
-                out.Push($item)
-            }
-            i += 1
-        }
-        out
-    }
-
-    // Rebuilds the visible item list and unread badge from Store.
-    fn Refresh(&self, onOpenItem fn(HubItem, sit.Button) void) void {
-        clearHubBox(self.GroupsBox)
-        const unread = self.Store.UnreadCount(self.AccountFilter)
-        if unread > 0 {
-            self.CountLabel.SetText(format.I32(unread))
-            self.CountLabel.SetVisible(true)
-        } else {
-            self.CountLabel.SetText("")
-            self.CountLabel.SetVisible(false)
-        }
-        const items = self.VisibleItems()
-        if items.Len() == 0 {
-            var title = i18n.Tr("Nothing Here")
-            var desc = i18n.Tr(
-                "Messages, calls and notifications appear here."
-            )
-            if self.UnreadOnly {
-                title = i18n.Tr("No Unread Items")
-                desc = i18n.Tr("Pinch out to show everything again.")
-            }
-            const empty = sinty.NewStatusPage(
-                "mail-inbox-symbolic",
-                title,
-                desc
-            )
-            empty.Root.SetVexpand(true)
-            self.GroupsBox.Append(empty.Root)
-            return
-        }
-        var i = 0
-        while i < items.Len() {
-            const first = col.At(items, i)
-            const when = glib.LocalTimeAt(first.Timestamp)
-            const day = glib.FormatLocalTime(when, "%Y-%m-%d")
-            const group = sinty.NewPreferencesGroup(hubDayTitle(when))
-            group.Root.AddCssClass("hub-day")
-            while i < items.Len() {
-                const item = col.At(items, i)
-                const stamp = glib.LocalTimeAt(item.Timestamp)
-                if glib.FormatLocalTime(stamp, "%Y-%m-%d") != day break
-                const color = hubAccountColor(self.Store, item.Account)
-                group.AddRow(buildHubItemRow(item, color, onOpenItem))
-                i += 1
-            }
-            self.GroupsBox.Append(group.Root)
-        }
-    }
-
-    // Rebuilds the accounts sidebar list from Store.
-    fn RebuildAccounts(
-        &self,
-        showNotifications bool,
-        onSelectAccount fn(String, sit.Button) void
-    ) void {
-        clearHubBox(self.AccountsBox)
-        const allBtn = buildHubAccountRow(
-            "mail-inbox-symbolic",
-            i18n.Tr("Hub"),
-            self.Store.UnreadCount(""),
-            self.AccountFilter == ""
-        )
-        onSelectAccount("", sit.ButtonFrom(allBtn.Pointer(), false))
-        self.AccountsBox.Append(allBtn)
-
-        var i = 0
-        while i < self.Store.Accounts.Len() {
-            const acc = col.At(self.Store.Accounts, i)
-            const skip = HubFromNotifications(acc.Id) && !showNotifications
-            if !skip {
-                const btn = buildHubAccountRow(
-                    acc.IconName,
-                    acc.Name,
-                    self.Store.UnreadCount(acc.Id),
-                    self.AccountFilter == acc.Id
-                )
-                onSelectAccount(acc.Id, sit.ButtonFrom(btn.Pointer(), false))
-                self.AccountsBox.Append(btn)
-            }
-            i += 1
-        }
-    }
-}
-
-fn hubDayTitle(when glib.LocalTime) String {
-    const now = glib.LocalNow()
-    const day = glib.FormatLocalTime(when, "%Y-%m-%d")
-    var delta = 0
-    while delta < 7 {
-        match calendarStepDay(now, -delta) {
-            Some(moment): {
-                if glib.FormatLocalTime(moment, "%Y-%m-%d") == day {
-                    if delta == 0 return i18n.Tr("Today")
-                    if delta == 1 return i18n.Tr("Yesterday")
-                    return glib.FormatLocalTime(when, "%A")
-                }
-            }
-            None: {}
-        }
-        delta += 1
-    }
-    if when.Year == now.Year {
-        return texts.Replace(glib.FormatLocalTime(when, "%A %e %B"), "  ", " ")
-    }
-    texts.Trim(glib.FormatLocalTime(when, "%e %B %Y"))
-}
-
-fn hubAccountColor(store HubStore, account String) String {
-    const colors [8]String = ["#2f8fdd", "#e2a52b", "#3fae6a", "#d9534f",
-        "#8e6bd8", "#1fa7a0", "#e0742f", "#c2499b"]
-    var index = 0
-    while index < store.Accounts.Len() {
-        if col.At(store.Accounts, index).Id == account {
-            const slot = usize.From(index % 8) else { return text.Copy(
-                colors[0]) }
-            return text.Copy(colors[slot])
-        }
-        index += 1
-    }
-    text.Copy(colors[0])
-}
-
-fn hubColorStrip(color String, css String) sit.Widget {
-    const ink = match sinty.ParseColor(color) {
-        Some(found): found
-        None: sinty.Rgba(0.0, 0.0, 0.0, 0.0)
-    }
-    const strip = sinty.NewWidgetDrawingArea(
-        fn(_ sit.Widget, canvas sinty.Canvas, width i32,
-            height i32) void capture(ink) {
-            canvas.SetColor(ink.Red, ink.Green, ink.Blue, ink.Alpha)
-            canvas.Rectangle(0.0, 0.0, f64.From(width), f64.From(height))
-            canvas.Fill()
+    fn change(self, apply fn(&hubViewState) void) void {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state hubViewState) void capture(apply) { apply(&state) })
         })
-    strip.AddCssClass(css)
-    strip.SetSizeRequest(4, -1)
-    strip.SetVexpand(true)
-    sit.WidgetFrom(strip.Pointer(), false)
-}
+    }
 
-fn hubMarkButton(item HubItem) sit.Button {
-    const image = sit.NewImage()
-    const kind = services.HubItemKindOf(item.Kind)
-    if item.Icon != "" || HubFromNotifications(item.Account) {
-        LoadNotificationIcon(image, item.Icon, item.Sender)
-    } else {
-        image.SetFromIconName(kind.IconName(item.Unread))
-        const app = if item.AppId == "" { kind.AppId() } else { text.Copy(
-            item.AppId) }
-        match gio.DesktopAppInfoNew(stripDesktopSuffix(app) + ".desktop") {
-            Some(info): {
-                match info.GetIcon() {
-                    Some(icon): image.SetFromGicon(icon)
+    fn flag(self, index i32) bool {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) bool capture(key, index) {
+            var found = false
+            discard table.Visit(key, fn(state hubViewState) void capture(index, &found) {
+                if index == 0 { found = state.unreadOnly }
+                if index == 1 { found = state.sidebarOpen }
+                if index == 2 { found = state.docked }
+                if index == 3 { found = state.peekActive }
+                if index == 4 { found = state.pulling }
+            })
+            found
+        })
+    }
+
+    fn number(self, index i32) f64 {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) f64 capture(key, index) {
+            var found = 0.0
+            discard table.Visit(key, fn(state hubViewState) void capture(index, &found) {
+                if index == 0 { found = state.peekOrigin }
+                if index == 1 { found = state.pullOrigin }
+            })
+            found
+        })
+    }
+
+    fn account(self) Option<String> {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) Option<String> capture(key) {
+            var found Option<String> = .None
+            discard table.Visit(key, fn(state hubViewState) void capture(&found) {
+                match state.account {
+                    Some(id): { found = .Some(text.Copy(id)) }
+                    None: {}
+                }
+            })
+            found
+        })
+    }
+
+    fn card(self) Option<HubCard> {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) Option<HubCard> capture(key) {
+            var found Option<HubCard> = .None
+            discard table.Visit(key, fn(state hubViewState) void capture(&found) { found = state.card })
+            found
+        })
+    }
+
+    fn detail(self) Option<sit.Box> {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) Option<sit.Box> capture(key) {
+            var found Option<sit.Box> = .None
+            discard table.Visit(key, fn(state hubViewState) void capture(&found) { found = state.detail })
+            found
+        })
+    }
+
+    fn detailEmpty(self) Option<sinty.StatusPage> {
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) Option<sinty.StatusPage> capture(key) {
+            var found Option<sinty.StatusPage> = .None
+            discard table.Visit(key, fn(state hubViewState) void capture(&found) { found = state.detailEmpty })
+            found
+        })
+    }
+
+    /// Signal close_requested.
+    fn OnCloseRequested(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        const key = self.key()
+        hubViews.Edit(fn(&table col.Map<hubViewState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state hubViewState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.closeRequested.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectCloseRequested(self, id i32) void {
+        self.change(fn(&state hubViewState) void capture(id) { state.closeRequested.Remove(id) })
+    }
+
+    fn emitCloseRequested(self) void {
+        const key = self.key()
+        var taken Option<sinty.HandlerBatch> = .None
+        hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state hubViewState) void capture(&taken) { taken = .Some(state.closeRequested.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state hubViewState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.closeRequested.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// HubView.close_swipe_from.
+    fn CloseSwipeFrom(self, fallback f64) f64 {
+        if !self.flag(2) || self.flag(1) return fallback
+        const bounds = self.listColumn.ComputeBounds(self.Root) else { return fallback }
+        const edge = bounds.X + bounds.Width
+        if edge < fallback return edge
+        fallback
+    }
+
+    fn sidebarTravel(self) f64 {
+        var travel = f64.From(self.Root.GetWidth() - hubViewPeekEdge())
+        if travel < 0.0 { travel = 0.0 }
+        if self.flag(2) && travel > f64.From(hubViewDockedAccounts()) return f64.From(hubViewDockedAccounts())
+        travel
+    }
+
+    /// HubView.set_sidebar.
+    fn SetSidebar(self, open bool) void {
+        self.change(fn(&state hubViewState) void capture(open) { state.sidebarOpen = open })
+        if open { self.rebuildAccounts() }
+        const target = if open { self.sidebarTravel() } else { 0.0 }
+        discard sinty.SpringTo(self.sheet, "translate-x", target, .Snappy, .None)
+    }
+
+    /// HubView.reset.
+    fn Reset(self) void {
+        self.dropCard()
+        sinty.CancelMotion(self.agenda.share(), "reveal")
+        self.agenda.SetReveal(0.0)
+        self.change(fn(&state hubViewState) void { state.sidebarOpen = false })
+        self.sheet.SetTranslateX(0.0)
+        self.scroller.GetVadjustment().SetValue(0.0)
+    }
+
+    fn setUnreadOnly(self, on bool) void {
+        self.change(fn(&state hubViewState) void capture(on) { state.unreadOnly = on })
+        self.filterNote.SetVisible(on)
+        self.refresh()
+    }
+
+    fn selectAccount(self, id Option<String>) void {
+        var name = gio.Gettext("Hub")
+        match id {
+            Some(found): {
+                match HubStoreDefault().Account(found) {
+                    Some(a): { name = text.Copy(a.Name) }
                     None: {}
                 }
             }
             None: {}
         }
+        const chosen = match id {
+            Some(found): Option<String>.Some(text.Copy(found))
+            None: Option<String>.None
+        }
+        var pending Option<Option<String>> = .Some($chosen)
+        self.change(fn(&state hubViewState) void capture(&pending) {
+            const taken = replace pending with .None
+            match taken {
+                Some(value): { state.account = value }
+                None: {}
+            }
+        })
+        self.title.SetLabel(name)
+        self.SetSidebar(false)
+        self.scroller.GetVadjustment().SetValue(0.0)
+        self.refresh()
     }
-    image.SetPixelSize(32)
-    const holder = sit.NewOverlay()
-    holder.SetChild(image)
-    const dot = sit.NewBox(.Horizontal, 0)
-    dot.AddCssClass("hub-unread-dot")
-    dot.SetHalign(.End)
-    dot.SetValign(.Start)
-    dot.SetSizeRequest(10, 10)
-    dot.SetVisible(item.Unread)
-    holder.AddOverlay(dot)
-    const mark = sit.NewButton()
-    mark.SetChild(holder)
-    mark.AddCssClass("flat")
-    mark.AddCssClass("hub-kind")
-    mark.SetValign(.Start)
-    const title = if item.Unread { i18n.Tr("Mark as Read") } else { i18n.Tr(
-        "Mark as Unread") }
-    mark.SetTooltipText(title)
-    mark
+
+    fn installGestures(self, sheet sit.Widget) void {
+        const zoom = sit.NewGestureZoom()
+        const forZoom = self.share()
+        discard zoom.OnEnd(fn(sequence sit.EventSequence) void capture($forZoom, zoom) {
+            discard sequence
+            const scale = zoom.GetScaleDelta()
+            if scale < 0.85 && !forZoom.flag(0) {
+                forZoom.setUnreadOnly(true)
+                return
+            }
+            if scale > 1.15 && forZoom.flag(0) { forZoom.setUnreadOnly(false) }
+        })
+        sheet.AddController(zoom)
+
+        const peek = sit.NewGestureDrag()
+        const forPeekBegin = self.share()
+        discard peek.OnDragBegin(fn(x f64, y f64) void capture($forPeekBegin, peek) {
+            discard y
+            const origin = forPeekBegin.sheet.TranslateX()
+            forPeekBegin.change(fn(&state hubViewState) void capture(origin) {
+                state.peekActive = false
+                state.peekOrigin = origin
+            })
+            const fromEdge = if forPeekBegin.flag(1) { x < f64.From(hubViewPeekEdge()) } else { x < 24.0 }
+            if !fromEdge { discard peek.SetState(.Denied) }
+        })
+        const forPeekUpdate = self.share()
+        discard peek.OnDragUpdate(fn(dx f64, dy f64) void capture($forPeekUpdate, peek) {
+            if !forPeekUpdate.flag(3) {
+                if hubAbs(dx) < 12.0 || hubAbs(dx) < hubAbs(dy) return
+                forPeekUpdate.change(fn(&state hubViewState) void { state.peekActive = true })
+                discard peek.SetState(.Claimed)
+                sinty.CancelMotion(forPeekUpdate.sheet, "translate-x")
+                forPeekUpdate.rebuildAccounts()
+            }
+            var value = forPeekUpdate.number(0) + dx
+            const travel = forPeekUpdate.sidebarTravel()
+            if value < 0.0 { value = 0.0 }
+            if value > travel { value = travel }
+            forPeekUpdate.sheet.SetTranslateX(value)
+        })
+        const forPeekEnd = self.share()
+        discard peek.OnDragEnd(fn(dx f64, dy f64) void capture($forPeekEnd) {
+            discard dx
+            discard dy
+            if !forPeekEnd.flag(3) return
+            forPeekEnd.change(fn(&state hubViewState) void { state.peekActive = false })
+            forPeekEnd.SetSidebar(forPeekEnd.sheet.TranslateX() > forPeekEnd.sidebarTravel() * 0.5)
+        })
+        sheet.AddController(peek)
+
+        const pull = sit.NewGestureDrag()
+        pull.SetPropagationPhase(.Capture)
+        const forPullBegin = self.share()
+        discard pull.OnDragBegin(fn(x f64, y f64) void capture($forPullBegin, pull) {
+            discard x
+            discard y
+            const origin = forPullBegin.agenda.Reveal()
+            forPullBegin.change(fn(&state hubViewState) void capture(origin) {
+                state.pulling = false
+                state.pullOrigin = origin
+            })
+            if forPullBegin.flag(1) || (origin <= 0.0 && forPullBegin.scroller.GetVadjustment().GetValue() > 0.5) {
+                discard pull.SetState(.Denied)
+            }
+        })
+        const forPullUpdate = self.share()
+        discard pull.OnDragUpdate(fn(dx f64, dy f64) void capture($forPullUpdate, pull) {
+            const origin = forPullUpdate.number(1)
+            if !forPullUpdate.flag(4) {
+                if hubAbs(dy) < 12.0 || hubAbs(dy) < hubAbs(dx) return
+                if origin <= 0.0 && (dy < 0.0 || forPullUpdate.scroller.GetVadjustment().GetValue() > 0.5) {
+                    discard pull.SetState(.Denied)
+                    return
+                }
+                forPullUpdate.change(fn(&state hubViewState) void { state.pulling = true })
+                discard pull.SetState(.Claimed)
+                sinty.CancelMotion(forPullUpdate.agenda.share(), "reveal")
+            }
+            const full = f64.From(forPullUpdate.agenda.OpenHeight())
+            var target = origin + dy
+            if target > full { target = full + (target - full) * 0.3 }
+            if target < 0.0 { target = 0.0 }
+            forPullUpdate.agenda.SetReveal(target)
+        })
+        const forPullEnd = self.share()
+        discard pull.OnDragEnd(fn(dx f64, dy f64) void capture($forPullEnd) {
+            discard dx
+            discard dy
+            if !forPullEnd.flag(4) return
+            forPullEnd.change(fn(&state hubViewState) void { state.pulling = false })
+            const full = f64.From(forPullEnd.agenda.OpenHeight())
+            const reveal = forPullEnd.agenda.Reveal()
+            const open = if forPullEnd.number(1) <= 0.0 { reveal > full * 0.3 } else { reveal > full * 0.7 }
+            forPullEnd.setAgenda(open)
+        })
+        sheet.AddController(pull)
+
+        const closeTap = sit.NewGestureClick()
+        closeTap.SetPropagationPhase(.Capture)
+        const forTap = self.share()
+        discard closeTap.OnPressed(fn(n i32, x f64, y f64) void capture($forTap, closeTap) {
+            discard n
+            discard x
+            discard y
+            if !forTap.flag(1) return
+            discard closeTap.SetState(.Claimed)
+            forTap.SetSidebar(false)
+        })
+        sheet.AddController(closeTap)
+
+        const keys = sit.NewEventControllerKey()
+        const forKeys = self.share()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture($forKeys) {
+            discard code
+            if (state & (sit.ModifierTypeControlMask() | sit.ModifierTypeAltMask())) != 0 return false
+            if keyval == sit.Keyt() {
+                forKeys.scroller.GetVadjustment().SetValue(0.0)
+                return true
+            }
+            if keyval == sit.Keyb() {
+                const adjustment = forKeys.scroller.GetVadjustment()
+                adjustment.SetValue(adjustment.GetUpper())
+                return true
+            }
+            if keyval == sit.Keyu() {
+                forKeys.nextUnread()
+                return true
+            }
+            if keyval == sit.KeyEscape() return forKeys.CloseCard()
+            false
+        })
+        self.Root.AddController(keys)
+    }
+
+    fn setAgenda(self, open bool) void {
+        const target = if open { f64.From(self.agenda.OpenHeight()) } else { 0.0 }
+        discard sinty.SpringTo(self.agenda.share(), "reveal", target, .Snappy, .None)
+    }
+
+    fn openEvent(self, evt sinty.CalendarEvent) void {
+        const start = match evt.OccurrenceStart {
+            Some(found): found.Clone()
+            None: evt.StartTime.Clone()
+        }
+        const arg = evt.CalendarId + "\t" + evt.Id + "\t" + format.I64(start.ToUnix())
+        HubPeekDefault().Expect("dev.sinty.calendar")
+        sinty.ActivateAppAction("dev.sinty.calendar", "open-event", .Some(sinty.VariantText(arg)), true)
+    }
+
+    fn nextUnread(self) void {
+        var found Option<services.HubItem> = .None
+        self.visibleItems().Each(fn(index i32, item services.HubItem) void capture(&found) {
+            discard index
+            if found.IsSome() return
+            if item.Unread { found = .Some(item.Clone()) }
+        })
+        match found {
+            Some(item): self.ShowCard(item)
+            None: {}
+        }
+    }
+
+    fn visibleItems(self) col.Vec<services.HubItem> {
+        var list = col.NewVec<services.HubItem>()
+        const unreadOnly = self.flag(0)
+        const account = self.account()
+        const all = account.IsNone()
+        HubStoreDefault().Items(account).Each(fn(index i32, item services.HubItem) void capture(unreadOnly, all, &list) {
+            discard index
+            if unreadOnly && !item.Unread return
+            if all && HubConfigDefault().IsHidden(item.Account) return
+            list.Push(item.Clone())
+        })
+        list
+    }
+
+    fn queueRefresh(self) void {
+        const key = self.key()
+        var pending = false
+        hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(key, &pending) {
+            discard table.Visit(key, fn(state hubViewState) void capture(&pending) { pending = state.refreshSource != 0 })
+        })
+        if pending return
+        const hv = self.share()
+        const source = sit.AddIdle(sit.PriorityDefault(), fn() bool capture($hv) {
+            hv.change(fn(&state hubViewState) void { state.refreshSource = 0 })
+            hv.refresh()
+            if hv.flag(1) { hv.rebuildAccounts() }
+            false
+        })
+        self.change(fn(&state hubViewState) void capture(source) { state.refreshSource = source })
+    }
+
+    fn refresh(self) void {
+        var c = self.groups.GetFirstChild()
+        while true {
+            const current = match c {
+                Some(found): found
+                None: { break }
+            }
+            c = current.GetNextSibling()
+            self.groups.Remove(current)
+        }
+        const unread = HubStoreDefault().Unread(self.account())
+        self.count.SetLabel(if unread > 0 { format.I64(i64.From(unread)) } else { "" })
+        self.count.SetVisible(unread > 0)
+        const items = self.visibleItems()
+        const unreadOnly = self.flag(0)
+        if items.Len() == 0 {
+            const key = self.key()
+            var existing Option<sinty.StatusPage> = .None
+            hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(key, &existing) {
+                discard table.Visit(key, fn(state hubViewState) void capture(&existing) { existing = state.empty })
+            })
+            const page = match existing {
+                Some(found): found
+                None: {
+                    const made = sinty.NewStatusPage("mail-inbox-symbolic", "", "")
+                    made.Root.SetVexpand(true)
+                    self.change(fn(&state hubViewState) void capture(made) { state.empty = .Some(made) })
+                    made
+                }
+            }
+            page.SetTitle(if unreadOnly { gio.Gettext("No Unread Items") } else { gio.Gettext("Nothing Here") })
+            page.SetDescription(if unreadOnly { gio.Gettext("Pinch out to show everything again.") } else { "" })
+            self.groups.Append(page.Root)
+            return
+        }
+        var group Option<sinty.PreferencesGroup> = .None
+        var day = ""
+        const hv = self.share()
+        items.Each(fn(index i32, item services.HubItem) void capture(hv, &group, &day) {
+            discard index
+            const when = gio.NewDateTimeFromUnixLocal(item.Timestamp) else { return }
+            const key = when.Format("%Y-%m-%d") else { "" }
+            if group.IsNone() || key != day {
+                day = text.Copy(key)
+                const made = sinty.NewPreferencesGroup(hubDayTitle(when))
+                made.Root.AddCssClass("hub-day")
+                hv.groups.Append(made.Root)
+                group = .Some(made)
+            }
+            match group {
+                Some(current): current.AddRow(hv.buildRow(item).Row)
+                None: {}
+            }
+        })
+    }
+
+    fn accountColor(self, id String) String {
+        var color = hubViewAccountColor(0)
+        var found = false
+        HubStoreDefault().Accounts().Each(fn(index i32, a services.HubAccount) void capture(id, &color, &found) {
+            if found return
+            if a.Id == id {
+                color = hubViewAccountColor(index)
+                found = true
+            }
+        })
+        color
+    }
+
+    fn colorStrip(self, id String, css String) sit.Widget {
+        const strip = sit.NewDrawingArea()
+        strip.AddCssClass(css)
+        strip.SetSizeRequest(4, -1)
+        strip.SetVexpand(true)
+        const spec = if css == "hub-priority-strip" { "#d9363e" } else { self.accountColor(id) }
+        const parsed = sit.ParseRgba(spec)
+        const rgba = parsed else { sit.Rgba { Red = 0.0 Green = 0.0 Blue = 0.0 Alpha = 0.0 } }
+        strip.SetDrawFunc(fn(area sit.DrawingArea, cr sit.Canvas, w i32, h i32) void capture(rgba) {
+            discard area
+            cr.SetSourceRgba(f64.From(rgba.Red), f64.From(rgba.Green), f64.From(rgba.Blue), f64.From(rgba.Alpha))
+            cr.Rectangle(0.0, 0.0, f64.From(w), f64.From(h))
+            cr.Fill()
+        })
+        strip.AsWidget()
+    }
+
+    fn rowIcon(self, item services.HubItem) sit.Widget {
+        const image = sit.NewImage()
+        image.SetPixelSize(hubViewRowIcon())
+        const store = HubStoreDefault()
+        const acc = store.Account(item.Account)
+        var gicon Option<gio.Icon> = .None
+        if text.StartsWith(item.Icon, "/") {
+            gicon = .Some(.File(text.Copy(item.Icon)))
+        } else {
+            if item.Icon != "" && !HubStoreFromNotifications(item.Account) && hubThemeHasIcon(item.Icon) {
+                gicon = .Some(.Themed(gio.NewThemedIcon(item.Icon)))
+            }
+        }
+        if gicon.IsNone() { gicon = hubAppIcon(item.AppId) }
+        if gicon.IsNone() {
+            match acc {
+                Some(a): { gicon = hubAppIcon(a.AppId) }
+                None: {}
+            }
+        }
+        if gicon.IsNone() { gicon = hubAppIcon(item.Kind.AppId()) }
+        const picked = replace gicon with .None
+        match picked {
+            Some(icon): image.SetFromGicon($icon)
+            None: {
+                if HubStoreFromNotifications(item.Account) {
+                    LoadNotificationIcon(image, item.Icon, item.Sender)
+                    image.SetPixelSize(hubViewRowIcon())
+                } else {
+                    image.SetFromIconName(item.Kind.IconName(item.Unread))
+                }
+            }
+        }
+        const holder = sit.NewOverlay()
+        holder.SetChild(image)
+        const dot = sit.NewBox(.Horizontal, 0)
+        dot.AddCssClass("hub-unread-dot")
+        dot.SetHalign(.End)
+        dot.SetValign(.Start)
+        dot.SetSizeRequest(10, 10)
+        dot.SetVisible(item.Unread)
+        holder.AddOverlay(dot)
+        holder.AsWidget()
+    }
+
+    fn buildRow(self, item services.HubItem) sinty.PreferencesRow {
+        const row = sinty.NewPreferencesRow()
+        row.Row.AddCssClass("hub-row")
+        if item.Unread { row.Row.AddCssClass("unread") }
+        const content = sit.NewBox(.Horizontal, 0)
+        content.Append(self.colorStrip(item.Account, "hub-account-strip"))
+        const mark = sit.NewButton()
+        mark.SetChild(self.rowIcon(item))
+        mark.AddCssClass("flat")
+        mark.AddCssClass("hub-kind")
+        mark.SetValign(.Start)
+        mark.SetTooltipText(if item.Unread { gio.Gettext("Mark as Read") } else { gio.Gettext("Mark as Unread") })
+        const forMark = item.Clone()
+        discard mark.OnClicked(fn() void capture($forMark) {
+            var target = forMark.Clone()
+            HubStoreDefault().SetUnread(&target, !forMark.Unread)
+        })
+        content.Append(mark)
+        const body = sit.NewBox(.Vertical, 2)
+        body.SetHexpand(true)
+        body.SetMarginTop(8)
+        body.SetMarginBottom(8)
+        body.SetMarginEnd(8)
+        const top = sit.NewBox(.Horizontal, 8)
+        const senderText = if item.Count > 1 { item.Sender + " (" + format.I64(i64.From(item.Count)) + ")" } else { text.Copy(item.Sender) }
+        const sender = sit.NewLabel(senderText)
+        sender.AddCssClass("hub-sender")
+        sender.SetXalign(0.0)
+        sender.SetHexpand(true)
+        sender.SetEllipsize(.End)
+        top.Append(sender)
+        if item.Flagged {
+            const flag = sit.NewImageFromIconName("emoji-flags-symbolic")
+            flag.AddCssClass("hub-flag")
+            top.Append(flag)
+        }
+        if item.Attachment { top.Append(sit.NewImageFromIconName("mail-attachment-symbolic")) }
+        const stamp = gio.NewDateTimeFromUnixLocal(item.Timestamp)
+        var clock = ""
+        match stamp {
+            Some(when): {
+                const formatted = when.Format("%H:%M") else { "" }
+                clock = formatted
+            }
+            None: {}
+        }
+        const time = sit.NewLabel(clock)
+        time.AddCssClass("dim-label")
+        time.AddCssClass("numeric")
+        top.Append(time)
+        body.Append(top)
+        if item.Subject != "" {
+            const subject = sit.NewLabel(item.Subject)
+            subject.AddCssClass("hub-subject")
+            subject.SetXalign(0.0)
+            subject.SetEllipsize(.End)
+            body.Append(subject)
+        }
+        if item.Preview != "" {
+            const preview = sit.NewLabel(texts.Replace(item.Preview, "\n", " "))
+            preview.AddCssClass("dim-label")
+            preview.SetXalign(0.0)
+            preview.SetEllipsize(.End)
+            body.Append(preview)
+        }
+        content.Append(body)
+        if HubConfigDefault().IsPriority(item) { content.Append(self.colorStrip(item.Account, "hub-priority-strip")) }
+        row.Row.SetChild(content)
+        const config = HubConfigDefault()
+        match self.swipeAction(item, config.SwipeStart()) {
+            Some(start): row.AddSwipeAction(.Leading, start)
+            None: {}
+        }
+        match self.swipeAction(item, config.SwipeEnd()) {
+            Some(end): row.AddSwipeAction(.Trailing, end)
+            None: {}
+        }
+        const open = sit.NewGestureClick()
+        const forOpen = self.share()
+        const opened = item.Clone()
+        const rowWidget = row.Row
+        discard open.OnReleased(fn(n i32, x f64, y f64) void capture($forOpen, $opened, rowWidget) {
+            if n != 1 || forOpen.flag(1) return
+            var hit = rowWidget.Pick(x, y, sit.PickFlagsDefault())
+            while true {
+                const current = match hit {
+                    Some(found): found
+                    None: { break }
+                }
+                if current.Id().Slot == rowWidget.Id().Slot && current.Id().Generation == rowWidget.Id().Generation break
+                if current.IsA(sit.ButtonType()) return
+                hit = current.GetParent()
+            }
+            forOpen.ShowCard(opened)
+        })
+        row.Row.AddController(open)
+        row
+    }
+
+    fn swipeAction(self, item services.HubItem, kind String) Option<sinty.SwipeAction> {
+        if kind == "read" {
+            const label = if item.Unread { gio.Gettext("Read") } else { gio.Gettext("Unread") }
+            const icon = if item.Unread { "mail-read-symbolic" } else { "mail-unread-symbolic" }
+            const read = sinty.NewSwipeAction(label, icon, .Accent)
+            const target = item.Clone()
+            read.OnActivated(fn() void capture($target) {
+                var changed = target.Clone()
+                HubStoreDefault().SetUnread(&changed, !target.Unread)
+            })
+            return .Some(read)
+        }
+        if kind == "flag" {
+            if HubStoreFromNotifications(item.Account) return .None
+            const label = if item.Flagged { gio.Gettext("Unflag") } else { gio.Gettext("Flag") }
+            const flag = sinty.NewSwipeAction(label, "emoji-flags-symbolic", .Warning)
+            const target = item.Clone()
+            flag.OnActivated(fn() void capture($target) {
+                var changed = target.Clone()
+                HubStoreDefault().SetFlagged(&changed, !target.Flagged)
+            })
+            return .Some(flag)
+        }
+        if kind == "delete" {
+            const remove = sinty.NewSwipeAction(gio.Gettext("Delete"), "user-trash-symbolic", .Destructive)
+            const hv = self.share()
+            const target = item.Clone()
+            remove.OnActivated(fn() void capture($hv, $target) { hv.deleteItem(target) })
+            return .Some(remove)
+        }
+        .None
+    }
+
+    /// HubView.show_card.
+    fn ShowCard(self, item services.HubItem) void {
+        if self.card().IsSome() { self.dropCard() }
+        var seen = item.Clone()
+        HubStoreDefault().MarkSeen(&seen)
+        const icon = self.rowIcon(item)
+        const docked = self.flag(2)
+        const card = NewHubCard(item, icon, docked)
+        self.change(fn(&state hubViewState) void capture(card) { state.card = .Some(card) })
+        const hv = self.share()
+        const cardKey = sinty.WidgetKey(card.Root)
+        discard card.OnClosed(fn() void capture($hv, $cardKey) {
+            match hv.card() {
+                Some(current): {
+                    if sinty.WidgetKey(current.Root) == cardKey { hv.dropCard() }
+                }
+                None: {}
+            }
+        })
+        if docked {
+            match self.detailEmpty() {
+                Some(page): page.Root.SetVisible(false)
+                None: {}
+            }
+            card.Frame.Widget.SetVexpand(true)
+            match self.detail() {
+                Some(detail): detail.Append(card.Frame.Widget)
+                None: {}
+            }
+            card.Frame.Widget.SetOpacity(0.0)
+            discard sinty.SpringTo(sinty.WidgetProperties(card.Frame.Widget), "opacity", 1.0, .Snappy, .None)
+        } else {
+            self.sheetLayers.AddOverlay(card.Frame.Widget)
+            var width = f64.From(self.sheetLayers.GetWidth())
+            if width < 1.0 { width = 1.0 }
+            card.PresentFrom(width)
+        }
+        discard card.Frame.Widget.GrabFocus()
+    }
+
+    /// HubView.close_card.
+    fn CloseCard(self) bool {
+        const card = self.card() else { return false }
+        card.Dismiss(0.0)
+        true
+    }
+
+    fn dropCard(self) void {
+        const card = self.card() else { return }
+        if self.flag(2) {
+            match self.detail() {
+                Some(detail): detail.Remove(card.Frame.Widget)
+                None: {}
+            }
+            match self.detailEmpty() {
+                Some(page): page.Root.SetVisible(true)
+                None: {}
+            }
+        } else {
+            self.sheetLayers.RemoveOverlay(card.Frame.Widget)
+        }
+        self.change(fn(&state hubViewState) void { state.card = .None })
+    }
+
+    fn deleteItem(self, item services.HubItem) void {
+        HubStoreDefault().Remove(item)
+        if HubStoreFromNotifications(item.Account) return
+        var code u64 = 0
+        const kept = item.Clone()
+        var pending Option<services.HubItem> = .Some($kept)
+        self.change(fn(&state hubViewState) void capture(&code, &pending) {
+            state.nextUndo += 1
+            code = state.nextUndo
+            const taken = replace pending with .None
+            match taken {
+                Some(value): state.undo.Set(format.U64(code), $value)
+                None: {}
+            }
+        })
+        self.toasts.AddToast(sinty.NewActionToast(gio.Gettext("Deleted"), gio.Gettext("Undo"), code))
+    }
+
+    fn undo(self, code u64) void {
+        const name = format.U64(code)
+        var restored Option<services.HubItem> = .None
+        self.change(fn(&state hubViewState) void capture(name, &restored) { restored = state.undo.Remove(name) })
+        match restored {
+            Some(item): HubStoreDefault().Restore(item)
+            None: {}
+        }
+    }
+
+    fn showMore(self, anchor sit.Widget) void {
+        const menu = sinty.NewContextMenu(anchor)
+        const forRead = self.share()
+        menu.AddItem(gio.Gettext("Mark All as Read"), "mail-read-symbolic", fn() void capture($forRead) {
+            const store = HubStoreDefault()
+            store.Items(forRead.account()).Each(fn(index i32, item services.HubItem) void capture(store) {
+                discard index
+                var target = item.Clone()
+                store.SetUnread(&target, false)
+            })
+        })
+        const forSettings = self.share()
+        menu.AddItem(gio.Gettext("Hub Settings"), "emblem-system-symbolic", fn() void capture($forSettings) {
+            forSettings.emitCloseRequested()
+            match SingularityAppDefault() {
+                Some(app): app.OpenSettingsPage("hub")
+                None: {}
+            }
+        })
+        menu.Popup()
+    }
+
+    fn rebuildAccounts(self) void {
+        var c = self.accounts.GetFirstChild()
+        while true {
+            const current = match c {
+                Some(found): found
+                None: { break }
+            }
+            c = current.GetNextSibling()
+            self.accounts.Remove(current)
+        }
+        const store = HubStoreDefault()
+        self.accounts.Append(self.accountRow("mail-inbox-symbolic", gio.Gettext("Hub"), "", store.Unread(.None), .None))
+        const hv = self.share()
+        store.Accounts().Each(fn(index i32, a services.HubAccount) void capture(hv, store) {
+            discard index
+            if HubStoreFromNotifications(a.Id) && !HubConfigDefault().ShowNotifications() return
+            hv.accounts.Append(hv.accountRow(a.IconName, a.Name, a.Detail, store.Unread(.Some(text.Copy(a.Id))), .Some(text.Copy(a.Id))))
+        })
+    }
+
+    fn accountRow(self, icon String, name String, detail String, unread i32, id Option<String>) sit.Widget {
+        const row = sinty.NewSidebarRow(icon, name)
+        row.Button.AddCssClass("hub-account")
+        const current = self.account()
+        const active = match id {
+            Some(wanted): {
+                match current {
+                    Some(have): wanted == have
+                    None: false
+                }
+            }
+            None: current.IsNone()
+        }
+        row.SetActive(active)
+        row.SetDetail(detail)
+        row.SetBadge(if unread > 0 { format.I64(i64.From(unread)) } else { "" })
+        const hv = self.share()
+        const chosen = match id {
+            Some(found): Option<String>.Some(text.Copy(found))
+            None: Option<String>.None
+        }
+        discard row.Button.OnClicked(fn() void capture($hv, $chosen) {
+            const pick = match chosen {
+                Some(found): Option<String>.Some(text.Copy(found))
+                None: Option<String>.None
+            }
+            hv.selectAccount(pick)
+        })
+        row.Button.AsWidget()
+    }
 }
 
-fn buildHubItemRow(
-    item HubItem,
-    color String,
-    onOpenItem fn(HubItem, sit.Button) void
-) sit.ListBoxRow {
-    const content = sit.NewBox(.Horizontal, 0)
-    content.Append(hubColorStrip(color, "hub-account-strip"))
-    const mark = hubMarkButton(item)
-    content.Append(mark)
-    const colBox = sit.NewBox(.Vertical, 2)
-    colBox.SetHexpand(true)
-    const top = sit.NewBox(.Horizontal, 8)
-    var name = text.Copy(item.Sender)
-    if item.Count > 1 { name += " (" + format.I32(item.Count) + ")" }
-    const sender = sit.NewLabel(name)
-    sender.AddCssClass("hub-sender")
-    sender.SetHexpand(true)
-    sender.SetXalign(0.0)
-    sender.SetEllipsize(pango.EllipsizeMode.End)
-    top.Append(sender)
-    if item.Flagged {
-        const flag = sit.NewImageFromIconName("emoji-flags-symbolic")
-        flag.AddCssClass("hub-flag")
-        top.Append(flag)
-    }
-    if item.Attachment {
-        top.Append(sit.NewImageFromIconName("mail-attachment-symbolic"))
-    }
-    const clock = sit.NewLabel(glib.FormatLocalTime(glib.LocalTimeAt(
-        item.Timestamp), "%H:%M"))
-    clock.AddCssClass("dim-label")
-    clock.AddCssClass("caption")
-    top.Append(clock)
-    colBox.Append(top)
-    if item.Subject != "" {
-        const subject = sit.NewLabel(item.Subject)
-        subject.AddCssClass("hub-subject")
-        subject.SetXalign(0.0)
-        subject.SetEllipsize(pango.EllipsizeMode.End)
-        colBox.Append(subject)
-    }
-    if item.Preview != "" {
-        const prev = sit.NewLabel(texts.Replace(item.Preview, "\n", " "))
-        prev.AddCssClass("dim-label")
-        prev.SetXalign(0.0)
-        prev.SetEllipsize(pango.EllipsizeMode.End)
-        colBox.Append(prev)
-    }
-    const btn = sit.NewButton()
-    btn.AddCssClass("flat")
-    btn.SetHexpand(true)
-    btn.SetChild(colBox)
-    content.Append(btn)
-    if item.Priority {
-        content.Append(hubColorStrip("#d9363e", "hub-priority-strip"))
-    }
-    const row = sit.NewListBoxRow()
-    row.AddCssClass("hub-row")
-    if item.Unread { row.AddCssClass("unread") }
-    row.SetChild(content)
-    sinty.SetObjectPointer(btn.Pointer(), "hub-mark", mark.Pointer())
-    sinty.SetObjectPointer(btn.Pointer(), "hub-row", row.Pointer())
-    onOpenItem(item, sit.ButtonFrom(btn.Pointer(), false))
-    row
+fn hubAbs(value f64) f64 {
+    if value < 0.0 return -value
+    value
 }
 
-fn buildHubAccountRow(
-    iconName String,
-    name String,
-    unread i32,
-    active bool
-) sit.Button {
-    const row = sit.NewBox(.Horizontal, 10)
-    row.AddCssClass("hub-account")
-    if active {
-        row.AddCssClass("active")
-    }
-    const icon = sit.NewImageFromIconName(iconName)
-    icon.SetPixelSize(20)
-    row.Append(icon)
-    const label = sit.NewLabel(name)
-    label.SetHexpand(true)
-    label.SetXalign(0.0)
-    row.Append(label)
-    if unread > 0 {
-        const badge = sit.NewLabel(format.I32(unread))
-        badge.AddCssClass("hub-count")
-        row.Append(badge)
-    }
-    const btn = sit.NewButton()
-    btn.AddCssClass("flat")
-    btn.SetChild(row)
-    btn
+fn hubThemeHasIcon(name String) bool {
+    const display = sit.DisplayGetDefault() else { return false }
+    sit.IconThemeGetForDisplay(display).HasIcon(name)
 }
 
-// Constructs a HubView widget for phone or tablet docked layouts.
-fn NewHubView(
-    docked bool,
-    $onToggleSidebar fn() void,
-    $onToggleUnread fn() void
-) HubView {
+/// HubView.app_icon.
+fn hubAppIcon(appId String) Option<gio.Icon> {
+    if appId == "" return .None
+    const desktop = if text.EndsWith(appId, ".desktop") { text.Copy(appId) } else { appId + ".desktop" }
+    const display = sit.DisplayGetDefault() else { return .None }
+    const theme = sit.IconThemeGetForDisplay(display)
+    match gio.NewDesktopAppInfo(desktop) {
+        Some(info): {
+            match info.GetIcon() {
+                Some(icon): {
+                    var held = icon
+                    const themed = match held {
+                        Themed(found): { discard found
+                            true }
+                        File(path): { discard path
+                            false }
+                        Bytes(data): { discard data
+                            false }
+                    }
+                    if !themed || theme.HasGicon(&held) return .Some(held)
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const name = if text.EndsWith(appId, ".desktop") { texts.Slice(appId, 0, text.ByteLen(appId) - 8) } else { text.Copy(appId) }
+    if theme.HasIcon(name) return .Some(.Themed(gio.NewThemedIcon(name)))
+    .None
+}
+
+/// HubView.day_title.
+fn hubDayTitle(when gio.DateTime) String {
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    const today = gio.NewDateTimeLocal(now.GetYear(), now.GetMonth(), now.GetDayOfMonth(), 0, 0, 0.0) else { return "" }
+    const that = gio.NewDateTimeLocal(when.GetYear(), when.GetMonth(), when.GetDayOfMonth(), 0, 0, 0.0) else { return "" }
+    const days = today.Difference(that) / 86400000000
+    if days == 0 return gio.Gettext("Today")
+    if days == 1 return gio.Gettext("Yesterday")
+    if days < 7 {
+        const weekday = when.Format("%A") else { "" }
+        return hubCapitalize(weekday)
+    }
+    if when.GetYear() == now.GetYear() {
+        const shown = when.Format("%A %e %B") else { "" }
+        return hubCapitalize(texts.Replace(shown, "  ", " "))
+    }
+    const shown = when.Format("%e %B %Y") else { "" }
+    hubCapitalize(gio.StrStrip(shown))
+}
+
+/// HubView.capitalize.
+fn hubCapitalize(s String) String {
+    if s == "" return s
+    const first = gio.Utf8GetChar(s, 0)
+    const rest = gio.Utf8OffsetToPointer(s, 1)
+    const from = u64.From(rest) else { 0 }
+    gio.UnicharToUtf8(gio.UnicharTotitle(first)) + texts.Slice(s, from, text.ByteLen(s))
+}
+
+/// new HubView().
+fn NewHubView() HubView {
     const root = sit.NewBox(.Vertical, 0)
     root.AddCssClass("hub-view")
-
+    const store = HubStoreDefault()
     const header = sit.NewBox(.Horizontal, 8)
     header.AddCssClass("hub-header")
-
-    const sideBtn = sit.NewButtonFromIconName("sidebar-show-symbolic")
-    sideBtn.AddCssClass("flat")
-    sideBtn.SetTooltipText(i18n.Tr("Accounts"))
-    discard sideBtn.ConnectClicked(fn() void capture($onToggleSidebar) {
-        onToggleSidebar()
-    })
-    header.Append(sideBtn)
-
-    const title = sit.NewLabel(i18n.Tr("Hub"))
+    const sidebarButton = sit.NewButtonFromIconName("sidebar-show-symbolic")
+    sidebarButton.AddCssClass("flat")
+    sidebarButton.SetTooltipText(gio.Gettext("Accounts"))
+    header.Append(sidebarButton)
+    const title = sit.NewLabel(gio.Gettext("Hub"))
     title.AddCssClass("title-3")
     title.SetXalign(0.0)
-    title.SetEllipsize(pango.EllipsizeMode.End)
+    title.SetEllipsize(.End)
     header.Append(title)
-
     const count = sit.NewLabel("")
     count.AddCssClass("hub-count")
     count.SetValign(.Center)
     header.Append(count)
-
     const spacer = sit.NewBox(.Horizontal, 0)
     spacer.SetHexpand(true)
     header.Append(spacer)
-
-    const filterBtn = sit.NewButtonFromIconName("mail-unread-symbolic")
-    filterBtn.AddCssClass("flat")
-    filterBtn.SetTooltipText(i18n.Tr("Unread Only"))
-    discard filterBtn.ConnectClicked(fn() void capture($onToggleUnread) {
-        onToggleUnread()
-    })
-    header.Append(filterBtn)
+    const filter = sit.NewButtonFromIconName("mail-unread-symbolic")
+    filter.AddCssClass("flat")
+    filter.SetTooltipText(gio.Gettext("Unread Only"))
+    header.Append(filter)
     const more = sit.NewButtonFromIconName("view-more-symbolic")
     more.AddCssClass("flat")
-    more.SetTooltipText(i18n.Tr("More"))
+    more.SetTooltipText(gio.Gettext("More"))
     header.Append(more)
-    sinty.SetObjectPointer(root.Pointer(), "more", more.Pointer())
-
-    const filterNote = sit.NewLabel(i18n.Tr("Unread"))
+    const filterNote = sit.NewLabel(gio.Gettext("Unread"))
     filterNote.AddCssClass("hub-filter-note")
     filterNote.SetVisible(false)
-
     const groups = sit.NewBox(.Vertical, 12)
     groups.AddCssClass("hub-list")
     groups.SetMarginStart(12)
     groups.SetMarginEnd(12)
     groups.SetMarginBottom(24)
-
     const scroller = sit.NewScrolledWindow()
     scroller.SetPolicy(.Never, .Automatic)
     scroller.SetVexpand(true)
     scroller.SetChild(groups)
-
+    const listColumn = sit.NewBox(.Vertical, 0)
+    listColumn.AddCssClass("hub-sheet")
+    listColumn.Append(header)
+    listColumn.Append(filterNote)
     const agenda = NewHubAgenda()
-    const listCol = sit.NewBox(.Vertical, 0)
-    listCol.AddCssClass("hub-sheet")
-    listCol.Append(header)
-    listCol.Append(filterNote)
-    const clip = sit.NewScrolledWindow()
-    clip.SetPolicy(.Never, .External)
-    clip.SetKineticScrolling(false)
-    clip.SetPropagateNaturalHeight(false)
-    clip.SetChild(agenda.Root)
-    listCol.Append(clip)
-    sinty.SetObjectPointer(agenda.Root.Pointer(), "clip", clip.Pointer())
-    listCol.Append(scroller)
-
-    const detailBox = sit.NewBox(.Vertical, 0)
-    detailBox.AddCssClass("hub-detail")
-    detailBox.SetHexpand(true)
-    const split = sit.NewBox(.Horizontal, 0)
-    split.AddCssClass("hub-sheet")
-    listCol.RemoveCssClass("hub-sheet")
-    listCol.SetHexpand(!docked)
-    split.Append(listCol)
+    listColumn.Append(agenda.Widget)
+    listColumn.Append(scroller)
+    const sheetLayers = sit.NewOverlay()
+    const docked = sinty.FormFactorDefault().Kind() == .Tablet
+    var detail Option<sit.Box> = .None
+    var detailEmpty Option<sinty.StatusPage> = .None
     if docked {
-        const empty = sinty.NewStatusPage("mail-inbox-symbolic",
-            i18n.Tr("Nothing Selected"), "")
+        const box = sit.NewBox(.Vertical, 0)
+        box.AddCssClass("hub-detail")
+        box.SetHexpand(true)
+        const empty = sinty.NewStatusPage("mail-inbox-symbolic", gio.Gettext("Nothing Selected"), "")
         empty.Root.SetVexpand(true)
-        detailBox.Append(empty.Root)
-        split.Append(detailBox)
+        box.Append(empty.Root)
+        const split = sinty.NewSplitView(listColumn, box)
+        split.SetListFraction(0.45)
+        split.SetDetailMinWidth(0)
+        listColumn.RemoveCssClass("hub-sheet")
+        split.Widget.AddCssClass("hub-sheet")
+        sheetLayers.SetChild(split.Widget)
+        detail = .Some(box)
+        detailEmpty = .Some(empty)
+    } else {
+        sheetLayers.SetChild(listColumn)
     }
-    const sheet = sinty.NewMotionBin(split)
-    sinty.SetObjectPointer(sheet.Widget.Pointer(), "list-column",
-        listCol.Pointer())
-
+    const sheet = sinty.NewMotionBin(sheetLayers)
+    sheet.SetTransformInput(true)
     const accounts = sit.NewBox(.Vertical, 2)
     accounts.AddCssClass("hub-accounts")
-    const layers = sit.NewOverlay()
-    const drawer = sit.NewScrolledWindow()
-    drawer.SetPolicy(.Never, .Automatic)
-    drawer.SetChild(accounts)
+    const accountsScroller = sit.NewScrolledWindow()
+    accountsScroller.SetPolicy(.Never, .Automatic)
+    accountsScroller.SetChild(accounts)
+    accountsScroller.SetMarginEnd(hubViewPeekEdge())
     if docked {
-        drawer.SetHalign(.Start)
-        drawer.SetSizeRequest(hubDockedAccountsWidth(), -1)
-    } else {
-        drawer.SetMarginEnd(hubPeekEdgeWidth())
+        accountsScroller.SetMarginEnd(0)
+        accountsScroller.SetHalign(.Start)
+        accountsScroller.SetSizeRequest(hubViewDockedAccounts(), -1)
     }
-    layers.SetChild(drawer)
+    const layers = sit.NewOverlay()
+    layers.SetChild(accountsScroller)
     layers.AddOverlay(sheet.Widget)
-    layers.SetVexpand(true)
-    root.Append(layers)
-
-    HubView {
-        Root = root
-        AccountFilter = ""
-        UnreadOnly = false
-        SidebarOpen = false
-        Docked = docked
-        TitleLabel = title
-        CountLabel = count
-        FilterNote = filterNote
-        GroupsBox = groups
-        Scroller = scroller
-        AccountsBox = accounts
-        Sheet = sheet
-        Agenda = agenda
-        DetailBox = detailBox
-        Store = hubEmptyStore()
+    const key = sinty.WidgetKey(root)
+    const undoKey = text.Copy(key)
+    const toasts = sinty.NewToastOverlayActing(fn(code u64) void capture($undoKey) {
+        var found Option<HubView> = .None
+        hubViewsByKey.Edit(fn(&table col.Map<HubView>) void capture(undoKey, &found) {
+            discard table.Visit(undoKey, fn(entry HubView) void capture(&found) { found = .Some(entry.share()) })
+        })
+        match found {
+            Some(target): target.undo(code)
+            None: {}
+        }
+    })
+    toasts.SetChild(.Some(layers.AsWidget()))
+    toasts.Root.SetVexpand(true)
+    root.Append(toasts.Root)
+    const hv = HubView {
+        Root = root title = title count = count groups = groups scroller = scroller accounts = accounts sheet = sheet
+        toasts = toasts filterNote = filterNote sheetLayers = sheetLayers listColumn = listColumn agenda = agenda
     }
+    const state = hubViewState {
+        account = .None unreadOnly = false sidebarOpen = false refreshSource = 0 card = .None docked = docked
+        detail = detail detailEmpty = detailEmpty empty = .None closeRequested = sinty.NewHandlers()
+        undo = col.NewMap<services.HubItem>() nextUndo = 0 peekOrigin = 0.0 peekActive = false pullOrigin = 0.0 pulling = false
+    }
+    var pending Option<hubViewState> = .Some($state)
+    const owner = text.Copy(key)
+    hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(owner, &pending) {
+        const taken = replace pending with .None
+        const value = taken else { return }
+        table.Set(owner, $value)
+    })
+    const registered = hv.share()
+    const registry = text.Copy(key)
+    hubViewsByKey.Edit(fn(&table col.Map<HubView>) void capture(registry, registered) { table.Set(registry, registered.share()) })
+    const forget = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forget) {
+        hubViews.Edit(fn(&table col.Map<hubViewState>) void capture(forget) { discard table.Remove(forget) })
+        hubViewsByKey.Edit(fn(&table col.Map<HubView>) void capture(forget) { discard table.Remove(forget) })
+    })
+    const forSidebar = hv.share()
+    discard sidebarButton.OnClicked(fn() void capture($forSidebar) { forSidebar.SetSidebar(!forSidebar.flag(1)) })
+    const forFilter = hv.share()
+    discard filter.OnClicked(fn() void capture($forFilter) { forFilter.setUnreadOnly(!forFilter.flag(0)) })
+    const forMore = hv.share()
+    discard more.OnClicked(fn() void capture($forMore, more) { forMore.showMore(more) })
+    const forEvent = hv.share()
+    discard agenda.OnEventActivated(fn(evt sinty.CalendarEvent) void capture($forEvent) { forEvent.openEvent(evt) })
+    hv.installGestures(listColumn)
+    const forStore = hv.share()
+    discard store.OnChanged(fn() void capture($forStore) { forStore.queueRefresh() })
+    const forConfig = hv.share()
+    discard HubConfigDefault().OnChanged(fn() void capture($forConfig) { forConfig.queueRefresh() })
+    hv.refresh()
+    hv
 }
+
+@threadlocal
+var hubViewsByKey col.Map<HubView> = col.NewMap<HubView>()

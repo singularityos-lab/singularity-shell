@@ -1,0 +1,624 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.text
+
+/// A rectangle in display image pixels, the out parameters of top_band_rect.
+struct WallpaperBandRect {
+    X i32
+    Y i32
+    W i32
+    H i32
+}
+
+/// The out parameters of top_band_readability.
+struct WallpaperReadability {
+    WhiteShare f64
+    BlackShare f64
+}
+
+struct wallpaperManagerState {
+    started bool
+    settings Option<gio.Settings>
+    wallpaperPath Option<String>
+    displayTexture Option<sit.Texture>
+    displayImage Option<sinty.ScaledImage>
+    previewTexture Option<sit.Texture>
+    mediumTexture Option<sit.Texture>
+    cachedPath Option<String>
+    load Option<concurrent.CancellationSource>
+    rotator Option<WallpaperRotator>
+    cachedEffectSignature String
+    attributionTitle String
+    attributionAuthor String
+    reloadDebounceSource u32
+    wallpaperChanged sinty.Handlers
+    wallpaperPathChanged sinty.HandlersOf<String>
+}
+
+@threadlocal
+var wallpaperManager wallpaperManagerState = wallpaperManagerState {
+    started = false settings = .None wallpaperPath = .None displayTexture = .None displayImage = .None previewTexture = .None
+    mediumTexture = .None cachedPath = .None load = .None rotator = .None cachedEffectSignature = "" attributionTitle = ""
+    attributionAuthor = "" reloadDebounceSource = 0 wallpaperChanged = sinty.NewHandlers() wallpaperPathChanged = sinty.NewHandlersOf<String>()
+}
+
+struct wallpaperLoadResult {
+    display Option<sinty.ScaledImage>
+    medium Option<sinty.ScaledImage>
+    small Option<sinty.ScaledImage>
+}
+
+/// WallpaperManager.
+struct WallpaperManager {
+    marker u8
+
+    fn settings(self) gio.Settings {
+        const found = wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<gio.Settings> { state.settings })
+        match found {
+            Some(settings): settings
+            None: gio.NewSettings("dev.sinty.desktop")
+        }
+    }
+
+    fn hasKey(self, key String) bool {
+        self.settings().GetSettingsSchema().HasKey(key)
+    }
+
+    /// WallpaperManager.wallpaper_path.
+    fn WallpaperPath(self) Option<String> {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<String> { state.wallpaperPath })
+    }
+
+    /// WallpaperManager.display_texture.
+    fn DisplayTexture(self) Option<sit.Texture> {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<sit.Texture> { state.displayTexture })
+    }
+
+    /// WallpaperManager.preview_texture.
+    fn PreviewTexture(self) Option<sit.Texture> {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<sit.Texture> { state.previewTexture })
+    }
+
+    /// WallpaperManager.medium_texture.
+    fn MediumTexture(self) Option<sit.Texture> {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<sit.Texture> { state.mediumTexture })
+    }
+
+    /// WallpaperManager.attribution_title.
+    fn AttributionTitle(self) String {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) String { text.Copy(state.attributionTitle) })
+    }
+
+    /// WallpaperManager.attribution_author.
+    fn AttributionAuthor(self) String {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) String { text.Copy(state.attributionAuthor) })
+    }
+
+    fn displayImage(self) Option<sinty.ScaledImage> {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<sinty.ScaledImage> {
+            match state.displayImage {
+                Some(image): .Some(image.Copy())
+                None: .None
+            }
+        })
+    }
+
+    /// Signal wallpaper_changed.
+    fn OnWallpaperChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.wallpaperChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectWallpaperChanged(self, id i32) void {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(id) { state.wallpaperChanged.Remove(id) })
+    }
+
+    /// Signal wallpaper_path_changed.
+    fn OnWallpaperPathChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.wallpaperPathChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectWallpaperPathChanged(self, id i32) void {
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(id) { state.wallpaperPathChanged.Remove(id) })
+    }
+
+    fn emitWallpaperChanged(self) void {
+        const batch = wallpaperManager.Edit(fn(&state wallpaperManagerState) sinty.HandlerBatch { state.wallpaperChanged.Take() })
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.wallpaperChanged.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    fn emitWallpaperPathChanged(self, path String) void {
+        const batch = wallpaperManager.Edit(fn(&state wallpaperManagerState) sinty.HandlerBatchOf<String> { state.wallpaperPathChanged.Take() })
+        batch.Call(text.Copy(path))
+        var pending Option<sinty.HandlerBatchOf<String>> = .Some($batch)
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.wallpaperPathChanged.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    fn scheduleReload(self) void {
+        const previous = wallpaperManager.Edit(fn(&state wallpaperManagerState) u32 { state.reloadDebounceSource })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const source = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool {
+            wallpaperManager.Edit(fn(&state wallpaperManagerState) void { state.reloadDebounceSource = 0 })
+            WallpaperManagerDefault().Reload()
+            false
+        })
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(source) { state.reloadDebounceSource = source })
+    }
+
+    fn start(self) void {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(settings) { state.settings = .Some(settings) })
+        discard settings.OnChanged("background-picture-uri", fn(key String) void {
+            discard key
+            WallpaperManagerDefault().scheduleReload()
+        })
+        const schema = settings.GetSettingsSchema()
+        const keys = ["background-attribution-title", "background-attribution-author", "wallpaper-effect", "wallpaper-effect-blur-radius"]
+        for key in keys {
+            if schema.HasKey(key) {
+                discard settings.OnChanged(key, fn(changed String) void {
+                    discard changed
+                    WallpaperManagerDefault().scheduleReload()
+                })
+            }
+        }
+        discard DynamicWallpaperControllerDefault()
+        self.Reload()
+    }
+
+    /// WallpaperManager.start_rotation.
+    fn StartRotation(self) void {
+        const running = wallpaperManager.Edit(fn(&state wallpaperManagerState) bool { state.rotator.IsSome() })
+        if running return
+        const rotator = WallpaperRotatorDefault()
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(rotator) { state.rotator = .Some(rotator) })
+        match sit.DisplayGetDefault() {
+            Some(display): {
+                const monitors = display.GetMonitors()
+                if monitors.Len() > 0 {
+                    const geometry = monitors.At(0).GetGeometry()
+                    if geometry.Height > 0 { rotator.SetTargetAspectRatio(f64.From(geometry.Width) / f64.From(geometry.Height)) }
+                }
+            }
+            None: {}
+        }
+        const settings = self.settings()
+        rotator.SetCurrentUri(.Some(settings.GetString("background-picture-uri")))
+        discard rotator.OnWallpaperSelected(fn(uri String) void capture(settings) {
+            discard settings.SetString("background-picture-uri", uri)
+        })
+        discard settings.OnChanged("background-picture-uri", fn(key String) void capture(settings, rotator) {
+            discard key
+            rotator.SetCurrentUri(.Some(settings.GetString("background-picture-uri")))
+        })
+        rotator.Start()
+    }
+
+    /// WallpaperManager.rotate_wallpaper_now.
+    fn RotateWallpaperNow(self) void {
+        self.StartRotation()
+        const rotator = wallpaperManager.Edit(fn(&state wallpaperManagerState) Option<WallpaperRotator> { state.rotator })
+        match rotator {
+            Some(found): { found.RotateAsync() }
+            None: {}
+        }
+    }
+
+    /// WallpaperManager.reload.
+    fn Reload(self) void {
+        const settings = self.settings()
+        const schema = settings.GetSettingsSchema()
+        var newTitle = ""
+        var newAuthor = ""
+        if schema.HasKey("background-attribution-title") { newTitle = settings.GetString("background-attribution-title") }
+        if schema.HasKey("background-attribution-author") { newAuthor = settings.GetString("background-attribution-author") }
+        const metadataUri = settings.GetString("background-picture-uri")
+        var metadataPath = ""
+        if metadataUri != "" {
+            match gio.FilenameFromUri(metadataUri) {
+                Some(found): { metadataPath = text.Copy(found.Filename) }
+                None: {}
+            }
+        }
+        const metadata = WallpaperSidecarRead(metadataPath)
+        if metadata.Valid {
+            newTitle = text.Copy(metadata.Title)
+            newAuthor = text.Copy(metadata.Author)
+        } else {
+            newTitle = WallpaperSidecarPlainText(newTitle)
+            newAuthor = WallpaperSidecarPlainText(newAuthor)
+        }
+        const attributionChanged = wallpaperManager.Edit(fn(&state wallpaperManagerState) bool capture(newTitle, newAuthor) {
+            const changed = !text.Equal(newTitle, state.attributionTitle) || !text.Equal(newAuthor, state.attributionAuthor)
+            state.attributionTitle = text.Copy(newTitle)
+            state.attributionAuthor = text.Copy(newAuthor)
+            changed
+        })
+        const customUri = settings.GetString("background-picture-uri")
+        var resolved = wallpaperManagerResolvePath(customUri)
+        match resolved {
+            Some(found): {
+                if DynamicWallpaperIsDynamicPath(found) return
+            }
+            None: {}
+        }
+        const effect = if schema.HasKey("wallpaper-effect") { settings.GetString("wallpaper-effect") } else { "none" }
+        const blurRadius = if schema.HasKey("wallpaper-effect-blur-radius") { settings.GetInt("wallpaper-effect-blur-radius") } else { 8 }
+        const effectSignature = gio.StrdupPrintf("%s|%d", [gio.PrintfS(effect), gio.PrintfD(i64.From(blurRadius))])
+        if resolved.IsNone() { resolved = wallpaperManagerFallbackPath() }
+        const path = resolved else { return }
+        const unchanged = wallpaperManager.Edit(fn(&state wallpaperManagerState) bool capture(path, effectSignature) {
+            const cached = state.cachedPath else { return false }
+            text.Equal(cached, path) && text.Equal(effectSignature, state.cachedEffectSignature)
+        })
+        if unchanged {
+            if attributionChanged { self.emitWallpaperChanged() }
+            return
+        }
+        const source = concurrent.NewCancellationSource()
+        const token = source.Token()
+        var previous Option<concurrent.CancellationSource> = .None
+        var held Option<concurrent.CancellationSource> = .Some(source)
+        wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(path, effectSignature, &previous, &held) {
+            state.cachedPath = .Some(text.Copy(path))
+            state.cachedEffectSignature = text.Copy(effectSignature)
+            state.wallpaperPath = .Some(text.Copy(path))
+            const incoming = replace held with .None
+            previous = replace state.load with incoming
+        })
+        match previous {
+            Some(stale): { stale.Cancel() }
+            None: {}
+        }
+        const loadPath = text.Copy(path)
+        const donePath = text.Copy(path)
+        const target = wallpaperManagerTargetSize()
+        const workEffect = text.Copy(effect)
+        const check = token.Clone()
+        discard sinty.RunCancellable<Option<wallpaperLoadResult>>(token, fn(cancel concurrent.Cancellation) Option<wallpaperLoadResult> capture($loadPath, target, $workEffect, blurRadius) {
+            if cancel.IsRequested() return .None
+            var display Option<sinty.ScaledImage> = .None
+            match wallpaperManagerLoadDisplayImage(loadPath, target[0], target[1]) {
+                Ok(found): { display = .Some(found) }
+                Err(problem): { sit.Warning("", "Failed to load wallpaper: " + problem) }
+            }
+            var medium Option<sinty.ScaledImage> = .None
+            match sinty.LoadScaledImage(loadPath, 320, 180, true) {
+                Ok(found): { medium = .Some(found) }
+                Err(problem): { discard problem }
+            }
+            var small Option<sinty.ScaledImage> = .None
+            match sinty.LoadScaledImage(loadPath, 120, 67, false) {
+                Ok(found): { small = .Some(found) }
+                Err(problem): { discard problem }
+            }
+            display = wallpaperManagerEnsureAlpha(display)
+            medium = wallpaperManagerEnsureAlpha(medium)
+            small = wallpaperManagerEnsureAlpha(small)
+            match display {
+                Some(found): { display = .Some(WallpaperEffectsApply(found, workEffect, blurRadius)) }
+                None: {}
+            }
+            match medium {
+                Some(found): {
+                    const quarter = if blurRadius / 4 > 1 { blurRadius / 4 } else { 1 }
+                    medium = .Some(WallpaperEffectsApply(found, workEffect, quarter))
+                }
+                None: {}
+            }
+            if cancel.IsRequested() return .None
+            .Some(wallpaperLoadResult { display = display medium = medium small = small })
+        }, fn(outcome Option<wallpaperLoadResult>) void capture($donePath, $check) {
+            if check.IsRequested() return
+            const loaded = outcome else { return }
+            wallpaperManager.Edit(fn(&state wallpaperManagerState) void capture(loaded) {
+                match loaded.display {
+                    Some(image): { state.displayTexture = .Some(image.ToTexture()) }
+                    None: {}
+                }
+                match loaded.medium {
+                    Some(image): {
+                        state.mediumTexture = .Some(image.ToTexture())
+                        state.displayImage = .Some(image.Copy())
+                    }
+                    None: {}
+                }
+                match loaded.small {
+                    Some(image): { state.previewTexture = .Some(image.ToTexture()) }
+                    None: {}
+                }
+            })
+            sit.Message("", "Wallpaper loaded: " + donePath)
+            const manager = WallpaperManagerDefault()
+            manager.emitWallpaperChanged()
+            manager.emitWallpaperPathChanged(donePath)
+        })
+    }
+
+    /// WallpaperManager.top_band_rect.
+    fn TopBandRect(self, frac f64) Option<WallpaperBandRect> {
+        const image = self.displayImage() else { return .None }
+        var fraction = frac
+        if fraction <= 0.0 { fraction = 0.05 }
+        if fraction > 1.0 { fraction = 1.0 }
+        const dw = image.Width
+        const dh = image.Height
+        const target = wallpaperManagerTargetSize()
+        var tw = target[0]
+        var th = target[1]
+        if tw <= 0 || tw > dw { tw = dw }
+        if th <= 0 || th > dh { th = dh }
+        const x = (dw - tw) / 2
+        const y = (dh - th) / 2
+        var h = sinty.RoundToInt(reals.Ceil(fraction * f64.From(th)))
+        if h < 1 { h = 1 }
+        if h > dh - y { h = dh - y }
+        .Some(WallpaperBandRect { X = x Y = y W = tw H = h })
+    }
+
+    /// WallpaperManager.top_band_luminance.
+    fn TopBandLuminance(self, frac f64) f64 {
+        const rect = self.TopBandRect(frac) else { return -1.0 }
+        const image = self.displayImage() else { return -1.0 }
+        wallpaperManagerMeanLuminance(image, rect.X, rect.Y, rect.W, rect.H)
+    }
+
+    /// WallpaperManager.top_band_readability.
+    fn TopBandReadability(self, frac f64, minContrast f64) Option<WallpaperReadability> {
+        const rect = self.TopBandRect(frac) else { return .None }
+        const image = self.displayImage() else { return .None }
+        const channels = u64.From(image.Channels()) else { return .None }
+        if channels < 3 return .None
+        const rowstride = image.Rowstride()
+        const n = image.Pixels.Data.Len() else { return .None }
+        var white = 0
+        var black = 0
+        var count = 0
+        var yy = rect.Y
+        while yy < rect.Y + rect.H {
+            var xx = rect.X
+            while xx < rect.X + rect.W {
+                const row = u64.From(yy) else { 0 }
+                const column = u64.From(xx) else { 0 }
+                const idx = row * rowstride + column * channels
+                if idx + 2 < n {
+                    const l = 0.2126 * wallpaperLinearChannel(image.ByteAt(idx)) + 0.7152 * wallpaperLinearChannel(image.ByteAt(idx + 1)) +
+                        0.0722 * wallpaperLinearChannel(image.ByteAt(idx + 2))
+                    if 1.05 / (l + 0.05) >= minContrast { white += 1 }
+                    if (l + 0.05) / 0.05 >= minContrast { black += 1 }
+                    count += 1
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+        if count == 0 return .None
+        .Some(WallpaperReadability { WhiteShare = f64.From(white) / f64.From(count) BlackShare = f64.From(black) / f64.From(count) })
+    }
+
+    /// WallpaperManager.top_band_pixbuf.
+    fn TopBandImage(self, frac f64) Option<sinty.ScaledImage> {
+        const rect = self.TopBandRect(frac) else { return .None }
+        const image = self.displayImage() else { return .None }
+        image.SubImage(rect.X, rect.Y, rect.W, rect.H)
+    }
+
+    /// WallpaperManager.get_display_dimensions.
+    fn DisplayDimensions(self) Option<[2]i32> {
+        const image = self.displayImage() else { return .None }
+        .Some([image.Width, image.Height])
+    }
+
+    /// WallpaperManager.corner_luminance_frac.
+    fn CornerLuminanceFrac(self, fx f64, fy f64, fw f64, fh f64) f64 {
+        const image = self.displayImage() else { return -1.0 }
+        const pw = f64.From(image.Width)
+        const ph = f64.From(image.Height)
+        self.CornerLuminance(sinty.RoundToInt(fx * pw), sinty.RoundToInt(fy * ph), sinty.RoundToInt(fw * pw), sinty.RoundToInt(fh * ph))
+    }
+
+    /// WallpaperManager.corner_luminance.
+    fn CornerLuminance(self, x i32, y i32, w i32, h i32) f64 {
+        const image = self.displayImage() else { return -1.0 }
+        const pw = image.Width
+        const ph = image.Height
+        const cx = wallpaperClampInt(x, 0, pw - 1)
+        const cy = wallpaperClampInt(y, 0, ph - 1)
+        const cw = wallpaperClampInt(w, 1, pw - cx)
+        const ch = wallpaperClampInt(h, 1, ph - cy)
+        wallpaperManagerMeanLuminance(image, cx, cy, cw, ch)
+    }
+}
+
+/// WallpaperManager.get_default.
+fn WallpaperManagerDefault() WallpaperManager {
+    const manager = WallpaperManager { marker = 0 }
+    const first = wallpaperManager.Edit(fn(&state wallpaperManagerState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if first { manager.start() }
+    manager
+}
+
+fn wallpaperClampInt(value i32, low i32, high i32) i32 {
+    if value > high {
+        if high < low return low
+        return high
+    }
+    if value < low return low
+    value
+}
+
+fn wallpaperLinearChannel(value u64) f64 {
+    const c = f64.From(value) / 255.0
+    if c <= 0.04045 return c / 12.92
+    reals.Exp(2.4 * reals.Log((c + 0.055) / 1.055))
+}
+
+fn wallpaperManagerMeanLuminance(image sinty.ScaledImage, x i32, y i32, w i32, h i32) f64 {
+    const channels = u64.From(image.Channels()) else { return -1.0 }
+    if channels < 3 return -1.0
+    const rowstride = image.Rowstride()
+    const n = image.Pixels.Data.Len() else { return -1.0 }
+    var total = 0.0
+    var count = 0
+    var yy = y
+    while yy < y + h {
+        var xx = x
+        while xx < x + w {
+            const row = u64.From(yy) else { 0 }
+            const column = u64.From(xx) else { 0 }
+            const idx = row * rowstride + column * channels
+            if idx + 2 < n {
+                const r = f64.From(image.ByteAt(idx)) / 255.0
+                const g = f64.From(image.ByteAt(idx + 1)) / 255.0
+                const b = f64.From(image.ByteAt(idx + 2)) / 255.0
+                total += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                count += 1
+            }
+            xx += 1
+        }
+        yy += 1
+    }
+    if count > 0 return total / f64.From(count)
+    -1.0
+}
+
+fn wallpaperManagerEnsureAlpha(image Option<sinty.ScaledImage>) Option<sinty.ScaledImage> {
+    const found = image else { return .None }
+    if found.HasAlpha return .Some(found)
+    .Some(found.AddAlpha())
+}
+
+fn wallpaperManagerResolvePath(uri String) Option<String> {
+    if uri == "" return .None
+    const found = gio.FilenameFromUri(uri) else { return .None }
+    if gio.FileTest(found.Filename, gio.FileTestExists()) return .Some(text.Copy(found.Filename))
+    .None
+}
+
+fn wallpaperManagerFallbackPath() Option<String> {
+    var fallbacks = col.NewVec<String>()
+    const dirs = gio.XdgSystemDataDirs()
+    dirs.Each(fn(index i32, d String) void capture(&fallbacks) {
+        discard index
+        fallbacks.Push(gio.BuildFilename4(d, "backgrounds", "singularity", "singularity-cosmos.svg"))
+        fallbacks.Push(gio.BuildFilename4(d, "backgrounds", "singularity", "default.png"))
+    })
+    fallbacks.Push("../default.png")
+    dirs.Each(fn(index i32, d String) void capture(&fallbacks) {
+        discard index
+        fallbacks.Push(gio.BuildFilename3(d, "backgrounds", "default.png"))
+    })
+    fallbacks.Push("/usr/share/backgrounds/gnome/adwaita-l.jpg")
+    var found Option<String> = .None
+    fallbacks.Each(fn(index i32, p String) void capture(&found) {
+        discard index
+        if found.IsSome() return
+        if gio.FileTest(p, gio.FileTestExists()) {
+            found = .Some(text.Copy(p))
+            return
+        }
+        if text.StartsWith(p, "/") return
+        match gio.FileReadLink("/proc/self/exe") {
+            Ok(exePath): {
+                const candidate = gio.CanonicalizeFilename(gio.BuildFilename(gio.PathDirname(exePath), p), .None)
+                if gio.FileTest(candidate, gio.FileTestExists()) { found = .Some(candidate) }
+            }
+            Err(problem): { discard problem }
+        }
+    })
+    found
+}
+
+fn wallpaperManagerTargetSize() [2]i32 {
+    var w = 0
+    var h = 0
+    match sit.DisplayGetDefault() {
+        Some(display): {
+            const monitors = display.GetMonitors()
+            var i = 0
+            while i < monitors.Len() {
+                const monitor = monitors.At(i)
+                const geometry = monitor.GetGeometry()
+                const scale = monitor.GetScaleFactor()
+                if geometry.Width * scale > w { w = geometry.Width * scale }
+                if geometry.Height * scale > h { h = geometry.Height * scale }
+                i += 1
+            }
+        }
+        None: {}
+    }
+    [w, h]
+}
+
+fn wallpaperManagerLoadDisplayImage(path String, targetW i32, targetH i32) Result<sinty.ScaledImage, String> {
+    var tw = targetW
+    var th = targetH
+    if tw <= 0 || th <= 0 {
+        tw = 1920
+        th = 1080
+    }
+    var srcW = 0
+    var srcH = 0
+    match sit.ProbeImageSize(path) {
+        Some(size): {
+            srcW = size.Width
+            srcH = size.Height
+        }
+        None: {}
+    }
+    if srcW <= 0 || srcH <= 0 {
+        match sinty.LoadScaledImage(path, tw, th, true) {
+            Ok(found): { return .Ok(found) }
+            Err(problem): { return .Err(text.Copy(problem.Message)) }
+        }
+    }
+    var scale = reals.Larger(f64.From(tw) / f64.From(srcW), f64.From(th) / f64.From(srcH))
+    if scale > 1.0 { scale = 1.0 }
+    var decodeW = sinty.RoundToInt(reals.Ceil(f64.From(srcW) * scale))
+    var decodeH = sinty.RoundToInt(reals.Ceil(f64.From(srcH) * scale))
+    if decodeW < 1 { decodeW = 1 }
+    if decodeH < 1 { decodeH = 1 }
+    const maxDim = 4096
+    if decodeW > maxDim || decodeH > maxDim {
+        const clamp = reals.Smaller(f64.From(maxDim) / f64.From(decodeW), f64.From(maxDim) / f64.From(decodeH))
+        decodeW = sinty.TruncateToInt(f64.From(decodeW) * clamp)
+        decodeH = sinty.TruncateToInt(f64.From(decodeH) * clamp)
+        if decodeW < 1 { decodeW = 1 }
+        if decodeH < 1 { decodeH = 1 }
+    }
+    match sinty.LoadScaledImage(path, decodeW, decodeH, true) {
+        Ok(found): .Ok(found)
+        Err(problem): .Err(text.Copy(problem.Message))
+    }
+}

@@ -1,0 +1,515 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+fn dictationInstallDir(sub String) String {
+    match gio.FileReadLink("/proc/self/exe") {
+        Ok(exe): { return gio.BuildFilename(gio.PathDirname(gio.PathDirname(exe)), sub) }
+        Err(problem): { discard problem }
+    }
+    gio.BuildFilename("/usr", sub)
+}
+
+/// SINGULARITY_SHELL_LIBEXECDIR: libexec beside the installed shell.
+fn DictationLibexecDir() String { dictationInstallDir("libexec") }
+
+/// SINGULARITY_SHELL_DATADIR: share beside the installed shell.
+fn DictationDataDir() String { dictationInstallDir("share") }
+
+/// Singularity.Dictation.ModelInfo: one entry of the downloadable model catalog.
+struct DictationModelInfo {
+    Id String
+    Engine String
+    Name String
+    Language String
+    Size i64
+    Url String
+    Sha256 String
+    File String
+    Archive bool
+
+    fn InstallPath(self) String { gio.BuildFilename(DictationUserModelsDir(), self.File) }
+}
+
+/// Singularity.Dictation.InstalledModel: a model found on disk.
+struct DictationInstalledModel {
+    Engine String
+    Path String
+    Name String
+    Removable bool
+}
+
+/// ModelCatalog.user_models_dir.
+fn DictationUserModelsDir() String {
+    gio.BuildFilename(gio.BuildFilename3(gio.XdgUserDataDir(), "singularity", "dictation"), "models")
+}
+
+fn dictationModelsUnder(dir String) String {
+    gio.BuildFilename(gio.BuildFilename3(dir, "singularity", "dictation"), "models")
+}
+
+fn dictationPushUnique(&dirs col.Vec<String>, candidate String) void {
+    var seen = false
+    dirs.Each(fn(index i32, dir String) void capture(candidate, &seen) {
+        discard index
+        if dir == candidate { seen = true }
+    })
+    if !seen { dirs.Push(text.Copy(candidate)) }
+}
+
+/// ModelCatalog.model_dirs: the user directory, then each system data directory, then the shipped one.
+fn DictationModelDirs() col.Vec<String> {
+    var dirs = col.NewVec<String>()
+    dirs.Push(DictationUserModelsDir())
+    gio.XdgSystemDataDirs().Each(fn(index i32, dir String) void capture(&dirs) {
+        discard index
+        dictationPushUnique(&dirs, dictationModelsUnder(dir))
+    })
+    dictationPushUnique(&dirs, dictationModelsUnder(DictationDataDir()))
+    dirs
+}
+
+fn dictationParseItem(value tree.Value) Option<DictationModelInfo> {
+    var obj = match $value {
+        Object(found): found
+        _: { return .None }
+    }
+    const info = DictationModelInfo {
+        Id = sjson.TakeText(&obj, "id", "")
+        Engine = sjson.TakeText(&obj, "engine", "")
+        Name = sjson.TakeText(&obj, "name", "")
+        Language = sjson.TakeText(&obj, "language", "")
+        Url = sjson.TakeText(&obj, "url", "")
+        Sha256 = gio.Utf8Strdown(sjson.TakeText(&obj, "sha256", ""))
+        File = sjson.TakeText(&obj, "file", "")
+        Size = sjson.TakeInt(&obj, "size", 0)
+        Archive = sjson.TakeBool(&obj, "archive", false)
+    }
+    if info.Id == "" || info.Url == "" || info.File == "" || text.ByteLen(info.Sha256) != 64 return .None
+    if !text.StartsWith(info.Url, "https://") || text.Contains(info.File, "/") || text.StartsWith(info.File, ".") return .None
+    .Some(info)
+}
+
+/// ModelCatalog.parse: the valid entries of a catalog, given as an array or as {"models": [...]}.
+fn DictationParseCatalog(json String) col.Vec<DictationModelInfo> {
+    var result = col.NewVec<DictationModelInfo>()
+    const parsed = tree.Parse(json) else { return result }
+    var items = match $parsed {
+        Items(found): found
+        Object(found): {
+            var root = found
+            const array = sjson.TakeArray(&root, "models") else { return result }
+            array
+        }
+        _: { return result }
+    }
+    while true {
+        const item = match items.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match dictationParseItem($item) {
+            Some(info): result.Push(info)
+            None: {}
+        }
+    }
+    result
+}
+
+/// ModelCatalog.catalog_path: the first readable dictation-models.json.
+fn DictationCatalogPath() Option<String> {
+    var candidates = col.NewVec<String>()
+    candidates.Push(gio.BuildFilename3(gio.XdgUserConfigDir(), "singularity", "dictation-models.json"))
+    gio.XdgSystemConfigDirs().Each(fn(index i32, dir String) void capture(&candidates) {
+        discard index
+        candidates.Push(gio.BuildFilename3(dir, "singularity", "dictation-models.json"))
+    })
+    gio.XdgSystemDataDirs().Each(fn(index i32, dir String) void capture(&candidates) {
+        discard index
+        candidates.Push(gio.BuildFilename3(dir, "singularity", "dictation-models.json"))
+    })
+    candidates.Push(gio.BuildFilename3(DictationDataDir(), "singularity", "dictation-models.json"))
+    var found Option<String> = .None
+    candidates.Each(fn(index i32, path String) void capture(&found) {
+        discard index
+        if found.IsSome() return
+        if gio.FileTest(path, gio.FileTestIsRegular()) { found = .Some(text.Copy(path)) }
+    })
+    found
+}
+
+/// ModelCatalog.load.
+fn DictationLoadCatalog() col.Vec<DictationModelInfo> {
+    const path = DictationCatalogPath() else { return col.NewVec<DictationModelInfo>() }
+    match gio.FileGetContents(path) {
+        Ok(data): {
+            const contents = data.Text() else { return col.NewVec<DictationModelInfo>() }
+            DictationParseCatalog(contents)
+        }
+        Err(error): {
+            sit.Warning("", "Dictation: cannot read " + path + ": " + error.Message)
+            col.NewVec<DictationModelInfo>()
+        }
+    }
+}
+
+/// ModelCatalog.is_vosk_model.
+fn DictationIsVoskModel(dir String) bool {
+    gio.FileTest(gio.BuildFilename3(dir, "am", "final.mdl"), gio.FileTestExists()) || gio.FileTest(gio.BuildFilename3(dir, "conf", "model.conf"), gio.FileTestExists())
+}
+
+/// ModelCatalog.installed: whisper ggml files and vosk directories, the first of each name winning.
+fn DictationInstalledModels() col.Vec<DictationInstalledModel> {
+    var result = col.NewVec<DictationInstalledModel>()
+    var seen = texts.NewList()
+    const userDir = DictationUserModelsDir()
+    DictationModelDirs().Each(fn(index i32, dir String) void capture(&result, &seen, userDir) {
+        discard index
+        const opened = fs.OpenDir(dir) else { return }
+        var reader = opened
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if seen.Contains(name) continue
+            const path = gio.BuildFilename(dir, name)
+            var engine = ""
+            var label = ""
+            if text.StartsWith(name, "ggml-") && text.EndsWith(name, ".bin") && gio.FileTest(path, gio.FileTestIsRegular()) {
+                engine = "whisper"
+                label = texts.Slice(name, 5, text.ByteLen(name) - 4)
+            } else {
+                if !gio.FileTest(path, gio.FileTestIsDir()) || !DictationIsVoskModel(path) continue
+                engine = "vosk"
+                label = if text.StartsWith(name, "vosk-model-") { texts.Slice(name, 11, text.ByteLen(name)) } else { text.Copy(name) }
+            }
+            seen.Append(text.Copy(name))
+            result.Push(DictationInstalledModel { Engine = engine Path = path Name = label Removable = dir == userDir })
+        }
+        discard reader.Close()
+    })
+    result
+}
+
+/// ModelCatalog.sha256_of_file.
+fn DictationSha256OfFile(path String) Result<String, String> {
+    gio.ChecksumFile(.Sha256, path)
+}
+
+/// EngineLocator.whisper_binary.
+fn DictationWhisperBinary() Option<String> {
+    var found = gio.FindProgramInPath("whisper-cli")
+    if found == "" { found = gio.FindProgramInPath("whisper-cpp") }
+    if found == "" { found = gio.FindProgramInPath("whisper.cpp") }
+    if found != "" return .Some(found)
+    const bundled = gio.BuildFilename(DictationLibexecDir(), "whisper-cli")
+    if gio.FileTest(bundled, gio.FileTestIsExecutable()) return .Some(bundled)
+    .None
+}
+
+/// EngineLocator.vosk_helper.
+fn DictationVoskHelper() Option<String> {
+    const helper = gio.BuildFilename(DictationLibexecDir(), "singularity-dictation-vosk")
+    if gio.FileTest(helper, gio.FileTestIsExecutable()) return .Some(helper)
+    const found = gio.FindProgramInPath("singularity-dictation-vosk")
+    if found == "" return .None
+    .Some(found)
+}
+
+/// EngineLocator.vosk_ready: runs the helper with --check.
+fn DictationVoskReady($done fn(bool) void) void {
+    const helper = DictationVoskHelper() else {
+        done(false)
+        return
+    }
+    var argv = col.NewVec<String>()
+    argv.Push(helper)
+    argv.Push("--check")
+    match sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) {
+        Ok(process): {
+            process.WaitStatus(fn(code i32, reason String) void capture($done) { done(reason == "" && code == 0) })
+        }
+        Err(error): {
+            discard error
+            done(false)
+        }
+    }
+}
+
+/// EngineLocator.pick_model: the preferred model by path or name, else the first of the engine.
+fn DictationPickModel(engine String, preferred String) Option<DictationInstalledModel> {
+    var first Option<DictationInstalledModel> = .None
+    var chosen Option<DictationInstalledModel> = .None
+    DictationInstalledModels().Each(fn(index i32, model DictationInstalledModel) void capture(engine, preferred, &first, &chosen) {
+        discard index
+        if chosen.IsSome() return
+        if engine != "" && model.Engine != engine return
+        const copy = DictationInstalledModel { Engine = text.Copy(model.Engine) Path = text.Copy(model.Path) Name = text.Copy(model.Name) Removable = model.Removable }
+        if preferred != "" && (model.Path == preferred || model.Name == preferred) {
+            chosen = .Some(copy)
+            return
+        }
+        if first.IsNone() { first = .Some(copy) }
+    })
+    if chosen.IsSome() return chosen
+    first
+}
+
+fn dictationTextList(values col.Vec<String>) texts.List {
+    var list = texts.NewList()
+    values.Each(fn(index i32, value String) void capture(&list) {
+        discard index
+        list.Append(text.Copy(value))
+    })
+    list
+}
+
+/// EngineLocator.create: the engine the settings select, or the reason none can run.
+fn DictationCreateEngine(settings gio.Settings) Result<DictationEngine, String> {
+    const choice = settings.GetString("dictation-engine")
+    const command = gio.StrStrip(settings.GetString("dictation-command"))
+    if choice == "command" || (choice == "auto" && command != "") {
+        if command == "" return .Err(gio.Gettext("No speech engine command is set"))
+        const argv = gio.ShellParseArgv(command) else { return .Err(gio.Gettext("The speech engine command is not valid")) }
+        return .Ok(NewStreamEngine("command", dictationTextList(argv)))
+    }
+    const preferred = settings.GetString("dictation-model")
+    if choice == "whisper" || choice == "auto" {
+        const binary = DictationWhisperBinary()
+        var model Option<DictationInstalledModel> = .None
+        if binary.IsSome() { model = DictationPickModel("whisper", preferred) }
+        match binary {
+            Some(path): {
+                match model {
+                    Some(found): {
+                        const engine = NewWhisperEngine(path, found.Path)
+                        engine.SetThreads(numeric.MaxInt(1, numeric.MinInt(8, numeric.ProcessorCount() - 1)))
+                        return .Ok(engine)
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        if choice == "whisper" {
+            if binary.IsNone() return .Err(gio.Gettext("whisper.cpp is not installed"))
+            return .Err(gio.Gettext("Download a speech model first"))
+        }
+    }
+    if choice == "vosk" || choice == "auto" {
+        const helper = DictationVoskHelper() else { return .Err(gio.Gettext("No speech engine is installed")) }
+        const model = DictationPickModel("vosk", preferred) else { return .Err(gio.Gettext("Download a speech model first")) }
+        var argv = texts.NewList()
+        argv.Append(helper)
+        argv.Append("--model")
+        argv.Append(model.Path)
+        argv.Append("--rate")
+        argv.Append(format.I64(i64.From(DictationSampleRate())))
+        return .Ok(NewStreamEngine("vosk", argv))
+    }
+    .Err(gio.Gettext("No speech engine is installed"))
+}
+
+struct dictationDownloaderState {
+    source concurrent.CancellationSource
+    progress sinty.HandlersOf<f64>
+}
+
+@threadlocal
+var dictationDownloaders col.Map<dictationDownloaderState> = col.NewMap<dictationDownloaderState>()
+
+/// Singularity.Dictation.ModelDownloader: fetches a catalog model, verifies it and installs it.
+struct DictationModelDownloader {
+    key String
+
+    /// ModelDownloader::progress.
+    fn OnProgress(self, $handler fn(f64) void) i32 {
+        var pending Option<fn(f64) void> = .Some($handler)
+        var id = -1
+        const key = self.key
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key, &pending, &id) {
+            discard table.Edit(key, fn(&state dictationDownloaderState) void capture(&pending, &id) {
+                const callback = replace pending with .None
+                const run = callback else { return }
+                id = state.progress.Add($run)
+            })
+        })
+        id
+    }
+
+    fn emitProgress(self, fraction f64) void {
+        const key = self.key
+        var batch Option<sinty.HandlerBatchOf<f64>> = .None
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key, &batch) {
+            discard table.Edit(key, fn(&state dictationDownloaderState) void capture(&batch) { batch = .Some(state.progress.Take()) })
+        })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(fraction)
+        var back Option<sinty.HandlerBatchOf<f64>> = .Some($run)
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state dictationDownloaderState) void capture(&back) {
+                const restored = replace back with .None
+                const kept = restored else { return }
+                state.progress.Restore($kept)
+            })
+        })
+    }
+
+    fn token(self) Option<concurrent.Cancellation> {
+        const key = self.key
+        var found Option<concurrent.Cancellation> = .None
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key, &found) {
+            discard table.Edit(key, fn(&state dictationDownloaderState) void capture(&found) { found = .Some(state.source.Token()) })
+        })
+        found
+    }
+
+    /// ModelDownloader.cancel.
+    fn Cancel(self) void {
+        const key = self.key
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key) {
+            discard table.Edit(key, fn(&state dictationDownloaderState) void { state.source.Cancel() })
+        })
+    }
+
+    /// ModelDownloader.download: streams to a private .part file, checks SHA-256, then installs or unpacks it.
+    fn Download(self, info DictationModelInfo, $done fn(Result<void, String>) void) void {
+        const dir = DictationUserModelsDir()
+        discard gio.MkdirWithParents(dir, 493)
+        const part = gio.BuildFilename(dir, "." + info.File + ".part")
+        const stop = self.token() else {
+            done(.Err("Download cancelled"))
+            return
+        }
+        const spec = services.DownloadSpec {
+            Url = text.Copy(info.Url) Destination = text.Copy(part) Agent = "Singularity-Desktop"
+            Sha256 = text.Copy(info.Sha256) Size = info.Size Limit = 0
+        }
+        const dispatcher = sit.GetUiDispatcher()
+        const downloader = self
+        const key = text.Copy(self.key)
+        const archive = info.Archive
+        const target = info.InstallPath()
+        sinty.RunCancellable<Result<void, String>>(stop, fn(cancel concurrent.Cancellation) Result<void, String> capture($spec, $dispatcher, $key) {
+            services.DownloadFile(spec, cancel, fn(percent i32) void capture(dispatcher, key) {
+                const owner = text.Copy(key)
+                dispatcher.Post(fn() void capture($owner, percent) {
+                    DictationModelDownloader { key = owner }.emitProgress(numeric.Min(1.0, f64.From(percent) / 100.0))
+                })
+            })
+        }, fn(result Result<void, String>) void capture(downloader, $part, $dir, archive, $target, $done) {
+            match result {
+                Ok: {}
+                Err(error): {
+                    discard gio.Remove(part)
+                    done(.Err(error))
+                    return
+                }
+            }
+            if archive {
+                downloader.extract(part, dir, target, fn(outcome Result<void, String>) void capture($part, $done) {
+                    discard gio.Remove(part)
+                    done(outcome)
+                })
+                return
+            }
+            if gio.Rename(part, target) != 0 {
+                discard gio.Remove(part)
+                done(.Err(gio.Gettext("Could not save the speech model")))
+                return
+            }
+            done(.Ok)
+        })
+    }
+
+    fn extract(self, archive String, dir String, target String, $done fn(Result<void, String>) void) void {
+        const helper = DictationVoskHelper() else {
+            done(.Err(gio.Gettext("No speech engine is installed")))
+            return
+        }
+        var argv = col.NewVec<String>()
+        argv.Push(helper)
+        argv.Push("--extract")
+        argv.Push(text.Copy(archive))
+        argv.Push(text.Copy(dir))
+        match sinty.LaunchSubprocess(argv, 32, gio.ProcessEnvironment()) {
+            Ok(process): {
+                process.WaitStatus(fn(code i32, reason String) void capture($target, $done) {
+                    if reason != "" || code != 0 || !DictationIsVoskModel(target) {
+                        done(.Err(gio.Gettext("Couldn't unpack the model archive")))
+                        return
+                    }
+                    done(.Ok)
+                })
+            }
+            Err(error): { done(.Err(error)) }
+        }
+    }
+
+    fn Release(self) void {
+        const key = self.key
+        dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new ModelDownloader().
+fn NewDictationModelDownloader() DictationModelDownloader {
+    const key = format.U64(sinty.NewStateId())
+    dictationDownloaders.Edit(fn(&table col.Map<dictationDownloaderState>) void capture(key) {
+        table.Set(text.Copy(key), dictationDownloaderState { source = concurrent.NewCancellationSource() progress = sinty.NewHandlersOf<f64>() })
+    })
+    DictationModelDownloader { key = key }
+}
+
+fn dictationDeleteTree(path String) Result<void, String> {
+    const opened = fs.OpenDir(path) else { return .Err("Cannot open " + path) }
+    var reader = opened
+    var failure = ""
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        const child = gio.BuildFilename(path, name)
+        const status = gio.Lstat(child) else {
+            failure = "Cannot stat " + child
+            break
+        }
+        if (status.Mode & 61440) == 16384 {
+            match dictationDeleteTree(child) {
+                Ok: {}
+                Err(error): {
+                    failure = error
+                    break
+                }
+            }
+        } else {
+            if gio.Remove(child) != 0 {
+                failure = "Cannot delete " + child
+                break
+            }
+        }
+    }
+    discard reader.Close()
+    if failure != "" return .Err(failure)
+    if gio.Rmdir(path) != 0 return .Err("Cannot delete " + path)
+    .Ok
+}
+
+/// ModelDownloader.remove: deletes a model the user installed.
+fn DictationRemoveModel(model DictationInstalledModel) Result<void, String> {
+    if !model.Removable return .Ok
+    if gio.FileTest(model.Path, gio.FileTestIsDir()) return dictationDeleteTree(model.Path)
+    if gio.Remove(model.Path) != 0 return .Err("Cannot delete " + model.Path)
+    .Ok
+}

@@ -1,0 +1,198 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+
+/// SintyKey.RescueHome.
+struct RescueHome implements col.Cloner<RescueHome> {
+    Uid i32
+    Name String
+    Open bool
+
+    fn Clone(self) RescueHome { RescueHome { Uid = self.Uid Name = text.Copy(self.Name) Open = self.Open } }
+}
+
+/// SintyKey.RescueStatus.
+struct RescueStatus {
+    State i32
+    Progress i32
+    Message String
+
+    /// RescueStatus.working.
+    fn Working(self) bool { self.State == 2 }
+}
+
+/// SintyKey.RescueHomes: the homes and the message of the homes request.
+struct RescueHomes {
+    Homes col.Vec<RescueHome>
+    Problem String
+}
+
+/// SintyKey.RescueClient.OUT_DIR.
+fn RescueClientOutDir() String { "/run/sinty-rescue/work/out" }
+
+/// SintyKey.RescueClient.
+struct RescueClient {
+    Socket String
+}
+
+/// new SintyKey.RescueClient(socket).
+fn NewRescueClient(socket String) RescueClient { RescueClient { Socket = text.Copy(socket) } }
+
+fn rescueNoAnswer() KeyError { keyError(.Failed, gio.Gettext("The rescue service did not respond.")) }
+
+fn rescueExchange(socket String, method String, path String, body String) Result<String, String> {
+    const request = method + " " + path + " HTTP/1.0\r\nHost: rescue\r\nContent-Type: application/json\r\nContent-Length: " +
+        format.U64(text.ByteLen(body)) + "\r\n\r\n" + body
+    const reply = sinty.ExchangeOverUnixSocket(socket, bytes.FromText(request), 67108864, 600) else problem {
+        return .Err(problem)
+    }
+    const raw = reply.Text() else { return .Ok("") }
+    .Ok(raw)
+}
+
+fn rescueObject(raw String) Result<own tree.Object, KeyError> {
+    const at = text.Find(raw, "\r\n\r\n") else { return .Err(rescueNoAnswer()) }
+    const body = text.Slice(raw, at + 4, text.ByteLen(raw)) else { return .Err(rescueNoAnswer()) }
+    const root = tree.Parse(body) else { return .Err(rescueNoAnswer()) }
+    match root {
+        Object(found): .Ok(found)
+        _: .Err(rescueNoAnswer())
+    }
+}
+
+/// SintyKey.RescueClient.friendly.
+fn RescueClientFriendly(message String) String {
+    gio.StrReplace(message, RescueClientOutDir(), gio.BuildFilename(gio.HomeDirectory(), "Rescued"))
+}
+
+methods RescueClient {
+    fn request(self, method String, path String, body String, $done fn(Result<own tree.Object, KeyError>) void) void {
+        const socket = text.Copy(self.Socket)
+        const verb = text.Copy(method)
+        const target = text.Copy(path)
+        const payload = text.Copy(body)
+        const queued = sinty.RunWithResult<Result<String, String>>(
+            fn() Result<String, String> capture($socket, $verb, $target, $payload) { rescueExchange(socket, verb, target, payload) },
+            fn(reply Result<String, String>) void capture($done) {
+                match reply {
+                    Ok(raw): done(rescueObject(raw))
+                    Err(problem): done(.Err(keyError(.Failed, problem)))
+                }
+            })
+        if !queued { sit.Warning("", "rescue: cannot start the request thread") }
+    }
+
+    /// SintyKey.RescueClient.homes.
+    fn Homes(self, $done fn(Result<RescueHomes, KeyError>) void) void {
+        self.request("GET", "/homes", "", fn(result Result<own tree.Object, KeyError>) void capture($done) {
+            const received = result else failure {
+                done(.Err(failure))
+                return
+            }
+            var o = received
+            const problem = json.TakeText(&o, "message", "")
+            var list = col.NewVec<RescueHome>()
+            match json.TakeArray(&o, "homes") {
+                Some(found): {
+                    var items = found
+                    while true {
+                        const node = items.PopFront() else { break }
+                        var h = match node {
+                            Object(entry): entry
+                            _: {
+                                continue
+                            }
+                        }
+                        list.Push(RescueHome {
+                            Uid = sinty.CastI32(json.TakeInt(&h, "uid", 0))
+                            Name = json.TakeText(&h, "name", "")
+                            Open = json.TakeBool(&h, "open", false)
+                        })
+                    }
+                }
+                None: {}
+            }
+            done(.Ok(RescueHomes { Homes = list Problem = problem }))
+        })
+    }
+
+    /// SintyKey.RescueClient.unlock.
+    fn Unlock(self, uid i32, secret String, recovery bool, $done fn(Option<KeyError>) void) void {
+        var b = json.NewWriter(false)
+        b.BeginObject()
+        b.SetMemberName("uid")
+        b.AddIntValue(i64.From(uid))
+        b.SetMemberName("secret")
+        b.AddStringValue(secret)
+        b.SetMemberName("recovery")
+        b.AddBooleanValue(recovery)
+        b.EndObject()
+        self.request("POST", "/unlock-home", b.Text(), fn(result Result<own tree.Object, KeyError>) void capture($done) {
+            const received = result else failure {
+                done(.Some(failure))
+                return
+            }
+            var o = received
+            const ok = json.TakeBool(&o, "ok", false)
+            if !ok {
+                done(.Some(keyError(.Failed, json.TakeText(&o, "message", ""))))
+                return
+            }
+            done(.None)
+        })
+    }
+
+    /// SintyKey.RescueClient.start.
+    fn Start(self, path String, body String, $done fn(Result<bool, KeyError>) void) void {
+        self.request("POST", path, body, fn(result Result<own tree.Object, KeyError>) void capture($done) {
+            const received = result else failure {
+                done(.Err(failure))
+                return
+            }
+            var o = received
+            done(.Ok(json.TakeBool(&o, "started", false)))
+        })
+    }
+
+    /// SintyKey.RescueClient.start with the default body "{}".
+    fn StartDefault(self, path String, $done fn(Result<bool, KeyError>) void) void { self.Start(path, "{}", $done) }
+
+    /// SintyKey.RescueClient.sealed_log.
+    fn SealedLog(self, uid i32, $done fn(Result<String, KeyError>) void) void {
+        self.request("GET", "/sealed-log?uid=" + format.I32(uid), "", fn(result Result<own tree.Object, KeyError>) void capture($done) {
+            const received = result else failure {
+                done(.Err(failure))
+                return
+            }
+            var o = received
+            const ok = json.TakeBool(&o, "ok", false)
+            if !ok {
+                done(.Err(keyError(.Failed, json.TakeText(&o, "message", ""))))
+                return
+            }
+            done(.Ok(json.TakeText(&o, "log", "")))
+        })
+    }
+
+    /// SintyKey.RescueClient.status.
+    fn Status(self, $done fn(Result<RescueStatus, KeyError>) void) void {
+        self.request("GET", "/status", "", fn(result Result<own tree.Object, KeyError>) void capture($done) {
+            const received = result else failure {
+                done(.Err(failure))
+                return
+            }
+            var o = received
+            const state = sinty.CastI32(json.TakeInt(&o, "state", 0))
+            const progress = sinty.CastI32(json.TakeInt(&o, "progress", 0))
+            const message = RescueClientFriendly(json.TakeText(&o, "message", ""))
+            done(.Ok(RescueStatus { State = state Progress = progress Message = message }))
+        })
+    }
+}

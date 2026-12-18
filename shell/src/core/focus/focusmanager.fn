@@ -1,0 +1,928 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.json as tree
+import std.text
+
+/// FocusManager.PROFILE_MODE.
+fn FocusManagerProfileMode() String { "profile" }
+
+struct focusPresenter {
+    cookie u32
+    sender String
+}
+
+struct focusWatch {
+    sender String
+    id u32
+}
+
+struct focusManagerState {
+    constructed bool
+    modes FocusModeSet
+    modesGeneration u64
+    state FocusState
+    stateOrigin String
+    fullscreen bool
+    until i64
+    profileName String
+    desktop Option<gio.Settings>
+    notif Option<gio.Settings>
+    path String
+    presenters col.Vec<focusPresenter>
+    watches col.Vec<focusWatch>
+    nextCookie u32
+    tickId u32
+    monitor Option<gio.FileMonitor>
+    saving bool
+    profile Option<FocusMode>
+    profileGeneration u64
+    profileSilences bool
+    profileJson String
+    changed sinty.Handlers
+    modesChanged sinty.Handlers
+}
+
+@threadlocal
+var focusManager focusManagerState = focusManagerState {
+    constructed = false modes = FocusModeSet { Modes = col.NewVec<FocusMode>() } modesGeneration = 0
+    state = NewFocusState(.None, .None) stateOrigin = "" fullscreen = false until = 0 profileName = ""
+    desktop = .None notif = .None path = "" presenters = col.NewVec<focusPresenter>() watches = col.NewVec<focusWatch>()
+    nextCookie = 1 tickId = 0 monitor = .None saving = false profile = .None profileGeneration = 0
+    profileSilences = false profileJson = "null" changed = sinty.NewHandlers() modesChanged = sinty.NewHandlers()
+}
+
+/// FocusManager.
+struct FocusManager {}
+
+/// FocusManager.get_default.
+fn FocusManagerDefault() FocusManager {
+    const constructed = focusManager.Edit(fn(&s focusManagerState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    const manager = FocusManager {}
+    if !constructed { manager.construct() }
+    manager
+}
+
+/// FocusManager.default_path.
+fn FocusManagerDefaultPath() String {
+    gio.BuildFilename3(gio.XdgUserConfigDir(), "singularity", "focus-modes.json")
+}
+
+/// FocusManager.display_name.
+fn FocusManagerDisplayName(mode FocusMode) String {
+    if !mode.Builtin return text.Copy(mode.Name)
+    if mode.Id == FocusModeDoNotDisturb() return gio.Gettext("Do Not Disturb")
+    if mode.Id == "work" return gio.Gettext("Work")
+    if mode.Id == "sleep" return gio.Gettext("Sleep")
+    if mode.Id == "personal" return gio.Gettext("Personal")
+    text.Copy(mode.Name)
+}
+
+/// FocusManager.reason_label.
+fn FocusManagerReasonLabel(reason FocusReason) String {
+    match reason {
+        Schedule: gio.Gettext("On a schedule")
+        Presenting: gio.Gettext("While presenting or sharing the screen")
+        Fullscreen: gio.Gettext("While a full-screen app or game runs")
+        Profile: gio.Gettext("Set by a profile")
+        Manual: gio.Gettext("On")
+        None: gio.Gettext("Off")
+    }
+}
+
+fn focusManagerDesktop() gio.Settings {
+    const found = focusManager.Edit(fn(&s focusManagerState) Option<gio.Settings> { s.desktop }) else {
+        return gio.NewSettings("dev.sinty.desktop")
+    }
+    found
+}
+
+fn focusManagerNotif() Option<gio.Settings> {
+    focusManager.Edit(fn(&s focusManagerState) Option<gio.Settings> { s.notif })
+}
+
+methods FocusManager {
+    fn construct(self) void {
+        const path = FocusManagerDefaultPath()
+        const desktop = gio.NewSettings("dev.sinty.desktop")
+        const notif = AppNotificationSettingsDefault()
+        var notifSettings Option<gio.Settings> = .None
+        if notif.Available() { notifSettings = .Some(notif.Settings()) }
+        focusManager.Edit(fn(&s focusManagerState) void capture(path, desktop, notifSettings) {
+            s.path = text.Copy(path)
+            s.desktop = .Some(desktop)
+            s.notif = notifSettings
+        })
+        self.loadModes()
+        const manager = FocusManager {}
+        discard desktop.OnChanged("do-not-disturb", fn(key String) void capture(manager) {
+            discard key
+            manager.Evaluate()
+        })
+        match notifSettings {
+            Some(settings): {
+                discard settings.OnChanged("focus-mode", fn(key String) void capture(manager) {
+                    discard key
+                    manager.Evaluate()
+                })
+                discard settings.OnChanged("focus-until", fn(key String) void capture(manager) {
+                    discard key
+                    manager.Evaluate()
+                })
+            }
+            None: {}
+        }
+        discard AppSystemDefault().OnAnyFullscreenChanged(fn() void capture(manager) { manager.updateFullscreen() })
+        services.GameModeManagerDefault().OnStateChanged(fn() void capture(manager) { manager.updateFullscreen() })
+        self.updateFullscreen()
+        match gio.MonitorPath(path, false, fn(file String, other String, event gio.FileEvent) void capture(manager) {
+            discard file
+            discard other
+            if focusManager.Edit(fn(&s focusManagerState) bool { s.saving }) return
+            const relevant = match event {
+                ChangesDone: true
+                Created: true
+                _: false
+            }
+            if !relevant return
+            manager.loadModes()
+            manager.Evaluate()
+            manager.emitModesChanged()
+        }) {
+            Some(monitor): focusManager.Edit(fn(&s focusManagerState) void capture(monitor) { s.monitor = .Some(monitor) })
+            None: {}
+        }
+        self.scheduleTick()
+        const profiles = sinty.ProfilesClientDefault()
+        discard profiles.OnStatusChanged(fn() void capture(manager) { manager.refreshProfileName() })
+        self.Evaluate()
+    }
+
+    /// FocusManager.modes.
+    fn Modes(self) FocusModeSet {
+        focusManager.Edit(fn(&s focusManagerState) FocusModeSet { s.modes.Clone() })
+    }
+
+    /// Changes the modes in place, as code holding FocusManager.modes does before save_modes.
+    fn EditModes(self, change fn(&FocusModeSet) void) void {
+        focusManager.Edit(fn(&s focusManagerState) void capture(change) { change(&s.modes) })
+    }
+
+    /// FocusManager.state.
+    fn State(self) FocusState {
+        focusManager.Edit(fn(&s focusManagerState) FocusState {
+            match s.state.Mode {
+                Some(mode): FocusState { Mode = .Some(mode.Clone()) Reason = s.state.Reason }
+                None: FocusState { Mode = .None Reason = s.state.Reason }
+            }
+        })
+    }
+
+    /// FocusManager.presenting.
+    fn Presenting(self) bool {
+        focusManager.Edit(fn(&s focusManagerState) bool { s.presenters.Len() > 0 })
+    }
+
+    /// FocusManager.fullscreen.
+    fn Fullscreen(self) bool {
+        focusManager.Edit(fn(&s focusManagerState) bool { s.fullscreen })
+    }
+
+    /// FocusManager.until.
+    fn Until(self) i64 {
+        focusManager.Edit(fn(&s focusManagerState) i64 { s.until })
+    }
+
+    /// FocusManager.profile_name.
+    fn ProfileName(self) String {
+        focusManager.Edit(fn(&s focusManagerState) String { text.Copy(s.profileName) })
+    }
+
+    /// FocusManager.show_badges.
+    fn ShowBadges(self) bool {
+        focusManager.Edit(fn(&s focusManagerState) bool {
+            match s.state.Mode {
+                Some(mode): mode.ShowBadges
+                None: {
+                    match s.profile {
+                        Some(profile): profile.ShowBadges
+                        None: true
+                    }
+                }
+            }
+        })
+    }
+
+    /// FocusManager.mute_sounds.
+    fn MuteSounds(self) bool {
+        focusManager.Edit(fn(&s focusManagerState) bool {
+            match s.state.Mode {
+                Some(mode): mode.MuteSounds
+                None: {
+                    match s.profile {
+                        Some(profile): profile.MuteSounds
+                        None: false
+                    }
+                }
+            }
+        })
+    }
+
+    /// FocusManager.changed.
+    fn DisconnectChanged(self, id i32) void {
+        focusManager.Edit(fn(&s focusManagerState) void capture(id) { s.changed.Remove(id) })
+    }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        focusManager.Edit(fn(&s focusManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    /// FocusManager.modes_changed.
+    fn OnModesChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        focusManager.Edit(fn(&s focusManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.modesChanged.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        const handlers = focusManager.Edit(fn(&s focusManagerState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        focusManager.Edit(fn(&s focusManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+    }
+
+    fn emitModesChanged(self) void {
+        const handlers = focusManager.Edit(fn(&s focusManagerState) sinty.HandlerBatch { s.modesChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        focusManager.Edit(fn(&s focusManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.modesChanged.Restore($restored)
+        })
+    }
+
+    fn refreshProfileName(self) void {
+        const client = sinty.ProfilesClientDefault()
+        const active = client.ActiveProfile()
+        const manager = FocusManager {}
+        if active == "" {
+            manager.finishProfileName("")
+            return
+        }
+        client.Load(fn(set Option<sinty.ProfileSet>, problem String) void capture(manager, active) {
+            var name = ""
+            match set {
+                Some(found): {
+                    const index = found.Find(active)
+                    if index >= 0 { name = sinty.ProfileDisplayName(col.At(found.Profiles, index)) }
+                }
+                None: sit.Debug("", "focus: profiles unavailable: " + problem)
+            }
+            manager.finishProfileName(name)
+        })
+    }
+
+    fn finishProfileName(self, name String) void {
+        var label = text.Copy(name)
+        if label == "" { label = gio.Gettext("Profile") }
+        focusManager.Edit(fn(&s focusManagerState) void capture(name, label) {
+            s.profileName = text.Copy(name)
+            match s.profile {
+                Some(profile): {
+                    var renamed = profile.Clone()
+                    renamed.Name = text.Copy(label)
+                    s.profile = .Some(renamed)
+                }
+                None: {}
+            }
+        })
+        self.emitChanged()
+    }
+
+    /// FocusManager.profile_rules_json.
+    fn ProfileRulesJson(self) String {
+        focusManager.Edit(fn(&s focusManagerState) String { text.Copy(s.profileJson) })
+    }
+
+    /// FocusManager.apply_profile_rules.
+    fn ApplyProfileRules(self, rules String) void {
+        const parsed = tree.Parse(rules) else problem {
+            discard problem
+            self.clearProfile()
+            return
+        }
+        const found = match parsed {
+            Object(object): object
+            _: {
+                self.clearProfile()
+                return
+            }
+        }
+        var members = json.MembersOf($found)
+        members.SetText("id", FocusManagerProfileMode())
+        const profileName = self.ProfileName()
+        if profileName != "" {
+            members.SetText("name", profileName)
+        }
+        if profileName == "" {
+            members.SetText("name", gio.Gettext("Profile"))
+        }
+        if !members.Has("icon") { members.SetText("icon", "notifications-disabled-symbolic") }
+        const silences = !members.Has("silence") || members.BoolOr("silence", false)
+        const full = json.MembersText($members, false)
+        var mode Option<FocusMode> = .None
+        match tree.Parse(full) {
+            Ok(value): {
+                match value {
+                    Object(object): {
+                        var source = object
+                        mode = FocusModeFromJson(&source)
+                    }
+                    _: {}
+                }
+            }
+            Err(problem): { discard problem }
+        }
+        var stored = "null"
+        match tree.Parse(full) {
+            Ok(value): {
+                match value {
+                    Object(object): {
+                        var rest = json.MembersOf($object)
+                        rest.Remove("id")
+                        rest.Remove("name")
+                        stored = json.MembersText($rest, false)
+                    }
+                    _: {}
+                }
+            }
+            Err(problem): { discard problem }
+        }
+        focusManager.Edit(fn(&s focusManagerState) void capture(mode, silences, stored) {
+            s.profile = mode
+            s.profileGeneration += 1
+            s.profileSilences = silences
+            s.profileJson = text.Copy(stored)
+        })
+        self.Evaluate()
+        self.emitChanged()
+    }
+
+    fn clearProfile(self) void {
+        focusManager.Edit(fn(&s focusManagerState) void {
+            s.profile = .None
+            s.profileSilences = false
+            s.profileJson = "null"
+        })
+        self.Evaluate()
+        self.emitChanged()
+    }
+
+    fn loadModes(self) void {
+        const path = focusManager.Edit(fn(&s focusManagerState) String { text.Copy(s.path) })
+        var modes = FocusModeSetDefaults()
+        match gio.FileGetContents(path) {
+            Ok(contents): {
+                match contents.Text() {
+                    Some(data): { modes = FocusModeSetFromData(data) }
+                    None: {}
+                }
+            }
+            Err(problem): { discard problem }
+        }
+        focusManager.Edit(fn(&s focusManagerState) void capture(modes) {
+            s.modes = modes.Clone()
+            s.modesGeneration += 1
+        })
+    }
+
+    /// FocusManager.save_modes.
+    fn SaveModes(self) void {
+        const path = focusManager.Edit(fn(&s focusManagerState) String {
+            s.saving = true
+            text.Copy(s.path)
+        })
+        discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+        const data = focusManager.Edit(fn(&s focusManagerState) String { s.modes.ToData() })
+        match gio.FileSetContentsFull(path, bytes.FromText(data), gio.FileSetContentsFlagsConsistent(), 384) {
+            Ok: {}
+            Err(problem): sit.Warning("", "focus: could not save modes: " + problem.Message)
+        }
+        discard sit.AddTimeout(sit.PriorityDefault(), 500, fn() bool {
+            focusManager.Edit(fn(&s focusManagerState) void { s.saving = false })
+            false
+        })
+        self.Evaluate()
+        self.emitModesChanged()
+    }
+
+    /// FocusManager.add_mode.
+    fn AddMode(self, name String, iconName String) FocusMode {
+        const mode = focusManager.Edit(fn(&s focusManagerState) FocusMode capture(name, iconName) {
+            const mode = NewFocusMode(s.modes.UniqueId(name), text.Copy(name), text.Copy(iconName), false)
+            s.modes.Modes.Push(mode.Clone())
+            mode
+        })
+        self.SaveModes()
+        mode
+    }
+
+    /// FocusManager.remove_mode.
+    fn RemoveMode(self, id String) void {
+        const removed = focusManager.Edit(fn(&s focusManagerState) bool capture(id) {
+            const index = s.modes.IndexOf(id) else { return false }
+            if col.At(s.modes.Modes, index).Builtin return false
+            discard s.modes.Modes.RemoveAt(index)
+            true
+        })
+        if !removed return
+        match focusManagerNotif() {
+            Some(notif): {
+                if notif.GetString("focus-mode") == id { discard notif.SetString("focus-mode", FocusModeDoNotDisturb()) }
+            }
+            None: {}
+        }
+        self.SaveModes()
+    }
+
+    /// FocusManager.manual_mode_id.
+    fn ManualModeId(self) String {
+        const notif = focusManagerNotif() else { return FocusModeDoNotDisturb() }
+        notif.GetString("focus-mode")
+    }
+
+    /// FocusManager.activate.
+    fn Activate(self, id String, minutes u32) void {
+        if self.Modes().Find(id).IsNone() return
+        match focusManagerNotif() {
+            Some(notif): {
+                discard notif.SetString("focus-mode", id)
+                var end i64 = 0
+                if minutes > 0 { end = gio.GetRealTime() / 1000000 + i64.From(minutes) * 60 }
+                discard notif.SetInt64("focus-until", end)
+            }
+            None: {}
+        }
+        discard focusManagerDesktop().SetBoolean("do-not-disturb", true)
+        self.Evaluate()
+    }
+
+    /// FocusManager.deactivate.
+    fn Deactivate(self) void {
+        const state = self.State()
+        if state.Active() {
+            const byProfile = match state.Reason {
+                Profile: true
+                _: false
+            }
+            if byProfile {
+                const client = sinty.ProfilesClientDefault()
+                if client.Available() { client.Deactivate(fn(problem String) void { discard problem }) }
+                return
+            }
+        }
+        discard focusManagerDesktop().SetBoolean("do-not-disturb", false)
+        match focusManagerNotif() {
+            Some(notif): { discard notif.SetInt64("focus-until", 0) }
+            None: {}
+        }
+        self.Evaluate()
+    }
+
+    /// FocusManager.toggle.
+    fn Toggle(self) void {
+        if self.State().Active() {
+            self.Deactivate()
+            return
+        }
+        self.Activate(self.ManualModeId(), 0)
+    }
+
+    /// FocusManager.begin_presenting.
+    fn BeginPresenting(self, sender String, reason String) u32 {
+        const cookie = focusManager.Edit(fn(&s focusManagerState) u32 capture(sender) {
+            const cookie = s.nextCookie
+            s.nextCookie += 1
+            s.presenters.Push(focusPresenter { cookie = cookie sender = text.Copy(sender) })
+            cookie
+        })
+        const watched = focusManager.Edit(fn(&s focusManagerState) bool capture(sender) {
+            var found = false
+            s.watches.Each(fn(index i32, watch focusWatch) void capture(sender, &found) {
+                discard index
+                if watch.sender == sender { found = true }
+            })
+            found
+        })
+        if sender != "" && !watched {
+            match sinty.SessionBus() {
+                Ok(bus): {
+                    const manager = FocusManager {}
+                    const owner = text.Copy(sender)
+                    const id = bus.WatchName(sender, fn(present bool) void capture(manager, owner) {
+                        if !present { manager.dropSender(owner) }
+                    })
+                    focusManager.Edit(fn(&s focusManagerState) void capture(sender, id) {
+                        s.watches.Push(focusWatch { sender = text.Copy(sender) id = id })
+                    })
+                }
+                Err(problem): { discard problem }
+            }
+        }
+        sit.Debug("", "focus: presenting started by " + sender + " (" + reason + ")")
+        self.Evaluate()
+        cookie
+    }
+
+    /// FocusManager.end_presenting.
+    fn EndPresenting(self, cookie u32) void {
+        const removed = focusManager.Edit(fn(&s focusManagerState) bool capture(cookie) {
+            var index = 0
+            while index < s.presenters.Len() {
+                if col.At(s.presenters, index).cookie == cookie {
+                    discard s.presenters.RemoveAt(index)
+                    return true
+                }
+                index += 1
+            }
+            false
+        })
+        if !removed return
+        self.Evaluate()
+    }
+
+    fn dropSender(self, sender String) void {
+        const unwatch = focusManager.Edit(fn(&s focusManagerState) u32 capture(sender) {
+            var index = 0
+            while index < s.presenters.Len() {
+                if col.At(s.presenters, index).sender == sender {
+                    discard s.presenters.RemoveAt(index)
+                    continue
+                }
+                index += 1
+            }
+            var id u32 = 0
+            index = 0
+            while index < s.watches.Len() {
+                const watch = col.At(s.watches, index)
+                if watch.sender == sender {
+                    id = watch.id
+                    discard s.watches.RemoveAt(index)
+                    break
+                }
+                index += 1
+            }
+            id
+        })
+        if unwatch != 0 { sinty.UnwatchBusName(unwatch) }
+        self.Evaluate()
+    }
+
+    fn updateFullscreen(self) void {
+        const fs = AppSystemDefault().HasAnyFullscreenWindow() || services.GameModeManagerDefault().Active()
+        const changed = focusManager.Edit(fn(&s focusManagerState) bool capture(fs) {
+            if s.fullscreen == fs return false
+            s.fullscreen = fs
+            true
+        })
+        if !changed return
+        self.Evaluate()
+    }
+
+    fn scheduleTick(self) void {
+        const previous = focusManager.Edit(fn(&s focusManagerState) u32 {
+            const was = s.tickId
+            s.tickId = 0
+            was
+        })
+        if previous != 0 { sit.RemoveSource(previous) }
+        var second i32 = 0
+        match gio.NewDateTimeNowLocal() {
+            Some(now): { second = now.GetSecond() }
+            None: {}
+        }
+        var wait = 60 - second
+        if wait == 0 { wait = 60 }
+        const seconds = u32.From(wait) else { 60 }
+        const manager = FocusManager {}
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(manager) {
+            focusManager.Edit(fn(&s focusManagerState) void { s.tickId = 0 })
+            manager.Evaluate()
+            manager.scheduleTick()
+            false
+        })
+        focusManager.Edit(fn(&s focusManagerState) void capture(id) { s.tickId = id })
+    }
+
+    /// FocusManager.evaluate.
+    fn Evaluate(self) void {
+        var manual = ""
+        const notif = focusManagerNotif()
+        var end i64 = 0
+        match notif {
+            Some(settings): { end = settings.GetInt64("focus-until") }
+            None: {}
+        }
+        const desktop = focusManagerDesktop()
+        if desktop.GetBoolean("do-not-disturb") {
+            if end > 0 && gio.GetRealTime() / 1000000 >= end {
+                match notif {
+                    Some(settings): { discard settings.SetInt64("focus-until", 0) }
+                    None: {}
+                }
+                discard desktop.SetBoolean("do-not-disturb", false)
+                return
+            }
+            manual = self.ManualModeId()
+            if self.Modes().Find(manual).IsNone() { manual = FocusModeDoNotDisturb() }
+        }
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const decision = focusManager.Edit(fn(&s focusManagerState) bool capture(manual, now, end) {
+            var next = s.modes.Evaluate(manual, now, false, false)
+            const manualReason = match next.Reason {
+                Manual: true
+                _: false
+            }
+            var origin = ""
+            if manualReason {
+                match next.Mode {
+                    Some(mode): { origin = "m" + focusGeneration(s.modesGeneration) + ":" + mode.Id }
+                    None: {}
+                }
+            }
+            if !manualReason {
+                next = NewFocusState(.None, .None)
+                if s.profileSilences {
+                    match s.profile {
+                        Some(profile): {
+                            next = NewFocusState(.Some(profile.Clone()), .Profile)
+                            origin = "p" + focusGeneration(s.profileGeneration)
+                        }
+                        None: {}
+                    }
+                }
+            }
+            var newUntil i64 = 0
+            if manualReason { newUntil = end }
+            var oldId = ""
+            match s.state.Mode {
+                Some(mode): { oldId = text.Copy(mode.Id) }
+                None: {}
+            }
+            var newId = ""
+            match next.Mode {
+                Some(mode): { newId = text.Copy(mode.Id) }
+                None: {}
+            }
+            var differs = oldId != newId || FocusReasonToId(s.state.Reason) != FocusReasonToId(next.Reason) || s.until != newUntil
+            if next.Active() && s.state.Active() && origin != s.stateOrigin { differs = true }
+            if differs {
+                var label = newId
+                if label == "" { label = "off" }
+                sit.Debug("", "focus: " + label + " (" + FocusReasonToId(next.Reason) + ")")
+            }
+            s.state = next
+            s.stateOrigin = origin
+            s.until = newUntil
+            differs
+        })
+        if decision { self.emitChanged() }
+    }
+}
+
+fn focusGeneration(value u64) String {
+    gio.StrdupPrintf("%u", [gio.PrintfU(value)])
+}
+
+struct focusServiceState {
+    connection Option<sinty.Bus>
+    export Option<own sinty.Export>
+}
+
+@threadlocal
+var focusService focusServiceState = focusServiceState { connection = .None export = .None }
+
+/// FocusService: the dev.sinty.Focus1 object.
+struct FocusService {
+    manager FocusManager
+}
+
+fn focusServicePath() String { "/dev/sinty/Focus" }
+fn focusServiceInterface() String { "dev.sinty.Focus1" }
+
+fn focusServiceXml() String {
+    "<node><interface name=\"dev.sinty.Focus1\">" +
+        "<method name=\"GetStatus\"><arg type=\"a{sv}\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"ListModes\"><arg type=\"as\" name=\"ids\" direction=\"out\"/><arg type=\"as\" name=\"names\" direction=\"out\"/>" +
+        "<arg type=\"as\" name=\"icons\" direction=\"out\"/></method>" +
+        "<method name=\"Activate\"><arg type=\"s\" name=\"mode_id\" direction=\"in\"/><arg type=\"u\" name=\"minutes\" direction=\"in\"/></method>" +
+        "<method name=\"Deactivate\"></method>" +
+        "<method name=\"BeginPresenting\"><arg type=\"s\" name=\"reason\" direction=\"in\"/><arg type=\"u\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"EndPresenting\"><arg type=\"u\" name=\"cookie\" direction=\"in\"/></method>" +
+        "<signal name=\"StatusChanged\"><arg type=\"a{sv}\" name=\"status\"/></signal>" +
+        "<property type=\"b\" name=\"Active\" access=\"read\"/>" +
+        "<property type=\"s\" name=\"ModeId\" access=\"read\"/>" +
+        "<property type=\"s\" name=\"ModeName\" access=\"read\"/>" +
+        "<property type=\"s\" name=\"IconName\" access=\"read\"/>" +
+        "<property type=\"s\" name=\"Reason\" access=\"read\"/>" +
+        "<property type=\"x\" name=\"Until\" access=\"read\"/>" +
+        "</interface></node>"
+}
+
+/// new FocusService(manager).
+fn NewFocusService(manager FocusManager) FocusService {
+    const focus = FocusService { manager = manager }
+    discard manager.OnChanged(fn() void capture(focus) {
+        const status = focus.GetStatus()
+        focus.emitPropertiesChanged()
+        focus.emitStatusChanged(status)
+    })
+    focus
+}
+
+methods FocusService {
+    /// FocusService.active.
+    fn Active(self) bool { self.manager.State().Active() }
+
+    /// FocusService.mode_id.
+    fn ModeId(self) String {
+        match self.manager.State().Mode {
+            Some(mode): mode.Id
+            None: ""
+        }
+    }
+
+    /// FocusService.mode_name.
+    fn ModeName(self) String {
+        match self.manager.State().Mode {
+            Some(mode): FocusManagerDisplayName(mode)
+            None: ""
+        }
+    }
+
+    /// FocusService.icon_name.
+    fn IconName(self) String {
+        match self.manager.State().Mode {
+            Some(mode): mode.IconName
+            None: ""
+        }
+    }
+
+    /// FocusService.reason.
+    fn Reason(self) String { FocusReasonToId(self.manager.State().Reason) }
+
+    /// FocusService.until.
+    fn Until(self) i64 { self.manager.Until() }
+
+    fn properties(self) sinty.Variant {
+        var changed = sinty.NewVariantBuilder("a{sv}")
+        changed.AddEntry("Active", sinty.VariantBool(self.Active()))
+        changed.AddEntry("ModeId", sinty.VariantText(self.ModeId()))
+        changed.AddEntry("ModeName", sinty.VariantText(self.ModeName()))
+        changed.AddEntry("IconName", sinty.VariantText(self.IconName()))
+        changed.AddEntry("Reason", sinty.VariantText(self.Reason()))
+        changed.AddEntry("Until", sinty.VariantInt64(self.Until()))
+        changed.End()
+    }
+
+    fn emitPropertiesChanged(self) void {
+        const bus = focusService.Edit(fn(&s focusServiceState) Option<sinty.Bus> { s.connection }) else { return }
+        bus.Emit(focusServicePath(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            sinty.VariantTuple3(sinty.VariantText(focusServiceInterface()), self.properties(), sinty.NewVariantBuilder("as").End()))
+    }
+
+    fn emitStatusChanged(self, status sinty.Variant) void {
+        const bus = focusService.Edit(fn(&s focusServiceState) Option<sinty.Bus> { s.connection }) else { return }
+        bus.Emit(focusServicePath(), focusServiceInterface(), "StatusChanged", sinty.VariantTuple1(status))
+    }
+
+    /// FocusService.get_status.
+    fn GetStatus(self) sinty.Variant {
+        var t = sinty.NewVariantBuilder("a{sv}")
+        t.AddEntry("active", sinty.VariantBool(self.Active()))
+        t.AddEntry("mode-id", sinty.VariantText(self.ModeId()))
+        t.AddEntry("mode-name", sinty.VariantText(self.ModeName()))
+        t.AddEntry("icon-name", sinty.VariantText(self.IconName()))
+        t.AddEntry("reason", sinty.VariantText(self.Reason()))
+        t.AddEntry("until", sinty.VariantInt64(self.Until()))
+        t.End()
+    }
+
+    /// FocusService.list_modes.
+    fn ListModes(self) sinty.Variant {
+        var ids = sinty.NewVariantBuilder("as")
+        var names = sinty.NewVariantBuilder("as")
+        var icons = sinty.NewVariantBuilder("as")
+        self.manager.Modes().Modes.Each(fn(index i32, mode FocusMode) void capture(&ids, &names, &icons) {
+            discard index
+            ids.Add(sinty.VariantText(mode.Id))
+            names.Add(sinty.VariantText(FocusManagerDisplayName(mode)))
+            icons.Add(sinty.VariantText(mode.IconName))
+        })
+        sinty.VariantTuple3(ids.End(), names.End(), icons.End())
+    }
+
+    fn property(self, name String) Option<sinty.Variant> {
+        if name == "Active" return .Some(sinty.VariantBool(self.Active()))
+        if name == "ModeId" return .Some(sinty.VariantText(self.ModeId()))
+        if name == "ModeName" return .Some(sinty.VariantText(self.ModeName()))
+        if name == "IconName" return .Some(sinty.VariantText(self.IconName()))
+        if name == "Reason" return .Some(sinty.VariantText(self.Reason()))
+        if name == "Until" return .Some(sinty.VariantInt64(self.Until()))
+        .None
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            if call.Method == "GetAll" {
+                call.ReturnPropertiesAll(self.properties())
+                return
+            }
+            const name = parameters.At(1).Text()
+            const value = self.property(name) else {
+                call.FailNoSuchProperty(name)
+                return
+            }
+            if call.Method == "Get" {
+                call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+                return
+            }
+            call.FailPropertyNotWritable(name)
+            return
+        }
+        if call.Method == "GetStatus" {
+            call.Return(sinty.VariantTuple1(self.GetStatus()))
+            return
+        }
+        if call.Method == "ListModes" {
+            call.Return(self.ListModes())
+            return
+        }
+        if call.Method == "Activate" {
+            const modeId = parameters.At(0).Text()
+            if self.manager.Modes().Find(modeId).IsNone() {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "No Focus mode named " + modeId)
+                return
+            }
+            self.manager.Activate(modeId, parameters.At(1).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Deactivate" {
+            self.manager.Deactivate()
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "BeginPresenting" {
+            const cookie = self.manager.BeginPresenting(call.Sender, parameters.At(0).Text())
+            call.Return(sinty.VariantTuple1(sinty.VariantUint32(cookie)))
+            return
+        }
+        if call.Method == "EndPresenting" {
+            self.manager.EndPresenting(parameters.At(0).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+}
+
+/// FocusService.export.
+fn FocusServiceExport() void {
+    const focus = NewFocusService(FocusManagerDefault())
+    const bus = sinty.SessionBus() else { return }
+    discard bus.OwnNameWith("dev.sinty.Focus", 0, fn() void {
+        sit.Warning("", "focus: lost name dev.sinty.Focus")
+    })
+    match bus.Export(focusServicePath(), focusServiceXml(), focusServiceInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void capture(focus) {
+        focus.answer(call, parameters)
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            focusService.Edit(fn(&s focusServiceState) void capture(&pending, bus) {
+                s.export = replace pending with .None
+                s.connection = .Some(bus)
+            })
+        }
+        Err(problem): sit.Warning("", "focus: could not export dev.sinty.Focus1: " + problem)
+    }
+}

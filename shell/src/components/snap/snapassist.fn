@@ -1,0 +1,420 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import std.text
+
+fn snapAssistZoneInset() i32 { 8 }
+fn snapAssistThumbW() i32 { 220 }
+fn snapAssistThumbH() i32 { 138 }
+
+/// The window and zone a SnapAssist reports through window_chosen.
+struct SnapAssistChoice {
+    Handle String
+    Zone SnapZone
+}
+
+struct snapAssistState {
+    stage sit.Fixed
+    area SnapRect
+    monitorGeometry sit.Rectangle
+    zones col.Vec<SnapZone>
+    zoneIndex i32
+    candidates col.Vec<AppSystemWindow>
+    zoneWidgets col.Vec<sit.WidgetRef>
+    cards col.Vec<sit.WidgetRef>
+    closing bool
+    windowChosen sinty.HandlersOf<SnapAssistChoice>
+}
+
+@threadlocal
+var snapAssists col.Map<snapAssistState> = col.NewMap<snapAssistState>()
+
+fn snapAssistWith<R>(key String, $fallback R, read fn(&snapAssistState) R) R {
+    var result Option<R> = .None
+    snapAssists.Edit(fn(&table col.Map<snapAssistState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&state snapAssistState) void capture(read, &result) { result = .Some(read(&state)) })
+    })
+    result else { $fallback }
+}
+
+fn snapWidgetsCopy(list col.Vec<sit.WidgetRef>) col.Vec<sit.WidgetRef> {
+    var copied = col.NewVec<sit.WidgetRef>()
+    list.Each(fn(index i32, widget sit.WidgetRef) void capture(&copied) {
+        discard index
+        copied.Push(widget)
+    })
+    copied
+}
+
+fn snapZonesCopy(list col.Vec<SnapZone>) col.Vec<SnapZone> {
+    var copied = col.NewVec<SnapZone>()
+    list.Each(fn(index i32, zone SnapZone) void capture(&copied) {
+        discard index
+        copied.Push(zone)
+    })
+    copied
+}
+
+fn snapWindowsCopy(list col.Vec<AppSystemWindow>) col.Vec<AppSystemWindow> {
+    var copied = col.NewVec<AppSystemWindow>()
+    list.Each(fn(index i32, win AppSystemWindow) void capture(&copied) {
+        discard index
+        copied.Push(win)
+    })
+    copied
+}
+
+fn snapAssistIcon(win AppSystemWindow, size i32) sit.Image {
+    const icon = sit.NewImage()
+    icon.SetPixelSize(size)
+    match win.Gicon() {
+        Some(gicon): icon.SetFromGicon($gicon)
+        None: icon.SetFromIconName(win.IconName())
+    }
+    icon
+}
+
+/// Singularity.SnapAssist: after a window snaps, the other zones of its layout offered one by one with the other
+/// windows of the workspace to fill them.
+struct SnapAssist {
+    Window sit.Window
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn change(self, apply fn(&snapAssistState) void) void {
+        const key = self.key()
+        snapAssists.Edit(fn(&table col.Map<snapAssistState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state snapAssistState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// SnapAssist.is_open.
+    fn IsOpen(self) bool {
+        const closing = snapAssistWith<bool>(self.key(), true, fn(&state snapAssistState) bool { state.closing })
+        self.Window.GetVisible() && !closing
+    }
+
+    /// SnapAssist.window_chosen.
+    fn OnWindowChosen(self, $handler fn(SnapAssistChoice) void) i32 {
+        var pending Option<fn(SnapAssistChoice) void> = .Some(handler)
+        snapAssistWith<i32>(self.key(), -1, fn(&state snapAssistState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.windowChosen.Add($callback)
+        })
+    }
+
+    fn emitWindowChosen(self, choice SnapAssistChoice) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatchOf<SnapAssistChoice>> = .None
+        self.change(fn(&state snapAssistState) void capture(&batch) { batch = .Some(state.windowChosen.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(choice)
+        var back Option<sinty.HandlerBatchOf<SnapAssistChoice>> = .Some(handlers)
+        snapAssists.Edit(fn(&table col.Map<snapAssistState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state snapAssistState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.windowChosen.Restore($found)
+            })
+        })
+    }
+
+    /// SnapAssist.open: false when there is no zone left or no other window to suggest.
+    fn Open(self, monitor Option<sit.Monitor>, area SnapRect, zones col.Vec<SnapZone>, snapped String) bool {
+        var candidates = col.NewVec<AppSystemWindow>()
+        AppSystemDefault().GetActiveWorkspaceWindows().Each(fn(index i32, win AppSystemWindow) void capture(snapped, &candidates) {
+            discard index
+            if text.Equal(win.Handle(), snapped) || win.IsFullscreen() return
+            candidates.Push(win)
+        })
+        const zoneCount = zones.Len()
+        const candidateCount = candidates.Len()
+        var pendingZones Option<col.Vec<SnapZone>> = .Some(snapZonesCopy(zones))
+        var pendingCandidates Option<col.Vec<AppSystemWindow>> = .Some(candidates)
+        self.change(fn(&state snapAssistState) void capture(area, &pendingZones, &pendingCandidates) {
+            state.closing = false
+            state.area = area
+            const keptZones = replace pendingZones with .None else { return }
+            state.zones = keptZones
+            state.zoneIndex = 0
+            const keptCandidates = replace pendingCandidates with .None else { return }
+            state.candidates = keptCandidates
+        })
+        if zoneCount == 0 || candidateCount == 0 return false
+        var geometry = sit.Rectangle { X = area.X Y = area.Y Width = area.Width Height = area.Height }
+        match monitor {
+            Some(found): {
+                geometry = found.GetGeometry()
+                sit.LayerSetMonitor(self.Window, found)
+            }
+            None: {}
+        }
+        self.change(fn(&state snapAssistState) void capture(geometry) { state.monitorGeometry = geometry })
+        self.Window.Present()
+        self.buildZones()
+        true
+    }
+
+    fn localRect(self, zone SnapZone) SnapRect {
+        const area = snapAssistWith<SnapRect>(self.key(), SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }, fn(&state snapAssistState) SnapRect { state.area })
+        const mg = snapAssistWith<sit.Rectangle>(self.key(), sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 },
+            fn(&state snapAssistState) sit.Rectangle { state.monitorGeometry })
+        const r = zone.RectIn(area)
+        const inset = snapAssistZoneInset()
+        SnapRect { X = r.X - mg.X + inset Y = r.Y - mg.Y + inset Width = r.Width - inset * 2 Height = r.Height - inset * 2 }
+    }
+
+    fn clearZones(self) void {
+        var widgets = col.NewVec<sit.WidgetRef>()
+        var stage Option<sit.Fixed> = .None
+        self.change(fn(&state snapAssistState) void capture(&widgets, &stage) {
+            widgets = snapWidgetsCopy(state.zoneWidgets)
+            state.zoneWidgets.Clear()
+            stage = .Some(state.stage)
+        })
+        const fixed = stage else { return }
+        widgets.Each(fn(index i32, widget sit.WidgetRef) void capture(fixed) {
+            discard index
+            fixed.Remove(widget)
+        })
+    }
+
+    fn buildZones(self) void {
+        self.clearZones()
+        self.change(fn(&state snapAssistState) void { state.cards.Clear() })
+        var zones = col.NewVec<SnapZone>()
+        var zoneIndex = 0
+        var stage Option<sit.Fixed> = .None
+        self.change(fn(&state snapAssistState) void capture(&zones, &zoneIndex, &stage) {
+            zones = snapZonesCopy(state.zones)
+            zoneIndex = state.zoneIndex
+            stage = .Some(state.stage)
+        })
+        const fixed = stage else { return }
+        const assist = self
+        zones.Each(fn(i i32, zone SnapZone) void capture(assist, zoneIndex, fixed) {
+            if i < zoneIndex return
+            const rect = assist.localRect(zone)
+            const zoneBox = sit.NewBox(.Vertical, 12)
+            zoneBox.AddCssClass("snap-assist-zone")
+            zoneBox.SetSizeRequest(math.MaxInt(rect.Width, 40), math.MaxInt(rect.Height, 40))
+            if i == zoneIndex {
+                zoneBox.AddCssClass("active")
+                zoneBox.Append(assist.buildCards(rect))
+            }
+            const bin = sinty.NewMotionBin(zoneBox)
+            fixed.Put(bin.Widget, f64.From(rect.X), f64.From(rect.Y))
+            const placed = bin.Widget.AsWidget()
+            assist.change(fn(&state snapAssistState) void capture(placed) { state.zoneWidgets.Push(placed) })
+            discard sinty.Reveal(zoneBox.AsWidget(), .Fade, 0)
+        })
+        var cards = col.NewVec<sit.WidgetRef>()
+        self.change(fn(&state snapAssistState) void capture(&cards) { cards = snapWidgetsCopy(state.cards) })
+        if cards.Len() > 0 { discard sinty.Cascade(cards, .ScaleFade, sinty.StaggerStep(), sinty.StaggerCap()) }
+    }
+
+    fn buildCards(self, rect SnapRect) sit.WidgetRef {
+        const flow = sit.NewFlowBox()
+        flow.AddCssClass("snap-assist-grid")
+        flow.SetSelectionMode(.None)
+        flow.SetActivateOnSingleClick(true)
+        flow.SetHomogeneous(true)
+        flow.SetColumnSpacing(12)
+        flow.SetRowSpacing(12)
+        flow.SetValign(.Center)
+        flow.SetHalign(.Center)
+        var candidates = col.NewVec<AppSystemWindow>()
+        self.change(fn(&state snapAssistState) void capture(&candidates) { candidates = snapWindowsCopy(state.candidates) })
+        var columns = math.MaxInt(1, (rect.Width - 40) / (snapAssistThumbW() + 32))
+        columns = math.MinInt(columns, candidates.Len())
+        const perLine = u32.From(columns) else { 1 }
+        flow.SetMinChildrenPerLine(perLine)
+        flow.SetMaxChildrenPerLine(perLine)
+        const assist = self
+        candidates.Each(fn(index i32, win AppSystemWindow) void capture(assist, flow) {
+            discard index
+            const card = assist.buildCard(win)
+            const bin = sinty.NewMotionBin(card)
+            const child = sit.NewFlowBoxChild()
+            child.SetHalign(.Center)
+            child.SetChild(bin.Widget)
+            sinty.SetWidgetData(child, "snap-window", win.Handle())
+            flow.Append(child)
+            const cardRef = card.AsWidget()
+            assist.change(fn(&state snapAssistState) void capture(cardRef) { state.cards.Push(cardRef) })
+        })
+        discard flow.OnChildActivated(fn(child sit.FlowBoxChild) void capture(assist) {
+            const handle = sinty.WidgetData(child, "snap-window") else { return }
+            assist.choose(handle)
+        })
+        const scroller = sit.NewScrolledWindow()
+        scroller.SetPolicy(.Never, .Automatic)
+        scroller.SetVexpand(true)
+        scroller.SetChild(.Some(flow.AsWidget()))
+        scroller.AsWidget()
+    }
+
+    fn buildCard(self, win AppSystemWindow) sit.Box {
+        const card = sit.NewBox(.Vertical, 8)
+        card.AddCssClass("snap-assist-card")
+        card.SetSizeRequest(snapAssistThumbW(), -1)
+        card.SetHalign(.Center)
+        const header = sit.NewBox(.Horizontal, 8)
+        header.Append(snapAssistIcon(win, 24))
+        const title = sit.NewLabel(win.Title())
+        title.SetEllipsize(.End)
+        title.SetHexpand(true)
+        title.SetHalign(.Start)
+        title.AddCssClass("snap-assist-card-title")
+        header.Append(title)
+        card.Append(header)
+        const frame = sit.NewBox(.Vertical, 0)
+        frame.AddCssClass("snap-assist-thumb")
+        frame.SetSizeRequest(snapAssistThumbW(), snapAssistThumbH())
+        frame.SetHexpand(false)
+        frame.SetVexpand(false)
+        frame.SetOverflow(.Hidden)
+        const picture = sit.NewPicture()
+        picture.SetContentFit(.Contain)
+        picture.SetCanShrink(true)
+        picture.SetHexpand(true)
+        picture.SetVexpand(true)
+        const placeholder = snapAssistIcon(win, 64)
+        placeholder.SetVexpand(true)
+        frame.Append(placeholder)
+        const assist = self
+        PreviewCacheDefault().Request(.Some(win.Handle()), snapAssistThumbW(), snapAssistThumbH(), fn(texture Option<sit.Texture>) void capture(assist, picture, frame, placeholder) {
+            const found = texture else { return }
+            const closing = snapAssistWith<bool>(assist.key(), true, fn(&state snapAssistState) bool { state.closing })
+            if closing return
+            picture.SetPaintable(found)
+            frame.Remove(placeholder)
+            frame.Append(picture)
+        })
+        card.Append(frame)
+        card
+    }
+
+    fn choose(self, handle String) void {
+        var zone Option<SnapZone> = .None
+        self.change(fn(&state snapAssistState) void capture(&zone) {
+            if state.zoneIndex >= state.zones.Len() return
+            const at = state.zoneIndex
+            state.zones.Each(fn(index i32, candidate SnapZone) void capture(at, &zone) {
+                if index == at { zone = .Some(candidate) }
+            })
+        })
+        const chosen = zone else { return }
+        self.emitWindowChosen(SnapAssistChoice { Handle = text.Copy(handle) Zone = chosen })
+        var finished = false
+        self.change(fn(&state snapAssistState) void capture(handle, &finished) {
+            var kept = col.NewVec<AppSystemWindow>()
+            state.candidates.Each(fn(index i32, win AppSystemWindow) void capture(handle, &kept) {
+                discard index
+                if !text.Equal(win.Handle(), handle) { kept.Push(win) }
+            })
+            state.candidates = kept
+            state.zoneIndex += 1
+            finished = state.zoneIndex >= state.zones.Len() || state.candidates.Len() == 0
+        })
+        if finished {
+            self.Dismiss()
+            return
+        }
+        self.buildZones()
+    }
+
+    /// SnapAssist.dismiss.
+    fn Dismiss(self) void {
+        const closing = snapAssistWith<bool>(self.key(), true, fn(&state snapAssistState) bool { state.closing })
+        if !self.Window.GetVisible() || closing return
+        self.change(fn(&state snapAssistState) void { state.closing = true })
+        var widgets = col.NewVec<sit.WidgetRef>()
+        self.change(fn(&state snapAssistState) void capture(&widgets) { widgets = snapWidgetsCopy(state.zoneWidgets) })
+        if widgets.Len() == 0 {
+            self.finishDismiss()
+            return
+        }
+        var last Option<sinty.AnimationGroup> = .None
+        widgets.Each(fn(index i32, widget sit.WidgetRef) void capture(&last) {
+            discard index
+            last = .Some(sinty.Conceal(widget, .Fade, 0))
+        })
+        const group = last else { return }
+        const assist = self
+        group.OnDone(fn() void capture(assist) { assist.finishDismiss() })
+    }
+
+    fn finishDismiss(self) void {
+        var wasClosing = false
+        self.change(fn(&state snapAssistState) void capture(&wasClosing) {
+            wasClosing = state.closing
+            state.closing = false
+        })
+        if !wasClosing return
+        self.clearZones()
+        CloseLayerWindow(self.Window)
+    }
+}
+
+/// new SnapAssist(app).
+fn NewSnapAssist(app sit.Application) SnapAssist {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-snap-assist")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("snap-assist-window")
+    const stage = sit.NewFixed()
+    stage.SetHexpand(true)
+    stage.SetVexpand(true)
+    window.SetChild(.Some(stage.AsWidget()))
+    const assist = SnapAssist { Window = window }
+    const key = assist.key()
+    snapAssists.Edit(fn(&table col.Map<snapAssistState>) void capture(key, stage) {
+        table.Set(text.Copy(key), snapAssistState {
+            stage = stage area = SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }
+            monitorGeometry = sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 }
+            zones = col.NewVec<SnapZone>() zoneIndex = 0 candidates = col.NewVec<AppSystemWindow>()
+            zoneWidgets = col.NewVec<sit.WidgetRef>() cards = col.NewVec<sit.WidgetRef>() closing = false
+            windowChosen = sinty.NewHandlersOf<SnapAssistChoice>()
+        })
+    })
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(n i32, x f64, y f64) void capture(assist, stage) {
+        discard n
+        const picked = stage.Pick(x, y, sit.PickFlagsDefault()) else {
+            assist.Dismiss()
+            return
+        }
+        if text.Equal(sinty.WidgetKey(picked), sinty.WidgetKey(stage)) { assist.Dismiss() }
+    })
+    stage.AddController(click)
+    sinty.TrackBackgroundEffect(window, fn() col.Vec<sit.WidgetRef> capture(assist) {
+        var widgets = col.NewVec<sit.WidgetRef>()
+        assist.change(fn(&state snapAssistState) void capture(&widgets) { widgets = snapWidgetsCopy(state.zoneWidgets) })
+        widgets
+    })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(assist) {
+        discard code
+        discard state
+        if keyval == 65307 {
+            assist.Dismiss()
+            return true
+        }
+        false
+    })
+    window.AddController(keys)
+    assist
+}

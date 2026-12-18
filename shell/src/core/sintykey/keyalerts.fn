@@ -1,0 +1,188 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+
+struct keyAlertsState {
+    proxy Option<sinty.BusProxy>
+    states col.Map<String>
+    owners col.Map<String>
+    shown col.Vec<u32>
+    openRequested sinty.HandlersOf<String>
+}
+
+@threadlocal
+var keyAlerts keyAlertsState = keyAlertsState {
+    proxy = .None states = col.NewMap<String>() owners = col.NewMap<String>() shown = col.NewVec<u32>()
+    openRequested = sinty.NewHandlersOf<String>()
+}
+
+/// SintyKey.Alerts.
+struct KeyAlerts {}
+
+fn keyAlertsShown(id u32) bool {
+    keyAlerts.Edit(fn(&s keyAlertsState) bool capture(id) {
+        var index = 0
+        while index < s.shown.Len() {
+            if col.At(s.shown, index) == id return true
+            index += 1
+        }
+        false
+    })
+}
+
+/// new SintyKey.Alerts().
+fn NewKeyAlerts() KeyAlerts {
+    const alerts = KeyAlerts {}
+    const notifications = SystemMonitorDefault().Notifications()
+    discard notifications.OnActionInvoked(fn(answer NotificationAnswer) void capture(alerts) {
+        if keyAlertsShown(answer.Id) && answer.Value == "default" { alerts.emitOpenRequested("sinty-key") }
+    })
+    discard notifications.OnNotificationClosed(fn(closure NotificationClosure) void {
+        const id = closure.Id
+        keyAlerts.Edit(fn(&s keyAlertsState) void capture(id) {
+            var index = 0
+            while index < s.shown.Len() {
+                if col.At(s.shown, index) == id {
+                    discard s.shown.RemoveAt(index)
+                    return
+                }
+                index += 1
+            }
+        })
+    })
+    if gio.FileTest("/run/sinty-key/guest", gio.FileTestExists()) {
+        alerts.post(gio.Gettext("Guest Mode"),
+            gio.Gettext("Unknown Sinty Key. Files stay on the Key, nothing stays on this computer."), "sinty-key-guest")
+    }
+    if !KeyClientInstalled() return alerts
+    alerts.connectBus()
+    alerts
+}
+
+methods KeyAlerts {
+    /// SintyKey.Alerts.open_requested.
+    fn OnOpenRequested(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        keyAlerts.Edit(fn(&s keyAlertsState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.openRequested.Add($callback)
+        })
+    }
+
+    fn emitOpenRequested(self, page String) void {
+        const handlers = keyAlerts.Edit(fn(&s keyAlertsState) sinty.HandlerBatchOf<String> { s.openRequested.Take() })
+        handlers.Call(text.Copy(page))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        keyAlerts.Edit(fn(&s keyAlertsState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.openRequested.Restore($restored)
+        })
+    }
+
+    fn connectBus(self) void {
+        const alerts = KeyAlerts {}
+        sinty.NewBusProxyForBus(true, sinty.BusProxyFlagsDoNotAutoStart(), "dev.sinty.Key1", "/dev/sinty/Key1", "dev.sinty.Key1",
+            fn(result Result<sinty.BusProxy, String>) void capture(alerts) {
+                const proxy = result else { return }
+                keyAlerts.Edit(fn(&s keyAlertsState) void capture(proxy) { s.proxy = .Some(proxy) })
+                alerts.take(false)
+                if gio.CurrentUserId() == KeyClientBadgeUid() { alerts.followBadge(proxy) }
+                discard proxy.OnPropertiesChanged(fn(change sinty.BusProxyPropertiesChange) void capture(alerts) {
+                    discard change
+                    alerts.take(true)
+                })
+                discard proxy.OnNameOwnerChanged(fn() void capture(alerts) { alerts.take(false) })
+            })
+    }
+
+    fn take(self, announce bool) void {
+        const proxy = keyAlerts.Edit(fn(&s keyAlertsState) Option<sinty.BusProxy> { s.proxy }) else { return }
+        const value = proxy.GetCachedProperty("Present") else { return }
+        if !value.Is("a(ssss)") return
+        var nowStates = col.NewMap<String>()
+        var nowOwners = col.NewMap<String>()
+        const me = gio.GetUserName()
+        const states = keyAlerts.Edit(fn(&s keyAlertsState) col.Map<String> { keyAlertsCopyMap(s.states) })
+        const owners = keyAlerts.Edit(fn(&s keyAlertsState) col.Map<String> { keyAlertsCopyMap(s.owners) })
+        var index = 0
+        while index < value.Len() {
+            const entry = value.At(index)
+            index += 1
+            const device = entry.At(0).Text()
+            const owner = entry.At(2).Text()
+            const state = entry.At(3).Text()
+            nowStates.Set(device, text.Copy(state))
+            nowOwners.Set(device, owner)
+            if !announce || keyAlertsMapText(states, device) == state continue
+            if state == "locked" && !states.Has(device) {
+                self.post(gio.Gettext("Sinty Key Connected"), gio.Gettext("Unlock it with its PIN."), "sinty-key-locked")
+                continue
+            }
+            if state == "copy" && !states.Has(device) {
+                self.post(gio.Gettext("Older Sinty Key"),
+                    gio.Gettext("Older copy of a known Key. Open it with its recovery code."), "sinty-key-copy")
+            }
+        }
+        if announce {
+            var at = 0
+            while at < states.Len() {
+                const key = states.KeyAt(at)
+                const previous = keyAlertsMapText(states, key)
+                at += 1
+                if nowStates.Has(key) || previous == "locked" || previous == "copy" continue
+                self.post(gio.Gettext("Sinty Key Locked"), gio.Gettext("Removed, data locked."), "sinty-key-locked")
+                if keyAlertsMapText(owners, key) == me { services.SessionManagerDefault().LockScreen() }
+            }
+        }
+        var pendingStates Option<col.Map<String>> = .Some(nowStates)
+        var pendingOwners Option<col.Map<String>> = .Some(nowOwners)
+        keyAlerts.Edit(fn(&s keyAlertsState) void capture(&pendingStates, &pendingOwners) {
+            const takenStates = replace pendingStates with .None else { return }
+            const takenOwners = replace pendingOwners with .None else { return }
+            s.states = takenStates
+            s.owners = takenOwners
+        })
+    }
+
+    fn followBadge(self, proxy sinty.BusProxy) void {
+        const alerts = KeyAlerts {}
+        discard proxy.OnSignal(fn(event sinty.BusProxySignal) void capture(alerts) {
+            if event.Name != "BadgeKeyRemoved" return
+            alerts.post(gio.Gettext("Sinty Key Removed"),
+                gio.Gettext("Reinsert the Key within two minutes and enter its PIN, or this session closes."), "sinty-key-locked")
+            services.SessionManagerDefault().LockScreen()
+        })
+        discard services.SessionManagerDefault().ConnectSessionEnding(fn() void capture(proxy) {
+            match proxy.CallSync("EndBadge", sinty.VariantTuple0(), 0, 10000) {
+                Ok(_): {}
+                Err(problem): sit.Warning("", "Sinty Key session: " + sinty.StripRemoteError(problem))
+            }
+        })
+    }
+
+    fn post(self, summary String, body String, icon String) void {
+        var actions = col.NewVec<String>()
+        actions.Push("default")
+        actions.Push(gio.Gettext("Open Settings"))
+        const id = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Sinty Key"), 0, icon,
+            summary, body, actions, NotificationHints(col.NewMap<sinty.Variant>()), -1)
+        keyAlerts.Edit(fn(&s keyAlertsState) void capture(id) { s.shown.Push(id) })
+    }
+}
+
+fn keyAlertsMapText(values col.Map<String>, key String) String {
+    var found = ""
+    discard values.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+    found
+}
+
+fn keyAlertsCopyMap(values col.Map<String>) col.Map<String> {
+    var copied = col.NewMap<String>()
+    values.Each(fn(key String, value String) void capture(&copied) { copied.Set(key, text.Copy(value)) })
+    copied
+}

@@ -1,0 +1,562 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.led as led
+import sinty.numeric as numeric
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn ledMatrixSchema() String { "dev.sinty.desktop" }
+
+/// LedMatrixService.CUSTOM_PREFIX.
+fn LedMatrixServiceCustomPrefix() String { "custom:" }
+
+struct ledMedia {
+    playerHandler i32
+}
+
+struct ledMatrixState {
+    constructed bool
+    available bool
+    width i32
+    height i32
+    levels i32
+    firmware u32
+    enabled bool
+    sceneId String
+    context led.LedContext
+    scene led.LedScene
+    device Option<led.LedDevice>
+    settings Option<gio.Settings>
+    tickId u32
+    tickMs u32
+    retryId u32
+    lastSent Option<col.Vec<i32>>
+    started i64
+    brightness i32
+    utilization Option<services.UtilizationMonitor>
+    power Option<services.PowerManager>
+    media Option<ledMedia>
+    scenesMonitor Option<gio.FileMonitor>
+    frameRendered sinty.HandlersOf<col.Vec<i32>>
+    scenesChanged sinty.Handlers
+}
+
+@threadlocal
+var ledMatrix ledMatrixState = ledMatrixState {
+    constructed = false available = false width = 13 height = 8 levels = 8 firmware = 0 enabled = true sceneId = "clock"
+    context = led.NewLedContext() scene = led.LedSceneBuiltin("clock", 13, 8) device = .None settings = .None tickId = 0
+    tickMs = 0 retryId = 0 lastSent = .None started = 0 brightness = 7 utilization = .None power = .None media = .None
+    scenesMonitor = .None frameRendered = sinty.NewHandlersOf<col.Vec<i32>>() scenesChanged = sinty.NewHandlers()
+}
+
+/// LedMatrixService.
+struct LedMatrixService {}
+
+/// LedMatrixService.get_default.
+fn LedMatrixServiceDefault() LedMatrixService {
+    const constructed = ledMatrix.Edit(fn(&s ledMatrixState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    const matrix = LedMatrixService {}
+    if !constructed { matrix.construct() }
+    matrix
+}
+
+/// LedMatrixService.custom_path.
+fn LedMatrixServiceCustomPath(id String) String {
+    gio.BuildFilename(led.LedSceneUserDir(), texts.Slice(id, text.ByteLen(LedMatrixServiceCustomPrefix()), text.ByteLen(id)) + ".json")
+}
+
+/// LedMatrixService.settings_available.
+fn LedMatrixServiceSettingsAvailable() bool {
+    const schema = gio.SettingsSchemaLookup(ledMatrixSchema()) else { return false }
+    schema.HasKey("led-matrix-enabled") && schema.HasKey("led-matrix-scene") && schema.HasKey("led-matrix-brightness")
+}
+
+/// LedMatrixService.board_has_matrix.
+fn LedMatrixServiceBoardHasMatrix() bool {
+    const names = sinty.DeviceTreeCompatibles()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if name != "" && gio.FileTest(gio.StrdupPrintf("/usr/share/sinty-matrix/devices/%s.conf", [gio.PrintfS(name)]), gio.FileTestExists()) {
+            return true
+        }
+    }
+    false
+}
+
+fn ledMatrixClamp(value i32, low i32, high i32) i32 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+fn ledMatrixPercent(fraction f64) String {
+    const rounded = numeric.Round(fraction * 100.0)
+    const whole = i32.From(rounded) else { 0 }
+    gio.StrdupPrintf("%d", [gio.PrintfD(i64.From(whole))])
+}
+
+methods LedMatrixService {
+    fn construct(self) void {
+        ledMatrix.Edit(fn(&s ledMatrixState) void { s.started = gio.GetMonotonicTime() })
+        if LedMatrixServiceSettingsAvailable() {
+            const settings = gio.NewSettings(ledMatrixSchema())
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(settings) { s.settings = .Some(settings) })
+            const matrix = LedMatrixService {}
+            discard settings.OnChanged("", fn(key String) void capture(matrix) { matrix.onSetting(key) })
+        }
+        self.readSettings()
+        self.watchScenes()
+        self.connectDevice()
+    }
+
+    /// LedMatrixService.available.
+    fn Available(self) bool { ledMatrix.Edit(fn(&s ledMatrixState) bool { s.available }) }
+
+    /// LedMatrixService.width.
+    fn Width(self) i32 { ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.width }) }
+
+    /// LedMatrixService.height.
+    fn Height(self) i32 { ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.height }) }
+
+    /// LedMatrixService.levels.
+    fn Levels(self) i32 { ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.levels }) }
+
+    /// LedMatrixService.firmware.
+    fn Firmware(self) u32 { ledMatrix.Edit(fn(&s ledMatrixState) u32 { s.firmware }) }
+
+    /// LedMatrixService.enabled.
+    fn Enabled(self) bool { ledMatrix.Edit(fn(&s ledMatrixState) bool { s.enabled }) }
+
+    /// LedMatrixService.scene_id.
+    fn SceneId(self) String { ledMatrix.Edit(fn(&s ledMatrixState) String { text.Copy(s.sceneId) }) }
+
+    /// LedMatrixService.context.
+    fn Context(self) led.LedContext { ledMatrix.Edit(fn(&s ledMatrixState) led.LedContext { s.context }) }
+
+    /// LedMatrixService.scene.
+    fn Scene(self) led.LedScene { ledMatrix.Edit(fn(&s ledMatrixState) led.LedScene { s.scene.Copy() }) }
+
+    /// LedMatrixService.frame_rendered.
+    fn OnFrameRendered(self, $handler fn(col.Vec<i32>) void) i32 {
+        var pending Option<fn(col.Vec<i32>) void> = .Some(handler)
+        ledMatrix.Edit(fn(&s ledMatrixState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.frameRendered.Add($callback)
+        })
+    }
+
+    /// LedMatrixService.scenes_changed.
+    fn OnScenesChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        ledMatrix.Edit(fn(&s ledMatrixState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.scenesChanged.Add($callback)
+        })
+    }
+
+    fn emitFrameRendered(self, pixels col.Vec<i32>) void {
+        const handlers = ledMatrix.Edit(fn(&s ledMatrixState) sinty.HandlerBatchOf<col.Vec<i32>> { s.frameRendered.Take() })
+        handlers.Call(col.CloneInts(pixels))
+        var back Option<sinty.HandlerBatchOf<col.Vec<i32>>> = .Some(handlers)
+        ledMatrix.Edit(fn(&s ledMatrixState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.frameRendered.Restore($restored)
+        })
+    }
+
+    fn emitScenesChanged(self) void {
+        const handlers = ledMatrix.Edit(fn(&s ledMatrixState) sinty.HandlerBatch { s.scenesChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        ledMatrix.Edit(fn(&s ledMatrixState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.scenesChanged.Restore($restored)
+        })
+    }
+
+    fn readSettings(self) void {
+        const settings = ledMatrix.Edit(fn(&s ledMatrixState) Option<gio.Settings> { s.settings }) else { return }
+        const enabled = settings.GetBoolean("led-matrix-enabled")
+        const brightness = ledMatrixClamp(settings.GetInt("led-matrix-brightness"), 0, 7)
+        const sceneId = settings.GetString("led-matrix-scene")
+        ledMatrix.Edit(fn(&s ledMatrixState) void capture(enabled, brightness, sceneId) {
+            s.enabled = enabled
+            s.brightness = brightness
+            s.sceneId = text.Copy(sceneId)
+        })
+    }
+
+    fn onSetting(self, key String) void {
+        if !text.StartsWith(key, "led-matrix-") return
+        const wasEnabled = self.Enabled()
+        const wasBrightness = ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.brightness })
+        self.readSettings()
+        const brightness = ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.brightness })
+        const device = ledMatrix.Edit(fn(&s ledMatrixState) Option<led.LedDevice> { s.device })
+        match device {
+            Some(found): {
+                if brightness != wasBrightness { discard found.Brightness(brightness) }
+            }
+            None: {}
+        }
+        if wasEnabled && !self.Enabled() {
+            self.stopSources()
+            match device {
+                Some(found): { discard found.Clear() }
+                None: {}
+            }
+            ledMatrix.Edit(fn(&s ledMatrixState) void { s.lastSent = .None })
+        }
+        self.loadScene()
+        self.Refresh()
+    }
+
+    fn watchScenes(self) void {
+        const dir = led.LedSceneUserDir()
+        discard gio.MkdirWithParents(dir, 493)
+        const matrix = LedMatrixService {}
+        match gio.MonitorPath(dir, true, fn(file String, other String, event gio.FileEvent) void capture(matrix) {
+            discard file
+            discard other
+            discard event
+            matrix.emitScenesChanged()
+            if text.StartsWith(matrix.SceneId(), LedMatrixServiceCustomPrefix()) {
+                matrix.loadScene()
+                matrix.Refresh()
+            }
+        }) {
+            Some(monitor): ledMatrix.Edit(fn(&s ledMatrixState) void capture(monitor) { s.scenesMonitor = .Some(monitor) })
+            None: sit.Debug("", "LedMatrix: cannot watch scenes: " + dir)
+        }
+    }
+
+    /// LedMatrixService.custom_ids.
+    fn CustomIds(self) col.Vec<String> {
+        var ids = col.NewVec<String>()
+        const names = system.DirectoryNames(led.LedSceneUserDir())
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if text.EndsWith(name, ".json") { ids.Push(LedMatrixServiceCustomPrefix() + texts.Slice(name, 0, text.ByteLen(name) - 5)) }
+        }
+        ids
+    }
+
+    /// LedMatrixService.import_scene.
+    fn ImportScene(self, path String) Result<String, String> {
+        const loaded = led.LedSceneLoad(path) else problem { return .Err(problem) }
+        var s = loaded
+        var baseName = gio.PathBasename(path)
+        if text.EndsWith(baseName, ".json") { baseName = texts.Slice(baseName, 0, text.ByteLen(baseName) - 5) }
+        var stem = gio.StrStrip(gio.StrReplace(baseName, "/", "-"))
+        if stem == "" { stem = "scene" }
+        var target = gio.BuildFilename(led.LedSceneUserDir(), stem + ".json")
+        var n i64 = 2
+        while gio.FileTest(target, gio.FileTestExists()) {
+            target = gio.BuildFilename(led.LedSceneUserDir(), gio.StrdupPrintf("%s-%d.json", [gio.PrintfS(stem), gio.PrintfD(n)]))
+            n += 1
+        }
+        if s.Name == "" { s.Name = text.Copy(stem) }
+        s.Save(target) else problem { return .Err(problem) }
+        const id = gio.PathBasename(target)
+        .Ok(LedMatrixServiceCustomPrefix() + texts.Slice(id, 0, text.ByteLen(id) - 5))
+    }
+
+    /// LedMatrixService.remove_scene.
+    fn RemoveScene(self, id String) void {
+        if !text.StartsWith(id, LedMatrixServiceCustomPrefix()) return
+        discard gio.Unlink(LedMatrixServiceCustomPath(id))
+        const settings = ledMatrix.Edit(fn(&s ledMatrixState) Option<gio.Settings> { s.settings }) else { return }
+        if self.SceneId() == id { discard settings.SetString("led-matrix-scene", "clock") }
+    }
+
+    /// LedMatrixService.scene_title.
+    fn SceneTitle(self, id String) String {
+        if id == "clock" return gio.Gettext("Clock")
+        if id == "now-playing" return gio.Gettext("Now Playing")
+        if id == "notifications" return gio.Gettext("Notifications")
+        if id == "system" return gio.Gettext("System Load")
+        if id == "battery" return gio.Gettext("Battery")
+        if text.StartsWith(id, LedMatrixServiceCustomPrefix()) {
+            match led.LedSceneLoad(LedMatrixServiceCustomPath(id)) {
+                Ok(s): {
+                    if s.Name != "" return s.Name
+                }
+                Err(problem): { discard problem }
+            }
+            return texts.Slice(id, text.ByteLen(LedMatrixServiceCustomPrefix()), text.ByteLen(id))
+        }
+        text.Copy(id)
+    }
+
+    fn loadScene(self) void {
+        const sceneId = self.SceneId()
+        if text.StartsWith(sceneId, LedMatrixServiceCustomPrefix()) {
+            match led.LedSceneLoad(LedMatrixServiceCustomPath(sceneId)) {
+                Ok(s): {
+                    ledMatrix.Edit(fn(&s2 ledMatrixState) void capture(s) { s2.scene = s.Copy() })
+                    return
+                }
+                Err(problem): sit.Warning("", "LedMatrix: cannot load " + sceneId + ": " + problem)
+            }
+        }
+        ledMatrix.Edit(fn(&s ledMatrixState) void capture(sceneId) { s.scene = led.LedSceneBuiltin(sceneId, s.width, s.height) })
+    }
+
+    /// LedMatrixService.watch.
+    fn Watch(self, notifications NotificationManager) void {
+        const matrix = LedMatrixService {}
+        discard notifications.OnNewNotification(fn(arrival NotificationArrival) void capture(matrix, notifications) {
+            var value = text.Copy(arrival.Summary)
+            if value == "" { value = text.Copy(arrival.AppName) }
+            matrix.Context().SetValue("notifications", value)
+            matrix.updateCount(notifications)
+        })
+        discard notifications.OnHistoryChanged(fn() void capture(matrix, notifications) { matrix.updateCount(notifications) })
+        self.updateCount(notifications)
+    }
+
+    fn updateCount(self, notifications NotificationManager) void {
+        const n = notifications.History().Len()
+        var count = ""
+        const unsigned = u64.From(n) else { 0 }
+        if n > 0 { count = gio.StrdupPrintf("%u", [gio.PrintfU(unsigned)]) }
+        const context = self.Context()
+        context.SetValue("notification_count", count)
+        if n == 0 { context.SetValue("notifications", "") }
+        self.Refresh()
+    }
+
+    fn connectDevice(self) void {
+        match led.LedDeviceOpen() {
+            Some(device): {
+                ledMatrix.Edit(fn(&s ledMatrixState) void capture(device) {
+                    s.width = device.Width
+                    s.height = device.Height
+                    s.levels = device.Levels
+                    s.firmware = device.Firmware
+                    s.available = true
+                    s.lastSent = .None
+                    s.device = .Some(device.Clone())
+                })
+                const matrix = LedMatrixService {}
+                discard device.ConnectLost(fn() void capture(matrix) { matrix.lost() })
+                discard device.Brightness(ledMatrix.Edit(fn(&s ledMatrixState) i32 { s.brightness }))
+                self.loadScene()
+                self.Refresh()
+                return
+            }
+            None: {}
+        }
+        const waiting = ledMatrix.Edit(fn(&s ledMatrixState) bool { s.retryId != 0 })
+        if !waiting && LedMatrixServiceBoardHasMatrix() {
+            const matrix = LedMatrixService {}
+            const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), 5, fn() bool capture(matrix) {
+                ledMatrix.Edit(fn(&s ledMatrixState) void { s.retryId = 0 })
+                matrix.connectDevice()
+                false
+            })
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(id) { s.retryId = id })
+        }
+    }
+
+    fn lost(self) void {
+        ledMatrix.Edit(fn(&s ledMatrixState) void {
+            s.device = .None
+            s.available = false
+        })
+        self.stopSources()
+        self.stopTick()
+        const matrix = LedMatrixService {}
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(matrix) {
+            matrix.connectDevice()
+            false
+        })
+    }
+
+    fn uses(self, key String) bool {
+        const needle = "{" + key
+        ledMatrix.Edit(fn(&s ledMatrixState) bool capture(needle) {
+            var found = false
+            s.scene.Layers.Each(fn(index i32, l led.LedLayer) void capture(needle, &found) {
+                discard index
+                if text.Contains(l.Text, needle) || text.Contains(l.Source, needle) || text.Contains(l.When, needle) { found = true }
+            })
+            found
+        })
+    }
+
+    fn startSources(self) void {
+        const context = self.Context()
+        const matrix = LedMatrixService {}
+        const needUtilization = (self.uses("cpu") || self.uses("memory")) && ledMatrix.Edit(fn(&s ledMatrixState) bool { s.utilization.IsNone() })
+        if needUtilization {
+            const utilization = services.NewUtilizationMonitor()
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(utilization) { s.utilization = .Some(utilization) })
+            discard utilization.ConnectUpdated(fn() void capture(matrix, utilization, context) {
+                if utilization.CpuFraction() >= 0.0 { context.SetValue("cpu", ledMatrixPercent(utilization.CpuFraction())) }
+                if utilization.MemoryFraction() >= 0.0 { context.SetValue("memory", ledMatrixPercent(utilization.MemoryFraction())) }
+                matrix.Refresh()
+            })
+            utilization.Start()
+        }
+        const needPower = (self.uses("battery") || self.uses("charging")) && ledMatrix.Edit(fn(&s ledMatrixState) bool { s.power.IsNone() })
+        if needPower {
+            const power = services.NewPowerManager()
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(power) { s.power = .Some(power) })
+            discard power.ConnectStateChanged(fn() void capture(matrix, power, context) {
+                context.SetValue("battery", ledMatrixPercent(power.Percentage() / 100.0))
+                context.SetValue("charging", ledMatrixFlag(power.IsCharging()))
+                matrix.Refresh()
+            })
+            context.SetValue("battery", ledMatrixPercent(power.Percentage() / 100.0))
+            context.SetValue("charging", ledMatrixFlag(power.IsCharging()))
+        }
+        if self.uses("media") || self.uses("playing") {
+            if ledMatrix.Edit(fn(&s ledMatrixState) bool { s.media.IsNone() }) {
+                const player = services.NowPlayingCacheDefault()
+                const handler = player.ConnectChanged(fn() void capture(matrix, context) {
+                    ledMediaSync(context)
+                    matrix.Refresh()
+                })
+                ledMatrix.Edit(fn(&s ledMatrixState) void capture(handler) { s.media = .Some(ledMedia { playerHandler = handler }) })
+                ledMediaSync(context)
+                matrix.Refresh()
+            }
+        }
+    }
+
+    fn stopSources(self) void {
+        const utilization = ledMatrix.Edit(fn(&s ledMatrixState) Option<services.UtilizationMonitor> {
+            const found = s.utilization
+            s.utilization = .None
+            found
+        })
+        match utilization {
+            Some(found): found.Stop()
+            None: {}
+        }
+        ledMatrix.Edit(fn(&s ledMatrixState) void { s.power = .None })
+        const media = ledMatrix.Edit(fn(&s ledMatrixState) Option<ledMedia> {
+            const found = s.media
+            s.media = .None
+            found
+        })
+        match media {
+            Some(found): services.NowPlayingCacheDefault().DisconnectChanged(found.playerHandler)
+            None: {}
+        }
+    }
+
+    fn updateClock(self) void {
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const context = self.Context()
+        const time = now.Format("%H:%M") else { "" }
+        const date = now.Format("%d/%m") else { "" }
+        const weekday = now.Format("%a") else { "" }
+        context.SetValue("time", time)
+        context.SetValue("date", date)
+        context.SetValue("weekday", weekday)
+    }
+
+    /// LedMatrixService.render_now.
+    fn RenderNow(self) col.Vec<i32> {
+        self.updateClock()
+        if ledMatrix.Edit(fn(&s ledMatrixState) bool { s.media.IsSome() }) { ledMediaUpdateProgress(self.Context()) }
+        const started = ledMatrix.Edit(fn(&s ledMatrixState) i64 { s.started })
+        const ms = (gio.GetMonotonicTime() - started) / 1000
+        led.LedRender(self.Scene(), self.Context(), ms)
+    }
+
+    /// LedMatrixService.refresh.
+    fn Refresh(self) void {
+        if !self.Enabled() || !self.Available() {
+            self.stopTick()
+            return
+        }
+        self.startSources()
+        const pixels = self.RenderNow()
+        self.emitFrameRendered(pixels)
+        const same = ledMatrix.Edit(fn(&s ledMatrixState) bool capture(pixels) {
+            const last = s.lastSent else { return false }
+            if last.Len() < pixels.Len() return false
+            var index = 0
+            while index < pixels.Len() {
+                if col.IntAt(last, index) != col.IntAt(pixels, index) return false
+                index += 1
+            }
+            true
+        })
+        if !same {
+            const device = ledMatrix.Edit(fn(&s ledMatrixState) Option<led.LedDevice> { s.device }) else { return }
+            if !device.Frame(led.LedPixelBytes(pixels)) return
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(pixels) { s.lastSent = .Some(col.CloneInts(pixels)) })
+        }
+        var want u32 = 1000
+        if led.LedAnimated(self.Scene(), self.Context()) { want = 40 }
+        const current = ledMatrix.Edit(fn(&s ledMatrixState) u32 { s.tickMs })
+        if want != current {
+            self.stopTick()
+            const matrix = LedMatrixService {}
+            const id = sit.AddTimeout(sit.PriorityDefault(), want, fn() bool capture(matrix) {
+                matrix.Refresh()
+                true
+            })
+            ledMatrix.Edit(fn(&s ledMatrixState) void capture(want, id) {
+                s.tickMs = want
+                s.tickId = id
+            })
+        }
+    }
+
+    fn stopTick(self) void {
+        const id = ledMatrix.Edit(fn(&s ledMatrixState) u32 {
+            const found = s.tickId
+            s.tickId = 0
+            s.tickMs = 0
+            found
+        })
+        if id != 0 { sit.RemoveSource(id) }
+    }
+}
+
+fn ledMatrixFlag(value bool) String {
+    if value return "1"
+    ""
+}
+
+fn ledMediaSync(context led.LedContext) void {
+    const player = services.NowPlayingCacheDefault()
+    const title = player.Title()
+    const artist = player.Artist()
+    var media = text.Copy(title)
+    if artist != "" && title != "" { media = gio.StrdupPrintf("%s - %s", [gio.PrintfS(artist), gio.PrintfS(title)]) }
+    context.SetValue("media", media)
+    context.SetValue("playing", ledMatrixFlag(player.Playing()))
+    ledMediaUpdateProgress(context)
+}
+
+fn ledMediaUpdateProgress(context led.LedContext) void {
+    const player = services.NowPlayingCacheDefault()
+    const length = player.LengthUs()
+    var progress = "0"
+    if length > 0 {
+        const value = player.PositionUs() * 100 / length
+        const whole = i32.From(value) else { 0 }
+        progress = gio.StrdupPrintf("%d", [gio.PrintfD(i64.From(whole))])
+    }
+    context.SetValue("media_progress", progress)
+}

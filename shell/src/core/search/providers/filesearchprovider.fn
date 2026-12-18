@@ -1,0 +1,137 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.text
+
+@threadlocal
+var fileSearchConnection Option<sinty.SparqlConnection> = .None
+
+fn fileSearchInitTracker() void {
+    sinty.SparqlConnectionBusNewAsync("org.freedesktop.Tracker3.Miner.Files", .None, fn(made Result<sinty.SparqlConnection, String>) void {
+        match made {
+            Ok(connection): fileSearchConnection.Edit(fn(&slot Option<sinty.SparqlConnection>) void capture(connection) { slot = .Some(connection) })
+            Err(problem): sit.Warning("", gio.StrdupPrintf("Failed to connect to Tracker: %s. File search might be disabled.", [gio.PrintfS(problem)]))
+        }
+    })
+}
+
+/// FileSearchProvider: file names indexed by the Tracker files miner.
+fn NewFileSearchProvider() sinty.SearchProvider {
+    fileSearchInitTracker()
+    sinty.NewSearchProvider("files", "Files", .Builtin, fn(query String, $cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void {
+        fileSearch(query, cancellation, $done)
+    })
+}
+
+struct fileSearchHit {
+    uri String
+    filename String
+    cleanPath String
+    content String
+    icon gio.Icon
+}
+
+fn fileSearch(query String, cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    const connection = fileSearchConnection.Edit(fn(&slot Option<sinty.SparqlConnection>) Option<sinty.SparqlConnection> { slot })
+    const tracker = connection else {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    if text.ByteLen(query) < 3 {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    const sparql = gio.StrdupPrintf("
+                SELECT DISTINCT ?file ?name ?modified
+                WHERE {
+                    ?file a nfo:FileDataObject ;
+                          nfo:fileName ?name ;
+                          nfo:fileLastModified ?modified .
+                    FILTER (fn:contains(fn:lower-case(?name), fn:lower-case('%s')))
+                }
+                ORDER BY DESC(?modified)
+                LIMIT 15
+            ", [gio.PrintfS(gio.StrReplace(query, "'", "\\'"))])
+    tracker.QueryAsync(sparql, cancellation, fn($outcome Result<sinty.SparqlCursor, String>) void capture(cancellation, $done) {
+        const found = match outcome {
+            Ok(cursor): cursor
+            Err(problem): {
+                if !fileSearchCancelled(cancellation) { sit.Warning("", gio.StrdupPrintf("Tracker query error: %s", [gio.PrintfS(problem)])) }
+                done(col.NewVec<sinty.SearchResult>())
+                return
+            }
+        }
+        var cursor = found
+        var uris = col.NewVec<String>()
+        var names = col.NewVec<String>()
+        var seen = col.NewMap<bool>()
+        while cursor.Next() {
+            const uri = cursor.GetString(0)
+            if seen.Has(uri) continue
+            seen.Set(text.Copy(uri), true)
+            uris.Push(uri)
+            names.Push(cursor.GetString(1))
+        }
+        discard sinty.RunWithResult<col.Vec<fileSearchHit>>(fn() col.Vec<fileSearchHit> capture(uris, names) {
+            fileSearchQueryInfo(uris, names)
+        }, fn(hits col.Vec<fileSearchHit>) void capture(cancellation, $done) {
+            if fileSearchCancelled(cancellation) {
+                done(col.NewVec<sinty.SearchResult>())
+                return
+            }
+            done(fileSearchResults(hits))
+        })
+    })
+}
+
+fn fileSearchCancelled(cancellation Option<concurrent.Cancellation>) bool {
+    match cancellation {
+        Some(token): token.IsRequested()
+        None: false
+    }
+}
+
+fn fileSearchQueryInfo(uris col.Vec<String>, names col.Vec<String>) col.Vec<fileSearchHit> {
+    var hits = col.NewVec<fileSearchHit>()
+    const home = gio.HomeDirectory()
+    var index = 0
+    while index < uris.Len() {
+        var uri = ""
+        var filename = ""
+        uris.Visit(index, fn(value String) void capture(&uri) { uri = text.Copy(value) })
+        names.Visit(index, fn(value String) void capture(&filename) { filename = text.Copy(value) })
+        index += 1
+        const path = gio.FileUriPath(uri) else { continue }
+        const info = gio.FileQueryContentInfo(path) else { continue }
+        var cleanPath = text.Copy(path)
+        if text.StartsWith(cleanPath, home) {
+            const rest = text.Slice(cleanPath, text.ByteLen(home), text.ByteLen(cleanPath)) else { "" }
+            cleanPath = "~" + rest
+        }
+        hits.Push(fileSearchHit { uri = uri filename = filename cleanPath = cleanPath content = text.Copy(info.Content) icon = info.Icon })
+    }
+    hits
+}
+
+fn fileSearchResults(hits col.Vec<fileSearchHit>) col.Vec<sinty.SearchResult> {
+    var results = col.NewVec<sinty.SearchResult>()
+    hits.Each(fn(index i32, hit fileSearchHit) void capture(&results) {
+        discard index
+        var result = sinty.NewSearchResultFrom("files", "Files", hit.filename, .Some(hit.cleanPath), .None, .Some(hit.icon), .Some(hit.uri))
+        result.Score = 50.0
+        result.MimeType = .Some(text.Copy(hit.content))
+        const uri = text.Copy(hit.uri)
+        discard result.OnActivated(fn() void capture(uri) {
+            match gio.FileUriPath(uri) {
+                Some(path): sinty.OpenFile(path, .None)
+                None: {}
+            }
+        })
+        results.Push(result)
+    })
+    results
+}

@@ -1,0 +1,111 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+
+fn dictationBusName() String { "dev.sinty.Dictation" }
+fn dictationBusPath() String { "/dev/sinty/Dictation" }
+
+fn dictationBusXml() String {
+    "<node><interface name=\"dev.sinty.Dictation\">" +
+        "<method name=\"TranscribeFile\"><arg type=\"s\" name=\"path\" direction=\"in\"/>" +
+        "<arg type=\"s\" name=\"language\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<signal name=\"Partial\"><arg type=\"s\" name=\"path\"/><arg type=\"s\" name=\"text\"/></signal>" +
+        "</interface></node>"
+}
+
+struct dictationBusState {
+    exported bool
+    bus Option<sinty.Bus>
+    export Option<own sinty.Export>
+}
+
+@threadlocal
+var dictationBus dictationBusState = dictationBusState { exported = false bus = .None export = .None }
+
+/// DictationBus.export: owns dev.sinty.Dictation on the session bus.
+fn DictationBusExport() void {
+    const already = dictationBus.Edit(fn(&s dictationBusState) bool {
+        const was = s.exported
+        s.exported = true
+        was
+    })
+    if already return
+    const bus = sinty.SessionBus() else {
+        sit.Warning("", "Dictation: cannot own dev.sinty.Dictation on the session bus")
+        return
+    }
+    dictationBus.Edit(fn(&s dictationBusState) void capture(bus) { s.bus = .Some(bus) })
+    match bus.Export(dictationBusPath(), dictationBusXml(), dictationBusName(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        dictationBusAnswer(call, parameters)
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            dictationBus.Edit(fn(&s dictationBusState) void capture(&pending) { s.export = replace pending with .None })
+        }
+        Err(problem): sit.Warning("", "Dictation: cannot export the D-Bus object: " + problem)
+    }
+    discard bus.OwnNameWith(dictationBusName(), 0, fn() void {
+        sit.Warning("", "Dictation: cannot own dev.sinty.Dictation on the session bus")
+    })
+}
+
+fn dictationBusEmitPartial(path String, words String) void {
+    const bus = dictationBus.Edit(fn(&s dictationBusState) Option<sinty.Bus> { s.bus }) else { return }
+    var args = sinty.NewVariantBuilder("(ss)")
+    args.Add(sinty.VariantText(path))
+    args.Add(sinty.VariantText(words))
+    bus.Emit(dictationBusPath(), dictationBusName(), "Partial", args.End())
+}
+
+fn dictationBusAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Interface == "org.freedesktop.DBus.Properties" {
+        if call.Method == "GetAll" {
+            call.ReturnPropertiesAll(sinty.NewVariantBuilder("a{sv}").End())
+            return
+        }
+        call.FailNoSuchProperty(parameters.At(1).Text())
+        return
+    }
+    if call.Method == "TranscribeFile" {
+        DictationBusTranscribeFile(parameters.At(0).Text(), parameters.At(1).Text(), call.DeferReply(), call.DeferFailure())
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+/// DictationBus.transcribe_file: runs a WAV file through the configured engine, emitting Partial while it works.
+fn DictationBusTranscribeFile(path String, language String, $reply fn(Result<sinty.Variant, String>) void, $fail fn(String, String) void) void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const engine = match DictationCreateEngine(settings) {
+        Ok(found): found
+        Err(reason): {
+            fail("org.freedesktop.DBus.Error.NotSupported", reason)
+            return
+        }
+    }
+    const pcm = match FileTranscriberLoadPcm(path) {
+        Ok(found): found
+        Err(message): {
+            engine.Release()
+            fail("org.freedesktop.DBus.Error.InvalidArgs", message)
+            return
+        }
+    }
+    const source = text.Copy(path)
+    FileTranscriberTranscribe(engine, pcm, language, fn(words String) void capture(source) {
+        dictationBusEmitPartial(source, words)
+    }, fn(result Result<String, String>) void capture(engine, $reply, $fail) {
+        engine.Release()
+        match result {
+            Ok(words): {
+                var args = sinty.NewVariantBuilder("(s)")
+                args.Add(sinty.VariantText(words))
+                reply(.Ok(args.End()))
+            }
+            Err(message): fail("org.freedesktop.DBus.Error.Failed", message)
+        }
+    })
+}

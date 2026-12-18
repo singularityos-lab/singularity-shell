@@ -1,0 +1,776 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+
+/// DockDBusService::action_invoked arguments.
+struct DockActionInvoked {
+    AppId String
+    ActionId String
+}
+
+struct dockDBusState {
+    created bool
+    menus col.Map<sinty.Variant>
+    connection Option<sinty.Bus>
+    export Option<own sinty.Export>
+    suffixSpecs col.Map<sinty.Variant>
+    iconOverrides col.Map<sit.Texture>
+    ownerOf col.Map<String>
+    watchIds col.Map<u32>
+    ownId u32
+    changed sinty.HandlersOf<String>
+    actionInvoked sinty.HandlersOf<DockActionInvoked>
+}
+
+@threadlocal
+var dockDBus dockDBusState = dockDBusState {
+    created = false menus = col.NewMap<sinty.Variant>() connection = .None export = .None suffixSpecs = col.NewMap<sinty.Variant>()
+    iconOverrides = col.NewMap<sit.Texture>() ownerOf = col.NewMap<String>() watchIds = col.NewMap<u32>() ownId = 0
+    changed = sinty.NewHandlersOf<String>() actionInvoked = sinty.NewHandlersOf<DockActionInvoked>()
+}
+
+fn dockDBusXml() String {
+    "<node><interface name=\"dev.sinty.Dock\">" +
+        "<method name=\"SetSuffix\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"v\" name=\"widgets\" direction=\"in\"/></method>" +
+        "<method name=\"UpdateWidget\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"s\" name=\"widget_id\" direction=\"in\"/>" +
+        "<arg type=\"v\" name=\"props\" direction=\"in\"/></method>" +
+        "<method name=\"ClearSuffix\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<method name=\"SetIcon\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"s\" name=\"path\" direction=\"in\"/></method>" +
+        "<method name=\"ClearIcon\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<method name=\"SetMenu\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"aa{sv}\" name=\"items\" direction=\"in\"/></method>" +
+        "<method name=\"ClearMenu\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<signal name=\"ActionInvoked\"><arg type=\"s\" name=\"app_id\"/><arg type=\"s\" name=\"action_id\"/></signal>" +
+        "</interface></node>"
+}
+
+/// The dev.sinty.Dock service: apps put a few widgets in the suffix slot of their own dock item, override its icon
+/// and add entries to its menu.
+struct DockDBusService {
+    fn change(self, apply fn(&dockDBusState) void) void {
+        dockDBus.Edit(fn(&state dockDBusState) void capture(apply) { apply(&state) })
+    }
+
+    /// DockItemExtension::changed.
+    fn OnChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dockDBusState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.changed.Add($run)
+        })
+        id
+    }
+
+    fn DisconnectChanged(self, id i32) void {
+        self.change(fn(&state dockDBusState) void capture(id) { state.changed.Remove(id) })
+    }
+
+    fn emitChanged(self, appId String) void {
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        self.change(fn(&state dockDBusState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(appId)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($run)
+        self.change(fn(&state dockDBusState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.changed.Restore($kept)
+        })
+    }
+
+    /// DockDBusService::action_invoked.
+    fn OnActionInvoked(self, $handler fn(DockActionInvoked) void) i32 {
+        var pending Option<fn(DockActionInvoked) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dockDBusState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.actionInvoked.Add($run)
+        })
+        id
+    }
+
+    fn DisconnectActionInvoked(self, id i32) void {
+        self.change(fn(&state dockDBusState) void capture(id) { state.actionInvoked.Remove(id) })
+    }
+
+    fn emitActionInvoked(self, appId String, actionId String) void {
+        var batch Option<sinty.HandlerBatchOf<DockActionInvoked>> = .None
+        self.change(fn(&state dockDBusState) void capture(&batch) { batch = .Some(state.actionInvoked.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(DockActionInvoked { AppId = text.Copy(appId) ActionId = text.Copy(actionId) })
+        var back Option<sinty.HandlerBatchOf<DockActionInvoked>> = .Some($run)
+        self.change(fn(&state dockDBusState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.actionInvoked.Restore($kept)
+        })
+        var bus Option<sinty.Bus> = .None
+        self.change(fn(&state dockDBusState) void capture(&bus) { bus = state.connection })
+        const connection = bus else { return }
+        connection.Emit("/dev/sinty/Dock", "dev.sinty.Dock", "ActionInvoked",
+            sinty.VariantTuple2(sinty.VariantText(appId), sinty.VariantText(actionId)))
+    }
+
+    fn trackOwner(self, nid String, sender String) void {
+        var unwatch u32 = 0
+        var needWatch = false
+        self.change(fn(&state dockDBusState) void capture(nid, sender, &unwatch, &needWatch) {
+            var previous Option<String> = .None
+            discard state.ownerOf.Visit(nid, fn(owner String) void capture(&previous) { previous = .Some(text.Copy(owner)) })
+            match previous {
+                Some(prev): {
+                    if !text.Equal(prev, sender) && state.watchIds.Has(prev) {
+                        var stillUsed = false
+                        state.ownerOf.Each(fn(key String, owner String) void capture(nid, prev, &stillUsed) {
+                            if !text.Equal(key, nid) && text.Equal(owner, prev) { stillUsed = true }
+                        })
+                        if !stillUsed {
+                            discard state.watchIds.Visit(prev, fn(id u32) void capture(&unwatch) { unwatch = id })
+                            discard state.watchIds.Remove(prev)
+                        }
+                    }
+                }
+                None: {}
+            }
+            state.ownerOf.Set(text.Copy(nid), text.Copy(sender))
+            needWatch = !state.watchIds.Has(sender)
+        })
+        if unwatch != 0 { sinty.UnwatchBusName(unwatch) }
+        if !needWatch return
+        const bus = sinty.SessionBus() else { return }
+        const dock = DockDBusService {}
+        const id = bus.WatchNameWith(sender, fn(name String, owner String) void {
+            discard name
+            discard owner
+        }, fn(name String) void capture(dock) { dock.onPeerVanished(name) })
+        self.change(fn(&state dockDBusState) void capture(sender, id) { state.watchIds.Set(text.Copy(sender), id) })
+    }
+
+    fn onPeerVanished(self, sender String) void {
+        var toClear = col.NewVec<String>()
+        var unwatch u32 = 0
+        self.change(fn(&state dockDBusState) void capture(sender, &toClear) {
+            state.ownerOf.Each(fn(key String, owner String) void capture(sender, &toClear) {
+                if text.Equal(owner, sender) { toClear.Push(text.Copy(key)) }
+            })
+        })
+        var index = 0
+        while index < toClear.Len() {
+            const nid = col.TextAt(toClear, index)
+            index += 1
+            self.change(fn(&state dockDBusState) void capture(nid) {
+                discard state.suffixSpecs.Remove(nid)
+                discard state.iconOverrides.Remove(nid)
+                discard state.menus.Remove(nid)
+                discard state.ownerOf.Remove(nid)
+            })
+            self.emitChanged(nid)
+        }
+        self.change(fn(&state dockDBusState) void capture(sender, &unwatch) {
+            discard state.watchIds.Visit(sender, fn(id u32) void capture(&unwatch) { unwatch = id })
+            discard state.watchIds.Remove(sender)
+        })
+        if unwatch != 0 { sinty.UnwatchBusName(unwatch) }
+    }
+
+    fn ownBus(self) void {
+        const bus = sinty.SessionBus() else {
+            sit.Warning("", "DockDBusService register_object failed: no session bus")
+            return
+        }
+        const dock = DockDBusService {}
+        match bus.Export("/dev/sinty/Dock", dockDBusXml(), "dev.sinty.Dock", fn(call sinty.Invocation, parameters sinty.Variant) void capture(dock) {
+            dock.answer(call, parameters)
+        }) {
+            Ok(export): {
+                var pending Option<own sinty.Export> = .Some(export)
+                self.change(fn(&state dockDBusState) void capture(&pending, bus) {
+                    state.export = replace pending with .None
+                    state.connection = .Some(bus)
+                })
+            }
+            Err(problem): sit.Warning("", "DockDBusService register_object failed: " + problem)
+        }
+        const id = bus.OwnNameWith("dev.sinty.Dock", 3, fn() void { sit.Warning("", "DockDBusService: name lost") })
+        self.change(fn(&state dockDBusState) void capture(id) { state.ownId = id })
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            if call.Method == "GetAll" {
+                call.ReturnPropertiesAll(sinty.NewVariantBuilder("a{sv}").End())
+                return
+            }
+            call.FailNoSuchProperty(parameters.At(1).Text())
+            return
+        }
+        const sender = call.Sender
+        if call.Method == "SetSuffix" {
+            self.SetSuffix(parameters.At(0).Text(), parameters.At(1).Unboxed(), sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "UpdateWidget" {
+            self.UpdateWidget(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Unboxed(), sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "ClearSuffix" {
+            self.ClearSuffix(parameters.At(0).Text())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "SetIcon" {
+            self.SetIcon(parameters.At(0).Text(), parameters.At(1).Text(), sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "ClearIcon" {
+            self.ClearIcon(parameters.At(0).Text())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "SetMenu" {
+            self.SetMenu(parameters.At(0).Text(), parameters.At(1), sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "ClearMenu" {
+            self.ClearMenu(parameters.At(0).Text())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+
+    /// DockItemExtension.matches.
+    fn Matches(self, appId String) bool {
+        const nid = dockNormalizeId(appId)
+        var found = false
+        self.change(fn(&state dockDBusState) void capture(nid, &found) { found = state.suffixSpecs.Has(nid) || state.iconOverrides.Has(nid) })
+        found
+    }
+
+    /// DockItemExtension.get_icon_override.
+    fn GetIconOverride(self, appId String) Option<sit.Texture> {
+        const nid = dockNormalizeId(appId)
+        var found Option<sit.Texture> = .None
+        self.change(fn(&state dockDBusState) void capture(nid, &found) {
+            discard state.iconOverrides.Visit(nid, fn(texture sit.Texture) void capture(&found) { found = .Some(texture) })
+        })
+        found
+    }
+
+    fn suffixSpec(self, nid String) Option<sinty.Variant> {
+        var found Option<sinty.Variant> = .None
+        self.change(fn(&state dockDBusState) void capture(nid, &found) {
+            discard state.suffixSpecs.Visit(nid, fn(spec sinty.Variant) void capture(&found) { found = .Some(spec.Copy()) })
+        })
+        found
+    }
+
+    /// DockItemExtension.create_suffix_widget.
+    fn CreateSuffixWidget(self, appId String) Option<sit.WidgetRef> {
+        const nid = dockNormalizeId(appId)
+        const spec = self.suffixSpec(nid) else { return .None }
+        .Some(self.buildWidgetFromSpec(nid, spec))
+    }
+
+    /// SetSuffix: widgets is an array of (kind, props) pairs that replaces what the app set before.
+    fn SetSuffix(self, appId String, widgets sinty.Variant, sender String) void {
+        const nid = dockNormalizeId(appId)
+        const kept = widgets.Copy()
+        self.change(fn(&state dockDBusState) void capture(nid, kept) { state.suffixSpecs.Set(text.Copy(nid), kept) })
+        self.trackOwner(nid, sender)
+        self.emitChanged(nid)
+    }
+
+    /// UpdateWidget: merges props into the widget whose id is widgetId.
+    fn UpdateWidget(self, appId String, widgetId String, props sinty.Variant, sender String) void {
+        const nid = dockNormalizeId(appId)
+        const spec = self.suffixSpec(nid) else { return }
+        self.trackOwner(nid, sender)
+        var builder = sinty.NewVariantBuilder("a(sa{sv})")
+        var index = 0
+        while index < spec.Len() {
+            const entry = spec.At(index)
+            index += 1
+            const kind = entry.At(0).Text()
+            const p = entry.At(1)
+            const id = dockLookupString(p, "id")
+            var matches = false
+            match id {
+                Some(found): { matches = text.Equal(found, widgetId) }
+                None: {}
+            }
+            if !matches {
+                builder.Add(entry)
+                continue
+            }
+            var merged = sinty.NewVariantBuilder("a{sv}")
+            var at = 0
+            while at < p.Len() {
+                const kv = p.At(at)
+                at += 1
+                const key = kv.At(0).Text()
+                if props.Lookup(key).IsNone() { merged.AddEntry(key, kv.At(1).Unboxed()) }
+            }
+            var fresh = 0
+            while fresh < props.Len() {
+                const kv = props.At(fresh)
+                fresh += 1
+                merged.AddEntry(kv.At(0).Text(), kv.At(1).Unboxed())
+            }
+            builder.Add(sinty.VariantTuple2(sinty.VariantText(kind), merged.End()))
+        }
+        const updated = builder.End()
+        self.change(fn(&state dockDBusState) void capture(nid, updated) { state.suffixSpecs.Set(text.Copy(nid), updated) })
+        self.emitChanged(nid)
+    }
+
+    fn ClearSuffix(self, appId String) void {
+        const nid = dockNormalizeId(appId)
+        self.change(fn(&state dockDBusState) void capture(nid) {
+            discard state.suffixSpecs.Remove(nid)
+            discard state.ownerOf.Remove(nid)
+        })
+        self.emitChanged(nid)
+    }
+
+    /// SetIcon: path is a file path or file:// URI of the picture that replaces the app icon.
+    fn SetIcon(self, appId String, path String, sender String) void {
+        const nid = dockNormalizeId(appId)
+        self.trackOwner(nid, sender)
+        var loaded Option<sit.Texture> = .None
+        match dockLocalPath(path) {
+            Some(local): {
+                if gio.FileTest(local, gio.FileTestExists()) {
+                    match sinty.LoadScaledTexture(local, 256, 256, true) {
+                        Ok(texture): { loaded = .Some(texture) }
+                        Err(problem): { discard problem }
+                    }
+                }
+            }
+            None: {}
+        }
+        self.change(fn(&state dockDBusState) void capture(nid, loaded) {
+            match loaded {
+                Some(texture): state.iconOverrides.Set(text.Copy(nid), texture)
+                None: { discard state.iconOverrides.Remove(nid) }
+            }
+        })
+        self.emitChanged(nid)
+    }
+
+    fn ClearIcon(self, appId String) void {
+        const nid = dockNormalizeId(appId)
+        self.change(fn(&state dockDBusState) void capture(nid) {
+            discard state.iconOverrides.Remove(nid)
+            if !state.suffixSpecs.Has(nid) { discard state.ownerOf.Remove(nid) }
+        })
+        self.emitChanged(nid)
+    }
+
+    /// SetMenu: each item is an a{sv} with id and label, optional icon, enabled and reply, or separator.
+    fn SetMenu(self, appId String, items sinty.Variant, sender String) void {
+        const nid = dockNormalizeId(appId)
+        const kept = items.Copy()
+        self.change(fn(&state dockDBusState) void capture(nid, kept) { state.menus.Set(text.Copy(nid), kept) })
+        self.trackOwner(nid, sender)
+    }
+
+    fn ClearMenu(self, appId String) void {
+        const nid = dockNormalizeId(appId)
+        self.change(fn(&state dockDBusState) void capture(nid) {
+            discard state.menus.Remove(nid)
+            if !state.suffixSpecs.Has(nid) && !state.iconOverrides.Has(nid) { discard state.ownerOf.Remove(nid) }
+        })
+    }
+
+    /// DockContextMenuProvider.populate_context_menu.
+    fn PopulateContextMenu(self, menu sinty.ContextMenu, requestAppId String) bool {
+        const nid = dockNormalizeId(requestAppId)
+        var found Option<sinty.Variant> = .None
+        self.change(fn(&state dockDBusState) void capture(nid, &found) {
+            discard state.menus.Visit(nid, fn(items sinty.Variant) void capture(&found) { found = .Some(items.Copy()) })
+        })
+        const items = found else { return false }
+        var added = false
+        var index = 0
+        while index < items.Len() {
+            const entry = items.At(index)
+            index += 1
+            if dockLookupBool(entry, "separator", false) {
+                if added { menu.AddSeparator() }
+                continue
+            }
+            const itemId = dockLookupTyped(entry, "id", "s") else { continue }
+            const label = dockLookupTyped(entry, "label", "s") else { continue }
+            var icon = ""
+            match dockLookupTyped(entry, "icon", "s") {
+                Some(value): { icon = value }
+                None: {}
+            }
+            const enabled = dockLookupBool(entry, "enabled", true)
+            const replyPath = dockLookupTyped(entry, "reply", "o")
+            if enabled {
+                const dock = DockDBusService {}
+                const capturedApp = text.Copy(nid)
+                const capturedItem = text.Copy(itemId)
+                match replyPath {
+                    Some(path): {
+                        menu.AddItem(label, icon, fn() void capture(dock, $capturedApp, $path, $capturedItem) {
+                            dock.requestReply(capturedApp, path, capturedItem)
+                        })
+                    }
+                    None: {
+                        menu.AddItem(label, icon, fn() void capture(dock, $capturedApp, $capturedItem) {
+                            dock.emitMenuItemActivated(capturedApp, capturedItem)
+                        })
+                    }
+                }
+            } else {
+                const row = sinty.NewMenuRow(label, icon)
+                row.Button.SetHalign(.Fill)
+                row.Button.SetSensitive(false)
+                menu.AddWidget(row.Button)
+            }
+            added = true
+        }
+        added
+    }
+
+    fn ownerOf(self, nid String) Option<String> {
+        var found Option<String> = .None
+        self.change(fn(&state dockDBusState) void capture(nid, &found) {
+            discard state.ownerOf.Visit(nid, fn(owner String) void capture(&found) { found = .Some(text.Copy(owner)) })
+        })
+        found
+    }
+
+    fn connection(self) Option<sinty.Bus> {
+        var found Option<sinty.Bus> = .None
+        self.change(fn(&state dockDBusState) void capture(&found) { found = state.connection })
+        found
+    }
+
+    fn requestReply(self, nid String, path String, itemId String) void {
+        const bus = self.connection() else { return }
+        const owner = self.ownerOf(nid) else { return }
+        DockDBusCallReply(bus, owner, path, itemId, false, fn(done bool) void { discard done })
+    }
+
+    fn emitMenuItemActivated(self, nid String, itemId String) void {
+        const bus = self.connection() else { return }
+        const owner = self.ownerOf(nid) else { return }
+        bus.EmitTo(owner, "/dev/sinty/Dock", "dev.sinty.Dock", "MenuItemActivated",
+            sinty.VariantTuple2(sinty.VariantText(nid), sinty.VariantText(itemId)))
+    }
+
+    fn buildWidgetFromSpec(self, appId String, spec sinty.Variant) sit.WidgetRef {
+        const box = sit.NewBox(.Horizontal, 4)
+        box.SetValign(.Center)
+        if !spec.Is("a(sa{sv})") return box.AsWidget()
+        var index = 0
+        while index < spec.Len() {
+            const entry = spec.At(index)
+            index += 1
+            match self.buildOne(appId, entry.At(0).Text(), entry.At(1)) {
+                Some(widget): box.Append(widget)
+                None: {}
+            }
+        }
+        box.AsWidget()
+    }
+
+    fn connectAction(self, button sit.Button, appId String, id Option<String>) void {
+        const actionId = id else { return }
+        const dock = DockDBusService {}
+        const capturedApp = text.Copy(appId)
+        discard button.OnClicked(fn() void capture(dock, $capturedApp, $actionId) { dock.emitActionInvoked(capturedApp, actionId) })
+    }
+
+    fn buildOne(self, appId String, kind String, props sinty.Variant) Option<sit.WidgetRef> {
+        const id = dockLookupString(props, "id")
+        const tooltip = dockLookupString(props, "tooltip")
+        if kind == "circular_progress" {
+            const cp = sinty.NewCircularProgress(sinty.TruncateToInt(dockLookupDouble(props, "diameter", 30.0)))
+            cp.SetFraction(dockLookupDouble(props, "fraction", 0.0))
+            cp.SetLabel(dockLookupStringOr(props, "label", ""))
+            cp.SetColor(dockLookupStringOr(props, "color", ""))
+            dockSetTooltip(cp.Widget, tooltip)
+            return .Some(cp.Widget)
+        }
+        if kind == "label" || kind == "badge" {
+            const l = sit.NewLabel(dockLookupStringOr(props, "label", ""))
+            l.AddCssClass(if kind == "label" { "dock-suffix-label" } else { "dock-suffix-badge" })
+            dockSetTooltip(l.AsWidget(), tooltip)
+            return .Some(l.AsWidget())
+        }
+        if kind == "bubble" {
+            const bb = sit.NewButton()
+            bb.AddCssClass("dock-suffix-bubble")
+            bb.SetHasFrame(false)
+            const inner = sit.NewBox(.Horizontal, 4)
+            inner.SetValign(.Center)
+            match dockLookupString(props, "icon") {
+                Some(iconPath): {
+                    if iconPath != "" { inner.Append(dockIconImage(iconPath, 22)) }
+                }
+                None: {}
+            }
+            match dockLookupString(props, "label") {
+                Some(value): {
+                    if value != "" { inner.Append(sit.NewLabel(value)) }
+                }
+                None: {}
+            }
+            bb.SetChild(.Some(inner.AsWidget()))
+            dockSetTooltip(bb.AsWidget(), tooltip)
+            self.connectAction(bb, appId, id)
+            return .Some(bb.AsWidget())
+        }
+        if kind == "button" {
+            const btn = sit.NewButton()
+            btn.SetHasFrame(false)
+            btn.AddCssClass("dock-suffix-button")
+            const bi = dockLookupString(props, "icon")
+            match bi {
+                Some(icon): {
+                    if icon != "" { btn.SetIconName(icon) }
+                }
+                None: {
+                    match dockLookupString(props, "label") {
+                        Some(value): {
+                            if value != "" { btn.SetLabel(value) }
+                        }
+                        None: {}
+                    }
+                }
+            }
+            dockSetTooltip(btn.AsWidget(), tooltip)
+            self.connectAction(btn, appId, id)
+            return .Some(btn.AsWidget())
+        }
+        if kind == "vstack" return self.buildVstack(appId, props)
+        if kind == "progress_row" return .Some(self.buildProgressRow(appId, props, id, tooltip))
+        .None
+    }
+
+    fn buildVstack(self, appId String, props sinty.Variant) Option<sit.WidgetRef> {
+        const raw = props.Lookup("children") else { return .None }
+        const children = raw.Unboxed()
+        if !children.Is("a(sa{sv})") return .None
+        const box = sit.NewBox(.Vertical, 4)
+        box.AddCssClass("dock-suffix-vstack")
+        const maxRows = sinty.TruncateToInt(dockLookupDouble(props, "max_rows", 4.0))
+        var rendered = 0
+        const total = children.Len()
+        var index = 0
+        while index < total {
+            if rendered >= maxRows break
+            const entry = children.At(index)
+            index += 1
+            match self.buildOne(appId, entry.At(0).Text(), entry.At(1)) {
+                Some(widget): {
+                    box.Append(widget)
+                    rendered += 1
+                }
+                None: {}
+            }
+        }
+        if total > rendered {
+            const more = sit.NewLabel(gio.StrdupPrintf("+%d", [gio.PrintfD(i64.From(total - rendered))]))
+            more.AddCssClass("dock-suffix-badge")
+            more.SetHalign(.Center)
+            box.Append(more)
+        }
+        .Some(box.AsWidget())
+    }
+
+    fn buildProgressRow(self, appId String, props sinty.Variant, id Option<String>, tooltip Option<String>) sit.WidgetRef {
+        const row = sit.NewBox(.Horizontal, 8)
+        row.AddCssClass("dock-suffix-progress-row")
+        row.SetValign(.Center)
+        match dockLookupString(props, "icon") {
+            Some(iconPath): {
+                if iconPath != "" { row.Append(dockIconImage(iconPath, 18)) }
+            }
+            None: {}
+        }
+        const labelText = dockLookupStringOr(props, "label", "")
+        const lbl = sit.NewLabel(labelText)
+        lbl.SetEllipsize(.Middle)
+        lbl.SetMaxWidthChars(22)
+        lbl.SetHalign(.Start)
+        lbl.SetHexpand(true)
+        lbl.AddCssClass("dock-suffix-progress-row-label")
+        row.Append(lbl)
+        const cp = sinty.NewCircularProgress(sinty.TruncateToInt(dockLookupDouble(props, "diameter", 22.0)))
+        cp.SetFraction(dockLookupDouble(props, "fraction", 0.0))
+        cp.SetLabel(dockLookupStringOr(props, "progress_label", ""))
+        cp.SetColor(dockLookupStringOr(props, "color", ""))
+        row.Append(cp.Widget)
+        match tooltip {
+            Some(value): row.SetTooltipText(value)
+            None: {
+                if labelText != "" { row.SetTooltipText(labelText) }
+            }
+        }
+        match id {
+            Some(actionId): {
+                const click = sit.NewGestureClick()
+                const dock = DockDBusService {}
+                const capturedApp = text.Copy(appId)
+                const capturedAction = text.Copy(actionId)
+                discard click.OnReleased(fn(nPress i32, x f64, y f64) void capture(dock, $capturedApp, $capturedAction) {
+                    discard nPress
+                    discard x
+                    discard y
+                    dock.emitActionInvoked(capturedApp, capturedAction)
+                })
+                row.AddController(click)
+                row.AddCssClass("clickable")
+            }
+            None: {}
+        }
+        row.AsWidget()
+    }
+}
+
+fn dockSetTooltip(widget sit.WidgetRef, tooltip Option<String>) void {
+    match tooltip {
+        Some(value): widget.SetTooltipText(value)
+        None: {}
+    }
+}
+
+fn dockLocalPath(path String) Option<String> {
+    if !text.StartsWith(path, "file://") return .Some(text.Copy(path))
+    const rest = text.Slice(path, 7, text.ByteLen(path)) else { return .None }
+    gio.UriUnescape(rest, "", false)
+}
+
+fn dockIconImage(iconPath String, size i32) sit.Image {
+    const img = sit.NewImage()
+    img.SetPixelSize(size)
+    if text.StartsWith(iconPath, "/") || text.StartsWith(iconPath, "file://") {
+        match dockLocalPath(iconPath) {
+            Some(local): {
+                match sinty.LoadScaledTexture(local, size, size, true) {
+                    Ok(texture): img.SetFromPaintable(texture)
+                    Err(problem): { discard problem }
+                }
+            }
+            None: {}
+        }
+        return img
+    }
+    img.SetFromIconName(iconPath)
+    img
+}
+
+fn dockLookupRaw(dict sinty.Variant, key String) Option<sinty.Variant> {
+    const found = dict.Lookup(key) else { return .None }
+    .Some(found.Unboxed())
+}
+
+fn dockLookupString(dict sinty.Variant, key String) Option<String> {
+    const value = dockLookupRaw(dict, key) else { return .None }
+    if value.Is("s") return .Some(value.Text())
+    .None
+}
+
+fn dockLookupStringOr(dict sinty.Variant, key String, fallback String) String {
+    match dockLookupString(dict, key) {
+        Some(value): value
+        None: text.Copy(fallback)
+    }
+}
+
+fn dockLookupTyped(dict sinty.Variant, key String, kind String) Option<String> {
+    const value = dict.Lookup(key) else { return .None }
+    if value.Is(kind) return .Some(value.Text())
+    .None
+}
+
+fn dockLookupBool(dict sinty.Variant, key String, fallback bool) bool {
+    const value = dict.Lookup(key) else { return fallback }
+    if value.Is("b") return value.Bool()
+    fallback
+}
+
+fn dockLookupDouble(dict sinty.Variant, key String, fallback f64) f64 {
+    const value = dockLookupRaw(dict, key) else { return fallback }
+    if value.Is("d") return value.Double()
+    if value.Is("i") return f64.From(value.Int32())
+    if value.Is("u") return f64.From(value.Uint32())
+    fallback
+}
+
+fn dockNormalizeId(id String) String {
+    const lowered = gio.Utf8Strdown(id)
+    if !text.EndsWith(lowered, ".desktop") return lowered
+    const cut = text.Slice(lowered, 0, text.ByteLen(lowered) - 8) else { return lowered }
+    cut
+}
+
+/// DockDBusService.call_reply: asks the app for its answer to a menu entry and runs the copy it returns.
+fn DockDBusCallReply(bus sinty.Bus, busName String, path String, itemId String, autoStart bool, $done fn(bool) void) void {
+    const owner = text.Copy(busName)
+    bus.CallWith(busName, path, "dev.sinty.DockMenu1", "ActivateItem", sinty.VariantTuple1(sinty.VariantText(itemId)),
+        if autoStart { 0 } else { sinty.BusCallNoAutoStart() }, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done, $owner) {
+            const message = reply else {
+                sit.Warning("", "DockDBusService: ActivateItem on " + owner + " failed: " + problem)
+                done(false)
+                return
+            }
+            const dict = message.At(0)
+            const copy = dict.Lookup("copy-text") else {
+                done(true)
+                return
+            }
+            if !copy.Is("s") {
+                done(true)
+                return
+            }
+            var sensitive = false
+            match dict.Lookup("copy-sensitive") {
+                Some(value): {
+                    if value.Is("b") { sensitive = value.Bool() }
+                }
+                None: {}
+            }
+            var clearAfter u32 = 0
+            match dict.Lookup("copy-clear-after") {
+                Some(value): {
+                    if value.Is("u") { clearAfter = value.Uint32() }
+                }
+                None: {}
+            }
+            SearchClipboardCopy(copy.Text(), sensitive, clearAfter)
+            done(true)
+        })
+}
+
+/// DockDBusService.get_default: the one dock of the session, shared by every dock.
+fn DockDBusServiceDefault() DockDBusService {
+    var first = false
+    dockDBus.Edit(fn(&state dockDBusState) void capture(&first) {
+        if state.created return
+        state.created = true
+        first = true
+    })
+    const dock = DockDBusService {}
+    if first { dock.ownBus() }
+    dock
+}

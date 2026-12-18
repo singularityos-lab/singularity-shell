@@ -1,0 +1,156 @@
+package shell
+
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.fs
+import std.text
+
+/// WallpaperThumbnailCache.BYTE_BUDGET.
+fn WallpaperThumbnailCacheByteBudget() u64 { 200 * 1024 * 1024 }
+
+struct wallpaperThumbnailCacheFile implements col.Cloner<wallpaperThumbnailCacheFile> {
+    path String
+    size u64
+    modified u64
+
+    fn Clone(self) wallpaperThumbnailCacheFile {
+        wallpaperThumbnailCacheFile { path = text.Copy(self.path) size = self.size modified = self.modified }
+    }
+}
+
+/// Persistent cache for remote OCS preview bytes; decoding stays with the browser.
+struct WallpaperThumbnailCache {
+    sizeKnown bool
+    knownSize u64
+
+    /// WallpaperThumbnailCache.get: missing, empty and unreadable entries are cache misses.
+    fn Get(self, url String) Option<bytes.Bytes> {
+        const path = wallpaperThumbnailPathFor(url)
+        if !gio.FileTest(path, gio.FileTestIsRegular()) return .None
+        const data = match gio.FileGetContents(path) {
+            Ok(found): found
+            Err(problem): {
+                sit.Message("", "Discarding unreadable wallpaper thumbnail cache " + path + ": " + problem.Message)
+                return .None
+            }
+        }
+        const length = data.Len() else { 0 }
+        if length == 0 return .None
+        const now = gio.GetRealTime() / 1000000
+        const stamp = u64.From(now) else { 0 }
+        match gio.FileSetModificationTime(path, stamp) {
+            Ok: {}
+            Err(code): { discard code }
+        }
+        .Some(data)
+    }
+
+    /// WallpaperThumbnailCache.put: best effort and atomic.
+    fn Put(&self, url String, data bytes.Bytes) void {
+        const length = data.Len() else { 0 }
+        if length == 0 return
+        const dir = WallpaperThumbnailCacheDirectory()
+        if gio.MkdirWithParents(dir, 448) != 0 {
+            sit.Message("", "Could not create wallpaper thumbnail cache directory " + dir)
+            return
+        }
+        if !self.sizeKnown { self.refreshSize() }
+        const path = wallpaperThumbnailPathFor(url)
+        const replacedSize = wallpaperThumbnailFileSize(path)
+        const temporary = gio.BuildFilename(dir, ".thumbnail-" + gio.UuidStringRandom() + ".tmp")
+        match gio.FileSetContents(temporary, data) {
+            Ok: {}
+            Err(problem): {
+                discard gio.Unlink(temporary)
+                sit.Message("", "Could not write wallpaper thumbnail cache " + path + ": " + problem.Message)
+                return
+            }
+        }
+        if gio.Rename(temporary, path) != 0 {
+            discard gio.Unlink(temporary)
+            sit.Message("", "Could not move wallpaper thumbnail cache " + path + " into place")
+            return
+        }
+        if self.knownSize >= replacedSize {
+            self.knownSize = self.knownSize - replacedSize + length
+        } else {
+            self.knownSize = length
+        }
+        if self.knownSize > WallpaperThumbnailCacheByteBudget() { self.evict() }
+    }
+
+    fn refreshSize(&self) void {
+        var total u64 = 0
+        wallpaperThumbnailScan(fn(entry wallpaperThumbnailCacheFile) void capture(&total) { total += entry.size })
+        self.knownSize = total
+        self.sizeKnown = true
+    }
+
+    fn evict(&self) void {
+        var entries = col.NewVec<wallpaperThumbnailCacheFile>()
+        var total u64 = 0
+        wallpaperThumbnailScan(fn(entry wallpaperThumbnailCacheFile) void capture(&entries, &total) {
+            total += entry.size
+            entries.Push(entry.Clone())
+        })
+        entries.Sort(fn(a wallpaperThumbnailCacheFile, b wallpaperThumbnailCacheFile) i32 {
+            if a.modified < b.modified return -1
+            if a.modified > b.modified return 1
+            0
+        })
+        var index = 0
+        while index < entries.Len() {
+            if total <= WallpaperThumbnailCacheByteBudget() break
+            const entry = col.At<wallpaperThumbnailCacheFile>(entries, index)
+            if gio.Remove(entry.path) == 0 { total -= entry.size }
+            index += 1
+        }
+        self.knownSize = total
+    }
+}
+
+fn NewWallpaperThumbnailCache() WallpaperThumbnailCache {
+    WallpaperThumbnailCache { sizeKnown = false knownSize = 0 }
+}
+
+/// WallpaperThumbnailCache.directory.
+fn WallpaperThumbnailCacheDirectory() String {
+    gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity", "wallpaper-thumbnails")
+}
+
+fn wallpaperThumbnailPathFor(url String) String {
+    gio.BuildFilename(WallpaperThumbnailCacheDirectory(), gio.ComputeChecksumForString(.Sha256, url))
+}
+
+fn wallpaperThumbnailFileSize(path String) u64 {
+    match gio.Lstat(path) {
+        Ok(info): info.Size
+        Err(code): {
+            discard code
+            0
+        }
+    }
+}
+
+fn wallpaperThumbnailScan(visit fn(wallpaperThumbnailCacheFile) void) void {
+    const dir = WallpaperThumbnailCacheDirectory()
+    const opened = fs.OpenDir(dir) else { return }
+    var listing = opened
+    while true {
+        const next = listing.Next() else { break }
+        const name = next else { break }
+        const path = gio.BuildFilename(dir, name)
+        match gio.Lstat(path) {
+            Ok(info): {
+                if (info.Mode & 61440) == 32768 {
+                    const modified = u64.From(info.Mtime) else { 0 }
+                    visit(wallpaperThumbnailCacheFile { path = path size = info.Size modified = modified })
+                }
+            }
+            Err(code): { discard code }
+        }
+    }
+    listing.Close()
+}

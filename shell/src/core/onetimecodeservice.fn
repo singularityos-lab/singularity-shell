@@ -1,0 +1,505 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// HeldCode.
+struct HeldCode implements col.Cloner<HeldCode> {
+    Id u32
+    Code String
+    Token String
+    Service String
+    Domain String
+    App String
+    Message String
+    Notification u32
+    Expires i64
+    Received i64
+    Match sinty.OneTimeCode
+
+    fn Clone(self) HeldCode {
+        HeldCode {
+            Id = self.Id Code = text.Copy(self.Code) Token = text.Copy(self.Token) Service = text.Copy(self.Service)
+            Domain = text.Copy(self.Domain) App = text.Copy(self.App) Message = text.Copy(self.Message)
+            Notification = self.Notification Expires = self.Expires Received = self.Received
+            Match = sinty.OneTimeCode { Code = text.Copy(self.Match.Code) Service = text.Copy(self.Match.Service) Domain = text.Copy(self.Match.Domain) Token = text.Copy(self.Match.Token) }
+        }
+    }
+}
+
+/// OneTimeCodeService.LIFETIME.
+fn OneTimeCodeServiceLifetime() i64 { 600 }
+
+fn oneTimeCodeSchema() String { "dev.sinty.desktop.notifications" }
+fn oneTimeCodeInterface() String { "dev.sinty.OneTimeCodes1" }
+fn oneTimeCodePath() String { "/dev/sinty/OneTimeCodes" }
+
+/// The released signal: the notification and the code given back.
+struct OneTimeCodeRelease {
+    Notification u32
+    Match sinty.OneTimeCode
+}
+
+struct oneTimeCodeState {
+    constructed bool
+    held col.Vec<HeldCode>
+    settings Option<gio.Settings>
+    nextId u32
+    expirySource u32
+    presentedAt i64
+    bus Option<sinty.Bus>
+    export Option<own sinty.Export>
+    changed sinty.Handlers
+    released sinty.HandlersOf<OneTimeCodeRelease>
+    closeRequested sinty.HandlersOf<u32>
+}
+
+@threadlocal
+var oneTimeCodes oneTimeCodeState = oneTimeCodeState {
+    constructed = false held = col.NewVec<HeldCode>() settings = .None nextId = 1 expirySource = 0 presentedAt = 0
+    bus = .None export = .None changed = sinty.NewHandlers() released = sinty.NewHandlersOf<OneTimeCodeRelease>()
+    closeRequested = sinty.NewHandlersOf<u32>()
+}
+
+/// OneTimeCodeService.
+struct OneTimeCodeService {}
+
+/// OneTimeCodeService.get_default.
+fn OneTimeCodeServiceDefault() OneTimeCodeService {
+    const constructed = oneTimeCodes.Edit(fn(&s oneTimeCodeState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { oneTimeCodeConstruct() }
+    OneTimeCodeService {}
+}
+
+fn oneTimeCodeConstruct() void {
+    const schema = gio.SettingsSchemaLookup(oneTimeCodeSchema()) else { return }
+    if !schema.HasKey("one-time-codes") return
+    const settings = gio.NewSettings(oneTimeCodeSchema())
+    oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(settings) { s.settings = .Some(settings) })
+    discard settings.OnChanged("one-time-codes", fn(key String) void capture(settings) {
+        discard key
+        if !settings.GetBoolean("one-time-codes") { OneTimeCodeServiceDefault().Clear() }
+    })
+}
+
+fn oneTimeCodeServiceXml() String {
+    "<node><interface name=\"dev.sinty.OneTimeCodes1\">" +
+        "<method name=\"Latest\"><arg type=\"b\" name=\"found\" direction=\"out\"/><arg type=\"u\" name=\"id\" direction=\"out\"/>" +
+        "<arg type=\"s\" name=\"code\" direction=\"out\"/><arg type=\"s\" name=\"service\" direction=\"out\"/>" +
+        "<arg type=\"s\" name=\"domain\" direction=\"out\"/><arg type=\"s\" name=\"app\" direction=\"out\"/>" +
+        "<arg type=\"x\" name=\"expires\" direction=\"out\"/></method>" +
+        "<method name=\"Use\"><arg type=\"u\" name=\"id\" direction=\"in\"/></method>" +
+        "<method name=\"Present\"></method>" +
+        "<method name=\"Forget\"><arg type=\"u\" name=\"id\" direction=\"in\"/></method>" +
+        "<signal name=\"Changed\"></signal>" +
+        "</interface></node>"
+}
+
+fn oneTimeCodeHint(hints sinty.Variant, key String) Option<sinty.Variant> {
+    const v = hints.Lookup(key) else { return .None }
+    .Some(v.Unboxed())
+}
+
+fn oneTimeCodeHintFlag(hints sinty.Variant, key String) bool {
+    const v = oneTimeCodeHint(hints, key) else { return false }
+    if v.Is("b") return v.Bool()
+    if v.Is("y") return v.Byte() != 0
+    if v.Is("i") return v.Int32() != 0
+    false
+}
+
+fn oneTimeCodeHintText(hints sinty.Variant, key String) String {
+    const v = oneTimeCodeHint(hints, key) else { return "" }
+    if v.Is("s") return v.Text()
+    ""
+}
+
+/// OneTimeCodeService.source_of.
+fn OneTimeCodeServiceSourceOf(appKey String, desktopEntry String) Option<String> {
+    var id = text.Copy(appKey)
+    if desktopEntry != "" { id = text.Copy(desktopEntry) }
+    if text.EndsWith(id, ".desktop") { id = texts.Slice(id, 0, text.ByteLen(id) - 8) }
+    const low = gio.Utf8Strdown(id)
+    if low == "dev.sinty.messages" return .Some("messages")
+    if low == "dev.sinty.lettere" return .Some("mail")
+    if text.StartsWith(low, "dev.sinty.nearby") return .Some("phone")
+    if id == "" return .None
+    const info = gio.NewDesktopAppInfo(id + ".desktop") else { return .None }
+    if info.HasKey("X-Sinty-One-Time-Codes") && info.GetBoolean("X-Sinty-One-Time-Codes") return .Some("apps")
+    .None
+}
+
+/// OneTimeCodeService.is_spam.
+fn OneTimeCodeServiceIsSpam(hints sinty.Variant) bool {
+    if oneTimeCodeHintFlag(hints, "x-sinty-spam") return true
+    const category = oneTimeCodeHintText(hints, "category")
+    category == "x-sinty.spam" || text.EndsWith(category, ".spam") || text.EndsWith(category, ".junk")
+}
+
+methods OneTimeCodeService {
+    fn settings(self) Option<gio.Settings> {
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<gio.Settings> { s.settings })
+    }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn OnReleased(self, $handler fn(OneTimeCodeRelease) void) i32 {
+        var pending Option<fn(OneTimeCodeRelease) void> = .Some(handler)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.released.Add($callback)
+        })
+    }
+
+    fn OnCloseRequested(self, $handler fn(u32) void) i32 {
+        var pending Option<fn(u32) void> = .Some(handler)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.closeRequested.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        const handlers = oneTimeCodes.Edit(fn(&s oneTimeCodeState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.changed.Restore($found)
+        })
+        const exported = oneTimeCodes.Edit(fn(&s oneTimeCodeState) bool { s.export.IsSome() })
+        if !exported return
+        const bus = oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<sinty.Bus> { s.bus }) else { return }
+        bus.Emit(oneTimeCodePath(), oneTimeCodeInterface(), "Changed", sinty.VariantTuple0())
+    }
+
+    fn emitReleased(self, notification u32, found sinty.OneTimeCode) void {
+        const handlers = oneTimeCodes.Edit(fn(&s oneTimeCodeState) sinty.HandlerBatchOf<OneTimeCodeRelease> { s.released.Take() })
+        handlers.Call(OneTimeCodeRelease { Notification = notification Match = found })
+        var back Option<sinty.HandlerBatchOf<OneTimeCodeRelease>> = .Some(handlers)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.released.Restore($restored)
+        })
+    }
+
+    fn emitCloseRequested(self, notification u32) void {
+        const handlers = oneTimeCodes.Edit(fn(&s oneTimeCodeState) sinty.HandlerBatchOf<u32> { s.closeRequested.Take() })
+        handlers.Call(notification)
+        var back Option<sinty.HandlerBatchOf<u32>> = .Some(handlers)
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.closeRequested.Restore($restored)
+        })
+    }
+
+    /// OneTimeCodeService.export.
+    fn Export(self) void {
+        const bus = sinty.SessionBus() else { return }
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(bus) { s.bus = .Some(bus) })
+        match bus.Export(oneTimeCodePath(), oneTimeCodeServiceXml(), oneTimeCodeInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+            OneTimeCodeServiceDefault().answer(call, parameters)
+        }) {
+            Ok(export): {
+                var pending Option<own sinty.Export> = .Some(export)
+                oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(&pending) { s.export = replace pending with .None })
+            }
+            Err(problem): sit.Warning("", "one-time codes: " + problem)
+        }
+        discard bus.OwnNameWith("dev.sinty.OneTimeCodes", 0, fn() void {})
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            if call.Method == "GetAll" {
+                call.ReturnPropertiesAll(sinty.NewVariantBuilder("a{sv}").End())
+                return
+            }
+            call.FailNoSuchProperty(parameters.At(1).Text())
+            return
+        }
+        if call.Method == "Latest" {
+            self.dropExpired()
+            const newest = oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<HeldCode> {
+                if s.held.Len() == 0 return .None
+                .Some(col.At<HeldCode>(s.held, 0))
+            })
+            var reply = sinty.NewVariantBuilder("(busssssx)")
+            match newest {
+                Some(h): {
+                    reply.Add(sinty.VariantBool(true))
+                    reply.Add(sinty.VariantUint32(h.Id))
+                    reply.Add(sinty.VariantText(h.Code))
+                    reply.Add(sinty.VariantText(h.Service))
+                    reply.Add(sinty.VariantText(h.Domain))
+                    reply.Add(sinty.VariantText(h.App))
+                    reply.Add(sinty.VariantInt64(h.Expires))
+                }
+                None: {
+                    reply.Add(sinty.VariantBool(false))
+                    reply.Add(sinty.VariantUint32(0))
+                    reply.Add(sinty.VariantText(""))
+                    reply.Add(sinty.VariantText(""))
+                    reply.Add(sinty.VariantText(""))
+                    reply.Add(sinty.VariantText(""))
+                    reply.Add(sinty.VariantInt64(0))
+                }
+            }
+            call.Return(reply.End())
+            return
+        }
+        if call.Method == "Use" {
+            self.Use(parameters.At(0).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Present" {
+            self.Present()
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Forget" {
+            self.Forget(parameters.At(0).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+
+    /// OneTimeCodeService.offer.
+    fn Offer(self, notification u32, appKey String, desktopEntry String, summary String, body String, hints sinty.Variant) Option<sinty.OneTimeCode> {
+        const settings = self.settings() else { return .None }
+        if !settings.GetBoolean("one-time-codes") return .None
+        const source = OneTimeCodeServiceSourceOf(appKey, desktopEntry) else { return .None }
+        if !settings.GetStrv("one-time-code-sources").Contains(source) return .None
+        if OneTimeCodeServiceIsSpam(hints) return .None
+        const messageText = oneTimeCodeHintText(hints, "x-sinty-message-text")
+        var scanned = body
+        if messageText != "" { scanned = messageText }
+        const found = sinty.FindOneTimeCode(summary, scanned, "") else { return .None }
+
+        var serviceName = text.Copy(found.Service)
+        if serviceName == "" { serviceName = text.Copy(summary) }
+        var app = text.Copy(appKey)
+        if desktopEntry != "" { app = text.Copy(desktopEntry) }
+        const message = oneTimeCodeHintText(hints, "x-sinty-message-id")
+        const expires = gio.GetRealTime() / 1000000 + OneTimeCodeServiceLifetime()
+        const received = gio.GetMonotonicTime()
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(notification, found, serviceName, app, message, expires, received) {
+            var index = 0
+            while index < s.held.Len() {
+                const old = col.At<HeldCode>(s.held, index)
+                if old.Notification == notification {
+                    discard s.held.RemoveAt(index)
+                    break
+                }
+                index += 1
+            }
+            const id = s.nextId
+            s.nextId += 1
+            s.held.Insert(0, HeldCode {
+                Id = id Code = text.Copy(found.Code) Token = text.Copy(found.Token) Service = serviceName
+                Domain = text.Copy(found.Domain) App = app Message = message Notification = notification
+                Expires = expires Received = received
+                Match = sinty.OneTimeCode { Code = text.Copy(found.Code) Service = text.Copy(found.Service) Domain = text.Copy(found.Domain) Token = text.Copy(found.Token) }
+            })
+        })
+        while oneTimeCodes.Edit(fn(&s oneTimeCodeState) bool { s.held.Len() > 5 }) {
+            const last = oneTimeCodes.Edit(fn(&s oneTimeCodeState) HeldCode { col.At<HeldCode>(s.held, s.held.Len() - 1) })
+            self.release(last, false)
+        }
+        self.armExpiry()
+        self.emitChanged()
+        .Some(found)
+    }
+
+    /// OneTimeCodeService.safe_text.
+    fn SafeText(self, notification u32, value String) String {
+        var masked Option<String> = .None
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(notification, value, &masked) {
+            s.held.Each(fn(index i32, h HeldCode) void capture(notification, value, &masked) {
+                discard index
+                if masked.IsNone() && h.Notification == notification { masked = .Some(h.Match.Mask(value)) }
+            })
+        })
+        match masked {
+            Some(found): found
+            None: text.Copy(value)
+        }
+    }
+
+    /// OneTimeCodeService.holds.
+    fn Holds(self, value String) bool {
+        const t = gio.StrReplace(gio.StrReplace(gio.StrStrip(value), " ", ""), "-", "")
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) bool capture(t) {
+            var found = false
+            s.held.Each(fn(index i32, h HeldCode) void capture(t, &found) {
+                discard index
+                if h.Code == t { found = true }
+            })
+            found
+        })
+    }
+
+    fn dropExpired(self) void {
+        const now = gio.GetRealTime() / 1000000
+        const gone = oneTimeCodes.Edit(fn(&s oneTimeCodeState) col.Vec<HeldCode> capture(now) {
+            var gone = col.NewVec<HeldCode>()
+            s.held.Each(fn(index i32, h HeldCode) void capture(now, &gone) {
+                discard index
+                if h.Expires <= now { gone.Push(h.Clone()) }
+            })
+            gone
+        })
+        const owner = OneTimeCodeService {}
+        gone.Each(fn(index i32, h HeldCode) void capture(owner) {
+            discard index
+            owner.release(h, false)
+        })
+        if gone.Len() > 0 { self.emitChanged() }
+    }
+
+    fn armExpiry(self) void {
+        const previous = oneTimeCodes.Edit(fn(&s oneTimeCodeState) u32 {
+            const was = s.expirySource
+            s.expirySource = 0
+            was
+        })
+        if previous != 0 { sit.RemoveSource(previous) }
+        const now = gio.GetRealTime() / 1000000
+        const soonest = oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<i64> {
+            if s.held.Len() == 0 return .None
+            var soonest i64 = 9223372036854775807
+            s.held.Each(fn(index i32, h HeldCode) void capture(&soonest) {
+                discard index
+                if h.Expires < soonest { soonest = h.Expires }
+            })
+            .Some(soonest)
+        }) else { return }
+        var delta = soonest - now
+        if delta < 1 { delta = 1 }
+        const wait = u32.From(delta & 4294967295) else { 1 }
+        const owner = OneTimeCodeService {}
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), wait, fn() bool capture(owner) {
+            oneTimeCodes.Edit(fn(&s oneTimeCodeState) void { s.expirySource = 0 })
+            owner.dropExpired()
+            owner.armExpiry()
+            false
+        })
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(id) { s.expirySource = id })
+    }
+
+    fn release(self, h HeldCode, used bool) void {
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(h) {
+            var index = 0
+            while index < s.held.Len() {
+                if col.At<HeldCode>(s.held, index).Id == h.Id {
+                    discard s.held.RemoveAt(index)
+                    return
+                }
+                index += 1
+            }
+        })
+        self.emitReleased(h.Notification, h.Match)
+        if !used return
+        const settings = self.settings() else { return }
+        if settings.GetBoolean("one-time-code-delete-used") { self.deleteMessage(h) }
+    }
+
+    fn deleteMessage(self, h HeldCode) void {
+        self.emitCloseRequested(h.Notification)
+        if h.Message == "" || h.App == "" || !gio.DbusIsName(h.App) return
+        sinty.ActivateAppAction(h.App, "delete-one-time-code", .Some(sinty.VariantText(h.Message)), false)
+    }
+
+    /// OneTimeCodeService.newest.
+    fn Newest(self) Option<HeldCode> {
+        self.dropExpired()
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<HeldCode> {
+            if s.held.Len() == 0 return .None
+            .Some(col.At<HeldCode>(s.held, 0))
+        })
+    }
+
+    /// OneTimeCodeService.presented_recently.
+    fn PresentedRecently(self) bool {
+        const presented = oneTimeCodes.Edit(fn(&s oneTimeCodeState) i64 { s.presentedAt })
+        presented != 0 && gio.GetMonotonicTime() - presented < 2000000
+    }
+
+    /// OneTimeCodeService.use_held.
+    fn UseHeld(self, h HeldCode) void {
+        const present = oneTimeCodes.Edit(fn(&s oneTimeCodeState) bool capture(h) {
+            var found = false
+            s.held.Each(fn(index i32, item HeldCode) void capture(h, &found) {
+                discard index
+                if item.Id == h.Id { found = true }
+            })
+            found
+        })
+        if !present return
+        self.release(h, true)
+        self.armExpiry()
+        self.emitChanged()
+    }
+
+    /// OneTimeCodeService.clear.
+    fn Clear(self) void {
+        while true {
+            const first = oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<HeldCode> {
+                if s.held.Len() == 0 return .None
+                .Some(col.At<HeldCode>(s.held, 0))
+            }) else { break }
+            self.release(first, false)
+        }
+        self.armExpiry()
+        self.emitChanged()
+    }
+
+    fn byId(self, id u32) Option<HeldCode> {
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) Option<HeldCode> capture(id) {
+            var found Option<HeldCode> = .None
+            s.held.Each(fn(index i32, h HeldCode) void capture(id, &found) {
+                discard index
+                if found.IsNone() && h.Id == id { found = .Some(h.Clone()) }
+            })
+            found
+        })
+    }
+
+    /// OneTimeCodeService.use.
+    fn Use(self, id u32) void {
+        const h = self.byId(id) else { return }
+        self.release(h, true)
+        self.armExpiry()
+        self.emitChanged()
+    }
+
+    /// OneTimeCodeService.present.
+    fn Present(self) void {
+        const now = gio.GetMonotonicTime()
+        oneTimeCodes.Edit(fn(&s oneTimeCodeState) void capture(now) { s.presentedAt = now })
+    }
+
+    /// OneTimeCodeService.forget.
+    fn Forget(self, id u32) void {
+        const h = self.byId(id) else { return }
+        self.release(h, false)
+        self.armExpiry()
+        self.emitChanged()
+    }
+}

@@ -1,0 +1,511 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+
+struct searchResultRowState {
+    result sinty.SearchResult
+    previewRevealer Option<sit.Revealer>
+    previewContent Option<sit.Box>
+    hoverTimer u32
+    icon sit.Image
+    iconHover sinty.IconHover
+    requestClose sinty.Handlers
+}
+
+@threadlocal
+var searchResultRows col.Map<searchResultRowState> = col.NewMap<searchResultRowState>()
+
+fn searchResultRowWith<R>(key String, $fallback R, read fn(&searchResultRowState) R) R {
+    var result Option<R> = .None
+    searchResultRows.Edit(fn(&table col.Map<searchResultRowState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&state searchResultRowState) void capture(read, &result) { result = .Some(read(&state)) })
+    })
+    result else { $fallback }
+}
+
+fn searchResultRowSwatch(color sit.Rgba, size i32) sit.WidgetRef {
+    const swatch = sit.NewDrawingArea()
+    swatch.SetDrawFunc(fn(area sit.DrawingArea, cr sit.Canvas, w i32, h i32) void capture(color) {
+        discard area
+        const r = 6.0
+        const width = f64.From(w)
+        const height = f64.From(h)
+        const pi = math.Pi()
+        cr.NewSubPath()
+        cr.Arc(width - r, r, r, -pi / 2.0, 0.0)
+        cr.Arc(width - r, height - r, r, 0.0, pi / 2.0)
+        cr.Arc(r, height - r, r, pi / 2.0, pi)
+        cr.Arc(r, r, r, pi, 3.0 * pi / 2.0)
+        cr.ClosePath()
+        cr.SetSourceRgba(color.Red, color.Green, color.Blue, color.Alpha)
+        cr.FillPreserve()
+        cr.SetSourceRgba(0.0, 0.0, 0.0, 0.18)
+        cr.SetLineWidth(1.0)
+        cr.Stroke()
+    })
+    swatch.SetSizeRequest(size, size)
+    swatch.AsWidget()
+}
+
+/// SearchResultRow.build_result_preview: the swatch, picture, icon or text of a result preview, None without one.
+fn SearchResultRowBuildResultPreview(preview Option<sinty.SearchResultPreview>, requested i32) Option<sit.WidgetRef> {
+    const found = preview else { return .None }
+    var size = requested
+    if found.Large && found.Kind != .Text { size = sinty.SearchResultPreviewLargeSize() }
+    const widget = match found.Kind {
+        Color: searchResultRowSwatch(found.Color, size)
+        Image: {
+            const picture = match found.Paintable {
+                Some(paintable): sit.NewImageFromPaintable(paintable)
+                None: sit.NewImage()
+            }
+            picture.SetPixelSize(size)
+            picture.AsWidget()
+        }
+        Icon: {
+            const image = match found.Icon {
+                Some(icon): sit.NewImageFromGicon($icon)
+                None: sit.NewImage()
+            }
+            image.SetPixelSize(size)
+            image.AsWidget()
+        }
+        Text: {
+            const shown = found.Text else { "" }
+            const label = sit.NewLabel(shown)
+            label.AddCssClass("monospace")
+            label.SetEllipsize(.End)
+            label.SetMaxWidthChars(24)
+            label.AsWidget()
+        }
+    }
+    widget.AddCssClass("search-result-preview")
+    widget.SetValign(.Center)
+    .Some(widget)
+}
+
+/// SearchResultRow.build_result_actions: up to three buttons for the result's actions, None when it has none.
+fn SearchResultRowBuildResultActions(result sinty.SearchResult, $close fn() void) Option<sit.WidgetRef> {
+    const actions = result.GetActions()
+    if actions.Len() == 0 return .None
+    const box = sit.NewBox(.Horizontal, 4)
+    box.AddCssClass("search-result-actions")
+    box.SetValign(.Center)
+    var shown = 0
+    actions.Each(fn(index i32, entry sinty.SearchAction) void capture(box, &shown, close) {
+        discard index
+        if shown >= 3 return
+        shown += 1
+        const button = sit.NewButton()
+        button.AddCssClass("flat")
+        button.AddCssClass("search-result-entry")
+        match entry.IconName {
+            Some(icon): {
+                button.SetIconName(icon)
+                button.SetTooltipText(entry.Label)
+            }
+            None: button.SetLabel(entry.Label)
+        }
+        button.UpdateProperty(.Label, sit.AccessibleString(entry.Label))
+        const captured = entry.Clone()
+        discard button.OnClicked(fn() void capture(captured, close) {
+            captured.Activate()
+            if !captured.KeepsOpen { close() }
+        })
+        box.Append(button)
+    })
+    .Some(box.AsWidget())
+}
+
+/// Singularity.SearchResultRow: one search result in the overview list, with its actions, an inline file preview and
+/// a context menu.
+struct SearchResultRow {
+    Row sit.ListBoxRow
+
+    fn key(self) String { sinty.WidgetKey(self.Row) }
+
+    /// SearchResultRow.result.
+    fn Result(self) Option<sinty.SearchResult> {
+        searchResultRowWith<Option<sinty.SearchResult>>(self.key(), .None, fn(&state searchResultRowState) Option<sinty.SearchResult> {
+            .Some(state.result.Clone())
+        })
+    }
+
+    /// SearchResultRow.request_close.
+    fn OnRequestClose(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        searchResultRowWith<i32>(self.key(), -1, fn(&state searchResultRowState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.requestClose.Add($callback)
+        })
+    }
+
+    fn emitRequestClose(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        searchResultRows.Edit(fn(&table col.Map<searchResultRowState>) void capture(key, &batch) {
+            discard table.Edit(key, fn(&state searchResultRowState) void capture(&batch) { batch = .Some(state.requestClose.Take()) })
+        })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        searchResultRows.Edit(fn(&table col.Map<searchResultRowState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state searchResultRowState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.requestClose.Restore($found)
+            })
+        })
+    }
+
+    fn icon(self) Option<sit.Image> {
+        searchResultRowWith<Option<sit.Image>>(self.key(), .None, fn(&state searchResultRowState) Option<sit.Image> { .Some(state.icon) })
+    }
+
+    fn iconHover(self) Option<sinty.IconHover> {
+        searchResultRowWith<Option<sinty.IconHover>>(self.key(), .None, fn(&state searchResultRowState) Option<sinty.IconHover> {
+            .Some(state.iconHover)
+        })
+    }
+
+    fn revealer(self) Option<sit.Revealer> {
+        searchResultRowWith<Option<sit.Revealer>>(self.key(), .None, fn(&state searchResultRowState) Option<sit.Revealer> { state.previewRevealer })
+    }
+
+    fn content(self) Option<sit.Box> {
+        searchResultRowWith<Option<sit.Box>>(self.key(), .None, fn(&state searchResultRowState) Option<sit.Box> { state.previewContent })
+    }
+
+    fn takeHoverTimer(self) u32 {
+        searchResultRowWith<u32>(self.key(), 0, fn(&state searchResultRowState) u32 {
+            const id = state.hoverTimer
+            state.hoverTimer = 0
+            id
+        })
+    }
+
+    /// SearchResultRow.animate_icon_keyboard.
+    fn AnimateIconKeyboard(self) void {
+        const hover = self.iconHover() else { return }
+        hover.Left()
+        hover.Entered(self.icon(), 1.0)
+    }
+
+    /// SearchResultRow.rest_icon_keyboard.
+    fn RestIconKeyboard(self) void {
+        const hover = self.iconHover() else { return }
+        hover.Left()
+    }
+
+    /// SearchResultRow.show_preview_keyboard.
+    fn ShowPreviewKeyboard(self) void {
+        if self.revealer().IsNone() return
+        const timer = self.takeHoverTimer()
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        self.showPreview()
+    }
+
+    /// SearchResultRow.hide_preview_keyboard.
+    fn HidePreviewKeyboard(self) void {
+        match self.revealer() {
+            Some(revealer): revealer.SetRevealChild(false)
+            None: {}
+        }
+    }
+
+    fn onHoverEnter(self) void {
+        const busy = searchResultRowWith<bool>(self.key(), true, fn(&state searchResultRowState) bool { state.hoverTimer != 0 })
+        if busy return
+        const row = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool capture(row) {
+            discard searchResultRowWith<bool>(row.key(), false, fn(&state searchResultRowState) bool {
+                state.hoverTimer = 0
+                true
+            })
+            row.showPreview()
+            false
+        })
+        discard searchResultRowWith<bool>(self.key(), false, fn(&state searchResultRowState) bool capture(id) {
+            state.hoverTimer = id
+            true
+        })
+    }
+
+    fn onHoverLeave(self) void {
+        const timer = self.takeHoverTimer()
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        match self.revealer() {
+            Some(revealer): revealer.SetRevealChild(false)
+            None: {}
+        }
+    }
+
+    fn showPreview(self) void {
+        const revealer = self.revealer() else { return }
+        const content = self.content() else { return }
+        const result = self.Result() else { return }
+        const uri = result.ActionId else { return }
+        const mime = result.MimeType else { "" }
+        if system.CanPreviewImage(mime) {
+            self.loadImagePreview(uri)
+            return
+        }
+        if text.StartsWith(mime, "text/") {
+            self.loadTextPreview(uri)
+            return
+        }
+        const icon = sit.NewImage()
+        match result.Gicon {
+            Some(gicon): icon.SetFromGicon($gicon)
+            None: icon.SetFromIconName("text-x-generic")
+        }
+        icon.SetPixelSize(64)
+        icon.SetHalign(.Center)
+        icon.SetMarginTop(8)
+        icon.SetMarginBottom(4)
+        const caption = result.Description else { text.Copy(result.Title) }
+        const lbl = sit.NewLabel(caption)
+        lbl.SetHalign(.Center)
+        lbl.SetWrap(true)
+        lbl.AddCssClass("search-result-description")
+        self.clearPreviewContent()
+        content.Append(icon)
+        content.Append(lbl)
+        self.Row.AddCssClass("search-result-has-preview")
+        revealer.SetRevealChild(true)
+    }
+
+    fn loadImagePreview(self, uri String) void {
+        const local = gio.FilenameFromUri(uri) else { return }
+        const texture = sinty.LoadScaledTexture(local.Filename, 600, 220, true) else { return }
+        const revealer = self.revealer() else { return }
+        const content = self.content() else { return }
+        const pic = sit.NewPicture()
+        pic.SetPaintable(texture)
+        pic.SetContentFit(.Contain)
+        pic.SetSizeRequest(-1, 220)
+        pic.SetCanShrink(true)
+        pic.SetHexpand(true)
+        self.clearPreviewContent()
+        content.Append(pic)
+        self.Row.AddCssClass("search-result-has-preview")
+        revealer.SetRevealChild(true)
+    }
+
+    fn loadTextPreview(self, uri String) void {
+        const local = gio.FilenameFromUri(uri) else { return }
+        const path = text.Copy(local.Filename)
+        const row = self
+        discard sinty.RunWithResult<Option<String>>(fn() Option<String> capture(path) {
+            const head = gio.FileReadPrefix(path, 600) else { return .None }
+            if head.Len() == 0 return .None
+            const decoded = head.Text() else { return .Some("[Binary content]") }
+            if !gio.Utf8Validate(decoded) return .Some("[Binary content]")
+            .Some(decoded)
+        }, fn(found Option<String>) void capture(row) {
+            const body = found else { return }
+            const revealer = row.revealer() else { return }
+            const content = row.content() else { return }
+            const lbl = sit.NewLabel(body)
+            lbl.AddCssClass("search-preview-text")
+            lbl.SetHalign(.Start)
+            lbl.SetValign(.Start)
+            lbl.SetWrap(true)
+            lbl.SetWrapMode(.Char)
+            lbl.SetSelectable(false)
+            row.clearPreviewContent()
+            content.Append(lbl)
+            row.Row.AddCssClass("search-result-has-preview")
+            revealer.SetRevealChild(true)
+        })
+    }
+
+    fn clearPreviewContent(self) void {
+        const content = self.content() else { return }
+        while true {
+            const child = content.GetFirstChild() else { break }
+            content.Remove(child)
+        }
+    }
+
+    fn showContextMenu(self, x f64, y f64) void {
+        const result = self.Result() else { return }
+        if result.ProviderId == "apps" {
+            self.showAppContextMenu(result, x, y)
+            return
+        }
+        if result.ProviderId == "files" { self.showFileContextMenu(result, x, y) }
+    }
+
+    fn showAppContextMenu(self, result sinty.SearchResult, x f64, y f64) void {
+        const actionId = result.ActionId else { return }
+        const app = AppSystemDefault().GetAppInfo(actionId) else { return }
+        const appId = app.GetId()
+        const menu = sinty.NewContextMenu(self.Row)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const row = self
+        const launched = gio.CloneAppInfo(app)
+        menu.AddItem("Open", "system-run-symbolic", fn() void capture(launched, row) {
+            AppSystemLaunchApp(launched, col.NewVec<String>(), false)
+            row.emitRequestClose()
+        })
+        const placed = gio.CloneAppInfo(app)
+        menu.AddItem("Add to Desktop", "user-desktop-symbolic", fn() void capture(placed) { discard AppSystemAddAppToDesktop(placed) })
+        menu.AddSeparator()
+        match appId {
+            Some(id): {
+                const capturedId = text.Copy(id)
+                const appSystem = AppSystemDefault()
+                if appSystem.IsPinned(capturedId) {
+                    menu.AddItem("Unpin from Dock", "list-remove-symbolic", fn() void capture(appSystem, capturedId) { appSystem.UnpinApp(capturedId) })
+                } else {
+                    menu.AddItem("Pin to Dock", "starred-symbolic", fn() void capture(appSystem, capturedId) { appSystem.PinApp(capturedId) })
+                }
+            }
+            None: {}
+        }
+        menu.Popup()
+    }
+
+    fn showFileContextMenu(self, result sinty.SearchResult, x f64, y f64) void {
+        const uri = result.ActionId else { return }
+        const menu = sinty.NewContextMenu(self.Row)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const row = self
+        const opened = result.Clone()
+        menu.AddItem("Open", "system-run-symbolic", fn() void capture(opened, row) {
+            opened.Activate()
+            row.emitRequestClose()
+        })
+        const target = text.Copy(uri)
+        menu.AddItem("Open Containing Folder", "folder-open-symbolic", fn() void capture(target, row) {
+            const local = gio.FilenameFromUri(target) else { return }
+            const parentDir = gio.PathDirname(local.Filename)
+            const cmd = ResolveCompanionBin("singularity-files") + " " + gio.ShellQuote(parentDir)
+            gio.SpawnCommandLineAsync(cmd) else problem {
+                sit.Warning("", "Failed to open containing folder: " + problem.Message)
+                return
+            }
+            row.emitRequestClose()
+        })
+        menu.Popup()
+    }
+
+    fn dispose(self) void {
+        const timer = self.takeHoverTimer()
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        const key = self.key()
+        searchResultRows.Edit(fn(&table col.Map<searchResultRowState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new SearchResultRow(result).
+fn NewSearchResultRow(res sinty.SearchResult) SearchResultRow {
+    const row = sit.NewListBoxRow()
+    const resultRow = SearchResultRow { Row = row }
+    row.AddCssClass("search-result-row")
+    const rc = sit.NewGestureClick()
+    rc.SetButton(3)
+    discard rc.OnPressed(fn(n i32, x f64, y f64) void capture(resultRow) {
+        discard n
+        resultRow.showContextMenu(x, y)
+    })
+    row.AddController(rc)
+    const outer = sit.NewBox(.Vertical, 0)
+    row.SetChild(.Some(outer.AsWidget()))
+    const rowBox = sit.NewBox(.Horizontal, 12)
+    rowBox.SetMarginStart(12)
+    rowBox.SetMarginEnd(12)
+    rowBox.SetMarginTop(8)
+    rowBox.SetMarginBottom(8)
+    outer.Append(rowBox)
+    const iconImg = sit.NewImage()
+    match res.Gicon {
+        Some(gicon): iconImg.SetFromGicon($gicon)
+        None: {
+            const named = res.IconName else { "system-search-symbolic" }
+            iconImg.SetFromIconName(named)
+        }
+    }
+    iconImg.SetPixelSize(40)
+    iconImg.SetValign(.Center)
+    rowBox.Append(iconImg)
+    const hover = sinty.NewIconHover(sinty.IconMotionDockLimit())
+    const key = resultRow.key()
+    const stored = res.Clone()
+    var pendingResult Option<sinty.SearchResult> = .Some(stored)
+    searchResultRows.Edit(fn(&table col.Map<searchResultRowState>) void capture(key, iconImg, hover, &pendingResult) {
+        const kept = replace pendingResult with .None else { return }
+        table.Set(text.Copy(key), searchResultRowState {
+            result = kept previewRevealer = .None previewContent = .None hoverTimer = 0 icon = iconImg iconHover = hover
+            requestClose = sinty.NewHandlers()
+        })
+    })
+    const iconMotion = sit.NewEventControllerMotion()
+    discard iconMotion.OnEnter(fn(x f64, y f64) void capture(hover, iconImg) {
+        discard x
+        discard y
+        hover.Entered(.Some(iconImg), 1.0)
+    })
+    discard iconMotion.OnLeave(fn() void capture(hover) { hover.Left() })
+    row.AddController(iconMotion)
+    const textBox = sit.NewBox(.Vertical, 2)
+    textBox.SetValign(.Center)
+    textBox.SetHexpand(true)
+    rowBox.Append(textBox)
+    const titleLabel = sit.NewLabel(res.Title)
+    titleLabel.AddCssClass("search-result-title")
+    titleLabel.SetHalign(.Start)
+    titleLabel.SetEllipsize(.End)
+    textBox.Append(titleLabel)
+    match res.Description {
+        Some(description): {
+            const descLabel = sit.NewLabel(description)
+            descLabel.AddCssClass("search-result-description")
+            descLabel.SetHalign(.Start)
+            descLabel.SetEllipsize(.End)
+            textBox.Append(descLabel)
+        }
+        None: {}
+    }
+    match SearchResultRowBuildResultPreview(res.Preview, 40) {
+        Some(preview): rowBox.Append(preview)
+        None: {}
+    }
+    match SearchResultRowBuildResultActions(res, fn() void capture(resultRow) { resultRow.emitRequestClose() }) {
+        Some(actions): rowBox.Append(actions)
+        None: {}
+    }
+    if res.ProviderId == "files" {
+        row.AddCssClass("search-result-row-file")
+        const revealer = sit.NewRevealer()
+        revealer.SetTransitionType(.SlideDown)
+        revealer.SetTransitionDuration(180)
+        revealer.SetRevealChild(false)
+        const content = sit.NewBox(.Vertical, 0)
+        content.AddCssClass("search-preview-inline")
+        revealer.SetChild(.Some(content.AsWidget()))
+        outer.Append(revealer)
+        discard searchResultRowWith<bool>(key, false, fn(&state searchResultRowState) bool capture(revealer, content) {
+            state.previewRevealer = .Some(revealer)
+            state.previewContent = .Some(content)
+            true
+        })
+        const motion = sit.NewEventControllerMotion()
+        discard motion.OnEnter(fn(x f64, y f64) void capture(resultRow) {
+            discard x
+            discard y
+            resultRow.onHoverEnter()
+        })
+        discard motion.OnLeave(fn() void capture(resultRow) { resultRow.onHoverLeave() })
+        row.AddController(motion)
+    }
+    discard row.OnDestroy(fn() void capture(resultRow) { resultRow.dispose() })
+    resultRow
+}

@@ -1,0 +1,580 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.text
+
+fn crashSpoolReplaySeconds() i64 { 600 }
+fn crashCoredumpDefaultDir() String { "/var/lib/systemd/coredump" }
+
+fn crashCurrentUid() i32 {
+    sinty.CastI32(i64.From(gio.CurrentUserId()))
+}
+
+fn crashCompareTimestamp(a CrashReport, b CrashReport) i32 {
+    if a.Timestamp < b.Timestamp return -1
+    if a.Timestamp > b.Timestamp return 1
+    0
+}
+
+struct crashSourceState {
+    kind CrashSourceKind
+    crashed sinty.HandlersOf<CrashReport>
+    config CrashConfig
+    dir String
+    monitor Option<gio.FileMonitor>
+    parentMonitor Option<gio.FileMonitor>
+    scanId u32
+    pollId u32
+    queryId u32
+    emitted col.Map<bool>
+    notBefore i64
+    sinceUsec i64
+    querying bool
+    handler i32
+}
+
+@threadlocal
+var crashSources col.Map<crashSourceState> = col.NewMap<crashSourceState>()
+
+fn crashSourceRead<T>(id u64, $fallback T, read fn(&crashSourceState) T) T {
+    const key = format.U64(id)
+    var found Option<T> = .None
+    crashSources.Edit(fn(&table col.Map<crashSourceState>) void capture(key, read, &found) {
+        discard table.Edit(key, fn(&state crashSourceState) void capture(&found, read) { found = .Some(read(&state)) })
+    })
+    match found {
+        Some(value): value
+        None: fallback
+    }
+}
+
+fn crashSourceChange(id u64, change fn(&crashSourceState) void) void {
+    const key = format.U64(id)
+    crashSources.Edit(fn(&table col.Map<crashSourceState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state crashSourceState) void capture(change) { change(&state) })
+    })
+}
+
+fn crashSourceEmit(id u64, report CrashReport) void {
+    var none = sinty.NewHandlersOf<CrashReport>()
+    const handlers = crashSourceRead<sinty.HandlerBatchOf<CrashReport>>(id, none.Take(),
+        fn(&state crashSourceState) sinty.HandlerBatchOf<CrashReport> { state.crashed.Take() })
+    handlers.Call(report)
+    var restored Option<sinty.HandlerBatchOf<CrashReport>> = .Some(handlers)
+    crashSourceChange(id, fn(&state crashSourceState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.crashed.Restore($found)
+    })
+}
+
+fn newCrashSourceState(kind CrashSourceKind, config CrashConfig, dir String, notBefore i64, sinceUsec i64) u64 {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    crashSources.Edit(fn(&table col.Map<crashSourceState>) void capture(key, kind, config, dir, notBefore, sinceUsec) {
+        table.Set(key, crashSourceState {
+            kind = kind
+            crashed = sinty.NewHandlersOf<CrashReport>()
+            config = config
+            dir = dir
+            monitor = .None
+            parentMonitor = .None
+            scanId = 0
+            pollId = 0
+            queryId = 0
+            emitted = col.NewMap<bool>()
+            notBefore = notBefore
+            sinceUsec = sinceUsec
+            querying = false
+            handler = -1
+        })
+    })
+    id
+}
+
+/// Crash.CrashSource: SpoolSource, CoredumpctlSource or LauncherSource, told apart by Kind.
+struct CrashSource {
+    id u64
+
+    fn Kind(self) CrashSourceKind {
+        crashSourceRead<CrashSourceKind>(self.id, .Launcher, fn(&state crashSourceState) CrashSourceKind { state.kind })
+    }
+
+    fn ConnectCrashed(self, $handler fn(CrashReport) void) i32 {
+        var pending Option<fn(CrashReport) void> = .Some(handler)
+        crashSourceRead<i32>(self.id, -1, fn(&state crashSourceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.crashed.Add($callback)
+        })
+    }
+
+    fn DisconnectCrashed(self, handlerId i32) void {
+        crashSourceChange(self.id, fn(&state crashSourceState) void capture(handlerId) { state.crashed.Remove(handlerId) })
+    }
+
+    fn Start(self) void {
+        match self.Kind() {
+            Handler: {
+                spoolWatch(self.id)
+                spoolScheduleScan(self.id, 0)
+            }
+            Coredumpctl: coredumpStart(self.id)
+            Launcher: launcherStart(self.id)
+        }
+    }
+
+    fn Stop(self) void {
+        match self.Kind() {
+            Handler: spoolStop(self.id)
+            Coredumpctl: coredumpStop(self.id)
+            Launcher: launcherStop(self.id)
+        }
+    }
+}
+
+/// Crash.SpoolSource: the handler's per-user spool directory, rescanned on change and every ten seconds.
+fn NewSpoolSource(config CrashConfig, notBefore i64) CrashSource {
+    const dir = config.UserSpoolDir(crashCurrentUid())
+    CrashSource { id = newCrashSourceState(.Handler, config, dir, notBefore, 0) }
+}
+
+fn spoolStop(id u64) void {
+    crashSourceChange(id, fn(&state crashSourceState) void {
+        match state.monitor {
+            Some(monitor): monitor.Cancel()
+            None: {}
+        }
+        match state.parentMonitor {
+            Some(monitor): monitor.Cancel()
+            None: {}
+        }
+        if state.scanId != 0 { discard sit.RemoveSource(state.scanId) }
+        if state.pollId != 0 { discard sit.RemoveSource(state.pollId) }
+        state.monitor = .None
+        state.parentMonitor = .None
+        state.scanId = 0
+        state.pollId = 0
+    })
+}
+
+fn spoolHasMonitor(id u64) bool {
+    crashSourceRead<bool>(id, false, fn(&state crashSourceState) bool {
+        match state.monitor {
+            Some(monitor): {
+                discard monitor
+                return true
+            }
+            None: { return false }
+        }
+    })
+}
+
+fn spoolHasParentMonitor(id u64) bool {
+    crashSourceRead<bool>(id, false, fn(&state crashSourceState) bool {
+        match state.parentMonitor {
+            Some(monitor): {
+                discard monitor
+                return true
+            }
+            None: { return false }
+        }
+    })
+}
+
+fn spoolDir(id u64) String {
+    crashSourceRead<String>(id, "", fn(&state crashSourceState) String { text.Copy(state.dir) })
+}
+
+fn spoolParentDir(id u64) String {
+    crashSourceRead<String>(id, "", fn(&state crashSourceState) String { text.Copy(state.config.SpoolDir) })
+}
+
+fn spoolWatch(id u64) void {
+    if spoolHasMonitor(id) return
+    const dir = spoolDir(id)
+    if gio.FileTest(dir, gio.FileTestIsDir()) {
+        const watched = gio.MonitorPath(dir, true, fn(child String, other String, event gio.FileEvent) void capture(id) {
+            discard child
+            discard other
+            discard event
+            spoolScheduleScan(id, 250)
+        })
+        match watched {
+            Some(monitor): {
+                crashSourceChange(id, fn(&state crashSourceState) void capture(monitor) { state.monitor = .Some(monitor) })
+                return
+            }
+            None: sit.Debug("", "Crash: cannot watch " + dir + ": Unable to set up the directory monitor")
+        }
+    }
+    const parent = spoolParentDir(id)
+    if !spoolHasParentMonitor(id) && gio.FileTest(parent, gio.FileTestIsDir()) {
+        const watched = gio.MonitorPath(parent, true, fn(child String, other String, event gio.FileEvent) void capture(id) {
+            discard child
+            discard other
+            discard event
+            if gio.FileTest(spoolDir(id), gio.FileTestIsDir()) {
+                spoolWatch(id)
+                spoolScheduleScan(id, 250)
+            }
+        })
+        match watched {
+            Some(monitor): {
+                crashSourceChange(id, fn(&state crashSourceState) void capture(monitor) { state.parentMonitor = .Some(monitor) })
+            }
+            None: sit.Debug("", "Crash: cannot watch " + parent + ": Unable to set up the directory monitor")
+        }
+    }
+    const polling = crashSourceRead<bool>(id, true, fn(&state crashSourceState) bool { state.pollId != 0 })
+    if !polling {
+        const poll = sit.AddTimeoutSeconds(sit.PriorityDefault(), 10, fn() bool capture(id) {
+            if !spoolHasMonitor(id) { spoolWatch(id) }
+            spoolScheduleScan(id, 0)
+            true
+        })
+        crashSourceChange(id, fn(&state crashSourceState) void capture(poll) { state.pollId = poll })
+    }
+}
+
+fn spoolScheduleScan(id u64, delay u32) void {
+    const previous = crashSourceRead<u32>(id, 0, fn(&state crashSourceState) u32 { state.scanId })
+    if previous != 0 { discard sit.RemoveSource(previous) }
+    const scan = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(id) {
+        crashSourceChange(id, fn(&state crashSourceState) void { state.scanId = 0 })
+        spoolScan(id)
+        false
+    })
+    crashSourceChange(id, fn(&state crashSourceState) void capture(scan) { state.scanId = scan })
+}
+
+fn spoolEmitted(id u64, name String) bool {
+    crashSourceRead<bool>(id, false, fn(&state crashSourceState) bool capture(name) { state.emitted.Has(name) })
+}
+
+fn spoolScan(id u64) void {
+    const dir = spoolDir(id)
+    const opened = fs.OpenDir(dir) else { return }
+    var handle = opened
+    const notBefore = crashSourceRead<i64>(id, 0, fn(&state crashSourceState) i64 { state.notBefore })
+    const now = gio.GetRealTime() / 1000000
+    const uid = crashCurrentUid()
+    var found = col.NewVec<CrashReport>()
+    while true {
+        const next = handle.Next() else { break }
+        const name = next else { break }
+        if !text.EndsWith(name, ".crash") continue
+        if spoolEmitted(id, name) continue
+        const loaded = CrashReportFromFile(gio.BuildFilename(dir, name)) else { continue }
+        var report = loaded
+        crashSourceChange(id, fn(&state crashSourceState) void capture(name) { state.emitted.Set(text.Copy(name), true) })
+        if report.Seen continue
+        if report.Uid >= 0 && report.Uid != uid continue
+        if now - report.Timestamp > crashSpoolReplaySeconds() || report.Timestamp < notBefore continue
+        report.Source = .Handler
+        found.Push($report)
+    }
+    handle.Close()
+    found.Sort(crashCompareTimestamp)
+    found.Each(fn(index i32, report CrashReport) void capture(id) {
+        discard index
+        crashSourceEmit(id, report)
+    })
+}
+
+fn crashCoredumpStorageDir() String {
+    const configured = gio.Getenv("SINGULARITY_COREDUMP_DIR") else { return crashCoredumpDefaultDir() }
+    if configured == "" return crashCoredumpDefaultDir()
+    configured
+}
+
+/// Crash.CoredumpctlSource.available: whether the systemd-coredump storage directory exists.
+fn CoredumpctlSourceAvailable() bool {
+    gio.FileTest(crashCoredumpStorageDir(), gio.FileTestIsDir())
+}
+
+/// Crash.CoredumpctlSource: cores systemd-coredump stores after this source was made.
+fn NewCoredumpctlSource() CrashSource {
+    CrashSource { id = newCrashSourceState(.Coredumpctl, NewCrashConfig(), "", 0, gio.GetRealTime()) }
+}
+
+fn coredumpStart(id u64) void {
+    const path = crashCoredumpStorageDir()
+    var watching = false
+    if gio.FileTest(path, gio.FileTestIsDir()) {
+        const watched = gio.MonitorPath(path, true, fn(child String, other String, event gio.FileEvent) void capture(id) {
+            discard child
+            discard other
+            discard event
+            coredumpScheduleQuery(id, 1500)
+        })
+        match watched {
+            Some(monitor): {
+                watching = true
+                crashSourceChange(id, fn(&state crashSourceState) void capture(monitor) { state.monitor = .Some(monitor) })
+            }
+            None: sit.Debug("", "Crash: cannot watch " + path + ": Unable to set up the directory monitor")
+        }
+    }
+    const seconds u32 = if watching { 60 } else { 15 }
+    const poll = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(id) {
+        coredumpScheduleQuery(id, 0)
+        true
+    })
+    crashSourceChange(id, fn(&state crashSourceState) void capture(poll) { state.pollId = poll })
+}
+
+fn coredumpStop(id u64) void {
+    crashSourceChange(id, fn(&state crashSourceState) void {
+        match state.monitor {
+            Some(monitor): monitor.Cancel()
+            None: {}
+        }
+        if state.pollId != 0 { discard sit.RemoveSource(state.pollId) }
+        if state.queryId != 0 { discard sit.RemoveSource(state.queryId) }
+        state.monitor = .None
+        state.pollId = 0
+        state.queryId = 0
+    })
+}
+
+fn coredumpScheduleQuery(id u64, delay u32) void {
+    const previous = crashSourceRead<u32>(id, 0, fn(&state crashSourceState) u32 { state.queryId })
+    if previous != 0 { discard sit.RemoveSource(previous) }
+    const query = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(id) {
+        crashSourceChange(id, fn(&state crashSourceState) void { state.queryId = 0 })
+        coredumpQuery(id)
+        false
+    })
+    crashSourceChange(id, fn(&state crashSourceState) void capture(query) { state.queryId = query })
+}
+
+fn crashDirErrorText(error fs.Error) String {
+    match error {
+        NotFound: "No such file or directory"
+        Permission: "Permission denied"
+        InvalidPath: "Invalid argument"
+        ResourceLimit: "Too many open files"
+        _: "Input/output error"
+    }
+}
+
+fn coredumpList(path String, uid i32, sinceUsec i64) col.Vec<CrashReport> {
+    var found = col.NewVec<CrashReport>()
+    const opened = fs.OpenDir(path) else error {
+        sit.Debug("", "Crash: cannot list " + path + ": Error opening directory “" + path + "”: " + crashDirErrorText(error))
+        return found
+    }
+    var handle = opened
+    while true {
+        const next = handle.Next() else { break }
+        const name = next else { break }
+        const parsed = CrashParseCoredumpName(name, uid, sinceUsec) else { continue }
+        var report = parsed
+        const child = gio.BuildFilename(path, name)
+        match gio.FileXattrUser(child, "coredump.signal") {
+            Some(signal): { report.SignalNumber = sinty.CastI32(gio.AsciiStrtoll(signal, 10).Value) }
+            None: {}
+        }
+        match gio.FileXattrUser(child, "coredump.exe") {
+            Some(executable): {
+                if executable != "" { report.Executable = executable }
+            }
+            None: {}
+        }
+        report.CorePath = child
+        found.Push($report)
+    }
+    handle.Close()
+    found
+}
+
+fn coredumpQuery(id u64) void {
+    const busy = crashSourceRead<bool>(id, true, fn(&state crashSourceState) bool { state.querying })
+    if busy return
+    crashSourceChange(id, fn(&state crashSourceState) void { state.querying = true })
+    const path = crashCoredumpStorageDir()
+    const uid = crashCurrentUid()
+    const since = crashSourceRead<i64>(id, 0, fn(&state crashSourceState) i64 { state.sinceUsec })
+    const workerPath = text.Copy(path)
+    const queued = sinty.RunWithResult<col.Vec<CrashReport>>(
+        fn() col.Vec<CrashReport> capture($workerPath, uid, since) { coredumpList(workerPath, uid, since) },
+        fn(listed col.Vec<CrashReport>) void capture(id) { coredumpDeliver(id, listed) }
+    )
+    if !queued { coredumpDeliver(id, coredumpList(path, uid, since)) }
+}
+
+fn coredumpDeliver(id u64, listed col.Vec<CrashReport>) void {
+    crashSourceChange(id, fn(&state crashSourceState) void { state.querying = false })
+    var found = listed
+    found.Sort(crashCompareTimestamp)
+    found.Each(fn(index i32, report CrashReport) void capture(id) {
+        discard index
+        const stamp = report.Timestamp * 1000000
+        crashSourceChange(id, fn(&state crashSourceState) void capture(stamp) {
+            if stamp > state.sinceUsec { state.sinceUsec = stamp }
+        })
+        crashSourceEmit(id, report)
+    })
+}
+
+/// The arguments of Crash.LaunchWatcher.exited.
+struct LaunchExit {
+    Pid i32
+    AppId String
+    Executable String
+    SignalNumber i32
+    When i64
+}
+
+struct launchWatcherState {
+    exited sinty.HandlersOf<LaunchExit>
+}
+
+@threadlocal
+var launchWatcher launchWatcherState = launchWatcherState { exited = sinty.NewHandlersOf<LaunchExit>() }
+
+/// Crash.LaunchWatcher.get_default().exited.connect.
+fn LaunchWatcherConnectExited($handler fn(LaunchExit) void) i32 {
+    var pending Option<fn(LaunchExit) void> = .Some(handler)
+    launchWatcher.Edit(fn(&watcher launchWatcherState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        watcher.exited.Add($callback)
+    })
+}
+
+/// Crash.LaunchWatcher.get_default().disconnect.
+fn LaunchWatcherDisconnect(handlerId i32) void {
+    launchWatcher.Edit(fn(&watcher launchWatcherState) void capture(handlerId) { watcher.exited.Remove(handlerId) })
+}
+
+fn launchWatcherEmit(exit LaunchExit) void {
+    const handlers = launchWatcher.Edit(fn(&watcher launchWatcherState) sinty.HandlerBatchOf<LaunchExit> {
+        watcher.exited.Take()
+    })
+    handlers.Call(exit)
+    var restored Option<sinty.HandlerBatchOf<LaunchExit>> = .Some(handlers)
+    launchWatcher.Edit(fn(&watcher launchWatcherState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        watcher.exited.Restore($found)
+    })
+}
+
+/// Crash.LaunchWatcher.get_default().watch: reports the child when a crash signal ends it.
+fn LaunchWatcherWatch(pid i32, appId String, executable String) void {
+    const ownedAppId = text.Copy(appId)
+    const ownedExecutable = text.Copy(executable)
+    discard sit.AddChildWatch(sit.PriorityDefault(), pid, fn(child i32, status i32) void capture($ownedAppId, $ownedExecutable) {
+        var signalNumber = 0
+        if sit.ProcessIfSignaled(status) { signalNumber = sit.ProcessTermSig(status) }
+        if signalNumber != 0 && CrashIsCrashSignal(signalNumber) {
+            launchWatcherEmit(LaunchExit {
+                Pid = child
+                AppId = text.Copy(ownedAppId)
+                Executable = text.Copy(ownedExecutable)
+                SignalNumber = signalNumber
+                When = gio.GetRealTime() / 1000000
+            })
+        }
+    })
+}
+
+/// Crash.LauncherSource: apps the desktop launched that a crash signal ended, without backtraces.
+fn NewLauncherSource() CrashSource {
+    CrashSource { id = newCrashSourceState(.Launcher, NewCrashConfig(), "", 0, 0) }
+}
+
+fn launcherStart(id u64) void {
+    const handlerId = LaunchWatcherConnectExited(fn(exit LaunchExit) void capture(id) {
+        var report = NewCrashReport()
+        report.Source = .Launcher
+        report.Pid = exit.Pid
+        report.Uid = crashCurrentUid()
+        report.AppId = text.Copy(exit.AppId)
+        report.Executable = text.Copy(exit.Executable)
+        report.SignalNumber = exit.SignalNumber
+        report.Timestamp = exit.When
+        crashSourceEmit(id, report)
+    })
+    crashSourceChange(id, fn(&state crashSourceState) void capture(handlerId) { state.handler = handlerId })
+}
+
+fn launcherStop(id u64) void {
+    const handlerId = crashSourceRead<i32>(id, -1, fn(&state crashSourceState) i32 { state.handler })
+    if handlerId >= 0 { LaunchWatcherDisconnect(handlerId) }
+    crashSourceChange(id, fn(&state crashSourceState) void { state.handler = -1 })
+}
+
+struct crashToolRun {
+    timer u32
+    expired bool
+}
+
+@threadlocal
+var crashToolRuns col.Map<crashToolRun> = col.NewMap<crashToolRun>()
+
+fn crashToolRunChange(key String, change fn(&crashToolRun) void) void {
+    crashToolRuns.Edit(fn(&table col.Map<crashToolRun>) void capture(key, change) {
+        discard table.Edit(key, fn(&run crashToolRun) void capture(change) { change(&run) })
+    })
+}
+
+/// Crash.Tools.run: the standard output of argv run with LC_ALL=C and no DEBUGINFOD_URLS, or None when it cannot
+/// start, or when timeoutSeconds pass first and it printed nothing.
+fn CrashToolsRun(argv col.Vec<String>, timeoutSeconds i32, $done fn(Option<String>) void) void {
+    var environment = gio.ProcessEnvironment()
+    environment = gio.EnvironUnsetenv(environment, "DEBUGINFOD_URLS")
+    environment = gio.EnvironSetenv(environment, "LC_ALL", "C", true)
+    const process = sinty.LaunchSubprocess(argv, 38, environment) else problem {
+        discard problem
+        done(.None)
+        return
+    }
+    const key = format.U64(sinty.NewStateId())
+    crashToolRuns.Edit(fn(&table col.Map<crashToolRun>) void capture(key) {
+        table.Set(text.Copy(key), crashToolRun { timer = 0 expired = false })
+    })
+    const seconds = u32.From(timeoutSeconds) else { 0 }
+    const killer = process.Clone()
+    const timerKey = text.Copy(key)
+    const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture($timerKey, $killer) {
+        crashToolRunChange(timerKey, fn(&run crashToolRun) void { run.expired = true })
+        killer.ForceExit()
+        false
+    })
+    crashToolRunChange(key, fn(&run crashToolRun) void capture(timer) { run.timer = timer })
+    const outputKey = text.Copy(key)
+    process.ReadOutput(fn(ok bool, success bool, output String) void capture($outputKey, $done) {
+        discard success
+        var run = crashToolRun { timer = 0 expired = false }
+        crashToolRuns.Edit(fn(&table col.Map<crashToolRun>) void capture(outputKey, &run) {
+            discard table.Edit(outputKey, fn(&found crashToolRun) void capture(&run) {
+                run = crashToolRun { timer = found.timer expired = found.expired }
+            })
+            discard table.Remove(outputKey)
+        })
+        if !run.expired { discard sit.RemoveSource(run.timer) }
+        var stdoutText Option<String> = .None
+        if ok { stdoutText = .Some(output) }
+        if run.expired {
+            match stdoutText {
+                Some(value): {
+                    if value == "" {
+                        done(.None)
+                        return
+                    }
+                }
+                None: {
+                    done(.None)
+                    return
+                }
+            }
+        }
+        done(stdoutText)
+    })
+}

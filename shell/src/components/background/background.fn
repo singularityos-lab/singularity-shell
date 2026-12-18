@@ -1,0 +1,458 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn backgroundIntroScale() f64 { 1.06 }
+fn backgroundCornerSampleWFrac() f64 { 0.40 }
+fn backgroundCornerSampleHFrac() f64 { 0.30 }
+fn backgroundCornerSampleXLeft() f64 { 0.0 }
+fn backgroundCornerSampleXRight() f64 { 1.0 - backgroundCornerSampleWFrac() }
+fn backgroundCornerSampleYTop() f64 { 1.0 - 0.65 - backgroundCornerSampleHFrac() }
+fn backgroundCornerSampleYBottom() f64 { 0.65 }
+fn backgroundAttributionMargin() i32 { 24 }
+fn backgroundAttributionLumThreshold() f64 { 0.72 }
+
+fn backgroundAttributionCss() String {
+    ".background-window .attribution-label {\n" +
+    "    font-size: 13px;\n" +
+    "    font-weight: 400;\n" +
+    "}\n" +
+    ".background-window.light-bg .attribution-label {\n" +
+    "    color: black;\n" +
+    "    text-shadow: 0 1px 3px alpha(white, 0.55), 0 1px 1px alpha(white, 0.75);\n" +
+    "}\n" +
+    ".background-window:not(.light-bg) .attribution-label {\n" +
+    "    color: white;\n" +
+    "    text-shadow: 0 1px 3px alpha(black, 0.55), 0 1px 1px alpha(black, 0.75);\n" +
+    "}\n"
+}
+
+@threadlocal
+var backgroundAttributionCssLoaded bool = false
+
+struct backgroundRecord {
+    wpFade Option<sinty.Animation>
+    wpFadeSerial u32
+    firstPaintedDone bool
+    firstPainted sinty.Handlers
+    panelHandler i32
+}
+
+@threadlocal
+var backgrounds col.Map<backgroundRecord> = col.NewMap<backgroundRecord>()
+
+/// Background.
+struct Background {
+    Window sit.Window
+    pictureA sit.Picture
+    pictureB sit.Picture
+    wpStack sit.Overlay
+    wpMotion sinty.MotionBin
+    wpOverlay sit.Overlay
+    attributionLabel sit.Label
+    settings gio.Settings
+    key String
+
+    fn share(self) Background {
+        Background {
+            Window = self.Window pictureA = self.pictureA pictureB = self.pictureB wpStack = self.wpStack wpMotion = self.wpMotion
+            wpOverlay = self.wpOverlay attributionLabel = self.attributionLabel settings = self.settings key = text.Copy(self.key)
+        }
+    }
+
+    fn mutate(self, apply fn(&backgroundRecord) void) void {
+        const key = self.key
+        backgrounds.Edit(fn(&table col.Map<backgroundRecord>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Signal first_painted.
+    fn OnFirstPainted(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var slot = -1
+        self.mutate(fn(&r backgroundRecord) void capture(&pending, &slot) {
+            const callback = replace pending with .None else { return }
+            slot = r.firstPainted.Add($callback)
+        })
+        slot
+    }
+
+    fn firstPaintedDone(self) bool {
+        var done = false
+        const key = self.key
+        backgrounds.Edit(fn(&table col.Map<backgroundRecord>) void capture(key, &done) {
+            discard table.Visit(key, fn(r backgroundRecord) void capture(&done) { done = r.firstPaintedDone })
+        })
+        done
+    }
+
+    fn emitAfterNextPaint(self) void {
+        const clock = self.Window.GetFrameClock() else {
+            const later = self.share()
+            discard sit.AddTimeout(sit.PriorityDefault(), 50, fn() bool capture($later) {
+                later.emitFirstPainted()
+                false
+            })
+            return
+        }
+        const owner = self.share()
+        const handler = clock.OnAfterPaint(fn() void capture($owner) {
+            owner.cancelAfterPaint()
+            owner.emitFirstPainted()
+        })
+        backgroundAfterPaint.Edit(fn(&table col.Map<sit.Subscription>) void capture(owner, handler) { table.Set(owner.key, handler) })
+        self.Window.QueueDraw()
+    }
+
+    fn cancelAfterPaint(self) void {
+        const key = self.key
+        const found = backgroundAfterPaint.Edit(fn(&table col.Map<sit.Subscription>) Option<sit.Subscription> capture(key) { table.Remove(key) })
+        match found {
+            Some(subscription): { subscription.Cancel() }
+            None: {}
+        }
+    }
+
+    fn emitFirstPainted(self) void {
+        if self.firstPaintedDone() return
+        var taken Option<sinty.HandlerBatch> = .None
+        self.mutate(fn(&r backgroundRecord) void capture(&taken) {
+            r.firstPaintedDone = true
+            taken = .Some(r.firstPainted.Take())
+        })
+        const handlers = taken else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        self.mutate(fn(&r backgroundRecord) void capture(&back) {
+            const restored = replace back with .None else { return }
+            r.firstPainted.Restore($restored)
+        })
+    }
+
+    /// Background.play_intro.
+    fn PlayIntro(self) void {
+        if sinty.MotionReduced() return
+        self.wpMotion.SetScale(backgroundIntroScale())
+        discard sinty.Tween(self.wpMotion, "scale", 1.0, sinty.DurationMs(.Scene), .Emphasized)
+    }
+
+    fn updateAttribution(self, manager WallpaperManager) void {
+        var title = manager.AttributionTitle()
+        var author = manager.AttributionAuthor()
+        if !self.settings.GetBoolean("show-wallpaper-attribution") {
+            title = ""
+            author = ""
+        }
+        if title == "" && author == "" {
+            self.attributionLabel.SetVisible(false)
+            self.attributionLabel.SetLabel("")
+            self.Window.RemoveCssClass("light-bg")
+            return
+        }
+        const safeTitle = gio.MarkupEscapeText(title)
+        const safeAuthor = gio.MarkupEscapeText(author)
+        var markup = ""
+        if title != "" && author != "" {
+            markup = "<b>" + safeTitle + "</b>  ·  " + safeAuthor
+        } else {
+            if title != "" {
+                markup = "<b>" + safeTitle + "</b>"
+            } else {
+                markup = safeAuthor
+            }
+        }
+        self.attributionLabel.SetMarkup(markup)
+        self.attributionLabel.SetVisible(true)
+        const samplePosition = self.settings.GetString("wallpaper-attribution-position")
+        const sampleX = if samplePosition == "top-right" || samplePosition == "bottom-right" { backgroundCornerSampleXRight() } else { backgroundCornerSampleXLeft() }
+        const sampleY = if samplePosition == "top-left" || samplePosition == "top-right" { backgroundCornerSampleYTop() } else { backgroundCornerSampleYBottom() }
+        const lum = manager.CornerLuminanceFrac(sampleX, sampleY, backgroundCornerSampleWFrac(), backgroundCornerSampleHFrac())
+        if lum >= 0.0 {
+            if lum > backgroundAttributionLumThreshold() {
+                self.Window.AddCssClass("light-bg")
+            } else {
+                self.Window.RemoveCssClass("light-bg")
+            }
+        }
+    }
+
+    fn updateAttributionPosition(self) void {
+        const position = self.settings.GetString("wallpaper-attribution-position")
+        const atTop = position == "top-left" || position == "top-right"
+        const panel = if atTop { AppSystemDefault().ShellPanelHeight() } else { 0 }
+        self.attributionLabel.SetMarginTop(backgroundAttributionMargin() + panel)
+        const label = self.attributionLabel
+        if position == "top-left" {
+            backgroundPlaceLabel(label, .Start, .Start, 0.0, 0.0, .Left)
+        } else {
+            if position == "top-right" {
+                backgroundPlaceLabel(label, .End, .Start, 1.0, 0.0, .Right)
+            } else {
+                if position == "bottom-right" {
+                    backgroundPlaceLabel(label, .End, .End, 1.0, 1.0, .Right)
+                } else {
+                    backgroundPlaceLabel(label, .Start, .End, 0.0, 1.0, .Left)
+                }
+            }
+        }
+        self.attributionLabel.QueueAllocate()
+        self.wpOverlay.QueueAllocate()
+    }
+
+    fn updateWallpaper(self, manager WallpaperManager) void {
+        const texture = manager.DisplayTexture() else { return }
+        var previous Option<sinty.Animation> = .None
+        self.mutate(fn(&r backgroundRecord) void capture(&previous) {
+            previous = replace r.wpFade with .None
+            if previous.IsSome() { r.wpFadeSerial += 1 }
+        })
+        match previous {
+            Some(fade): {
+                fade.Pause()
+                match self.pictureB.GetPaintable() {
+                    Some(shown): {
+                        if self.pictureB.GetOpacity() >= 0.5 { self.pictureA.SetPaintable(shown) }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const incoming = texture.AsPaintable()
+        var sameOrEmpty = true
+        match self.pictureA.GetPaintable() {
+            Some(current): { sameOrEmpty = backgroundSamePaintable(current, incoming) }
+            None: {}
+        }
+        if sameOrEmpty {
+            self.pictureA.SetPaintable(texture)
+            self.pictureB.UnsetPaintable()
+            self.pictureB.SetOpacity(0.0)
+            return
+        }
+        self.pictureB.SetPaintable(texture)
+        self.pictureB.SetOpacity(0.0)
+        const fade = sinty.NewCurveAnimation(0.0, 1.0, sinty.DurationMs(.Scene), .Linear)
+        fade.SetReducedMode(.Shorten)
+        const sink = self.pictureB
+        fade.OnValue(fn(value f64) void capture(sink) { sink.SetOpacity(value) })
+        var serial u32 = 0
+        self.mutate(fn(&r backgroundRecord) void capture(&serial) {
+            r.wpFadeSerial += 1
+            serial = r.wpFadeSerial
+        })
+        const owner = self.share()
+        fade.OnDone(fn() void capture($owner, serial, texture) {
+            var current = false
+            owner.mutate(fn(&r backgroundRecord) void capture(serial, &current) {
+                current = serial == r.wpFadeSerial
+                if current { r.wpFade = .None }
+            })
+            if !current return
+            owner.pictureA.SetPaintable(texture)
+            owner.pictureB.SetOpacity(0.0)
+            owner.pictureB.UnsetPaintable()
+        })
+        self.mutate(fn(&r backgroundRecord) void capture(fade) { r.wpFade = .Some(fade) })
+        fade.Play()
+    }
+
+    fn showContextMenu(self, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(self.Window)
+        menu.PointAt(sinty.TruncateToInt(x), sinty.TruncateToInt(y))
+        menu.AddItem("Set Background", "preferences-desktop-wallpaper-symbolic", fn() void {
+            match SingularityAppDefault() {
+                Some(app): app.OpenSettingsPage("background")
+                None: {}
+            }
+        })
+        menu.AddItem("Settings", "emblem-system-symbolic", fn() void {
+            match SingularityAppDefault() {
+                Some(app): app.OpenSettingsPage("home")
+                None: {}
+            }
+        })
+        menu.Popup()
+    }
+}
+
+@threadlocal
+var backgroundAfterPaint col.Map<sit.Subscription> = col.NewMap<sit.Subscription>()
+
+@threadlocal
+var backgroundNextKey u64 = 0
+
+fn backgroundSamePaintable(first sit.Paintable, second sit.Paintable) bool {
+    const a = first.PaintableId()
+    const b = second.PaintableId()
+    a.Slot == b.Slot && a.Generation == b.Generation
+}
+
+fn backgroundPlaceLabel(label sit.Label, halign sit.Align, valign sit.Align, xalign f32, yalign f32, justify sit.Justification) void {
+    label.SetHalign(halign)
+    label.SetValign(valign)
+    label.SetXalign(xalign)
+    label.SetYalign(yalign)
+    label.SetJustify(justify)
+}
+
+fn backgroundEnsureAttributionCss() void {
+    if backgroundAttributionCssLoaded.Edit(fn(&loaded bool) bool { loaded }) return
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(backgroundAttributionCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityApplication())
+    backgroundAttributionCssLoaded.Edit(fn(&loaded bool) void { loaded = true })
+}
+
+/// new Background(app, monitor).
+fn NewBackground(app sit.Application, monitor Option<sit.Monitor>) Background {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    match monitor {
+        Some(found): { sit.LayerSetMonitor(window, found) }
+        None: {}
+    }
+    sit.LayerSetLayer(window, .Background)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("background-window")
+    backgroundEnsureAttributionCss()
+
+    const pictureA = sit.NewPicture()
+    pictureA.SetContentFit(.Cover)
+    const pictureB = sit.NewPicture()
+    pictureB.SetContentFit(.Cover)
+    const wpStack = sit.NewOverlay()
+    wpStack.SetChild(pictureA)
+    pictureB.SetOpacity(0.0)
+    pictureB.SetCanTarget(false)
+    wpStack.AddOverlay(pictureB)
+
+    const attributionLabel = sit.NewLabel("")
+    attributionLabel.AddCssClass("attribution-label")
+    const margin = backgroundAttributionMargin()
+    attributionLabel.SetMarginStart(margin)
+    attributionLabel.SetMarginEnd(margin)
+    attributionLabel.SetMarginBottom(margin)
+    attributionLabel.SetMarginTop(margin)
+    attributionLabel.SetVisible(false)
+    attributionLabel.SetCanFocus(false)
+    attributionLabel.SetCanTarget(false)
+    attributionLabel.SetWrap(true)
+    attributionLabel.SetWrapMode(.WordChar)
+    attributionLabel.SetLines(2)
+    attributionLabel.SetEllipsize(.End)
+    attributionLabel.SetMaxWidthChars(40)
+    const wpOverlay = sit.NewOverlay()
+    const wpMotion = sinty.NewMotionBin(wpStack)
+    wpOverlay.SetChild(wpMotion.Widget)
+    wpOverlay.AddOverlay(attributionLabel)
+    window.SetChild(wpOverlay)
+
+    const id = backgroundNextKey.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    backgrounds.Edit(fn(&table col.Map<backgroundRecord>) void capture(key) {
+        table.Set(key, backgroundRecord { wpFade = .None wpFadeSerial = 0 firstPaintedDone = false firstPainted = sinty.NewHandlers() panelHandler = 0 })
+    })
+    const manager = WallpaperManagerDefault()
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const background = Background {
+        Window = window pictureA = pictureA pictureB = pictureB wpStack = wpStack wpMotion = wpMotion wpOverlay = wpOverlay
+        attributionLabel = attributionLabel settings = settings key = key
+    }
+    const forSettings = background.share()
+    discard settings.OnChanged("", fn(changed String) void capture($forSettings) {
+        if changed == "show-wallpaper-attribution" {
+            forSettings.updateAttribution(WallpaperManagerDefault())
+            return
+        }
+        if changed == "wallpaper-attribution-position" { forSettings.updateAttributionPosition() }
+    })
+    background.updateAttributionPosition()
+    const forPanel = background.share()
+    const panelHandler = AppSystemDefault().OnNotifyShellPanelHeight(fn() void capture($forPanel) { forPanel.updateAttributionPosition() })
+    background.mutate(fn(&r backgroundRecord) void capture(panelHandler) { r.panelHandler = panelHandler })
+    const forDispose = background.share()
+    discard window.OnDestroy(fn() void capture($forDispose) {
+        var handler = 0
+        forDispose.mutate(fn(&r backgroundRecord) void capture(&handler) {
+            handler = r.panelHandler
+            r.panelHandler = 0
+        })
+        if handler != 0 { AppSystemDefault().DisconnectNotifyShellPanelHeight(handler) }
+        forDispose.cancelAfterPaint()
+        const key = forDispose.key
+        backgrounds.Edit(fn(&table col.Map<backgroundRecord>) void capture(key) { discard table.Remove(key) })
+    })
+    match manager.DisplayTexture() {
+        Some(texture): { pictureA.SetPaintable(texture) }
+        None: {}
+    }
+    const forChanges = background.share()
+    discard manager.OnWallpaperChanged(fn() void capture($forChanges) {
+        const current = WallpaperManagerDefault()
+        forChanges.updateWallpaper(current)
+        forChanges.updateAttribution(current)
+    })
+    background.updateAttribution(manager)
+    const forMap = background.share()
+    discard window.OnMap(fn() void capture($forMap) {
+        if forMap.firstPaintedDone() return
+        const current = WallpaperManagerDefault()
+        if current.DisplayTexture().IsSome() {
+            forMap.emitAfterNextPaint()
+            return
+        }
+        const waiter = forMap.share()
+        var loaded = -1
+        loaded = current.OnWallpaperChanged(fn() void capture($waiter) {
+            const latest = WallpaperManagerDefault()
+            if latest.DisplayTexture().IsNone() return
+            const slot = backgroundLoadedSlots.Edit(fn(&table col.Map<i32>) Option<i32> capture(waiter) { table.Remove(waiter.key) })
+            match slot {
+                Some(id): { latest.DisconnectWallpaperChanged(id) }
+                None: {}
+            }
+            waiter.emitAfterNextPaint()
+        })
+        const slotKey = text.Copy(forMap.key)
+        backgroundLoadedSlots.Edit(fn(&table col.Map<i32>) void capture(slotKey, loaded) { table.Set(slotKey, loaded) })
+    })
+
+    window.Present()
+    const clickController = sit.NewGestureClick()
+    clickController.SetButton(3)
+    const forMenu = background.share()
+    discard clickController.OnPressed(fn(nPress i32, x f64, y f64) void capture($forMenu) {
+        discard nPress
+        forMenu.showContextMenu(x, y)
+    })
+    window.AddController(clickController)
+    const leftClick = sit.NewGestureClick()
+    leftClick.SetButton(1)
+    discard leftClick.OnPressed(fn(nPress i32, x f64, y f64) void {
+        discard nPress
+        discard x
+        discard y
+        AppSystemDefault().NotifyDesktopFocused()
+    })
+    window.AddController(leftClick)
+    background
+}
+
+@threadlocal
+var backgroundLoadedSlots col.Map<i32> = col.NewMap<i32>()

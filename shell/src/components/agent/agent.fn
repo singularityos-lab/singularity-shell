@@ -1,0 +1,323 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.bytes
+import std.json as tree
+import std.text
+import texts
+
+/// AgentConfig.BINARY.
+fn AgentConfigBinary() String { "/usr/bin/sinty" }
+
+/// AgentConfig.path.
+fn AgentConfigPath() String {
+    gio.BuildFilename(gio.BuildFilename(gio.XdgUserConfigDir(), "sinty-agent"), "config.json")
+}
+
+/// AgentConfig.available.
+fn AgentConfigAvailable() bool { gio.FileTest(AgentConfigBinary(), gio.FileTestIsExecutable()) }
+
+/// AgentConfig.configured.
+fn AgentConfigConfigured() bool { AgentConfigAvailable() && gio.FileTest(AgentConfigPath(), gio.FileTestExists()) }
+
+/// The provider, model and endpoint AgentConfig.load reads.
+struct AgentConfigSettings {
+    Provider String
+    Model String
+    Endpoint String
+}
+
+fn agentConfigParse() Result<tree.Value, String> {
+    const path = AgentConfigPath()
+    const contents = gio.FileGetContents(path) else problem { return .Err(problem.Message) }
+    const data = contents.Text() else { return .Err(path + ": invalid UTF-8") }
+    const root = tree.Parse(data) else problem {
+        const message = json.ErrorText(data, problem)
+        return .Err(path + texts.Slice(message, 6, text.ByteLen(message)))
+    }
+    .Ok(root)
+}
+
+fn agentStringMember(&o tree.Object, key String, fallback String) String {
+    const value = o.Take(key) else { return text.Copy(fallback) }
+    match value {
+        Null: { return "" }
+        Array(found): {
+            discard found
+            return text.Copy(fallback)
+        }
+        Object(found): {
+            discard found
+            return text.Copy(fallback)
+        }
+        _: {}
+    }
+    match json.TextOf(value) {
+        Some(found): found
+        None: ""
+    }
+}
+
+/// AgentConfig.load.
+fn AgentConfigLoad() AgentConfigSettings {
+    var settings = AgentConfigSettings { Provider = "" Model = "" Endpoint = "" }
+    const root = agentConfigParse() else problem {
+        sit.Debug("", "No AI configuration: " + problem)
+        return settings
+    }
+    var o = match root {
+        Object(found): found
+        _: { return settings }
+    }
+    settings.Provider = agentStringMember(&o, "provider", "")
+    settings.Model = agentStringMember(&o, "model", "")
+    settings.Endpoint = agentStringMember(&o, "endpoint", "")
+    settings
+}
+
+fn agentConfigReadRoot() json.Members {
+    const parsed = agentConfigParse() else problem {
+        sit.Debug("", "No AI configuration: " + problem)
+        return json.NewMembers()
+    }
+    match parsed {
+        Object(found): json.MembersOf($found)
+        _: json.NewMembers()
+    }
+}
+
+fn agentConfigWriteRoot($root json.Members) Result<void, gio.GioError> {
+    const path = AgentConfigPath()
+    discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+    gio.FileSetContents(path, bytes.FromText(json.MembersText($root, false)))
+}
+
+/// AgentConfig.save.
+fn AgentConfigSave(provider String, model String, endpoint String) Result<void, gio.GioError> {
+    var root = agentConfigReadRoot()
+    root.Set("provider", tree.Value.Text(text.Copy(provider)))
+    root.Set("model", tree.Value.Text(text.Copy(model)))
+    root.Set("endpoint", tree.Value.Text(text.Copy(endpoint)))
+    agentConfigWriteRoot($root)
+}
+
+/// AgentConfig.mode.
+fn AgentConfigMode() String {
+    var root = agentConfigReadRoot()
+    const value = root.Take("mode") else { return "ask" }
+    match value {
+        Null: { return "" }
+        Array(found): {
+            discard found
+            return "ask"
+        }
+        Object(found): {
+            discard found
+            return "ask"
+        }
+        _: {}
+    }
+    match json.TextOf(value) {
+        Some(found): found
+        None: ""
+    }
+}
+
+/// AgentConfig.flag.
+fn AgentConfigFlag(name String, fallback bool) bool {
+    var root = agentConfigReadRoot()
+    const value = root.Take(name) else { return fallback }
+    json.BoolOf(value)
+}
+
+/// AgentConfig.set_mode.
+fn AgentConfigSetMode(mode String) Result<void, gio.GioError> {
+    var root = agentConfigReadRoot()
+    root.Set("mode", tree.Value.Text(text.Copy(mode)))
+    agentConfigWriteRoot($root)
+}
+
+/// AgentConfig.set_flag.
+fn AgentConfigSetFlag(name String, value bool) Result<void, gio.GioError> {
+    var root = agentConfigReadRoot()
+    root.Set(name, tree.Value.Bool(value))
+    agentConfigWriteRoot($root)
+}
+
+/// AgentConfig.key_state: 1 when the provider has a key in the default keyring, 0 when not, -1 when locked or unknown.
+fn AgentConfigKeyState(provider String, $done fn(i32) void) void {
+    const bus = sinty.SessionBusResult() else problem {
+        sit.Debug("", "Cannot look for the API key: " + problem)
+        done(-1)
+        return
+    }
+    const owner = text.Copy(provider)
+    bus.CallWith("org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default",
+        "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText("org.freedesktop.Secret.Collection"), sinty.VariantText("Locked")), 0, 5000,
+        fn(locked Option<sinty.Variant>, problem String) void capture(bus, owner, $done) {
+            const reply = locked else {
+                sit.Debug("", "Cannot look for the API key: " + sinty.StripRemoteError(problem))
+                done(-1)
+                return
+            }
+            if !reply.Is("(v)") {
+                sit.Debug("", "Cannot look for the API key: Method “Get” returned type “" + reply.TypeString() + "”, but expected “(v)”")
+                done(-1)
+                return
+            }
+            if reply.At(0).Unboxed().Bool() {
+                done(-1)
+                return
+            }
+            var attributes = sinty.NewVariantBuilder("a{ss}")
+            var first = sinty.NewVariantBuilder("{ss}")
+            first.Add(sinty.VariantText("provider"))
+            first.Add(sinty.VariantText(owner))
+            attributes.Add(first.End())
+            var second = sinty.NewVariantBuilder("{ss}")
+            second.Add(sinty.VariantText("xdg:schema"))
+            second.Add(sinty.VariantText("dev.sinty.agent.Key"))
+            attributes.Add(second.End())
+            bus.CallWith("org.freedesktop.secrets", "/org/freedesktop/secrets",
+                "org.freedesktop.Secret.Service", "SearchItems", sinty.VariantTuple1(attributes.End()), 0, 5000,
+                fn(found Option<sinty.Variant>, failure String) void capture($done) {
+                    const items = found else {
+                        sit.Debug("", "Cannot look for the API key: " + sinty.StripRemoteError(failure))
+                        done(-1)
+                        return
+                    }
+                    if !items.Is("(aoao)") {
+                        sit.Debug("", "Cannot look for the API key: Method “SearchItems” returned type “" + items.TypeString() + "”, but expected “(aoao)”")
+                        done(-1)
+                        return
+                    }
+                    if items.At(0).Len() > 0 {
+                        done(1)
+                        return
+                    }
+                    done(0)
+                })
+        })
+}
+
+/// AgentConfig.grant_session.
+fn AgentConfigGrantSession($done fn(Option<String>) void) void {
+    const bus = sinty.SessionBusResult() else problem {
+        sit.Warning("", "No AI session token: " + problem)
+        done(.None)
+        return
+    }
+    bus.CallWith("dev.sinty.Agent", "/dev/sinty/Agent", "dev.sinty.Agent1", "GrantSession", sinty.VariantTuple0(), 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            const value = reply else {
+                sit.Warning("", "No AI session token: " + sinty.StripRemoteError(problem))
+                done(.None)
+                return
+            }
+            if !value.Is("(s)") {
+                sit.Warning("", "No AI session token: Method “GrantSession” returned type “" + value.TypeString() + "”, but expected “(s)”")
+                done(.None)
+                return
+            }
+            done(.Some(value.At(0).Text()))
+        })
+}
+
+/// AgentConfig.remove.
+fn AgentConfigRemove() void { discard gio.Unlink(AgentConfigPath()) }
+
+fn agentConfirmName() String { "dev.sinty.Agent" }
+fn agentConfirmPath() String { "/dev/sinty/Agent" }
+fn agentConfirmIface() String { "dev.sinty.Agent1" }
+
+struct agentConfirmationsState {
+    openDialogs col.Map<sinty.ShellConfirmDialog>
+}
+
+@threadlocal
+var agentConfirmations agentConfirmationsState = agentConfirmationsState { openDialogs = col.NewMap<sinty.ShellConfirmDialog>() }
+
+fn agentConfirmKey(id u32) String { gio.StrdupPrintf("%u", [gio.PrintfU(u64.From(id))]) }
+
+/// AgentConfirmations.start.
+fn AgentConfirmationsStart(app sit.Application) void {
+    if !AgentConfigAvailable() return
+    const bus = sinty.SessionBusResult() else problem {
+        sit.Warning("", "Cannot watch AI confirmations: " + problem)
+        return
+    }
+    discard bus.SubscribeWith(agentConfirmName(), agentConfirmIface(), "ConfirmRequested", agentConfirmPath(), "", 0,
+        fn(sender String, parameters sinty.Variant) void capture(app, bus) {
+            discard sender
+            if !parameters.Is("(us)") return
+            const id = parameters.At(0).Uint32()
+            agentConfirmationsShow(app, bus, id, parameters.At(1).Text())
+        })
+    discard bus.SubscribeWith(agentConfirmName(), agentConfirmIface(), "ConfirmClosed", agentConfirmPath(), "", 0,
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            if !parameters.Is("(u)") return
+            const key = agentConfirmKey(parameters.At(0).Uint32())
+            var dialog Option<sinty.ShellConfirmDialog> = .None
+            agentConfirmations.Edit(fn(&s agentConfirmationsState) void capture(key, &dialog) {
+                discard s.openDialogs.Visit(key, fn(found sinty.ShellConfirmDialog) void capture(&dialog) { dialog = .Some(found) })
+            })
+            match dialog {
+                Some(found): found.CloseDialog()
+                None: {}
+            }
+        })
+}
+
+fn agentConfirmationsCall(bus sinty.Bus, method String, args sinty.Variant) void {
+    bus.CallWith(agentConfirmName(), agentConfirmPath(), agentConfirmIface(), method, args, 1, -1,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn agentConfirmationsShow(app sit.Application, bus sinty.Bus, id u32, message String) void {
+    var detail = text.Copy(message)
+    if text.ByteLen(message) > 600 {
+        const cut = u64.From(gio.Utf8OffsetToPointer(message, 600)) else { 0 }
+        detail = texts.Slice(message, 0, cut)
+    }
+    const dialog = sinty.NewShellConfirmDialog(.Some(app), gio.Gettext("Allow this AI action?"),
+        "dialog-question-symbolic", detail, gio.Gettext("Deny"), .Default)
+    dialog.SetHasCancel(false)
+    const key = agentConfirmKey(id)
+    agentConfirmations.Edit(fn(&s agentConfirmationsState) void capture(key, dialog) { s.openDialogs.Set(key, dialog) })
+    discard dialog.Dialog.Window.OnNotify("visible", fn() void capture(key, dialog) {
+        if dialog.Dialog.Window.GetVisible() return
+        const mine = sinty.WidgetKey(dialog.Dialog.Window)
+        agentConfirmations.Edit(fn(&s agentConfirmationsState) void capture(key, mine) {
+            var same = false
+            discard s.openDialogs.Visit(key, fn(found sinty.ShellConfirmDialog) void capture(mine, &same) {
+                same = sinty.WidgetKey(found.Dialog.Window) == mine
+            })
+            if same { discard s.openDialogs.Remove(key) }
+        })
+    })
+    dialog.OnResponse(fn(r sinty.ConfirmResponse) void capture(bus, id) {
+        match r {
+            Primary: agentConfirmationsCall(bus, "Answer", sinty.VariantTuple2(sinty.VariantUint32(id), sinty.VariantBool(false)))
+            _: {}
+        }
+    })
+    discard dialog.AddOption(gio.Gettext("Allow"), "").OnClicked(fn() void capture(bus, id, dialog) {
+        agentConfirmationsCall(bus, "Answer", sinty.VariantTuple2(sinty.VariantUint32(id), sinty.VariantBool(true)))
+        dialog.CloseDialog()
+    })
+    discard dialog.AddOption(gio.Gettext("Allow for This Session"), "").OnClicked(fn() void capture(bus, id, dialog) {
+        agentConfirmationsCall(bus, "AllowSession", sinty.VariantTuple1(sinty.VariantUint32(id)))
+        dialog.CloseDialog()
+    })
+    dialog.OpenDialog()
+    dialog.FocusPrimary()
+}

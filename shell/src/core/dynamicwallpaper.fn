@@ -1,0 +1,894 @@
+package shell
+
+import sinty.collections as col
+import sinty.json as json
+import sinty.numeric as numeric
+import sinty.system as system
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+
+/// DynamicWallpaperKind.
+enum DynamicWallpaperKind {
+    Time
+    Solar
+    Appearance
+    Cycle
+}
+
+methods DynamicWallpaperKind {
+    /// DynamicWallpaperKind.to_token.
+    fn ToToken(self) String {
+        match self {
+            Solar: "solar"
+            Appearance: "appearance"
+            Cycle: "cycle"
+            _: "time"
+        }
+    }
+}
+
+/// DynamicWallpaperKind.from_token.
+fn DynamicWallpaperKindFromToken(token String) DynamicWallpaperKind {
+    if token == "solar" return .Solar
+    if token == "appearance" return .Appearance
+    if token == "cycle" return .Cycle
+    .Time
+}
+
+/// DynamicWallpaperFrame.
+struct DynamicWallpaperFrame implements col.Cloner<DynamicWallpaperFrame> {
+    Image String
+    Elevation f64
+    Rising bool
+    TimeSeconds i32
+
+    fn Clone(self) DynamicWallpaperFrame {
+        DynamicWallpaperFrame { Image = text.Copy(self.Image) Elevation = self.Elevation Rising = self.Rising TimeSeconds = self.TimeSeconds }
+    }
+}
+
+/// new DynamicWallpaperFrame(image).
+fn NewDynamicWallpaperFrame(image String) DynamicWallpaperFrame {
+    DynamicWallpaperFrame { Image = text.Copy(image) Elevation = 0.0 / 0.0 Rising = true TimeSeconds = -1 }
+}
+
+/// DynamicWallpaperSegment.
+struct DynamicWallpaperSegment implements col.Cloner<DynamicWallpaperSegment> {
+    Start i64
+    Duration i64
+    From String
+    To String
+
+    /// DynamicWallpaperSegment.is_transition.
+    fn IsTransition(self) bool { self.From != self.To }
+
+    fn Clone(self) DynamicWallpaperSegment {
+        DynamicWallpaperSegment { Start = self.Start Duration = self.Duration From = text.Copy(self.From) To = text.Copy(self.To) }
+    }
+}
+
+/// new DynamicWallpaperSegment(start, duration, from, to).
+fn NewDynamicWallpaperSegment(start i64, duration i64, from String, to String) DynamicWallpaperSegment {
+    DynamicWallpaperSegment { Start = start Duration = duration From = text.Copy(from) To = text.Copy(to) }
+}
+
+/// DynamicWallpaperState.
+struct DynamicWallpaperState {
+    From String
+    To String
+    Progress f64
+    SecondsToChange i64
+
+    /// DynamicWallpaperState.is_blend.
+    fn IsBlend(self) bool { self.From != self.To && self.Progress > 0.0 && self.Progress < 1.0 }
+
+    /// DynamicWallpaperState.single_image.
+    fn SingleImage(self) String {
+        if self.Progress >= 0.5 return text.Copy(self.To)
+        text.Copy(self.From)
+    }
+
+    /// DynamicWallpaperState.quantized.
+    fn Quantized(self, steps i32) DynamicWallpaperState {
+        if self.From == self.To || steps <= 1 return NewDynamicWallpaperState(self.From, self.From, 0.0, self.SecondsToChange)
+        const step = i32.From(numeric.Round(self.Progress * f64.From(steps))) else { 0 }
+        if step <= 0 return NewDynamicWallpaperState(self.From, self.From, 0.0, self.SecondsToChange)
+        if step >= steps return NewDynamicWallpaperState(self.To, self.To, 0.0, self.SecondsToChange)
+        NewDynamicWallpaperState(self.From, self.To, f64.From(step) / f64.From(steps), self.SecondsToChange)
+    }
+
+    /// DynamicWallpaperState.key.
+    fn Key(self) String {
+        if !self.IsBlend() return self.SingleImage()
+        gio.StrdupPrintf("%s|%s|%.4f", [gio.PrintfS(self.From), gio.PrintfS(self.To), gio.PrintfF(self.Progress)])
+    }
+}
+
+/// new DynamicWallpaperState(from, to, progress, secondsToChange).
+fn NewDynamicWallpaperState(from String, to String, progress f64, secondsToChange i64) DynamicWallpaperState {
+    DynamicWallpaperState { From = text.Copy(from) To = text.Copy(to) Progress = numeric.Clamp(progress, 0.0, 1.0) SecondsToChange = secondsToChange }
+}
+
+/// DynamicWallpaperSun.NAUTICAL.
+fn DynamicWallpaperSunNautical() f64 { -12.0 }
+
+fn dynamicSunIsLeap(year i32) bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn dynamicSunDayTerms(year i32, month i32, day i32) [2]f64 {
+    const doy = system.DayOfYear(year, month, day)
+    const days = if dynamicSunIsLeap(year) { 366.0 } else { 365.0 }
+    const gamma = 2.0 * numeric.Pi() / days * f64.From(doy - 1)
+    const eqtime = 229.18 * (0.000075 + 0.001868 * numeric.Cos(gamma) - 0.032077 * numeric.Sin(gamma) -
+        0.014615 * numeric.Cos(2.0 * gamma) - 0.040849 * numeric.Sin(2.0 * gamma))
+    const decl = 0.006918 - 0.399912 * numeric.Cos(gamma) + 0.070257 * numeric.Sin(gamma) -
+        0.006758 * numeric.Cos(2.0 * gamma) + 0.000907 * numeric.Sin(2.0 * gamma) -
+        0.002697 * numeric.Cos(3.0 * gamma) + 0.00148 * numeric.Sin(3.0 * gamma)
+    [decl, eqtime]
+}
+
+fn dynamicSunMinutes(utc gio.DateTime) f64 {
+    f64.From(utc.GetHour()) * 60.0 + f64.From(utc.GetMinute()) + utc.GetSeconds() / 60.0
+}
+
+/// DynamicWallpaperSun.elevation.
+fn DynamicWallpaperSunElevation(moment gio.DateTime, latitude f64, longitude f64) f64 {
+    const utc = moment.ToUtc() else { return 0.0 }
+    const terms = dynamicSunDayTerms(utc.GetYear(), utc.GetMonth(), utc.GetDayOfMonth())
+    const decl = terms[0]
+    const eqtime = terms[1]
+    const trueSolar = dynamicSunMinutes(utc) + eqtime + 4.0 * longitude
+    const ha = (trueSolar / 4.0 - 180.0) * numeric.Pi() / 180.0
+    const lat = numeric.Clamp(latitude, -89.99, 89.99) * numeric.Pi() / 180.0
+    const cosZenith = numeric.Sin(lat) * numeric.Sin(decl) + numeric.Cos(lat) * numeric.Cos(decl) * numeric.Cos(ha)
+    90.0 - numeric.Acos(numeric.Clamp(cosZenith, -1.0, 1.0)) * 180.0 / numeric.Pi()
+}
+
+/// DynamicWallpaperSun.is_rising.
+fn DynamicWallpaperSunIsRising(moment gio.DateTime, latitude f64, longitude f64) bool {
+    discard latitude
+    const utc = moment.ToUtc() else { return false }
+    const terms = dynamicSunDayTerms(utc.GetYear(), utc.GetMonth(), utc.GetDayOfMonth())
+    const eqtime = terms[1]
+    const noon = 720.0 - 4.0 * longitude - eqtime
+    const delta = numeric.Mod(dynamicSunMinutes(utc) - noon + 2160.0, 1440.0) - 720.0
+    delta < 0.0
+}
+
+/// DynamicWallpaperSun.time_for_elevation.
+fn DynamicWallpaperSunTimeForElevation(localDay gio.DateTime, latitude f64, longitude f64, target f64, rising bool) Option<gio.DateTime> {
+    const tz = localDay.GetTimezone()
+    const midnight = gio.NewDateTime(tz, localDay.GetYear(), localDay.GetMonth(), localDay.GetDayOfMonth(), 0, 0, 0.0) else { return .None }
+    const noonLocal = midnight.AddHours(12) else { return .None }
+    const utcNoonDay = noonLocal.ToUtc() else { return .None }
+    const terms = dynamicSunDayTerms(utcNoonDay.GetYear(), utcNoonDay.GetMonth(), utcNoonDay.GetDayOfMonth())
+    const decl = terms[0]
+    const eqtime = terms[1]
+    const lat = numeric.Clamp(latitude, -89.99, 89.99) * numeric.Pi() / 180.0
+    const cosHa = (numeric.Sin(target * numeric.Pi() / 180.0) - numeric.Sin(lat) * numeric.Sin(decl)) /
+        (numeric.Cos(lat) * numeric.Cos(decl))
+    var ha = 0.0
+    if cosHa <= -1.0 {
+        ha = 180.0
+    } else {
+        if cosHa < 1.0 { ha = numeric.Acos(cosHa) * 180.0 / numeric.Pi() }
+    }
+    const noonUtc = 720.0 - 4.0 * longitude - eqtime
+    const eventUtc = if rising { noonUtc - 4.0 * ha } else { noonUtc + 4.0 * ha }
+    const utcMidnight = gio.NewDateTimeUtc(utcNoonDay.GetYear(), utcNoonDay.GetMonth(), utcNoonDay.GetDayOfMonth(), 0, 0, 0.0) else { return .None }
+    const shifted = utcMidnight.AddSeconds(numeric.Round(eventUtc * 60.0)) else { return .None }
+    const zoned = shifted.ToTimezone(tz) else { return .None }
+    var result = zoned
+    const localMidnightNext = midnight.AddDays(1) else { return .Some(result) }
+    if result.Compare(midnight) < 0 {
+        const next = result.AddDays(1) else { return .Some(result) }
+        result = next
+    } else {
+        if result.Compare(localMidnightNext) >= 0 {
+            const previous = result.AddDays(-1) else { return .Some(result) }
+            result = previous
+        }
+    }
+    .Some(result)
+}
+
+/// DynamicWallpaper.MANIFEST_SUFFIX.
+fn DynamicWallpaperManifestSuffix() String { ".dynamic.json" }
+/// DynamicWallpaper.DAY.
+fn DynamicWallpaperDay() i64 { 86400 }
+/// DynamicWallpaper.DEFAULT_TRANSITION.
+fn DynamicWallpaperDefaultTransition() i32 { 2700 }
+
+fn dynamicSecond() i64 { 1000000 }
+
+/// DynamicWallpaper.
+struct DynamicWallpaper {
+    Path String
+    Name String
+    Kind DynamicWallpaperKind
+    Preview String
+    Light String
+    Dark String
+    Transition i32
+    CycleStart Option<gio.DateTime>
+    Frames col.Vec<DynamicWallpaperFrame>
+    Cycle col.Vec<DynamicWallpaperSegment>
+
+    fn Clone(self) DynamicWallpaper {
+        DynamicWallpaper {
+            Path = text.Copy(self.Path) Name = text.Copy(self.Name) Kind = self.Kind Preview = text.Copy(self.Preview)
+            Light = text.Copy(self.Light) Dark = text.Copy(self.Dark) Transition = self.Transition CycleStart = self.CycleStart
+            Frames = col.CloneVec(self.Frames) Cycle = col.CloneVec(self.Cycle)
+        }
+    }
+
+    /// DynamicWallpaper.display_name.
+    fn DisplayName(self) String {
+        if self.Name != "" return text.Copy(self.Name)
+        var baseName = gio.PathBasename(self.Path)
+        const suffix = DynamicWallpaperManifestSuffix()
+        if DynamicWallpaperHasManifestName(baseName) {
+            const stem = text.Slice(baseName, 0, text.ByteLen(baseName) - text.ByteLen(suffix)) else { text.Copy(baseName) }
+            baseName = stem
+        } else {
+            if text.EndsWith(gio.Utf8Strdown(baseName), ".xml") {
+                const stem = text.Slice(baseName, 0, text.ByteLen(baseName) - 4) else { text.Copy(baseName) }
+                baseName = stem
+            }
+        }
+        gio.StrReplace(gio.StrReplace(baseName, "-", " "), "_", " ")
+    }
+
+    /// DynamicWallpaper.preview_image.
+    fn PreviewImage(self, darkMode bool) String {
+        if self.Preview != "" return text.Copy(self.Preview)
+        if self.Kind == .Appearance {
+            if darkMode && self.Dark != "" return text.Copy(self.Dark)
+            if self.Light != "" return text.Copy(self.Light)
+            return text.Copy(self.Dark)
+        }
+        var first = ""
+        if self.Frames.Len() > 0 {
+            self.Frames.Visit(0, fn(frame DynamicWallpaperFrame) void capture(&first) { first = text.Copy(frame.Image) })
+            return first
+        }
+        if self.Cycle.Len() > 0 {
+            self.Cycle.Visit(0, fn(seg DynamicWallpaperSegment) void capture(&first) { first = text.Copy(seg.From) })
+            return first
+        }
+        if self.Light != "" return text.Copy(self.Light)
+        text.Copy(self.Dark)
+    }
+
+    /// DynamicWallpaper.images.
+    fn Images(self) col.Vec<String> {
+        var list = col.NewVec<String>()
+        self.Frames.Each(fn(index i32, frame DynamicWallpaperFrame) void capture(&list) {
+            discard index
+            dynamicAddUnique(&list, frame.Image)
+        })
+        self.Cycle.Each(fn(index i32, seg DynamicWallpaperSegment) void capture(&list) {
+            discard index
+            dynamicAddUnique(&list, seg.From)
+            dynamicAddUnique(&list, seg.To)
+        })
+        if self.Light != "" { dynamicAddUnique(&list, self.Light) }
+        if self.Dark != "" { dynamicAddUnique(&list, self.Dark) }
+        list
+    }
+
+    /// DynamicWallpaper.to_json.
+    fn ToJson(self) String {
+        var b = json.NewWriter(true)
+        b.BeginObject()
+        b.SetMemberName("version")
+        b.AddIntValue(1)
+        if self.Name != "" {
+            b.SetMemberName("name")
+            b.AddStringValue(self.Name)
+        }
+        b.SetMemberName("kind")
+        b.AddStringValue(self.Kind.ToToken())
+        const dir = if self.Path != "" { gio.PathDirname(self.Path) } else { "" }
+        if self.Preview != "" {
+            b.SetMemberName("preview")
+            b.AddStringValue(dynamicRelative(dir, self.Preview))
+        }
+        if self.Light != "" {
+            b.SetMemberName("light")
+            b.AddStringValue(dynamicRelative(dir, self.Light))
+        }
+        if self.Dark != "" {
+            b.SetMemberName("dark")
+            b.AddStringValue(dynamicRelative(dir, self.Dark))
+        }
+        if self.Frames.Len() > 0 {
+            b.SetMemberName("transition")
+            b.AddIntValue(i64.From(self.Transition))
+            b.SetMemberName("frames")
+            b.BeginArray()
+            self.Frames.Each(fn(index i32, f DynamicWallpaperFrame) void capture(dir, &b) {
+                discard index
+                b.BeginObject()
+                b.SetMemberName("image")
+                b.AddStringValue(dynamicRelative(dir, f.Image))
+                if !numeric.IsNaN(f.Elevation) {
+                    b.SetMemberName("elevation")
+                    b.AddDoubleValue(f.Elevation)
+                    b.SetMemberName("phase")
+                    b.AddStringValue(if f.Rising { "rising" } else { "setting" })
+                }
+                if f.TimeSeconds >= 0 {
+                    b.SetMemberName("time")
+                    b.AddStringValue(DynamicWallpaperFormatClock(f.TimeSeconds))
+                }
+                b.EndObject()
+            })
+            b.EndArray()
+        }
+        b.EndObject()
+        b.Text() + "\n"
+    }
+
+    /// DynamicWallpaper.save_to.
+    fn SaveTo(&self, manifestPath String) Result<void, String> {
+        self.Path = text.Copy(manifestPath)
+        const data = bytes.FromText(self.ToJson())
+        match gio.FileSetContents(manifestPath, data) {
+            Ok: .Ok
+            Err(problem): .Err(text.Copy(problem.Message))
+        }
+    }
+
+    /// DynamicWallpaper.day_schedule.
+    fn DaySchedule(self, localNow gio.DateTime, haveLocation bool, latitude f64, longitude f64) col.Vec<DynamicWallpaperSegment> {
+        var timed = col.NewVec<DynamicWallpaperFrame>()
+        var times = col.NewVec<i64>()
+        const day = DynamicWallpaperDay()
+        const midnightFound = gio.NewDateTime(localNow.GetTimezone(), localNow.GetYear(), localNow.GetMonth(), localNow.GetDayOfMonth(), 0, 0, 0.0)
+        const n = self.Frames.Len()
+        const kind = self.Kind
+        var i = 0
+        while i < n {
+            var frame = NewDynamicWallpaperFrame("")
+            self.Frames.Visit(i, fn(found DynamicWallpaperFrame) void capture(&frame) { frame = found.Clone() })
+            var t i64 = -1
+            if kind == .Solar && haveLocation && !numeric.IsNaN(frame.Elevation) {
+                match DynamicWallpaperSunTimeForElevation(localNow, latitude, longitude, frame.Elevation, frame.Rising) {
+                    Some(at): {
+                        match midnightFound {
+                            Some(midnight): { t = at.Difference(midnight) / dynamicSecond() }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            if t < 0 { t = i64.From(frame.TimeSeconds) }
+            if t < 0 {
+                const count = if n > 1 { n } else { 1 }
+                t = day * i64.From(i) / i64.From(count)
+            }
+            t = ((t % day) + day) % day
+            var pos = 0
+            while pos < times.Len() && dynamicTimeAt(times, pos) <= t { pos += 1 }
+            timed.Insert(pos, $frame)
+            times.Insert(pos, t)
+            i += 1
+        }
+        var segs = col.NewVec<DynamicWallpaperSegment>()
+        const m = timed.Len()
+        const transition = i64.From(self.Transition)
+        var index = 0
+        while index < m {
+            const next = (index + 1) % m
+            const here = dynamicTimeAt(times, index)
+            const there = dynamicTimeAt(times, next)
+            const gap = if m == 1 { day } else { ((there - here) % day + day) % day }
+            if gap == 0 && m > 1 {
+                index += 1
+                continue
+            }
+            var trans i64 = 0
+            if m != 1 { trans = if transition < gap / 2 { transition } else { gap / 2 } }
+            var img = ""
+            var nextImg = ""
+            timed.Visit(index, fn(f DynamicWallpaperFrame) void capture(&img) { img = text.Copy(f.Image) })
+            timed.Visit(next, fn(f DynamicWallpaperFrame) void capture(&nextImg) { nextImg = text.Copy(f.Image) })
+            if img == nextImg { trans = 0 }
+            if gap - trans > 0 { segs.Push(NewDynamicWallpaperSegment(here, gap - trans, img, img)) }
+            if trans > 0 { segs.Push(NewDynamicWallpaperSegment(here + gap - trans, trans, img, nextImg)) }
+            index += 1
+        }
+        segs
+    }
+
+    /// DynamicWallpaper.evaluate.
+    fn Evaluate(self, localNow gio.DateTime, darkMode bool, haveLocation bool, latitude f64, longitude f64) DynamicWallpaperState {
+        if self.Kind == .Appearance {
+            var img = ""
+            if darkMode {
+                img = if self.Dark != "" { text.Copy(self.Dark) } else { text.Copy(self.Light) }
+            } else {
+                img = if self.Light != "" { text.Copy(self.Light) } else { text.Copy(self.Dark) }
+            }
+            return NewDynamicWallpaperState(img, img, 0.0, -1)
+        }
+        if self.Kind == .Cycle {
+            var anchor Option<gio.DateTime> = self.CycleStart
+            if anchor.IsNone() { anchor = gio.NewDateTimeLocal(2011, 1, 1, 0, 0, 0.0) }
+            const start = anchor else { return NewDynamicWallpaperState("", "", 0.0, -1) }
+            const offset = localNow.Difference(start) / dynamicSecond()
+            return DynamicWallpaperEvaluateCycle(self.Cycle, offset)
+        }
+        const segs = self.DaySchedule(localNow, haveLocation, latitude, longitude)
+        const midnight = gio.NewDateTime(localNow.GetTimezone(), localNow.GetYear(), localNow.GetMonth(), localNow.GetDayOfMonth(), 0, 0, 0.0) else {
+            return NewDynamicWallpaperState("", "", 0.0, -1)
+        }
+        const offset = localNow.Difference(midnight) / dynamicSecond()
+        DynamicWallpaperEvaluateCycle(segs, offset)
+    }
+}
+
+fn newDynamicWallpaper() DynamicWallpaper {
+    DynamicWallpaper {
+        Path = "" Name = "" Kind = .Time Preview = "" Light = "" Dark = "" Transition = DynamicWallpaperDefaultTransition()
+        CycleStart = .None Frames = col.NewVec<DynamicWallpaperFrame>() Cycle = col.NewVec<DynamicWallpaperSegment>()
+    }
+}
+
+fn dynamicAddUnique(&list col.Vec<String>, value String) void {
+    if col.HasText(list, value) return
+    list.Push(text.Copy(value))
+}
+
+fn dynamicTimeAt(list col.Vec<i64>, index i32) i64 {
+    var found i64 = 0
+    list.Visit(index, fn(value i64) void capture(&found) { found = value })
+    found
+}
+
+fn dynamicRelative(dir String, file String) String {
+    if dir != "" && text.StartsWith(file, dir + "/") {
+        const rest = text.Slice(file, text.ByteLen(dir) + 1, text.ByteLen(file)) else { return text.Copy(file) }
+        return rest
+    }
+    text.Copy(file)
+}
+
+/// DynamicWallpaper.has_manifest_name.
+fn DynamicWallpaperHasManifestName(path String) bool {
+    text.EndsWith(gio.Utf8Strdown(path), DynamicWallpaperManifestSuffix())
+}
+
+/// DynamicWallpaper.is_dynamic_path.
+fn DynamicWallpaperIsDynamicPath(path String) bool {
+    if DynamicWallpaperHasManifestName(path) return true
+    if text.EndsWith(gio.Utf8Strdown(path), ".xml") return DynamicWallpaperSniffTimedXml(path)
+    false
+}
+
+/// DynamicWallpaper.sniff_timed_xml.
+fn DynamicWallpaperSniffTimedXml(path String) bool {
+    const contents = gio.FileGetContents(path) else { return false }
+    const size = contents.Len()
+    var read = if size < 4096 { size } else { 4096 }
+    var head = ""
+    var tries = 0
+    while tries < 4 && read > 0 {
+        const part = contents.Slice(0, read) else { return false }
+        match part.Text() {
+            Ok(found): {
+                head = found
+                break
+            }
+            Err(problem): { discard problem }
+        }
+        read -= 1
+        tries += 1
+    }
+    if text.Contains(head, "<background") && (text.Contains(head, "<static") || text.Contains(head, "<starttime")) return true
+    if text.Contains(head, "<wallpapers") && text.Contains(head, "<filename-dark") return true
+    false
+}
+
+/// DynamicWallpaper.load.
+fn DynamicWallpaperLoad(path String) Result<DynamicWallpaper, String> {
+    if DynamicWallpaperHasManifestName(path) return DynamicWallpaperLoadManifest(path)
+    if text.EndsWith(gio.Utf8Strdown(path), ".xml") return DynamicWallpaperLoadTimedXml(path)
+    .Err("Not a dynamic wallpaper: " + path)
+}
+
+/// DynamicWallpaper.parse_clock.
+fn DynamicWallpaperParseClock(value String) i32 {
+    const parts = gio.StrSplit(gio.StrStrip(value), ":")
+    if parts.Len() < 2 || parts.Len() > 3 return -1
+    const limits = [24, 60, 60]
+    const scale = [3600, 60, 1]
+    var total = 0
+    var i = 0
+    while i < parts.Len() {
+        const part = col.TextAt(parts, i)
+        if text.ByteLen(part) == 0 return -1
+        var c u64 = 0
+        while c < text.ByteLen(part) {
+            const code = text.ByteAt(part, c) else { return -1 }
+            if code < 48 || code > 57 return -1
+            c += 1
+        }
+        const parsed = i32.From(gio.AsciiStrtoll(part, 10).Value) else { return -1 }
+        if parsed >= limits[i] return -1
+        total += parsed * scale[i]
+        i += 1
+    }
+    total
+}
+
+/// DynamicWallpaper.format_clock.
+fn DynamicWallpaperFormatClock(seconds i32) String {
+    const day = DynamicWallpaperDay()
+    const wrapped = ((i64.From(seconds) % day) + day) % day
+    gio.StrdupPrintf("%02d:%02d", [gio.PrintfD(wrapped / 3600), gio.PrintfD((wrapped / 60) % 60)])
+}
+
+fn dynamicResolve(baseDir String, file String) String {
+    if file == "" return ""
+    if text.StartsWith(file, "file://") {
+        const found = gio.FilenameFromUri(file) else { return "" }
+        return text.Copy(found.Filename)
+    }
+    if gio.PathIsAbsolute(file) return text.Copy(file)
+    gio.CanonicalizeFilename(gio.BuildFilename(baseDir, file), .None)
+}
+
+/// DynamicWallpaper.load_manifest.
+fn DynamicWallpaperLoadManifest(path String) Result<DynamicWallpaper, String> {
+    const contents = gio.FileGetContents(path) else problem { return .Err(text.Copy(problem.Message)) }
+    const source = contents.Text() else { return .Err("Manifest is not valid UTF-8") }
+    const root = tree.Parse(source) else problem { return .Err(json.ErrorText(source, problem)) }
+    match root {
+        Object(found): {
+            var object = found
+            return DynamicWallpaperFromJson(&object, path)
+        }
+        _: { return .Err("Manifest root must be an object") }
+    }
+}
+
+/// DynamicWallpaper.from_json.
+fn DynamicWallpaperFromJson(&obj tree.Object, path String) Result<DynamicWallpaper, String> {
+    var wp = newDynamicWallpaper()
+    wp.Path = text.Copy(path)
+    const dir = gio.PathDirname(path)
+    match obj.Take("version") {
+        Some(version): {
+            if json.IntOf(version) > 1 return .Err("Unsupported manifest version")
+        }
+        None: {}
+    }
+    wp.Name = json.TakeText(&obj, "name", "")
+    wp.Preview = dynamicResolve(dir, json.TakeText(&obj, "preview", ""))
+    wp.Light = dynamicResolve(dir, json.TakeText(&obj, "light", ""))
+    wp.Dark = dynamicResolve(dir, json.TakeText(&obj, "dark", ""))
+    match obj.Take("transition") {
+        Some(transition): {
+            const value = json.IntOf(transition)
+            const clamped = if value < 0 { 0 } else { if value > DynamicWallpaperDay() / 2 { DynamicWallpaperDay() / 2 } else { value } }
+            const narrowed = i32.From(clamped) else { DynamicWallpaperDefaultTransition() }
+            wp.Transition = narrowed
+        }
+        None: {}
+    }
+    match json.TakeArray(&obj, "frames") {
+        Some(found): {
+            var frames = found
+            while true {
+                const node = frames.PopFront() else { break }
+                match node {
+                    Object(entry): {
+                        var f = entry
+                        const image = dynamicResolve(dir, json.TakeText(&f, "image", ""))
+                        if image == "" continue
+                        var frame = NewDynamicWallpaperFrame(image)
+                        match f.Take("elevation") {
+                            Some(elevation): { frame.Elevation = numeric.Clamp(json.DoubleOf(elevation), -90.0, 90.0) }
+                            None: {}
+                        }
+                        match f.Take("phase") {
+                            Some(phase): {
+                                const token = json.TextOf(phase) else { "" }
+                                frame.Rising = token != "setting"
+                            }
+                            None: {}
+                        }
+                        match f.Take("time") {
+                            Some(time): {
+                                const clock = json.TextOf(time) else { "" }
+                                frame.TimeSeconds = DynamicWallpaperParseClock(clock)
+                            }
+                            None: {}
+                        }
+                        wp.Frames.Push($frame)
+                    }
+                    _: {}
+                }
+            }
+        }
+        None: {}
+    }
+    const kindToken = json.TakeText(&obj, "kind", "")
+    if kindToken != "" {
+        wp.Kind = DynamicWallpaperKindFromToken(kindToken)
+    } else {
+        wp.Kind = if wp.Frames.Len() == 0 { DynamicWallpaperKind.Appearance } else { DynamicWallpaperKind.Time }
+    }
+    if wp.Kind == .Appearance {
+        if wp.Light == "" && wp.Dark == "" return .Err("Appearance wallpaper needs light or dark")
+    } else {
+        if wp.Frames.Len() == 0 return .Err("Manifest has no frames")
+    }
+    .Ok(wp)
+}
+
+/// DynamicWallpaper.load_timed_xml.
+fn DynamicWallpaperLoadTimedXml(path String) Result<DynamicWallpaper, String> {
+    const contents = gio.FileGetContents(path) else problem { return .Err(text.Copy(problem.Message)) }
+    const source = contents.Text() else { return .Err("Background file is not valid UTF-8") }
+    DynamicWallpaperParseTimedXml(source, path)
+}
+
+struct timedXmlReader {
+    baseDir String
+    segments col.Vec<DynamicWallpaperSegment>
+    start Option<gio.DateTime>
+    name String
+    light String
+    dark String
+    stack col.Vec<String>
+    text String
+    startFields [6]i32
+    duration f64
+    fileBest String
+    fileBestSize i32
+    sizeAttr i32
+    from String
+    to String
+    inWallpaper bool
+    wallpaperDone bool
+}
+
+fn timedParent(reader timedXmlReader) String {
+    if reader.stack.Len() >= 2 return col.TextAt(reader.stack, reader.stack.Len() - 2)
+    ""
+}
+
+fn timedResolveFile(reader timedXmlReader, value String) String {
+    dynamicResolve(reader.baseDir, gio.StrStrip(value))
+}
+
+fn timedOnStart(&ctx gio.MarkupParseContext<timedXmlReader>, $element String, $names col.Vec<String>, $values col.Vec<String>) Result<void, gio.GioError> {
+    ctx.Data.stack.Push(text.Copy(element))
+    ctx.Data.text = ""
+    if element == "size" {
+        ctx.Data.sizeAttr = 0
+        var i = 0
+        while i < names.Len() {
+            if col.TextAt(names, i) == "width" {
+                const width = i32.From(gio.AsciiStrtoll(col.TextAt(values, i), 10).Value) else { 0 }
+                ctx.Data.sizeAttr = width
+            }
+            i += 1
+        }
+        return .Ok
+    }
+    if element == "file" {
+        ctx.Data.fileBest = ""
+        ctx.Data.fileBestSize = -1
+        return .Ok
+    }
+    if element == "static" || element == "transition" {
+        ctx.Data.duration = 0.0
+        ctx.Data.from = ""
+        ctx.Data.to = ""
+        ctx.Data.fileBest = ""
+        ctx.Data.fileBestSize = -1
+        return .Ok
+    }
+    if element == "wallpaper" && !ctx.Data.wallpaperDone { ctx.Data.inWallpaper = true }
+    .Ok
+}
+
+fn timedOnEnd(&ctx gio.MarkupParseContext<timedXmlReader>, $element String) Result<void, gio.GioError> {
+    const value = gio.StrStrip(ctx.Data.text)
+    const p = timedParent(ctx.Data)
+    timedEndElement(&ctx.Data, element, value, p)
+    if ctx.Data.stack.Len() > 0 { discard ctx.Data.stack.RemoveAt(ctx.Data.stack.Len() - 1) }
+    ctx.Data.text = ""
+    .Ok
+}
+
+fn timedEndElement(&reader timedXmlReader, element String, value String, p String) void {
+    if p == "starttime" {
+        const names = ["year", "month", "day", "hour", "minute", "second"]
+        var idx = 0
+        while idx < 6 {
+            if names[idx] == element {
+                const field = i32.From(gio.AsciiStrtoll(value, 10).Value) else { 0 }
+                reader.startFields[idx] = field
+                return
+            }
+            idx += 1
+        }
+        return
+    }
+    if element == "starttime" {
+        const f = reader.startFields
+        reader.start = gio.NewDateTimeLocal(f[0], timedClamp(f[1], 1, 12), timedClamp(f[2], 1, 28), timedClamp(f[3], 0, 23),
+            timedClamp(f[4], 0, 59), f64.From(timedClamp(f[5], 0, 59)))
+        return
+    }
+    if element == "duration" {
+        reader.duration = gio.AsciiStrtod(value).Value
+        return
+    }
+    if element == "size" {
+        if reader.sizeAttr > reader.fileBestSize {
+            reader.fileBestSize = reader.sizeAttr
+            reader.fileBest = timedResolveFile(reader, value)
+        }
+        return
+    }
+    if element == "file" && p == "static" {
+        if reader.fileBest == "" && value != "" { reader.fileBest = timedResolveFile(reader, value) }
+        return
+    }
+    if element == "from" {
+        reader.from = timedResolveFile(reader, value)
+        return
+    }
+    if element == "to" {
+        reader.to = timedResolveFile(reader, value)
+        return
+    }
+    if element == "static" {
+        if reader.fileBest != "" && reader.duration > 0.0 {
+            const length = i64.From(numeric.Round(reader.duration)) else { 0 }
+            reader.segments.Push(NewDynamicWallpaperSegment(0, length, reader.fileBest, reader.fileBest))
+        }
+        return
+    }
+    if element == "transition" {
+        if reader.from != "" && reader.to != "" && reader.duration > 0.0 {
+            const length = i64.From(numeric.Round(reader.duration)) else { 0 }
+            reader.segments.Push(NewDynamicWallpaperSegment(0, length, reader.from, reader.to))
+        }
+        return
+    }
+    if reader.inWallpaper && p == "wallpaper" {
+        if element == "name" && reader.name == "" {
+            reader.name = text.Copy(value)
+            return
+        }
+        if element == "filename" && reader.light == "" {
+            reader.light = timedResolveFile(reader, value)
+            return
+        }
+        if element == "filename-dark" && reader.dark == "" { reader.dark = timedResolveFile(reader, value) }
+        return
+    }
+    if element == "wallpaper" && reader.inWallpaper {
+        reader.inWallpaper = false
+        if reader.dark != "" {
+            reader.wallpaperDone = true
+        } else {
+            reader.name = ""
+            reader.light = ""
+        }
+    }
+}
+
+fn timedClamp(value i32, low i32, high i32) i32 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+fn timedOnText(&ctx gio.MarkupParseContext<timedXmlReader>, $chunk String) Result<void, gio.GioError> {
+    ctx.Data.text = ctx.Data.text + chunk
+    .Ok
+}
+
+/// DynamicWallpaper.parse_timed_xml.
+fn DynamicWallpaperParseTimedXml(contents String, path String) Result<DynamicWallpaper, String> {
+    const reader = timedXmlReader {
+        baseDir = gio.PathDirname(path) segments = col.NewVec<DynamicWallpaperSegment>() start = .None name = "" light = "" dark = ""
+        stack = col.NewVec<String>() text = "" startFields = [2011, 1, 1, 0, 0, 0] duration = 0.0 fileBest = "" fileBestSize = -1
+        sizeAttr = 0 from = "" to = "" inWallpaper = false wallpaperDone = false
+    }
+    const parser = gio.MarkupParser<timedXmlReader> {
+        StartElement = .Some(timedOnStart) EndElement = .Some(timedOnEnd) Text = .Some(timedOnText) Passthrough = .None Error = .None
+    }
+    var context = gio.NewMarkupParseContext<timedXmlReader>($parser, 0, $reader)
+    match context.Parse(contents) {
+        Ok: {}
+        Err(problem): { return .Err(text.Copy(problem.Message)) }
+    }
+    match context.EndParse() {
+        Ok: {}
+        Err(problem): { return .Err(text.Copy(problem.Message)) }
+    }
+    if context.Data.start.IsNone() && context.Data.segments.Len() > 0 {
+        context.Data.start = gio.NewDateTimeLocal(2011, 1, 1, 0, 0, 0.0)
+    }
+    var wp = newDynamicWallpaper()
+    wp.Path = text.Copy(path)
+    if context.Data.segments.Len() > 0 {
+        wp.Kind = .Cycle
+        wp.CycleStart = context.Data.start
+        var offset i64 = 0
+        context.Data.segments.Each(fn(index i32, seg DynamicWallpaperSegment) void capture(&offset, &wp) {
+            discard index
+            var placed = seg.Clone()
+            placed.Start = offset
+            offset += placed.Duration
+            wp.Cycle.Push($placed)
+        })
+        if offset <= 0 return .Err("Background cycle has no duration")
+        return .Ok(wp)
+    }
+    if context.Data.light != "" || context.Data.dark != "" {
+        wp.Kind = .Appearance
+        wp.Name = text.Copy(context.Data.name)
+        wp.Light = text.Copy(context.Data.light)
+        wp.Dark = if context.Data.dark != "" { text.Copy(context.Data.dark) } else { text.Copy(context.Data.light) }
+        if wp.Light == "" { wp.Light = text.Copy(wp.Dark) }
+        return .Ok(wp)
+    }
+    .Err("No timed background or light and dark wallpaper found")
+}
+
+/// DynamicWallpaper.evaluate_cycle.
+fn DynamicWallpaperEvaluateCycle(segs col.Vec<DynamicWallpaperSegment>, offset i64) DynamicWallpaperState {
+    if segs.Len() == 0 return NewDynamicWallpaperState("", "", 0.0, -1)
+    var firstStart i64 = 0
+    var firstFrom = ""
+    segs.Visit(0, fn(s DynamicWallpaperSegment) void capture(&firstStart, &firstFrom) {
+        firstStart = s.Start
+        firstFrom = text.Copy(s.From)
+    })
+    var total i64 = 0
+    segs.Each(fn(index i32, s DynamicWallpaperSegment) void capture(&total) {
+        discard index
+        total += s.Duration
+    })
+    if total <= 0 return NewDynamicWallpaperState(firstFrom, firstFrom, 0.0, -1)
+    const x = (((offset - firstStart) % total) + total) % total
+    var cursor i64 = 0
+    var result Option<DynamicWallpaperState> = .None
+    segs.Each(fn(index i32, s DynamicWallpaperSegment) void capture(x, &cursor, &result) {
+        discard index
+        if result.IsSome() return
+        if x < cursor + s.Duration {
+            const into = x - cursor
+            if !s.IsTransition() {
+                result = .Some(NewDynamicWallpaperState(s.From, s.From, 0.0, s.Duration - into))
+                return
+            }
+            const p = f64.From(into) / f64.From(s.Duration)
+            result = .Some(NewDynamicWallpaperState(s.From, s.To, p, 1))
+            return
+        }
+        cursor += s.Duration
+    })
+    match result {
+        Some(found): { return found }
+        None: {}
+    }
+    var lastTo = ""
+    segs.Visit(segs.Len() - 1, fn(s DynamicWallpaperSegment) void capture(&lastTo) { lastTo = text.Copy(s.To) })
+    NewDynamicWallpaperState(lastTo, lastTo, 0.0, -1)
+}

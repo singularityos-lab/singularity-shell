@@ -1,0 +1,403 @@
+package shell
+
+import gvariant
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.fs
+import std.json as tree
+import std.text
+
+fn searchManagerRemoteDelayMs() u32 { 120 }
+fn searchManagerScriptDelayMs() u32 { 60 }
+
+struct searchManagerState {
+    constructed bool
+    providers col.Vec<sinty.SearchProvider>
+    fileProvider Option<sinty.SearchProvider>
+    legacySession Option<SearchSession>
+    desktopSettings Option<gio.Settings>
+    remoteProviders col.Vec<sinty.SearchProvider>
+    remoteReload u32
+    resultsUpdated sinty.HandlersOf<col.Vec<sinty.SearchResult>>
+    searchStarted sinty.Handlers
+    searchFinished sinty.Handlers
+}
+
+@threadlocal
+var searchManager searchManagerState = searchManagerState {
+    constructed = false
+    providers = col.NewVec<sinty.SearchProvider>()
+    fileProvider = .None
+    legacySession = .None
+    desktopSettings = .None
+    remoteProviders = col.NewVec<sinty.SearchProvider>()
+    remoteReload = 0
+    resultsUpdated = sinty.NewHandlersOf<col.Vec<sinty.SearchResult>>()
+    searchStarted = sinty.NewHandlers()
+    searchFinished = sinty.NewHandlers()
+}
+
+fn searchManagerAppend(provider sinty.SearchProvider) void {
+    searchManager.Edit(fn(&s searchManagerState) void capture(provider) { s.providers.Push(provider.Clone()) })
+}
+
+fn searchManagerRemove(provider sinty.SearchProvider) void {
+    searchManager.Edit(fn(&s searchManagerState) void capture(provider) {
+        var at = -1
+        s.providers.Each(fn(index i32, entry sinty.SearchProvider) void capture(provider, &at) {
+            if at < 0 && entry.SameAs(provider) { at = index }
+        })
+        if at >= 0 { discard s.providers.RemoveAt(at) }
+    })
+}
+
+fn searchManagerSettings() gio.Settings {
+    searchManager.Edit(fn(&s searchManagerState) gio.Settings {
+        match s.desktopSettings {
+            Some(found): { return found }
+            None: {}
+        }
+        const made = gio.NewSettings("dev.sinty.desktop")
+        s.desktopSettings = .Some(made)
+        made
+    })
+}
+
+fn searchManagerHasOverrides() bool {
+    SettingsGuardHas(searchManagerSettings(), "search-provider-overrides")
+}
+
+/// SearchManager.
+struct SearchManager {
+    /// SearchManager.results_updated.
+    fn OnResultsUpdated(self, $handler fn(col.Vec<sinty.SearchResult>) void) i32 {
+        var pending Option<fn(col.Vec<sinty.SearchResult>) void> = .Some($handler)
+        searchManager.Edit(fn(&s searchManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.resultsUpdated.Add($callback)
+        })
+    }
+
+    /// SearchManager.search_started.
+    fn OnSearchStarted(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        searchManager.Edit(fn(&s searchManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.searchStarted.Add($callback)
+        })
+    }
+
+    /// SearchManager.search_finished.
+    fn OnSearchFinished(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        searchManager.Edit(fn(&s searchManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.searchFinished.Add($callback)
+        })
+    }
+
+    fn emitResultsUpdated(self, results col.Vec<sinty.SearchResult>) void {
+        const batch = searchManager.Edit(fn(&s searchManagerState) sinty.HandlerBatchOf<col.Vec<sinty.SearchResult>> { s.resultsUpdated.Take() })
+        batch.Call(results)
+        var back Option<sinty.HandlerBatchOf<col.Vec<sinty.SearchResult>>> = .Some(batch)
+        searchManager.Edit(fn(&s searchManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.resultsUpdated.Restore($restored)
+        })
+    }
+
+    fn emitPlain(self, started bool) void {
+        const batch = searchManager.Edit(fn(&s searchManagerState) sinty.HandlerBatch capture(started) {
+            if started return s.searchStarted.Take()
+            s.searchFinished.Take()
+        })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        searchManager.Edit(fn(&s searchManagerState) void capture(started, &back) {
+            const restored = replace back with .None else { return }
+            if started {
+                s.searchStarted.Restore($restored)
+            } else {
+                s.searchFinished.Restore($restored)
+            }
+        })
+    }
+
+    fn construct(self) void {
+        self.loadProviders()
+        const registry = sinty.SearchProviderRegistryDefault()
+        registry.List().Each(fn(index i32, provider sinty.SearchProvider) void {
+            discard index
+            searchManagerAppend(provider)
+        })
+        discard registry.OnAdded(fn(provider sinty.SearchProvider) void { searchManagerAppend(provider) })
+        discard registry.OnRemoved(fn(provider sinty.SearchProvider) void { searchManagerRemove(provider) })
+    }
+
+    fn loadProviders(self) void {
+        searchManagerAppend(NewAppSearchProvider())
+        searchManagerAppend(NewMathSearchProvider())
+        searchManagerAppend(NewSettingsSearchProvider())
+        const file = NewFileSearchProvider()
+        searchManager.Edit(fn(&s searchManagerState) void capture(file) { s.fileProvider = .Some(file.Clone()) })
+        searchManagerAppend(file)
+        self.loadScriptProviders()
+        if searchManagerHasOverrides() {
+            const manager = SearchManager {}
+            discard searchManagerSettings().OnChanged("search-provider-overrides", fn(key String) void capture(manager) {
+                discard key
+                manager.reloadRemoteProviders()
+            })
+            discard SettingsGuardValue(searchManagerSettings(), "search-provider-overrides", "a{sb}")
+        }
+        const manager = SearchManager {}
+        discard AppSystemDefault().OnAppsChanged(fn() void capture(manager) { manager.scheduleRemoteReload() })
+        self.loadRemoteProviders()
+    }
+
+    /// SearchManager.get_remote_provider_infos.
+    fn GetRemoteProviderInfos(self) col.Vec<RemoteSearchProviderInfo> { RemoteSearchProviderInfoLoadAll() }
+
+    /// SearchManager.is_remote_provider_enabled.
+    fn IsRemoteProviderEnabled(self, info RemoteSearchProviderInfo) bool {
+        if !searchManagerHasOverrides() return !info.DefaultDisabled
+        const overrides = SettingsGuardValue(searchManagerSettings(), "search-provider-overrides", "a{sb}")
+        var index u64 = 0
+        while index < overrides.Len() {
+            const entry = overrides.Child(index)
+            index += 1
+            if entry.Child(0).Text() == info.Id return entry.Child(1).Bool()
+        }
+        !info.DefaultDisabled
+    }
+
+    /// SearchManager.set_remote_provider_enabled.
+    fn SetRemoteProviderEnabled(self, id String, enabled bool) void {
+        if !searchManagerHasOverrides() return
+        var builder = gvariant.NewArray()
+        const overrides = SettingsGuardValue(searchManagerSettings(), "search-provider-overrides", "a{sb}")
+        var index u64 = 0
+        while index < overrides.Len() {
+            const entry = overrides.Child(index)
+            index += 1
+            const key = entry.Child(0).Text()
+            if key != id { builder.Add(gvariant.Entry(gvariant.String(key), gvariant.Bool(entry.Child(1).Bool()))) }
+        }
+        builder.Add(gvariant.Entry(gvariant.String(id), gvariant.Bool(enabled)))
+        SettingsGuardStore(searchManagerSettings(), "search-provider-overrides", builder.Array("{sb}"))
+    }
+
+    fn loadRemoteProviders(self) void {
+        const infos = RemoteSearchProviderInfoLoadAll()
+        const manager = SearchManager {}
+        infos.Each(fn(index i32, info RemoteSearchProviderInfo) void capture(manager) {
+            discard index
+            if !manager.IsRemoteProviderEnabled(info) return
+            const provider = NewRemoteSearchProvider(info)
+            searchManager.Edit(fn(&s searchManagerState) void capture(provider) { s.remoteProviders.Push(provider.Clone()) })
+            searchManagerAppend(provider)
+        })
+    }
+
+    fn scheduleRemoteReload(self) void {
+        const pending = searchManager.Edit(fn(&s searchManagerState) bool { s.remoteReload != 0 })
+        if pending return
+        const manager = SearchManager {}
+        const source = sit.AddTimeout(0, 500, fn() bool capture(manager) {
+            searchManager.Edit(fn(&s searchManagerState) void { s.remoteReload = 0 })
+            manager.reloadRemoteProviders()
+            false
+        })
+        searchManager.Edit(fn(&s searchManagerState) void capture(source) { s.remoteReload = source })
+    }
+
+    fn reloadRemoteProviders(self) void {
+        const previous = searchManager.Edit(fn(&s searchManagerState) col.Vec<sinty.SearchProvider> {
+            replace s.remoteProviders with col.NewVec<sinty.SearchProvider>()
+        })
+        previous.Each(fn(index i32, provider sinty.SearchProvider) void {
+            discard index
+            searchManagerRemove(provider)
+        })
+        self.loadRemoteProviders()
+    }
+
+    fn loadScriptProviders(self) void {
+        const configDir = gio.BuildFilename3(gio.XdgUserConfigDir(), "singularity", "search-providers")
+        const opened = fs.OpenDir(configDir) else {
+            discard gio.MkdirWithParents(configDir, 493)
+            return
+        }
+        var reader = opened
+        while true {
+            const next = reader.Next() else { break }
+            match next {
+                Some(name): {
+                    const path = gio.BuildFilename(configDir, name)
+                    if gio.FileTest(path, gio.FileTestIsExecutable()) { searchManagerAppend(NewScriptSearchProvider(name, path)) }
+                }
+                None: { break }
+            }
+        }
+        discard reader.Close()
+    }
+
+    /// SearchManager.start.
+    fn Start(self, query String) SearchSession {
+        const session = NewSearchSession(query)
+        session.Start(searchManagerProviders(), .Some(searchManagerStartDelay))
+        session
+    }
+
+    /// SearchManager.query: the legacy entry point that reports through the manager's own signals.
+    fn Query(self, query String) void {
+        const previous = searchManager.Edit(fn(&s searchManagerState) Option<SearchSession> { replace s.legacySession with .None })
+        match previous {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        const session = NewSearchSession(query)
+        searchManager.Edit(fn(&s searchManagerState) void capture(session) { s.legacySession = .Some(session) })
+        self.emitPlain(true)
+        const manager = SearchManager {}
+        discard session.OnResultsUpdated(fn(results col.Vec<sinty.SearchResult>) void capture(manager) { manager.emitResultsUpdated(results) })
+        discard session.OnFinished(fn() void capture(manager) { manager.emitPlain(false) })
+        session.Start(searchManagerProviders(), .Some(searchManagerStartDelay))
+    }
+}
+
+fn searchManagerProviders() col.Vec<sinty.SearchProvider> {
+    searchManager.Edit(fn(&s searchManagerState) col.Vec<sinty.SearchProvider> {
+        var copy = col.NewVec<sinty.SearchProvider>()
+        s.providers.Each(fn(index i32, entry sinty.SearchProvider) void capture(&copy) {
+            discard index
+            copy.Push(entry.Clone())
+        })
+        copy
+    })
+}
+
+fn searchManagerStartDelay(provider sinty.SearchProvider) u32 {
+    match provider.Kind() {
+        Remote: { return searchManagerRemoteDelayMs() }
+        Script: { return searchManagerScriptDelayMs() }
+        _: { return 0 }
+    }
+}
+
+/// SearchManager.get_default.
+fn SearchManagerDefault() SearchManager {
+    const constructed = searchManager.Edit(fn(&s searchManagerState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    const manager = SearchManager {}
+    if !constructed { manager.construct() }
+    manager
+}
+
+/// ScriptSearchProvider: an executable in ~/.config/singularity/search-providers that prints a JSON array of results.
+fn NewScriptSearchProvider(name String, path String) sinty.SearchProvider {
+    const scriptPath = text.Copy(path)
+    const providerName = text.Copy(name)
+    sinty.NewSearchProvider(name, name, .Script, fn(query String, $cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void capture(scriptPath, providerName) {
+        scriptSearch(providerName, scriptPath, query, cancellation, $done)
+    })
+}
+
+fn scriptSearch(name String, path String, query String, cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    var argv = col.NewVec<String>()
+    argv.Push(text.Copy(path))
+    argv.Push(text.Copy(query))
+    const launcher = sinty.LaunchSubprocess(argv, 4, gio.ProcessEnvironment()) else problem {
+        sit.Warning("", gio.StrdupPrintf("Script %s returned invalid JSON or failed: %s", [gio.PrintfS(name), gio.PrintfS(problem)]))
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    const providerName = text.Copy(name)
+    launcher.ReadOutput(fn(ok bool, success bool, output String) void capture(providerName, cancellation, $done) {
+        discard success
+        if remoteSearchCancelled(cancellation) {
+            done(col.NewVec<sinty.SearchResult>())
+            return
+        }
+        if !ok {
+            sit.Warning("", gio.StrdupPrintf("Script %s returned invalid JSON or failed: %s", [gio.PrintfS(providerName), gio.PrintfS("the output could not be read")]))
+            done(col.NewVec<sinty.SearchResult>())
+            return
+        }
+        done(scriptSearchResults(providerName, output))
+    })
+}
+
+fn scriptSearchResults(name String, output String) col.Vec<sinty.SearchResult> {
+    var results = col.NewVec<sinty.SearchResult>()
+    if text.ByteLen(gio.StrStrip(output)) == 0 return results
+    const root = match tree.Parse(output) {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", gio.StrdupPrintf("Script %s returned invalid JSON or failed: %s", [gio.PrintfS(name), gio.PrintfS(json.ErrorText(output, problem))]))
+            return results
+        }
+    }
+    var array = match root {
+        Array(found): found
+        _: { return results }
+    }
+    var running = true
+    while running {
+        match array.PopFront() {
+            Some(element): {
+                match element {
+                    Object(found): {
+                        var object = found
+                        results.Push(scriptSearchResult(name, &object))
+                    }
+                    _: {}
+                }
+            }
+            None: { running = false }
+        }
+    }
+    results
+}
+
+fn scriptSearchMember(&object tree.Object, key String) Option<String> {
+    match object.Take(key) {
+        Some(value): json.TextOf(value)
+        None: .None
+    }
+}
+
+fn scriptSearchResult(name String, &object tree.Object) sinty.SearchResult {
+    const title = json.TakeText(&object, "title", "")
+    const description = scriptSearchMember(&object, "description")
+    const icon = scriptSearchMember(&object, "icon")
+    const actionId = scriptSearchMember(&object, "action")
+    var result = sinty.NewSearchResultFrom(name, name, title, description, icon, .None, actionId)
+    match object.Take("score") {
+        Some(value): { result.Score = json.DoubleOf(value) }
+        None: {}
+    }
+    match actionId {
+        Some(command): {
+            if text.StartsWith(command, "cmd:") {
+                const line = text.Slice(command, 4, text.ByteLen(command)) else { return result }
+                const commandLine = text.Copy(line)
+                discard result.OnActivated(fn() void capture(commandLine) {
+                    match gio.SpawnCommandLineAsync(commandLine) {
+                        Ok(_): {}
+                        Err(problem): { discard problem }
+                    }
+                })
+            }
+        }
+        None: {}
+    }
+    result
+}

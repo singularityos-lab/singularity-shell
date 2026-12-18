@@ -2,147 +2,248 @@ package shell
 
 import sinty
 import sinty.collections as col
+import sit
 import sit.gio as gio
-import sit.glib
-import std.format
+import std.text
 
+fn appIoClassesName() String { "dev.sinty.Scheduler" }
+fn appIoClassesPath() String { "/dev/sinty/Scheduler" }
+fn appIoClassesIface() String { "dev.sinty.Scheduler1" }
+fn appIoClassesLaunchUs() i64 { 8 * 1000000 }
 
-fn desktopAppIoCode() u64 { 139 }
-fn schedulerName() String { "dev.sinty.Scheduler" }
-fn schedulerPath() String { "/dev/sinty/Scheduler" }
-fn schedulerInterface() String { "dev.sinty.Scheduler1" }
-
-fn markDesktopAppLaunching(app String) void {
-    if app == "" return
-    const owner = sinty.ObjectPointer(sinty.MainState(), "app-io-owner")
-    if isNull(owner) return
-    const until = glib.GetMonotonicTime() + 8000000
-    sinty.SetObjectText(owner, "launch-" + appScopeName(app), format.I64(until))
-    sinty.EmitObjectEvent(owner, "app-io-update")
+struct appIoClassesState {
+    bus Option<sinty.Bus>
+    sent col.Map<String>
+    focused Option<String>
+    launching col.Map<i64>
+    installed bool
+    enabled bool
+    switchedOn bool
 }
 
-// Tracks I/O priority changes for application scopes.
-struct AppIoClasses {
-    state gio.Cancellable
-    timer u32
+@threadlocal
+var appIoClasses appIoClassesState = appIoClassesState {
+    bus = .None
+    sent = col.NewMap<String>()
+    focused = .None
+    launching = col.NewMap<i64>()
+    installed = false
+    enabled = false
+    switchedOn = false
+}
 
-    // Applies the current I/O policy to running applications.
-    fn Update(
-        self,
-        pause AppPause,
-        focused String,
-        lifecycle AppLifecycle
-    ) void {
-        const state = gio.CancellableFrom(self.state.Pointer(), false)
-        const owner = state.Pointer()
-        if !sinty.ObjectHas(owner, "scheduler-enabled") return
-        if sinty.ObjectHas(owner, "scheduler-writing") return
-        const bus = match sinty.SystemBus() {
-            Some(found): found
-            None: { return }
-        }
-        var wanted = sinty.NewVariantBuilder("a{ss}")
-        wanted.Add(stringPair(pause.session, "interactive"))
-        const scopes = pause.ScopeNames().Sorted()
-        const focus = appScopeName(focused)
-        const now = glib.GetMonotonicTime()
-        var index = 0
-        while index < scopes.Len() {
-            const name = scopes.At(index)
-            index += 1
-            if pause.ScopeId(name) == "" continue
-            var tier = "normal"
-            const launch = "launch-" + name
-            const until = signedOfWide(sinty.ObjectText(owner, launch))
-            if until != 0 && until <= now {
-                sinty.ForgetObjectData(owner, launch)
+/// AppIoClasses.get_default.
+fn AppIoClassesDefault() AppIoClasses { AppIoClasses {} }
+
+/// AppIoClasses: hands the I/O class of every app scope to the dev.sinty.Scheduler service.
+struct AppIoClasses {
+    fn Installed(self) bool { appIoClasses.Edit(fn(&s appIoClassesState) bool { s.installed }) }
+    fn Enabled(self) bool { appIoClasses.Edit(fn(&s appIoClassesState) bool { s.enabled }) }
+    fn SwitchedOn(self) bool { appIoClasses.Edit(fn(&s appIoClassesState) bool { s.switchedOn }) }
+
+    fn Start(self) void {
+        if !AppPauseDefault().Available() return
+        const io = AppIoClasses {}
+        discard AppSystemDefault().OnAppFocused(fn(appId Option<String>) void capture(io) {
+            appIoClasses.Edit(fn(&s appIoClassesState) void capture(appId) {
+                s.focused = match appId {
+                    Some(found): .Some(text.Copy(found))
+                    None: .None
+                }
+            })
+            if io.Enabled() { io.push() }
+        })
+        discard AppLifecycleDefault().OnChanged(fn() void capture(io) {
+            if io.Enabled() { io.push() }
+        })
+        discard AppSystemDefault().OnAppOpened(fn(handle String, appId String) void capture(io) {
+            discard handle
+            discard appId
+            if io.Enabled() { io.push() }
+        })
+        self.Refresh(fn() void {})
+    }
+
+    fn AppLaunching(self, appId String) void {
+        if !self.Enabled() return
+        const name = AppPauseScopeName(appId)
+        const until = gio.GetMonotonicTime() + appIoClassesLaunchUs()
+        appIoClasses.Edit(fn(&s appIoClassesState) void capture(name, until) { s.launching.Set(name, until) })
+        self.push()
+        const io = AppIoClasses {}
+        const delay = u32.From(appIoClassesLaunchUs() / 1000 + 100) else { 8100 }
+        discard sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(io) {
+            if io.Enabled() { io.push() }
+            false
+        })
+    }
+
+    fn bus(self) Option<sinty.Bus> {
+        appIoClasses.Edit(fn(&s appIoClassesState) Option<sinty.Bus> { s.bus })
+    }
+
+    fn Refresh(self, $done fn() void) void {
+        var current = self.bus()
+        if current.IsNone() {
+            const opened = sinty.SystemBus() else {
+                done()
+                return
             }
-            if name == focus || until > now { tier = "interactive" }
-            match col.Get(lifecycle.entries, name) {
-                Some(entry): { if entry.tier == "idle" { tier = "background" } }
-                None: {}
-            }
-            wanted.Add(stringPair(pause.slice + "/" + name, tier))
+            appIoClasses.Edit(fn(&s appIoClassesState) void capture(opened) { s.bus = .Some(opened) })
+            current = .Some(opened)
         }
-        const payload = wanted.End()
-        const snapshot = payload.Print()
-        if snapshot == sinty.ObjectText(owner, "scheduler-last") return
-        sinty.SetObjectText(owner, "scheduler-writing", "1")
-        bus.Call(schedulerName(), schedulerPath(), schedulerInterface(),
-            "SetClasses", sinty.VariantTuple1(payload), 3000,
-            fn(reply Option<sinty.Variant>, problem String) void
-            capture($state, $snapshot) {
+        const bus = current else {
+            done()
+            return
+        }
+        const io = AppIoClasses {}
+        bus.CallWith(appIoClassesName(), appIoClassesPath(), "org.freedesktop.DBus.Properties", "GetAll",
+            sinty.VariantTuple1(sinty.VariantText(appIoClassesIface())), 0, -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture(io, $done) {
                 discard problem
-                const pointer = state.Pointer()
-                sinty.ForgetObjectData(pointer, "scheduler-writing")
+                var nowInstalled = false
+                var nowEnabled = false
                 match reply {
                     Some(value): {
-                        discard value
-                        sinty.SetObjectText(pointer, "scheduler-last", snapshot)
-                        sinty.EmitObjectEvent(pointer, "app-io-update")
+                        if value.Is("(a{sv})") {
+                            const props = value.At(0)
+                            match props.Lookup("Installed") {
+                                Some(found): { if found.Is("b") { nowInstalled = found.Bool() } }
+                                None: {}
+                            }
+                            match props.Lookup("Enabled") {
+                                Some(found): { if found.Is("b") { nowEnabled = found.Bool() } }
+                                None: {}
+                            }
+                        }
                     }
-                    None: { sinty.ForgetObjectData(pointer, "scheduler-last") }
+                    None: {}
                 }
+                const available = AppPauseDefault().Available()
+                const turnedOn = appIoClasses.Edit(fn(&s appIoClassesState) bool capture(nowInstalled, nowEnabled, available) {
+                    s.installed = nowInstalled
+                    s.switchedOn = nowEnabled
+                    const was = s.enabled
+                    s.enabled = nowEnabled && available
+                    if s.enabled && !was {
+                        s.sent.Clear()
+                        return true
+                    }
+                    false
+                })
+                if turnedOn { io.push() }
+                done()
             })
     }
 
-    // Releases application priority tracking.
-    fn Stop(self) void {
-        sinty.ForgetObjectData(sinty.MainState(), "app-io-owner")
-        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
-    }
-}
-
-fn refreshAppIoScheduler(state gio.Cancellable, bus sinty.Bus) void {
-    const held = gio.CancellableFrom(state.Pointer(), false)
-    bus.Call(schedulerName(), schedulerPath(),
-        "org.freedesktop.DBus.Properties",
-        "GetAll", sinty.VariantTuple1(sinty.VariantText(schedulerInterface())),
-        3000, fn(reply Option<sinty.Variant>,
-            problem String) void capture($held) {
-            discard problem
-            const owner = held.Pointer()
-            var enabled = false
-            match reply {
-                Some(value): {
-                    const properties = value.At(0)
-                    enabled = properties.LookupBool("Installed", false) &&
-                        properties.LookupBool("Enabled", false)
+    fn SwitchScheduler(self, active bool, $done fn(Option<String>) void) void {
+        const bus = self.bus() else {
+            done(.Some(gio.Gettext("The system service is unavailable.")))
+            return
+        }
+        const io = AppIoClasses {}
+        bus.CallWith(appIoClassesName(), appIoClassesPath(), appIoClassesIface(), "SetEnabled",
+            sinty.VariantTuple1(sinty.VariantBool(active)), 2, -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture(io, $done) {
+                if reply.IsNone() {
+                    done(.Some(sinty.StripRemoteError(problem)))
+                    return
                 }
-                None: {}
-            }
-            if enabled != sinty.ObjectHas(owner, "scheduler-enabled") {
-                sinty.ForgetObjectData(owner, "scheduler-last")
-                if enabled {
-                    sinty.SetObjectText(owner, "scheduler-enabled", "1")
-                } else {
-                    sinty.ForgetObjectData(owner, "scheduler-enabled")
-                }
-            }
-            if enabled { sinty.EmitObjectEvent(owner, "app-io-update") }
-        })
-}
+                io.Refresh(fn() void capture($done) { done(.None) })
+            })
+    }
 
-// Starts tracking application I/O classes.
-fn StartAppIoClasses(pause AppPause, emitter sinty.Emitter) AppIoClasses {
-    const state = gio.NewCancellable()
-    var classes = AppIoClasses {
-        state = gio.CancellableFrom(state.Pointer(), false)
-        timer = 0
+    fn Stats(self, $done fn(col.Map<i64>) void) void {
+        const bus = self.bus() else {
+            done(col.NewMap<i64>())
+            return
+        }
+        bus.CallWith(appIoClassesName(), appIoClassesPath(), appIoClassesIface(), "GetStats", sinty.VariantTuple0(), 0, -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+                discard problem
+                var result = col.NewMap<i64>()
+                match reply {
+                    Some(value): {
+                        if value.Is("(a{sx})") {
+                            const entries = value.At(0)
+                            var index = 0
+                            while index < entries.Len() {
+                                const entry = entries.At(index)
+                                result.Set(entry.At(0).Text(), entry.At(1).Int64())
+                                index += 1
+                            }
+                        }
+                    }
+                    None: {}
+                }
+                done(result)
+            })
     }
-    if !pause.Available() return classes
-    const bus = match sinty.SystemBus() {
-        Some(found): found
-        None: { return classes }
-    }
-    sinty.OnObjectEvent(state.Pointer(), "app-io-update",
-        emitter.Handler(desktopAppIoCode()))
-    sinty.SetObjectReference(sinty.MainState(), "app-io-owner", state.Pointer())
-    refreshAppIoScheduler(state, bus)
-    classes.timer = glib.TimeoutAddSecondsFull(0, 3,
-        fn() bool capture($state, bus) {
-            refreshAppIoScheduler(state, bus)
-            true
+
+    fn push(self) void {
+        const pause = AppPauseDefault()
+        const background = AppLifecycleDefault()
+        var wanted = col.NewMap<String>()
+        wanted.Set(pause.SessionPath(), "interactive")
+        const focused = appIoClasses.Edit(fn(&s appIoClassesState) Option<String> {
+            match s.focused {
+                Some(found): .Some(text.Copy(found))
+                None: .None
+            }
         })
-    classes
+        const scope = match focused {
+            Some(found): .Some(AppPauseScopeName(found))
+            None: .None
+        }
+        const now = gio.GetMonotonicTime()
+        appIoClasses.Edit(fn(&s appIoClassesState) void capture(now) {
+            var kept = col.NewMap<i64>()
+            s.launching.Each(fn(name String, until i64) void capture(now, &kept) {
+                if until > now { kept.Set(text.Copy(name), until) }
+            })
+            s.launching = kept
+        })
+        pause.Groups().Each(fn(index i32, group AppPauseGroup) void capture(background, scope, &wanted) {
+            discard index
+            const name = gio.PathBasename(group.Path)
+            var cls = "normal"
+            const launching = appIoClasses.Edit(fn(&s appIoClassesState) bool capture(name) { s.launching.Has(name) })
+            const focusedScope = match scope {
+                Some(found): text.Equal(name, found)
+                None: false
+            }
+            if background.IsLowered(group.Path) {
+                cls = "background"
+            } else {
+                if focusedScope || launching { cls = "interactive" }
+            }
+            wanted.Set(text.Copy(group.Path), cls)
+        })
+        var builder = sinty.NewVariantBuilder("a{ss}")
+        var changed = false
+        wanted.Each(fn(path String, cls String) void capture(&builder, &changed) {
+            const same = appIoClasses.Edit(fn(&s appIoClassesState) bool capture(path, cls) {
+                var equal = false
+                discard s.sent.Visit(path, fn(previous String) void capture(cls, &equal) { equal = text.Equal(previous, cls) })
+                equal
+            })
+            if same return
+            var entry = sinty.NewVariantBuilder("{ss}")
+            entry.Add(sinty.VariantText(path))
+            entry.Add(sinty.VariantText(cls))
+            builder.Add(entry.End())
+            changed = true
+        })
+        if !changed return
+        appIoClasses.Edit(fn(&s appIoClassesState) void capture(&wanted) { s.sent = replace wanted with col.NewMap<String>() })
+        const bus = self.bus() else { return }
+        bus.CallWith(appIoClassesName(), appIoClassesPath(), appIoClassesIface(), "SetClasses",
+            sinty.VariantTuple1(builder.End()), 0, -1,
+            fn(reply Option<sinty.Variant>, problem String) void {
+                discard problem
+                if reply.IsNone() {
+                    appIoClasses.Edit(fn(&s appIoClassesState) void { s.sent.Clear() })
+                }
+            })
+    }
 }

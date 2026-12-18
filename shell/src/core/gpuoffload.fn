@@ -1,0 +1,164 @@
+package shell
+
+import sinty.collections as col
+import sit.gio as gio
+import std.fs
+import std.text
+
+struct gpuOffloadState {
+    keys col.Vec<String>
+    values col.Vec<String>
+    name String
+}
+
+@threadlocal
+var gpuOffloadInstance col.Map<gpuOffloadState> = col.NewMap<gpuOffloadState>()
+
+fn gpuOffloadDrm() String { "/sys/class/drm" }
+
+struct GpuOffload {
+    fn Available(self) bool {
+        gpuOffloadRead<bool>(false, fn(&state gpuOffloadState) bool { state.keys.Len() > 0 })
+    }
+
+    fn Name(self) String {
+        gpuOffloadRead<String>("", fn(&state gpuOffloadState) String { text.Copy(state.name) })
+    }
+
+    fn Apply(self, &context gio.AppLaunchContext) void {
+        var keys = col.NewVec<String>()
+        var values = col.NewVec<String>()
+        gpuOffloadEdit(fn(&state gpuOffloadState) void capture(&keys, &values) {
+            keys = col.CloneVec(state.keys)
+            values = col.CloneVec(state.values)
+        })
+        var index = 0
+        while index < keys.Len() {
+            context.Setenv(col.TextAt(keys, index), col.TextAt(values, index))
+            index += 1
+        }
+    }
+}
+
+fn gpuOffloadEdit(change fn(&gpuOffloadState) void) void {
+    gpuOffloadInstance.Edit(fn(&table col.Map<gpuOffloadState>) void capture(change) {
+        if !table.Has("default") { table.Set("default", gpuOffloadProbe()) }
+        discard table.Edit("default", fn(&state gpuOffloadState) void capture(change) { change(&state) })
+    })
+}
+
+fn gpuOffloadRead<T>($fallback T, read fn(&gpuOffloadState) T) T {
+    var found Option<T> = .None
+    gpuOffloadEdit(fn(&state gpuOffloadState) void capture(&found, read) { found = .Some(read(&state)) })
+    match found {
+        Some(value): value
+        None: fallback
+    }
+}
+
+fn GpuOffloadDefault() GpuOffload {
+    gpuOffloadEdit(fn(&state gpuOffloadState) void { discard state })
+    GpuOffload {}
+}
+
+fn GpuOffloadPrefers(app gio.AppInfo) bool {
+    app.GetBoolean("PrefersNonDefaultGPU") || app.GetBoolean("X-KDE-RunOnDiscreteGpu")
+}
+
+fn gpuOffloadInsertSorted(&cards col.Vec<String>, entry String) void {
+    var at = 0
+    while at < cards.Len() {
+        if text.Compare(entry, col.TextAt(cards, at)) < 0 break
+        at += 1
+    }
+    cards.Insert(at, text.Copy(entry))
+}
+
+fn gpuOffloadProbe() gpuOffloadState {
+    var state = gpuOffloadState { keys = col.NewVec<String>() values = col.NewVec<String>() name = "" }
+    var dir = match fs.OpenDir(gpuOffloadDrm()) {
+        Ok(opened): opened
+        Err(failure): {
+            discard failure
+            return state
+        }
+    }
+    var cards = col.NewVec<String>()
+    while true {
+        const next = dir.Next() else { break }
+        const entry = next else { break }
+        if text.StartsWith(entry, "card") && !text.Contains(entry, "-") { gpuOffloadInsertSorted(&cards, entry) }
+    }
+    discard dir.Close()
+    var slots = col.NewVec<String>()
+    var drivers = col.NewVec<String>()
+    var vendors = col.NewVec<String>()
+    var primary = 0
+    var index = 0
+    while index < cards.Len() {
+        const device = gio.BuildFilename3(gpuOffloadDrm(), col.TextAt(cards, index), "device")
+        index += 1
+        const slot = gpuOffloadLinkName(device) else { continue }
+        const driver = gpuOffloadLinkName(gio.BuildFilename(device, "driver")) else { continue }
+        if !text.Contains(slot, ":") || col.HasText(slots, slot) continue
+        if gpuOffloadReadLine(gio.BuildFilename(device, "boot_vga")) == "1" { primary = slots.Len() }
+        slots.Push(slot)
+        drivers.Push(driver)
+        vendors.Push(gpuOffloadReadLine(gio.BuildFilename(device, "vendor")))
+    }
+    if slots.Len() < 2 return state
+    var other = 0
+    if primary == 0 { other = 1 }
+    if col.TextAt(drivers, other) == "nvidia" {
+        state.keys.Push("__NV_PRIME_RENDER_OFFLOAD")
+        state.keys.Push("__GLX_VENDOR_LIBRARY_NAME")
+        state.keys.Push("__VK_LAYER_NV_optimus")
+        state.values.Push("1")
+        state.values.Push("nvidia")
+        state.values.Push("NVIDIA_only")
+    } else {
+        state.keys.Push("DRI_PRIME")
+        state.values.Push("pci-" + gpuOffloadReplace(gpuOffloadReplace(col.TextAt(slots, other), 58), 46))
+    }
+    state.name = gpuOffloadVendorName(col.TextAt(vendors, other))
+    state
+}
+
+fn gpuOffloadReplace(value String, byte u64) String {
+    var builder = text.NewBuilder()
+    const length = text.ByteLen(value)
+    var index u64 = 0
+    while index < length {
+        const current = text.ByteAt(value, index) else { 0 }
+        if current == byte {
+            discard builder.WriteCodePoint(95)
+        } else {
+            discard builder.WriteCodePoint(current)
+        }
+        index += 1
+    }
+    const result = builder.Finish() else { return "" }
+    result
+}
+
+fn gpuOffloadVendorName(vendor String) String {
+    if vendor == "0x10de" return "NVIDIA"
+    if vendor == "0x1002" return "AMD"
+    if vendor == "0x8086" return "Intel"
+    ""
+}
+
+fn gpuOffloadLinkName(path String) Option<String> {
+    match gio.FileReadLink(path) {
+        Ok(target): .Some(gio.PathBasename(target))
+        Err(failure): {
+            discard failure
+            .None
+        }
+    }
+}
+
+fn gpuOffloadReadLine(path String) String {
+    const content = fs.ReadTextSync(path, 1048576) else { return "" }
+    gio.StrStrip(content)
+}

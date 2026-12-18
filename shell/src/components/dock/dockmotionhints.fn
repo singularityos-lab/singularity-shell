@@ -1,0 +1,273 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.wayland as compositor
+import sit
+import std.format
+import std.text
+
+struct dockMotionHintsState {
+    items Option<fn() col.Vec<sit.WidgetRef>>
+    aliases fn(String) col.Vec<String>
+    sent col.Map<String>
+    hidden bool
+    cleared bool
+    layout Option<sit.Subscription>
+    openedId i32
+    closedId i32
+}
+
+@threadlocal
+var dockMotionHints col.Map<dockMotionHintsState> = col.NewMap<dockMotionHintsState>()
+
+/// DockMotionHints.
+struct DockMotionHints {
+    window sit.Window
+    container Option<sit.WidgetRef>
+    key String
+
+    fn share(self) DockMotionHints {
+        DockMotionHints { window = self.window container = self.container key = text.Copy(self.key) }
+    }
+
+    fn change(self, apply fn(&dockMotionHintsState) void) void {
+        const key = self.key
+        dockMotionHints.Edit(fn(&table col.Map<dockMotionHintsState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state dockMotionHintsState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn flag(self, pick fn(&dockMotionHintsState) bool) bool {
+        var result = false
+        self.change(fn(&state dockMotionHintsState) void capture(pick, &result) { result = pick(&state) })
+        result
+    }
+
+    fn watch(self) void {
+        const forRealize = self.share()
+        discard self.window.OnRealize(fn() void capture($forRealize) { forRealize.attachClock() })
+        const forUnrealize = self.share()
+        discard self.window.OnUnrealize(fn() void capture($forUnrealize) { forUnrealize.detachClock() })
+        const forMap = self.share()
+        discard self.window.OnMap(fn() void capture($forMap) {
+            forMap.change(fn(&state dockMotionHintsState) void {
+                state.sent.Clear()
+                state.cleared = true
+            })
+            forMap.watchWindows(true)
+            forMap.Sync()
+        })
+        const forUnmap = self.share()
+        discard self.window.OnUnmap(fn() void capture($forUnmap) {
+            forUnmap.watchWindows(false)
+            forUnmap.change(fn(&state dockMotionHintsState) void {
+                state.sent.Clear()
+                state.cleared = true
+            })
+        })
+        if self.window.GetMapped() { self.watchWindows(true) }
+        if self.window.GetRealized() { self.attachClock() }
+    }
+
+    /// DockMotionHints.set_hidden.
+    fn SetHidden(self, value bool) void {
+        var same = false
+        self.change(fn(&state dockMotionHintsState) void capture(value, &same) {
+            same = state.hidden == value
+            state.hidden = value
+        })
+        if same return
+        self.Sync()
+    }
+
+    /// DockMotionHints.launch.
+    fn Launch(self, appId String) void {
+        self.Sync()
+        if appId == "" return
+        compositor.AnnounceLaunch(self.window.GetDisplay(), appId)
+    }
+
+    fn attachClock(self) void {
+        self.detachClock()
+        const clock = self.window.GetFrameClock() else { return }
+        const hints = self.share()
+        const layout = clock.OnLayout(fn() void capture($hints) { hints.Sync() })
+        self.change(fn(&state dockMotionHintsState) void capture(layout) { state.layout = .Some(layout) })
+    }
+
+    fn detachClock(self) void {
+        var previous Option<sit.Subscription> = .None
+        self.change(fn(&state dockMotionHintsState) void capture(&previous) {
+            previous = state.layout
+            state.layout = .None
+        })
+        match previous {
+            Some(layout): layout.Cancel()
+            None: {}
+        }
+    }
+
+    fn watchWindows(self, active bool) void {
+        const apps = AppSystemDefault()
+        var opened = 0
+        var closed = 0
+        self.change(fn(&state dockMotionHintsState) void capture(&opened, &closed) {
+            opened = state.openedId
+            closed = state.closedId
+            state.openedId = 0
+            state.closedId = 0
+        })
+        if opened != 0 { apps.DisconnectAppOpened(opened) }
+        if closed != 0 { apps.DisconnectAppClosed(closed) }
+        if !active return
+        const forOpened = self.share()
+        const openedId = apps.OnAppOpened(fn(handle String, appId String) void capture($forOpened) {
+            discard handle
+            discard appId
+            forOpened.Sync()
+        })
+        const forClosed = self.share()
+        const closedId = apps.OnAppClosed(fn(handle String) void capture($forClosed) {
+            discard handle
+            forClosed.Sync()
+        })
+        self.change(fn(&state dockMotionHintsState) void capture(openedId, closedId) {
+            state.openedId = openedId
+            state.closedId = closedId
+        })
+    }
+
+    fn currentItems(self) col.Vec<sit.WidgetRef> {
+        var provided Option<col.Vec<sit.WidgetRef>> = .None
+        self.change(fn(&state dockMotionHintsState) void capture(&provided) {
+            match state.items {
+                Some(items): { provided = .Some(items()) }
+                None: {}
+            }
+        })
+        match provided {
+            Some(items): { return items }
+            None: {}
+        }
+        var children = col.NewVec<sit.WidgetRef>()
+        const container = self.container else { return children }
+        var child = container.GetFirstChild()
+        while true {
+            const current = child else { break }
+            children.Push(current)
+            child = current.GetNextSibling()
+        }
+        children
+    }
+
+    fn aliasesOf(self, appId String) col.Vec<String> {
+        var result = col.NewVec<String>()
+        self.change(fn(&state dockMotionHintsState) void capture(appId, &result) { result = state.aliases(appId) })
+        result
+    }
+
+    /// DockMotionHints.sync.
+    fn Sync(self) void {
+        if !self.window.GetMapped() return
+        const surface = self.window.GetSurface() else { return }
+        if self.flag(fn(&state dockMotionHintsState) bool { state.hidden }) {
+            if !self.flag(fn(&state dockMotionHintsState) bool { state.cleared }) {
+                compositor.ClearIconRects(surface)
+                self.change(fn(&state dockMotionHintsState) void {
+                    state.sent.Clear()
+                    state.cleared = true
+                })
+            }
+            return
+        }
+        const transform = self.window.GetSurfaceTransform()
+        const surfaceX = transform[0]
+        const surfaceY = transform[1]
+        const windowWidth = self.window.GetWidth()
+        const windowHeight = self.window.GetHeight()
+        var seen = col.NewMap<bool>()
+        const hints = self.share()
+        self.currentItems().Each(fn(index i32, child sit.WidgetRef) void capture(hints, surface, surfaceX, surfaceY, windowWidth, windowHeight, &seen) {
+            discard index
+            const appId = sinty.WidgetData(child, "app_id") else { return }
+            if appId == "" || !child.GetMapped() return
+            const bounds = child.ComputeBounds(hints.window) else { return }
+            const x = sinty.RoundToInt(bounds.X + surfaceX)
+            const y = sinty.RoundToInt(bounds.Y + surfaceY)
+            const width = sinty.RoundToInt(bounds.Width)
+            const height = sinty.RoundToInt(bounds.Height)
+            if width <= 0 || height <= 0 || x + width <= 0 || y + height <= 0 return
+            if f64.From(x) >= f64.From(windowWidth) + surfaceX || f64.From(y) >= f64.From(windowHeight) + surfaceY return
+            const value = format.I64(i64.From(x)) + "," + format.I64(i64.From(y)) + "," + format.I64(i64.From(width)) + "," + format.I64(i64.From(height))
+            var ids = col.NewVec<String>()
+            ids.Push(text.Copy(appId))
+            hints.aliasesOf(appId).Each(fn(i i32, alias String) void capture(&ids) {
+                discard i
+                if alias == "" return
+                var present = false
+                ids.Each(fn(j i32, id String) void capture(alias, &present) {
+                    discard j
+                    if id == alias { present = true }
+                })
+                if !present { ids.Push(text.Copy(alias)) }
+            })
+            ids.Each(fn(i i32, id String) void capture(hints, surface, x, y, width, height, value, &seen) {
+                discard i
+                if seen.Has(id) return
+                seen.Set(text.Copy(id), true)
+                var same = false
+                hints.change(fn(&state dockMotionHintsState) void capture(id, value, &same) {
+                    discard state.sent.Visit(id, fn(previous String) void capture(value, &same) { same = previous == value })
+                })
+                if same return
+                discard compositor.SetIconRect(surface, id, sit.Rectangle { X = x Y = y Width = width Height = height })
+                const stored = text.Copy(value)
+                hints.change(fn(&state dockMotionHintsState) void capture(id, stored) {
+                    state.sent.Set(text.Copy(id), text.Copy(stored))
+                    state.cleared = false
+                })
+            })
+        })
+        var stale = col.NewVec<String>()
+        self.change(fn(&state dockMotionHintsState) void capture(seen, &stale) {
+            state.sent.Each(fn(id String, value String) void capture(seen, &stale) {
+                discard value
+                if !seen.Has(id) { stale.Push(text.Copy(id)) }
+            })
+        })
+        stale.Each(fn(index i32, id String) void capture(hints, surface) {
+            discard index
+            discard compositor.SetIconRect(surface, id, sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 })
+            hints.change(fn(&state dockMotionHintsState) void capture(id) { discard state.sent.Remove(id) })
+        })
+    }
+}
+
+fn newDockMotionHints(window sit.Window, container Option<sit.WidgetRef>, $items Option<fn() col.Vec<sit.WidgetRef>>, $aliases fn(String) col.Vec<String>) DockMotionHints {
+    const key = format.U64(sinty.NewStateId())
+    const hints = DockMotionHints { window = window container = container key = text.Copy(key) }
+    var pending Option<dockMotionHintsState> = .Some(dockMotionHintsState {
+        items = items aliases = aliases sent = col.NewMap<String>() hidden = false cleared = true
+        layout = .None openedId = 0 closedId = 0
+    })
+    dockMotionHints.Edit(fn(&table col.Map<dockMotionHintsState>) void capture(key, &pending) {
+        const taken = replace pending with .None
+        match taken {
+            Some(state): table.Set(text.Copy(key), $state)
+            None: {}
+        }
+    })
+    hints.watch()
+    hints
+}
+
+/// new DockMotionHints(window, container, aliases).
+fn NewDockMotionHints(window sit.Window, container sit.Widget, $aliases fn(String) col.Vec<String>) DockMotionHints {
+    newDockMotionHints(window, .Some(container.AsWidget()), .None, $aliases)
+}
+
+/// new DockMotionHints.for_items(window, items, aliases).
+fn NewDockMotionHintsForItems(window sit.Window, $items fn() col.Vec<sit.WidgetRef>, $aliases fn(String) col.Vec<String>) DockMotionHints {
+    newDockMotionHints(window, .None, .Some($items), $aliases)
+}

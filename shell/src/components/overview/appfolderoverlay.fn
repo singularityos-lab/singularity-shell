@@ -1,0 +1,444 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+struct appFolderOverlayState {
+    folderId String
+    grid sit.FlowBox
+    nameEntry sit.Entry
+    rootBox sit.Box
+    card sit.Box
+    closeTimer u32
+    renameTimer u32
+    foldersSignalId i32
+    onAppLaunched Option<fn() void>
+    closed sinty.Handlers
+}
+
+@threadlocal
+var appFolderOverlays col.Map<appFolderOverlayState> = col.NewMap<appFolderOverlayState>()
+
+fn appFolderOverlayIcon(img sit.Image, app gio.AppInfo) void {
+    const icon = app.GetIcon() else {
+        img.SetFromIconName("application-x-executable")
+        return
+    }
+    match icon {
+        Themed(themed): {
+            const display = sit.DisplayGetDefault() else {
+                img.SetFromIconName("application-x-executable")
+                return
+            }
+            const theme = sit.IconThemeGetForDisplay(display)
+            var chosen Option<String> = .None
+            themed.Names().Each(fn(index i32, name String) void capture(theme, &chosen) {
+                discard index
+                if chosen.IsSome() return
+                if theme.HasIcon(name) { chosen = .Some(text.Copy(name)) }
+            })
+            const name = chosen else { "application-x-executable" }
+            img.SetFromIconName(name)
+            return
+        }
+        _: {}
+    }
+    img.SetFromGicon($icon)
+}
+
+/// Singularity.AppFolderOverlay: a fullscreen layer over the overview showing one app folder, with its editable name,
+/// its apps and drag and drop in and out of it.
+struct AppFolderOverlay {
+    Window sit.Window
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn state(self) Option<appFolderOverlayState> {
+        const key = self.key()
+        var found Option<appFolderOverlayState> = .None
+        appFolderOverlays.Edit(fn(&table col.Map<appFolderOverlayState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state appFolderOverlayState) void capture(&found) { found = .Some(state) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&appFolderOverlayState) void) void {
+        const key = self.key()
+        appFolderOverlays.Edit(fn(&table col.Map<appFolderOverlayState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state appFolderOverlayState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// AppFolderOverlay.on_app_launched.
+    fn SetOnAppLaunched(self, $callback fn() void) void {
+        var pending Option<fn() void> = .Some(callback)
+        self.change(fn(&state appFolderOverlayState) void capture(&pending) { state.onAppLaunched = replace pending with .None })
+    }
+
+    /// AppFolderOverlay.closed.
+    fn OnClosed(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state appFolderOverlayState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.closed.Add($callback)
+        })
+        id
+    }
+
+    fn appLaunched(self) void {
+        var callback Option<fn() void> = .None
+        self.change(fn(&state appFolderOverlayState) void capture(&callback) { callback = state.onAppLaunched })
+        match callback {
+            Some(run): run()
+            None: {}
+        }
+    }
+
+    fn emitClosed(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state appFolderOverlayState) void capture(&batch) { batch = .Some(state.closed.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        appFolderOverlays.Edit(fn(&table col.Map<appFolderOverlayState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state appFolderOverlayState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.closed.Restore($found)
+            })
+        })
+    }
+
+    fn folderId(self) String {
+        const current = self.state() else { return "" }
+        text.Copy(current.folderId)
+    }
+
+    fn takeTimer(self, rename bool) u32 {
+        var id u32 = 0
+        self.change(fn(&state appFolderOverlayState) void capture(rename, &id) {
+            if rename {
+                id = state.renameTimer
+                state.renameTimer = 0
+                return
+            }
+            id = state.closeTimer
+            state.closeTimer = 0
+        })
+        id
+    }
+
+    fn cancelTimer(self, rename bool) void {
+        const id = self.takeTimer(rename)
+        if id != 0 { discard sit.RemoveSource(id) }
+    }
+
+    fn commitRenameDebounced(self) void {
+        self.cancelTimer(true)
+        const overlay = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture(overlay) {
+            overlay.change(fn(&state appFolderOverlayState) void { state.renameTimer = 0 })
+            overlay.commitRename()
+            false
+        })
+        self.change(fn(&state appFolderOverlayState) void capture(id) { state.renameTimer = id })
+    }
+
+    fn commitRename(self) void {
+        const current = self.state() else { return }
+        const newName = gio.StrStrip(current.nameEntry.GetText())
+        if newName.Len() == 0 return
+        const appSystem = AppSystemDefault()
+        const folder = appSystem.GetFolder(current.folderId) else { return }
+        if folder.Name == newName return
+        appSystem.RenameFolder(current.folderId, newName)
+    }
+
+    fn disconnectFolders(self) void {
+        var sid = 0
+        self.change(fn(&state appFolderOverlayState) void capture(&sid) {
+            sid = state.foldersSignalId
+            state.foldersSignalId = 0
+        })
+        if sid != 0 { AppSystemDefault().DisconnectFoldersChanged(sid) }
+    }
+
+    /// AppFolderOverlay.populate.
+    fn Populate(self) void {
+        const current = self.state() else { return }
+        current.grid.RemoveAll()
+        const appSystem = AppSystemDefault()
+        const folder = appSystem.GetFolder(current.folderId) else {
+            self.CloseOverlay()
+            return
+        }
+        const overlay = self
+        const grid = current.grid
+        folder.AppIds.Each(fn(index i32, appId String) void capture(overlay, grid, appSystem) {
+            discard index
+            const app = appSystem.GetAppInfo(appId) else { return }
+            grid.Append(overlay.createAppButton(app, appId))
+        })
+    }
+
+    fn launch(self, app gio.AppInfo) void {
+        self.appLaunched()
+        self.ForceClose()
+        AppSystemLaunchApp(app, col.NewVec<String>(), false)
+    }
+
+    fn createAppButton(self, app gio.AppInfo, appId String) sit.Button {
+        const btn = sit.NewButton()
+        btn.AddCssClass("app-grid-item")
+        btn.AddCssClass("folder-inner-item")
+        btn.SetHasFrame(false)
+        const box = sit.NewBox(.Vertical, 8)
+        box.SetHalign(.Center)
+        box.SetValign(.Center)
+        const img = sit.NewImage()
+        img.SetPixelSize(72)
+        appFolderOverlayIcon(img, app)
+        box.Append(img)
+        const label = sit.NewLabel(app.GetName())
+        label.SetMaxWidthChars(10)
+        label.SetEllipsize(.End)
+        label.SetXalign(0.5)
+        box.Append(label)
+        btn.SetChild(.Some(box.AsWidget()))
+        const overlay = self
+        const clicked = gio.CloneAppInfo(app)
+        discard btn.OnClicked(fn() void capture(overlay, clicked) { overlay.launch(gio.CloneAppInfo(clicked)) })
+        const rc = sit.NewGestureClick()
+        rc.SetButton(3)
+        const menuApp = gio.CloneAppInfo(app)
+        const menuAppId = text.Copy(appId)
+        discard rc.OnPressed(fn(n i32, x f64, y f64) void capture(rc, btn, overlay, menuApp, menuAppId) {
+            discard n
+            discard rc.SetState(.Claimed)
+            const menu = sinty.NewContextMenu(btn)
+            menu.PointAt(math.Int(x), math.Int(y))
+            const capturedAppId = text.Copy(menuAppId)
+            const capturedFolderId = overlay.folderId()
+            menu.AddItem("Remove from Folder", "folder-symbolic", fn() void capture(capturedFolderId, capturedAppId) {
+                AppSystemDefault().RemoveAppFromFolder(capturedFolderId, capturedAppId, -1)
+            })
+            const opened = gio.CloneAppInfo(menuApp)
+            menu.AddItem("Open", "system-run-symbolic", fn() void capture(overlay, opened) { overlay.launch(gio.CloneAppInfo(opened)) })
+            menu.Popup()
+        })
+        btn.AddController(rc)
+        const drag = sit.NewDragSource()
+        drag.SetActions(sit.DragActionMove())
+        const capturedId = text.Copy(appId)
+        const capturedFolderId = self.folderId()
+        discard drag.OnPrepare(fn(px f64, py f64) Option<sit.ContentProvider> capture(capturedId) {
+            discard px
+            discard py
+            .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(capturedId)))
+        })
+        const dragApp = gio.CloneAppInfo(app)
+        discard drag.OnDragBegin(fn(d sit.Drag) void capture(drag, dragApp) {
+            discard d
+            const gicon = dragApp.GetIcon() else { return }
+            match gicon {
+                Themed(themed): {
+                    const display = sit.DisplayGetDefault() else { return }
+                    const theme = sit.IconThemeGetForDisplay(display)
+                    var placed = false
+                    themed.Names().Each(fn(index i32, name String) void capture(theme, drag, &placed) {
+                        discard index
+                        if placed return
+                        const p = theme.LookupIcon(name, [], 48, 1, .None, 0)
+                        drag.SetIcon(.Some(p), 24, 24)
+                        placed = true
+                    })
+                }
+                _: {}
+            }
+        })
+        discard drag.OnDragEnd(fn(d sit.Drag, deleteData bool) void capture(capturedFolderId, capturedId) {
+            discard d
+            if deleteData { AppSystemDefault().RemoveAppFromFolder(capturedFolderId, capturedId, -1) }
+        })
+        btn.AddController(drag)
+        btn
+    }
+
+    /// AppFolderOverlay.open_overlay.
+    fn OpenOverlay(self) void {
+        self.cancelTimer(false)
+        self.Populate()
+        const current = self.state() else { return }
+        const window = self.Window
+        window.SetOpacity(0.0)
+        window.SetVisible(true)
+        window.Present()
+        window.UnsetFocus()
+        const entry = current.nameEntry
+        entry.SetFocusable(false)
+        entry.SelectRegion(0, 0)
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(entry) {
+            entry.SetFocusable(true)
+            entry.SelectRegion(0, 0)
+            false
+        })
+        const anim = sinty.NewTimedAnimation(0.0, 1.0, 180, .EaseOutCubic)
+        anim.Drive(window)
+        anim.OnValue(fn(value f64) void capture(window) { window.SetOpacity(value) })
+        anim.Play()
+    }
+
+    /// AppFolderOverlay.force_close: tears down at once, without the fade, for app launches.
+    fn ForceClose(self) void {
+        self.cancelTimer(true)
+        self.cancelTimer(false)
+        self.commitRename()
+        self.disconnectFolders()
+        CloseLayerWindow(self.Window)
+        self.emitClosed()
+        self.Window.Destroy()
+    }
+
+    /// AppFolderOverlay.close_overlay.
+    fn CloseOverlay(self) void {
+        self.cancelTimer(true)
+        self.commitRename()
+        self.disconnectFolders()
+        const window = self.Window
+        const overlay = self
+        const anim = sinty.NewTimedAnimation(1.0, 0.0, 140, .EaseInCubic)
+        anim.Drive(window)
+        anim.OnValue(fn(value f64) void capture(window) { window.SetOpacity(value) })
+        anim.OnDone(fn() void capture(window, overlay) {
+            window.SetVisible(false)
+            overlay.emitClosed()
+            window.Destroy()
+        })
+        anim.Play()
+    }
+
+    fn dispose(self) void {
+        self.cancelTimer(true)
+        self.cancelTimer(false)
+        const key = self.key()
+        appFolderOverlays.Edit(fn(&table col.Map<appFolderOverlayState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new AppFolderOverlay(app, folder_id).
+fn NewAppFolderOverlay(app sit.Application, folderId String) AppFolderOverlay {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    const overlay = AppFolderOverlay { Window = window }
+    sit.LayerInitForWindow(window)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    window.SetDecorated(false)
+    window.AddCssClass("folder-overlay-window")
+    window.AddCssClass("folder-overlay-dimmer")
+    window.AddCssClass("singularity")
+    const rootBox = sit.NewBox(.Vertical, 0)
+    rootBox.SetHalign(.Center)
+    rootBox.SetValign(.Center)
+    window.SetChild(.Some(rootBox.AsWidget()))
+    const card = sit.NewBox(.Vertical, 16)
+    card.AddCssClass("folder-overlay-card")
+    rootBox.Append(card)
+    const bgClick = sit.NewGestureClick()
+    discard bgClick.OnPressed(fn(n i32, x f64, y f64) void capture(window, card, overlay) {
+        discard n
+        var walk = window.Pick(x, y, sit.PickFlagsDefault())
+        const cardKey = sinty.WidgetKey(card)
+        while true {
+            const w = walk else { break }
+            if text.Equal(sinty.WidgetKey(w), cardKey) return
+            walk = w.GetParent()
+        }
+        overlay.CloseOverlay()
+    })
+    window.AddController(bgClick)
+    const bgFolderId = text.Copy(folderId)
+    const bgDrop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+    discard bgDrop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(overlay, bgFolderId) {
+        discard x
+        discard y
+        const aid = value.GetString()
+        if text.StartsWith(aid, "folder:") return false
+        AppSystemDefault().RemoveAppFromFolder(bgFolderId, aid, -1)
+        overlay.Populate()
+        true
+    })
+    window.AddController(bgDrop)
+    sinty.TrackBackgroundEffect(window, fn() col.Vec<sit.WidgetRef> capture(card) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(card.AsWidget())
+        shapes
+    })
+    const appSystem = AppSystemDefault()
+    const nameEntry = sit.NewEntry()
+    const initial = match appSystem.GetFolder(folderId) {
+        Some(folder): text.Copy(folder.Name)
+        None: "Folder"
+    }
+    nameEntry.SetText(initial)
+    nameEntry.SetHasFrame(false)
+    nameEntry.EditableSetAlignment(0.5)
+    nameEntry.AddCssClass("folder-name-entry")
+    discard nameEntry.OnActivate(fn() void capture(overlay) { overlay.commitRename() })
+    discard nameEntry.OnChanged(fn() void capture(overlay) { overlay.commitRenameDebounced() })
+    card.Append(nameEntry)
+    const grid = sit.NewFlowBox()
+    grid.SetMaxChildrenPerLine(4)
+    grid.SetColumnSpacing(20)
+    grid.SetRowSpacing(20)
+    grid.SetSelectionMode(.None)
+    grid.SetHalign(.Center)
+    grid.AddCssClass("folder-inner-grid")
+    card.Append(grid)
+    const key = overlay.key()
+    appFolderOverlays.Edit(fn(&table col.Map<appFolderOverlayState>) void capture(key, folderId, grid, nameEntry, rootBox, card) {
+        table.Set(text.Copy(key), appFolderOverlayState {
+            folderId = text.Copy(folderId) grid = grid nameEntry = nameEntry rootBox = rootBox card = card
+            closeTimer = 0 renameTimer = 0 foldersSignalId = 0 onAppLaunched = .None closed = sinty.NewHandlers()
+        })
+    })
+    overlay.Populate()
+    const dropFolderId = text.Copy(folderId)
+    const drop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+    discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(overlay, dropFolderId) {
+        discard x
+        discard y
+        const appId = value.GetString()
+        if text.StartsWith(appId, "folder:") return false
+        AppSystemDefault().AddAppToFolder(dropFolderId, appId)
+        overlay.Populate()
+        true
+    })
+    grid.AddController(drop)
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(.Capture)
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(overlay) {
+        discard code
+        discard state
+        if keyval == 65307 {
+            overlay.CloseOverlay()
+            return true
+        }
+        false
+    })
+    window.AddController(keys)
+    const sid = appSystem.OnFoldersChanged(fn() void capture(overlay) { overlay.Populate() })
+    overlay.change(fn(&state appFolderOverlayState) void capture(sid) { state.foldersSignalId = sid })
+    discard window.OnDestroy(fn() void capture(overlay) { overlay.dispose() })
+    overlay
+}

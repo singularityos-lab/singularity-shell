@@ -1,0 +1,1395 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.system as system
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.bytes
+import std.collections as stdcol
+import std.format
+import std.text
+import texts
+
+fn imeKeySpace() u32 { 32 }
+fn imeKeyBackspace() u32 { 65288 }
+fn imeKeyEscape() u32 { 65307 }
+fn imeKeyReturn() u32 { 65293 }
+fn imeKeyKpEnter() u32 { 65421 }
+fn imeKeyLeft() u32 { 65361 }
+fn imeKeyRight() u32 { 65363 }
+fn imeKeyTab() u32 { 65289 }
+fn imeKeycodeBackspace() u32 { 14 }
+fn imeModBlocking() u32 { 2 | 4 | 8 }
+fn imeModControl() u32 { 2 }
+fn imeHintPrivate() u32 { 64 | 128 }
+
+/// What InputMethodService::suggestions_changed carries.
+struct InputSuggestions {
+    Word String
+    Suggestions texts.List
+}
+
+struct imePendingKey {
+    key u32
+    keysym u32
+    pressed bool
+    state u32
+}
+
+struct imeServiceState {
+    constructed bool
+    standalone bool
+    staleGtkModule bool
+    active bool
+    captureEscape bool
+    dictating bool
+    hasSurrounding bool
+    typedWord String
+    popup Option<ImePopup>
+    settings Option<gio.Settings>
+    interfaceSettings Option<gio.Settings>
+    words Option<system.WordList>
+    wordsLanguage String
+    wordsLoaded bool
+    surrounding String
+    cursor u32
+    purpose u32
+    hint u32
+    rejected texts.List
+    correctedFrom Option<String>
+    correctedTo Option<String>
+    holdKey u32
+    holdText String
+    holdTimeout u32
+    suggestTimeout u32
+    currentWord String
+    popupItems texts.List
+    popupAccents bool
+    popupSelected i32
+    engineCandidates Option<InputCandidates>
+    enginePreedit String
+    keyQueue col.Vec<imePendingKey>
+    draining bool
+    chipCode Option<HeldCode>
+    dismissedCode u32
+    boundEngine Option<InputEngine>
+    boundIds [6]i32
+    session Option<wayland.Session>
+    suggestionsChanged sinty.HandlersOf<InputSuggestions>
+    escapePressed sinty.Handlers
+    dictationClicked sinty.Handlers
+    notify sinty.HandlersOf<String>
+}
+
+@threadlocal
+var imeService imeServiceState = imeServiceState {
+    constructed = false standalone = false staleGtkModule = false active = false captureEscape = false dictating = false
+    hasSurrounding = false typedWord = "" popup = .None settings = .None interfaceSettings = .None words = .None
+    wordsLanguage = "" wordsLoaded = false surrounding = "" cursor = 0 purpose = 0 hint = 0 rejected = texts.NewList()
+    correctedFrom = .None correctedTo = .None holdKey = 0 holdText = "" holdTimeout = 0 suggestTimeout = 0
+    currentWord = "" popupItems = texts.NewList() popupAccents = false popupSelected = -1 engineCandidates = .None
+    enginePreedit = "" keyQueue = col.NewVec<imePendingKey>() draining = false chipCode = .None dismissedCode = 0
+    boundEngine = .None boundIds = [-1, -1, -1, -1, -1, -1] session = .None
+    suggestionsChanged = sinty.NewHandlersOf<InputSuggestions>() escapePressed = sinty.NewHandlers()
+    dictationClicked = sinty.NewHandlers() notify = sinty.NewHandlersOf<String>()
+}
+
+fn imeRead<R>(read fn(&imeServiceState) R) R { imeService.Edit(fn(&s imeServiceState) R capture(read) { read(&s) }) }
+
+fn imeChange(apply fn(&imeServiceState) void) void { imeService.Edit(fn(&s imeServiceState) void capture(apply) { apply(&s) }) }
+
+fn imeCharCount(value String) i32 { dictationChars(value).Len() }
+
+fn imeByteOffset(value String, chars i32) u64 {
+    const offset = gio.Utf8OffsetToPointer(value, i64.From(chars))
+    const found = u64.From(offset) else { 0 }
+    if found > text.ByteLen(value) return text.ByteLen(value)
+    found
+}
+
+/// Singularity.InputMethodService: the shell's zwp_input_method_v2 client.
+struct InputMethodService {}
+
+/// InputMethodService.get_default.
+fn InputMethodServiceDefault() InputMethodService {
+    const constructed = imeService.Edit(fn(&s imeServiceState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { imeConstruct() }
+    InputMethodService {}
+}
+
+/// InputMethodService.standalone.
+fn InputMethodServiceSetStandalone(value bool) void { imeChange(fn(&s imeServiceState) void capture(value) { s.standalone = value }) }
+
+fn imeConstruct() void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const popup = NewImePopup()
+    imeChange(fn(&s imeServiceState) void capture(settings, popup) {
+        s.settings = .Some(settings)
+        s.popup = .Some(popup)
+    })
+    discard settings.OnChanged("spell-check-all-apps", fn(key String) void {
+        discard key
+        const ime = InputMethodServiceDefault()
+        ime.updateGrab()
+        ime.scheduleSuggestions()
+    })
+    const environmentKeys = ["spell-check-all-apps", "input-method-engines", "dictation-enabled"]
+    for key in environmentKeys {
+        discard settings.OnChanged(key, fn(changed String) void {
+            discard changed
+            InputMethodServiceDefault().syncEnvironment()
+        })
+    }
+    discard OneTimeCodeServiceDefault().OnChanged(fn() void { InputMethodServiceDefault().scheduleSuggestions() })
+    discard sinty.FormFactorDefault().OnChanged(fn(kind sinty.FormFactorKind) void {
+        discard kind
+        InputMethodServiceDefault().syncEnvironment()
+    })
+    const sources = InputSourcesDefault()
+    discard sources.OnEngineReady(fn(engine Option<InputEngine>) void { InputMethodServiceDefault().bindEngine(engine) })
+    discard sources.OnChanged(fn() void {
+        const ime = InputMethodServiceDefault()
+        if InputSourcesDefault().Current() == "" { ime.clearEngineUi() }
+        ime.updateGrab()
+    })
+    for key in ["spell-autocorrect", "press-hold-accents"] {
+        discard settings.OnChanged(key, fn(changed String) void {
+            discard changed
+            InputMethodServiceDefault().updateGrab()
+        })
+    }
+    for key in ["spell-suggestions", "screen-keyboard-enabled"] {
+        discard settings.OnChanged(key, fn(changed String) void {
+            discard changed
+            InputMethodServiceDefault().scheduleSuggestions()
+        })
+    }
+    for key in ["spell-autocorrect", "spell-suggestions", "press-hold-accents"] {
+        discard settings.OnChanged(key, fn(changed String) void {
+            discard changed
+            InputMethodServiceDefault().syncEnvironment()
+        })
+    }
+}
+
+/// InputMethodService.prepare_environment: drops an inherited GTK_IM_MODULE=wayland.
+fn InputMethodServicePrepareEnvironment() void {
+    if gio.Getenv("GTK_IM_MODULE") == "wayland" {
+        gio.Unsetenv("GTK_IM_MODULE")
+        imeChange(fn(&s imeServiceState) void { s.staleGtkModule = true })
+    }
+}
+
+/// InputMethodService.keep_local_input: the shell's own text fields use the simple input context.
+fn InputMethodServiceKeepLocalInput() void {
+    const settings = sit.SettingsGetDefault() else { return }
+    settings.SetString("sit-im-module", "gtk-im-context-simple")
+}
+
+/// InputMethodService.code_label.
+fn InputMethodServiceCodeLabel(code HeldCode) String {
+    if code.Domain != "" {
+        return gio.StrdupPrintf(gio.Gettext("Code %s from %s, for %s"), [gio.PrintfS(code.Code), gio.PrintfS(code.Service), gio.PrintfS(code.Domain)])
+    }
+    if code.Service != "" return gio.StrdupPrintf(gio.Gettext("Code %s from %s"), [gio.PrintfS(code.Code), gio.PrintfS(code.Service)])
+    gio.StrdupPrintf(gio.Gettext("Code %s"), [gio.PrintfS(code.Code)])
+}
+
+methods InputMethodService {
+    fn settings(self) gio.Settings {
+        const found = imeRead<Option<gio.Settings>>(fn(&s imeServiceState) Option<gio.Settings> { s.settings })
+        match found {
+            Some(settings): settings
+            None: gio.NewSettings("dev.sinty.desktop")
+        }
+    }
+
+    /// InputMethodService.popup.
+    fn Popup(self) ImePopup {
+        const found = imeRead<Option<ImePopup>>(fn(&s imeServiceState) Option<ImePopup> { s.popup })
+        match found {
+            Some(popup): popup
+            None: {
+                const made = NewImePopup()
+                imeChange(fn(&s imeServiceState) void capture(made) { s.popup = .Some(made) })
+                made
+            }
+        }
+    }
+
+    fn Active(self) bool { imeRead<bool>(fn(&s imeServiceState) bool { s.active }) }
+    fn HasSurrounding(self) bool { imeRead<bool>(fn(&s imeServiceState) bool { s.hasSurrounding }) }
+    fn CaptureEscape(self) bool { imeRead<bool>(fn(&s imeServiceState) bool { s.captureEscape }) }
+    fn Dictating(self) bool { imeRead<bool>(fn(&s imeServiceState) bool { s.dictating }) }
+
+    /// InputMethodService.capture_escape: notify runs update_grab.
+    fn SetCaptureEscape(self, value bool) void {
+        const changed = imeRead<bool>(fn(&s imeServiceState) bool capture(value) {
+            if s.captureEscape == value return false
+            s.captureEscape = value
+            true
+        })
+        if changed { self.updateGrab() }
+    }
+
+    /// InputMethodService.dictating: hides the popup when dictation ends.
+    fn SetDictating(self, value bool) void {
+        const changed = imeRead<bool>(fn(&s imeServiceState) bool capture(value) {
+            if s.dictating == value return false
+            s.dictating = value
+            true
+        })
+        if !changed return
+        if value {
+            imeChange(fn(&s imeServiceState) void {
+                s.popupItems = texts.NewList()
+                s.popupAccents = false
+            })
+            return
+        }
+        self.Popup().Hide()
+        self.scheduleSuggestions()
+    }
+
+    fn OnSuggestionsChanged(self, $handler fn(InputSuggestions) void) i32 {
+        var pending Option<fn(InputSuggestions) void> = .Some($handler)
+        imeRead<i32>(fn(&s imeServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.suggestionsChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectSuggestionsChanged(self, id i32) void { imeChange(fn(&s imeServiceState) void capture(id) { s.suggestionsChanged.Remove(id) }) }
+
+    fn OnEscapePressed(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        imeRead<i32>(fn(&s imeServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.escapePressed.Add($callback)
+        })
+    }
+
+    fn OnDictationClicked(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        imeRead<i32>(fn(&s imeServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.dictationClicked.Add($callback)
+        })
+    }
+
+    /// GObject notify for active and has-surrounding.
+    fn OnNotify(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        imeRead<i32>(fn(&s imeServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.notify.Add($callback)
+        })
+    }
+
+    fn DisconnectNotify(self, id i32) void { imeChange(fn(&s imeServiceState) void capture(id) { s.notify.Remove(id) }) }
+
+    fn emitNotify(self, name String) void {
+        const batch = imeRead<sinty.HandlerBatchOf<String>>(fn(&s imeServiceState) sinty.HandlerBatchOf<String> { s.notify.Take() })
+        batch.Call(name)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($batch)
+        imeChange(fn(&s imeServiceState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.notify.Restore($kept)
+        })
+    }
+
+    fn emitSuggestions(self, word String, suggestions texts.List) void {
+        const batch = imeRead<sinty.HandlerBatchOf<InputSuggestions>>(fn(&s imeServiceState) sinty.HandlerBatchOf<InputSuggestions> { s.suggestionsChanged.Take() })
+        batch.Call(InputSuggestions { Word = text.Copy(word) Suggestions = inputCopyList(suggestions) })
+        var back Option<sinty.HandlerBatchOf<InputSuggestions>> = .Some($batch)
+        imeChange(fn(&s imeServiceState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.suggestionsChanged.Restore($kept)
+        })
+    }
+
+    fn emitEscape(self) void {
+        const batch = imeRead<sinty.HandlerBatch>(fn(&s imeServiceState) sinty.HandlerBatch { s.escapePressed.Take() })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some($batch)
+        imeChange(fn(&s imeServiceState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.escapePressed.Restore($kept)
+        })
+    }
+
+    fn emitDictationClicked(self) void {
+        const batch = imeRead<sinty.HandlerBatch>(fn(&s imeServiceState) sinty.HandlerBatch { s.dictationClicked.Take() })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some($batch)
+        imeChange(fn(&s imeServiceState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.dictationClicked.Restore($kept)
+        })
+    }
+
+    fn syncEnvironment(self) void {
+        const settings = self.settings()
+        const wanted = settings.GetBoolean("spell-autocorrect") || settings.GetBoolean("spell-suggestions") ||
+            settings.GetBoolean("press-hold-accents") || settings.GetBoolean("spell-check-all-apps") ||
+            settings.GetStrv("input-method-engines").Len() > 0 || settings.GetBoolean("dictation-enabled") ||
+            sinty.FormFactorKindIsTouchFirst(sinty.FormFactorCurrent())
+        self.syncGtkModule(wanted)
+        self.syncQtModule(wanted)
+    }
+
+    fn syncGtkModule(self, wanted bool) void {
+        const schema = gio.SettingsSchemaLookup("org.gnome.desktop.interface") else { return }
+        if !schema.HasKey("gtk-im-module") return
+        var iface = imeRead<Option<gio.Settings>>(fn(&s imeServiceState) Option<gio.Settings> { s.interfaceSettings })
+        if iface.IsNone() {
+            const made = gio.NewSettings("org.gnome.desktop.interface")
+            imeChange(fn(&s imeServiceState) void capture(made) { s.interfaceSettings = .Some(made) })
+            iface = .Some(made)
+        }
+        const settings = iface else { return }
+        const module = settings.GetString("gtk-im-module")
+        if wanted && module == "" {
+            discard settings.SetString("gtk-im-module", "wayland")
+            return
+        }
+        if !wanted && module == "wayland" { discard settings.SetString("gtk-im-module", "") }
+    }
+
+    fn syncQtModule(self, wanted bool) void {
+        const envPath = gio.BuildFilename3(gio.XdgUserConfigDir(), "labwc", "environment")
+        var existing = ""
+        if gio.FileTest(envPath, gio.FileTestExists()) {
+            match gio.FileGetContents(envPath) {
+                Ok(data): {
+                    const read = data.Text() else { "" }
+                    existing = read
+                }
+                Err(error): {
+                    sit.Warning("", "Input method: cannot read " + envPath + ": " + error.Message)
+                    return
+                }
+            }
+        }
+        var foreign = false
+        var body = ""
+        gio.StrSplit(existing, "\n").Each(fn(index i32, line String) void capture(&foreign, &body) {
+            discard index
+            const item = gio.StrStrip(line)
+            if item == "" || item == "GTK_IM_MODULE=wayland" || item == "QT_IM_MODULE=wayland" return
+            if text.StartsWith(item, "QT_IM_MODULE=") { foreign = true }
+            body = body + line + "\n"
+        })
+        if wanted && !foreign { body = body + "QT_IM_MODULE=wayland\n" }
+        if body != existing {
+            discard gio.MkdirWithParents(gio.PathDirname(envPath), 448)
+            match gio.FileSetContents(envPath, bytesOfText(body)) {
+                Ok: {}
+                Err(error): sit.Warning("", "Input method: cannot write " + envPath + ": " + error.Message)
+            }
+        }
+        if foreign return
+        if wanted {
+            discard gio.Setenv("QT_IM_MODULE", "wayland", true)
+        } else {
+            if gio.Getenv("QT_IM_MODULE") == "wayland" { gio.Unsetenv("QT_IM_MODULE") }
+        }
+        var argv = col.NewVec<String>()
+        argv.Push("dbus-update-activation-environment")
+        argv.Push("QT_IM_MODULE=" + (if wanted { "wayland" } else { "" }))
+        if imeRead<bool>(fn(&s imeServiceState) bool { s.staleGtkModule }) { argv.Push("GTK_IM_MODULE=") }
+        match sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) {
+            Ok(process): { discard process }
+            Err(error): sit.Warning("", "Input method: cannot update the activation environment: " + error)
+        }
+    }
+
+    /// InputMethodService.start.
+    fn Start(self) void {
+        self.syncEnvironment()
+        self.syncTypingLayout()
+        const settings = self.settings()
+        discard settings.OnChanged("xkb-layout", fn(key String) void {
+            discard key
+            InputMethodServiceDefault().syncTypingLayout()
+        })
+        discard settings.OnChanged("xkb-variant", fn(key String) void {
+            discard key
+            InputMethodServiceDefault().syncTypingLayout()
+        })
+        const session = wayland.NewSession()
+        imeChange(fn(&s imeServiceState) void capture(session) { s.session = .Some(session) })
+        discard wayland.StartInputMethod(session, fn(key wayland.InputKey) bool {
+            InputMethodServiceDefault().onKey(key.Code, key.Symbol, key.Text, key.Pressed, key.Modifiers)
+        }, fn(context wayland.InputContext) void {
+            InputMethodServiceDefault().onState(context.Active, context.Surrounding, context.Cursor, context.Purpose, context.Hints)
+        }, fn(x f64, y f64) void {
+            InputMethodServiceDefault().onPointer(x, y)
+        })
+    }
+
+    fn syncTypingLayout(self) void {
+        const layout = services.LocaleManagerEffectiveKeyboardLayout(self.settings())
+        wayland.SetTypingLayout(layout.Before, layout.After)
+    }
+
+    fn state(self) [3]u32 {
+        imeRead<[3]u32>(fn(&s imeServiceState) [3]u32 { [s.purpose, s.hint, s.cursor] })
+    }
+
+    fn spellContext(self) bool {
+        const fields = self.state()
+        const purpose = fields[0]
+        const hint = fields[1]
+        const checker = sinty.DefaultSpellChecker()
+        self.Active() && (purpose == 0 || purpose == 1) && (hint & imeHintPrivate()) == 0 &&
+            self.settings().GetBoolean("spell-check-all-apps") && !self.EngineContext() && !self.OwnClient() &&
+            checker.Enabled() && (checker.Available() || self.HasWordList())
+    }
+
+    fn typingLanguage(self) String {
+        const tags = self.settings().GetStrv("spell-check-languages")
+        var i = 0
+        while i < tags.Len() {
+            const tag = tags.At(i)
+            if gio.StrStrip(tag) != "" return tag
+            i += 1
+        }
+        const names = gio.LanguageNames()
+        var j = 0
+        while j < names.Len() {
+            const name = names.At(j) else { break }
+            if name != "C" && name != "POSIX" return name
+            j += 1
+        }
+        ""
+    }
+
+    fn loadWordList(self) void {
+        const language = self.typingLanguage()
+        const stale = imeRead<bool>(fn(&s imeServiceState) bool capture(language) { !s.wordsLoaded || s.wordsLanguage != language })
+        if !stale return
+        const opened = system.OpenWordList(language)
+        var pending Option<system.WordList> = opened
+        imeChange(fn(&s imeServiceState) void capture(language, &pending) {
+            s.wordsLanguage = text.Copy(language)
+            s.wordsLoaded = true
+            s.words = replace pending with .None
+        })
+    }
+
+    /// InputMethodService.word_list: whether a word list exists for the typing language.
+    fn HasWordList(self) bool {
+        self.loadWordList()
+        imeRead<bool>(fn(&s imeServiceState) bool { s.words.IsSome() })
+    }
+
+    fn wordContains(self, word String) bool {
+        self.loadWordList()
+        imeRead<bool>(fn(&s imeServiceState) bool capture(word) {
+            match s.words {
+                Some(list): list.Contains(word)
+                None: false
+            }
+        })
+    }
+
+    fn wordCorrect(self, word String, max i32) texts.List {
+        self.loadWordList()
+        imeRead<texts.List>(fn(&s imeServiceState) texts.List capture(word, max) {
+            match s.words {
+                Some(list): list.Correct(word, max)
+                None: texts.NewList()
+            }
+        })
+    }
+
+    fn wordComplete(self, word String, max i32) texts.List {
+        self.loadWordList()
+        imeRead<texts.List>(fn(&s imeServiceState) texts.List capture(word, max) {
+            match s.words {
+                Some(list): list.Complete(word, max)
+                None: texts.NewList()
+            }
+        })
+    }
+
+    /// InputMethodService.own_client: Sinty's own apps and spell-skip-apps handle their own spelling.
+    fn OwnClient(self) bool {
+        if imeRead<bool>(fn(&s imeServiceState) bool { s.standalone }) return false
+        const app = AppSystemDefault().GetFocusedAppId() else { return false }
+        if app == "" return false
+        if text.StartsWith(app, "dev.sinty.") return true
+        self.settings().GetStrv("spell-skip-apps").Contains(app)
+    }
+
+    /// InputMethodService.engine_context.
+    fn EngineContext(self) bool {
+        const sources = InputSourcesDefault()
+        if !self.Active() || sources.Current() == "" || sources.Engine().IsNone() return false
+        const fields = self.state()
+        const purpose = fields[0]
+        if (fields[1] & imeHintPrivate()) != 0 return false
+        purpose <= 1 || purpose == 5 || purpose == 6 || purpose == 7 || purpose == 13
+    }
+
+    fn beforeCursor(self) String {
+        imeRead<String>(fn(&s imeServiceState) String { texts.Slice(s.surrounding, 0, u64.From(s.cursor)) })
+    }
+
+    /// InputMethodService.text_before_cursor.
+    fn TextBeforeCursor(self) String {
+        if !self.Active() return ""
+        self.beforeCursor()
+    }
+
+    /// InputMethodService.set_preedit.
+    fn SetPreedit(self, value String) void {
+        if !self.Active() return
+        const length = i32.From(text.ByteLen(value)) else { 0 }
+        wayland.SetPreedit(value, length, length)
+    }
+
+    fn OskAccentsAllowed(self) bool { !self.Active() || self.AccentContext() }
+
+    fn AccentContext(self) bool {
+        const fields = self.state()
+        const purpose = fields[0]
+        self.Active() && (purpose <= 1 || purpose == 5 || purpose == 6 || purpose == 7) && (fields[1] & imeHintPrivate()) == 0
+    }
+
+    fn updateGrab(self) void {
+        const settings = self.settings()
+        const popupShown = imeRead<bool>(fn(&s imeServiceState) bool { s.popupItems.Len() > 0 && !s.popupAccents })
+        const grab = (settings.GetBoolean("spell-autocorrect") && self.spellContext()) ||
+            (!self.HasSurrounding() && self.spellContext()) ||
+            (settings.GetBoolean("press-hold-accents") && self.AccentContext() && !self.EngineContext()) ||
+            self.EngineContext() || self.switchingContext() || (self.CaptureEscape() && self.Active()) || popupShown
+        wayland.GrabInputMethod(grab)
+    }
+
+    fn bindEngine(self, engine Option<InputEngine>) void {
+        const same = imeRead<bool>(fn(&s imeServiceState) bool capture(engine) {
+            match s.boundEngine {
+                Some(bound): {
+                    match engine {
+                        Some(found): bound.SameAs(found)
+                        None: false
+                    }
+                }
+                None: engine.IsNone()
+            }
+        })
+        if same {
+            self.updateGrab()
+            return
+        }
+        const previous = imeRead<Option<InputEngine>>(fn(&s imeServiceState) Option<InputEngine> {
+            match s.boundEngine {
+                Some(found): .Some(found.Copy())
+                None: .None
+            }
+        })
+        const ids = imeRead<[6]i32>(fn(&s imeServiceState) [6]i32 { s.boundIds })
+        match previous {
+            Some(found): found.Disconnect(ids)
+            None: {}
+        }
+        imeChange(fn(&s imeServiceState) void capture(engine) {
+            s.boundEngine = match engine {
+                Some(found): .Some(found.Copy())
+                None: .None
+            }
+            s.boundIds = [-1, -1, -1, -1, -1, -1]
+        })
+        self.clearEngineUi()
+        match engine {
+            Some(found): {
+                const commit = found.OnCommit(fn(value String) void { InputMethodServiceDefault().onEngineCommit(value) })
+                const preedit = found.OnPreedit(fn(value InputPreedit) void { InputMethodServiceDefault().onEnginePreedit(value.Text, value.Cursor) })
+                const candidates = found.OnCandidates(fn(list Option<InputCandidates>) void { InputMethodServiceDefault().onEngineCandidates(list) })
+                const forward = found.OnForwardKey(fn(key InputForward) void { InputMethodServiceDefault().onEngineForward(key.Keysym, key.Keycode, key.State) })
+                const deletion = found.OnDeleteSurrounding(fn(range InputDeletion) void { InputMethodServiceDefault().onEngineDelete(range.Offset, range.Count) })
+                imeChange(fn(&s imeServiceState) void capture(commit, preedit, candidates, forward, deletion) {
+                    s.boundIds = [commit, preedit, candidates, forward, deletion, -1]
+                })
+                if self.Active() {
+                    found.FocusIn()
+                    const before = self.beforeCursor()
+                    const surrounding = imeRead<String>(fn(&s imeServiceState) String { text.Copy(s.surrounding) })
+                    const count = u32.From(imeCharCount(before)) else { 0 }
+                    found.SetSurrounding(surrounding, count)
+                }
+            }
+            None: {}
+        }
+        self.updateGrab()
+    }
+
+    fn onEngineCommit(self, value String) void {
+        imeChange(fn(&s imeServiceState) void { s.enginePreedit = "" })
+        if self.Active() && value != "" { wayland.ReplaceInputText(0, 0, value) }
+    }
+
+    fn onEnginePreedit(self, value String, charCursor i32) void {
+        imeChange(fn(&s imeServiceState) void capture(value) { s.enginePreedit = text.Copy(value) })
+        if !self.Active() return
+        const count = imeCharCount(value)
+        var clamped = charCursor
+        if clamped > count { clamped = count }
+        if clamped < 0 { clamped = 0 }
+        const byteCursor = i32.From(imeByteOffset(value, clamped)) else { 0 }
+        wayland.SetPreedit(value, byteCursor, byteCursor)
+        const candidates = imeRead<Option<InputCandidates>>(fn(&s imeServiceState) Option<InputCandidates> {
+            match s.engineCandidates {
+                Some(found): .Some(found.Clone())
+                None: .None
+            }
+        })
+        match candidates {
+            Some(list): self.Popup().ShowCandidates(list, value)
+            None: {}
+        }
+    }
+
+    fn onEngineCandidates(self, list Option<InputCandidates>) void {
+        imeChange(fn(&s imeServiceState) void capture(list) {
+            s.engineCandidates = match list {
+                Some(found): .Some(found.Clone())
+                None: .None
+            }
+        })
+        if self.Dictating() return
+        const shown = list else {
+            self.Popup().Hide()
+            return
+        }
+        if !self.Active() {
+            self.Popup().Hide()
+            return
+        }
+        const preedit = imeRead<String>(fn(&s imeServiceState) String {
+            s.popupItems = texts.NewList()
+            s.popupAccents = false
+            text.Copy(s.enginePreedit)
+        })
+        self.Popup().ShowCandidates(shown, preedit)
+    }
+
+    fn onEngineForward(self, keysym u32, keycode u32, state u32) void {
+        discard state
+        if keycode != 0 {
+            wayland.TapInputKey(keycode)
+            return
+        }
+        const c = wayland.InputSymbolUnicode(keysym)
+        if c != 0 { wayland.TypeText(gio.UnicharToUtf8(c)) }
+    }
+
+    fn onEngineDelete(self, offset i32, count u32) void {
+        if !self.Active() return
+        const before = self.beforeCursor()
+        const after = imeRead<String>(fn(&s imeServiceState) String { texts.Slice(s.surrounding, u64.From(s.cursor), text.ByteLen(s.surrounding)) })
+        const beforeChars = imeCharCount(before)
+        var start = beforeChars + offset
+        if start < 0 { start = 0 }
+        const extent = i32.From(count) else { 0 }
+        const endChars = beforeChars + offset + extent
+        const kept = if start < beforeChars { start } else { beforeChars }
+        const deleteBefore = u32.From(text.ByteLen(before) - imeByteOffset(before, kept)) else { 0 }
+        var deleteAfter u32 = 0
+        if endChars > beforeChars {
+            var extra = endChars - beforeChars
+            const afterChars = imeCharCount(after)
+            if extra > afterChars { extra = afterChars }
+            const byteCount = u32.From(imeByteOffset(after, extra)) else { 0 }
+            deleteAfter = byteCount
+        }
+        wayland.ReplaceInputText(deleteBefore, deleteAfter, "")
+    }
+
+    fn clearEngineUi(self) void {
+        const had = imeRead<bool>(fn(&s imeServiceState) bool {
+            const was = s.engineCandidates.IsSome()
+            s.engineCandidates = .None
+            s.enginePreedit = ""
+            was
+        })
+        if had && !self.Dictating() { self.Popup().Hide() }
+    }
+
+    fn engineState(self, modifiers u32) u32 {
+        var state u32 = 0
+        if (modifiers & 1) != 0 { state = state | InputStateShift() }
+        if (modifiers & 2) != 0 { state = state | InputStateControl() }
+        if (modifiers & 4) != 0 { state = state | InputStateAlt() }
+        if (modifiers & 8) != 0 { state = state | InputStateSuper() }
+        state
+    }
+
+    fn drainKeys(self) void {
+        imeChange(fn(&s imeServiceState) void { s.draining = true })
+        self.drainNext()
+    }
+
+    fn drainNext(self) void {
+        const next = imeRead<Option<imePendingKey>>(fn(&s imeServiceState) Option<imePendingKey> {
+            if s.keyQueue.Len() == 0 return .None
+            .Some(s.keyQueue.RemoveAt(0))
+        })
+        const item = next else {
+            imeChange(fn(&s imeServiceState) void { s.draining = false })
+            return
+        }
+        const engine = InputSourcesDefault().Engine()
+        match engine {
+            Some(found): {
+                if self.EngineContext() {
+                    const code = if found.Framework() == "fcitx5" { item.key + 8 } else { item.key }
+                    found.ProcessKey(item.keysym, code, item.state, !item.pressed, fn(handled bool) void capture(item) {
+                        imeFinishKey(item, handled)
+                        InputMethodServiceDefault().drainNext()
+                    })
+                    return
+                }
+            }
+            None: {}
+        }
+        imeFinishKey(item, false)
+        self.drainNext()
+    }
+
+    fn onState(self, isActive bool, value String, textCursor u32, textPurpose u32, textHint u32) void {
+        const wasActive = self.Active()
+        const hadSurrounding = self.HasSurrounding()
+        imeChange(fn(&s imeServiceState) void capture(isActive, wasActive, value, textCursor, textPurpose, textHint) {
+            if isActive && !wasActive {
+                s.hasSurrounding = false
+                s.typedWord = ""
+                s.dismissedCode = 0
+            }
+            if isActive && value != "" && !s.hasSurrounding { s.hasSurrounding = true }
+            s.active = isActive
+            s.surrounding = text.Copy(value)
+            const length = u32.From(text.ByteLen(value)) else { 0 }
+            s.cursor = if textCursor < length { textCursor } else { length }
+            s.purpose = textPurpose
+            s.hint = textHint
+        })
+        if self.HasSurrounding() != hadSurrounding { self.emitNotify("has-surrounding") }
+        if isActive != wasActive { self.emitNotify("active") }
+        self.updateGrab()
+        const bound = imeRead<Option<InputEngine>>(fn(&s imeServiceState) Option<InputEngine> {
+            match s.boundEngine {
+                Some(found): .Some(found.Copy())
+                None: .None
+            }
+        })
+        match bound {
+            Some(engine): {
+                if isActive && !wasActive { engine.FocusIn() }
+                if isActive {
+                    const count = u32.From(imeCharCount(self.beforeCursor())) else { 0 }
+                    engine.SetSurrounding(value, count)
+                }
+                if !isActive && wasActive {
+                    engine.Reset()
+                    engine.FocusOut()
+                    self.clearEngineUi()
+                }
+            }
+            None: {}
+        }
+        if !isActive {
+            self.cancelHold()
+            self.closePopup()
+            imeChange(fn(&s imeServiceState) void {
+                s.correctedFrom = .None
+                s.correctedTo = .None
+                s.currentWord = ""
+            })
+            self.emitSuggestions("", texts.NewList())
+            return
+        }
+        self.scheduleSuggestions()
+    }
+
+    fn trackTyped(self, keysym u32, value String) void {
+        if self.HasSurrounding() {
+            imeChange(fn(&s imeServiceState) void { s.typedWord = "" })
+            return
+        }
+        const chars = dictationChars(value)
+        const c = if chars.Len() == 1 { dictationCharAt(chars, 0) } else { 0 }
+        imeChange(fn(&s imeServiceState) void capture(keysym, value, c) {
+            if keysym == imeKeyBackspace() {
+                if s.typedWord != "" {
+                    const count = imeCharCount(s.typedWord)
+                    s.typedWord = texts.Slice(s.typedWord, 0, imeByteOffset(s.typedWord, count - 1))
+                }
+                return
+            }
+            if c != 0 && (gio.UnicharIsAlpha(c) || c == 39) {
+                s.typedWord = s.typedWord + value
+                return
+            }
+            if keysym != 65505 && keysym != 65506 && keysym != 65027 { s.typedWord = "" }
+        })
+        self.scheduleSuggestions()
+    }
+
+    fn wordBeforeCursor(self) String {
+        if !self.HasSurrounding() {
+            var word = imeRead<String>(fn(&s imeServiceState) String { text.Copy(s.typedWord) })
+            while text.StartsWith(word, "'") { word = texts.Slice(word, 1, text.ByteLen(word)) }
+            return word
+        }
+        const before = self.beforeCursor()
+        const chars = dictationChars(before)
+        var start = chars.Len()
+        while start > 0 {
+            const c = dictationCharAt(chars, start - 1)
+            if !gio.UnicharIsAlpha(c) && c != 39 break
+            start -= 1
+        }
+        var word = dictationJoin(chars, start, chars.Len())
+        while text.StartsWith(word, "'") { word = texts.Slice(word, 1, text.ByteLen(word)) }
+        const after = imeRead<bool>(fn(&s imeServiceState) bool {
+            const cursor = u64.From(s.cursor)
+            if cursor >= text.ByteLen(s.surrounding) return false
+            gio.UnicharIsAlpha(gio.Utf8GetChar(s.surrounding, cursor))
+        })
+        if after return ""
+        word
+    }
+
+    fn matchCase(self, word String, suggestion String) String {
+        if imeCharCount(word) > 1 && word == gio.Utf8Strup(word) return gio.Utf8Strup(suggestion)
+        const first = gio.Utf8GetChar(word, 0)
+        if gio.UnicharIsupper(first) && text.ByteLen(suggestion) > 0 {
+            const chars = dictationChars(suggestion)
+            return gio.UnicharToUtf8(gio.UnicharToupper(dictationCharAt(chars, 0))) + dictationJoin(chars, 1, chars.Len())
+        }
+        text.Copy(suggestion)
+    }
+
+    fn knownWord(self, word String) bool {
+        if self.wordContains(word) return true
+        const checker = sinty.DefaultSpellChecker()
+        if checker.Available() return checker.Check(word)
+        !self.HasWordList()
+    }
+
+    fn corrections(self, word String) texts.List {
+        if !self.spellContext() || imeCharCount(word) < 2 return texts.NewList()
+        const lowered = gio.Utf8Strdown(word)
+        if imeRead<bool>(fn(&s imeServiceState) bool capture(lowered) { s.rejected.Contains(lowered) }) || self.knownWord(word) return texts.NewList()
+        var found = self.wordCorrect(word, 3)
+        const checker = sinty.DefaultSpellChecker()
+        if checker.Available() {
+            const suggested = checker.Suggest(word, 3)
+            var i = 0
+            while i < suggested.Len() {
+                found.Append(suggested.At(i))
+                i += 1
+            }
+        }
+        var result = texts.NewList()
+        var j = 0
+        while j < found.Len() {
+            const candidate = self.matchCase(word, found.At(j))
+            if candidate != word && !result.Contains(candidate) && result.Len() < 3 { result.Append(candidate) }
+            j += 1
+        }
+        result
+    }
+
+    fn completions(self, word String) texts.List {
+        if !self.spellContext() || !self.HasWordList() || word == "" return texts.NewList()
+        var result = texts.NewList()
+        const found = self.wordComplete(word, 4)
+        var i = 0
+        while i < found.Len() {
+            const candidate = self.matchCase(word, found.At(i))
+            if gio.Utf8Strdown(candidate) != gio.Utf8Strdown(word) && !result.Contains(candidate) && result.Len() < 3 { result.Append(candidate) }
+            i += 1
+        }
+        result
+    }
+
+    fn scheduleSuggestions(self) void {
+        const previous = imeRead<u32>(fn(&s imeServiceState) u32 {
+            const found = s.suggestTimeout
+            s.suggestTimeout = 0
+            found
+        })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const id = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool {
+            imeChange(fn(&s imeServiceState) void { s.suggestTimeout = 0 })
+            InputMethodServiceDefault().refreshSuggestions()
+            false
+        })
+        imeChange(fn(&s imeServiceState) void capture(id) { s.suggestTimeout = id })
+    }
+
+    /// InputMethodService.code_for_field: the newest held code when the focused field asks for one.
+    fn CodeForField(self) Option<HeldCode> {
+        if !self.Active() return .None
+        const code = OneTimeCodeServiceDefault().Newest() else { return .None }
+        const dismissed = imeRead<u32>(fn(&s imeServiceState) u32 { s.dismissedCode })
+        if code.Id == dismissed return .None
+        const fields = self.state()
+        const purpose = fields[0]
+        if purpose == 2 || purpose == 3 || purpose == 9 return .Some(code)
+        const blank = imeRead<bool>(fn(&s imeServiceState) bool { gio.StrStrip(s.surrounding) == "" })
+        if purpose <= 1 && blank && gio.GetMonotonicTime() - code.Received < 180 * 1000000 return .Some(code)
+        .None
+    }
+
+    /// InputMethodService.insert_code.
+    fn InsertCode(self) bool {
+        var code = imeRead<Option<HeldCode>>(fn(&s imeServiceState) Option<HeldCode> {
+            match s.chipCode {
+                Some(found): .Some(found.Clone())
+                None: .None
+            }
+        })
+        if code.IsNone() { code = self.CodeForField() }
+        const held = code else { return false }
+        if !self.CommitText(held.Code) return false
+        imeChange(fn(&s imeServiceState) void { s.chipCode = .None })
+        self.closePopup()
+        OneTimeCodeServiceDefault().UseHeld(held)
+        imeChange(fn(&s imeServiceState) void { s.typedWord = "" })
+        self.emitSuggestions("", texts.NewList())
+        self.updateGrab()
+        true
+    }
+
+    fn refreshSuggestions(self) void {
+        const blocked = imeRead<bool>(fn(&s imeServiceState) bool { s.popupAccents || s.dictating || s.engineCandidates.IsSome() })
+        if blocked return
+        const word = if self.Active() { self.wordBeforeCursor() } else { "" }
+        imeChange(fn(&s imeServiceState) void capture(word) { s.currentWord = text.Copy(word) })
+        const items = self.corrections(word)
+        const bar = if items.Len() > 0 { inputCopyList(items) } else { self.completions(word) }
+        self.emitSuggestions(if bar.Len() > 0 { word } else { "" }, bar)
+        const settings = self.settings()
+        const purpose = self.state()[0]
+        match self.CodeForField() {
+            Some(code): {
+                if purpose != 0 && purpose != 1 && !self.OwnClient() && !settings.GetBoolean("screen-keyboard-enabled") && !OneTimeCodeServiceDefault().PresentedRecently() {
+                    var chip = texts.NewList()
+                    chip.Append(InputMethodServiceCodeLabel(code))
+                    self.showPopup(chip, false, 0)
+                    imeChange(fn(&s imeServiceState) void capture(code) { s.chipCode = .Some(code.Clone()) })
+                    self.updateGrab()
+                    return
+                }
+            }
+            None: {}
+        }
+        const floating = settings.GetBoolean("spell-suggestions") && !settings.GetBoolean("screen-keyboard-enabled")
+        if floating && items.Len() > 0 {
+            self.showPopup(items, false, if settings.GetBoolean("spell-autocorrect") { 0 } else { -1 })
+        } else {
+            self.closePopup()
+        }
+        self.updateGrab()
+    }
+
+    /// InputMethodService.apply_suggestion.
+    fn ApplySuggestion(self, suggestion String) void {
+        if imeRead<bool>(fn(&s imeServiceState) bool { s.chipCode.IsSome() }) {
+            discard self.InsertCode()
+            return
+        }
+        const word = self.wordBeforeCursor()
+        if !self.Active() || word == "" return
+        if self.HasSurrounding() {
+            const length = u32.From(text.ByteLen(word)) else { 0 }
+            wayland.ReplaceInputText(length, 0, suggestion)
+        } else {
+            var i = 0
+            const count = imeCharCount(word)
+            while i < count {
+                wayland.TapInputKey(imeKeycodeBackspace())
+                i += 1
+            }
+            wayland.ReplaceInputText(0, 0, suggestion)
+        }
+        imeChange(fn(&s imeServiceState) void { s.typedWord = "" })
+        self.closePopup()
+        self.emitSuggestions("", texts.NewList())
+    }
+
+    /// InputMethodService.keep_word.
+    fn KeepWord(self) void {
+        const chip = imeRead<u32>(fn(&s imeServiceState) u32 {
+            match s.chipCode {
+                Some(found): found.Id
+                None: 0
+            }
+        })
+        const hasChip = imeRead<bool>(fn(&s imeServiceState) bool { s.chipCode.IsSome() })
+        if hasChip {
+            imeChange(fn(&s imeServiceState) void capture(chip) { s.dismissedCode = chip })
+            self.closePopup()
+            self.updateGrab()
+            return
+        }
+        const word = self.wordBeforeCursor()
+        if word != "" {
+            const lowered = gio.Utf8Strdown(word)
+            imeChange(fn(&s imeServiceState) void capture(lowered) { s.rejected.Append(lowered) })
+        }
+        self.closePopup()
+        self.emitSuggestions("", texts.NewList())
+    }
+
+    /// InputMethodService.commit_text.
+    fn CommitText(self, value String) bool {
+        if !self.Active() return false
+        wayland.ReplaceInputText(0, 0, value)
+        true
+    }
+
+    /// InputMethodService.swipe_context.
+    fn SwipeContext(self) bool {
+        const fields = self.state()
+        const purpose = fields[0]
+        self.Active() && (purpose <= 1 || purpose == 5 || purpose == 6 || purpose == 7) && (fields[1] & imeHintPrivate()) == 0 &&
+            !self.EngineContext() && self.HasWordList()
+    }
+
+    /// InputMethodService.commit_swipe: commits the best word of a swipe and offers the rest.
+    fn CommitSwipe(self, keys col.Vec<system.SwipeKey>, points col.Vec<f64>, capitalize bool) bool {
+        if !self.SwipeContext() return false
+        const found = imeRead<texts.List>(fn(&s imeServiceState) texts.List capture(keys, points) {
+            if keys.Len() < 2 || points.Len() < 4 return texts.NewList()
+            var layout = stdcol.NewQueue<system.SwipeKey>()
+            keys.Each(fn(index i32, key system.SwipeKey) void capture(&layout) {
+                discard index
+                layout.Enqueue(key)
+            })
+            var path = stdcol.NewQueue<f64>()
+            points.Each(fn(index i32, point f64) void capture(&path) {
+                discard index
+                path.Enqueue(point)
+            })
+            match s.words {
+                Some(list): list.SwipePath($layout, $path, 4)
+                None: texts.NewList()
+            }
+        })
+        if found.Len() == 0 return false
+        var words = texts.NewList()
+        var i = 0
+        while i < found.Len() {
+            const candidate = found.At(i)
+            if capitalize {
+                const first = imeByteOffset(candidate, 1)
+                words.Append(gio.Utf8Strup(texts.Slice(candidate, 0, first)) + texts.Slice(candidate, first, text.ByteLen(candidate)))
+            } else {
+                words.Append(candidate)
+            }
+            i += 1
+        }
+        const before = if self.HasSurrounding() { self.beforeCursor() } else { imeRead<String>(fn(&s imeServiceState) String { text.Copy(s.typedWord) }) }
+        var spaced = before == ""
+        if !spaced {
+            const chars = dictationChars(before)
+            spaced = gio.UnicharIsspace(dictationCharAt(chars, chars.Len() - 1))
+        }
+        self.closePopup()
+        const best = words.At(0)
+        if !self.CommitText(if spaced { best } else { " " + best }) return false
+        imeChange(fn(&s imeServiceState) void capture(best) { s.typedWord = text.Copy(best) })
+        var rest = texts.NewList()
+        var j = 1
+        while j < words.Len() {
+            rest.Append(words.At(j))
+            j += 1
+        }
+        self.emitSuggestions("", rest)
+        self.updateGrab()
+        true
+    }
+
+    /// InputMethodService.replace_previous.
+    fn ReplacePrevious(self, previous String, value String) bool {
+        if !self.Active() || !text.EndsWith(self.beforeCursor(), previous) return false
+        const length = u32.From(text.ByteLen(previous)) else { 0 }
+        wayland.ReplaceInputText(length, 0, value)
+        true
+    }
+
+    fn autocorrect(self) bool {
+        const word = self.wordBeforeCursor()
+        const items = self.corrections(word)
+        if items.Len() == 0 return false
+        const length = u32.From(text.ByteLen(word)) else { 0 }
+        const best = items.At(0)
+        wayland.ReplaceInputText(length, 0, best + " ")
+        imeChange(fn(&s imeServiceState) void capture(word, best) {
+            s.correctedFrom = .Some(text.Copy(word))
+            s.correctedTo = .Some(text.Copy(best))
+        })
+        self.closePopup()
+        true
+    }
+
+    fn revert(self, from String, to String) bool {
+        const applied = to + " "
+        if !text.EndsWith(self.beforeCursor(), applied) return false
+        const length = u32.From(text.ByteLen(applied)) else { 0 }
+        wayland.ReplaceInputText(length, 0, from)
+        const lowered = gio.Utf8Strdown(from)
+        imeChange(fn(&s imeServiceState) void capture(lowered) { s.rejected.Append(lowered) })
+        true
+    }
+
+    fn takeCorrection(self) Option<[2]String> {
+        imeRead<Option<[2]String>>(fn(&s imeServiceState) Option<[2]String> {
+            const from = replace s.correctedFrom with .None
+            const to = replace s.correctedTo with .None
+            const original = from else { return .None }
+            const applied = to else { return .None }
+            .Some([original, applied])
+        })
+    }
+
+    /// InputMethodService.osk_space.
+    fn OskSpace(self) bool {
+        discard self.takeCorrection()
+        if !self.settings().GetBoolean("spell-autocorrect") return false
+        self.autocorrect()
+    }
+
+    /// InputMethodService.osk_backspace.
+    fn OskBackspace(self) bool {
+        const pair = self.takeCorrection() else { return false }
+        self.revert(pair[0], pair[1])
+    }
+
+    /// InputMethodService.osk_other_key.
+    fn OskOtherKey(self) void { discard self.takeCorrection() }
+
+    fn switchingContext(self) bool {
+        self.Active() && self.settings().GetStrv("input-method-engines").Len() > 0
+    }
+
+    fn onKey(self, key u32, keysym u32, value String, pressed bool, modifiers u32) bool {
+        if keysym == imeKeySpace() && (modifiers & imeModBlocking()) == imeModControl() && self.switchingContext() {
+            if pressed { InputSourcesDefault().Cycle() }
+            return true
+        }
+        if self.CaptureEscape() && keysym == imeKeyEscape() {
+            if pressed { self.emitEscape() }
+            return true
+        }
+        const draining = imeRead<bool>(fn(&s imeServiceState) bool { s.draining })
+        if self.EngineContext() || draining {
+            const state = self.engineState(modifiers)
+            imeChange(fn(&s imeServiceState) void capture(key, keysym, pressed, state) {
+                s.keyQueue.Push(imePendingKey { key = key keysym = keysym pressed = pressed state = state })
+            })
+            if !draining { self.drainKeys() }
+            return true
+        }
+        const holdKey = imeRead<u32>(fn(&s imeServiceState) u32 { s.holdKey })
+        if !pressed {
+            if key == holdKey { self.cancelHold() }
+            return false
+        }
+        if holdKey != 0 && key != holdKey { self.cancelHold() }
+
+        const plain = (modifiers & imeModBlocking()) == 0
+        const hasChip = imeRead<bool>(fn(&s imeServiceState) bool { s.chipCode.IsSome() })
+        if plain && hasChip && (keysym == imeKeyReturn() || keysym == imeKeyKpEnter()) {
+            discard self.InsertCode()
+            return true
+        }
+        const popupItems = imeRead<texts.List>(fn(&s imeServiceState) texts.List { inputCopyList(s.popupItems) })
+        const popupAccents = imeRead<bool>(fn(&s imeServiceState) bool { s.popupAccents })
+        const selected = imeRead<i32>(fn(&s imeServiceState) i32 { s.popupSelected })
+        if plain && keysym == imeKeyTab() && !popupAccents && popupItems.Len() > 0 {
+            self.ApplySuggestion(popupItems.At(if selected >= 0 { selected } else { 0 }))
+            return true
+        }
+        if plain {
+            self.trackTyped(keysym, value)
+        } else {
+            imeChange(fn(&s imeServiceState) void { s.typedWord = "" })
+        }
+        if popupAccents {
+            if keysym == imeKeyEscape() {
+                self.closePopup()
+                return true
+            }
+            if plain && keysym >= 49 && keysym <= 57 {
+                const index = i32.From(keysym - 49) else { 0 }
+                if index < popupItems.Len() { self.chooseAccent(index) }
+                return true
+            }
+            if keysym == imeKeyLeft() || keysym == imeKeyRight() {
+                const step = if keysym == imeKeyLeft() { -1 } else { 1 }
+                const count = popupItems.Len()
+                imeChange(fn(&s imeServiceState) void capture(step, count) { s.popupSelected = (s.popupSelected + step + count) % count })
+                self.renderPopup()
+                return true
+            }
+            if keysym == imeKeyReturn() || keysym == imeKeyKpEnter() {
+                self.chooseAccent(selected)
+                return true
+            }
+            self.closePopup()
+        }
+
+        const correction = self.takeCorrection()
+        if plain && keysym == imeKeyBackspace() {
+            match correction {
+                Some(pair): {
+                    if self.revert(pair[0], pair[1]) return true
+                }
+                None: {}
+            }
+        }
+        const settings = self.settings()
+        if plain && keysym == imeKeySpace() && settings.GetBoolean("spell-autocorrect") && self.autocorrect() return true
+        const itemsShown = imeRead<bool>(fn(&s imeServiceState) bool { s.popupItems.Len() > 0 })
+        if keysym == imeKeyEscape() && itemsShown {
+            self.KeepWord()
+            return true
+        }
+        const chars = dictationChars(value)
+        if plain && settings.GetBoolean("press-hold-accents") && self.AccentContext() && chars.Len() == 1 && AccentTableVariants(dictationCharAt(chars, 0)).Len() > 0 {
+            wayland.TapInputKey(key)
+            const id = sit.AddTimeout(sit.PriorityDefault(), 450, fn() bool {
+                const held = imeRead<String>(fn(&s imeServiceState) String {
+                    s.holdTimeout = 0
+                    text.Copy(s.holdText)
+                })
+                const variants = AccentTableVariants(gio.Utf8GetChar(held, 0))
+                var list = texts.NewList()
+                variants.Each(fn(index i32, variant String) void capture(&list) {
+                    discard index
+                    list.Append(text.Copy(variant))
+                })
+                InputMethodServiceDefault().showPopup(list, true, 0)
+                false
+            })
+            imeChange(fn(&s imeServiceState) void capture(key, value, id) {
+                s.holdKey = key
+                s.holdText = text.Copy(value)
+                s.holdTimeout = id
+            })
+            return true
+        }
+        false
+    }
+
+    fn cancelHold(self) void {
+        const pending = imeRead<u32>(fn(&s imeServiceState) u32 {
+            const found = s.holdTimeout
+            s.holdTimeout = 0
+            s.holdKey = 0
+            found
+        })
+        if pending != 0 { discard sit.RemoveSource(pending) }
+    }
+
+    fn chooseAccent(self, index i32) void {
+        const items = imeRead<texts.List>(fn(&s imeServiceState) texts.List { inputCopyList(s.popupItems) })
+        if index < 0 || index >= items.Len() return
+        const choice = items.At(index)
+        const held = imeRead<String>(fn(&s imeServiceState) String { text.Copy(s.holdText) })
+        self.closePopup()
+        discard self.ReplacePrevious(held, choice)
+    }
+
+    fn onPointer(self, x f64, y f64) void {
+        const hit = self.Popup().Hit(x, y)
+        if hit == ImePopupHitNone() return
+        if hit == ImePopupHitDictation() {
+            self.emitDictationClicked()
+            return
+        }
+        const bound = imeRead<Option<InputEngine>>(fn(&s imeServiceState) Option<InputEngine> {
+            if s.engineCandidates.IsNone() return .None
+            match s.boundEngine {
+                Some(found): .Some(found.Copy())
+                None: .None
+            }
+        })
+        match bound {
+            Some(engine): {
+                if hit == ImePopupHitPrevious() {
+                    engine.ChangePage(false)
+                    return
+                }
+                if hit == ImePopupHitNext() {
+                    engine.ChangePage(true)
+                    return
+                }
+                if hit >= 0 { engine.SelectCandidate(hit) }
+                return
+            }
+            None: {}
+        }
+        const items = imeRead<texts.List>(fn(&s imeServiceState) texts.List { inputCopyList(s.popupItems) })
+        if hit < 0 || hit >= items.Len() return
+        if imeRead<bool>(fn(&s imeServiceState) bool { s.popupAccents }) {
+            self.chooseAccent(hit)
+            return
+        }
+        self.ApplySuggestion(items.At(hit))
+    }
+
+    fn showPopup(self, items texts.List, accents bool, selected i32) void {
+        if self.Dictating() return
+        imeChange(fn(&s imeServiceState) void capture(items, accents, selected) {
+            s.popupItems = inputCopyList(items)
+            s.popupAccents = accents
+            s.popupSelected = selected
+        })
+        self.renderPopup()
+    }
+
+    fn closePopup(self) void {
+        const hide = imeRead<bool>(fn(&s imeServiceState) bool {
+            s.chipCode = .None
+            const shown = s.popupItems.Len() > 0
+            s.popupItems = texts.NewList()
+            s.popupAccents = false
+            s.popupSelected = -1
+            shown && !s.dictating && s.engineCandidates.IsNone()
+        })
+        if hide { self.Popup().Hide() }
+    }
+
+    fn renderPopup(self) void {
+        const items = imeRead<texts.List>(fn(&s imeServiceState) texts.List { inputCopyList(s.popupItems) })
+        if items.Len() == 0 return
+        const accents = imeRead<bool>(fn(&s imeServiceState) bool { s.popupAccents })
+        const selected = imeRead<i32>(fn(&s imeServiceState) i32 { s.popupSelected })
+        self.Popup().ShowChips(items, accents, selected)
+    }
+}
+
+fn imeFinishKey(item imePendingKey, handled bool) void {
+    if item.pressed {
+        if !handled { wayland.ForwardInputKey(item.key, true, false) }
+        return
+    }
+    wayland.ForwardInputKey(item.key, false, false)
+}
+
+fn bytesOfText(value String) own bytes.Bytes { bytes.FromText(value) }

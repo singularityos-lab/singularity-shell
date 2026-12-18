@@ -1,0 +1,864 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.text
+
+fn desktopIconSize() i32 { 48 }
+fn desktopIconWidth() i32 { 90 }
+fn desktopIconHeight() i32 { 100 }
+fn desktopGridSize() i32 { 100 }
+fn desktopOriginX() i32 { 24 }
+fn desktopOriginY() i32 { 24 }
+
+struct desktopIconFile {
+    name String
+    path String
+    contentType String
+    icon Option<gio.Icon>
+    directory bool
+    mtime u64
+}
+
+struct desktopFileEntry {
+    name String
+    contentType String
+    isDirectory bool
+}
+
+struct desktopIconsState {
+    positions col.Map<[2]i32>
+    names col.Map<String>
+    textureCache col.Map<sit.Texture>
+    cacheOrder col.Vec<String>
+    loading bool
+    placeholder Option<sit.Box>
+    placeholderX i32
+    placeholderY i32
+    watch Option<sinty.FileWatch>
+}
+
+@threadlocal
+var desktopIconsTable col.Map<desktopIconsState> = col.NewMap<desktopIconsState>()
+
+fn desktopIconInfo(directory String, name String) Option<desktopIconFile> {
+    const path = gio.BuildFilename(directory, name)
+    const status = gio.Stat(path) else { return .None }
+    const isDirectory = (status.Mode & 61440) == 16384
+    var contentType = ""
+    var icon Option<gio.Icon> = .None
+    match gio.FileQueryContentInfo(path) {
+        Some(info): {
+            contentType = text.Copy(info.Content)
+            icon = gio.IconCopy(info.Icon)
+        }
+        None: {}
+    }
+    const mtime = u64.From(status.Mtime) else { 0 }
+    .Some(desktopIconFile { name = text.Copy(name) path = path contentType = contentType icon = icon directory = isDirectory mtime = mtime })
+}
+
+fn desktopIconCopy(file desktopIconFile) desktopIconFile {
+    var icon Option<gio.Icon> = .None
+    match file.icon {
+        Some(found): { icon = gio.IconCopy(found) }
+        None: {}
+    }
+    desktopIconFile {
+        name = text.Copy(file.name) path = text.Copy(file.path) contentType = text.Copy(file.contentType) icon = icon
+        directory = file.directory mtime = file.mtime
+    }
+}
+
+/// Singularity.DesktopIcons: the files of the desktop folder laid out on a grid behind the windows.
+struct DesktopIcons {
+    Window sit.Window
+    settings gio.Settings
+    iconContainer sit.Fixed
+    desktopPath Option<String>
+    positionsFile String
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn share(self) DesktopIcons {
+        var path Option<String> = .None
+        match self.desktopPath {
+            Some(found): { path = .Some(text.Copy(found)) }
+            None: {}
+        }
+        DesktopIcons {
+            Window = self.Window settings = self.settings iconContainer = self.iconContainer desktopPath = path
+            positionsFile = text.Copy(self.positionsFile)
+        }
+    }
+
+    fn change(self, apply fn(&desktopIconsState) void) void {
+        const key = self.key()
+        desktopIconsTable.Edit(fn(&table col.Map<desktopIconsState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state desktopIconsState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn snapAxis(self, v f64, origin i32) i32 { system.GridSnap(v, origin, desktopGridSize()) }
+
+    fn bottomLimit(self) i32 {
+        var h = self.iconContainer.GetHeight()
+        if h <= 0 { h = 900 }
+        h - desktopIconHeight()
+    }
+
+    fn cellTaken(self, sx i32, sy i32, exclude Option<String>) bool {
+        var taken = false
+        self.change(fn(&state desktopIconsState) void capture(sx, sy, exclude, &taken) {
+            state.positions.Each(fn(name String, pos [2]i32) void capture(sx, sy, exclude, &taken) {
+                match exclude {
+                    Some(skip): {
+                        if text.Equal(name, skip) return
+                    }
+                    None: {}
+                }
+                if pos[0] == sx && pos[1] == sy { taken = true }
+            })
+        })
+        taken
+    }
+
+    fn findFreeCell(self, sx i32, sy i32, exclude Option<String>) [2]i32 {
+        const icons = self.share()
+        const cell = system.FindFreeCell(system.GridCell { X = sx Y = sy }, desktopOriginY(), desktopGridSize(), self.bottomLimit(),
+            fn(x i32, y i32) bool capture(icons, exclude) { icons.cellTaken(x, y, exclude) })
+        [cell.X, cell.Y]
+    }
+
+    fn setPosition(self, name String, x i32, y i32) void {
+        self.change(fn(&state desktopIconsState) void capture(name, x, y) { state.positions.Set(text.Copy(name), [x, y]) })
+    }
+
+    fn position(self, name String) Option<[2]i32> {
+        var found Option<[2]i32> = .None
+        self.change(fn(&state desktopIconsState) void capture(name, &found) {
+            discard state.positions.Visit(name, fn(pos [2]i32) void capture(&found) { found = .Some(pos) })
+        })
+        found
+    }
+
+    fn loadPositions(self) void {
+        const raw = gio.FileGetContents(self.positionsFile) else { return }
+        const source = raw.Text() else { return }
+        const lines = gio.StrSplit(source, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const line = col.TextAt(lines, index)
+            index += 1
+            const parts = gio.StrSplit(line, ":")
+            if parts.Len() != 2 continue
+            const coords = gio.StrSplit(col.TextAt(parts, 1), ",")
+            if coords.Len() != 2 continue
+            self.setPosition(col.TextAt(parts, 0), sinty.ParseInt(col.TextAt(coords, 0)), sinty.ParseInt(col.TextAt(coords, 1)))
+        }
+    }
+
+    fn savePositions(self) void {
+        const dir = gio.PathDirname(self.positionsFile)
+        if !gio.FileTest(dir, gio.FileTestExists()) { discard gio.MkdirWithParents(dir, 511) }
+        var out = ""
+        self.change(fn(&state desktopIconsState) void capture(&out) {
+            state.positions.Each(fn(name String, pos [2]i32) void capture(&out) {
+                out = out + name + ":" + format.I64(i64.From(pos[0])) + "," + format.I64(i64.From(pos[1])) + "\n"
+            })
+        })
+        match gio.FileSetContents(self.positionsFile, bytes.FromText(out)) {
+            Ok: {}
+            Err(problem): sit.Warning("", "Failed to save icon positions: " + problem.Message)
+        }
+    }
+
+    fn setupDropTarget(self) void {
+        const dropTarget = sit.NewDropTarget("gchararray", sit.DragActionMove())
+        const dropMotion = sit.NewDropControllerMotion()
+        const forEnter = self.share()
+        discard dropMotion.OnEnter(fn(x f64, y f64) void capture(forEnter) {
+            discard x
+            discard y
+            var present = false
+            forEnter.change(fn(&state desktopIconsState) void capture(&present) { present = state.placeholder.IsSome() })
+            if present return
+            const placeholder = sit.NewBox(.Vertical, 0)
+            placeholder.AddCssClass("desktop-icon-placeholder")
+            placeholder.SetSizeRequest(desktopIconWidth(), desktopIconHeight())
+            placeholder.SetOpacity(0.5)
+            forEnter.change(fn(&state desktopIconsState) void capture(placeholder) { state.placeholder = .Some(placeholder) })
+        })
+        const forMotion = self.share()
+        discard dropMotion.OnMotion(fn(x f64, y f64) void capture(forMotion) {
+            var holder Option<sit.Box> = .None
+            var lastX = 0
+            var lastY = 0
+            forMotion.change(fn(&state desktopIconsState) void capture(&holder, &lastX, &lastY) {
+                holder = state.placeholder
+                lastX = state.placeholderX
+                lastY = state.placeholderY
+            })
+            const placeholder = holder else { return }
+            const snapX = forMotion.snapAxis(x, desktopOriginX())
+            const snapY = forMotion.snapAxis(y, desktopOriginY())
+            if snapX == lastX && snapY == lastY return
+            forMotion.change(fn(&state desktopIconsState) void capture(snapX, snapY) {
+                state.placeholderX = snapX
+                state.placeholderY = snapY
+            })
+            if placeholder.GetParent().IsNone() {
+                forMotion.iconContainer.Put(placeholder, f64.From(snapX), f64.From(snapY))
+                return
+            }
+            forMotion.iconContainer.Move(placeholder, f64.From(snapX), f64.From(snapY))
+        })
+        const forLeave = self.share()
+        discard dropMotion.OnLeave(fn() void capture(forLeave) { forLeave.dropPlaceholder() })
+        const forDrop = self.share()
+        discard dropTarget.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(forDrop) {
+            const filename = value.GetString()
+            forDrop.dropPlaceholder()
+            const cell = forDrop.findFreeCell(forDrop.snapAxis(x, desktopOriginX()), forDrop.snapAxis(y, desktopOriginY()), .Some(text.Copy(filename)))
+            const item = forDrop.findIconItem(filename) else { return false }
+            forDrop.iconContainer.Move(item, f64.From(cell[0]), f64.From(cell[1]))
+            forDrop.setPosition(filename, cell[0], cell[1])
+            forDrop.savePositions()
+            true
+        })
+        self.iconContainer.AddController(dropTarget)
+        self.iconContainer.AddController(dropMotion)
+    }
+
+    fn dropPlaceholder(self) void {
+        var holder Option<sit.Box> = .None
+        self.change(fn(&state desktopIconsState) void capture(&holder) {
+            holder = replace state.placeholder with .None
+            state.placeholderX = 0
+            state.placeholderY = 0
+        })
+        const placeholder = holder else { return }
+        if placeholder.GetParent().IsSome() { self.iconContainer.Remove(placeholder) }
+    }
+
+    fn itemName(self, widget sit.WidgetRef) Option<String> {
+        const key = sinty.WidgetKey(widget)
+        var found Option<String> = .None
+        self.change(fn(&state desktopIconsState) void capture(key, &found) {
+            discard state.names.Visit(key, fn(name String) void capture(&found) { found = .Some(text.Copy(name)) })
+        })
+        found
+    }
+
+    fn findIconItem(self, name String) Option<sit.WidgetRef> {
+        var child = self.iconContainer.GetFirstChild()
+        while true {
+            const current = child else { break }
+            match self.itemName(current) {
+                Some(found): {
+                    if text.Equal(found, name) return .Some(current)
+                }
+                None: {}
+            }
+            child = current.GetNextSibling()
+        }
+        .None
+    }
+
+    fn removeItem(self, widget sit.WidgetRef) void {
+        const key = sinty.WidgetKey(widget)
+        self.change(fn(&state desktopIconsState) void capture(key) { discard state.names.Remove(key) })
+        self.iconContainer.Remove(widget)
+    }
+
+    fn setupFileMonitor(self) void {
+        const path = self.desktopPath else { return }
+        if !gio.FileTest(path, gio.FileTestExists()) { discard gio.MkdirWithParents(path, 511) }
+        const icons = self.share()
+        const watch = sinty.WatchPath(path, true, fn(name String, other String, event sinty.FileEvent) void capture(icons) {
+            discard other
+            var loading = false
+            icons.change(fn(&state desktopIconsState) void capture(&loading) { loading = state.loading })
+            if loading return
+            const base = gio.PathBasename(name)
+            if base == "" || text.StartsWith(base, ".") return
+            match event {
+                Deleted: icons.removeSingleIcon(base)
+                MovedOut: icons.removeSingleIcon(base)
+                Created: icons.updateSingleIcon(base)
+                MovedIn: icons.updateSingleIcon(base)
+                ChangesDone: icons.updateSingleIcon(base)
+                AttributeChanged: icons.updateSingleIcon(base)
+                _: {}
+            }
+        })
+        match watch {
+            Some(found): {
+                var held Option<sinty.FileWatch> = .Some($found)
+                self.change(fn(&state desktopIconsState) void capture(&held) { state.watch = replace held with .None })
+            }
+            None: sit.Warning("", "Failed to setup file monitor: " + path)
+        }
+    }
+
+    fn clearIcons(self) void {
+        while true {
+            const child = self.iconContainer.GetFirstChild() else { break }
+            self.removeItem(child)
+        }
+    }
+
+    fn loadDesktopIcons(self) void {
+        self.clearIcons()
+        const path = self.desktopPath else { return }
+        if !gio.FileTest(path, gio.FileTestExists()) return
+        const opened = fs.OpenDir(path) else {
+            sit.Warning("", "Failed to load desktop icons: " + path)
+            return
+        }
+        var reader = opened
+        var names = col.NewVec<String>()
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if text.StartsWith(name, ".") continue
+            names.Push(text.Copy(name))
+        }
+        discard reader.Close()
+        desktopSortNames(&names, false)
+        var old = col.NewMap<[2]i32>()
+        self.change(fn(&state desktopIconsState) void capture(&old) {
+            old = replace state.positions with col.NewMap<[2]i32>()
+        })
+        var index = 0
+        while index < names.Len() {
+            const name = col.TextAt(names, index)
+            index += 1
+            const info = desktopIconInfo(path, name) else { continue }
+            var x = desktopOriginX()
+            var y = desktopOriginY()
+            discard old.Visit(name, fn(pos [2]i32) void capture(&x, &y) {
+                x = system.GridSnap(f64.From(pos[0]), desktopOriginX(), desktopGridSize())
+                y = system.GridSnap(f64.From(pos[1]), desktopOriginY(), desktopGridSize())
+            })
+            const cell = self.findFreeCell(x, y, .None)
+            self.setPosition(name, cell[0], cell[1])
+            self.addIcon(info, cell[0], cell[1])
+        }
+        self.savePositions()
+    }
+
+    fn removeSingleIcon(self, name String) void {
+        match self.findIconItem(name) {
+            Some(item): self.removeItem(item)
+            None: {}
+        }
+        self.change(fn(&state desktopIconsState) void capture(name) { discard state.positions.Remove(name) })
+        self.savePositions()
+    }
+
+    fn updateSingleIcon(self, name String) void {
+        if text.StartsWith(name, ".") return
+        const path = self.desktopPath else { return }
+        if !gio.FileTest(gio.BuildFilename(path, name), gio.FileTestExists()) {
+            self.removeSingleIcon(name)
+            return
+        }
+        const info = desktopIconInfo(path, name) else {
+            sit.Warning("", "Failed to update desktop icon " + name)
+            return
+        }
+        match self.findIconItem(name) {
+            Some(existing): self.removeItem(existing)
+            None: {}
+        }
+        var x = desktopOriginX()
+        var y = desktopOriginY()
+        match self.position(name) {
+            Some(saved): {
+                x = self.snapAxis(f64.From(saved[0]), desktopOriginX())
+                y = self.snapAxis(f64.From(saved[1]), desktopOriginY())
+            }
+            None: {
+                const cell = self.findFreeCell(x, y, .None)
+                x = cell[0]
+                y = cell[1]
+                self.setPosition(name, x, y)
+                self.savePositions()
+            }
+        }
+        self.addIcon(info, x, y)
+    }
+
+    fn cachedTexture(self, cacheKey String) Option<sit.Texture> {
+        var found Option<sit.Texture> = .None
+        self.change(fn(&state desktopIconsState) void capture(cacheKey, &found) {
+            discard state.textureCache.Visit(cacheKey, fn(texture sit.Texture) void capture(&found) { found = .Some(texture) })
+        })
+        found
+    }
+
+    fn addIcon(self, info desktopIconFile, x i32, y i32) void {
+        const item = sit.NewBox(.Vertical, 4)
+        item.AddCssClass("desktop-icon")
+        item.SetHalign(.Center)
+        item.SetSizeRequest(desktopIconWidth(), desktopIconHeight())
+        const itemKey = sinty.WidgetKey(item)
+        const filename = text.Copy(info.name)
+        self.change(fn(&state desktopIconsState) void capture(itemKey, filename) { state.names.Set(text.Copy(itemKey), text.Copy(filename)) })
+        const iconWidget = sit.NewImage()
+        iconWidget.SetPixelSize(desktopIconSize())
+        const isDesktopEntry = info.contentType == "application/x-desktop"
+        if isDesktopEntry && self.setIconFromDesktopEntry(iconWidget, info.path) {
+        } else {
+            if system.CanPreviewImage(info.contentType) {
+                const cacheKey = info.path + ":" + format.U64(info.mtime)
+                var cached = self.cachedTexture(cacheKey)
+                if cached.IsNone() {
+                    match sinty.LoadScaledTexture(info.path, desktopIconSize(), desktopIconSize(), true) {
+                        Ok(texture): {
+                            cached = .Some(texture)
+                            self.change(fn(&state desktopIconsState) void capture(cacheKey, texture) {
+                                state.textureCache.Set(text.Copy(cacheKey), texture)
+                                state.cacheOrder.Push(text.Copy(cacheKey))
+                                while state.cacheOrder.Len() > 128 {
+                                    const oldKey = state.cacheOrder.RemoveAt(0)
+                                    discard state.textureCache.Remove(oldKey)
+                                }
+                            })
+                        }
+                        Err(problem): {
+                            discard problem
+                            self.setIconFromInfo(iconWidget, info)
+                        }
+                    }
+                }
+                match cached {
+                    Some(texture): iconWidget.SetFromPaintable(texture)
+                    None: {}
+                }
+            } else {
+                self.setIconFromInfo(iconWidget, info)
+            }
+        }
+        item.Append(iconWidget)
+        var labelText = text.Copy(info.name)
+        if isDesktopEntry {
+            match gio.NewDesktopAppInfoFromFilename(info.path) {
+                Some(entry): {
+                    const dn = entry.GetDisplayName()
+                    if dn != "" { labelText = dn }
+                }
+                None: {}
+            }
+        }
+        const label = sit.NewLabel(labelText)
+        label.SetMaxWidthChars(12)
+        label.SetEllipsize(.End)
+        label.SetWrap(true)
+        label.SetWrapMode(.WordChar)
+        label.SetLines(2)
+        label.SetHalign(.Center)
+        label.SetJustify(.Center)
+        label.SetXalign(0.5)
+        label.AddCssClass("desktop-icon-label")
+        item.Append(label)
+        const dragSource = sit.NewDragSource()
+        dragSource.SetActions(sit.DragActionMove())
+        const dragName = text.Copy(info.name)
+        discard dragSource.OnPrepare(fn(px f64, py f64) Option<sit.ContentProvider> capture(dragName) {
+            discard px
+            discard py
+            .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(dragName)))
+        })
+        discard dragSource.OnDragBegin(fn(drag sit.Drag) void capture(dragSource, item) {
+            discard drag
+            const paintable = sit.NewWidgetPaintable(item).GetCurrentImage()
+            dragSource.SetIcon(.Some(paintable), desktopIconWidth() / 2, desktopIconHeight() / 2)
+            item.SetOpacity(0.0)
+        })
+        discard dragSource.OnDragEnd(fn(drag sit.Drag, deleteData bool) void capture(item) {
+            discard drag
+            discard deleteData
+            item.SetOpacity(1.0)
+        })
+        item.AddController(dragSource)
+        const click = sit.NewGestureClick()
+        click.SetButton(1)
+        const forOpen = self.share()
+        const openInfo = desktopIconCopy(info)
+        discard click.OnReleased(fn(nPress i32, cx f64, cy f64) void capture(forOpen, $openInfo) {
+            discard cx
+            discard cy
+            if nPress == 2 { forOpen.openFile(openInfo) }
+        })
+        item.AddController(click)
+        const rightClick = sit.NewGestureClick()
+        rightClick.SetButton(3)
+        const forMenu = self.share()
+        const menuInfo = desktopIconCopy(info)
+        discard rightClick.OnPressed(fn(nPress i32, cx f64, cy f64) void capture(forMenu, $menuInfo, rightClick, item) {
+            discard nPress
+            discard cx
+            discard cy
+            discard rightClick.SetState(.Claimed)
+            forMenu.showContextMenu(item, menuInfo)
+        })
+        item.AddController(rightClick)
+        const keyController = sit.NewEventControllerKey()
+        const previewUri = gio.LocalFileUri(info.path)
+        discard keyController.OnKeyPressed(fn(keyval u32, keycode u32, state u32) bool capture($previewUri) {
+            discard keycode
+            discard state
+            if keyval != sit.Keyspace() return false
+            const app = SingularityAppDefault() else { return false }
+            match app.PreviewManager().ShowPreview(previewUri) {
+                Ok: { return true }
+                Err(problem): {
+                    sit.Warning("", "Failed to trigger preview: " + problem)
+                    return false
+                }
+            }
+        })
+        item.AddController(keyController)
+        item.SetFocusable(true)
+        self.iconContainer.Put(item, f64.From(x), f64.From(y))
+    }
+
+    fn themedName(self, icon gio.Icon) Option<String> {
+        const copied = gio.IconCopy(icon) else { return .None }
+        var copy = copied
+        const names = gio.IconNames(&copy)
+        const display = sit.DisplayGetDefault() else { return .None }
+        const theme = sit.IconThemeGetForDisplay(display)
+        var index = 0
+        while index < names.Len() {
+            const name = col.TextAt(names, index)
+            index += 1
+            if theme.HasIcon(name) return .Some(name)
+        }
+        .None
+    }
+
+    fn setIconFromDesktopEntry(self, iconWidget sit.Image, path String) bool {
+        const entry = gio.NewDesktopAppInfoFromFilename(path) else { return false }
+        const gicon = entry.GetIcon() else { return false }
+        match gicon {
+            Themed(themed): {
+                discard themed
+                const name = self.themedName(gicon) else { return false }
+                iconWidget.SetFromIconName(name)
+                return true
+            }
+            _: {}
+        }
+        iconWidget.SetFromGicon($gicon)
+        true
+    }
+
+    fn setIconFromInfo(self, iconWidget sit.Image, info desktopIconFile) void {
+        match info.icon {
+            Some(gicon): {
+                match gicon {
+                    Themed(themed): {
+                        discard themed
+                        match self.themedName(gicon) {
+                            Some(name): {
+                                iconWidget.SetFromIconName(name)
+                                return
+                            }
+                            None: {}
+                        }
+                        iconWidget.SetFromIconName(if info.directory { "folder-symbolic" } else { "text-x-generic-symbolic" })
+                        return
+                    }
+                    _: {}
+                }
+                match gio.IconCopy(gicon) {
+                    Some(copied): iconWidget.SetFromGicon($copied)
+                    None: {}
+                }
+            }
+            None: iconWidget.SetFromIconName("text-x-generic-symbolic")
+        }
+    }
+
+    fn launchContext(self) gio.AppLaunchContext {
+        match sit.DisplayGetDefault() {
+            Some(display): display.GetAppLaunchContext()
+            None: gio.NoLaunchContext()
+        }
+    }
+
+    fn openFile(self, info desktopIconFile) void {
+        if info.directory {
+            match gio.AppInfoLaunchDefaultForUri(gio.LocalFileUri(info.path), self.launchContext()) {
+                Ok: {}
+                Err(problem): sit.Warning("", "Failed to open file: " + problem.Message)
+            }
+            return
+        }
+        if text.EndsWith(info.name, ".desktop") {
+            match gio.NewDesktopAppInfoFromFilename(info.path) {
+                Some(app): {
+                    if !ParentalEnforcerDefault().Allows(.Some(app)) return
+                    match app.LaunchUris(col.NewVec<String>(), self.launchContext()) {
+                        Ok: {}
+                        Err(problem): sit.Warning("", "Failed to open file: " + problem.Message)
+                    }
+                    return
+                }
+                None: {}
+            }
+        }
+        sinty.OpenFile(info.path, .None)
+    }
+
+    fn launchWith(self, app gio.AppInfo, path String) void {
+        var uris = col.NewVec<String>()
+        uris.Push(gio.LocalFileUri(path))
+        if !ParentalEnforcerDefault().Allows(.Some(app)) return
+        match app.LaunchUris(uris, self.launchContext()) {
+            Ok: {}
+            Err(problem): sit.Warning("", "Failed to open with " + app.GetName() + ": " + problem.Message)
+        }
+    }
+
+    fn addArrangeItems(self, menu sinty.ContextMenu) void {
+        const forName = self.share()
+        menu.AddItem("Sort by Name", "view-sort-ascending-symbolic", fn() void capture(forName) { forName.sortIconsByName() })
+        const forType = self.share()
+        menu.AddItem("Sort by Type", "view-list-symbolic", fn() void capture(forType) { forType.sortIconsByType() })
+        const forGrid = self.share()
+        menu.AddItem("Arrange to Grid", "view-grid-symbolic", fn() void capture(forGrid) { forGrid.arrangeIconsToGrid() })
+    }
+
+    fn showContextMenu(self, widget sit.Box, info desktopIconFile) void {
+        const menu = sinty.NewContextMenu(widget)
+        const forOpen = self.share()
+        const openInfo = desktopIconCopy(info)
+        menu.AddItem("Open", "document-open-symbolic", fn() void capture(forOpen, $openInfo) { forOpen.openFile(openInfo) })
+        if !info.directory && info.contentType != "" {
+            var handlers = gio.AppInfoGetRecommendedForType(info.contentType)
+            if handlers.Len() == 0 { handlers = gio.AppInfoGetAllForType(info.contentType) }
+            if handlers.Len() > 0 {
+                const submenu = menu.AddSubmenu("Open With", "document-open-symbolic")
+                while handlers.Len() > 0 {
+                    const app = handlers.RemoveAt(0)
+                    const forLaunch = self.share()
+                    const path = text.Copy(info.path)
+                    const name = app.GetName()
+                    const icon = app.GetIcon()
+                    submenu.AddIconItem(name, $icon, fn() void capture(forLaunch, $app, $path) { forLaunch.launchWith(app, path) })
+                }
+            }
+        }
+        if text.StartsWith(info.contentType, "image/") {
+            const settings = self.settings
+            const uri = gio.LocalFileUri(info.path)
+            menu.AddItem("Set as Wallpaper", "preferences-desktop-wallpaper-symbolic", fn() void capture(settings, $uri) {
+                SettingsSafetySetString(settings, "background-picture-uri", uri)
+                SettingsSafetySetString(settings, "background-attribution-title", "")
+                SettingsSafetySetString(settings, "background-attribution-author", "")
+            })
+        }
+        menu.AddSeparator()
+        self.addArrangeItems(menu)
+        menu.AddSeparator()
+        const forTrash = self.share()
+        const trashName = text.Copy(info.name)
+        const trashPath = text.Copy(info.path)
+        menu.AddItem("Move to Trash", "user-trash-symbolic", fn() void capture(forTrash, $trashName, $trashPath, widget) {
+            match gio.FileTrash(trashPath) {
+                Ok: {}
+                Err(problem): {
+                    sit.Warning("", "Failed to trash, deleting instead: " + problem.Message)
+                    if gio.Remove(trashPath) != 0 {
+                        sit.Warning("", "Failed to delete: " + gio.ErrorStringForErrno(gio.CurrentErrno()))
+                        return
+                    }
+                }
+            }
+            forTrash.change(fn(&state desktopIconsState) void capture(trashName) { discard state.positions.Remove(trashName) })
+            forTrash.savePositions()
+            forTrash.removeItem(widget.AsWidget())
+        })
+        menu.Popup()
+    }
+
+    fn showBackgroundMenu(self, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(self.iconContainer)
+        menu.PointAt(sinty.TruncateToInt(x), sinty.TruncateToInt(y))
+        menu.AddItem("Change Background", "preferences-desktop-wallpaper-symbolic", fn() void {
+            match SingularityAppDefault() {
+                Some(app): app.OpenSettingsPage("background")
+                None: {}
+            }
+        })
+        menu.AddItem("Settings", "emblem-system-symbolic", fn() void {
+            match SingularityAppDefault() {
+                Some(app): app.OpenSettingsPage("home")
+                None: {}
+            }
+        })
+        menu.AddSeparator()
+        self.addArrangeItems(menu)
+        menu.AddSeparator()
+        const forRefresh = self.share()
+        menu.AddItem("Refresh", "view-refresh-symbolic", fn() void capture(forRefresh) { forRefresh.loadDesktopIcons() })
+        menu.Popup()
+    }
+
+    fn positionNames(self) col.Vec<String> {
+        var names = col.NewVec<String>()
+        self.change(fn(&state desktopIconsState) void capture(&names) {
+            state.positions.Each(fn(name String, pos [2]i32) void capture(&names) {
+                discard pos
+                names.Push(text.Copy(name))
+            })
+        })
+        names
+    }
+
+    fn placeInColumns(self, names col.Vec<String>) void {
+        var x = 24
+        var y = 48
+        var index = 0
+        while index < names.Len() {
+            self.setPosition(col.TextAt(names, index), x, y)
+            index += 1
+            y += desktopGridSize()
+            if y > 800 {
+                y = 48
+                x += desktopGridSize()
+            }
+        }
+        self.savePositions()
+        self.loadDesktopIcons()
+    }
+
+    fn sortIconsByName(self) void {
+        var names = self.positionNames()
+        desktopSortNames(&names, true)
+        self.placeInColumns(names)
+    }
+
+    fn sortIconsByType(self) void {
+        const path = self.desktopPath else { return }
+        const opened = fs.OpenDir(path) else { return }
+        var reader = opened
+        var files = col.NewVec<desktopFileEntry>()
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if text.StartsWith(name, ".") continue
+            const info = desktopIconInfo(path, name) else { continue }
+            var kind = text.Copy(info.contentType)
+            if kind == "" { kind = "application/octet-stream" }
+            files.Push(desktopFileEntry { name = text.Copy(name) contentType = kind isDirectory = info.directory })
+        }
+        discard reader.Close()
+        files.Sort(fn(a desktopFileEntry, b desktopFileEntry) i32 { desktopTypeCompare(a, b) })
+        var ordered = col.NewVec<String>()
+        files.Each(fn(index i32, entry desktopFileEntry) void capture(&ordered) {
+            discard index
+            ordered.Push(text.Copy(entry.name))
+        })
+        self.placeInColumns(ordered)
+    }
+
+    fn arrangeIconsToGrid(self) void {
+        self.placeInColumns(self.positionNames())
+    }
+}
+
+fn desktopTypeCompare(a desktopFileEntry, b desktopFileEntry) i32 {
+    if a.isDirectory && !b.isDirectory return -1
+    if !a.isDirectory && b.isDirectory return 1
+    const typeCmp = text.Compare(a.contentType, b.contentType)
+    if typeCmp != 0 return typeCmp
+    text.Compare(gio.Utf8Strdown(a.name), gio.Utf8Strdown(b.name))
+}
+
+fn desktopSortNames(&names col.Vec<String>, folded bool) void {
+    if folded {
+        names.Sort(fn(a String, b String) i32 { text.Compare(gio.Utf8Strdown(a), gio.Utf8Strdown(b)) })
+        return
+    }
+    names.Sort(fn(a String, b String) i32 { text.Compare(a, b) })
+}
+
+/// new DesktopIcons(app, monitor).
+fn NewDesktopIcons(app sit.Application, monitor Option<sit.Monitor>) DesktopIcons {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    sit.LayerInitForWindow(window)
+    match monitor {
+        Some(found): sit.LayerSetMonitor(window, found)
+        None: {}
+    }
+    sit.LayerSetLayer(window, .Background)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    window.AddCssClass("desktop-icons")
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    const iconContainer = sit.NewFixed()
+    iconContainer.SetHexpand(true)
+    iconContainer.SetVexpand(true)
+    window.SetChild(.Some(iconContainer.AsWidget()))
+    const icons = DesktopIcons {
+        Window = window settings = settings iconContainer = iconContainer desktopPath = XdgUserDirsDesktopDir()
+        positionsFile = gio.HomeDirectory() + "/.config/singularity/desktop-icons.txt"
+    }
+    const key = icons.key()
+    desktopIconsTable.Edit(fn(&table col.Map<desktopIconsState>) void capture(key) {
+        table.Set(text.Copy(key), desktopIconsState {
+            positions = col.NewMap<[2]i32>() names = col.NewMap<String>() textureCache = col.NewMap<sit.Texture>()
+            cacheOrder = col.NewVec<String>() loading = false placeholder = .None placeholderX = 0 placeholderY = 0 watch = .None
+        })
+    })
+    const forget = text.Copy(key)
+    discard window.OnDestroy(fn() void capture($forget) {
+        desktopIconsTable.Edit(fn(&table col.Map<desktopIconsState>) void capture(forget) {
+            discard table.Edit(forget, fn(&state desktopIconsState) void {
+                const watch = replace state.watch with .None
+                match watch {
+                    Some(found): found.Stop()
+                    None: {}
+                }
+                state.textureCache = col.NewMap<sit.Texture>()
+            })
+            discard table.Remove(forget)
+        })
+    })
+    const bgRightClick = sit.NewGestureClick()
+    bgRightClick.SetButton(3)
+    const forMenu = icons.share()
+    discard bgRightClick.OnPressed(fn(nPress i32, x f64, y f64) void capture(forMenu) {
+        discard nPress
+        forMenu.showBackgroundMenu(x, y)
+    })
+    iconContainer.AddController(bgRightClick)
+    icons.setupDropTarget()
+    icons.loadPositions()
+    icons.loadDesktopIcons()
+    icons.setupFileMonitor()
+    const forVisible = icons.share()
+    discard settings.OnChanged("show-desktop-icons", fn(changed String) void capture(forVisible) {
+        discard changed
+        forVisible.Window.SetVisible(forVisible.settings.GetBoolean("show-desktop-icons"))
+    })
+    window.SetVisible(settings.GetBoolean("show-desktop-icons"))
+    icons
+}

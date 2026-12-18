@@ -1,0 +1,351 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.format
+import std.text
+
+fn searchSessionFrameMs() u32 { 16 }
+
+struct searchSessionState {
+    query String
+    done bool
+    cancellation concurrent.CancellationSource
+    cancelled bool
+    merged col.Vec<sinty.SearchResult>
+    round SearchRound
+    dirty bool
+    emittedOnce bool
+    flushSource u32
+    startSources col.Vec<u32>
+    resultsUpdated sinty.HandlersOf<col.Vec<sinty.SearchResult>>
+    finished sinty.Handlers
+}
+
+struct searchSessionTable {
+    next u64
+    sessions col.Map<searchSessionState>
+}
+
+@threadlocal
+var searchSessions searchSessionTable = searchSessionTable { next = 0 sessions = col.NewMap<searchSessionState>() }
+
+fn searchSessionEdit<R>(key String, $fallback R, change fn(&searchSessionState) R) R {
+    var outcome Option<R> = .None
+    searchSessions.Edit(fn(&t searchSessionTable) void capture(key, change, &outcome) {
+        discard t.sessions.Edit(key, fn(&state searchSessionState) void capture(change, &outcome) { outcome = .Some(change(&state)) })
+    })
+    match outcome {
+        Some(found): found
+        None: fallback
+    }
+}
+
+/// SearchSession: one query run across the providers, merging their results as they arrive.
+struct SearchSession {
+    key String
+
+    /// SearchSession.text.
+    fn Text(self) String { searchSessionEdit<String>(self.key, "", fn(&s searchSessionState) String { text.Copy(s.query) }) }
+
+    /// SearchSession.done.
+    fn Done(self) bool { searchSessionEdit<bool>(self.key, true, fn(&s searchSessionState) bool { s.done }) }
+
+    /// SearchSession.cancelled.
+    fn Cancelled(self) bool { searchSessionEdit<bool>(self.key, true, fn(&s searchSessionState) bool { s.cancelled }) }
+
+    /// SearchSession.results_updated.
+    fn OnResultsUpdated(self, $handler fn(col.Vec<sinty.SearchResult>) void) i32 {
+        var pending Option<fn(col.Vec<sinty.SearchResult>) void> = .Some(handler)
+        searchSessionEdit<i32>(self.key, -1, fn(&s searchSessionState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.resultsUpdated.Add($callback)
+        })
+    }
+
+    /// SearchSession.finished.
+    fn OnFinished(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        searchSessionEdit<i32>(self.key, -1, fn(&s searchSessionState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.finished.Add($callback)
+        })
+    }
+
+    /// SearchSession.start.
+    fn Start(self, providers col.Vec<sinty.SearchProvider>, delay Option<fn(sinty.SearchProvider) u32>) void {
+        const count = providers.Len()
+        const ended = searchSessionEdit<bool>(self.key, true, fn(&s searchSessionState) bool capture(count) {
+            s.round = NewSearchRound(count)
+            s.round.Finished()
+        })
+        if ended {
+            self.emitNow()
+            self.finish()
+            return
+        }
+        var turn = 0
+        var index = 0
+        while index < count {
+            var provider Option<sinty.SearchProvider> = .None
+            providers.Visit(index, fn(found sinty.SearchProvider) void capture(&provider) { provider = .Some(found.Clone()) })
+            const chosen = provider else { break }
+            var wait u32 = 0
+            match delay {
+                Some(measure): { wait = measure(chosen) }
+                None: {}
+            }
+            if index == 0 && wait == 0 {
+                self.run(chosen)
+                index += 1
+                continue
+            }
+            const slot = searchSessionEdit<i32>(self.key, -1, fn(&s searchSessionState) i32 {
+                s.startSources.Push(0)
+                s.startSources.Len() - 1
+            })
+            const fireSession = SearchSession { key = text.Copy(self.key) }
+            const fireProvider = chosen.Clone()
+            const fire = fn() bool capture($fireSession, slot, $fireProvider) {
+                searchSessionEdit<bool>(fireSession.key, false, fn(&s searchSessionState) bool capture(slot) {
+                    s.startSources.Put(slot, 0)
+                    true
+                })
+                fireSession.run(fireProvider)
+                false
+            }
+            var source u32 = 0
+            if wait > 0 {
+                source = sit.AddTimeout(sit.PriorityDefaultIdle(), wait, fire)
+            } else {
+                turn += 1
+                source = sit.AddIdle(sit.PriorityDefaultIdle() + turn, fire)
+            }
+            searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(slot, source) {
+                s.startSources.Put(slot, source)
+                true
+            })
+            index += 1
+        }
+    }
+
+    /// SearchSession.cancel.
+    fn Cancel(self) void {
+        const sources = searchSessionEdit<col.Vec<u32>>(self.key, col.NewVec<u32>(), fn(&s searchSessionState) col.Vec<u32> {
+            if s.cancelled return col.NewVec<u32>()
+            s.cancelled = true
+            s.cancellation.Cancel()
+            var taken = col.NewVec<u32>()
+            s.startSources.Each(fn(index i32, source u32) void capture(&taken) {
+                discard index
+                if source != 0 { taken.Push(source) }
+            })
+            s.startSources = col.NewVec<u32>()
+            if s.flushSource != 0 {
+                taken.Push(s.flushSource)
+                s.flushSource = 0
+            }
+            taken
+        })
+        sources.Each(fn(index i32, source u32) void {
+            discard index
+            discard sit.RemoveSource(source)
+        })
+    }
+
+    fn run(self, provider sinty.SearchProvider) void {
+        if self.Cancelled() return
+        const session = SearchSession { key = text.Copy(self.key) }
+        const token = searchSessionEdit<Option<concurrent.Cancellation>>(self.key, .None, fn(&s searchSessionState) Option<concurrent.Cancellation> { .Some(s.cancellation.Token()) })
+        provider.Search(self.Text(), $token, fn($found col.Vec<sinty.SearchResult>) void capture($session) {
+            if session.Cancelled() return
+            const any = found.Len() > 0
+            if any { session.merge(found) }
+            const report = searchSessionEdit<bool>(session.key, false, fn(&s searchSessionState) bool capture(any) {
+                if s.round.ProviderDone(any) {
+                    s.dirty = true
+                    return true
+                }
+                false
+            })
+            if report { session.scheduleFlush() }
+            const finished = searchSessionEdit<bool>(session.key, false, fn(&s searchSessionState) bool { s.round.Finished() })
+            if finished {
+                const pendingEmit = searchSessionEdit<bool>(session.key, false, fn(&s searchSessionState) bool { s.dirty || !s.emittedOnce })
+                if pendingEmit { session.emitNow() }
+                session.finish()
+            }
+        })
+    }
+
+    fn merge(self, found col.Vec<sinty.SearchResult>) void {
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(found) {
+            var byAction = col.NewMap<i32>()
+            s.merged.Each(fn(index i32, existing sinty.SearchResult) void capture(&byAction) {
+                match existing.ActionId {
+                    Some(id): byAction.Set(text.Copy(id), index)
+                    None: {}
+                }
+            })
+            found.Each(fn(index i32, result sinty.SearchResult) void capture(&s, &byAction) {
+                discard index
+                match result.ActionId {
+                    Some(id): {
+                        var position = -1
+                        discard byAction.Visit(id, fn(value i32) void capture(&position) { position = value })
+                        if position >= 0 {
+                            const score = result.Score
+                            s.merged.Edit(position, fn(&existing sinty.SearchResult) void capture(score) {
+                                if score > existing.Score { existing.Score = score }
+                            })
+                            return
+                        }
+                        byAction.Set(text.Copy(id), s.merged.Len())
+                    }
+                    None: {}
+                }
+                s.merged.Push(result.Clone())
+            })
+            s.merged.Sort(fn(a sinty.SearchResult, b sinty.SearchResult) i32 {
+                if a.Score > b.Score return -1
+                if a.Score < b.Score return 1
+                0
+            })
+            s.merged = SearchSessionGroupByProvider(s.merged)
+            true
+        })
+    }
+
+    fn scheduleFlush(self) void {
+        const emitted = searchSessionEdit<bool>(self.key, true, fn(&s searchSessionState) bool { s.emittedOnce })
+        if !emitted {
+            self.emitNow()
+            return
+        }
+        const armed = searchSessionEdit<bool>(self.key, true, fn(&s searchSessionState) bool { s.flushSource != 0 })
+        if armed return
+        const session = SearchSession { key = text.Copy(self.key) }
+        const source = sit.AddTimeout(0, searchSessionFrameMs(), fn() bool capture($session) {
+            const flush = searchSessionEdit<bool>(session.key, false, fn(&s searchSessionState) bool {
+                s.flushSource = 0
+                s.dirty && !s.cancelled
+            })
+            if flush { session.emitNow() }
+            false
+        })
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(source) {
+            s.flushSource = source
+            true
+        })
+    }
+
+    fn emitNow(self) void {
+        const flush = searchSessionEdit<u32>(self.key, 0, fn(&s searchSessionState) u32 {
+            s.dirty = false
+            s.emittedOnce = true
+            const armed = s.flushSource
+            s.flushSource = 0
+            armed
+        })
+        if flush != 0 { discard sit.RemoveSource(flush) }
+        const results = searchSessionEdit<col.Vec<sinty.SearchResult>>(self.key, col.NewVec<sinty.SearchResult>(), fn(&s searchSessionState) col.Vec<sinty.SearchResult> {
+            var copy = col.NewVec<sinty.SearchResult>()
+            s.merged.Each(fn(index i32, result sinty.SearchResult) void capture(&copy) {
+                discard index
+                copy.Push(result.Clone())
+            })
+            copy
+        })
+        var batch Option<sinty.HandlerBatchOf<col.Vec<sinty.SearchResult>>> = .None
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(&batch) {
+            batch = .Some(s.resultsUpdated.Take())
+            true
+        })
+        const handlers = batch else { return }
+        handlers.Call(results)
+        var restored Option<sinty.HandlerBatchOf<col.Vec<sinty.SearchResult>>> = .Some(handlers)
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return false }
+            s.resultsUpdated.Restore($found)
+            true
+        })
+    }
+
+    fn finish(self) void {
+        const fresh = searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool {
+            if s.done return false
+            s.done = true
+            true
+        })
+        if !fresh return
+        var batch Option<sinty.HandlerBatch> = .None
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(&batch) {
+            batch = .Some(s.finished.Take())
+            true
+        })
+        const handlers = batch else { return }
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        searchSessionEdit<bool>(self.key, false, fn(&s searchSessionState) bool capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return false }
+            s.finished.Restore($found)
+            true
+        })
+    }
+
+    /// Drops the session state once nobody holds the session.
+    fn Dispose(self) void {
+        self.Cancel()
+        const key = self.key
+        searchSessions.Edit(fn(&t searchSessionTable) void capture(key) { discard t.sessions.Remove(key) })
+    }
+}
+
+/// SearchSession.group_by_provider: results grouped by provider in first-seen order, keeping order inside each group.
+fn SearchSessionGroupByProvider(sorted col.Vec<sinty.SearchResult>) col.Vec<sinty.SearchResult> {
+    var order = col.NewVec<String>()
+    var seen = col.NewMap<bool>()
+    sorted.Each(fn(index i32, result sinty.SearchResult) void capture(&order, &seen) {
+        discard index
+        if seen.Has(result.ProviderId) return
+        seen.Set(text.Copy(result.ProviderId), true)
+        order.Push(text.Copy(result.ProviderId))
+    })
+    var grouped = col.NewVec<sinty.SearchResult>()
+    order.Each(fn(index i32, provider String) void capture(sorted, &grouped) {
+        discard index
+        sorted.Each(fn(position i32, result sinty.SearchResult) void capture(provider, &grouped) {
+            discard position
+            if text.Equal(result.ProviderId, provider) { grouped.Push(result.Clone()) }
+        })
+    })
+    grouped
+}
+
+/// new SearchSession(text).
+fn NewSearchSession(query String) SearchSession {
+    const key = searchSessions.Edit(fn(&t searchSessionTable) String capture(query) {
+        t.next += 1
+        const id = format.U64(t.next)
+        t.sessions.Set(text.Copy(id), searchSessionState {
+            query = text.Copy(query)
+            done = false
+            cancellation = concurrent.NewCancellationSource()
+            cancelled = false
+            merged = col.NewVec<sinty.SearchResult>()
+            round = NewSearchRound(0)
+            dirty = false
+            emittedOnce = false
+            flushSource = 0
+            startSources = col.NewVec<u32>()
+            resultsUpdated = sinty.NewHandlersOf<col.Vec<sinty.SearchResult>>()
+            finished = sinty.NewHandlers()
+        })
+        id
+    })
+    SearchSession { key = key }
+}

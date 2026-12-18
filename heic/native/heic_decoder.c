@@ -1,7 +1,9 @@
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
-#include <gdk-pixbuf/gdk-pixbuf.h>
-#include <gio/gio.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     int code;
@@ -23,122 +25,174 @@ typedef void (*ImageRelease)(void *);
 
 enum { COLORSPACE_RGB = 1, CHROMA_RGBA = 11, CHANNEL_INTERLEAVED = 10 };
 
-static void *heif_library(void) {
-    static void *lib = NULL;
-    static gsize once = 0;
-    if (g_once_init_enter(&once)) {
-        lib = dlopen("libheif.so.1", RTLD_NOW | RTLD_LOCAL);
-        g_once_init_leave(&once, 1);
-    }
-    return lib;
+typedef struct {
+    ContextAlloc ctx_alloc;
+    ContextFree ctx_free;
+    ReadFromFile read_file;
+    ImageCount image_count;
+    ImageIds image_ids;
+    ImageHandle image_handle;
+    HandleRelease handle_release;
+    Decode decode;
+    Plane plane;
+    Dimension get_width;
+    Dimension get_height;
+    ImageRelease image_release;
+} HeifApi;
+
+typedef struct {
+    void *ctx;
+    uint32_t *ids;
+    int total;
+} HeicFile;
+
+static void *heif_lib = NULL;
+static pthread_once_t heif_once = PTHREAD_ONCE_INIT;
+
+static void heif_load(void) {
+    heif_lib = dlopen("libheif.so.1", RTLD_NOW | RTLD_LOCAL);
 }
 
-gboolean singularity_heic_available(void) {
+static void *heif_library(void) {
+    pthread_once(&heif_once, heif_load);
+    return heif_lib;
+}
+
+static void put_message(char **message, const char *text) {
+    if (message != NULL && *message == NULL) *message = strdup(text);
+}
+
+static void put_frame_message(char **message, int index, const char *text) {
+    char buffer[512];
+    snprintf(buffer, sizeof buffer, "frame %d: %s", index, text);
+    put_message(message, buffer);
+}
+
+static int heif_api(HeifApi *api, char **message) {
+    void *lib = heif_library();
+    if (lib == NULL) {
+        put_message(message, "libheif is not installed");
+        return 0;
+    }
+    api->ctx_alloc = (ContextAlloc) dlsym(lib, "heif_context_alloc");
+    api->ctx_free = (ContextFree) dlsym(lib, "heif_context_free");
+    api->read_file = (ReadFromFile) dlsym(lib, "heif_context_read_from_file");
+    api->image_count = (ImageCount) dlsym(lib, "heif_context_get_number_of_top_level_images");
+    api->image_ids = (ImageIds) dlsym(lib, "heif_context_get_list_of_top_level_image_IDs");
+    api->image_handle = (ImageHandle) dlsym(lib, "heif_context_get_image_handle");
+    api->handle_release = (HandleRelease) dlsym(lib, "heif_image_handle_release");
+    api->decode = (Decode) dlsym(lib, "heif_decode_image");
+    api->plane = (Plane) dlsym(lib, "heif_image_get_plane_readonly");
+    api->get_width = (Dimension) dlsym(lib, "heif_image_get_width");
+    api->get_height = (Dimension) dlsym(lib, "heif_image_get_height");
+    api->image_release = (ImageRelease) dlsym(lib, "heif_image_release");
+    if (!api->ctx_alloc || !api->ctx_free || !api->read_file || !api->image_count || !api->image_ids
+        || !api->image_handle || !api->handle_release || !api->decode || !api->plane || !api->get_width
+        || !api->get_height || !api->image_release) {
+        put_message(message, "libheif is missing required functions");
+        return 0;
+    }
+    return 1;
+}
+
+int singularity_heic_available(void) {
     return heif_library() != NULL;
 }
 
-static GdkPixbuf *frame_pixbuf(const uint8_t *data, int stride, int width, int height) {
-    if (stride <= 0 || width > stride / 4) return NULL;
-    GdkPixbuf *pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
-    if (pb == NULL) return NULL;
-    guchar *dst = gdk_pixbuf_get_pixels(pb);
-    int dst_stride = gdk_pixbuf_get_rowstride(pb);
-    for (int y = 0; y < height; y++) memcpy(dst + (gsize) y * dst_stride, data + (gsize) y * stride, (gsize) width * 4);
-    return pb;
-}
-
-gchar **singularity_heic_decode_frames(const gchar *source, gint count, const gchar *dir, GError **error) {
-    void *lib = heif_library();
-    if (lib == NULL) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "libheif is not installed");
+void *singularity_heic_open(const char *source, int *total, char **message) {
+    HeifApi api;
+    if (!heif_api(&api, message)) return NULL;
+    void *ctx = api.ctx_alloc();
+    if (ctx == NULL) {
+        put_message(message, "unreadable HEIC file");
         return NULL;
     }
-    ContextAlloc ctx_alloc = (ContextAlloc) dlsym(lib, "heif_context_alloc");
-    ContextFree ctx_free = (ContextFree) dlsym(lib, "heif_context_free");
-    ReadFromFile read_file = (ReadFromFile) dlsym(lib, "heif_context_read_from_file");
-    ImageCount image_count = (ImageCount) dlsym(lib, "heif_context_get_number_of_top_level_images");
-    ImageIds image_ids = (ImageIds) dlsym(lib, "heif_context_get_list_of_top_level_image_IDs");
-    ImageHandle image_handle = (ImageHandle) dlsym(lib, "heif_context_get_image_handle");
-    HandleRelease handle_release = (HandleRelease) dlsym(lib, "heif_image_handle_release");
-    Decode decode = (Decode) dlsym(lib, "heif_decode_image");
-    Plane plane = (Plane) dlsym(lib, "heif_image_get_plane_readonly");
-    Dimension get_width = (Dimension) dlsym(lib, "heif_image_get_width");
-    Dimension get_height = (Dimension) dlsym(lib, "heif_image_get_height");
-    ImageRelease image_release = (ImageRelease) dlsym(lib, "heif_image_release");
-    if (!ctx_alloc || !ctx_free || !read_file || !image_count || !image_ids || !image_handle || !handle_release
-        || !decode || !plane || !get_width || !get_height || !image_release) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "libheif is missing required functions");
-        return NULL;
-    }
-    void *ctx = ctx_alloc();
-    HeifError err = read_file(ctx, source, NULL);
+    HeifError err = api.read_file(ctx, source, NULL);
     if (err.code != 0) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "%s", err.message ? err.message : "unreadable HEIC file");
-        ctx_free(ctx);
+        put_message(message, err.message ? err.message : "unreadable HEIC file");
+        api.ctx_free(ctx);
         return NULL;
     }
-    int total = image_count(ctx);
-    if (total < count) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "the file holds %d images, %d expected", total, count);
-        ctx_free(ctx);
+    int count = api.image_count(ctx);
+    HeicFile *file = calloc(1, sizeof(HeicFile));
+    uint32_t *ids = count > 0 ? calloc((size_t) count, sizeof(uint32_t)) : NULL;
+    if (file == NULL || (count > 0 && ids == NULL)) {
+        free(file);
+        free(ids);
+        api.ctx_free(ctx);
+        put_message(message, "out of memory");
         return NULL;
     }
-    uint32_t *ids = g_new0(uint32_t, total);
-    image_ids(ctx, ids, total);
-    GPtrArray *frames = g_ptr_array_new_with_free_func(g_free);
-    gboolean ok = TRUE;
-    for (int i = 0; i < count && ok; i++) {
-        void *handle = NULL;
-        void *img = NULL;
-        err = image_handle(ctx, ids[i], &handle);
-        if (err.code == 0) err = decode(handle, &img, COLORSPACE_RGB, CHROMA_RGBA, NULL);
-        if (err.code != 0) {
-            g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "frame %d: %s", i, err.message ? err.message : "decode failed");
-            ok = FALSE;
-        } else {
-            int stride = 0;
-            const uint8_t *data = plane(img, CHANNEL_INTERLEAVED, &stride);
-            int w = get_width(img, CHANNEL_INTERLEAVED);
-            int h = get_height(img, CHANNEL_INTERLEAVED);
-            GdkPixbuf *pb = data && w > 0 && h > 0 ? frame_pixbuf(data, stride, w, h) : NULL;
-            gchar *name = g_strdup_printf("frame-%02d.png", i);
-            gchar *path = g_build_filename(dir, name, NULL);
-            g_free(name);
-            if (pb == NULL) {
-                g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "frame %d has no pixels", i);
-                ok = FALSE;
-                g_free(path);
-            } else if (!gdk_pixbuf_save(pb, path, "png", error, NULL)) {
-                ok = FALSE;
-                g_free(path);
-            } else {
-                g_ptr_array_add(frames, path);
-            }
-            if (pb) g_object_unref(pb);
-        }
-        if (img) image_release(img);
-        if (handle) handle_release(handle);
-    }
-    g_free(ids);
-    ctx_free(ctx);
-    if (!ok) {
-        g_ptr_array_free(frames, TRUE);
-        return NULL;
-    }
-    g_ptr_array_add(frames, NULL);
-    return (gchar **) g_ptr_array_free(frames, FALSE);
-}
-
-GMappedFile *singularity_heic_map(const char *source, const guint8 **bytes,
-                                  gsize *size, GError **error) {
-    GMappedFile *file = g_mapped_file_new(source, FALSE, error);
-    if (file) {
-        *bytes = (const guint8 *) g_mapped_file_get_contents(file);
-        *size = g_mapped_file_get_length(file);
-    }
+    if (count > 0) api.image_ids(ctx, ids, count);
+    file->ctx = ctx;
+    file->ids = ids;
+    file->total = count;
+    *total = count;
     return file;
 }
 
-void singularity_heic_unmap(GMappedFile *file) {
-    g_mapped_file_unref(file);
+int singularity_heic_decode_frame(void *handle_file, int index, uint8_t **pixels, int *width, int *height,
+                                  char **message) {
+    HeicFile *file = handle_file;
+    HeifApi api;
+    *pixels = NULL;
+    if (!heif_api(&api, message)) return 0;
+    if (file == NULL || index < 0 || index >= file->total) {
+        put_frame_message(message, index, "decode failed");
+        return 0;
+    }
+    void *handle = NULL;
+    void *img = NULL;
+    int ok = 0;
+    HeifError err = api.image_handle(file->ctx, file->ids[index], &handle);
+    if (err.code == 0) err = api.decode(handle, &img, COLORSPACE_RGB, CHROMA_RGBA, NULL);
+    if (err.code != 0) {
+        put_frame_message(message, index, err.message ? err.message : "decode failed");
+    } else {
+        int stride = 0;
+        const uint8_t *data = api.plane(img, CHANNEL_INTERLEAVED, &stride);
+        int w = api.get_width(img, CHANNEL_INTERLEAVED);
+        int h = api.get_height(img, CHANNEL_INTERLEAVED);
+        if (data == NULL || w <= 0 || h <= 0 || stride <= 0 || w > stride / 4) {
+            {
+                char buffer[64];
+                snprintf(buffer, sizeof buffer, "frame %d has no pixels", index);
+                put_message(message, buffer);
+            }
+        } else {
+            size_t row = (size_t) w * 4;
+            uint8_t *copy = malloc(row * (size_t) h);
+            if (copy == NULL) {
+                {
+                char buffer[64];
+                snprintf(buffer, sizeof buffer, "frame %d has no pixels", index);
+                put_message(message, buffer);
+            }
+            } else {
+                for (int y = 0; y < h; y++) memcpy(copy + (size_t) y * row, data + (size_t) y * (size_t) stride, row);
+                *pixels = copy;
+                *width = w;
+                *height = h;
+                ok = 1;
+            }
+        }
+    }
+    if (img) api.image_release(img);
+    if (handle) api.handle_release(handle);
+    return ok;
+}
+
+void singularity_heic_free(void *memory) {
+    free(memory);
+}
+
+void singularity_heic_close(void *handle_file) {
+    HeicFile *file = handle_file;
+    if (file == NULL) return;
+    HeifApi api;
+    char *ignored = NULL;
+    if (heif_api(&api, &ignored)) api.ctx_free(file->ctx);
+    free(ignored);
+    free(file->ids);
+    free(file);
 }

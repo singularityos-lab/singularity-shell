@@ -1,0 +1,812 @@
+package shell
+
+import keyfile
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+
+enum CrashSourceKind {
+    Handler
+    Coredumpctl
+    Launcher
+}
+
+fn CrashSourceKindId(kind CrashSourceKind) String {
+    match kind {
+        Handler: "handler"
+        Coredumpctl: "coredumpctl"
+        Launcher: "launcher"
+    }
+}
+
+fn CrashSourceKindFromId(id String) Option<CrashSourceKind> {
+    const value = gio.Utf8Strdown(gio.StrStrip(id))
+    if value == "handler" return .Some(.Handler)
+    if value == "coredumpctl" return .Some(.Coredumpctl)
+    if value == "launcher" return .Some(.Launcher)
+    .None
+}
+
+fn CrashReportGroup() String { "Crash" }
+
+struct CrashReport {
+    Source CrashSourceKind
+    Pid i32
+    Uid i32
+    SignalNumber i32
+    Timestamp i64
+    Executable String
+    CommandLine String
+    AppId String
+    DesktopFile String
+    CorePath String
+    Backtrace String
+    BacktraceTool String
+    AppName String
+    AppVersion String
+    BugUrl String
+    OsName String
+    Kernel String
+    ReportPath String
+    Seen bool
+
+    fn Clone(self) CrashReport {
+        CrashReport {
+            Source = self.Source
+            Pid = self.Pid
+            Uid = self.Uid
+            SignalNumber = self.SignalNumber
+            Timestamp = self.Timestamp
+            Executable = text.Copy(self.Executable)
+            CommandLine = text.Copy(self.CommandLine)
+            AppId = text.Copy(self.AppId)
+            DesktopFile = text.Copy(self.DesktopFile)
+            CorePath = text.Copy(self.CorePath)
+            Backtrace = text.Copy(self.Backtrace)
+            BacktraceTool = text.Copy(self.BacktraceTool)
+            AppName = text.Copy(self.AppName)
+            AppVersion = text.Copy(self.AppVersion)
+            BugUrl = text.Copy(self.BugUrl)
+            OsName = text.Copy(self.OsName)
+            Kernel = text.Copy(self.Kernel)
+            ReportPath = text.Copy(self.ReportPath)
+            Seen = self.Seen
+        }
+    }
+
+    fn Key(self) String {
+        format.I32(self.Pid) + ":" + gio.PathBasename(self.Executable)
+    }
+
+    fn DisplayName(self) String {
+        if self.AppName != "" return text.Copy(self.AppName)
+        if self.AppId != "" return text.Copy(self.AppId)
+        if self.Executable != "" return gio.PathBasename(self.Executable)
+        ""
+    }
+
+    fn MarkSeen(&self) bool {
+        if self.ReportPath == "" return false
+        var kf = match keyfile.Open(self.ReportPath, keyfile.Flags { KeepComments = true KeepTranslations = false }) {
+            Ok(opened): opened
+            Err(problem): {
+                discard problem
+                return false
+            }
+        }
+        kf.SetString(CrashReportGroup(), "Seen", "true")
+        if self.Backtrace != "" {
+            kf.SetString(CrashReportGroup(), "Backtrace", CrashEscapeBlock(self.Backtrace))
+            kf.SetString(CrashReportGroup(), "BacktraceTool", self.BacktraceTool)
+        }
+        if self.CorePath == "" {
+            match kf.RemoveKey(CrashReportGroup(), "Core") {
+                Ok: {}
+                Err(problem): {
+                    discard problem
+                    return false
+                }
+            }
+        }
+        match gio.FileSetContents(self.ReportPath, bytes.FromText(kf.Text())) {
+            Ok: {}
+            Err(failure): {
+                discard failure
+                return false
+            }
+        }
+        self.Seen = true
+        true
+    }
+
+    fn FormatTime(self) String {
+        if self.Timestamp <= 0 return ""
+        const dt = gio.NewDateTimeFromUnixLocal(self.Timestamp) else { return "" }
+        const formatted = dt.Format("%Y-%m-%d %H:%M:%S") else { return "" }
+        formatted
+    }
+
+    fn ToText(self) String {
+        var out = "Crash Report\n"
+        out = out + crashReportLine("App", self.DisplayName())
+        out = out + crashReportLine("App ID", self.AppId)
+        out = out + crashReportLine("Version", self.AppVersion)
+        out = out + crashReportLine("Executable", self.Executable)
+        out = out + crashReportLine("Command Line", self.CommandLine)
+        var pidText = ""
+        if self.Pid > 0 { pidText = format.I32(self.Pid) }
+        out = out + crashReportLine("Process ID", pidText)
+        out = out + crashReportLine("Signal", CrashSignalLabel(self.SignalNumber))
+        out = out + crashReportLine("Time", self.FormatTime())
+        out = out + crashReportLine("Operating System", self.OsName)
+        out = out + crashReportLine("Kernel", self.Kernel)
+        out = out + crashReportLine("Collected By", CrashSourceLabel(self.Source))
+        out = out + "\nBacktrace"
+        if self.BacktraceTool != "" { out = out + " (" + self.BacktraceTool + ")" }
+        out = out + "\n"
+        if self.Backtrace != "" {
+            out = out + gio.StrStrip(self.Backtrace)
+        } else {
+            out = out + "Not available"
+        }
+        out + "\n"
+    }
+}
+
+fn NewCrashReport() CrashReport {
+    CrashReport {
+        Source = .Launcher
+        Pid = 0
+        Uid = -1
+        SignalNumber = 0
+        Timestamp = 0
+        Executable = ""
+        CommandLine = ""
+        AppId = ""
+        DesktopFile = ""
+        CorePath = ""
+        Backtrace = ""
+        BacktraceTool = ""
+        AppName = ""
+        AppVersion = ""
+        BugUrl = ""
+        OsName = ""
+        Kernel = ""
+        ReportPath = ""
+        Seen = false
+    }
+}
+
+fn crashReportLine(label String, value String) String {
+    if value == "" return ""
+    label + ": " + value + "\n"
+}
+
+fn CrashReportFromKeyfileData(data String, path String) Option<CrashReport> {
+    const kf = match keyfile.Parse(data, keyfile.NoFlags()) {
+        Ok(parsed): parsed
+        Err(problem): {
+            discard problem
+            return .None
+        }
+    }
+    if !kf.HasGroup(CrashReportGroup()) return .None
+    var report = NewCrashReport()
+    report.ReportPath = text.Copy(path)
+    match CrashSourceKindFromId(crashReadString(kf, "Source")) {
+        Some(kind): { report.Source = kind }
+        None: { report.Source = .Handler }
+    }
+    report.Pid = crashReadInt(kf, "Pid", 0)
+    report.Uid = crashReadInt(kf, "Uid", -1)
+    report.SignalNumber = crashReadInt(kf, "Signal", 0)
+    report.Timestamp = reals.Whole(crashReadDouble(kf, "Time", 0.0))
+    report.Executable = crashReadString(kf, "Executable")
+    report.CommandLine = crashReadString(kf, "CommandLine")
+    report.DesktopFile = crashReadString(kf, "DesktopFile")
+    report.AppId = crashReadString(kf, "AppId")
+    if report.AppId == "" && report.DesktopFile != "" {
+        report.AppId = CrashAppIdFromDesktopPath(report.DesktopFile)
+    }
+    report.CorePath = crashReadString(kf, "Core")
+    if report.CorePath != "" && !gio.PathIsAbsolute(report.CorePath) && path != "" {
+        report.CorePath = gio.BuildFilename(gio.PathDirname(path), report.CorePath)
+    }
+    report.Backtrace = CrashUnescapeBlock(crashReadString(kf, "Backtrace"))
+    report.BacktraceTool = crashReadString(kf, "BacktraceTool")
+    report.Seen = crashReadString(kf, "Seen") == "true"
+    if report.Pid <= 0 || report.Executable == "" return .None
+    .Some(report)
+}
+
+fn CrashReportFromFile(path String) Option<CrashReport> {
+    const data = fs.ReadTextSync(path, 16777216) else { return .None }
+    CrashReportFromKeyfileData(data, path)
+}
+
+fn crashReadString(kf keyfile.KeyFile, key String) String {
+    if !kf.HasKey(CrashReportGroup(), key) return ""
+    match kf.String(CrashReportGroup(), key) {
+        Ok(found): gio.StrStrip(found)
+        Err(problem): {
+            discard problem
+            ""
+        }
+    }
+}
+
+fn crashReadInt(kf keyfile.KeyFile, key String, fallback i32) i32 {
+    const value = crashReadString(kf, key)
+    if value == "" return fallback
+    const parsed = sinty.TryParseInt64(value) else { return fallback }
+    sinty.CastI32(parsed)
+}
+
+fn crashReadDouble(kf keyfile.KeyFile, key String, fallback f64) f64 {
+    const value = crashReadString(kf, key)
+    if value == "" return fallback
+    const parsed = sinty.TryParseDouble(value) else { return fallback }
+    parsed
+}
+
+fn CrashEscapeBlock(value String) String {
+    gio.StrReplace(gio.StrReplace(value, "\\", "\\\\"), "\n", "\\n")
+}
+
+fn CrashUnescapeBlock(value String) String {
+    var builder = text.NewBuilder()
+    var escaped = false
+    const length = text.ByteLen(value)
+    var index u64 = 0
+    while index < length {
+        const byte = text.ByteAt(value, index) else { 0 }
+        index += 1
+        if escaped {
+            if byte == 110 {
+                discard builder.WriteCodePoint(10)
+            } else {
+                discard builder.WriteCodePoint(byte)
+            }
+            escaped = false
+            continue
+        }
+        if byte == 92 {
+            escaped = true
+            continue
+        }
+        discard builder.WriteCodePoint(byte)
+    }
+    const result = builder.Finish() else { return "" }
+    result
+}
+
+fn CrashAppIdFromDesktopPath(path String) String {
+    const baseName = gio.PathBasename(path)
+    if !text.EndsWith(baseName, ".desktop") return baseName
+    const trimmed = text.Slice(baseName, 0, text.ByteLen(baseName) - 8) else { return baseName }
+    trimmed
+}
+
+fn CrashSourceLabel(kind CrashSourceKind) String {
+    match kind {
+        Handler: "Singularity crash handler"
+        Coredumpctl: "systemd-coredump"
+        Launcher: "App launcher"
+    }
+}
+
+fn CrashSignalName(number i32) String {
+    if number == 4 return "SIGILL"
+    if number == 5 return "SIGTRAP"
+    if number == 6 return "SIGABRT"
+    if number == 7 return "SIGBUS"
+    if number == 8 return "SIGFPE"
+    if number == 11 return "SIGSEGV"
+    if number == 31 return "SIGSYS"
+    if number > 0 return "SIG" + format.I32(number)
+    ""
+}
+
+fn CrashSignalDescription(number i32) String {
+    if number == 4 return "Illegal instruction"
+    if number == 5 return "Trace or breakpoint trap"
+    if number == 6 return "Aborted"
+    if number == 7 return "Bus error"
+    if number == 8 return "Arithmetic exception"
+    if number == 11 return "Segmentation fault"
+    if number == 31 return "Bad system call"
+    ""
+}
+
+fn CrashSignalLabel(number i32) String {
+    const name = CrashSignalName(number)
+    const description = CrashSignalDescription(number)
+    if name == "" return ""
+    if description != "" return name + " (" + description + ")"
+    name
+}
+
+fn CrashIsCrashSignal(number i32) bool {
+    number == 4 || number == 5 || number == 6 || number == 7 || number == 8 || number == 11 || number == 31
+}
+
+fn CrashTrimBacktrace(value String, maxLines i32) String {
+    var body = text.Copy(value)
+    match text.Find(body, "\nThread ") {
+        Some(threads): {
+            if text.Contains(body, "Core was generated") {
+                const tail = text.Slice(body, threads + 1, text.ByteLen(body)) else { "" }
+                body = tail
+            }
+        }
+        None: {}
+    }
+    const lines = gio.StrSplit(body, "\n")
+    var out = ""
+    var kept = 0
+    var index = 0
+    while index < lines.Len() {
+        const line = col.TextAt(lines, index)
+        index += 1
+        if text.StartsWith(line, "[New LWP") || text.StartsWith(line, "[Thread debugging")
+            || text.StartsWith(line, "Using host libthread_db") || text.StartsWith(line, "warning: Can't open file")
+            || text.StartsWith(line, "Downloading") continue
+        if kept >= maxLines {
+            out = out + "...\n"
+            break
+        }
+        out = out + line + "\n"
+        kept += 1
+    }
+    gio.StrStrip(out)
+}
+
+fn CrashExtractCoredumpctlStack(info String) String {
+    const start = text.Find(info, "Stack trace of thread") else { return "" }
+    const tail = text.Slice(info, start, text.ByteLen(info)) else { return "" }
+    var block = text.Copy(tail)
+    match text.Find(tail, "\n\n\n") {
+        Some(end): {
+            if end > 0 {
+                const head = text.Slice(tail, 0, end) else { "" }
+                block = head
+            }
+        }
+        None: {}
+    }
+    const lines = gio.StrSplit(gio.StrStrip(block), "\n")
+    var out = ""
+    var index = 0
+    while index < lines.Len() {
+        const clean = gio.StrStrip(col.TextAt(lines, index))
+        index += 1
+        if clean == "" continue
+        if text.ByteLen(out) > 0 { out = out + "\n" }
+        if text.StartsWith(clean, "#") {
+            out = out + "  " + clean
+        } else {
+            out = out + clean
+        }
+    }
+    out
+}
+
+struct CrashAppMetadata {
+    Version String
+    BugUrl String
+}
+
+fn NewCrashAppMetadata() CrashAppMetadata {
+    CrashAppMetadata { Version = "" BugUrl = "" }
+}
+
+fn crashFirstGroup(pattern String, subject String) Option<String> {
+    const re = match gio.NewRegex(pattern, 0, 0) {
+        Ok(compiled): compiled
+        Err(failure): {
+            discard failure
+            return .None
+        }
+    }
+    const found = re.Match(subject)
+    if !found.Matches() return .None
+    found.Fetch(1)
+}
+
+fn CrashMetainfoVersion(xml String) String {
+    const version = crashFirstGroup("<release\\b[^>]*\\bversion=\"([^\"]+)\"", xml) else { return "" }
+    gio.StrStrip(version)
+}
+
+fn CrashMetainfoBugUrl(xml String) String {
+    const url = crashFirstGroup("<url\\b[^>]*\\btype=\"bugtracker\"[^>]*>\\s*([^<\\s]+)\\s*</url>", xml) else { return "" }
+    CrashSanitizeUrl(.Some(url))
+}
+
+fn CrashSanitizeUrl(url Option<String>) String {
+    const raw = url else { return "" }
+    const value = gio.StrReplace(gio.StrStrip(raw), "&amp;", "&")
+    const lower = gio.Utf8Strdown(value)
+    if !text.StartsWith(lower, "https://") && !text.StartsWith(lower, "http://") return ""
+    if text.Contains(value, " ") || text.Contains(value, "\n") return ""
+    value
+}
+
+enum CrashVerdict {
+    Show
+    Repeated
+    Suppress
+}
+
+struct CrashRateLimiter {
+    WindowSeconds i32
+    MaxPerApp i32
+    GlobalWindowSeconds i32
+    MaxGlobal i32
+    perApp col.Map<col.Vec<i64>>
+    global col.Vec<i64>
+
+    fn Check(&self, app String, now i64) CrashVerdict {
+        crashPrune(&self.global, now - i64.From(self.GlobalWindowSeconds))
+        if !self.perApp.Has(app) { self.perApp.Set(app, col.NewVec<i64>()) }
+        const windowStart = now - i64.From(self.WindowSeconds)
+        discard self.perApp.Edit(app, fn(&entries col.Vec<i64>) void capture(windowStart) { crashPrune(&entries, windowStart) })
+        var count = 0
+        discard self.perApp.Visit(app, fn(entries col.Vec<i64>) void capture(&count) { count = entries.Len() })
+        if self.global.Len() >= self.MaxGlobal return .Suppress
+        if count >= self.MaxPerApp return .Suppress
+        discard self.perApp.Edit(app, fn(&entries col.Vec<i64>) void capture(now) { entries.Push(now) })
+        self.global.Push(now)
+        if count + 1 == self.MaxPerApp return .Repeated
+        .Show
+    }
+}
+
+fn NewCrashRateLimiter(windowSeconds i32, maxPerApp i32, globalWindowSeconds i32, maxGlobal i32) CrashRateLimiter {
+    CrashRateLimiter {
+        WindowSeconds = windowSeconds
+        MaxPerApp = maxPerApp
+        GlobalWindowSeconds = globalWindowSeconds
+        MaxGlobal = maxGlobal
+        perApp = col.NewMap<col.Vec<i64>>()
+        global = col.NewVec<i64>()
+    }
+}
+
+fn NewDefaultCrashRateLimiter() CrashRateLimiter {
+    NewCrashRateLimiter(600, 3, 60, 5)
+}
+
+fn crashPrune(&entries col.Vec<i64>, cutoff i64) void {
+    while entries.Len() > 0 {
+        var first i64 = 0
+        entries.Visit(0, fn(value i64) void capture(&first) { first = value })
+        if first > cutoff return
+        discard entries.RemoveAt(0)
+    }
+}
+
+fn CrashSelectSources(requested String, handlerPresent bool, coredumpctlPresent bool) col.Vec<CrashSourceKind> {
+    var result = col.NewVec<CrashSourceKind>()
+    const value = gio.Utf8Strdown(gio.StrStrip(requested))
+    if value == "" || value == "auto" {
+        if handlerPresent { result.Push(.Handler) }
+        if coredumpctlPresent { result.Push(.Coredumpctl) }
+        result.Push(.Launcher)
+        return result
+    }
+    if value == "none" return result
+    const parts = gio.StrSplit(value, ",")
+    var index = 0
+    while index < parts.Len() {
+        const part = col.TextAt(parts, index)
+        index += 1
+        const kind = CrashSourceKindFromId(part) else { continue }
+        if crashHasKind(result, kind) continue
+        result.Push(kind)
+    }
+    result
+}
+
+fn crashHasKind(list col.Vec<CrashSourceKind>, wanted CrashSourceKind) bool {
+    var found = false
+    var index = 0
+    while index < list.Len() {
+        list.Visit(index, fn(kind CrashSourceKind) void capture(wanted, &found) {
+            if CrashSourceKindId(kind) == CrashSourceKindId(wanted) { found = true }
+        })
+        index += 1
+    }
+    found
+}
+
+fn CrashPatternUsesHandler(corePattern String) bool {
+    text.StartsWith(corePattern, "|") && text.Contains(corePattern, "singularity-crash-handler")
+}
+
+fn CrashPatternUsesCoredump(corePattern String) bool {
+    text.StartsWith(corePattern, "|") && text.Contains(corePattern, "systemd-coredump")
+}
+
+fn CrashParseCoredumpName(name String, uid i32, sinceUsec i64) Option<CrashReport> {
+    if !text.StartsWith(name, "core.") return .None
+    const rest = text.Slice(name, 5, text.ByteLen(name)) else { return .None }
+    const parts = gio.StrSplit(rest, ".")
+    var n = parts.Len()
+    if n > 0 {
+        const last = col.TextAt(parts, n - 1)
+        if last == "zst" || last == "xz" || last == "lz4" { n -= 1 }
+    }
+    if n < 5 return .None
+    const usec = sinty.TryParseInt64(col.TextAt(parts, n - 1)) else { return .None }
+    const pid = sinty.TryParseInt64(col.TextAt(parts, n - 2)) else { return .None }
+    if text.ByteLen(col.TextAt(parts, n - 3)) != 32 return .None
+    const owner = sinty.TryParseInt64(col.TextAt(parts, n - 4)) else { return .None }
+    if usec <= sinceUsec || pid <= 0 return .None
+    if uid >= 0 && owner != i64.From(uid) return .None
+    var report = NewCrashReport()
+    report.Source = .Coredumpctl
+    report.Timestamp = usec / 1000000
+    report.Pid = sinty.CastI32(pid)
+    report.Uid = sinty.CastI32(owner)
+    var head = col.NewVec<String>()
+    var index = 0
+    while index < n - 4 {
+        head.Push(col.TextAt(parts, index))
+        index += 1
+    }
+    report.Executable = crashUnescapeComm(gio.StrJoinv(".", head))
+    .Some(report)
+}
+
+fn crashUnescapeComm(comm String) String {
+    if !text.Contains(comm, "\\x") return text.Copy(comm)
+    var builder = text.NewBuilder()
+    const length = text.ByteLen(comm)
+    var index u64 = 0
+    while index < length {
+        const byte = text.ByteAt(comm, index) else { 0 }
+        if byte == 92 && index + 3 < length {
+            const marker = text.ByteAt(comm, index + 1) else { 0 }
+            const high = text.ByteAt(comm, index + 2) else { 0 }
+            const low = text.ByteAt(comm, index + 3) else { 0 }
+            if marker == 120 && gio.AsciiIsxdigit(high) && gio.AsciiIsxdigit(low) {
+                const value = gio.AsciiXdigitValue(high) * 16 + gio.AsciiXdigitValue(low)
+                discard builder.WriteCodePoint(u64.From(sinty.CastU8(i64.From(value))))
+                index += 4
+                continue
+            }
+        }
+        discard builder.WriteCodePoint(byte)
+        index += 1
+    }
+    const result = builder.Finish() else { return "" }
+    result
+}
+
+fn CrashStackFromJournal(messages col.Vec<String>, pid i32) String {
+    const head = "Process " + format.I32(pid) + " ("
+    var index = messages.Len() - 1
+    while index >= 0 {
+        const message = col.TextAt(messages, index)
+        if text.StartsWith(message, head) return CrashExtractCoredumpctlStack(message)
+        index -= 1
+    }
+    ""
+}
+
+fn crashTakeInt(&object tree.Object, key String) Option<i64> {
+    const value = object.Take(key) else { return .None }
+    .Some(sjson.IntOf(value))
+}
+
+fn crashTakeText(&object tree.Object, key String) Option<Option<String>> {
+    const value = object.Take(key) else { return .None }
+    .Some(sjson.TextOf(value))
+}
+
+fn CrashParseCoredumpctlJson(json String, uid i32, sinceUsec i64) col.Vec<CrashReport> {
+    var result = col.NewVec<CrashReport>()
+    const root = tree.Parse(json) else { return result }
+    var items = match root {
+        Array(list): list
+        _: {
+            return result
+        }
+    }
+    while true {
+        const node = items.PopFront() else { break }
+        var object = match node {
+            Object(found): found
+            _: {
+                continue
+            }
+        }
+        var time i64 = 0
+        match crashTakeInt(&object, "time") {
+            Some(value): { time = value }
+            None: {}
+        }
+        if time <= sinceUsec continue
+        const ownerValue = crashTakeInt(&object, "uid")
+        match ownerValue {
+            Some(owner): {
+                if uid >= 0 && owner != i64.From(uid) continue
+            }
+            None: {}
+        }
+        var report = NewCrashReport()
+        report.Source = .Coredumpctl
+        report.Timestamp = time / 1000000
+        match crashTakeInt(&object, "pid") {
+            Some(value): { report.Pid = sinty.CastI32(value) }
+            None: { report.Pid = 0 }
+        }
+        match ownerValue {
+            Some(value): { report.Uid = sinty.CastI32(value) }
+            None: { report.Uid = -1 }
+        }
+        match crashTakeInt(&object, "sig") {
+            Some(value): { report.SignalNumber = sinty.CastI32(value) }
+            None: { report.SignalNumber = 0 }
+        }
+        match crashTakeText(&object, "exe") {
+            Some(found): {
+                match found {
+                    Some(exe): { report.Executable = exe }
+                    None: { report.Executable = "" }
+                }
+            }
+            None: { report.Executable = "" }
+        }
+        match crashTakeText(&object, "corefile") {
+            Some(found): {
+                var state = ""
+                match found {
+                    Some(value): { state = value }
+                    None: {}
+                }
+                if state == "present" { report.CorePath = "coredumpctl:" + format.I32(report.Pid) }
+            }
+            None: {}
+        }
+        if report.Pid > 0 && report.Executable != "" { result.Push(report) }
+    }
+    result
+}
+
+fn crashListDir(path String) Option<col.Vec<String>> {
+    var dir = match fs.OpenDir(path) {
+        Ok(opened): opened
+        Err(failure): {
+            discard failure
+            return .None
+        }
+    }
+    var names = col.NewVec<String>()
+    while true {
+        const next = dir.Next() else { break }
+        const name = next else { break }
+        names.Push(name)
+    }
+    discard dir.Close()
+    .Some(names)
+}
+
+fn CrashDpkgVersion(root String, path String) Option<String> {
+    const names = crashListDir(gio.BuildFilename(root, "info")) else { return .None }
+    var owner Option<String> = .None
+    var index = 0
+    while index < names.Len() {
+        match owner {
+            Some(found): {
+                discard found
+                break
+            }
+            None: {}
+        }
+        const name = col.TextAt(names, index)
+        index += 1
+        if !text.EndsWith(name, ".list") continue
+        const listing = fs.ReadTextSync(gio.BuildFilename3(root, "info", name), 16777216) else { continue }
+        const lines = gio.StrSplit(listing, "\n")
+        var line = 0
+        while line < lines.Len() {
+            if col.TextAt(lines, line) == path {
+                const listName = text.Slice(name, 0, text.ByteLen(name) - 5) else { "" }
+                var ownerName = listName
+                match text.Find(ownerName, ":") {
+                    Some(colon): {
+                        if colon > 0 {
+                            const head = text.Slice(ownerName, 0, colon) else { "" }
+                            ownerName = head
+                        }
+                    }
+                    None: {}
+                }
+                owner = .Some(ownerName)
+                break
+            }
+            line += 1
+        }
+    }
+    const wanted = owner else { return .None }
+    const status = fs.ReadTextSync(gio.BuildFilename(root, "status"), 268435456) else { return .None }
+    const blocks = gio.StrSplit(status, "\n\n")
+    var block = 0
+    while block < blocks.Len() {
+        var pkg Option<String> = .None
+        var version Option<String> = .None
+        var installed = false
+        const fields = gio.StrSplit(col.TextAt(blocks, block), "\n")
+        block += 1
+        var field = 0
+        while field < fields.Len() {
+            const line = col.TextAt(fields, field)
+            field += 1
+            if text.StartsWith(line, "Package: ") {
+                const rest = text.Slice(line, 9, text.ByteLen(line)) else { "" }
+                pkg = .Some(gio.StrStrip(rest))
+                continue
+            }
+            if text.StartsWith(line, "Version: ") {
+                const rest = text.Slice(line, 9, text.ByteLen(line)) else { "" }
+                version = .Some(gio.StrStrip(rest))
+                continue
+            }
+            if text.StartsWith(line, "Status: ") { installed = text.EndsWith(line, " installed") }
+        }
+        const found = pkg else { continue }
+        if found == wanted && installed {
+            match version {
+                Some(value): {
+                    return .Some(value)
+                }
+                None: {}
+            }
+        }
+    }
+    .None
+}
+
+fn CrashPacmanVersion(localDb String, path String) Option<String> {
+    var rel = text.Copy(path)
+    if text.StartsWith(path, "/") {
+        const tail = text.Slice(path, 1, text.ByteLen(path)) else { "" }
+        rel = tail
+    }
+    const names = crashListDir(localDb) else { return .None }
+    var index = 0
+    while index < names.Len() {
+        const name = col.TextAt(names, index)
+        index += 1
+        const files = fs.ReadTextSync(gio.BuildFilename3(localDb, name, "files"), 268435456) else { continue }
+        const lines = gio.StrSplit(files, "\n")
+        var listed = false
+        var line = 0
+        while line < lines.Len() {
+            if col.TextAt(lines, line) == rel {
+                listed = true
+                break
+            }
+            line += 1
+        }
+        if !listed continue
+        const desc = fs.ReadTextSync(gio.BuildFilename3(localDb, name, "desc"), 16777216) else { return .None }
+        const descLines = gio.StrSplit(desc, "\n")
+        var at = 0
+        while at + 1 < descLines.Len() {
+            if col.TextAt(descLines, at) == "%VERSION%" return .Some(gio.StrStrip(col.TextAt(descLines, at + 1)))
+            at += 1
+        }
+        return .None
+    }
+    .None
+}

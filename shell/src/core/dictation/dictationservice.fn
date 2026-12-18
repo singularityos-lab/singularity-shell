@@ -1,0 +1,495 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.text
+
+/// Singularity.Dictation.DictationState.
+enum DictationState {
+    Idle
+    Listening
+    Finishing
+}
+
+fn dictationBars() i32 { 5 }
+fn dictationPauseMs() u32 { 900 }
+fn dictationNoSpeechMs() u32 { 8000 }
+fn dictationFrameMs() u32 { 33 }
+fn dictationPulseMs() u32 { 1200 }
+
+/// What DictationService::delivered carries.
+struct DictationDelivery {
+    Text String
+    ThroughInputMethod bool
+}
+
+struct dictationServiceState {
+    constructed bool
+    state DictationState
+    preview String
+    level f64
+    engineId String
+    settings Option<gio.Settings>
+    engine Option<DictationEngine>
+    recorder Option<AudioCapture>
+    detector SilenceDetector
+    levels col.Vec<f64>
+    pauseSent bool
+    elapsedMs u32
+    frameTimer u32
+    finishTimeout u32
+    startedUs i64
+    language String
+    sessionText String
+    delivered sinty.HandlersOf<DictationDelivery>
+    notify sinty.HandlersOf<String>
+}
+
+@threadlocal
+var dictationService dictationServiceState = dictationServiceState {
+    constructed = false state = .Idle preview = "" level = 0.0 engineId = "" settings = .None engine = .None
+    recorder = .None detector = NewSilenceDetector() levels = col.NewVec<f64>() pauseSent = false elapsedMs = 0
+    frameTimer = 0 finishTimeout = 0 startedUs = 0 language = "auto" sessionText = ""
+    delivered = sinty.NewHandlersOf<DictationDelivery>() notify = sinty.NewHandlersOf<String>()
+}
+
+fn dictationZeroLevels() col.Vec<f64> {
+    var levels = col.NewVec<f64>()
+    var i = 0
+    while i < dictationBars() {
+        levels.Push(0.0)
+        i += 1
+    }
+    levels
+}
+
+/// Singularity.Dictation.DictationService: microphone to engine to the focused field.
+struct DictationService {}
+
+/// DictationService.get_default.
+fn DictationServiceDefault() DictationService {
+    const constructed = dictationService.Edit(fn(&s dictationServiceState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { dictationServiceConstruct() }
+    DictationService {}
+}
+
+fn dictationServiceConstruct() void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    dictationService.Edit(fn(&s dictationServiceState) void capture(settings) {
+        s.settings = .Some(settings)
+        s.levels = dictationZeroLevels()
+    })
+    const ime = InputMethodServiceDefault()
+    discard ime.OnEscapePressed(fn() void {
+        const dictation = DictationServiceDefault()
+        if dictation.Busy() { dictation.Cancel() }
+    })
+    discard ime.OnDictationClicked(fn() void {
+        const dictation = DictationServiceDefault()
+        if dictation.State() == DictationState.Listening { dictation.Stop() }
+    })
+}
+
+/// DictationService.command_language: the voice-command language for a dictation-language setting.
+fn DictationCommandLanguage(setting String) String {
+    if setting != "" && setting != "auto" return text.Copy(setting)
+    var found = ""
+    const names = gio.LanguageNames()
+    var i = 0
+    while i < names.Len() && found == "" {
+        const name = names.At(i) else { break }
+        if text.StartsWith(name, "it") { found = "it" }
+        if found == "" && text.StartsWith(name, "en") { found = "en" }
+        i += 1
+    }
+    if found == "" return "auto"
+    found
+}
+
+fn dictationNotifyProblem(message String) void {
+    sinty.OsdOverlayDefault().ShowOsd("microphone-disabled-symbolic", -1.0, message)
+}
+
+methods DictationService {
+    fn settings(self) gio.Settings {
+        const found = dictationService.Edit(fn(&s dictationServiceState) Option<gio.Settings> { s.settings })
+        match found {
+            Some(settings): settings
+            None: gio.NewSettings("dev.sinty.desktop")
+        }
+    }
+
+    fn notifyProperty(self, name String) void {
+        const batch = dictationService.Edit(fn(&s dictationServiceState) sinty.HandlerBatchOf<String> { s.notify.Take() })
+        batch.Call(text.Copy(name))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($batch)
+        dictationService.Edit(fn(&s dictationServiceState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.notify.Restore($restored)
+        })
+    }
+
+    fn emitDelivered(self, words String, throughInputMethod bool) void {
+        const batch = dictationService.Edit(fn(&s dictationServiceState) sinty.HandlerBatchOf<DictationDelivery> { s.delivered.Take() })
+        batch.Call(DictationDelivery { Text = text.Copy(words) ThroughInputMethod = throughInputMethod })
+        var back Option<sinty.HandlerBatchOf<DictationDelivery>> = .Some($batch)
+        dictationService.Edit(fn(&s dictationServiceState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.delivered.Restore($restored)
+        })
+    }
+
+    /// GObject notify for state, preview, level and engine-id.
+    fn OnNotify(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        dictationService.Edit(fn(&s dictationServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.notify.Add($callback)
+        })
+    }
+
+    fn DisconnectNotify(self, id i32) void {
+        dictationService.Edit(fn(&s dictationServiceState) void capture(id) { s.notify.Remove(id) })
+    }
+
+    /// DictationService::delivered.
+    fn OnDelivered(self, $handler fn(DictationDelivery) void) i32 {
+        var pending Option<fn(DictationDelivery) void> = .Some($handler)
+        dictationService.Edit(fn(&s dictationServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.delivered.Add($callback)
+        })
+    }
+
+    fn DisconnectDelivered(self, id i32) void {
+        dictationService.Edit(fn(&s dictationServiceState) void capture(id) { s.delivered.Remove(id) })
+    }
+
+    fn State(self) DictationState { dictationService.Edit(fn(&s dictationServiceState) DictationState { s.state }) }
+    fn Preview(self) String { dictationService.Edit(fn(&s dictationServiceState) String { text.Copy(s.preview) }) }
+    fn Level(self) f64 { dictationService.Edit(fn(&s dictationServiceState) f64 { s.level }) }
+    fn EngineId(self) String { dictationService.Edit(fn(&s dictationServiceState) String { text.Copy(s.engineId) }) }
+    fn Busy(self) bool { self.State() != DictationState.Idle }
+
+    fn setState(self, value DictationState) void {
+        const changed = dictationService.Edit(fn(&s dictationServiceState) bool capture(value) {
+            if s.state == value return false
+            s.state = value
+            true
+        })
+        if changed { self.notifyProperty("state") }
+    }
+
+    fn setPreview(self, value String) void {
+        const changed = dictationService.Edit(fn(&s dictationServiceState) bool capture(value) {
+            if s.preview == value return false
+            s.preview = text.Copy(value)
+            true
+        })
+        if changed { self.notifyProperty("preview") }
+    }
+
+    fn setLevel(self, value f64) void {
+        const changed = dictationService.Edit(fn(&s dictationServiceState) bool capture(value) {
+            if s.level == value return false
+            s.level = value
+            true
+        })
+        if changed { self.notifyProperty("level") }
+    }
+
+    fn setEngineId(self, value String) void {
+        const changed = dictationService.Edit(fn(&s dictationServiceState) bool capture(value) {
+            if s.engineId == value return false
+            s.engineId = text.Copy(value)
+            true
+        })
+        if changed { self.notifyProperty("engine-id") }
+    }
+
+    /// DictationService.toggle.
+    fn Toggle(self) void {
+        match self.State() {
+            Idle: self.Start()
+            Listening: self.Stop()
+            Finishing: self.Cancel()
+        }
+    }
+
+    /// DictationService.start.
+    fn Start(self) void {
+        if self.Busy() return
+        const settings = self.settings()
+        if !settings.GetBoolean("dictation-enabled") {
+            dictationNotifyProblem(gio.Gettext("Dictation is off in Settings"))
+            return
+        }
+        const created = match DictationCreateEngine(settings) {
+            Ok(found): found
+            Err(reason): {
+                dictationNotifyProblem(reason)
+                return
+            }
+        }
+        const language = settings.GetString("dictation-language")
+        match created.Start(if language == "" { "auto" } else { language }) {
+            Ok: {}
+            Err(problem): {
+                discard problem
+                created.Release()
+                dictationNotifyProblem(gio.Gettext("The speech engine could not start"))
+                return
+            }
+        }
+        dictationService.Edit(fn(&s dictationServiceState) void capture(created, language) {
+            s.engine = .Some(created)
+            s.language = text.Copy(language)
+        })
+        self.setEngineId(created.Id())
+        discard created.OnPartial(fn(words String) void { DictationServiceDefault().onPartial(words) })
+        discard created.OnSegmentReady(fn(words String) void { DictationServiceDefault().onSegment(words) })
+        discard created.OnFinished(fn() void { DictationServiceDefault().onFinished() })
+        discard created.OnFailed(fn(message String) void {
+            dictationNotifyProblem(message)
+            DictationServiceDefault().Cancel()
+        })
+
+        const recorder = NewAudioCapture(gio.Getenv("SINGULARITY_DICTATION_AUDIO"))
+        dictationService.Edit(fn(&s dictationServiceState) void capture(recorder) { s.recorder = .Some(recorder) })
+        discard recorder.OnChunk(fn(pcm col.Vec<u8>) void { DictationServiceDefault().onChunk(pcm) })
+        discard recorder.OnFailed(fn(message String) void {
+            dictationNotifyProblem(message)
+            DictationServiceDefault().Cancel()
+        })
+        match recorder.Start() {
+            Ok: {}
+            Err(problem): {
+                created.Cancel()
+                created.Release()
+                recorder.Release()
+                dictationService.Edit(fn(&s dictationServiceState) void {
+                    s.engine = .None
+                    s.recorder = .None
+                })
+                dictationNotifyProblem(problem)
+                return
+            }
+        }
+        services.MicrophoneClientsDefault().Acquire("dictation", gio.Gettext("Dictation"))
+        dictationService.Edit(fn(&s dictationServiceState) void {
+            s.detector = NewSilenceDetector()
+            s.levels = dictationZeroLevels()
+            s.pauseSent = false
+            s.elapsedMs = 0
+            s.sessionText = ""
+            s.startedUs = gio.GetMonotonicTime()
+        })
+        self.setPreview("")
+        self.setState(.Listening)
+        const ime = InputMethodServiceDefault()
+        ime.SetDictating(true)
+        ime.SetCaptureEscape(true)
+        const timer = sit.AddTimeout(sit.PriorityDefault(), dictationFrameMs(), fn() bool {
+            DictationServiceDefault().render()
+            true
+        })
+        dictationService.Edit(fn(&s dictationServiceState) void capture(timer) { s.frameTimer = timer })
+        self.render()
+    }
+
+    /// DictationService.stop.
+    fn Stop(self) void {
+        if self.State() != DictationState.Listening return
+        self.setState(.Finishing)
+        self.stopCapture()
+        const engine = dictationService.Edit(fn(&s dictationServiceState) Option<DictationEngine> { s.engine })
+        match engine {
+            Some(found): found.Finish()
+            None: {}
+        }
+        const deadline = sit.AddTimeoutSeconds(sit.PriorityDefault(), 30, fn() bool {
+            dictationService.Edit(fn(&s dictationServiceState) void { s.finishTimeout = 0 })
+            DictationServiceDefault().Cancel()
+            false
+        })
+        dictationService.Edit(fn(&s dictationServiceState) void capture(deadline) { s.finishTimeout = deadline })
+        self.render()
+    }
+
+    /// DictationService.cancel.
+    fn Cancel(self) void {
+        if self.State() == DictationState.Idle return
+        self.stopCapture()
+        const engine = dictationService.Edit(fn(&s dictationServiceState) Option<DictationEngine> { s.engine })
+        match engine {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        const ime = InputMethodServiceDefault()
+        if self.Preview() != "" && ime.Active() { ime.SetPreedit("") }
+        self.cleanup()
+    }
+
+    fn stopCapture(self) void {
+        const recorder = dictationService.Edit(fn(&s dictationServiceState) Option<AudioCapture> {
+            const found = s.recorder
+            s.recorder = .None
+            found
+        })
+        match recorder {
+            Some(found): found.Release()
+            None: {}
+        }
+        services.MicrophoneClientsDefault().Release("dictation")
+    }
+
+    fn cleanup(self) void {
+        const timers = dictationService.Edit(fn(&s dictationServiceState) [2]u32 {
+            const found [2]u32 = [s.frameTimer, s.finishTimeout]
+            s.frameTimer = 0
+            s.finishTimeout = 0
+            found
+        })
+        if timers[0] != 0 { discard sit.RemoveSource(timers[0]) }
+        if timers[1] != 0 { discard sit.RemoveSource(timers[1]) }
+        const engine = dictationService.Edit(fn(&s dictationServiceState) Option<DictationEngine> {
+            const found = s.engine
+            s.engine = .None
+            found
+        })
+        match engine {
+            Some(found): found.Release()
+            None: {}
+        }
+        self.setPreview("")
+        self.setLevel(0.0)
+        self.setState(.Idle)
+        const ime = InputMethodServiceDefault()
+        ime.SetCaptureEscape(false)
+        ime.SetDictating(false)
+    }
+
+    fn onChunk(self, pcm col.Vec<u8>) void {
+        if self.State() != DictationState.Listening return
+        const engine = dictationService.Edit(fn(&s dictationServiceState) Option<DictationEngine> { s.engine }) else { return }
+        engine.Feed(pcm)
+        var value = 0.0
+        var heard = false
+        var silence u32 = 0
+        var elapsed u32 = 0
+        var sendPause = false
+        dictationService.Edit(fn(&s dictationServiceState) void capture(pcm, &value, &heard, &silence, &elapsed, &sendPause) {
+            value = s.detector.Feed(pcm)
+            discard s.levels.RemoveAt(0)
+            s.levels.Push(value)
+            const added = u32.From(pcm.Len() * 1000 / (DictationSampleRate() * 2)) else { 0 }
+            s.elapsedMs += added
+            heard = s.detector.HeardSpeech()
+            silence = s.detector.SilenceMs()
+            elapsed = s.elapsedMs
+            if heard && silence >= dictationPauseMs() && !s.pauseSent {
+                s.pauseSent = true
+                sendPause = true
+            }
+            if silence < dictationPauseMs() { s.pauseSent = false }
+        })
+        self.setLevel(value)
+        if sendPause { engine.PauseDetected() }
+        const settings = self.settings()
+        if !settings.GetBoolean("dictation-auto-stop") return
+        const limit = settings.GetUint("dictation-silence-seconds") * 1000
+        if heard && silence >= dictationMaxU32(limit, dictationPauseMs() + 300) {
+            self.Stop()
+            return
+        }
+        if !heard && elapsed >= dictationMaxU32(limit, dictationNoSpeechMs()) { self.Stop() }
+    }
+
+    fn context(self) String {
+        const ime = InputMethodServiceDefault()
+        const before = if ime.Active() { ime.TextBeforeCursor() } else { "" }
+        const session = dictationService.Edit(fn(&s dictationServiceState) String { text.Copy(s.sessionText) })
+        if session == "" || text.EndsWith(before, session) return before
+        session
+    }
+
+    fn format(self, words String) String {
+        const language = dictationService.Edit(fn(&s dictationServiceState) String { text.Copy(s.language) })
+        DictationTextFormat(words, DictationCommandLanguage(language), self.settings().GetBoolean("dictation-auto-punctuation"), self.context())
+    }
+
+    fn onPartial(self, words String) void {
+        if self.State() == DictationState.Idle return
+        const formatted = self.format(words)
+        self.setPreview(formatted)
+        const ime = InputMethodServiceDefault()
+        if ime.Active() { ime.SetPreedit(formatted) }
+    }
+
+    fn onSegment(self, words String) void {
+        if self.State() == DictationState.Idle return
+        const formatted = self.format(words)
+        self.setPreview("")
+        if formatted == "" return
+        dictationService.Edit(fn(&s dictationServiceState) void capture(formatted) { s.sessionText = s.sessionText + formatted })
+        const ime = InputMethodServiceDefault()
+        if ime.Active() {
+            discard ime.CommitText(formatted)
+            self.emitDelivered(formatted, true)
+            return
+        }
+        wayland.TypeText(formatted)
+        self.emitDelivered(formatted, false)
+    }
+
+    fn onFinished(self) void {
+        if self.State() == DictationState.Idle return
+        const ime = InputMethodServiceDefault()
+        if self.Preview() != "" && ime.Active() { ime.SetPreedit("") }
+        self.cleanup()
+    }
+
+    fn render(self) void {
+        const ime = InputMethodServiceDefault()
+        const state = self.State()
+        if state == DictationState.Idle || !ime.Active() {
+            if state == DictationState.Idle { ime.Popup().Hide() }
+            return
+        }
+        var phase = 0.0
+        if !sinty.MotionReduced() {
+            const period = sinty.MotionScale(dictationPulseMs())
+            if period > 0 {
+                const started = dictationService.Edit(fn(&s dictationServiceState) i64 { s.startedUs })
+                const elapsed = (gio.GetMonotonicTime() - started) / 1000
+                phase = f64.From(elapsed % i64.From(period)) / f64.From(period)
+            }
+        }
+        const preview = self.Preview()
+        var caption = gio.StrStrip(preview)
+        if preview == "" {
+            caption = if state == DictationState.Finishing { gio.Gettext("Finishing") } else { gio.Gettext("Listening") }
+        }
+        var levels = col.NewVec<f64>()
+        dictationService.Edit(fn(&s dictationServiceState) void capture(&levels) {
+            s.levels.Each(fn(index i32, value f64) void capture(&levels) {
+                discard index
+                levels.Push(value)
+            })
+        })
+        ime.Popup().ShowDictation(levels, phase, caption, preview == "")
+    }
+}
+
+fn dictationMaxU32(left u32, right u32) u32 {
+    if left > right return left
+    right
+}

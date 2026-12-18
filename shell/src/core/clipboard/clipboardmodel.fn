@@ -1,0 +1,481 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+
+/// Singularity.ClipboardEntry: one copied item.
+struct ClipboardEntry {
+    Id u32
+    Mime String
+    Data own bytes.Bytes
+    Digest String
+    Pinned bool
+    Timestamp i64
+
+    /// ClipboardEntry.is_image.
+    fn IsImage(self) bool { text.StartsWith(self.Mime, "image/") }
+
+    /// ClipboardEntry.text: the bytes up to the first NUL, made valid UTF-8.
+    fn Text(self) String {
+        if self.IsImage() return ""
+        const size = self.Data.Len() else { return "" }
+        var end u64 = 0
+        while end < size {
+            const byte = self.Data.At(end) else { break }
+            if byte == 0 break
+            end += 1
+        }
+        gio.Utf8MakeValidBytes(self.Data, 0, end)
+    }
+
+    /// ClipboardEntry.preview.
+    fn Preview(self, maxChars i32) String {
+        const t = gio.StrReplace(gio.StrReplace(gio.StrStrip(self.Text()), "\r", ""), "\t", " ")
+        const lines = gio.StrSplit(t, "\n")
+        var first = ""
+        var shown = 0
+        var index = 0
+        while index < lines.Len() {
+            const line = gio.StrStrip(col.TextAt(lines, index))
+            index += 1
+            if line == "" continue
+            if first == "" {
+                first = line
+            } else {
+                first = first + " " + line
+            }
+            shown += 1
+            if shown >= 3 break
+        }
+        const count = gio.Utf8PointerToOffset(first, 0, text.ByteLen(first))
+        if count > i64.From(maxChars) {
+            const cut = gio.Utf8OffsetToPointer(first, i64.From(maxChars))
+            const end = u64.From(cut) else { 0 }
+            const head = text.Slice(first, 0, end) else { "" }
+            first = head + "…"
+        }
+        first
+    }
+
+    /// ClipboardEntry.matches.
+    fn Matches(self, query String) bool {
+        const q = gio.Utf8Strdown(gio.StrStrip(query))
+        if q == "" return true
+        if self.IsImage() return text.Find("image", q).IsSome() || text.Find(self.Mime, q).IsSome()
+        text.Find(gio.Utf8Strdown(self.Text()), q).IsSome()
+    }
+
+    /// A separate entry holding a copy of the same data.
+    fn Copy(self) ClipboardEntry {
+        const data = self.Data.Copy() else { bytes.FromText("") }
+        ClipboardEntry {
+            Id = self.Id Mime = text.Copy(self.Mime) Data = data Digest = text.Copy(self.Digest)
+            Pinned = self.Pinned Timestamp = self.Timestamp
+        }
+    }
+}
+
+/// new ClipboardEntry(id, mime, data, timestamp).
+fn NewClipboardEntry(id u32, mime String, $data own bytes.Bytes, timestamp i64) ClipboardEntry {
+    const digest = gio.ComputeChecksumForData(.Sha256, data)
+    ClipboardEntry { Id = id Mime = text.Copy(mime) Data = data Digest = digest Pinned = false Timestamp = timestamp }
+}
+
+/// ClipboardModel.DEFAULT_LIMIT.
+fn ClipboardModelDefaultLimit() i32 { 50 }
+
+/// ClipboardModel.is_text_mime.
+fn ClipboardModelIsTextMime(mime String) bool {
+    text.StartsWith(mime, "text/") || mime == "UTF8_STRING" || mime == "STRING" || mime == "TEXT"
+}
+
+struct clipboardModelState {
+    entries col.Vec<ClipboardEntry>
+    limit i32
+    nextId u32
+    changed sinty.Handlers
+}
+
+@threadlocal
+var clipboardModels col.Map<clipboardModelState> = col.NewMap<clipboardModelState>()
+
+fn clipboardModelIndexOf(state clipboardModelState, id u32) i32 {
+    var found = -1
+    var index = 0
+    while index < state.entries.Len() && found < 0 {
+        state.entries.Visit(index, fn(e ClipboardEntry) void capture(id, index, &found) {
+            if e.Id == id { found = index }
+        })
+        index += 1
+    }
+    found
+}
+
+fn clipboardModelTrim(&state clipboardModelState) void {
+    var unpinned = 0
+    var index = 0
+    while index < state.entries.Len() {
+        var pinned = false
+        state.entries.Visit(index, fn(e ClipboardEntry) void capture(&pinned) { pinned = e.Pinned })
+        if pinned {
+            index += 1
+            continue
+        }
+        unpinned += 1
+        if unpinned > state.limit {
+            discard state.entries.RemoveAt(index)
+            continue
+        }
+        index += 1
+    }
+}
+
+/// Singularity.ClipboardModel: the clipboard history, newest first, pinned items kept past the limit.
+struct ClipboardModel {
+    key String
+
+    fn update(self, change fn(&clipboardModelState) void) void {
+        clipboardModels.Edit(fn(&table col.Map<clipboardModelState>) void capture(self, change) {
+            discard table.Edit(self.key, change)
+        })
+    }
+
+    fn takeId(self) u32 {
+        var id u32 = 0
+        self.update(fn(&state clipboardModelState) void capture(&id) {
+            id = state.nextId
+            state.nextId += 1
+        })
+        id
+    }
+
+    fn emitChanged(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.update(fn(&state clipboardModelState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call()
+        var back Option<sinty.HandlerBatch> = .Some($run)
+        self.update(fn(&state clipboardModelState) void capture(&back) {
+            const restored = replace back with .None
+            const value = restored else { return }
+            state.changed.Restore($value)
+        })
+    }
+
+    /// ClipboardModel::changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.update(fn(&state clipboardModelState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.changed.Add($run)
+        })
+        id
+    }
+
+    /// Disconnects a ClipboardModel::changed handler.
+    fn DisconnectChanged(self, id i32) void {
+        self.update(fn(&state clipboardModelState) void capture(id) { state.changed.Remove(id) })
+    }
+
+    /// ClipboardModel.limit.
+    fn Limit(self) i32 {
+        var limit = ClipboardModelDefaultLimit()
+        self.update(fn(&state clipboardModelState) void capture(&limit) { limit = state.limit })
+        limit
+    }
+
+    /// ClipboardModel.limit setter.
+    fn SetLimit(self, value i32) void {
+        self.update(fn(&state clipboardModelState) void capture(value) { state.limit = value })
+    }
+
+    /// ClipboardModel.entries.size.
+    fn EntryCount(self) i32 {
+        var count = 0
+        self.update(fn(&state clipboardModelState) void capture(&count) { count = state.entries.Len() })
+        count
+    }
+
+    /// ClipboardModel.entries: copies of every entry, newest first.
+    fn Entries(self) col.Vec<ClipboardEntry> {
+        var list = col.NewVec<ClipboardEntry>()
+        self.update(fn(&state clipboardModelState) void capture(&list) {
+            state.entries.Each(fn(index i32, e ClipboardEntry) void capture(&list) {
+                discard index
+                list.Push(e.Copy())
+            })
+        })
+        list
+    }
+
+    /// Visits every entry in place, newest first; visit must not call back into the model.
+    fn EachEntry(self, visit fn(ClipboardEntry) void) void {
+        self.update(fn(&state clipboardModelState) void capture(visit) {
+            state.entries.Each(fn(index i32, e ClipboardEntry) void capture(visit) {
+                discard index
+                visit(e)
+            })
+        })
+    }
+
+    /// ClipboardModel.add.
+    fn Add(self, mime String, data bytes.Bytes, timestamp i64) Option<ClipboardEntry> {
+        const size = data.Len() else { 0 }
+        if size == 0 return .None
+        const isText = ClipboardModelIsTextMime(mime)
+        if !isText && !text.StartsWith(mime, "image/") return .None
+        var m = text.Copy(mime)
+        if isText { m = "text/plain;charset=utf-8" }
+        const copied = data.Copy() else { return .None }
+        const entry = NewClipboardEntry(self.takeId(), m, $copied, timestamp)
+        if isText && gio.StrStrip(entry.Text()) == "" return .None
+        const digest = text.Copy(entry.Digest)
+        var holder Option<ClipboardEntry> = .Some($entry)
+        var result Option<ClipboardEntry> = .None
+        self.update(fn(&state clipboardModelState) void capture(digest, timestamp, &holder, &result) {
+            var found = -1
+            var index = 0
+            while index < state.entries.Len() && found < 0 {
+                state.entries.Visit(index, fn(e ClipboardEntry) void capture(digest, index, &found) {
+                    if text.Equal(e.Digest, digest) { found = index }
+                })
+                index += 1
+            }
+            if found >= 0 {
+                var existing = state.entries.RemoveAt(found)
+                existing.Timestamp = timestamp
+                result = .Some(existing.Copy())
+                state.entries.Insert(0, $existing)
+                return
+            }
+            const taken = replace holder with .None
+            const fresh = taken else { return }
+            result = .Some(fresh.Copy())
+            state.entries.Insert(0, $fresh)
+            clipboardModelTrim(&state)
+        })
+        self.emitChanged()
+        result
+    }
+
+    /// ClipboardModel.find.
+    fn Find(self, id u32) Option<ClipboardEntry> {
+        var found Option<ClipboardEntry> = .None
+        self.update(fn(&state clipboardModelState) void capture(id, &found) {
+            const index = clipboardModelIndexOf(state, id)
+            if index < 0 return
+            state.entries.Visit(index, fn(e ClipboardEntry) void capture(&found) { found = .Some(e.Copy()) })
+        })
+        found
+    }
+
+    /// ClipboardModel.set_pinned.
+    fn SetPinned(self, id u32, pinned bool) void {
+        var changed = false
+        self.update(fn(&state clipboardModelState) void capture(id, pinned, &changed) {
+            const index = clipboardModelIndexOf(state, id)
+            if index < 0 return
+            var same = false
+            state.entries.Visit(index, fn(e ClipboardEntry) void capture(pinned, &same) { same = e.Pinned == pinned })
+            if same return
+            state.entries.Edit(index, fn(&e ClipboardEntry) void capture(pinned) { e.Pinned = pinned })
+            clipboardModelTrim(&state)
+            changed = true
+        })
+        if changed { self.emitChanged() }
+    }
+
+    /// ClipboardModel.remove.
+    fn Remove(self, id u32) void {
+        var removed = false
+        self.update(fn(&state clipboardModelState) void capture(id, &removed) {
+            const index = clipboardModelIndexOf(state, id)
+            if index < 0 return
+            discard state.entries.RemoveAt(index)
+            removed = true
+        })
+        if removed { self.emitChanged() }
+    }
+
+    /// ClipboardModel.clear.
+    fn Clear(self, keepPinned bool) void {
+        self.update(fn(&state clipboardModelState) void capture(keepPinned) {
+            if !keepPinned {
+                state.entries.Clear()
+                return
+            }
+            var index = 0
+            while index < state.entries.Len() {
+                var pinned = false
+                state.entries.Visit(index, fn(e ClipboardEntry) void capture(&pinned) { pinned = e.Pinned })
+                if pinned {
+                    index += 1
+                    continue
+                }
+                discard state.entries.RemoveAt(index)
+            }
+        })
+        self.emitChanged()
+    }
+
+    /// ClipboardModel.ordered: the entries matching query, pinned ones first.
+    fn Ordered(self, query String) col.Vec<ClipboardEntry> {
+        var pinned = col.NewVec<ClipboardEntry>()
+        var rest = col.NewVec<ClipboardEntry>()
+        self.update(fn(&state clipboardModelState) void capture(query, &pinned, &rest) {
+            state.entries.Each(fn(index i32, e ClipboardEntry) void capture(query, &pinned, &rest) {
+                discard index
+                if !e.Matches(query) return
+                if e.Pinned {
+                    pinned.Push(e.Copy())
+                    return
+                }
+                rest.Push(e.Copy())
+            })
+        })
+        while rest.Len() > 0 {
+            const next = rest.RemoveAt(0)
+            pinned.Push($next)
+        }
+        pinned
+    }
+
+    /// ClipboardModel.pinned_to_json.
+    fn PinnedToJson(self, imageDir String) String {
+        var w = json.NewWriter(false)
+        w.BeginObject()
+        w.SetMemberName("version")
+        w.AddIntValue(1)
+        w.SetMemberName("pinned")
+        w.BeginArray()
+        self.update(fn(&state clipboardModelState) void capture(imageDir, &w) {
+            state.entries.Each(fn(index i32, e ClipboardEntry) void capture(imageDir, &w) {
+                discard index
+                if !e.Pinned return
+                w.BeginObject()
+                w.SetMemberName("mime")
+                w.AddStringValue(e.Mime)
+                w.SetMemberName("timestamp")
+                w.AddIntValue(e.Timestamp)
+                if e.IsImage() {
+                    const path = gio.BuildFilename(imageDir, e.Digest + ".img")
+                    match gio.FileSetContents(path, e.Data) {
+                        Ok: {}
+                        Err(problem): sit.Warning("", "clipboard: could not keep pinned image: " + problem.Message)
+                    }
+                    w.SetMemberName("file")
+                    w.AddStringValue(e.Digest + ".img")
+                } else {
+                    w.SetMemberName("text")
+                    w.AddStringValue(e.Text())
+                }
+                w.EndObject()
+            })
+        })
+        w.EndArray()
+        w.EndObject()
+        w.Text()
+    }
+
+    /// ClipboardModel.load_pinned.
+    fn LoadPinned(self, source String, imageDir String) void {
+        const root = tree.Parse(source) else problem {
+            sit.Warning("", "clipboard: unreadable pinned items: " + json.ErrorText(source, problem))
+            return
+        }
+        match root {
+            Object(found): {
+                var o = found
+                const list = json.TakeArray(&o, "pinned") else { return }
+                var nodes = list
+                var items = col.NewVec<ClipboardEntry>()
+                while true {
+                    const node = nodes.PopFront() else { break }
+                    match node {
+                        Object(member): {
+                            var p = member
+                            const mime = json.TakeText(&p, "mime", "text/plain;charset=utf-8")
+                            var ts i64 = 0
+                            match p.Take("timestamp") {
+                                Some(stamp): { ts = json.IntOf(stamp) }
+                                None: {}
+                            }
+                            var data Option<bytes.Bytes> = .None
+                            match p.Take("text") {
+                                Some(value): {
+                                    const shown = json.TextOf(value) else { "" }
+                                    data = .Some(bytes.FromText(shown))
+                                }
+                                None: {
+                                    match p.Take("file") {
+                                        Some(value): {
+                                            const file = json.TextOf(value) else { "" }
+                                            const name = gio.PathBasename(file)
+                                            match gio.FileGetContents(gio.BuildFilename(imageDir, name)) {
+                                                Ok(raw): { data = .Some(raw) }
+                                                Err(problem): { discard problem }
+                                            }
+                                        }
+                                        None: {}
+                                    }
+                                }
+                            }
+                            const loaded = replace data with .None
+                            const payload = loaded else { continue }
+                            const size = payload.Len() else { 0 }
+                            if size == 0 continue
+                            var e = NewClipboardEntry(self.takeId(), mime, $payload, ts)
+                            e.Pinned = true
+                            items.Push($e)
+                        }
+                        _: {}
+                    }
+                }
+                self.update(fn(&state clipboardModelState) void capture(&items) {
+                    while items.Len() > 0 {
+                        const e = items.RemoveAt(0)
+                        var dup = false
+                        var index = 0
+                        while index < state.entries.Len() {
+                            var same = false
+                            state.entries.Visit(index, fn(x ClipboardEntry) void capture(e, &same) { same = text.Equal(x.Digest, e.Digest) })
+                            if same {
+                                state.entries.Edit(index, fn(&x ClipboardEntry) void { x.Pinned = true })
+                                dup = true
+                            }
+                            index += 1
+                        }
+                        if !dup { state.entries.Push($e) }
+                    }
+                })
+                self.emitChanged()
+            }
+            _: {}
+        }
+    }
+}
+
+/// new ClipboardModel().
+fn NewClipboardModel() ClipboardModel {
+    const key = "clipboard-model-" + format.U64(sinty.NewStateId())
+    const state = clipboardModelState {
+        entries = col.NewVec<ClipboardEntry>() limit = ClipboardModelDefaultLimit() nextId = 1 changed = sinty.NewHandlers()
+    }
+    var pending Option<clipboardModelState> = .Some($state)
+    clipboardModels.Edit(fn(&table col.Map<clipboardModelState>) void capture(key, &pending) {
+        const taken = replace pending with .None
+        const value = taken else { return }
+        table.Set(text.Copy(key), $value)
+    })
+    ClipboardModel { key = key }
+}

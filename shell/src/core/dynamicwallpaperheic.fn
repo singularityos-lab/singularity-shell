@@ -1,0 +1,651 @@
+package shell
+
+import heic
+import keyfile
+import reals
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// PlistValue.Kind.
+enum PlistValueKind {
+    Null
+    Bool
+    Int
+    Real
+    String
+    Data
+    Array
+    Dict
+}
+
+/// Singularity.PlistValue: one decoded binary property list object.
+struct PlistValue implements col.Cloner<PlistValue> {
+    Kind PlistValueKind
+    Boolean bool
+    Integer i64
+    Real f64
+    Text String
+    Items col.Vec<PlistValue>
+    Members col.Map<PlistValue>
+
+    /// PlistValue.number.
+    fn Number(self) f64 {
+        if self.Kind == .Real return self.Real
+        if self.Kind == .Int return reals.Of(self.Integer)
+        if self.Kind == .Bool {
+            if self.Boolean return 1.0
+            return 0.0
+        }
+        0.0 / 0.0
+    }
+
+    /// PlistValue.get.
+    fn Get(self, key String) Option<PlistValue> {
+        if self.Kind != .Dict return .None
+        var found Option<PlistValue> = .None
+        discard self.Members.Visit(key, fn(value PlistValue) void capture(&found) { found = .Some(value.Clone()) })
+        found
+    }
+
+    fn Clone(self) PlistValue {
+        var items = col.NewVec<PlistValue>()
+        self.Items.Each(fn(index i32, item PlistValue) void capture(&items) {
+            discard index
+            items.Push(item.Clone())
+        })
+        var members = col.NewMap<PlistValue>()
+        self.Members.Each(fn(key String, value PlistValue) void capture(&members) { members.Set(text.Copy(key), value.Clone()) })
+        PlistValue {
+            Kind = self.Kind Boolean = self.Boolean Integer = self.Integer Real = self.Real Text = text.Copy(self.Text)
+            Items = items Members = members
+        }
+    }
+}
+
+fn newPlistValue() PlistValue {
+    PlistValue {
+        Kind = .Null Boolean = false Integer = 0 Real = 0.0 Text = ""
+        Items = col.NewVec<PlistValue>() Members = col.NewMap<PlistValue>()
+    }
+}
+
+struct binaryPlist {
+    offsetSize i32
+    refSize i32
+    numObjects i64
+    tableOffset i64
+    depth i32
+    length i64
+}
+
+fn binaryPlistSigned(value u64) i64 {
+    if value < 9223372036854775808 {
+        const direct = i64.From(value) else { 0 }
+        return direct
+    }
+    const low = i64.From(value - 9223372036854775808) else { 0 }
+    low - 9223372036854775807 - 1
+}
+
+fn binaryPlistShift(info i32) i32 {
+    var size = 1
+    var index = 0
+    while index < info {
+        size = size * 2
+        index += 1
+    }
+    size
+}
+
+fn binaryPlistFloat(bits u32) f64 {
+    var value f32 = 0.0
+    var raw = bits
+    // SAFETY: both locals are four bytes; the read reinterprets the bits as an IEEE binary32.
+    unsafe { value = *pointerCast<*f32>(addressOf(raw)) }
+    f64.From(value)
+}
+
+/// BinaryPlist.parse.
+fn BinaryPlistParse(data bytes.Bytes) Result<PlistValue, String> {
+    const size = data.Len() else { return .Err("Not a binary property list") }
+    if size < 40 || !binaryPlistMagic(data) return .Err("Not a binary property list")
+    const length = i64.From(size) else { return .Err("Not a binary property list") }
+    var p = binaryPlist { offsetSize = 0 refSize = 0 numObjects = 0 tableOffset = 0 depth = 0 length = length }
+    const t = length - 32
+    const offsetByte = binaryPlistReadUint(data, p, t + 6, 1) else problem { return .Err(problem) }
+    const refByte = binaryPlistReadUint(data, p, t + 7, 1) else problem { return .Err(problem) }
+    const offsetSize = i32.From(offsetByte) else { 0 }
+    const refSize = i32.From(refByte) else { 0 }
+    p.offsetSize = offsetSize
+    p.refSize = refSize
+    const objects = binaryPlistReadUint(data, p, t + 8, 8) else problem { return .Err(problem) }
+    p.numObjects = binaryPlistSigned(objects)
+    const topRaw = binaryPlistReadUint(data, p, t + 16, 8) else problem { return .Err(problem) }
+    const top = binaryPlistSigned(topRaw)
+    const table = binaryPlistReadUint(data, p, t + 24, 8) else problem { return .Err(problem) }
+    p.tableOffset = binaryPlistSigned(table)
+    if p.offsetSize < 1 || p.offsetSize > 8 || p.refSize < 1 || p.refSize > 8 {
+        return .Err("Bad property list trailer")
+    }
+    if p.tableOffset + p.numObjects * i64.From(p.offsetSize) > t || top >= p.numObjects {
+        return .Err("Bad property list offsets")
+    }
+    binaryPlistObjectAt(data, &p, top)
+}
+
+fn binaryPlistMagic(data bytes.Bytes) bool {
+    const magic = bytes.FromText("bplist00")
+    var index u64 = 0
+    while index < 8 {
+        const left = data.At(index) else { return false }
+        const right = magic.At(index) else { return false }
+        if left != right return false
+        index += 1
+    }
+    true
+}
+
+fn binaryPlistReadUint(data bytes.Bytes, p binaryPlist, pos i64, size i32) Result<u64, String> {
+    const wide = i64.From(size)
+    if pos < 0 || pos + wide > p.length return .Err("Property list overflow")
+    var value u64 = 0
+    var index i64 = 0
+    while index < wide {
+        const at = u64.From(pos + index) else { return .Err("Property list overflow") }
+        const byte = data.At(at) else { return .Err("Property list overflow") }
+        value = (value << 8) | byte
+        index += 1
+    }
+    .Ok(value)
+}
+
+fn binaryPlistOffsetOf(data bytes.Bytes, p binaryPlist, index i64) Result<i64, String> {
+    if index < 0 || index >= p.numObjects return .Err("Bad object reference")
+    const raw = binaryPlistReadUint(data, p, p.tableOffset + index * i64.From(p.offsetSize), p.offsetSize) else problem {
+        return .Err(problem)
+    }
+    .Ok(binaryPlistSigned(raw))
+}
+
+fn binaryPlistReadCount(data bytes.Bytes, p binaryPlist, info i32, &pos i64) Result<i64, String> {
+    if info != 15 return .Ok(i64.From(info))
+    const marker = binaryPlistReadUint(data, p, pos, 1) else problem { return .Err(problem) }
+    if (marker >> 4) != 1 return .Err("Bad count")
+    const shift = i32.From(marker & 15) else { 0 }
+    const size = binaryPlistShift(shift)
+    const raw = binaryPlistReadUint(data, p, pos + 1, size) else problem { return .Err(problem) }
+    pos += 1 + i64.From(size)
+    .Ok(binaryPlistSigned(raw))
+}
+
+fn binaryPlistObjectAt(data bytes.Bytes, &p binaryPlist, index i64) Result<PlistValue, String> {
+    p.depth += 1
+    if p.depth > 64 return .Err("Property list too deep")
+    const at = binaryPlistOffsetOf(data, p, index) else problem { return .Err(problem) }
+    const result = binaryPlistReadObject(data, &p, at) else problem { return .Err(problem) }
+    p.depth -= 1
+    .Ok(result)
+}
+
+fn binaryPlistReadObject(data bytes.Bytes, &p binaryPlist, start i64) Result<PlistValue, String> {
+    const marker = binaryPlistReadUint(data, p, start, 1) else problem { return .Err(problem) }
+    const kind = marker >> 4
+    const info = i32.From(marker & 15) else { 0 }
+    var pos = start + 1
+    var v = newPlistValue()
+    if kind == 0 {
+        if info == 8 || info == 9 {
+            v.Kind = .Bool
+            v.Boolean = info == 9
+        }
+        return .Ok(v)
+    }
+    if kind == 1 {
+        const size = binaryPlistShift(info)
+        v.Kind = .Int
+        const raw = binaryPlistReadUint(data, p, pos, numeric.MinInt(size, 8)) else problem { return .Err(problem) }
+        v.Integer = binaryPlistSigned(raw)
+        return .Ok(v)
+    }
+    if kind == 2 {
+        const size = binaryPlistShift(info)
+        v.Kind = .Real
+        const raw = binaryPlistReadUint(data, p, pos, size) else problem { return .Err(problem) }
+        if size == 4 {
+            const bits = u32.From(raw & 4294967295) else { 0 }
+            v.Real = binaryPlistFloat(bits)
+            return .Ok(v)
+        }
+        if size == 8 {
+            v.Real = reals.FromBits(raw)
+            return .Ok(v)
+        }
+        return .Err("Bad real size")
+    }
+    if kind == 4 || kind == 5 {
+        const count = binaryPlistReadCount(data, p, info, &pos) else problem { return .Err(problem) }
+        if pos + count > p.length return .Err("String overflow")
+        v.Kind = .String
+        if kind == 4 { v.Kind = .Data }
+        if count > 0 {
+            const from = u64.From(pos) else { return .Err("String overflow") }
+            const until = u64.From(pos + count) else { return .Err("String overflow") }
+            const piece = data.Slice(from, until) else { return .Err("String overflow") }
+            const shown = piece.Text() else { "" }
+            v.Text = shown
+        }
+        return .Ok(v)
+    }
+    if kind == 6 {
+        const count = binaryPlistReadCount(data, p, info, &pos) else problem { return .Err(problem) }
+        var out = ""
+        var index i64 = 0
+        while index < count {
+            const unit = binaryPlistReadUint(data, p, pos + index * 2, 2) else problem { return .Err(problem) }
+            const code = u32.From(unit) else { 0 }
+            out = out + gio.UnicharToUtf8(code)
+            index += 1
+        }
+        v.Kind = .String
+        v.Text = out
+        return .Ok(v)
+    }
+    if kind == 10 {
+        const count = binaryPlistReadCount(data, p, info, &pos) else problem { return .Err(problem) }
+        v.Kind = .Array
+        var index i64 = 0
+        while index < count {
+            const reference = binaryPlistReadUint(data, p, pos + index * i64.From(p.refSize), p.refSize) else problem {
+                return .Err(problem)
+            }
+            const child = binaryPlistObjectAt(data, &p, binaryPlistSigned(reference)) else problem { return .Err(problem) }
+            v.Items.Push($child)
+            index += 1
+        }
+        return .Ok(v)
+    }
+    if kind == 13 {
+        const count = binaryPlistReadCount(data, p, info, &pos) else problem { return .Err(problem) }
+        v.Kind = .Dict
+        var index i64 = 0
+        while index < count {
+            const keyReference = binaryPlistReadUint(data, p, pos + index * i64.From(p.refSize), p.refSize) else problem {
+                return .Err(problem)
+            }
+            const key = binaryPlistObjectAt(data, &p, binaryPlistSigned(keyReference)) else problem { return .Err(problem) }
+            const valueReference = binaryPlistReadUint(data, p, pos + (count + index) * i64.From(p.refSize), p.refSize) else problem {
+                return .Err(problem)
+            }
+            const member = binaryPlistObjectAt(data, &p, binaryPlistSigned(valueReference)) else problem { return .Err(problem) }
+            v.Members.Set(text.Copy(key.Text), $member)
+            index += 1
+        }
+        return .Ok(v)
+    }
+    .Ok(v)
+}
+
+/// Singularity.HeicDynamicMetadata: the dynamic desktop property lists a HEIC file carries in its XMP.
+struct HeicDynamicMetadata {
+    Solar String
+    H24 String
+    Apr String
+
+    /// HeicDynamicMetadata.found.
+    fn Found(self) bool { self.Solar != "" || self.H24 != "" || self.Apr != "" }
+
+    /// HeicDynamicMetadata.to_wallpaper.
+    fn ToWallpaper(self, framePaths col.Vec<String>) Result<DynamicWallpaper, String> {
+        var wp = newDynamicWallpaper()
+        self.fill(&wp, framePaths) else problem { return .Err(problem) }
+        if wp.Kind != .Appearance && wp.Frames.Len() == 0 return .Err("Metadata refers to no decoded frame")
+        if wp.Kind == .Appearance && wp.Light == "" && wp.Dark == "" {
+            return .Err("Appearance metadata refers to no decoded frame")
+        }
+        .Ok(wp)
+    }
+
+    fn fill(self, &wp DynamicWallpaper, framePaths col.Vec<String>) Result<void, String> {
+        if self.Solar != "" {
+            const root = HeicDynamicMetadataDecode(self.Solar) else problem { return .Err(problem) }
+            const entries = root.Get("si")
+            const list = entries else { return .Err("Solar metadata has no entries") }
+            if list.Kind != .Array return .Err("Solar metadata has no entries")
+            wp.Kind = .Solar
+            list.Items.Each(fn(index i32, entry PlistValue) void capture(framePaths, &wp) {
+                discard index
+                const idx = heicFrameIndex(heicNumberOf(entry, "i"))
+                if idx < 0 || idx >= framePaths.Len() return
+                var frame = NewDynamicWallpaperFrame(col.TextAt(framePaths, idx))
+                frame.Elevation = heicNumberOf(entry, "a")
+                const azimuth = heicNumberOf(entry, "z")
+                frame.Rising = numeric.IsNaN(azimuth) || azimuth < 180.0
+                wp.Frames.Push($frame)
+            })
+            heicApplyAppearance(&wp, root.Get("ap"), framePaths)
+            return .Ok
+        }
+        if self.H24 != "" {
+            const root = HeicDynamicMetadataDecode(self.H24) else problem { return .Err(problem) }
+            const entries = root.Get("ti")
+            const list = entries else { return .Err("Time metadata has no entries") }
+            if list.Kind != .Array return .Err("Time metadata has no entries")
+            wp.Kind = .Time
+            list.Items.Each(fn(index i32, entry PlistValue) void capture(framePaths, &wp) {
+                discard index
+                const idx = heicFrameIndex(heicNumberOf(entry, "i"))
+                if idx < 0 || idx >= framePaths.Len() return
+                var frame = NewDynamicWallpaperFrame(col.TextAt(framePaths, idx))
+                const t = heicNumberOf(entry, "t")
+                const day = DynamicWallpaperDay()
+                const rounded = reals.Whole(reals.Rounded(reals.Clamped(t, 0.0, 1.0) * reals.Of(day)))
+                frame.TimeSeconds = heicWrap32(rounded % day)
+                wp.Frames.Push($frame)
+            })
+            heicApplyAppearance(&wp, root.Get("ap"), framePaths)
+            return .Ok
+        }
+        if self.Apr != "" {
+            wp.Kind = .Appearance
+            const root = HeicDynamicMetadataDecode(self.Apr) else problem { return .Err(problem) }
+            heicApplyAppearance(&wp, .Some(root.Clone()), framePaths)
+            return .Ok
+        }
+        .Err("No dynamic desktop metadata")
+    }
+}
+
+/// HeicDynamicMetadata.scan.
+fn HeicDynamicMetadataScan(mapped gio.MappedFile) HeicDynamicMetadata {
+    HeicDynamicMetadata {
+        Solar = heicFindValue(mapped, "apple_desktop:solar")
+        H24 = heicFindValue(mapped, "apple_desktop:h24")
+        Apr = heicFindValue(mapped, "apple_desktop:apr")
+    }
+}
+
+/// HeicDynamicMetadata.decode.
+fn HeicDynamicMetadataDecode(base64 String) Result<PlistValue, String> {
+    const raw = gio.Base64Decode(base64)
+    BinaryPlistParse(raw)
+}
+
+fn heicValueOpening(mapped gio.MappedFile, &i u64) u64 {
+    if mapped.ByteAt(i) == 61 {
+        i += 1
+        while mapped.ByteAt(i) == 32 { i += 1 }
+        const quote = mapped.ByteAt(i)
+        if quote == 34 || quote == 39 {
+            i += 1
+            return quote
+        }
+        return 0
+    }
+    if mapped.ByteAt(i) == 62 {
+        i += 1
+        return 60
+    }
+    0
+}
+
+fn heicFindValue(mapped gio.MappedFile, name String) String {
+    const needle = bytes.FromText(name)
+    const total = mapped.GetLength()
+    var pos u64 = 0
+    while true {
+        const found = mapped.Find(needle, pos)
+        if found < 0 return ""
+        const at = u64.From(found) else { return "" }
+        var i = at + text.ByteLen(name)
+        while i < total && heicIsLineSpace(mapped.ByteAt(i)) { i += 1 }
+        const end = heicValueOpening(mapped, &i)
+        if end != 0 {
+            const opened = bytes.NewBuilder(256) else { return "" }
+            var builder = opened
+            var collected u64 = 0
+            while i < total && mapped.ByteAt(i) != end && collected < 1048576 {
+                const c = mapped.ByteAt(i)
+                if !gio.AsciiIsspace(c) {
+                    builder.WriteByte(c) else { return "" }
+                    collected += 1
+                }
+                i += 1
+            }
+            if collected > 0 {
+                const value = builder.Finish() else { return "" }
+                const shown = value.Text() else { return "" }
+                return shown
+            }
+        }
+        pos = at + 1
+    }
+    ""
+}
+
+fn heicIsLineSpace(byte u64) bool {
+    byte == 32 || byte == 10 || byte == 13 || byte == 9
+}
+
+fn heicNumberOf(entry PlistValue, key String) f64 {
+    match entry.Get(key) {
+        Some(value): value.Number()
+        None: 0.0 / 0.0
+    }
+}
+
+fn heicFrameIndex(value f64) i32 {
+    if numeric.IsNaN(value) return -2147483647 - 1
+    sinty.TruncateToInt(value)
+}
+
+fn heicWrap32(value i64) i32 {
+    var low = value % 4294967296
+    if low < 0 { low += 4294967296 }
+    if low >= 2147483648 { low -= 4294967296 }
+    const narrow = i32.From(low) else { 0 }
+    narrow
+}
+
+fn heicApplyAppearance(&wp DynamicWallpaper, ap Option<PlistValue>, frames col.Vec<String>) void {
+    match ap {
+        Some(found): {
+            const l = heicNumberOf(found, "l")
+            const d = heicNumberOf(found, "d")
+            const light = heicFrameIndex(l)
+            const dark = heicFrameIndex(d)
+            if !numeric.IsNaN(l) && light >= 0 && light < frames.Len() { wp.Light = text.Copy(col.TextAt(frames, light)) }
+            if !numeric.IsNaN(d) && dark >= 0 && dark < frames.Len() { wp.Dark = text.Copy(col.TextAt(frames, dark)) }
+            if wp.Light != "" { wp.Preview = text.Copy(wp.Light) }
+        }
+        None: {}
+    }
+}
+
+/// DynamicWallpaperImporter.CONFIG_NAME.
+fn DynamicWallpaperImporterConfigName() String { "dynamic-wallpapers.conf" }
+
+/// DynamicWallpaperImporter.import_root.
+fn DynamicWallpaperImporterImportRoot() String {
+    gio.BuildFilename3(gio.XdgUserDataDir(), "backgrounds", "singularity-dynamic")
+}
+
+/// DynamicWallpaperImporter.collection_file.
+fn DynamicWallpaperImporterCollectionFile() String {
+    gio.BuildFilename4(gio.XdgUserDataDir(), "singularity", "wallpaper-collections", "dynamic-imports.collection")
+}
+
+/// DynamicWallpaperImporter.ensure_collection.
+fn DynamicWallpaperImporterEnsureCollection() Result<void, String> {
+    const file = DynamicWallpaperImporterCollectionFile()
+    discard gio.MkdirWithParents(gio.PathDirname(file), 493)
+    discard gio.MkdirWithParents(DynamicWallpaperImporterImportRoot(), 493)
+    if gio.FileTest(file, gio.FileTestExists()) return .Ok
+    var kf = keyfile.New()
+    discard kf.SetString("Collection", "Id", "dynamic-imports")
+    discard kf.SetString("Collection", "Name", gio.Gettext("Dynamic"))
+    discard kf.SetString("Collection", "Dir", DynamicWallpaperImporterImportRoot())
+    discard kf.SetString("Collection", "Type", "dynamic")
+    discard kf.SetString("Collection", "Origin", "import")
+    match gio.FileSetContents(file, bytes.FromText(kf.Text())) {
+        Ok: .Ok
+        Err(problem): .Err(text.Copy(problem.Message))
+    }
+}
+
+fn dynamicImportSlug(name String) String {
+    const lower = gio.Utf8Strdown(name)
+    var out = ""
+    const length = text.ByteLen(lower)
+    var index u64 = 0
+    while index < length {
+        const c = texts.ByteAt(lower, index)
+        if gio.AsciiIsalnum(c) {
+            out = out + texts.Slice(lower, index, index + 1)
+        } else {
+            if out != "" && !text.EndsWith(out, "-") { out = out + "-" }
+        }
+        index += 1
+    }
+    while text.EndsWith(out, "-") {
+        const trimmed = text.Slice(out, 0, text.ByteLen(out) - 1) else { "" }
+        out = trimmed
+    }
+    if out != "" return out
+    "wallpaper"
+}
+
+fn dynamicImportUniqueDir(baseName String) String {
+    const root = DynamicWallpaperImporterImportRoot()
+    var candidate = gio.BuildFilename(root, baseName)
+    var n = 2
+    while gio.FileTest(candidate, gio.FileTestExists()) {
+        candidate = gio.BuildFilename(root, baseName + "-" + format.I32(n))
+        n += 1
+    }
+    discard gio.MkdirWithParents(candidate, 493)
+    candidate
+}
+
+fn dynamicImportStem(path String) String {
+    const b = gio.PathBasename(path)
+    if DynamicWallpaperHasManifestName(b) {
+        const cut = text.Slice(b, 0, text.ByteLen(b) - text.ByteLen(DynamicWallpaperManifestSuffix())) else { return b }
+        return cut
+    }
+    const dot = gio.Utf8Strrchr(b, 46)
+    if dot > 0 {
+        const end = u64.From(dot) else { return b }
+        const cut = text.Slice(b, 0, end) else { return b }
+        return cut
+    }
+    b
+}
+
+/// DynamicWallpaperImporter.import_file.
+fn DynamicWallpaperImporterImportFile(source String, decoderOverride Option<fn(String, i32, String) Result<col.Vec<String>, String>>) Result<String, String> {
+    const lower = gio.Utf8Strdown(source)
+    DynamicWallpaperImporterEnsureCollection() else problem { return .Err(problem) }
+    if text.EndsWith(lower, ".heic") || text.EndsWith(lower, ".heif") {
+        return DynamicWallpaperImporterImportHeic(source, decoderOverride)
+    }
+    if DynamicWallpaperHasManifestName(lower) {
+        const loaded = DynamicWallpaperLoadManifest(source) else problem { return .Err(problem) }
+        var wp = loaded
+        const dir = dynamicImportUniqueDir(dynamicImportSlug(dynamicImportStem(source)))
+        wp.SaveTo(gio.BuildFilename(dir, gio.PathBasename(source))) else problem { return .Err(problem) }
+        return .Ok(text.Copy(wp.Path))
+    }
+    if text.EndsWith(lower, ".xml") {
+        const loaded = DynamicWallpaperLoadTimedXml(source) else problem { return .Err(problem) }
+        var wp = loaded
+        const dir = dynamicImportUniqueDir(dynamicImportSlug(dynamicImportStem(source)))
+        if wp.Kind == .Appearance {
+            if wp.Name == "" { wp.Name = dynamicImportStem(source) }
+            const target = gio.BuildFilename(dir, dynamicImportSlug(dynamicImportStem(source)) + DynamicWallpaperManifestSuffix())
+            wp.SaveTo(target) else problem { return .Err(problem) }
+            return .Ok(target)
+        }
+        const target = gio.BuildFilename(dir, gio.PathBasename(source))
+        gio.FileCopy(source, target, gio.FileCopyFlagsOverwrite()) else problem { return .Err(text.Copy(problem.Message)) }
+        return .Ok(target)
+    }
+    .Err(gio.Gettext("This file is not a dynamic wallpaper"))
+}
+
+/// DynamicWallpaperImporter.heic_supported.
+fn DynamicWallpaperImporterHeicSupported() bool {
+    heic.Available()
+}
+
+fn dynamicImportMaxIndex(meta HeicDynamicMetadata) i32 {
+    var best = 0
+    best = dynamicImportBest(best, meta.Solar)
+    best = dynamicImportBest(best, meta.H24)
+    best = dynamicImportBest(best, meta.Apr)
+    best
+}
+
+fn dynamicImportBest(best i32, b64 String) i32 {
+    if b64 == "" return best
+    const root = HeicDynamicMetadataDecode(b64) else { return best }
+    const found = dynamicImportScanIndices(root)
+    if found > best return found
+    best
+}
+
+fn dynamicImportScanIndices(v PlistValue) i32 {
+    var best = 0
+    if v.Kind == .Dict {
+        v.Members.Each(fn(key String, child PlistValue) void capture(&best) {
+            if (text.Equal(key, "i") || text.Equal(key, "l") || text.Equal(key, "d")) && child.Kind == .Int {
+                const index = heicWrap32(child.Integer)
+                if index > best { best = index }
+            }
+            const nested = dynamicImportScanIndices(child)
+            if nested > best { best = nested }
+        })
+        return best
+    }
+    if v.Kind == .Array {
+        v.Items.Each(fn(at i32, child PlistValue) void capture(&best) {
+            discard at
+            const nested = dynamicImportScanIndices(child)
+            if nested > best { best = nested }
+        })
+    }
+    best
+}
+
+/// DynamicWallpaperImporter.decode_frames.
+fn DynamicWallpaperImporterDecodeFrames(
+    source String, count i32, dir String, decoder Option<fn(String, i32, String) Result<col.Vec<String>, String>>
+) Result<col.Vec<String>, String> {
+    match decoder {
+        Some(run): { return run(source, count, dir) }
+        None: {}
+    }
+    if !heic.Available() return .Err(gio.Gettext("No HEIC decoder on this system"))
+    heic.Decode(source, count, dir)
+}
+
+/// DynamicWallpaperImporter.import_heic.
+fn DynamicWallpaperImporterImportHeic(source String, decoderOverride Option<fn(String, i32, String) Result<col.Vec<String>, String>>) Result<String, String> {
+    const mapped = gio.NewMappedFile(source) else problem { return .Err(text.Copy(problem.Message)) }
+    const meta = HeicDynamicMetadataScan(mapped)
+    if !meta.Found() return .Err(gio.Gettext("This HEIC file has no dynamic desktop information"))
+    const count = dynamicImportMaxIndex(meta) + 1
+    const dir = dynamicImportUniqueDir(dynamicImportSlug(dynamicImportStem(source)))
+    const frames = DynamicWallpaperImporterDecodeFrames(source, count, dir, decoderOverride) else problem { return .Err(problem) }
+    const converted = meta.ToWallpaper(frames) else problem { return .Err(problem) }
+    var wp = converted
+    wp.Name = gio.StrReplace(dynamicImportStem(source), "_", " ")
+    const target = gio.BuildFilename(dir, dynamicImportSlug(dynamicImportStem(source)) + DynamicWallpaperManifestSuffix())
+    wp.SaveTo(target) else problem { return .Err(problem) }
+    .Ok(target)
+}

@@ -2,88 +2,153 @@ package shell
 
 import sinty
 import sinty.collections as col
-import sinty.i18n
+import sit
 import sit.gio as gio
 import std.text
 
-fn notificationLockPath() String {
-    "/dev/sinty/Notifications"
+/// LockScreenNotification.
+struct LockScreenNotification {
+    AppName String
+    Icon String
+    Summary String
+    Body String
+    Timestamp i64
 }
 
-fn notificationLockInterface() String {
-    "dev.sinty.Notifications1"
+/// NotificationLockService.MAX_ITEMS.
+fn NotificationLockServiceMaxItems() i32 { 4 }
+
+fn notificationLockPath() String { "/dev/sinty/Notifications" }
+
+fn notificationLockInterface() String { "dev.sinty.Notifications1" }
+
+fn notificationLockXml() String {
+    "<node><interface name=\"dev.sinty.Notifications1\">" +
+        "<method name=\"GetLockScreenNotifications\"><arg type=\"a(ssssx)\" name=\"result\" direction=\"out\"/></method>" +
+        "<signal name=\"Changed\"></signal>" +
+        "</interface></node>"
 }
 
-fn notificationLockItems(history col.Vec<Notification>) sinty.Variant {
-    var output = sinty.NewVariantBuilder("a(ssssx)")
-    var count = 0
-    var index = 0
-    while index < history.Len() && count < 4 {
-        const item = col.At(history, index)
-        index += 1
-        if item.Silenced || item.LockScreen == NotificationLockHide() continue
-        var entry = sinty.NewVariantBuilder("(ssssx)")
-        entry.Add(sinty.VariantText(item.AppName))
-        if text.StartsWith(item.Icon, "/") {
-            entry.Add(sinty.VariantText(""))
-        } else {
-            entry.Add(sinty.VariantText(item.Icon))
-        }
-        if item.LockScreen == NotificationLockShow() {
-            entry.Add(sinty.VariantText(item.Summary))
-            entry.Add(sinty.VariantText(item.MaskedBody()))
-        } else {
-            entry.Add(sinty.VariantText(i18n.Tr("Unlock to read")))
-            entry.Add(sinty.VariantText(""))
-        }
-        entry.Add(sinty.VariantInt64(item.Timestamp / 1000000))
-        output.Add(entry.End())
-        count += 1
+struct notificationLockState {
+    manager Option<NotificationManager>
+    bus Option<sinty.Bus>
+    export Option<own sinty.Export>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var notificationLock notificationLockState = notificationLockState { manager = .None bus = .None export = .None changed = sinty.NewHandlers() }
+
+/// NotificationLockService.
+struct NotificationLockService {}
+
+/// new NotificationLockService(manager).
+fn NewNotificationLockService(manager NotificationManager) NotificationLockService {
+    notificationLock.Edit(fn(&s notificationLockState) void capture(manager) { s.manager = .Some(manager) })
+    const lockService = NotificationLockService {}
+    discard manager.OnHistoryChanged(fn() void capture(lockService) { lockService.emitChanged() })
+    lockService
+}
+
+methods NotificationLockService {
+    /// NotificationLockService.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        notificationLock.Edit(fn(&s notificationLockState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
     }
-    output.End()
-}
 
-fn lockNotificationSettingsAllow() bool {
-    const id = "dev.sinty.desktop.notifications"
-    if !gio.SchemaHasKey(id, "lock-screen-enabled") return true
-    gio.NewSettings(id).GetBoolean("lock-screen-enabled")
-}
+    fn emitChanged(self) void {
+        const handlers = notificationLock.Edit(fn(&s notificationLockState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        notificationLock.Edit(fn(&s notificationLockState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+        const exported = notificationLock.Edit(fn(&s notificationLockState) bool { s.export.IsSome() })
+        if !exported return
+        const bus = notificationLock.Edit(fn(&s notificationLockState) Option<sinty.Bus> { s.bus }) else { return }
+        bus.Emit(notificationLockPath(), notificationLockInterface(), "Changed", sinty.VariantTuple0())
+    }
 
-fn notificationLockDocument() String {
-    "<node><interface name='dev.sinty.Notifications1'>" +
-        "<method name='GetLockScreenNotifications'>" +
-        "<arg name='items' type='a(ssssx)' direction='out'/></method>" +
-        "<signal name='Changed'/></interface></node>"
-}
+    /// NotificationLockService.get_lock_screen_notifications.
+    fn GetLockScreenNotifications(self) col.Vec<LockScreenNotification> {
+        var items = col.NewVec<LockScreenNotification>()
+        const ns = AppNotificationSettingsDefault()
+        if ns.Available() && !ns.Settings().GetBoolean("lock-screen-enabled") return items
+        const manager = notificationLock.Edit(fn(&s notificationLockState) Option<NotificationManager> { s.manager }) else { return items }
+        const history = manager.History()
+        var index = 0
+        while index < history.Len() {
+            if items.Len() >= NotificationLockServiceMaxItems() break
+            const n = col.At(history, index)
+            index += 1
+            if n.Silenced continue
+            if text.Equal(n.LockScreen, AppNotificationPolicyLockHide()) continue
+            var icon = text.Copy(n.Icon)
+            if text.StartsWith(n.Icon, "/") { icon = "" }
+            var summary = gio.Gettext("Unlock to read")
+            var body = ""
+            if text.Equal(n.LockScreen, AppNotificationPolicyLockShow()) {
+                summary = text.Copy(n.Summary)
+                body = text.Copy(n.Body)
+            }
+            items.Push(LockScreenNotification {
+                AppName = text.Copy(n.AppName) Icon = icon Summary = summary Body = body Timestamp = n.Timestamp / 1000000
+            })
+        }
+        items
+    }
 
-// Exports the lock-screen view of the current notification history.
-fn ExportLockScreenNotifications(
-    bus sinty.Bus,
-    $items fn() sinty.Variant
-) Result<own sinty.Export, String> {
-    const exported = bus.Export(
-        notificationLockPath(),
-        notificationLockDocument(),
-        notificationLockInterface(),
-        fn(call sinty.Invocation, parameters sinty.Variant) void capture(
-            $items
-        ) {
-            discard parameters
-            if !lockNotificationSettingsAllow() {
-                var empty = sinty.NewVariantBuilder("a(ssssx)")
-                call.Return(sinty.VariantTuple1(empty.End()))
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        discard parameters
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            if call.Method == "GetAll" {
+                var empty = sinty.NewVariantBuilder("a{sv}")
+                call.ReturnPropertiesAll(empty.End())
                 return
             }
-            call.Return(sinty.VariantTuple1(items()))
+            call.FailNoSuchProperty(parameters.At(1).Text())
+            return
         }
-    ) else problem { return .Err(problem) }
-    .Ok($exported)
+        if call.Method != "GetLockScreenNotifications" {
+            call.FailUnknownMethod()
+            return
+        }
+        const items = self.GetLockScreenNotifications()
+        var list = sinty.NewVariantBuilder("a(ssssx)")
+        var index = 0
+        while index < items.Len() {
+            const item = col.At(items, index)
+            index += 1
+            var entry = sinty.NewVariantBuilder("(ssssx)")
+            entry.Add(sinty.VariantText(item.AppName))
+            entry.Add(sinty.VariantText(item.Icon))
+            entry.Add(sinty.VariantText(item.Summary))
+            entry.Add(sinty.VariantText(item.Body))
+            entry.Add(sinty.VariantInt64(item.Timestamp))
+            list.Add(entry.End())
+        }
+        call.Return(sinty.VariantTuple1(list.End()))
+    }
 }
 
-// Tells the lock screen to refresh its notification view.
-fn LockScreenNotificationsChanged(bus sinty.Bus) void {
-    bus.Emit(
-        notificationLockPath(), notificationLockInterface(), "Changed",
-        sinty.VariantTuple0()
-    )
+/// NotificationLockService.export.
+fn NotificationLockServiceExport(manager NotificationManager) void {
+    const lockService = NewNotificationLockService(manager)
+    const bus = sinty.SessionBus() else { return }
+    notificationLock.Edit(fn(&s notificationLockState) void capture(bus) { s.bus = .Some(bus) })
+    discard bus.OwnNameWith("dev.sinty.Notifications", 0, fn() void { sit.Warning("", "notifications: lost name dev.sinty.Notifications") })
+    match bus.Export(notificationLockPath(), notificationLockXml(), notificationLockInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void capture(lockService) {
+        lockService.answer(call, parameters)
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            notificationLock.Edit(fn(&s notificationLockState) void capture(&pending) { s.export = replace pending with .None })
+        }
+        Err(problem): sit.Warning("", "notifications: could not export dev.sinty.Notifications1: " + problem)
+    }
 }

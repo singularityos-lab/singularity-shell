@@ -1,290 +1,763 @@
 package shell
 
 import sinty.numeric as numeric
+import reals
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format
+import std.text
 
-fn homeGestureDecide() f64 {
-    10.0
+struct windowCardState {
+    card Option<wayland.MotionCard>
+    landed sinty.Handlers
 }
 
-fn homeGestureTravel() f64 {
-    0.42
+struct windowCardTable {
+    next u64
+    cards col.Map<windowCardState>
 }
 
-fn homeGestureMinScale() f64 {
-    0.32
+@threadlocal
+var windowCards windowCardTable = windowCardTable { next = 0 cards = col.NewMap<windowCardState>() }
+
+/// WindowCard: a compositor card that stands in for a window while a gesture moves it.
+struct WindowCard {
+    key String
+
+    fn card(self) Option<wayland.MotionCard> {
+        const key = text.Copy(self.key)
+        windowCards.Edit(fn(&t windowCardTable) Option<wayland.MotionCard> capture(key) {
+            var found Option<wayland.MotionCard> = .None
+            discard t.cards.Visit(key, fn(state windowCardState) void capture(&found) { found = state.card })
+            found
+        })
+    }
+
+    /// WindowCard.landed.
+    fn OnLanded(self, $handler fn() void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn() void> = .Some($handler)
+        windowCards.Edit(fn(&t windowCardTable) i32 capture(key, &pending) {
+            var id = -1
+            discard t.cards.Edit(key, fn(&state windowCardState) void capture(&pending, &id) {
+                const callback = replace pending with .None else { return }
+                id = state.landed.Add($callback)
+            })
+            id
+        })
+    }
+
+    /// Another handle to the same card.
+    fn Share(self) WindowCard { WindowCard { key = text.Copy(self.key) } }
+
+    /// WindowCard.landed.disconnect.
+    fn DisconnectLanded(self, id i32) void {
+        const key = text.Copy(self.key)
+        windowCards.Edit(fn(&t windowCardTable) void capture(key, id) {
+            discard t.cards.Edit(key, fn(&state windowCardState) void capture(id) { state.landed.Remove(id) })
+        })
+    }
+
+    fn emitLanded(self) void {
+        const key = text.Copy(self.key)
+        const taken = windowCards.Edit(fn(&t windowCardTable) Option<sinty.HandlerBatch> capture(key) {
+            var batch Option<sinty.HandlerBatch> = .None
+            discard t.cards.Edit(key, fn(&state windowCardState) void capture(&batch) { batch = .Some(state.landed.Take()) })
+            batch
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        windowCards.Edit(fn(&t windowCardTable) void capture(key, &back) {
+            discard t.cards.Edit(key, fn(&state windowCardState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                state.landed.Restore($restored)
+            })
+        })
+    }
+
+    /// WindowCard.valid.
+    fn Valid(self) bool {
+        match self.card() {
+            Some(found): found.Active()
+            None: false
+        }
+    }
+
+    /// WindowCard.place.
+    fn Place(self, rect sit.WidgetBounds, radius f64) void {
+        const card = self.card() else { return }
+        card.Place(wayland.CardRect { X = rect.X Y = rect.Y Width = rect.Width Height = rect.Height Radius = radius })
+    }
+
+    /// WindowCard.release: target None lands the card where the window already is.
+    fn Release(self, minimize bool, target Option<sit.WidgetBounds>, radius f64, vx f64, vy f64) void {
+        const card = self.card() else { return }
+        const velocityX = numeric.Real(numeric.Int(vx))
+        const velocityY = numeric.Real(numeric.Int(vy))
+        match target {
+            Some(rect): card.Land(minimize, wayland.CardRect { X = rect.X Y = rect.Y Width = rect.Width Height = rect.Height Radius = radius }, velocityX, velocityY)
+            None: card.Land(minimize, wayland.CardRect { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 Radius = 0.0 }, velocityX, velocityY)
+        }
+    }
+
+    /// WindowCard.close.
+    fn Close(self) void {
+        const key = text.Copy(self.key)
+        const taken = windowCards.Edit(fn(&t windowCardTable) Option<wayland.MotionCard> capture(key) {
+            var card Option<wayland.MotionCard> = .None
+            discard t.cards.Edit(key, fn(&state windowCardState) void capture(&card) { card = replace state.card with .None })
+            card
+        })
+        windowCards.Edit(fn(&t windowCardTable) void capture(key) { discard t.cards.Remove(key) })
+        const card = taken else { return }
+        card.Close()
+    }
 }
 
-fn homeGestureMaxRadius() f64 {
-    38.0
+/// new WindowCard(handle).
+fn NewWindowCard(handle String) WindowCard {
+    const key = windowCards.Edit(fn(&t windowCardTable) String {
+        t.next += 1
+        const made = format.U64(t.next)
+        t.cards.Set(text.Copy(made), windowCardState { card = .None landed = sinty.NewHandlers() })
+        made
+    })
+    const result = WindowCard { key = key }
+    if !wayland.CardsAvailable() return result
+    const card = wayland.StartCard(handle)
+    if !card.Active() return result
+    windowCards.Edit(fn(&t windowCardTable) void capture(key, card) {
+        discard t.cards.Edit(key, fn(&state windowCardState) void capture(card) { state.card = .Some(card) })
+    })
+    const landed = result.Share()
+    card.OnLanded(fn() void capture($landed) { landed.emitLanded() })
+    result
 }
 
-fn homeGestureCommit() f64 {
-    0.3
-}
+fn windowCardSame(left WindowCard, right WindowCard) bool { left.key == right.key }
 
-fn homeGestureFlingUp() f64 {
-    450.0
-}
+fn homeGestureDecide() f64 { 10.0 }
+fn homeGestureHomeTravel() f64 { 0.42 }
+fn homeGestureMinScale() f64 { 0.32 }
+fn homeGestureMaxRadius() f64 { 38.0 }
+fn homeGestureCommitProgress() f64 { 0.3 }
+fn homeGestureFlingUp() f64 { 450.0 }
+fn homeGestureHoldRadius() f64 { 8.0 }
+fn homeGestureHoldMs() u32 { 220 }
+fn homeGestureSwitchGap() f64 { 24.0 }
+fn homeGestureSwitchCommit() f64 { 0.32 }
+fn homeGestureFlingSide() f64 { 500.0 }
 
-fn homeGestureSwitchGap() f64 {
-    24.0
-}
-
-fn homeGestureSwitchCommit() f64 {
-    0.32
-}
-
-fn homeGestureFlingSide() f64 {
-    500.0
-}
-
-// Active gesture recognition phase for HomeGesture.
-enum HomeGestureMode {
-    // No gesture in progress.
+enum homeGestureMode {
     Idle
-    // Drag started; direction not yet committed.
     Undecided
-    // Vertical swipe-up toward Home or Recents.
     Home
-    // Horizontal swipe switching between adjacent windows.
     Switch
-    // Gesture rejected (e.g. downward swipe).
-    Rejected
+    Nothing
 }
 
-// Final outcome when releasing a HomeGesture drag.
-enum HomeGestureOutcome {
-    // Return the active window to its full frame.
-    Restore
-    // Minimize active window and reveal Home screen.
-    GoHome
-    // Hold-and-release triggered the Recents switcher.
-    OpenRecents
-    // Switch to the left (-1) or right (+1) neighbor window.
-    SwitchNeighbor
+struct homeGestureState {
+    monitor sit.Monitor
+    mode homeGestureMode
+    active Option<AppSystemWindow>
+    rect sit.WidgetBounds
+    card Option<WindowCard>
+    neighbor Option<WindowCard>
+    side i32
+    vx sinty.VelocityTracker
+    vy sinty.VelocityTracker
+    holdSource u32
+    holdX f64
+    holdY f64
+    armed bool
+    lastDx f64
+    lastDy f64
+    landing col.Vec<WindowCard>
+    homeReached sinty.Handlers
+    recentsRequested sinty.Handlers
 }
 
-// Floating-point rectangle representing a compositor window card frame.
-struct HomeGestureRect {
-    // Origin X coordinate in compositor space.
-    X f64
-    // Origin Y coordinate in compositor space.
-    Y f64
-    // Frame width in pixels.
-    Width f64
-    // Frame height in pixels.
-    Height f64
-    // Corner radius in pixels.
-    Radius f64
+struct homeGestureTable {
+    next u64
+    gestures col.Map<homeGestureState>
 }
 
-// Continuous swipe-up-to-home and swipe-side-to-switch gesture math controller.
+@threadlocal
+var homeGestures homeGestureTable = homeGestureTable { next = 0 gestures = col.NewMap<homeGestureState>() }
+
+fn homeGestureEdit<R>(key String, $fallback R, change fn(&homeGestureState) R) R {
+    homeGestures.Edit(fn(&t homeGestureTable) R capture(key, $fallback, change) {
+        var result Option<R> = .None
+        discard t.gestures.Edit(key, fn(&state homeGestureState) void capture(change, &result) { result = .Some(change(&state)) })
+        match result {
+            Some(found): found
+            None: fallback
+        }
+    })
+}
+
+/// HomeGesture: the bottom-edge swipe of the form factors; up goes home, sideways switches windows.
 struct HomeGesture {
-    // Monitor width in pixels.
-    MonitorWidth f64
-    // Monitor height in pixels.
-    MonitorHeight f64
-    // Active window starting frame.
-    StartRect HomeGestureRect
-    // Current recognition mode.
-    Mode HomeGestureMode
-    // Last drag X offset.
-    LastDx f64
-    // Last drag Y offset.
-    LastDy f64
-    // Active horizontal switch direction (-1 or +1).
-    Side i32
-    // True when a pause mid-swipe armed the Recents switcher.
-    Armed bool
+    key String
 
-    // Returns true while actively tracking a Home or Switch gesture.
-    fn IsTracking(self) bool {
-        match self.Mode {
+    fn share(self) HomeGesture { HomeGesture { key = text.Copy(self.key) } }
+
+    fn mode(self) homeGestureMode { homeGestureEdit<homeGestureMode>(self.key, .Idle, fn(&s homeGestureState) homeGestureMode { s.mode }) }
+
+    fn setMode(self, mode homeGestureMode) void {
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(mode) {
+            s.mode = mode
+            true
+        })
+    }
+
+    fn monitor(self) sit.Monitor {
+        homeGestures.Edit(fn(&t homeGestureTable) sit.Monitor capture(self) {
+            var found Option<sit.Monitor> = .None
+            discard t.gestures.Visit(self.key, fn(state homeGestureState) void capture(&found) { found = .Some(state.monitor.Ref()) })
+            match found {
+                Some(monitor): monitor
+                None: { panic("home gesture without monitor") }
+            }
+        })
+    }
+
+    fn rect(self) sit.WidgetBounds {
+        homeGestureEdit<sit.WidgetBounds>(self.key, sit.WidgetBounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 }, fn(&s homeGestureState) sit.WidgetBounds { s.rect })
+    }
+
+    fn takeCard(self, neighbor bool) Option<WindowCard> {
+        homeGestureEdit<Option<WindowCard>>(self.key, .None, fn(&s homeGestureState) Option<WindowCard> capture(neighbor) {
+            if neighbor return replace s.neighbor with .None
+            replace s.card with .None
+        })
+    }
+
+    fn peekCard(self, neighbor bool) Option<WindowCard> {
+        homeGestureEdit<Option<WindowCard>>(self.key, .None, fn(&s homeGestureState) Option<WindowCard> capture(neighbor) {
+            if neighbor return s.neighbor
+            s.card
+        })
+    }
+
+    fn setCard(self, neighbor bool, card Option<WindowCard>) void {
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(neighbor, card) {
+            if neighbor {
+                s.neighbor = card
+            } else {
+                s.card = card
+            }
+            true
+        })
+    }
+
+    /// HomeGesture.home_reached.
+    fn OnHomeReached(self, $handler fn() void) i32 { self.connect(false, $handler) }
+
+    /// HomeGesture.recents_requested.
+    fn OnRecentsRequested(self, $handler fn() void) i32 { self.connect(true, $handler) }
+
+    fn connect(self, recents bool, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        homeGestureEdit<i32>(self.key, -1, fn(&s homeGestureState) i32 capture(recents, &pending) {
+            const callback = replace pending with .None else { return -1 }
+            if recents return s.recentsRequested.Add($callback)
+            s.homeReached.Add($callback)
+        })
+    }
+
+    fn emit(self, recents bool) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(recents, &taken) {
+            if recents {
+                taken = .Some(s.recentsRequested.Take())
+            } else {
+                taken = .Some(s.homeReached.Take())
+            }
+            true
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(recents, &back) {
+            const restored = replace back with .None else { return false }
+            if recents {
+                s.recentsRequested.Restore($restored)
+            } else {
+                s.homeReached.Restore($restored)
+            }
+            true
+        })
+    }
+
+    /// HomeGesture.tracking.
+    fn Tracking(self) bool {
+        match self.mode() {
             Home: true
             Switch: true
-            Idle: false
-            Undecided: false
-            Rejected: false
+            _: false
         }
     }
 
-    // Starts a new gesture for a window starting at startRect.
-    fn Begin(&self, startRect HomeGestureRect) void {
-        self.StartRect = startRect
-        self.Mode = .Undecided
-        self.LastDx = 0.0
-        self.LastDy = 0.0
-        self.Side = 0
-        self.Armed = false
-    }
-
-    fn decideUndecided(&self, dx f64, dy f64) void {
-        const absX = numeric.Abs(dx)
-        const absY = numeric.Abs(dy)
-        if absX < homeGestureDecide() && absY < homeGestureDecide() return
-        if dy < 0.0 && absY >= absX {
-            self.Mode = .Home
-            return
-        }
-        if absX > absY {
-            self.Mode = .Switch
-            if dx < 0.0 {
-                self.Side = 1
-            } else {
-                self.Side = -1
+    /// HomeGesture.begin.
+    fn Begin(self) bool {
+        self.reset()
+        if !wayland.CardsAvailable() return false
+        const active = self.topWindow() else { return false }
+        var rect = sit.WidgetBounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 }
+        match homeGestureWindowRect(active) {
+            Some(found): { rect = found }
+            None: {
+                const geo = self.monitor().GetGeometry()
+                rect = homeGestureBounds(geo.X, geo.Y, geo.Width, geo.Height)
             }
-            return
         }
-        self.Mode = .Rejected
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(active, rect) {
+            s.active = .Some(active)
+            s.rect = rect
+            s.mode = .Undecided
+            true
+        })
+        true
     }
 
-    // Updates gesture state with drag offset; returns true while tracking.
-    fn Update(&self, dx f64, dy f64) bool {
-        self.LastDx = dx
-        self.LastDy = dy
-        match self.Mode {
+    /// HomeGesture.update.
+    fn Update(self, dx f64, dy f64) bool {
+        const now = gio.GetMonotonicTime()
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(now, dx, dy) {
+            s.vx.Add(now, dx)
+            s.vy.Add(now, dy)
+            s.lastDx = dx
+            s.lastDy = dy
+            true
+        })
+        match self.mode() {
             Undecided: {
-                self.decideUndecided(dx, dy)
-            }
-            Idle: {}
-            Home: {}
-            Switch: {}
-            Rejected: {}
-        }
-        self.IsTracking()
-    }
-
-    // Computes normalized upward progress in [0, 1] for swipe-to-home.
-    fn HomeProgress(self, dy f64) f64 {
-        var travel = self.MonitorHeight * homeGestureTravel()
-        if travel < 1.0 {
-            travel = 1.0
-        }
-        var p = -dy / travel
-        if p < 0.0 {
-            p = 0.0
-        }
-        if p > 1.0 {
-            p = 1.0
-        }
-        p
-    }
-
-    // Computes the scaled card frame for the active window during Home swipe.
-    fn HomeRect(self, dx f64, dy f64) HomeGestureRect {
-        const p = self.HomeProgress(dy)
-        const inv = 1.0 - p
-        const eased = 1.0 - inv * inv
-        const scale = 1.0 - (1.0 - homeGestureMinScale()) * eased
-        const w = self.StartRect.Width * scale
-        const h = self.StartRect.Height * scale
-        var upDy = dy
-        if upDy > 0.0 {
-            upDy = 0.0
-        }
-        const fingerBottom = self.StartRect.Y + self.StartRect.Height +
-            upDy * 0.9
-        const cx = self.StartRect.X + self.StartRect.Width / 2.0 + dx * 0.9
-        var top = fingerBottom - h - self.StartRect.Height * 0.04 * eased
-        if dy > 0.0 {
-            top += dy * 0.15
-        }
-        var radScale = p * 3.0
-        if radScale > 1.0 {
-            radScale = 1.0
-        }
-        HomeGestureRect {
-            X = cx - w / 2.0
-            Y = top
-            Width = w
-            Height = h
-            Radius = homeGestureMaxRadius() * radScale
-        }
-    }
-
-    // Computes the side-shifted card frame for a neighbor at side (-1/+1).
-    fn SideRect(self, side i32) HomeGestureRect {
-        const offset = (self.StartRect.Width + homeGestureSwitchGap()) *
-            numeric.Real(side)
-        HomeGestureRect {
-            X = self.StartRect.X + offset
-            Y = self.StartRect.Y
-            Width = self.StartRect.Width
-            Height = self.StartRect.Height
-            Radius = 0.0
-        }
-    }
-
-    // Marks the Recents hold timer as armed while tracking a Home swipe.
-    fn ArmRecents(&self) void {
-        match self.Mode {
-            Home: {
-                self.Armed = true
-            }
-            Idle: {}
-            Undecided: {}
-            Switch: {}
-            Rejected: {}
-        }
-    }
-
-    // Evaluates gesture release velocities (vx, vy) and resets to Idle.
-    fn Finish(&self, vx f64, vy f64) HomeGestureOutcome {
-        const mode = self.Mode
-        self.Mode = .Idle
-        match mode {
-            Home: {
-                const p = self.HomeProgress(self.LastDy)
-                if self.Armed && vy > -homeGestureFlingUp() {
-                    return .OpenRecents
+                if reals.Abs(dx) < homeGestureDecide() && reals.Abs(dy) < homeGestureDecide() { return false }
+                if dy < 0.0 && reals.Abs(dy) >= reals.Abs(dx) {
+                    self.startHome()
+                } else {
+                    if reals.Abs(dx) > reals.Abs(dy) {
+                        self.startSwitch(dx)
+                    } else {
+                        self.setMode(.Nothing)
+                    }
                 }
-                const flingUp = vy < -homeGestureFlingUp()
-                const committed = p > homeGestureCommit() &&
-                    vy < homeGestureFlingUp()
-                if flingUp || committed return .GoHome
-                return .Restore
+            }
+            _: {}
+        }
+        match self.mode() {
+            Home: self.trackHome(dx, dy)
+            Switch: self.trackSwitch(dx)
+            _: {}
+        }
+        self.Tracking()
+    }
+
+    /// HomeGesture.end.
+    fn End(self) void {
+        self.stopHold()
+        const now = gio.GetMonotonicTime()
+        const speeds = homeGestureEdit<[2]f64>(self.key, [0.0, 0.0], fn(&s homeGestureState) [2]f64 capture(now) {
+            s.vx.Add(now, s.lastDx)
+            s.vy.Add(now, s.lastDy)
+            [s.vx.Velocity(), s.vy.Velocity()]
+        })
+        match self.mode() {
+            Home: self.finishHome(speeds[0], speeds[1])
+            Switch: self.finishSwitch(speeds[0])
+            _: {}
+        }
+        self.setMode(.Idle)
+    }
+
+    /// HomeGesture.cancel.
+    fn Cancel(self) void {
+        self.stopHold()
+        match self.mode() {
+            Home: {
+                match self.takeCard(false) {
+                    Some(card): {
+                        self.land(card, false, .None, 0.0, 0.0, 0.0)
+                        OnScreenKeyboardSuspendCurrent(false)
+                    }
+                    None: {}
+                }
             }
             Switch: {
-                var w = self.StartRect.Width
-                if w < 1.0 {
-                    w = 1.0
+                match self.takeCard(false) {
+                    Some(card): self.land(card, false, .None, 0.0, 0.0, 0.0)
+                    None: {}
                 }
-                const progress = numeric.Abs(self.LastDx) / w
-                const fling = numeric.Abs(vx) > homeGestureFlingSide()
-                if fling || progress > homeGestureSwitchCommit() {
-                    return .SwitchNeighbor
+                const side = homeGestureEdit<i32>(self.key, 0, fn(&s homeGestureState) i32 { s.side })
+                match self.takeCard(true) {
+                    Some(card): self.land(card, true, .Some(self.sideRect(-side)), 0.0, 0.0, 0.0)
+                    None: {}
                 }
-                return .Restore
             }
-            Idle: .Restore
-            Undecided: .Restore
-            Rejected: .Restore
+            _: {}
+        }
+        self.setMode(.Idle)
+    }
+
+    fn reset(self) void {
+        OnScreenKeyboardSuspendCurrent(false)
+        match self.takeCard(false) {
+            Some(card): card.Close()
+            None: {}
+        }
+        match self.takeCard(true) {
+            Some(card): card.Close()
+            None: {}
+        }
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool {
+            s.active = .None
+            s.side = 0
+            s.armed = false
+            true
+        })
+        self.stopHold()
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool {
+            s.vx.Reset()
+            s.vy.Reset()
+            s.mode = .Idle
+            true
+        })
+    }
+
+    fn onMonitor(self, handle String) bool {
+        const monitor = wayland.WindowMonitor(handle) else { return false }
+        monitor.Id() == self.monitor().Id()
+    }
+
+    fn topWindow(self) Option<AppSystemWindow> {
+        const windows = AppSystemDefault().GetMruWindows()
+        var index = 0
+        while index < windows.Len() {
+            var picked Option<AppSystemWindow> = .None
+            windows.Visit(index, fn(win AppSystemWindow) void capture(&picked) { picked = .Some(AppSystemWindow { key = text.Copy(win.key) }) })
+            index += 1
+            const win = picked else { continue }
+            if win.IsMinimized() continue
+            if !self.onMonitor(win.Handle()) continue
+            return .Some(win)
+        }
+        .None
+    }
+
+    fn monitorWindows(self) col.Vec<AppSystemWindow> {
+        var list = col.NewVec<AppSystemWindow>()
+        const windows = AppSystemDefault().GetMruWindows()
+        const gesture = self.share()
+        windows.Each(fn(index i32, win AppSystemWindow) void capture(gesture, &list) {
+            discard index
+            if gesture.onMonitor(win.Handle()) { list.Push(AppSystemWindow { key = text.Copy(win.key) }) }
+        })
+        list
+    }
+
+    fn activeHandle(self) String {
+        homeGestureEdit<String>(self.key, "", fn(&s homeGestureState) String {
+            match s.active {
+                Some(win): win.Handle()
+                None: ""
+            }
+        })
+    }
+
+    fn startHome(self) void {
+        const activeHandle = self.activeHandle()
+        const card = NewWindowCard(activeHandle)
+        if !card.Valid() {
+            self.setCard(false, .None)
+            self.setMode(.Nothing)
+            return
+        }
+        self.setCard(false, .Some(card))
+        self.setMode(.Home)
+        OnScreenKeyboardSuspendCurrent(true)
+        const windows = self.monitorWindows()
+        const gesture = self.share()
+        windows.Each(fn(index i32, win AppSystemWindow) void capture(gesture, activeHandle) {
+            discard index
+            if text.Equal(win.Handle(), activeHandle) || win.IsMinimized() return
+            const place = homeGestureWindowRect(win) else { return }
+            const hide = NewWindowCard(win.Handle())
+            if !hide.Valid() return
+            gesture.land(hide, true, .Some(place), 0.0, 0.0, 0.0)
+        })
+    }
+
+    fn homeProgress(self, dy f64) f64 {
+        const travel = reals.Of(i64.From(self.monitor().GetGeometry().Height)) * homeGestureHomeTravel()
+        reals.Clamped(-dy / reals.Larger(travel, 1.0), 0.0, 1.0)
+    }
+
+    fn homeRect(self, dx f64, dy f64) sit.WidgetBounds {
+        const rect = self.rect()
+        const p = self.homeProgress(dy)
+        const eased = 1.0 - numeric.Pow(1.0 - p, 2.0)
+        const scale = 1.0 - (1.0 - homeGestureMinScale()) * eased
+        const w = rect.Width * scale
+        const h = rect.Height * scale
+        const fingerBottom = rect.Y + rect.Height + reals.Smaller(0.0, dy) * 0.9
+        const cx = rect.X + rect.Width / 2.0 + dx * 0.9
+        var top = fingerBottom - h - rect.Height * 0.04 * eased
+        if dy > 0.0 { top += dy * 0.15 }
+        sit.WidgetBounds { X = numeric.RoundF32(cx - w / 2.0) Y = numeric.RoundF32(top) Width = numeric.RoundF32(w) Height = numeric.RoundF32(h) }
+    }
+
+    fn trackHome(self, dx f64, dy f64) void {
+        const card = self.peekCard(false) else { return }
+        const p = self.homeProgress(dy)
+        card.Place(self.homeRect(dx, dy), homeGestureMaxRadius() * reals.Smaller(1.0, p * 3.0))
+        const hold = homeGestureEdit<[3]f64>(self.key, [0.0, 0.0, 0.0], fn(&s homeGestureState) [3]f64 {
+            var armed = 0.0
+            if s.armed { armed = 1.0 }
+            [s.holdX, s.holdY, armed]
+        })
+        const distance = numeric.Hypot(dx - hold[0], dy - hold[1])
+        const moved = distance > homeGestureHoldRadius()
+        const source = homeGestureEdit<u32>(self.key, 0, fn(&s homeGestureState) u32 { s.holdSource })
+        if moved || source == 0 {
+            var armed = hold[2] > 0.5
+            if moved && armed && distance > homeGestureHoldRadius() * 6.0 { armed = false }
+            discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(dx, dy, armed) {
+                s.armed = armed
+                s.holdX = dx
+                s.holdY = dy
+                true
+            })
+            self.stopHold()
+            if p > 0.12 && !armed {
+                const gesture = self.share()
+                const timer = sit.AddTimeout(0, homeGestureHoldMs(), fn() bool capture($gesture) {
+                    discard homeGestureEdit<bool>(gesture.key, false, fn(&s homeGestureState) bool {
+                        s.holdSource = 0
+                        true
+                    })
+                    const home = match gesture.mode() {
+                        Home: true
+                        _: false
+                    }
+                    if !home return false
+                    discard homeGestureEdit<bool>(gesture.key, false, fn(&s homeGestureState) bool {
+                        s.armed = true
+                        true
+                    })
+                    services.HapticsDefault().Pulse(12, 16384)
+                    false
+                })
+                discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(timer) {
+                    s.holdSource = timer
+                    true
+                })
+            }
         }
     }
 
-    // Cancels any active gesture and returns to Idle.
-    fn Cancel(&self) void {
-        self.Mode = .Idle
-        self.Armed = false
+    fn stopHold(self) void {
+        const source = homeGestureEdit<u32>(self.key, 0, fn(&s homeGestureState) u32 { replace s.holdSource with 0 })
+        if source == 0 return
+        discard sit.RemoveSource(source)
+    }
+
+    fn finishHome(self, vx f64, vy f64) void {
+        const card = self.takeCard(false) else { return }
+        const lastDy = homeGestureEdit<f64>(self.key, 0.0, fn(&s homeGestureState) f64 { s.lastDy })
+        const armed = homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool { s.armed })
+        const p = self.homeProgress(lastDy)
+        if armed && vy > -homeGestureFlingUp() {
+            const geo = self.monitor().GetGeometry()
+            const rect = self.rect()
+            const geoWidth = reals.Of(i64.From(geo.Width))
+            const geoHeight = reals.Of(i64.From(geo.Height))
+            const w = geoWidth * 0.62
+            const h = w * rect.Height / reals.Larger(rect.Width, 1.0)
+            const target = sit.WidgetBounds {
+                X = numeric.RoundF32(reals.Of(i64.From(geo.X)) + (geoWidth - w) / 2.0)
+                Y = numeric.RoundF32(reals.Of(i64.From(geo.Y)) + (geoHeight - h) / 2.0)
+                Width = numeric.RoundF32(w)
+                Height = numeric.RoundF32(h)
+            }
+            self.resumeKeyboardAfter(card)
+            self.land(card, true, .Some(target), homeGestureMaxRadius() * 0.6, vx, vy)
+            self.emit(true)
+            return
+        }
+        if vy < -homeGestureFlingUp() || (p > homeGestureCommitProgress() && vy < homeGestureFlingUp()) {
+            self.resumeKeyboardAfter(card)
+            self.land(card, true, .None, 0.0, vx, vy)
+            self.emit(false)
+            return
+        }
+        self.land(card, false, .None, 0.0, vx, vy)
+        OnScreenKeyboardSuspendCurrent(false)
+    }
+
+    fn resumeKeyboardAfter(self, card WindowCard) void {
+        const gesture = self.share()
+        discard card.OnLanded(fn() void capture($gesture) {
+            const home = match gesture.mode() {
+                Home: true
+                _: false
+            }
+            if !home { OnScreenKeyboardSuspendCurrent(false) }
+        })
+    }
+
+    fn sideRect(self, side i32) sit.WidgetBounds {
+        const rect = self.rect()
+        const offset = numeric.RoundF32((rect.Width + homeGestureSwitchGap()) * reals.Of(i64.From(side)))
+        sit.WidgetBounds { X = rect.X + offset Y = rect.Y Width = rect.Width Height = rect.Height }
+    }
+
+    fn neighborFor(self, side i32) Option<AppSystemWindow> {
+        const activeHandle = self.activeHandle()
+        var list = col.NewVec<AppSystemWindow>()
+        self.monitorWindows().Each(fn(index i32, win AppSystemWindow) void capture(activeHandle, &list) {
+            discard index
+            if !text.Equal(win.Handle(), activeHandle) { list.Push(AppSystemWindow { key = text.Copy(win.key) }) }
+        })
+        if list.Len() == 0 return .None
+        var at = list.Len() - 1
+        if side < 0 { at = 0 }
+        var picked Option<AppSystemWindow> = .None
+        list.Visit(at, fn(win AppSystemWindow) void capture(&picked) { picked = .Some(AppSystemWindow { key = text.Copy(win.key) }) })
+        picked
+    }
+
+    fn startSwitch(self, dx f64) void {
+        var side = 1
+        if dx > 0.0 { side = -1 }
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(side) {
+            s.side = side
+            true
+        })
+        const neighbor = self.neighborFor(side)
+        const card = NewWindowCard(self.activeHandle())
+        if !card.Valid() {
+            self.setCard(false, .None)
+            self.setMode(.Nothing)
+            return
+        }
+        self.setCard(false, .Some(card))
+        match neighbor {
+            Some(win): {
+                const next = NewWindowCard(win.Handle())
+                if next.Valid() { self.setCard(true, .Some(next)) }
+            }
+            None: {}
+        }
+        self.setMode(.Switch)
+    }
+
+    fn trackSwitch(self, dx f64) void {
+        const card = self.peekCard(false) else { return }
+        const rect = self.rect()
+        const side = homeGestureEdit<i32>(self.key, 0, fn(&s homeGestureState) i32 { s.side })
+        var offset = dx
+        const neighbor = self.peekCard(true)
+        match neighbor {
+            Some(_): {
+                var direction = 1
+                if dx > 0.0 { direction = -1 }
+                if direction != side { offset = dx * 0.25 }
+            }
+            None: {
+                const limit = rect.Width * 0.18
+                offset = limit * numeric.Tanh(dx / reals.Larger(limit, 1.0))
+            }
+        }
+        const moved = numeric.RoundF32(offset)
+        card.Place(sit.WidgetBounds { X = rect.X + moved Y = rect.Y Width = rect.Width Height = rect.Height }, 0.0)
+        match neighbor {
+            Some(next): {
+                const target = self.sideRect(side)
+                next.Place(sit.WidgetBounds { X = target.X + moved Y = target.Y Width = target.Width Height = target.Height }, 0.0)
+            }
+            None: {}
+        }
+    }
+
+    fn finishSwitch(self, vx f64) void {
+        const card = self.takeCard(false)
+        const neighbor = self.takeCard(true)
+        const current = card else { return }
+        const side = homeGestureEdit<i32>(self.key, 0, fn(&s homeGestureState) i32 { s.side })
+        const lastDx = homeGestureEdit<f64>(self.key, 0.0, fn(&s homeGestureState) f64 { s.lastDx })
+        const toward = (side < 0 && lastDx > 0.0) || (side > 0 && lastDx < 0.0)
+        const flung = (side < 0 && vx > homeGestureFlingSide()) || (side > 0 && vx < -homeGestureFlingSide())
+        const far = reals.Abs(lastDx) > self.rect().Width * homeGestureSwitchCommit()
+        match neighbor {
+            Some(next): {
+                if toward && (flung || far) {
+                    self.land(current, true, .Some(self.sideRect(-side)), 0.0, vx, 0.0)
+                    self.land(next, false, .None, 0.0, vx, 0.0)
+                    return
+                }
+            }
+            None: {}
+        }
+        self.land(current, false, .None, 0.0, vx, 0.0)
+        match neighbor {
+            Some(next): self.land(next, true, .Some(self.sideRect(side)), 0.0, vx, 0.0)
+            None: {}
+        }
+    }
+
+    fn land(self, card WindowCard, minimize bool, target Option<sit.WidgetBounds>, radius f64, vx f64, vy f64) void {
+        discard homeGestureEdit<bool>(self.key, false, fn(&s homeGestureState) bool capture(card) {
+            s.landing.Push(card.Share())
+            true
+        })
+        const gesture = self.share()
+        const landed = card.Share()
+        discard card.OnLanded(fn() void capture($gesture, $landed) {
+            discard homeGestureEdit<bool>(gesture.key, false, fn(&s homeGestureState) bool capture(landed) {
+                var at = -1
+                s.landing.Each(fn(index i32, entry WindowCard) void capture(landed, &at) {
+                    if at < 0 && windowCardSame(entry, landed) { at = index }
+                })
+                if at >= 0 { discard s.landing.RemoveAt(at) }
+                true
+            })
+            landed.Close()
+        })
+        card.Release(minimize, target, radius, vx, vy)
     }
 }
 
-// Constructs a HomeGesture controller for a monitor of size (width, height).
-fn NewHomeGesture(monWidth i32, monHeight i32) HomeGesture {
-    HomeGesture {
-        MonitorWidth = numeric.Real(numeric.MaxInt(1, monWidth))
-        MonitorHeight = numeric.Real(numeric.MaxInt(1, monHeight))
-        StartRect = HomeGestureRect {
-            X = 0.0
-            Y = 0.0
-            Width = numeric.Real(numeric.MaxInt(1, monWidth))
-            Height = numeric.Real(numeric.MaxInt(1, monHeight))
-            Radius = 0.0
-        }
-        Mode = .Idle
-        LastDx = 0.0
-        LastDy = 0.0
-        Side = 0
-        Armed = false
-    }
+fn homeGestureBounds(x i32, y i32, width i32, height i32) sit.WidgetBounds {
+    sit.WidgetBounds { X = reals.Of(i64.From(x)) Y = reals.Of(i64.From(y)) Width = reals.Of(i64.From(width)) Height = reals.Of(i64.From(height)) }
+}
+
+fn homeGestureWindowRect(win AppSystemWindow) Option<sit.WidgetBounds> {
+    const state = wayland.ReadWindow(win.Handle()) else { return .None }
+    if state.Bounds.Width <= 0 || state.Bounds.Height <= 0 return .None
+    .Some(homeGestureBounds(state.Bounds.X, state.Bounds.Y, state.Bounds.Width, state.Bounds.Height))
+}
+
+/// new HomeGesture(monitor).
+fn NewHomeGesture(monitor sit.Monitor) HomeGesture {
+    const key = homeGestures.Edit(fn(&t homeGestureTable) String capture(monitor) {
+        t.next += 1
+        const made = format.U64(t.next)
+        t.gestures.Set(text.Copy(made), homeGestureState {
+            monitor = monitor.Ref() mode = .Idle active = .None
+            rect = sit.WidgetBounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 }
+            card = .None neighbor = .None side = 0
+            vx = sinty.NewVelocityTracker() vy = sinty.NewVelocityTracker()
+            holdSource = 0 holdX = 0.0 holdY = 0.0 armed = false lastDx = 0.0 lastDy = 0.0
+            landing = col.NewVec<WindowCard>()
+            homeReached = sinty.NewHandlers() recentsRequested = sinty.NewHandlers()
+        })
+        made
+    })
+    HomeGesture { key = key }
 }

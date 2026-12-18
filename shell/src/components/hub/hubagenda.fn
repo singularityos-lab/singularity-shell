@@ -1,181 +1,252 @@
 package shell
 
+import sinty
 import sinty.collections as col
-import sinty.i18n
-import sinty.numeric as numeric
+import sinty.i18n as i18n
 import sit
-import std.text
+import sit.gio as gio
 
-fn hubAgendaDays() i32 {
-    7
+fn hubAgendaDays() i32 { 7 }
+
+fn hubAgendaMaxHeight() i32 { 360 }
+
+struct hubAgendaState {
+    reveal f64
+    stale bool
+    loading bool
+    activated sinty.HandlersOf<sinty.CalendarEvent>
 }
 
-fn hubAgendaMaxHeight() i32 {
-    360
-}
+@threadlocal
+var hubAgendas col.Map<hubAgendaState> = col.NewMap<hubAgendaState>()
 
-// Single upcoming calendar event rendered inside HubAgenda.
-struct HubAgendaEvent implements col.Cloner<HubAgendaEvent> {
-    // Source calendar identifier.
-    CalendarId String
-    // Event identifier within the calendar.
-    Id String
-    // Display title of the event.
-    Title String
-    // Formatted time label shown beside the title.
-    TimeLabel String
-    // Event start Unix timestamp in seconds.
-    StartUnix i64
-    // Event end Unix timestamp in seconds (0 if unset).
-    EndUnix i64
-    // Whether the event spans the entire day.
-    AllDay bool
+/// HubAgenda.
+struct HubAgenda implements sinty.Animatable {
+    Widget sit.WidgetRef
+    content sit.Box
+    agenda sinty.CalendarAgenda
+    scroller sit.ScrolledWindow
+    empty sit.Label
 
-    // Returns a deep copy of this agenda event.
-    fn Clone(self) HubAgendaEvent {
-        HubAgendaEvent {
-            CalendarId = text.Copy(self.CalendarId)
-            Id = text.Copy(self.Id)
-            Title = text.Copy(self.Title)
-            TimeLabel = text.Copy(self.TimeLabel)
-            StartUnix = self.StartUnix
-            EndUnix = self.EndUnix
-            AllDay = self.AllDay
-        }
+    fn share(self) HubAgenda {
+        HubAgenda { Widget = self.Widget content = self.content agenda = self.agenda.Share() scroller = self.scroller empty = self.empty }
     }
-}
 
-fn clearHubBox(box sit.Box) void {
-    while true {
-        match box.GetFirstChild() {
-            Some(child): {
-                box.Remove(child)
-            }
-            None: {
-                return
-            }
-        }
+    fn key(self) String { sinty.WidgetKey(self.Widget) }
+
+    fn MotionKey(self) String { self.key() }
+
+    fn ClockWidget(self) Option<sit.WidgetRef> { .Some(self.Widget) }
+
+    fn ReadNumber(self, property String) f64 {
+        if property == "reveal" return self.Reveal()
+        0.0
     }
-}
 
-// Pull-down 7-day calendar agenda drawer embedded at the top of HubView.
-struct HubAgenda {
-    // Root container with hidden overflow.
-    Root sit.Box
-    // Scrollable wrapper around the event list.
-    Scroller sit.ScrolledWindow
-    // Vertical list of upcoming event buttons.
-    ListBox sit.Box
-    // Empty placeholder label shown when no events are scheduled.
-    EmptyLabel sit.Label
-    // Current vertical reveal height in pixels.
-    Reveal f64
-    // True when events should be reloaded on next open.
-    Stale bool
-    // True while an asynchronous calendar fetch is in flight.
-    Loading bool
+    fn WriteNumber(self, property String, value f64) void {
+        if property == "reveal" { self.SetReveal(value) }
+    }
 
-    // Updates vertical reveal height. Returns true when opening while stale.
-    fn SetReveal(&self, value f64) bool {
+    fn flag(self, which i32) bool {
+        const key = self.key()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) bool capture(key, which) {
+            var found = false
+            discard table.Visit(key, fn(state hubAgendaState) void capture(which, &found) {
+                if which == 0 { found = state.stale }
+                if which == 1 { found = state.loading }
+            })
+            found
+        })
+    }
+
+    fn setFlag(self, which i32, value bool) void {
+        const key = self.key()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key, which, value) {
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(which, value) {
+                if which == 0 { state.stale = value }
+                if which == 1 { state.loading = value }
+            })
+        })
+    }
+
+    /// HubAgenda.reveal.
+    fn Reveal(self) f64 {
+        const key = self.key()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) f64 capture(key) {
+            var found = 0.0
+            discard table.Visit(key, fn(state hubAgendaState) void capture(&found) { found = state.reveal })
+            found
+        })
+    }
+
+    /// HubAgenda.reveal setter.
+    fn SetReveal(self, value f64) void {
         var v = value
-        if v < 0.0 {
-            v = 0.0
-        }
-        if self.Reveal == v return false
-        const opening = self.Reveal <= 0.0 && v > 0.0
-        self.Reveal = v
-        self.Root.SetCanTarget(v > 0.0)
-        self.Root.SetSizeRequest(-1, numeric.Int(numeric.Round(v)))
-        opening && self.Stale
+        if v < 0.0 { v = 0.0 }
+        const current = self.Reveal()
+        if current == v return
+        const opening = current <= 0.0 && v > 0.0
+        const key = self.key()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key, v) {
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(v) { state.reveal = v })
+        })
+        self.content.SetCanTarget(v > 0.0)
+        if opening && self.flag(0) { self.load() }
+        self.Widget.QueueResize()
     }
 
-    // Marks the cached agenda events stale and returns true if visible.
-    fn MarkStale(&self) bool {
-        self.Stale = true
-        self.Reveal > 0.0
+    /// Signal event_activated.
+    fn OnEventActivated(self, $handler fn(sinty.CalendarEvent) void) i32 {
+        const key = self.key()
+        var pending Option<fn(sinty.CalendarEvent) void> = .Some($handler)
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.activated.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
     }
 
-    // Returns the natural expanded height capped by hubAgendaMaxHeight.
+    fn DisconnectEventActivated(self, id i32) void {
+        const key = self.key()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(id) { state.activated.Remove(id) })
+        })
+    }
+
+    fn emitActivated(self, evt sinty.CalendarEvent) void {
+        const key = self.key()
+        var taken Option<sinty.HandlerBatchOf<sinty.CalendarEvent>> = .None
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(&taken) { taken = .Some(state.activated.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(evt)
+        var pending Option<sinty.HandlerBatchOf<sinty.CalendarEvent>> = .Some($batch)
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state hubAgendaState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.activated.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// HubAgenda.open_height.
     fn OpenHeight(self) i32 {
-        const size = self.Root.GetPreferredSize()
-        numeric.MaxInt(size.MinimumSize.Height, size.NaturalSize.Height)
+        var width = self.Widget.GetWidth()
+        if width < 1 { width = 1 }
+        const measured = self.content.Measure(.Vertical, width)
+        if measured.Minimum > measured.Natural return measured.Minimum
+        measured.Natural
     }
 
-    // Populates the agenda with upcoming events filtered against nowUnix.
-    fn ShowEvents(
-        &self,
-        events col.Vec<HubAgendaEvent>,
-        nowUnix i64,
-        onRowButton fn(HubAgendaEvent, sit.Button) void
-    ) void {
-        clearHubBox(self.ListBox)
-        var shown = 0
-        var i = 0
-        while i < events.Len() {
-            const evt = col.At(events, i)
-            const active = evt.AllDay || evt.EndUnix == 0 ||
-                evt.EndUnix > nowUnix
-            if active {
-                const row = sit.NewBox(.Horizontal, 8)
-                const title = sit.NewLabel(evt.Title)
-                title.SetHexpand(true)
-                title.SetHalign(.Start)
-                const when = sit.NewLabel(evt.TimeLabel)
-                when.AddCssClass("dim-label")
-                when.AddCssClass("caption")
-                row.Append(title)
-                row.Append(when)
-                const btn = sit.NewButton()
-                btn.AddCssClass("flat")
-                btn.SetChild(row)
-                onRowButton(evt, sit.ButtonFrom(btn.Pointer(), false))
-                self.ListBox.Append(btn)
-                shown += 1
-            }
-            i += 1
+    fn load(self) void {
+        if self.flag(1) return
+        self.setFlag(1, true)
+        self.setFlag(0, false)
+        const now = gio.NewDateTimeNowLocal() else {
+            self.setFlag(1, false)
+            return
         }
-        self.Scroller.SetVisible(shown > 0)
-        self.EmptyLabel.SetVisible(shown == 0)
-        self.Stale = false
-        self.Loading = false
+        const from = sinty.CalendarDayStart(now) else {
+            self.setFlag(1, false)
+            return
+        }
+        const until = from.AddDays(hubAgendaDays()) else {
+            self.setFlag(1, false)
+            return
+        }
+        const held = self.share()
+        const moment = now.Clone()
+        sinty.CalendarManagerDefault().GetEvents(from, until, fn($events col.Vec<sinty.CalendarEvent>) void capture($held, $moment) {
+            var upcoming = col.NewVec<sinty.CalendarEvent>()
+            events.Each(fn(index i32, evt sinty.CalendarEvent) void capture(moment, &upcoming) {
+                discard index
+                if evt.EndTime.Compare(moment) <= 0 && !evt.AllDay return
+                upcoming.Push(evt.Clone())
+            })
+            upcoming.Sort(fn(a sinty.CalendarEvent, b sinty.CalendarEvent) i32 { a.StartTime.Compare(b.StartTime) })
+            held.agenda.ShowEvents(upcoming)
+            held.scroller.SetVisible(upcoming.Len() > 0)
+            held.empty.SetVisible(upcoming.Len() == 0)
+            held.setFlag(1, false)
+            held.Widget.QueueResize()
+        })
     }
 }
 
-// Constructs a collapsed HubAgenda widget.
+/// new HubAgenda().
 fn NewHubAgenda() HubAgenda {
-    const root = sit.NewBox(.Vertical, 0)
-    root.AddCssClass("hub-agenda")
-    root.SetMarginBottom(12)
-    root.SetCanTarget(false)
-
-    const listBox = sit.NewBox(.Vertical, 4)
-    listBox.SetMarginStart(12)
-    listBox.SetMarginEnd(12)
-
+    const custom = sit.NewCustomWidget("widget")
+    const widget = custom.AsWidget()
+    widget.AddCssClass("hub-agenda")
+    widget.SetOverflow(.Hidden)
+    const agenda = sinty.NewCalendarAgenda()
+    agenda.SetCompact(true)
+    agenda.Root.SetMarginStart(12)
+    agenda.Root.SetMarginEnd(12)
     const scroller = sit.NewScrolledWindow()
     scroller.SetPolicy(.Never, .Automatic)
     scroller.SetPropagateNaturalHeight(true)
     scroller.SetMaxContentHeight(hubAgendaMaxHeight())
-    scroller.SetChild(listBox)
-    scroller.SetVisible(false)
-
+    scroller.SetChild(agenda.Root)
     const empty = sit.NewLabel(i18n.Tr("Nothing planned in the next 7 days"))
     empty.AddCssClass("dim-label")
     empty.SetMarginTop(16)
     empty.SetMarginBottom(16)
     empty.SetVisible(false)
-
-    root.Append(scroller)
-    root.Append(empty)
-    root.SetSizeRequest(-1, 0)
-
-    HubAgenda {
-        Root = root
-        Scroller = scroller
-        ListBox = listBox
-        EmptyLabel = empty
-        Reveal = 0.0
-        Stale = true
-        Loading = false
-    }
+    const content = sit.NewBox(.Vertical, 0)
+    content.SetMarginBottom(12)
+    content.Append(scroller)
+    content.Append(empty)
+    content.SetCanTarget(false)
+    content.SetParent(widget)
+    const hub = HubAgenda { Widget = widget content = content agenda = agenda scroller = scroller empty = empty }
+    const key = sinty.WidgetKey(widget)
+    hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key) {
+        table.Set(key, hubAgendaState { reveal = 0.0 stale = true loading = false activated = sinty.NewHandlersOf<sinty.CalendarEvent>() })
+    })
+    const forActivated = hub.share()
+    discard agenda.OnEventActivated(fn(activation sinty.CalendarEventActivation) void capture($forActivated) {
+        forActivated.emitActivated(activation.Event)
+    })
+    const forChanges = hub.share()
+    discard sinty.CalendarManagerDefault().OnEventsChanged(fn() void capture($forChanges) {
+        forChanges.setFlag(0, true)
+        if forChanges.Reveal() > 0.0 { forChanges.load() }
+    })
+    custom.SetRequestMode(.HeightForWidth)
+    const forMeasure = hub.share()
+    custom.OnMeasure(fn(orientation sit.Orientation, forSize i32) sit.CustomMeasure capture($forMeasure) {
+        match orientation {
+            Horizontal: {
+                const measured = forMeasure.content.Measure(orientation, -1)
+                return sit.CustomMeasure { Minimum = 0 Natural = measured.Natural MinimumBaseline = -1 NaturalBaseline = -1 }
+            }
+            Vertical: {}
+        }
+        discard forSize
+        const minimum = sinty.RoundToInt(forMeasure.Reveal())
+        sit.CustomMeasure { Minimum = minimum Natural = minimum MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    const forAllocate = hub.share()
+    custom.OnAllocate(fn(width i32, height i32, baseline i32) void capture($forAllocate) {
+        discard baseline
+        var tall = forAllocate.OpenHeight()
+        if height > tall { tall = height }
+        forAllocate.content.Allocate(width, tall, -1, sit.NewTransform())
+    })
+    discard widget.OnDestroy(fn() void capture(key, content) {
+        content.Unparent()
+        hubAgendas.Edit(fn(&table col.Map<hubAgendaState>) void capture(key) { discard table.Remove(key) })
+    })
+    hub
 }

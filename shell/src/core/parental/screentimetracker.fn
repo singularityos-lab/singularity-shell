@@ -1,0 +1,273 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.parental as parental
+import sinty.services as services
+import sinty.system as system
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn screenTimeTickSeconds() u32 { 15 }
+fn screenTimeMaxStepSeconds() i64 { 60 }
+fn screenTimeBreakIdle() i32 { 6 }
+
+struct screenTimeState {
+    constructed bool
+    store Option<parental.JsonUsageStore>
+    settings Option<gio.Settings>
+    currentApp Option<String>
+    lastTick i64
+    tickId u32
+    ticks u32
+    breaks BreakReminder
+    breakIdle bool
+    reminderId u32
+    idleHandler Option<own wayland.IdleHandler>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var screenTime screenTimeState = screenTimeState {
+    constructed = false store = .None settings = .None currentApp = .None lastTick = 0 tickId = 0 ticks = 0
+    breaks = NewBreakReminder() breakIdle = false reminderId = 0 idleHandler = .None changed = sinty.NewHandlers()
+}
+
+/// ScreenTimeTracker.
+struct ScreenTimeTracker {}
+
+/// ScreenTimeTracker.get_default.
+fn ScreenTimeTrackerDefault() ScreenTimeTracker {
+    const constructed = screenTime.Edit(fn(&s screenTimeState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        screenTime.Edit(fn(&s screenTimeState) void capture(settings) { s.settings = .Some(settings) })
+    }
+    ScreenTimeTracker {}
+}
+
+fn screenTimeSettings() gio.Settings {
+    const found = screenTime.Edit(fn(&s screenTimeState) Option<gio.Settings> { s.settings }) else {
+        return gio.NewSettings("dev.sinty.desktop")
+    }
+    found
+}
+
+/// ScreenTimeTracker.session_locked.
+fn ScreenTimeTrackerSessionLocked() bool {
+    const uid = gio.StrdupPrintf("%u", [gio.PrintfU(u64.From(gio.CurrentUserId()))])
+    const names = system.DirectoryNames("/proc")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const lead = texts.ByteAt(name, 0)
+        if lead < 48 || lead > 57 continue
+        const commContents = gio.FileGetContents(gio.StrdupPrintf("/proc/%s/comm", [gio.PrintfS(name)])) else { continue }
+        const comm = commContents.Text() else { continue }
+        if !text.StartsWith(gio.StrStrip(comm), "singularity-loc") continue
+        const statusContents = gio.FileGetContents(gio.StrdupPrintf("/proc/%s/status", [gio.PrintfS(name)])) else { return false }
+        const status = statusContents.Text() else { return false }
+        const lines = gio.StrSplit(status, "\n")
+        var line = 0
+        while line < lines.Len() {
+            const entry = col.TextAt(lines, line)
+            line += 1
+            if !text.StartsWith(entry, "Uid:") continue
+            const parts = gio.StrSplit(gio.StrStrip(texts.Slice(entry, 4, text.ByteLen(entry))), "\t")
+            if parts.Len() > 0 && col.TextAt(parts, 0) == uid return true
+        }
+    }
+    false
+}
+
+methods ScreenTimeTracker {
+    /// ScreenTimeTracker.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        screenTime.Edit(fn(&s screenTimeState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        const handlers = screenTime.Edit(fn(&s screenTimeState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        screenTime.Edit(fn(&s screenTimeState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+    }
+
+    /// ScreenTimeTracker.store.
+    fn Store(self) parental.UsageStore {
+        const kept = screenTime.Edit(fn(&s screenTimeState) Option<parental.UsageStore> {
+            match s.store {
+                Some(found): .Some(found.Store())
+                None: .None
+            }
+        })
+        match kept {
+            Some(found): found
+            None: {
+                const made = parental.UsageStoreFor(gio.GetUserName(), gio.HomeDirectory())
+                screenTime.Edit(fn(&s screenTimeState) void capture(made) { s.store = .Some(made) })
+                made.Store()
+            }
+        }
+    }
+
+    /// ScreenTimeTracker.recording.
+    fn Recording(self) bool { screenTimeSettings().GetBoolean("screen-time-enabled") }
+
+    /// ScreenTimeTracker.start.
+    fn Start(self) void {
+        if screenTime.Edit(fn(&s screenTimeState) bool { s.tickId != 0 }) return
+        const apps = AppSystemDefault()
+        const current = self.resolve(apps.GetFocusedAppId())
+        const now = gio.GetMonotonicTime()
+        screenTime.Edit(fn(&s screenTimeState) void capture(current, now) {
+            s.currentApp = current
+            s.lastTick = now
+        })
+        const tracker = ScreenTimeTracker {}
+        discard screenTimeSettings().OnChanged("", fn(key String) void capture(tracker) {
+            if text.StartsWith(key, "break-reminder-") { tracker.configureBreaks() }
+        })
+        self.configureBreaks()
+        discard apps.OnAppFocused(fn(appId Option<String>) void capture(tracker) {
+            tracker.account()
+            const resolved = tracker.resolve(appId)
+            screenTime.Edit(fn(&s screenTimeState) void capture(resolved) { s.currentApp = resolved })
+        })
+        discard services.SessionManagerDefault().ConnectSessionEnding(fn() void capture(tracker) {
+            tracker.account()
+            tracker.Save()
+        })
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), screenTimeTickSeconds(), fn() bool capture(tracker) {
+            tracker.account()
+            const ticks = screenTime.Edit(fn(&s screenTimeState) u32 {
+                s.ticks += 1
+                s.ticks
+            })
+            if ticks % 4 == 0 { tracker.Save() }
+            tracker.emitChanged()
+            true
+        })
+        screenTime.Edit(fn(&s screenTimeState) void capture(id) { s.tickId = id })
+        sit.Message("", "ScreenTimeTracker: recording focused app time into " +
+            parental.ConfigDefault().UsageDirectoryFor(gio.GetUserName(), gio.HomeDirectory()))
+    }
+
+    fn resolve(self, appId Option<String>) Option<String> {
+        const given = appId else { return .None }
+        if given == "" return .None
+        var id = text.Copy(given)
+        match AppSystemDefault().ResolveAppForId(given) {
+            Some(info): {
+                match info.GetId() {
+                    Some(found): { id = found }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        .Some(parental.NormalizeAppId(id))
+    }
+
+    fn account(self) void {
+        const now = gio.GetMonotonicTime()
+        const last = screenTime.Edit(fn(&s screenTimeState) i64 { s.lastTick })
+        const elapsed = (now - last) / 1000000
+        if elapsed <= 0 return
+        screenTime.Edit(fn(&s screenTimeState) void capture(now) { s.lastTick = now })
+        const settings = screenTimeSettings()
+        const remind = settings.GetSettingsSchema().HasKey("break-reminder-enabled") && settings.GetBoolean("break-reminder-enabled")
+        const current = screenTime.Edit(fn(&s screenTimeState) Option<String> { s.currentApp })
+        if !remind && (!self.Recording() || current.IsNone()) return
+        const locked = ScreenTimeTrackerSessionLocked()
+        if remind {
+            const interval = settings.GetInt("break-reminder-minutes") * 60
+            const due = screenTime.Edit(fn(&s screenTimeState) bool capture(now, locked, interval) {
+                const active = !s.breakIdle && !locked
+                s.breaks.Advance(now, active, interval)
+            })
+            if due {
+                const previous = screenTime.Edit(fn(&s screenTimeState) u32 { s.reminderId })
+                const reminder = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Wellbeing"), previous,
+                    "singularity-screen-time", gio.Gettext("Time for a Break"),
+                    gio.StrdupPrintf(gio.Gettext("%d minutes of continuous use."), [gio.PrintfD(i64.From(interval / 60))]),
+                    col.NewVec<String>(), NotificationHints(col.NewMap<sinty.Variant>()), -1)
+                screenTime.Edit(fn(&s screenTimeState) void capture(reminder) { s.reminderId = reminder })
+            }
+        }
+        if !self.Recording() return
+        const app = current else { return }
+        if IdleManagerDefault().IdleSeconds() > 0 || locked return
+        const today = gio.NewDateTimeNowLocal() else { return }
+        var step = elapsed
+        if step > screenTimeMaxStepSeconds() { step = screenTimeMaxStepSeconds() }
+        self.Store().Add(parental.DayKey(today), app, step)
+    }
+
+    fn configureBreaks(self) void {
+        screenTime.Edit(fn(&s screenTimeState) void {
+            s.breaks.Reset()
+            s.breakIdle = false
+        })
+        wayland.IdleUnwatch(screenTimeBreakIdle())
+        const settings = screenTimeSettings()
+        if !(settings.GetSettingsSchema().HasKey("break-reminder-enabled") && settings.GetBoolean("break-reminder-enabled")) return
+        const missing = screenTime.Edit(fn(&s screenTimeState) bool { s.idleHandler.IsNone() })
+        if missing {
+            const created = wayland.NewIdleHandler(fn(id i32, idle bool) void {
+                discard id
+                screenTime.Edit(fn(&s screenTimeState) void capture(idle) {
+                    s.breakIdle = idle
+                    s.breaks.Reset()
+                })
+            })
+            var pending Option<own wayland.IdleHandler> = .Some(created)
+            screenTime.Edit(fn(&s screenTimeState) void capture(&pending) { s.idleHandler = replace pending with .None })
+        }
+        screenTime.Edit(fn(&s screenTimeState) void {
+            match s.idleHandler {
+                Some(handler): wayland.IdleWatch(screenTimeBreakIdle(), 300000, true, handler)
+                None: {}
+            }
+        })
+    }
+
+    /// ScreenTimeTracker.save.
+    fn Save(self) void {
+        match self.Store().Flush() {
+            Ok: {}
+            Err(problem): sit.Warning("", "ScreenTimeTracker: cannot save usage: " + problem)
+        }
+    }
+
+    /// ScreenTimeTracker.today_seconds.
+    fn TodaySeconds(self) i64 {
+        self.account()
+        const today = gio.NewDateTimeNowLocal() else { return 0 }
+        parental.UsageTotal(self.Store().Day(parental.DayKey(today)))
+    }
+
+    /// ScreenTimeTracker.clear_history.
+    fn ClearHistory(self) void {
+        match self.Store().Clear() {
+            Ok: {}
+            Err(problem): sit.Warning("", "ScreenTimeTracker: cannot clear usage: " + problem)
+        }
+        self.emitChanged()
+    }
+}

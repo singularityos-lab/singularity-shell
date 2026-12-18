@@ -1,357 +1,391 @@
 package shell
 
 import sinty
-import sinty.i18n
-import sinty.numeric as numeric
+import sinty.collections as col
+import sinty.wayland as wayland
 import sit
+import sit.gio as gio
+import std.text
 
-// Operating mode for the CompanionPad secondary-screen controller.
+/// CompanionMode.
 enum CompanionMode {
-    // Relative pointer touchpad mode.
     Touchpad
-    // Directional pad remote control mode.
     Remote
 }
 
-fn companionPointerGain() f64 {
-    1.8
+fn companionBtnLeft() u32 { 0x110 }
+fn companionBtnRight() u32 { 0x111 }
+fn companionPointerGain() f64 { 1.8 }
+fn companionScrollGain() f64 { 0.6 }
+fn companionTapSlop() f64 { 6.0 }
+fn companionKeyEsc() u32 { 1 }
+fn companionKeyEnter() u32 { 28 }
+fn companionKeyUp() u32 { 103 }
+fn companionKeyLeft() u32 { 105 }
+fn companionKeyRight() u32 { 106 }
+fn companionKeyDown() u32 { 108 }
+
+struct companionPadState {
+    mode CompanionMode
+    lastX f64
+    lastY f64
+    travel f64
+    scrollLast f64
+    keymapReady bool
+    homeRequested sinty.Handlers
+    done sinty.Handlers
 }
 
-fn companionScrollGain() f64 {
-    0.6
-}
+@threadlocal
+var companionPads col.Map<companionPadState> = col.NewMap<companionPadState>()
 
-fn companionTapSlop() f64 {
-    6.0
-}
-
-fn newCompanionPadButton(label String, $onClick fn() void) sit.Button {
-    const btn = sit.NewButtonWithLabel(label)
-    btn.AddCssClass("osk-key")
-    btn.AddCssClass("osk-key-special")
-    btn.AddCssClass("companion-wide-key")
-    discard btn.ConnectClicked(fn() void capture($onClick) {
-        onClick()
-    })
-    btn
-}
-
-fn newCompanionKeyButton(
-    iconName String,
-    tooltip String,
-    $onClick fn() void
-) sit.Button {
-    const btn = sit.NewButtonFromIconName(iconName)
-    btn.AddCssClass("osk-key")
-    btn.AddCssClass("companion-dpad-key")
-    btn.SetTooltipText(tooltip)
-    discard btn.ConnectClicked(fn() void capture($onClick) {
-        onClick()
-    })
-    btn
-}
-
-// Overlay touchpad and D-pad remote used on a phone to control another screen.
+/// CompanionPad.
 struct CompanionPad {
-    // Full-screen overlay layer-shell window.
     Window sit.Window
-    // Stack switching between "touchpad" and "remote" pages.
-    Stack sit.Stack
-    // Header title label.
-    TitleLabel sit.Label
-    // Header button toggling between touchpad and remote mode.
-    ModeButton sit.Button
-    // Motion wrapper around the page content.
-    Stage sinty.MotionBin
-    // Current input mode.
-    Mode CompanionMode
-    // Last pointer drag X offset.
-    LastX f64
-    // Last pointer drag Y offset.
-    LastY f64
-    // Accumulated drag travel distance for tap detection.
-    Travel f64
-    // Last scroll strip Y offset.
-    ScrollLast f64
+    stack sit.Stack
+    title sit.Label
+    switchButton sit.Button
+    stage sinty.MotionBin
 
-    // Presents the companion controller overlay.
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn share(self) CompanionPad {
+        CompanionPad { Window = self.Window stack = self.stack title = self.title switchButton = self.switchButton stage = self.stage }
+    }
+
+    fn change(self, apply fn(&companionPadState) void) void {
+        const key = self.key()
+        companionPads.Edit(fn(&table col.Map<companionPadState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state companionPadState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn mode(self) CompanionMode {
+        var mode = CompanionMode.Touchpad
+        self.change(fn(&state companionPadState) void capture(&mode) { mode = state.mode })
+        mode
+    }
+
+    /// Signal home_requested.
+    fn OnHomeRequested(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state companionPadState) void capture(&pending, &id) {
+            const taken = replace pending with .None
+            match taken {
+                Some(callback): { id = state.homeRequested.Add($callback) }
+                None: {}
+            }
+        })
+        id
+    }
+
+    /// Signal done.
+    fn OnDone(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state companionPadState) void capture(&pending, &id) {
+            const taken = replace pending with .None
+            match taken {
+                Some(callback): { id = state.done.Add($callback) }
+                None: {}
+            }
+        })
+        id
+    }
+
+    fn emitHomeRequested(self) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state companionPadState) void capture(&taken) { taken = .Some(state.homeRequested.Take()) })
+        const batch = taken else { return }
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        self.change(fn(&state companionPadState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.homeRequested.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    fn emitDone(self) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state companionPadState) void capture(&taken) { taken = .Some(state.done.Take()) })
+        const batch = taken else { return }
+        batch.Call()
+        var pending Option<sinty.HandlerBatch> = .Some($batch)
+        self.change(fn(&state companionPadState) void capture(&pending) {
+            const back = replace pending with .None
+            match back {
+                Some(value): state.done.Restore($value)
+                None: {}
+            }
+        })
+    }
+
+    /// CompanionPad.open.
     fn Open(self) void {
-        self.Stage.Widget.SetOpacity(1.0)
         self.Window.Present()
+        if sinty.MotionReduced() return
+        self.stage.Widget.SetOpacity(0.0)
+        self.stage.SetTranslateY(40.0)
+        discard sinty.Tween(self.stage, "opacity", 1.0, sinty.DurationMs(.Medium), .Enter)
+        discard sinty.SpringTo(self.stage, "translate-y", 0.0, .Snappy, .None)
     }
 
-    // Hides the companion controller overlay.
+    /// CompanionPad.dismiss.
     fn Dismiss(self) void {
-        self.Window.SetVisible(false)
+        const fade = sinty.Tween(self.stage, "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+        const pad = self.share()
+        fade.OnDone(fn() void capture($pad) {
+            CloseLayerWindow(pad.Window)
+            pad.emitDone()
+        })
     }
 
-    // Switches between Touchpad and Remote modes and updates header labels.
-    fn SetMode(&self, mode CompanionMode) void {
-        self.Mode = mode
-        match mode {
-            Touchpad: {
-                self.Stack.SetVisibleChildName("touchpad")
-                self.TitleLabel.SetText(i18n.Tr("Touchpad"))
-                self.ModeButton.SetIconName("input-gaming-symbolic")
-                self.ModeButton.SetTooltipText(i18n.Tr("Use as Remote"))
-            }
-            Remote: {
-                self.Stack.SetVisibleChildName("remote")
-                self.TitleLabel.SetText(i18n.Tr("Remote"))
-                self.ModeButton.SetIconName("input-touchpad-symbolic")
-                self.ModeButton.SetTooltipText(i18n.Tr("Use as Touchpad"))
-            }
+    /// CompanionPad.set_mode.
+    fn SetMode(self, mode CompanionMode) void {
+        self.change(fn(&state companionPadState) void capture(mode) { state.mode = mode })
+        const pad = mode == .Touchpad
+        self.stack.SetVisibleChildName(if pad { "touchpad" } else { "remote" })
+        self.title.SetLabel(if pad { gio.Gettext("Touchpad") } else { gio.Gettext("Remote") })
+        self.switchButton.SetIconName(if pad { "input-gaming-symbolic" } else { "input-touchpad-symbolic" })
+        self.switchButton.SetTooltipText(if pad { gio.Gettext("Use as Remote") } else { gio.Gettext("Use as Touchpad") })
+    }
+
+    fn buildTouchpad(self) sit.Widget {
+        const row = sit.NewBox(.Horizontal, 10)
+        const surface = sit.NewBox(.Vertical, 0)
+        surface.AddCssClass("companion-touchpad")
+        surface.SetHexpand(true)
+        surface.SetVexpand(true)
+        const hint = sit.NewLabel(gio.Gettext("Move with one finger, tap to click, hold for more options"))
+        hint.AddCssClass("dim-label")
+        hint.SetWrap(true)
+        hint.SetJustify(.Center)
+        hint.SetVexpand(true)
+        hint.SetValign(.Center)
+        surface.Append(hint)
+        const drag = sit.NewGestureDrag()
+        const forBegin = self.share()
+        discard drag.OnDragBegin(fn(x f64, y f64) void capture(forBegin) {
+            discard x
+            discard y
+            forBegin.change(fn(&state companionPadState) void {
+                state.lastX = 0.0
+                state.lastY = 0.0
+                state.travel = 0.0
+            })
+        })
+        const forUpdate = self.share()
+        discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture(forUpdate) {
+            var stepX = 0.0
+            var stepY = 0.0
+            forUpdate.change(fn(&state companionPadState) void capture(dx, dy, &stepX, &stepY) {
+                stepX = dx - state.lastX
+                stepY = dy - state.lastY
+                state.lastX = dx
+                state.lastY = dy
+                state.travel += companionAbs(stepX) + companionAbs(stepY)
+            })
+            wayland.MovePointer(stepX * companionPointerGain(), stepY * companionPointerGain())
+        })
+        const forEnd = self.share()
+        discard drag.OnDragEnd(fn(dx f64, dy f64) void capture(forEnd) {
+            discard dx
+            discard dy
+            var travel = 0.0
+            forEnd.change(fn(&state companionPadState) void capture(&travel) { travel = state.travel })
+            if travel < companionTapSlop() { wayland.ClickPointer(companionBtnLeft()) }
+        })
+        surface.AddController(drag)
+        const hold = sit.NewGestureLongPress()
+        const forHold = self.share()
+        discard hold.OnPressed(fn(x f64, y f64) void capture(forHold) {
+            discard x
+            discard y
+            forHold.change(fn(&state companionPadState) void { state.travel = companionTapSlop() })
+            wayland.ClickPointer(companionBtnRight())
+        })
+        surface.AddController(hold)
+        const strip = sit.NewBox(.Vertical, 0)
+        strip.AddCssClass("companion-scroll")
+        strip.SetSizeRequest(44, -1)
+        strip.SetTooltipText(gio.Gettext("Scroll"))
+        const scrollDrag = sit.NewGestureDrag()
+        const forScrollBegin = self.share()
+        discard scrollDrag.OnDragBegin(fn(x f64, y f64) void capture(forScrollBegin) {
+            discard x
+            discard y
+            forScrollBegin.change(fn(&state companionPadState) void { state.scrollLast = 0.0 })
+        })
+        const forScroll = self.share()
+        discard scrollDrag.OnDragUpdate(fn(dx f64, dy f64) void capture(forScroll) {
+            discard dx
+            var step = 0.0
+            forScroll.change(fn(&state companionPadState) void capture(dy, &step) {
+                step = dy - state.scrollLast
+                state.scrollLast = dy
+            })
+            wayland.ScrollPointer(0.0, step * companionScrollGain())
+        })
+        strip.AddController(scrollDrag)
+        row.Append(surface)
+        row.Append(strip)
+        const buttons = sit.NewBox(.Horizontal, 10)
+        buttons.SetHomogeneous(true)
+        buttons.Append(companionPadButton(gio.Gettext("Left Click"), fn() void { wayland.ClickPointer(companionBtnLeft()) }))
+        buttons.Append(companionPadButton(gio.Gettext("Right Click"), fn() void { wayland.ClickPointer(companionBtnRight()) }))
+        const column = sit.NewBox(.Vertical, 10)
+        column.Append(row)
+        column.Append(buttons)
+        column.AsWidget()
+    }
+
+    fn keyButton(self, icon String, label String, code u32) sit.Button {
+        const b = sit.NewButtonFromIconName(icon)
+        b.AddCssClass("osk-key")
+        b.AddCssClass("companion-dpad-key")
+        b.SetTooltipText(label)
+        b.UpdateProperty(.Label, sit.AccessibleString(label))
+        const pad = self.share()
+        discard b.OnClicked(fn() void capture(pad, code) { pad.press(code) })
+        b
+    }
+
+    fn buildRemote(self) sit.Widget {
+        const pad = sit.NewGrid()
+        pad.AddCssClass("companion-dpad")
+        pad.SetRowSpacing(8)
+        pad.SetColumnSpacing(8)
+        pad.SetHalign(.Center)
+        pad.SetValign(.Center)
+        pad.SetVexpand(true)
+        pad.Attach(self.keyButton("go-up-symbolic", gio.Gettext("Up"), companionKeyUp()), 1, 0, 1, 1)
+        pad.Attach(self.keyButton("go-previous-symbolic", gio.Gettext("Left"), companionKeyLeft()), 0, 1, 1, 1)
+        const ok = sit.NewButtonWithLabel(gio.Gettext("OK"))
+        ok.AddCssClass("osk-key")
+        ok.AddCssClass("locked")
+        ok.AddCssClass("companion-dpad-key")
+        const forOk = self.share()
+        discard ok.OnClicked(fn() void capture(forOk) { forOk.press(companionKeyEnter()) })
+        pad.Attach(ok, 1, 1, 1, 1)
+        pad.Attach(self.keyButton("go-next-symbolic", gio.Gettext("Right"), companionKeyRight()), 2, 1, 1, 1)
+        pad.Attach(self.keyButton("go-down-symbolic", gio.Gettext("Down"), companionKeyDown()), 1, 2, 1, 1)
+        const actions = sit.NewBox(.Horizontal, 10)
+        actions.SetHomogeneous(true)
+        const back = sit.NewButtonFromIconName("go-previous-symbolic")
+        back.AddCssClass("osk-key")
+        back.AddCssClass("osk-key-special")
+        back.AddCssClass("companion-wide-key")
+        back.SetTooltipText(gio.Gettext("Back"))
+        const forBack = self.share()
+        discard back.OnClicked(fn() void capture(forBack) { forBack.press(companionKeyEsc()) })
+        const home = sit.NewButtonFromIconName("go-home-symbolic")
+        home.AddCssClass("osk-key")
+        home.AddCssClass("osk-key-special")
+        home.AddCssClass("companion-wide-key")
+        home.SetTooltipText(gio.Gettext("Home"))
+        const forHome = self.share()
+        discard home.OnClicked(fn() void capture(forHome) { forHome.emitHomeRequested() })
+        actions.Append(back)
+        actions.Append(home)
+        const column = sit.NewBox(.Vertical, 16)
+        column.Append(pad)
+        column.Append(actions)
+        column.AsWidget()
+    }
+
+    fn press(self, code u32) void {
+        var ready = false
+        self.change(fn(&state companionPadState) void capture(&ready) { ready = state.keymapReady })
+        if !ready {
+            const made = ScreenKeymapDefault().Ensure()
+            self.change(fn(&state companionPadState) void capture(made) { state.keymapReady = made })
         }
-    }
-
-    // Resets drag tracking state at finger down.
-    fn BeginPointer(&self) void {
-        self.LastX = 0.0
-        self.LastY = 0.0
-        self.Travel = 0.0
-    }
-
-    // Computes scaled relative pointer delta from drag update (dx, dy).
-    fn UpdatePointer(&self, dx f64, dy f64) [2]f64 {
-        const stepX = dx - self.LastX
-        const stepY = dy - self.LastY
-        self.LastX = dx
-        self.LastY = dy
-        const curTravel = self.Travel
-        self.Travel = curTravel + numeric.Abs(stepX) + numeric.Abs(stepY)
-        [stepX * companionPointerGain(), stepY * companionPointerGain()]
-    }
-
-    // Returns true if the completed touch gesture qualifies as a tap click.
-    fn EndPointerIsTap(self) bool {
-        self.Travel < companionTapSlop()
-    }
-
-    // Computes scaled scroll delta from vertical scroll strip drag.
-    fn UpdateScroll(&self, dy f64) f64 {
-        const step = dy - self.ScrollLast
-        self.ScrollLast = dy
-        step * companionScrollGain()
+        wayland.PressKeyboardKey(code, 0)
     }
 }
 
-fn buildCompanionTouchpad(
-    $onLeftClick fn() void,
-    $onRightClick fn() void
-) sit.Box {
-    const row = sit.NewBox(.Horizontal, 10)
-    const surface = sit.NewBox(.Vertical, 0)
-    surface.AddCssClass("companion-touchpad")
-    surface.SetHexpand(true)
-    surface.SetVexpand(true)
-    const hint = sit.NewLabel(
-        i18n.Tr("Move with one finger, tap to click, hold for more options")
-    )
-    hint.AddCssClass("dim-label")
-    hint.SetWrap(true)
-    hint.SetJustify(.Center)
-    hint.SetVexpand(true)
-    hint.SetValign(.Center)
-    surface.Append(hint)
-
-    const strip = sit.NewBox(.Vertical, 0)
-    strip.AddCssClass("companion-scroll")
-    strip.SetSizeRequest(44, -1)
-    strip.SetTooltipText(i18n.Tr("Scroll"))
-
-    formPadGesture(surface, strip)
-    row.Append(surface)
-    row.Append(strip)
-
-    const buttons = sit.NewBox(.Horizontal, 10)
-    buttons.SetHomogeneous(true)
-    buttons.Append(newCompanionPadButton(i18n.Tr("Left Click"), $onLeftClick))
-    buttons.Append(
-        newCompanionPadButton(i18n.Tr("Right Click"), $onRightClick)
-    )
-
-    const colBox = sit.NewBox(.Vertical, 10)
-    colBox.Append(row)
-    colBox.Append(buttons)
-    colBox
+fn companionAbs(value f64) f64 {
+    if value < 0.0 return -value
+    value
 }
 
-fn buildCompanionRemote(
-    $onUp fn() void,
-    $onDown fn() void,
-    $onLeft fn() void,
-    $onRight fn() void,
-    $onOk fn() void,
-    $onBack fn() void,
-    $onHome fn() void
-) sit.Box {
-    const pad = sit.NewGrid()
-    pad.AddCssClass("companion-dpad")
-    pad.SetRowSpacing(8)
-    pad.SetColumnSpacing(8)
-    pad.SetHalign(.Center)
-    pad.SetValign(.Center)
-    pad.SetVexpand(true)
-
-    pad.Attach(
-        newCompanionKeyButton("go-up-symbolic", i18n.Tr("Up"), $onUp),
-        1,
-        0,
-        1,
-        1
-    )
-    pad.Attach(
-        newCompanionKeyButton("go-previous-symbolic", i18n.Tr("Left"), $onLeft),
-        0,
-        1,
-        1,
-        1
-    )
-    const okBtn = sit.NewButtonWithLabel(i18n.Tr("OK"))
-    okBtn.AddCssClass("osk-key")
-    okBtn.AddCssClass("locked")
-    okBtn.AddCssClass("companion-dpad-key")
-    discard okBtn.ConnectClicked(fn() void capture($onOk) {
-        onOk()
-    })
-    pad.Attach(okBtn, 1, 1, 1, 1)
-    pad.Attach(
-        newCompanionKeyButton("go-next-symbolic", i18n.Tr("Right"), $onRight),
-        2,
-        1,
-        1,
-        1
-    )
-    pad.Attach(
-        newCompanionKeyButton("go-down-symbolic", i18n.Tr("Down"), $onDown),
-        1,
-        2,
-        1,
-        1
-    )
-
-    const actions = sit.NewBox(.Horizontal, 10)
-    actions.SetHomogeneous(true)
-    const back = sit.NewButtonFromIconName("go-previous-symbolic")
-    back.AddCssClass("osk-key")
-    back.AddCssClass("osk-key-special")
-    back.AddCssClass("companion-wide-key")
-    back.SetTooltipText(i18n.Tr("Back"))
-    discard back.ConnectClicked(fn() void capture($onBack) {
-        onBack()
-    })
-    const home = sit.NewButtonFromIconName("go-home-symbolic")
-    home.AddCssClass("osk-key")
-    home.AddCssClass("osk-key-special")
-    home.AddCssClass("companion-wide-key")
-    home.SetTooltipText(i18n.Tr("Home"))
-    discard home.ConnectClicked(fn() void capture($onHome) {
-        onHome()
-    })
-    actions.Append(back)
-    actions.Append(home)
-
-    const colBox = sit.NewBox(.Vertical, 16)
-    colBox.Append(pad)
-    colBox.Append(actions)
-    colBox
+fn companionPadButton(label String, $onClick fn() void) sit.Button {
+    const b = sit.NewButtonWithLabel(label)
+    b.AddCssClass("osk-key")
+    b.AddCssClass("osk-key-special")
+    b.AddCssClass("companion-wide-key")
+    discard b.OnClicked(fn() void capture($onClick) { onClick() })
+    b
 }
 
-// Constructs a CompanionPad full-screen overlay window.
-fn NewCompanionPad(
-    app sit.Application,
-    mode CompanionMode,
-    $onDone fn() void,
-    $onLeftClick fn() void,
-    $onRightClick fn() void,
-    $onUp fn() void,
-    $onDown fn() void,
-    $onLeft fn() void,
-    $onRight fn() void,
-    $onOk fn() void,
-    $onBack fn() void,
-    $onHome fn() void
-) CompanionPad {
-    const win = sit.NewApplicationWindow(app)
-    sit.LayerInitForWindow(win)
-    sit.LayerSetNamespace(win, "singularity-companion")
-    sit.LayerSetLayer(win, .Overlay)
-    sit.LayerSetAnchor(win, .Top, true)
-    sit.LayerSetAnchor(win, .Bottom, true)
-    sit.LayerSetAnchor(win, .Left, true)
-    sit.LayerSetAnchor(win, .Right, true)
-    sit.LayerSetExclusiveZone(win, -1)
-    sit.LayerSetKeyboardMode(win, .None)
-    win.AddCssClass("singularity")
-    win.AddCssClass("singularity-shell")
-    win.AddCssClass("companion")
-
+/// new CompanionPad(app, monitor, mode).
+fn NewCompanionPad(app sit.Application, monitor sit.Monitor, mode CompanionMode) CompanionPad {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetMonitor(window, monitor)
+    sit.LayerSetNamespace(window, "singularity-companion")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("companion")
     const page = sit.NewBox(.Vertical, 16)
     page.AddCssClass("osk")
     page.AddCssClass("companion-page")
-
     const head = sit.NewBox(.Horizontal, 8)
     const title = sit.NewLabel("")
     title.AddCssClass("title-2")
     title.SetXalign(0.0)
     title.SetHexpand(true)
-    const modeBtn = sit.NewButton()
-    modeBtn.AddCssClass("osk-key")
-    modeBtn.AddCssClass("osk-key-special")
-    modeBtn.AddCssClass("companion-head-key")
-    const closeBtn = sit.NewButtonWithLabel(i18n.Tr("Done"))
-    closeBtn.AddCssClass("osk-key")
-    closeBtn.AddCssClass("locked")
-    closeBtn.AddCssClass("companion-head-key")
-    const closeWin = sit.WindowFrom(win.Pointer(), false)
-    discard closeBtn.ConnectClicked(fn() void capture($closeWin, $onDone) {
-        closeWin.SetVisible(false)
-        onDone()
-    })
+    const switchButton = sit.NewButton()
+    switchButton.AddCssClass("osk-key")
+    switchButton.AddCssClass("osk-key-special")
+    switchButton.AddCssClass("companion-head-key")
+    const close = sit.NewButtonWithLabel(gio.Gettext("Done"))
+    close.AddCssClass("osk-key")
+    close.AddCssClass("locked")
+    close.AddCssClass("companion-head-key")
     head.Append(title)
-    head.Append(modeBtn)
-    head.Append(closeBtn)
+    head.Append(switchButton)
+    head.Append(close)
     page.Append(head)
-
     const stack = sit.NewStack()
     stack.SetVexpand(true)
     stack.SetTransitionType(.Crossfade)
-    stack.SetTransitionDuration(240)
-    discard stack.AddNamed(
-        buildCompanionTouchpad($onLeftClick, $onRightClick),
-        "touchpad"
-    )
-    discard stack.AddNamed(
-        buildCompanionRemote(
-            $onUp,
-            $onDown,
-            $onLeft,
-            $onRight,
-            $onOk,
-            $onBack,
-            $onHome
-        ),
-        "remote"
-    )
-    formPadMode(modeBtn, title, stack)
-    page.Append(stack)
-
+    stack.SetTransitionDuration(sinty.DurationMs(.Medium))
     const stage = sinty.NewMotionBin(page)
-    win.SetChild(stage.Widget)
-    win.SetVisible(false)
-
-    var pad = CompanionPad {
-        Window = sit.WindowFrom(win.Pointer(), false)
-        Stack = stack
-        TitleLabel = title
-        ModeButton = modeBtn
-        Stage = stage
-        Mode = mode
-        LastX = 0.0
-        LastY = 0.0
-        Travel = 0.0
-        ScrollLast = 0.0
-    }
+    const pad = CompanionPad { Window = window stack = stack title = title switchButton = switchButton stage = stage }
+    const key = pad.key()
+    companionPads.Edit(fn(&table col.Map<companionPadState>) void capture(key, mode) {
+        table.Set(key, companionPadState {
+            mode = mode lastX = 0.0 lastY = 0.0 travel = 0.0 scrollLast = 0.0 keymapReady = false
+            homeRequested = sinty.NewHandlers() done = sinty.NewHandlers()
+        })
+    })
+    const forget = text.Copy(key)
+    discard window.OnDestroy(fn() void capture($forget) {
+        companionPads.Edit(fn(&table col.Map<companionPadState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    const forSwitch = pad.share()
+    discard switchButton.OnClicked(fn() void capture(forSwitch) {
+        forSwitch.SetMode(if forSwitch.mode() == .Touchpad { CompanionMode.Remote } else { CompanionMode.Touchpad })
+    })
+    const forClose = pad.share()
+    discard close.OnClicked(fn() void capture(forClose) { forClose.Dismiss() })
+    discard stack.AddNamed(pad.buildTouchpad(), "touchpad")
+    discard stack.AddNamed(pad.buildRemote(), "remote")
+    page.Append(stack)
+    window.SetChild(stage.Widget)
     pad.SetMode(mode)
     pad
 }

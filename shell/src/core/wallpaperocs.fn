@@ -1,0 +1,264 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.fs
+import std.json as tree
+import std.text
+
+fn wallpaperOcsImportedId() String { "imported-ocs" }
+
+/// Tracks an active OCS import and reconciles completed imports against the registry and provenance files.
+struct WallpaperOcsImports {
+    active String
+    added col.Map<bool>
+
+    fn Busy(self) bool {
+        self.active != ""
+    }
+
+    fn Begin(&self, key String) bool {
+        if self.Busy() || self.added.Has(key) return false
+        self.active = text.Copy(key)
+        true
+    }
+
+    fn Fail(&self, key String) void {
+        if text.Equal(self.active, key) { self.active = "" }
+    }
+
+    fn IsAdded(self, key String) bool {
+        self.added.Has(key)
+    }
+
+    fn Discover(&self, collections col.Vec<WallpaperCollectionInfo>) void {
+        var found = col.NewMap<bool>()
+        collections.Each(fn(index i32, collection WallpaperCollectionInfo) void capture(&found) {
+            discard index
+            wallpaperOcsSidecarKeys(collection.Dir).Each(fn(at i32, key String) void capture(&found) {
+                discard at
+                found.Set(key, true)
+            })
+            const legacy = wallpaperOcsLegacyPackKey(collection.Dir)
+            if legacy != "" { found.Set(legacy, true) }
+        })
+        self.added = found
+    }
+
+    fn Complete(&self, key String, data String, roots col.Vec<String>) Result<void, sinty.WallpaperOcsError> {
+        if !text.Equal(self.active, key) return .Err(wallpaperOcsInvalid("No matching import is active"))
+        const docTaken = sinty.WallpaperOcsDocument(data, false) else error { return .Err(error) }
+        var obj = docTaken
+        const id = sinty.WallpaperOcsText(&obj, "pack_id", true) else error { return .Err(error) }
+        const dir = sinty.WallpaperOcsText(&obj, "destination", true) else error { return .Err(error) }
+        const collectionPath = sinty.WallpaperOcsText(&obj, "collection", true) else error { return .Err(error) }
+        if !gio.PathIsAbsolute(dir) || !gio.FileTest(dir, gio.FileTestIsDir()) || !gio.FileTest(collectionPath, gio.FileTestIsRegular()) {
+            return .Err(wallpaperOcsInvalid("Import did not produce registered collection files"))
+        }
+        var registered = false
+        WallpaperCollectionsParse(roots).Each(fn(index i32, collection WallpaperCollectionInfo) void capture(id, dir, &registered) {
+            discard index
+            if text.Equal(collection.Id, id) && text.Equal(collection.Dir, dir) { registered = true }
+        })
+        if !registered return .Err(wallpaperOcsInvalid("Imported pack is missing from the collection registry"))
+        const parts = gio.StrSplit(key, ":", 0)
+        const providerId = if parts.Len() > 0 { col.TextAt(parts, 0) } else { "" }
+        if id != wallpaperOcsImportedId() && id != "ocs" && !text.Equal(id, providerId) {
+            const candidate = wallpaperOcsLegacyPackKey(dir)
+            if !text.Equal(candidate, key) {
+                return .Err(wallpaperOcsInvalid("Legacy imported pack provenance does not match the active import key"))
+            }
+            self.added.Set(key, true)
+            self.active = ""
+            return .Ok
+        }
+        const imagesTaken = sinty.WallpaperOcsArray(&obj, "images") else error { return .Err(error) }
+        var images = imagesTaken
+        if images.Len() == 0 return .Err(wallpaperOcsInvalid("Imported pack contains no images"))
+        var foundKey = false
+        var more = true
+        while more {
+            match images.PopFront() {
+                Some(node): {
+                    const imageTaken = sinty.WallpaperOcsObjectNode($node) else error { return .Err(error) }
+                    var image = imageTaken
+                    const name = sinty.WallpaperOcsText(&image, "file", true) else error { return .Err(error) }
+                    const sidecar = sinty.WallpaperOcsText(&image, "sidecar", true) else error { return .Err(error) }
+                    if !text.Equal(name, gio.PathBasename(name)) || !wallpaperOcsImageName(name) ||
+                        !gio.FileTest(gio.BuildFilename(dir, name), gio.FileTestIsRegular()) {
+                        return .Err(wallpaperOcsInvalid("Imported image is missing"))
+                    }
+                    if !text.Equal(sidecar, gio.PathBasename(sidecar)) || !text.EndsWith(sidecar, ".json") {
+                        return .Err(wallpaperOcsInvalid("Imported image sidecar path is malformed"))
+                    }
+                    if !text.Equal(sidecar, wallpaperOcsStem(name) + ".json") {
+                        return .Err(wallpaperOcsInvalid("Imported image sidecar does not pair with image"))
+                    }
+                    const sidecarPath = gio.BuildFilename(dir, sidecar)
+                    if !gio.FileTest(sidecarPath, gio.FileTestIsRegular()) {
+                        return .Err(wallpaperOcsInvalid("Imported image sidecar is missing"))
+                    }
+                    const sidecarData = wallpaperOcsReadText(sidecarPath) else error { return .Err(error) }
+                    const sidecarTaken = sinty.WallpaperOcsDocument(sidecarData, false) else error { return .Err(error) }
+                    var sidecarDoc = sidecarTaken
+                    const provider = sinty.WallpaperOcsText(&sidecarDoc, "provider", true) else error { return .Err(error) }
+                    var ocsId = ""
+                    if provider == "openverse" || provider == "unsplash" {
+                        const direct = sinty.WallpaperOcsText(&sidecarDoc, "id", true) else error { return .Err(error) }
+                        ocsId = direct
+                    } else {
+                        const nested = wallpaperOcsSourceId(&sidecarDoc) else error { return .Err(error) }
+                        ocsId = nested
+                    }
+                    if text.Equal(provider + ":" + ocsId, key) { foundKey = true }
+                }
+                None: { more = false }
+            }
+        }
+        if !foundKey return .Err(wallpaperOcsInvalid("No imported image sidecar matches the active import key"))
+        self.added.Set(key, true)
+        self.active = ""
+        .Ok
+    }
+}
+
+fn NewWallpaperOcsImports() WallpaperOcsImports {
+    WallpaperOcsImports { active = "" added = col.NewMap<bool>() }
+}
+
+fn wallpaperOcsInvalid(message String) sinty.WallpaperOcsError {
+    sinty.WallpaperOcsError { Message = text.Copy(message) }
+}
+
+fn wallpaperOcsImageName(name String) bool {
+    text.EndsWith(name, ".jpg") || text.EndsWith(name, ".png") || text.EndsWith(name, ".webp")
+}
+
+fn wallpaperOcsStem(name String) String {
+    const position = gio.Utf8Strrchr(name, 46)
+    if position < 0 return text.Copy(name)
+    const end = u64.From(position) else { return text.Copy(name) }
+    match text.Slice(name, 0, end) {
+        Ok(stem): stem
+        Err(problem): {
+            discard problem
+            text.Copy(name)
+        }
+    }
+}
+
+fn wallpaperOcsReadText(path String) Result<String, sinty.WallpaperOcsError> {
+    const loaded = match gio.FileGetContents(path) {
+        Ok(found): found
+        Err(problem): { return .Err(wallpaperOcsInvalid(problem.Message)) }
+    }
+    match loaded.Text() {
+        Ok(found): .Ok(found)
+        Err(problem): {
+            discard problem
+            .Err(wallpaperOcsInvalid("Invalid UTF-8 in " + path))
+        }
+    }
+}
+
+fn wallpaperOcsSourceId(&doc tree.Object) Result<String, sinty.WallpaperOcsError> {
+    const source = doc.Take("source") else { return .Err(wallpaperOcsInvalid("Expected a JSON object")) }
+    const nodeTaken = sinty.WallpaperOcsObjectNode($source) else error { return .Err(error) }
+    var node = nodeTaken
+    sinty.WallpaperOcsText(&node, "ocs_id", true)
+}
+
+fn wallpaperOcsSidecarKeys(dir String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    if !gio.FileTest(dir, gio.FileTestIsDir()) return result
+    const opened = fs.OpenDir(dir) else { return result }
+    var listing = opened
+    while true {
+        const next = listing.Next() else { break }
+        const name = next else { break }
+        if !text.EndsWith(name, ".json") continue
+        const sidecarPath = gio.BuildFilename(dir, name)
+        if !gio.FileTest(sidecarPath, gio.FileTestIsRegular()) continue
+        const end = text.ByteLen(name) - text.ByteLen(".json")
+        const imageBasename = match text.Slice(name, 0, end) {
+            Ok(found): found
+            Err(problem): {
+                discard problem
+                continue
+            }
+        }
+        if !gio.FileTest(gio.BuildFilename(dir, imageBasename + ".jpg"), gio.FileTestIsRegular()) &&
+            !gio.FileTest(gio.BuildFilename(dir, imageBasename + ".png"), gio.FileTestIsRegular()) &&
+            !gio.FileTest(gio.BuildFilename(dir, imageBasename + ".webp"), gio.FileTestIsRegular()) {
+            continue
+        }
+        match wallpaperOcsSidecarKey(sidecarPath) {
+            Some(key): { result.Push(key) }
+            None: {}
+        }
+    }
+    listing.Close()
+    result
+}
+
+fn wallpaperOcsSidecarKey(sidecarPath String) Option<String> {
+    const data = wallpaperOcsReadText(sidecarPath) else { return .None }
+    const docTaken = sinty.WallpaperOcsDocument(data, false) else { return .None }
+    var doc = docTaken
+    const provider = sinty.WallpaperOcsText(&doc, "provider", false) else { return .None }
+    if provider == "openverse" {
+        const identity = sinty.WallpaperOcsText(&doc, "id", true) else { return .None }
+        if gio.UuidStringIsValid(identity) return .Some("openverse:" + identity)
+        return .None
+    }
+    if provider == "unsplash" {
+        const identity = sinty.WallpaperOcsText(&doc, "id", true) else { return .None }
+        if identity != "" && text.ByteLen(identity) <= 64 && !wallpaperOcsHasForeignChar(identity) {
+            return .Some("unsplash:" + identity)
+        }
+        return .None
+    }
+    const origin = sinty.WallpaperOcsText(&doc, "origin", true) else { return .None }
+    if origin != "ocs" return .None
+    if gio.StrStrip(provider) == "" return .None
+    const id = wallpaperOcsSourceId(&doc) else { return .None }
+    if !sinty.WallpaperOcsProviderId(provider) || !sinty.WallpaperOcsNumericId(id) return .None
+    .Some(provider + ":" + id)
+}
+
+fn wallpaperOcsHasForeignChar(identity String) bool {
+    const regex = gio.NewRegex("[^A-Za-z0-9_-]", 0, 0) else { return true }
+    regex.IsMatch(identity)
+}
+
+fn wallpaperOcsLegacyPackKey(dir String) String {
+    const path = gio.BuildFilename(dir, "pack.json")
+    if !gio.FileTest(path, gio.FileTestIsRegular()) return ""
+    const data = wallpaperOcsReadText(path) else { return "" }
+    const docTaken = sinty.WallpaperOcsDocument(data, false) else { return "" }
+    var doc = docTaken
+    const origin = sinty.WallpaperOcsText(&doc, "origin", true) else { return "" }
+    if origin != "ocs" return ""
+    const provider = sinty.WallpaperOcsText(&doc, "provider", true) else { return "" }
+    const id = wallpaperOcsSourceId(&doc) else { return "" }
+    if !sinty.WallpaperOcsProviderId(provider) || !sinty.WallpaperOcsNumericId(id) return ""
+    const imagesTaken = sinty.WallpaperOcsArray(&doc, "images") else { return "" }
+    var images = imagesTaken
+    var more = true
+    while more {
+        match images.PopFront() {
+            Some(node): {
+                const imageTaken = sinty.WallpaperOcsObjectNode($node) else { return "" }
+                var image = imageTaken
+                const name = sinty.WallpaperOcsText(&image, "file", true) else { return "" }
+                if text.Equal(name, gio.PathBasename(name)) && text.EndsWith(name, ".jpg") &&
+                    gio.FileTest(gio.BuildFilename(dir, name), gio.FileTestIsRegular()) {
+                    return provider + ":" + id
+                }
+            }
+            None: { more = false }
+        }
+    }
+    ""
+}

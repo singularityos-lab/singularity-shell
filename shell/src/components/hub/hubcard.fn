@@ -1,289 +1,269 @@
 package shell
 
+import reals
 import sinty
 import sinty.collections as col
-import sinty.i18n
-import sinty.numeric as numeric
+import sinty.services as services
 import sit
-import sit.pango as pango
-import sit.glib
+import sit.gio as gio
+import std.text
 
-fn hubCardBackCommit() f64 {
-    0.3
+fn hubCardBackCommit() f64 { 0.3 }
+fn hubCardBackFling() f64 { 900.0 }
+fn hubCardSlop() f64 { 12.0 }
+
+struct hubCardState {
+    item services.HubItem
+    docked bool
+    dragging bool
+    velocity Option<sit.GestureSwipe>
+    closed sinty.Handlers
 }
 
-fn hubCardBackFling() f64 {
-    900.0
+@threadlocal
+var hubCards col.Map<hubCardState> = col.NewMap<hubCardState>()
+
+fn hubCardEdit<R>(key String, $fallback R, change fn(&hubCardState) R) R {
+    hubCards.Edit(fn(&table col.Map<hubCardState>) R capture(key, $fallback, change) {
+        var result Option<R> = .None
+        discard table.Edit(key, fn(&state hubCardState) void capture(change, &result) { result = .Some(change(&state)) })
+        match result {
+            Some(found): found
+            None: fallback
+        }
+    })
 }
 
-fn hubCardSlop() f64 {
-    12.0
-}
-
-// Detail card displaying a single HubItem with action bar and back-swipe state.
+/// HubCard: one Hub item opened full size, with its actions and the swipe back to the Hub.
 struct HubCard {
-    // Root vertical card container.
     Root sit.Box
-    // Motion wrapper sliding the card in/out on phone layouts.
     Frame sinty.MotionBin
-    // True when embedded in a tablet split-view detail pane.
-    Docked bool
-    // True while the user is performing a horizontal back-swipe drag.
-    Dragging bool
-    // Current horizontal drag translation in pixels.
-    TranslateX f64
-    // Back navigation button (hidden when docked).
-    BackButton sit.Button
 
-    // Slides the card into view starting from offset width.
-    fn PresentFrom(&self, width f64) void {
-        self.TranslateX = 0.0
-        if width <= 0.0 || self.Docked return
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    /// HubCard.item.
+    fn Item(self) services.HubItem {
+        hubCardEdit<services.HubItem>(self.key(), services.NewHubItem("", "", .Notification), fn(&s hubCardState) services.HubItem { s.item.Copy() })
+    }
+
+    /// HubCard.docked.
+    fn Docked(self) bool { hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool { s.docked }) }
+
+    /// HubCard.closed.
+    fn OnClosed(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        hubCardEdit<i32>(self.key(), -1, fn(&s hubCardState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.closed.Add($callback)
+        })
+    }
+
+    fn emitClosed(self) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        discard hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool capture(&taken) {
+            taken = .Some(s.closed.Take())
+            true
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        discard hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool capture(&back) {
+            const restored = replace back with .None else { return false }
+            s.closed.Restore($restored)
+            true
+        })
+    }
+
+    fn dragging(self) bool { hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool { s.dragging }) }
+
+    fn setDragging(self, value bool) void {
+        discard hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool capture(value) {
+            s.dragging = value
+            true
+        })
+    }
+
+    /// HubCard.present_from.
+    fn PresentFrom(self, width f64) void {
         self.Frame.SetTranslateX(width)
-        hubCardSettle(self.Frame.Widget.Pointer(), false, 0.0)
+        discard sinty.SpringTo(self.Frame, "translate-x", 0.0, .Snappy, .None)
     }
 
-    // Processes a horizontal back-swipe update; returns true while dragging.
-    fn UpdateSwipe(&self, dx f64, dy f64) bool {
-        if self.Docked return false
-        if !self.Dragging {
-            if dx < hubCardSlop() return false
-            if numeric.Abs(dx) < numeric.Abs(dy) * 1.2 return false
-            self.Dragging = true
+    /// HubCard.dismiss.
+    fn Dismiss(self, velocity f64) void {
+        if self.Docked() {
+            self.emitClosed()
+            return
         }
-        var shift = dx
-        if shift < 0.0 {
-            shift = 0.0
-        }
-        self.TranslateX = shift
-        self.Frame.SetTranslateX(shift)
-        true
+        const width = reals.Larger(1.0, reals.Of(i64.From(self.Root.GetWidth())))
+        const anim = sinty.SpringTo(self.Frame, "translate-x", width, .Snappy, .Some(velocity))
+        anim.SetClamp(true)
+        const card = HubCard { Root = self.Root Frame = self.Frame }
+        anim.OnDone(fn() void capture(card) { card.emitClosed() })
     }
 
-    // Evaluates back-swipe release; returns true when the card should close.
-    fn EndSwipe(&self, velocityX f64) bool {
-        if !self.Dragging return false
-        self.Dragging = false
-        const width = numeric.Real(numeric.MaxInt(1, self.Root.GetWidth()))
-        var leave = self.TranslateX > width * hubCardBackCommit()
-        if velocityX > hubCardBackFling() {
-            leave = true
-        } else {
-            if velocityX < -hubCardBackFling() {
-                leave = false
+    fn installBackSwipe(self) void {
+        const drag = sit.NewGestureDrag()
+        drag.SetPropagationPhase(.Capture)
+        const card = HubCard { Root = self.Root Frame = self.Frame }
+        discard drag.OnDragBegin(fn(x f64, y f64) void capture(card) {
+            discard x
+            discard y
+            card.setDragging(false)
+        })
+        discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture(card, drag) {
+            if !card.dragging() {
+                if dx < hubCardSlop() || reals.Abs(dx) < reals.Abs(dy) * 1.2 return
+                card.setDragging(true)
+                discard drag.SetState(.Claimed)
+                sinty.CancelMotion(card.Frame, "translate-x")
             }
-        }
-        if leave {
-            self.TranslateX = width
-            self.Frame.SetTranslateX(width)
-            return true
-        }
-        self.TranslateX = 0.0
-        self.Frame.SetTranslateX(0.0)
-        false
-    }
-
-    // Cancels an active back-swipe and resets card position to 0.
-    fn CancelSwipe(&self) void {
-        if !self.Dragging return
-        self.Dragging = false
-        self.TranslateX = 0.0
-        self.Frame.SetTranslateX(0.0)
+            card.Frame.SetTranslateX(reals.Larger(0.0, dx))
+        })
+        discard drag.OnDragEnd(fn(dx f64, dy f64) void capture(card) {
+            discard dx
+            discard dy
+            if !card.dragging() return
+            card.setDragging(false)
+            var vx = 0.0
+            const swipe = hubCardEdit<Option<sit.GestureSwipe>>(card.key(), .None, fn(&s hubCardState) Option<sit.GestureSwipe> { s.velocity })
+            match swipe {
+                Some(gesture): {
+                    match gesture.GetVelocity() {
+                        Some(speed): { vx = speed[0] }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            const width = reals.Larger(1.0, reals.Of(i64.From(card.Root.GetWidth())))
+            var leave = card.Frame.TranslateX() > width * hubCardBackCommit()
+            if vx > hubCardBackFling() {
+                leave = true
+            } else {
+                if vx < -hubCardBackFling() { leave = false }
+            }
+            if leave {
+                card.Dismiss(vx)
+                return
+            }
+            discard sinty.SpringTo(card.Frame, "translate-x", 0.0, .Snappy, .Some(vx))
+        })
+        discard drag.OnCancel(fn(sequence sit.EventSequence) void capture(card) {
+            discard sequence
+            if !card.dragging() return
+            card.setDragging(false)
+            discard sinty.SpringTo(card.Frame, "translate-x", 0.0, .Snappy, .None)
+        })
+        self.Frame.Widget.AddController(drag)
+        const velocity = sit.NewGestureSwipe()
+        velocity.SetPropagationPhase(.Capture)
+        self.Frame.Widget.AddController(velocity)
+        discard hubCardEdit<bool>(self.key(), false, fn(&s hubCardState) bool capture(velocity) {
+            s.velocity = .Some(velocity)
+            true
+        })
     }
 }
 
-fn buildHubCardHeader(
-    item HubItem,
-    icon sit.Widget,
-    docked bool,
-    back sit.Button,
-    $onClose fn() void,
-    $onOpen fn() void
-) sit.Box {
+/// new HubCard(item, icon, docked).
+fn NewHubCard(item services.HubItem, icon sit.Widget, docked bool) HubCard {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("hub-card")
+    hubCards.Edit(fn(&table col.Map<hubCardState>) void capture(root, item, docked) {
+        table.Set(sinty.WidgetKey(root), hubCardState {
+            item = item.Copy() docked = docked dragging = false velocity = .None closed = sinty.NewHandlers()
+        })
+    })
+    const store = HubStoreDefault()
     const header = sit.NewBox(.Horizontal, 10)
     header.AddCssClass("hub-card-header")
-
+    const back = sit.NewButtonFromIconName("go-previous-symbolic")
     back.AddCssClass("flat")
-    back.SetTooltipText(i18n.Tr("Back to Hub"))
+    back.SetTooltipText(gio.Gettext("Back to Hub"))
     back.SetValign(.Center)
     back.SetVisible(!docked)
-    discard back.ConnectClicked(fn() void capture($onClose) {
-        onClose()
-    })
     header.Append(back)
-
     icon.SetValign(.Center)
     header.Append(icon)
-
     const who = sit.NewBox(.Vertical, 0)
     who.SetHexpand(true)
     who.SetValign(.Center)
     const sender = sit.NewLabel(item.Sender)
     sender.AddCssClass("heading")
     sender.SetXalign(0.0)
-    sender.SetEllipsize(pango.EllipsizeMode.End)
+    sender.SetEllipsize(.End)
     who.Append(sender)
-
-    const when = sit.NewLabel(FormatNotificationTime(item.Timestamp * 1000000,
-        glib.GetRealTime()))
+    var stamp = ""
+    match gio.NewDateTimeFromUnixLocal(item.Timestamp) {
+        Some(moment): {
+            match moment.Format("%e %B %Y, %H:%M") {
+                Some(formatted): { stamp = gio.StrStrip(formatted) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const when = sit.NewLabel(stamp)
     when.AddCssClass("dim-label")
     when.AddCssClass("caption")
     when.SetXalign(0.0)
     who.Append(when)
     header.Append(who)
-
-    if item.AppId != "" && !HubFromNotifications(item.Account) {
-        const openBtn = sit.NewButtonFromIconName("view-paged-symbolic")
-        openBtn.AddCssClass("flat")
-        openBtn.SetTooltipText(i18n.Tr("Open in App"))
-        openBtn.SetValign(.Center)
-        discard openBtn.ConnectClicked(fn() void capture($onOpen) {
-            onOpen()
+    if item.AppId != "" && !HubStoreFromNotifications(item.Account) {
+        const open = sit.NewButtonFromIconName("view-paged-symbolic")
+        open.AddCssClass("flat")
+        open.SetTooltipText(gio.Gettext("Open in App"))
+        open.SetValign(.Center)
+        const opened = item.Copy()
+        discard open.OnClicked(fn() void capture($opened) {
+            var target = opened.Copy()
+            HubStoreDefault().Open(&target)
         })
-        header.Append(openBtn)
+        header.Append(open)
     }
-    header
-}
-
-fn buildHubCardActions(
-    actions col.Vec<HubItemAction>,
-    onActionButton fn(String, sit.Button) void
-) sit.Box {
-    const bar = sit.NewBox(.Horizontal, 8)
-    bar.AddCssClass("hub-card-actions")
-    bar.SetHomogeneous(true)
-    var i = 0
-    while i < actions.Len() {
-        const act = col.At(actions, i)
-        const content = sit.NewBox(.Horizontal, 6)
-        content.SetHalign(.Center)
-        if act.IconName != "" {
-            content.Append(sit.NewImageFromIconName(act.IconName))
-        }
-        const lbl = sit.NewLabel(act.Label)
-        lbl.SetEllipsize(pango.EllipsizeMode.End)
-        content.Append(lbl)
-        const btn = sit.NewButton()
-        btn.AddCssClass("pill")
-        btn.SetChild(content)
-        onActionButton(act.Id, sit.ButtonFrom(btn.Pointer(), false))
-        bar.Append(btn)
-        i += 1
-    }
-    bar
-}
-
-// Constructs a HubCard displaying item details and actions.
-fn NewHubCard(
-    item HubItem,
-    icon sit.Widget,
-    docked bool,
-    payload sinty.Variant,
-    $activate fn(String) void,
-    $onClose fn() void,
-    $onOpen fn() void,
-    onActionButton fn(String, sit.Button) void
-) HubCard {
-    const root = sit.NewBox(.Vertical, 0)
-    root.AddCssClass("hub-card")
-
-    const back = sit.NewButtonFromIconName("go-previous-symbolic")
-    const owner = root.Pointer()
-    sinty.OnObjectEvent(owner, "close", $onClose)
-    const header = buildHubCardHeader(item, icon, docked, back,
-        fn() void capture(owner) {
-        hubCardSettle(sinty.ObjectPointer(owner, "frame"), true, 0.0)
-    }, $onOpen)
     root.Append(header)
-    const bodyBox = sinty.BuildHubCard(payload, $activate)
     const scroller = sit.NewScrolledWindow()
     scroller.SetPolicy(.Never, .Automatic)
     scroller.SetVexpand(true)
-    scroller.SetChild(bodyBox)
+    const invoked = item.Copy()
+    scroller.SetChild(.Some(sinty.BuildHubCard(item.ToVariant(), fn(actionId String) void capture($invoked) {
+        HubStoreDefault().Invoke(invoked, actionId)
+    })))
     root.Append(scroller)
-
-    if item.Actions.Len() > 0 {
-        root.Append(buildHubCardActions(item.Actions, onActionButton))
+    const actions = store.ActionsFor(item)
+    if actions.Len() > 0 {
+        const bar = sit.NewBox(.Horizontal, 8)
+        bar.AddCssClass("hub-card-actions")
+        bar.SetHomogeneous(true)
+        var index = 0
+        while index < actions.Len() {
+            var picked Option<services.HubAction> = .None
+            actions.Visit(index, fn(a services.HubAction) void capture(&picked) {
+                picked = .Some(services.HubAction { Id = text.Copy(a.Id) Label = text.Copy(a.Label) IconName = text.Copy(a.IconName) })
+            })
+            index += 1
+            const entry = picked else { continue }
+            const content = sit.NewBox(.Horizontal, 6)
+            content.SetHalign(.Center)
+            if entry.IconName != "" { content.Append(sit.NewImageFromIconName(entry.IconName)) }
+            const label = sit.NewLabel(entry.Label)
+            label.SetEllipsize(.End)
+            content.Append(label)
+            const b = sit.NewButton()
+            b.AddCssClass("pill")
+            b.SetChild(.Some(content))
+            const target = item.Copy()
+            const actionId = text.Copy(entry.Id)
+            discard b.OnClicked(fn() void capture($target, $actionId) { HubStoreDefault().Invoke(target, actionId) })
+            bar.Append(b)
+        }
+        root.Append(bar)
     }
-
     const frame = sinty.NewMotionBin(root)
     frame.SetTransformInput(true)
-    sinty.SetObjectPointer(owner, "frame", frame.Widget.Pointer())
-    sinty.SetObjectPointer(frame.Widget.Pointer(), "card", owner)
-    if !docked { hubCardDrag(frame.Widget) }
-    HubCard {
-        Root = root
-        Frame = frame
-        Docked = docked
-        Dragging = false
-        TranslateX = 0.0
-        BackButton = back
-    }
-}
-
-fn hubCardSettle(frame *void, close bool, velocity f64) void {
-    const widget = sit.WidgetFrom(frame, false)
-    const width = f64.From(numeric.MaxInt(1, widget.GetWidth()))
-    const motion = match sinty.MotionBinFor(widget) {
-        Some(found): found
-        None: { return }
-    }
-    const target = if close { width } else { 0.0 }
-    const slide = sinty.SpringTo($motion, "translate-x", target, .Snappy,
-        .Some(velocity))
-    if close {
-        slide.SetClamp(true)
-        const card = displayWidget(frame, "card")
-        slide.OnDone(fn() void capture($card) {
-            if card.GetMapped() {
-                sinty.EmitObjectEvent(card.Pointer(), "close")
-            }
-        })
-    }
-}
-
-fn hubCardDrag(widget sit.Widget) void {
-    const frame = widget.Pointer()
-    const drag = sit.NewGestureDrag()
-    drag.SetPropagationPhase(.Capture)
-    const pointer = drag.Pointer()
-    const speed = sit.NewGestureSwipe()
-    speed.SetPropagationPhase(.Capture)
-    const swipe = speed.Pointer()
-    discard drag.ConnectDragUpdate(fn(x f64, y f64) void capture(frame,
-        pointer) {
-        const target = sit.WidgetFrom(frame, false)
-        if !sinty.ObjectHas(frame, "dragging") {
-            if x < hubCardSlop() || numeric.Abs(x) < numeric.Abs(y) * 1.2 return
-            discard sit.GestureDragFrom(pointer, false).SetState(.Claimed)
-            sinty.SetObjectText(frame, "dragging", "1")
-            match sinty.MotionBinFor(target) {
-                Some(bin): sinty.CancelMotion(bin, "translate-x")
-                None: {}
-            }
-        }
-        formHubTranslate(target, numeric.Max(0.0, x))
-    })
-    discard drag.ConnectDragEnd(fn(x f64, y f64) void capture(frame, swipe) {
-        discard y
-        if !sinty.ObjectHas(frame, "dragging") return
-        sinty.ForgetObjectData(frame, "dragging")
-        const velocity = match sit.GestureSwipeFrom(swipe,
-            false).GetVelocity() {
-            Some(value): value.VelocityX
-            None: 0.0
-        }
-        const width = f64.From(sit.WidgetFrom(frame, false).GetWidth())
-        var leave = x > width * hubCardBackCommit()
-        if numeric.Abs(velocity) > hubCardBackFling() { leave = velocity > 0.0 }
-        hubCardSettle(frame, leave, velocity)
-    })
-    discard sit.ConnectGestureCancel(drag, fn() void capture(frame) {
-        if !sinty.ObjectHas(frame, "dragging") return
-        sinty.ForgetObjectData(frame, "dragging")
-        hubCardSettle(frame, false, 0.0)
-    })
-    widget.AddController(drag)
-    widget.AddController(speed)
-    sit.GestureFrom(pointer, false).Group(speed)
+    const card = HubCard { Root = root Frame = frame }
+    discard back.OnClicked(fn() void capture(card) { card.Dismiss(0.0) })
+    if !docked { card.installBackSwipe() }
+    card
 }

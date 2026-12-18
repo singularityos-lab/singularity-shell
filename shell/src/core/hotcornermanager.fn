@@ -1,0 +1,435 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn hotCornerSize() i32 { 24 }
+fn hotCornerHysteresis() i32 { 48 }
+fn hotCornerTriggerDelayMs() u32 { 150 }
+fn hotCornerEdgeTrigger() i32 { 4 }
+
+struct hotCornerManagerState {
+    app sit.Application
+    settings gio.Settings
+    actions col.Vec<String>
+    timerId u32
+    pendingAction Option<String>
+    pendingCorner i32
+    lastX f64
+    hints col.Map<HotCornerHintWindow>
+    overviewTriggered sinty.Handlers
+    workspacesTriggered sinty.Handlers
+    settingsTriggered sinty.Handlers
+}
+
+@threadlocal
+var hotCornerManagers col.Map<hotCornerManagerState> = col.NewMap<hotCornerManagerState>()
+
+/// Singularity.HotCornerManager: arms the configured action of a screen corner when the pointer pushes into it along
+/// the panel or the dock, with a hint at the corner.
+struct HotCornerManager {
+    id String
+
+    fn change(self, apply fn(&hotCornerManagerState) void) void {
+        const key = self.id
+        hotCornerManagers.Edit(fn(&table col.Map<hotCornerManagerState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state hotCornerManagerState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn connect(self, which i32, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state hotCornerManagerState) void capture(which, &pending, &id) {
+            const callback = replace pending with .None else { return }
+            if which == 0 {
+                id = state.overviewTriggered.Add($callback)
+                return
+            }
+            if which == 1 {
+                id = state.workspacesTriggered.Add($callback)
+                return
+            }
+            id = state.settingsTriggered.Add($callback)
+        })
+        id
+    }
+
+    fn emit(self, which i32) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state hotCornerManagerState) void capture(which, &batch) {
+            if which == 0 {
+                batch = .Some(state.overviewTriggered.Take())
+                return
+            }
+            if which == 1 {
+                batch = .Some(state.workspacesTriggered.Take())
+                return
+            }
+            batch = .Some(state.settingsTriggered.Take())
+        })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        self.change(fn(&state hotCornerManagerState) void capture(which, &back) {
+            const found = replace back with .None else { return }
+            if which == 0 {
+                state.overviewTriggered.Restore($found)
+                return
+            }
+            if which == 1 {
+                state.workspacesTriggered.Restore($found)
+                return
+            }
+            state.settingsTriggered.Restore($found)
+        })
+    }
+
+    /// HotCornerManager.overview_triggered.
+    fn OnOverviewTriggered(self, $handler fn() void) i32 { self.connect(0, $handler) }
+
+    /// HotCornerManager.workspaces_triggered.
+    fn OnWorkspacesTriggered(self, $handler fn() void) i32 { self.connect(1, $handler) }
+
+    /// HotCornerManager.settings_triggered.
+    fn OnSettingsTriggered(self, $handler fn() void) i32 { self.connect(2, $handler) }
+
+    fn reloadActions(self) void {
+        self.change(fn(&state hotCornerManagerState) void {
+            var actions = col.NewVec<String>()
+            actions.Push(state.settings.GetString("hot-corner-top-left"))
+            actions.Push(state.settings.GetString("hot-corner-top-right"))
+            actions.Push(state.settings.GetString("hot-corner-bottom-left"))
+            actions.Push(state.settings.GetString("hot-corner-bottom-right"))
+            state.actions = actions
+        })
+    }
+
+    fn actionAt(self, corner i32) String {
+        var found = "none"
+        self.change(fn(&state hotCornerManagerState) void capture(corner, &found) {
+            if corner < 0 || corner >= state.actions.Len() return
+            found = text.Copy(col.TextAt(state.actions, corner))
+        })
+        found
+    }
+
+    /// HotCornerManager.attach_to_panel: the panel drives the top corners.
+    fn AttachToPanel(self, panel sit.Widget) void { self.attach(panel.AsWidget(), 0, 1) }
+
+    /// HotCornerManager.attach_to_dock: the dock drives the bottom corners.
+    fn AttachToDock(self, dock sit.Widget) void { self.attach(dock.AsWidget(), 2, 3) }
+
+    fn attach(self, target sit.WidgetRef, leftCorner i32, rightCorner i32) void {
+        const motion = sit.NewEventControllerMotion()
+        const manager = self
+        discard motion.OnMotion(fn(x f64, y f64) void capture(manager, target, leftCorner, rightCorner) {
+            discard y
+            manager.handleEdgeMotion(target.GetWidth(), x, leftCorner, rightCorner)
+        })
+        discard motion.OnLeave(fn() void capture(manager) {
+            manager.change(fn(&state hotCornerManagerState) void { state.lastX = -1.0 })
+            manager.onLeave()
+        })
+        target.AddController(motion)
+    }
+
+    fn handleEdgeMotion(self, w i32, x f64, leftCorner i32, rightCorner i32) void {
+        var lastX = -1.0
+        var pendingCorner = -1
+        var timerId u32 = 0
+        self.change(fn(&state hotCornerManagerState) void capture(&lastX, &pendingCorner, &timerId) {
+            lastX = state.lastX
+            pendingCorner = state.pendingCorner
+            timerId = state.timerId
+        })
+        const hit = sinty.EvaluateHotCorner(
+            w,
+            x,
+            lastX,
+            hotCornerSize(),
+            hotCornerEdgeTrigger(),
+            self.actionAt(leftCorner) != "none",
+            self.actionAt(rightCorner) != "none",
+            leftCorner,
+            rightCorner
+        )
+        self.change(fn(&state hotCornerManagerState) void capture(x) { state.lastX = x })
+        const hintCorner = hit.Corner
+        var hintAction Option<String> = .None
+        if hintCorner >= 0 { hintAction = .Some(self.actionAt(hintCorner)) }
+        var armCorner = -1
+        var armAction Option<String> = .None
+        if hit.Arm {
+            armCorner = hit.Corner
+            armAction = hintAction
+        }
+        if armAction.IsNone() && pendingCorner >= 0 && timerId != 0 {
+            if pendingCorner == leftCorner && x < sinty.FloatOfInt(hotCornerHysteresis()) {
+                self.showHint(hintCorner, hintAction)
+                return
+            }
+            if pendingCorner == rightCorner && w > 0 && x > sinty.FloatOfInt(w - hotCornerHysteresis()) {
+                self.showHint(hintCorner, hintAction)
+                return
+            }
+        }
+        self.showHint(hintCorner, hintAction)
+        self.handleHover(armAction, armCorner)
+    }
+
+    fn takeTimer(self) u32 {
+        var id u32 = 0
+        self.change(fn(&state hotCornerManagerState) void capture(&id) {
+            id = state.timerId
+            state.timerId = 0
+        })
+        id
+    }
+
+    fn onLeave(self) void {
+        const timer = self.takeTimer()
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        self.change(fn(&state hotCornerManagerState) void {
+            state.pendingAction = .None
+            state.pendingCorner = -1
+        })
+        self.hideHints()
+    }
+
+    fn hintAt(self, corner i32) Option<HotCornerHintWindow> {
+        const slot = format.I32(corner)
+        var found Option<HotCornerHintWindow> = .None
+        self.change(fn(&state hotCornerManagerState) void capture(slot, &found) {
+            discard state.hints.Visit(slot, fn(hint HotCornerHintWindow) void capture(&found) { found = .Some(hint) })
+        })
+        found
+    }
+
+    fn showHint(self, corner i32, actionName Option<String>) void {
+        const name = actionName else {
+            self.hideHints()
+            return
+        }
+        if corner < 0 {
+            self.hideHints()
+            return
+        }
+        var i = 0
+        while i < 4 {
+            if i != corner {
+                match self.hintAt(i) {
+                    Some(hint): hint.HideHint()
+                    None: {}
+                }
+            }
+            i += 1
+        }
+        const hint = self.hintAt(corner) else {
+            var app Option<sit.Application> = .None
+            self.change(fn(&state hotCornerManagerState) void capture(&app) { app = .Some(state.app) })
+            const owner = app else { return }
+            const created = NewHotCornerHintWindow(owner, corner)
+            const slot = format.I32(corner)
+            self.change(fn(&state hotCornerManagerState) void capture(slot, created) { state.hints.Set(slot, created) })
+            created.ShowHint(name)
+            return
+        }
+        hint.ShowHint(name)
+    }
+
+    fn hideHints(self) void {
+        var i = 0
+        while i < 4 {
+            match self.hintAt(i) {
+                Some(hint): hint.HideHint()
+                None: {}
+            }
+            i += 1
+        }
+    }
+
+    fn handleHover(self, actionName Option<String>, corner i32) void {
+        var same = false
+        self.change(fn(&state hotCornerManagerState) void capture(actionName, &same) {
+            match state.pendingAction {
+                Some(pending): {
+                    match actionName {
+                        Some(next): { same = text.Equal(pending, next) }
+                        None: {}
+                    }
+                }
+                None: { same = actionName.IsNone() }
+            }
+        })
+        if same return
+        const timer = self.takeTimer()
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        const armed = actionName.IsSome()
+        self.change(fn(&state hotCornerManagerState) void capture(actionName, corner) {
+            state.pendingAction = actionName
+            state.pendingCorner = corner
+        })
+        if !armed return
+        const manager = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), hotCornerTriggerDelayMs(), fn() bool capture(manager) {
+            manager.firePendingAction()
+        })
+        self.change(fn(&state hotCornerManagerState) void capture(id) { state.timerId = id })
+    }
+
+    fn firePendingAction(self) bool {
+        var pending Option<String> = .None
+        self.change(fn(&state hotCornerManagerState) void capture(&pending) {
+            state.timerId = 0
+            match state.pendingAction {
+                Some(name): { pending = .Some(text.Copy(name)) }
+                None: {}
+            }
+        })
+        match pending {
+            Some(name): self.fireAction(name)
+            None: {}
+        }
+        false
+    }
+
+    fn fireAction(self, actionName String) void {
+        self.hideHints()
+        if actionName == "workspaces" {
+            self.emit(1)
+            return
+        }
+        if actionName == "overview" {
+            self.emit(0)
+            return
+        }
+        if actionName == "settings" { self.emit(2) }
+    }
+
+    /// HotCornerManager.simulate_corner.
+    fn SimulateCorner(self, cornerIdx i32) void {
+        if cornerIdx < 0 || cornerIdx >= 4 return
+        const name = self.actionAt(cornerIdx)
+        if name != "none" { self.fireAction(name) }
+    }
+}
+
+/// new HotCornerManager(app).
+fn NewHotCornerManager(app sit.Application) HotCornerManager {
+    const manager = HotCornerManager { id = format.U64(sinty.NewStateId()) }
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const key = text.Copy(manager.id)
+    hotCornerManagers.Edit(fn(&table col.Map<hotCornerManagerState>) void capture(key, app, settings) {
+        var actions = col.NewVec<String>()
+        var i = 0
+        while i < 4 {
+            actions.Push("none")
+            i += 1
+        }
+        table.Set(key, hotCornerManagerState {
+            app = app settings = settings actions = actions timerId = 0 pendingAction = .None pendingCorner = -1
+            lastX = -1.0 hints = col.NewMap<HotCornerHintWindow>() overviewTriggered = sinty.NewHandlers()
+            workspacesTriggered = sinty.NewHandlers() settingsTriggered = sinty.NewHandlers()
+        })
+    })
+    manager.reloadActions()
+    discard settings.OnChanged("", fn(changed String) void capture(manager) {
+        if text.StartsWith(changed, "hot-corner-") { manager.reloadActions() }
+    })
+    manager
+}
+
+fn hotCornerIconForAction(actionName String) String {
+    if actionName == "workspaces" return "dev.sinty.workspaces"
+    if actionName == "overview" return "view-app-grid-symbolic"
+    if actionName == "settings" return "emblem-system-symbolic"
+    "go-next-symbolic"
+}
+
+/// Singularity.HotCornerHintWindow: the glow and badge shown at a corner while its action is hinted.
+struct HotCornerHintWindow {
+    Window sit.Window
+    hint sit.Overlay
+    icon sit.Image
+
+    /// HotCornerHintWindow.show_hint.
+    fn ShowHint(self, actionName String) void {
+        self.icon.SetFromIconName(hotCornerIconForAction(actionName))
+        self.hint.AddCssClass("visible")
+        self.Window.Present()
+    }
+
+    /// HotCornerHintWindow.hide_hint.
+    fn HideHint(self) void {
+        self.hint.RemoveCssClass("visible")
+        CloseLayerWindow(self.Window)
+    }
+}
+
+/// new HotCornerHintWindow(app, corner).
+fn NewHotCornerHintWindow(app sit.Application, corner i32) HotCornerHintWindow {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetAnchor(window, .Top, corner == 0 || corner == 1)
+    sit.LayerSetAnchor(window, .Bottom, corner == 2 || corner == 3)
+    sit.LayerSetAnchor(window, .Left, corner == 0 || corner == 2)
+    sit.LayerSetAnchor(window, .Right, corner == 1 || corner == 3)
+    match PanelFindPrimaryMonitor() {
+        Some(mon): sit.LayerSetMonitor(window, mon)
+        None: {}
+    }
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("hot-corner-window")
+    window.SetCanTarget(false)
+    discard window.OnMap(fn() void capture(window) { wayland.SurfaceSetInputPassthrough(window.AsWidget()) })
+    const hint = sit.NewOverlay()
+    hint.AddCssClass("corner-hint")
+    if corner == 0 { hint.AddCssClass("corner-hint-tl") }
+    if corner == 1 { hint.AddCssClass("corner-hint-tr") }
+    if corner == 2 { hint.AddCssClass("corner-hint-bl") }
+    if corner == 3 { hint.AddCssClass("corner-hint-br") }
+    hint.SetCanTarget(false)
+    hint.SetSizeRequest(112, 112)
+    const glow = sit.NewBox(.Horizontal, 0)
+    glow.AddCssClass("corner-hint-glow")
+    hint.SetChild(.Some(glow.AsWidget()))
+    const badge = sit.NewBox(.Horizontal, 0)
+    badge.AddCssClass("corner-hint-badge")
+    const atEnd = corner == 1 || corner == 3
+    const atBottom = corner == 2 || corner == 3
+    if atEnd {
+        badge.SetHalign(.End)
+        badge.SetMarginEnd(12)
+    } else {
+        badge.SetHalign(.Start)
+        badge.SetMarginStart(12)
+    }
+    if atBottom {
+        badge.SetValign(.End)
+        badge.SetMarginBottom(12)
+    } else {
+        badge.SetValign(.Start)
+        badge.SetMarginTop(12)
+    }
+    const icon = sit.NewImageFromIconName("view-app-grid-symbolic")
+    icon.SetPixelSize(18)
+    icon.SetSizeRequest(24, 24)
+    icon.SetHalign(.Center)
+    icon.SetValign(.Center)
+    badge.Append(icon)
+    hint.AddOverlay(badge)
+    window.SetChild(.Some(hint.AsWidget()))
+    CloseLayerWindow(window)
+    HotCornerHintWindow { Window = window hint = hint icon = icon }
+}

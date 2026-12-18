@@ -1,0 +1,631 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+struct snapTileState {
+    layout SnapLayout
+    fixed Option<sit.Fixed>
+    zoneBoxes col.Vec<sit.Box>
+    hovered Option<SnapZone>
+    zoneActivated sinty.HandlersOf<SnapZone>
+    zoneHovered sinty.HandlersOf<Option<SnapZone>>
+}
+
+@threadlocal
+var snapTiles col.Map<snapTileState> = col.NewMap<snapTileState>()
+
+fn snapTileWith<R>(key String, $fallback R, read fn(&snapTileState) R) R {
+    var result Option<R> = .None
+    snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&state snapTileState) void capture(read, &result) { result = .Some(read(&state)) })
+    })
+    result else { $fallback }
+}
+
+fn snapSameZone(a Option<SnapZone>, b Option<SnapZone>) bool {
+    match a {
+        Some(left): {
+            match b {
+                Some(right): { return left.SameAs(right) }
+                None: { return false }
+            }
+        }
+        None: { return b.IsNone() }
+    }
+}
+
+/// Singularity.SnapLayoutTile: one layout drawn as its zones, hovered and clicked zone by zone.
+struct SnapLayoutTile {
+    Widget sit.WidgetRef
+    TileWidth i32
+    TileHeight i32
+
+    fn key(self) String { sinty.WidgetKey(self.Widget) }
+
+    /// SnapLayoutTile.layout.
+    fn Layout(self) SnapLayout {
+        const empty = SnapLayout { Id = "" Name = "" Zones = col.NewVec<SnapZone>() }
+        snapTileWith<SnapLayout>(self.key(), empty, fn(&state snapTileState) SnapLayout { state.layout.Clone() })
+    }
+
+    /// SnapLayoutTile.zone_activated.
+    fn OnZoneActivated(self, $handler fn(SnapZone) void) i32 {
+        var pending Option<fn(SnapZone) void> = .Some(handler)
+        snapTileWith<i32>(self.key(), -1, fn(&state snapTileState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.zoneActivated.Add($callback)
+        })
+    }
+
+    /// SnapLayoutTile.zone_hovered.
+    fn OnZoneHovered(self, $handler fn(Option<SnapZone>) void) i32 {
+        var pending Option<fn(Option<SnapZone>) void> = .Some(handler)
+        snapTileWith<i32>(self.key(), -1, fn(&state snapTileState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.zoneHovered.Add($callback)
+        })
+    }
+
+    fn emitZoneActivated(self, zone SnapZone) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatchOf<SnapZone>> = .None
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, &batch) {
+            discard table.Edit(key, fn(&state snapTileState) void capture(&batch) { batch = .Some(state.zoneActivated.Take()) })
+        })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(zone)
+        var back Option<sinty.HandlerBatchOf<SnapZone>> = .Some(handlers)
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state snapTileState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.zoneActivated.Restore($found)
+            })
+        })
+    }
+
+    fn emitZoneHovered(self, zone Option<SnapZone>) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatchOf<Option<SnapZone>>> = .None
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, &batch) {
+            discard table.Edit(key, fn(&state snapTileState) void capture(&batch) { batch = .Some(state.zoneHovered.Take()) })
+        })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(zone)
+        var back Option<sinty.HandlerBatchOf<Option<SnapZone>>> = .Some(handlers)
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state snapTileState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.zoneHovered.Restore($found)
+            })
+        })
+    }
+
+    fn dispose(self) void {
+        const key = self.key()
+        var fixed Option<sit.Fixed> = .None
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, &fixed) {
+            discard table.Edit(key, fn(&state snapTileState) void capture(&fixed) { fixed = replace state.fixed with .None })
+        })
+        match fixed {
+            Some(found): found.Unparent()
+            None: {}
+        }
+        snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key) { discard table.Remove(key) })
+    }
+
+    /// SnapLayoutTile.zone_at.
+    fn ZoneAt(self, x i32, y i32) Option<SnapZone> {
+        SnapZoneAt(self.Layout(), SnapRect { X = 0 Y = 0 Width = self.TileWidth Height = self.TileHeight }, x, y)
+    }
+
+    /// SnapLayoutTile.hovered.
+    fn Hovered(self) Option<SnapZone> {
+        snapTileWith<Option<SnapZone>>(self.key(), .None, fn(&state snapTileState) Option<SnapZone> { state.hovered })
+    }
+
+    /// SnapLayoutTile.set_hovered.
+    fn SetHovered(self, zone Option<SnapZone>) void {
+        const changed = snapTileWith<bool>(self.key(), false, fn(&state snapTileState) bool capture(zone) {
+            if snapSameZone(zone, state.hovered) return false
+            state.hovered = zone
+            var index = 0
+            state.layout.Zones.Each(fn(at i32, candidate SnapZone) void capture(zone, &index, &state) {
+                discard at
+                var on = false
+                match zone {
+                    Some(hovered): { on = candidate.SameAs(hovered) }
+                    None: {}
+                }
+                const position = index
+                state.zoneBoxes.Each(fn(boxAt i32, box sit.Box) void capture(position, on) {
+                    if boxAt != position return
+                    if on {
+                        box.AddCssClass("hover")
+                    } else {
+                        box.RemoveCssClass("hover")
+                    }
+                })
+                index += 1
+            })
+            true
+        })
+        if changed { self.emitZoneHovered(zone) }
+    }
+}
+
+/// new SnapLayoutTile(layout, tile_width, tile_height).
+fn NewSnapLayoutTile(layout SnapLayout, tileWidth i32, tileHeight i32) SnapLayoutTile {
+    const custom = sit.NewCustomWidget("snap-layout")
+    const widget = custom.AsWidget()
+    widget.AddCssClass("snap-layout-tile")
+    widget.SetTooltipText(layout.Name)
+    widget.SetSizeRequest(tileWidth, tileHeight)
+    const fixed = sit.NewFixed()
+    fixed.SetParent(widget)
+    var boxes = col.NewVec<sit.Box>()
+    const cell = SnapRect { X = 0 Y = 0 Width = tileWidth Height = tileHeight }
+    layout.Zones.Each(fn(index i32, zone SnapZone) void capture(cell, fixed, &boxes) {
+        discard index
+        const rect = zone.RectIn(cell)
+        const box = sit.NewBox(.Vertical, 0)
+        box.AddCssClass("snap-zone")
+        box.SetSizeRequest(math.MaxInt(rect.Width - 4, 4), math.MaxInt(rect.Height - 4, 4))
+        fixed.Put(box, f64.From(rect.X + 2), f64.From(rect.Y + 2))
+        boxes.Push(box)
+    })
+    const tile = SnapLayoutTile { Widget = widget TileWidth = tileWidth TileHeight = tileHeight }
+    const key = tile.key()
+    var pendingBoxes Option<col.Vec<sit.Box>> = .Some(boxes)
+    const kept = layout.Clone()
+    var pendingLayout Option<SnapLayout> = .Some(kept)
+    snapTiles.Edit(fn(&table col.Map<snapTileState>) void capture(key, fixed, &pendingBoxes, &pendingLayout) {
+        const zoneBoxes = replace pendingBoxes with .None else { return }
+        const stored = replace pendingLayout with .None else { return }
+        table.Set(text.Copy(key), snapTileState {
+            layout = stored fixed = .Some(fixed) zoneBoxes = zoneBoxes hovered = .None
+            zoneActivated = sinty.NewHandlersOf<SnapZone>() zoneHovered = sinty.NewHandlersOf<Option<SnapZone>>()
+        })
+    })
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnMotion(fn(x f64, y f64) void capture(tile) {
+        tile.SetHovered(tile.ZoneAt(math.Int(x), math.Int(y)))
+    })
+    discard motion.OnLeave(fn() void capture(tile) { tile.SetHovered(.None) })
+    widget.AddController(motion)
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(n i32, x f64, y f64) void capture(tile) {
+        discard n
+        match tile.ZoneAt(math.Int(x), math.Int(y)) {
+            Some(zone): tile.emitZoneActivated(zone)
+            None: {}
+        }
+    })
+    widget.AddController(click)
+    discard widget.OnDestroy(fn() void capture(tile) { tile.dispose() })
+    tile
+}
+
+fn SnapPickerShadow() i32 { 24 }
+fn snapPickerTileBase() i32 { 92 }
+fn snapPickerGraceMs() u32 { 350 }
+
+/// The layout and zone a SnapPicker reports through zone_chosen.
+struct SnapChoice implements col.Cloner<SnapChoice> {
+    Layout SnapLayout
+    Zone SnapZone
+
+    fn Clone(self) SnapChoice { SnapChoice { Layout = self.Layout.Clone() Zone = self.Zone } }
+}
+
+struct snapPickerState {
+    cardBin sinty.MotionBin
+    card sit.Box
+    grid sit.Grid
+    tiles col.Vec<SnapLayoutTile>
+    area SnapRect
+    surface SnapRect
+    monitor Option<sit.Monitor>
+    source u32
+    pointerInside bool
+    buttonHovered bool
+    graceId u32
+    closing bool
+    cardRect sit.RectangleInt
+    zoneChosen sinty.HandlersOf<SnapChoice>
+    closed sinty.Handlers
+}
+
+@threadlocal
+var snapPickers col.Map<snapPickerState> = col.NewMap<snapPickerState>()
+
+fn snapPickerWith<R>(key String, $fallback R, read fn(&snapPickerState) R) R {
+    var result Option<R> = .None
+    snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&state snapPickerState) void capture(read, &result) { result = .Some(read(&state)) })
+    })
+    result else { $fallback }
+}
+
+fn snapPickerMonitorFor(area SnapRect) Option<sit.Monitor> {
+    const display = sit.DisplayGetDefault() else { return .None }
+    const monitors = display.GetMonitors()
+    const cx = area.X + area.Width / 2
+    const cy = area.Y + area.Height / 2
+    var first Option<sit.Monitor> = .None
+    var i = 0
+    while i < monitors.Len() {
+        const monitor = monitors.At(i)
+        i += 1
+        if first.IsNone() { first = .Some(monitor) }
+        const g = monitor.GetGeometry()
+        if cx >= g.X && cx < g.X + g.Width && cy >= g.Y && cy < g.Y + g.Height return .Some(monitor)
+    }
+    first
+}
+
+/// Singularity.SnapPicker: the layer-shell card of snap layouts shown over a window's maximize button or at the top
+/// of the output while a window is dragged.
+struct SnapPicker {
+    Window sit.Window
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn state(self) Option<snapPickerState> {
+        const key = self.key()
+        var found Option<snapPickerState> = .None
+        snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state snapPickerState) void capture(&found) { found = .Some(state) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&snapPickerState) void) void {
+        const key = self.key()
+        snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state snapPickerState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// SnapPicker.area.
+    fn Area(self) SnapRect {
+        snapPickerWith<SnapRect>(self.key(), SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }, fn(&state snapPickerState) SnapRect { state.area })
+    }
+
+    /// SnapPicker.surface.
+    fn Surface(self) SnapRect {
+        snapPickerWith<SnapRect>(self.key(), SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }, fn(&state snapPickerState) SnapRect { state.surface })
+    }
+
+    /// SnapPicker.source.
+    fn Source(self) u32 {
+        snapPickerWith<u32>(self.key(), 0, fn(&state snapPickerState) u32 { state.source })
+    }
+
+    /// SnapPicker.is_open.
+    fn IsOpen(self) bool {
+        const closing = snapPickerWith<bool>(self.key(), true, fn(&state snapPickerState) bool { state.closing })
+        self.Window.GetVisible() && !closing
+    }
+
+    /// SnapPicker.zone_chosen.
+    fn OnZoneChosen(self, $handler fn(SnapChoice) void) i32 {
+        var pending Option<fn(SnapChoice) void> = .Some(handler)
+        snapPickerWith<i32>(self.key(), -1, fn(&state snapPickerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.zoneChosen.Add($callback)
+        })
+    }
+
+    /// SnapPicker.closed.
+    fn OnClosed(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        snapPickerWith<i32>(self.key(), -1, fn(&state snapPickerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.closed.Add($callback)
+        })
+    }
+
+    fn emitZoneChosen(self, choice SnapChoice) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatchOf<SnapChoice>> = .None
+        self.change(fn(&state snapPickerState) void capture(&batch) { batch = .Some(state.zoneChosen.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(choice)
+        var back Option<sinty.HandlerBatchOf<SnapChoice>> = .Some(handlers)
+        snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state snapPickerState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.zoneChosen.Restore($found)
+            })
+        })
+    }
+
+    fn emitClosed(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state snapPickerState) void capture(&batch) { batch = .Some(state.closed.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state snapPickerState) void capture(&back) {
+                const found = replace back with .None else { return }
+                state.closed.Restore($found)
+            })
+        })
+    }
+
+    fn applyInputRegion(self) void {
+        const surface = self.Window.GetSurface() else { return }
+        const rect = snapPickerWith<sit.RectangleInt>(self.key(), sit.RectangleInt { X = 0 Y = 0 Width = 0 Height = 0 },
+            fn(&state snapPickerState) sit.RectangleInt { state.cardRect })
+        if rect.Width < 1 || rect.Height < 1 return
+        var region = sit.NewRectangleRegion(rect)
+        surface.SetInputRegion(&region)
+    }
+
+    fn tiles(self) col.Vec<SnapLayoutTile> {
+        var copied = col.NewVec<SnapLayoutTile>()
+        self.change(fn(&state snapPickerState) void capture(&copied) {
+            state.tiles.Each(fn(index i32, tile SnapLayoutTile) void capture(&copied) {
+                discard index
+                copied.Push(tile)
+            })
+        })
+        copied
+    }
+
+    fn rebuild(self, source u32, output sit.Rectangle) void {
+        const current = self.state() else { return }
+        const grid = current.grid
+        self.tiles().Each(fn(index i32, tile SnapLayoutTile) void capture(grid) {
+            discard index
+            grid.Remove(tile.Widget)
+        })
+        self.change(fn(&state snapPickerState) void { state.tiles.Clear() })
+        const layouts = SnapLayoutsFor(output.Width, output.Height)
+        var tileW = snapPickerTileBase()
+        var tileH = snapPickerTileBase()
+        const area = current.area
+        if area.Width > 0 && area.Height > 0 {
+            if area.Width >= area.Height {
+                tileH = math.MaxInt(28, math.RoundInt(f64.From(snapPickerTileBase()) * f64.From(area.Height) / f64.From(area.Width)))
+            } else {
+                tileH = snapPickerTileBase()
+                tileW = math.MaxInt(40, math.RoundInt(f64.From(snapPickerTileBase()) * f64.From(area.Width) / f64.From(area.Height)))
+            }
+        }
+        const columns = if source == 0 { 3 } else { layouts.Len() }
+        const picker = self
+        var made = col.NewVec<SnapLayoutTile>()
+        layouts.Each(fn(i i32, layout SnapLayout) void capture(tileW, tileH, columns, grid, picker, &made) {
+            const tile = NewSnapLayoutTile(layout, tileW, tileH)
+            const chosen = layout.Clone()
+            discard tile.OnZoneActivated(fn(zone SnapZone) void capture(picker, chosen) {
+                picker.emitZoneChosen(SnapChoice { Layout = chosen.Clone() Zone = zone })
+            })
+            grid.Attach(tile.Widget, i % columns, i / columns, 1, 1)
+            made.Push(tile)
+        })
+        var pending Option<col.Vec<SnapLayoutTile>> = .Some(made)
+        self.change(fn(&state snapPickerState) void capture(&pending) {
+            const tiles = replace pending with .None else { return }
+            state.tiles = tiles
+        })
+    }
+
+    /// SnapPicker.open: shows the layouts for the output under area, below anchor for the maximize button (source 0)
+    /// or centred at the top of the output for a drag (source 1).
+    fn Open(self, source u32, anchor SnapRect, area SnapRect) void {
+        self.cancelGrace()
+        const monitor = snapPickerMonitorFor(area)
+        self.change(fn(&state snapPickerState) void capture(source, area, monitor) {
+            state.closing = false
+            state.source = source
+            state.area = area
+            state.buttonHovered = source == 0
+            state.pointerInside = false
+            state.monitor = monitor
+        })
+        var mg = sit.Rectangle { X = area.X Y = area.Y Width = area.Width Height = area.Height }
+        match monitor {
+            Some(found): {
+                mg = found.GetGeometry()
+                sit.LayerSetMonitor(self.Window, found)
+            }
+            None: {}
+        }
+        self.rebuild(source, mg)
+        const current = self.state() else { return }
+        const bin = current.cardBin
+        const widthMeasure = bin.Widget.AsWidget().Measure(.Horizontal, -1)
+        const w = math.MaxInt(widthMeasure.Minimum, widthMeasure.Natural)
+        const heightMeasure = bin.Widget.AsWidget().Measure(.Vertical, w)
+        const h = math.MaxInt(heightMeasure.Minimum, heightMeasure.Natural)
+        const cardW = w - SnapPickerShadow() * 2
+        const cardH = h - SnapPickerShadow() * 2
+        var x = 0
+        var y = 0
+        if source == 0 {
+            x = anchor.X + anchor.Width / 2 - cardW / 2
+            y = anchor.Y + anchor.Height + 6
+            if y + cardH > area.Y + area.Height { y = anchor.Y - cardH - 6 }
+        } else {
+            x = area.X + (area.Width - cardW) / 2
+            y = area.Y + 10
+        }
+        x = math.MaxInt(area.X + 8, math.MinInt(x, area.X + area.Width - cardW - 8))
+        y = math.MaxInt(area.Y + 4, y)
+        const surface = SnapRect { X = x - SnapPickerShadow() Y = y - SnapPickerShadow() Width = w Height = h }
+        const cardRect = sit.RectangleInt { X = SnapPickerShadow() Y = SnapPickerShadow() Width = cardW Height = cardH }
+        self.change(fn(&state snapPickerState) void capture(surface, cardRect) {
+            state.surface = surface
+            state.cardRect = cardRect
+        })
+        sit.LayerSetMargin(self.Window, .Left, surface.X - mg.X)
+        sit.LayerSetMargin(self.Window, .Top, surface.Y - mg.Y)
+        bin.SetOriginX(0.5)
+        bin.SetOriginY(0.0)
+        self.Window.Present()
+        self.applyInputRegion()
+        discard sinty.Reveal(current.card.AsWidget(), .ScaleFade, 0)
+        if source == 0 { self.scheduleGrace(1500) }
+    }
+
+    /// SnapPicker.hover_layout_point: the zone under the compositor point x, y and its layout, hovering it.
+    fn HoverLayoutPoint(self, x i32, y i32) Option<SnapChoice> {
+        var found Option<SnapChoice> = .None
+        const surface = self.Surface()
+        const window = self.Window
+        self.tiles().Each(fn(index i32, tile SnapLayoutTile) void capture(surface, window, &found) {
+            discard index
+            const origin = tile.Widget.ComputePoint(window, 0.0, 0.0) else {
+                tile.SetHovered(.None)
+                return
+            }
+            const lx = x - surface.X - math.Int(origin[0])
+            const ly = y - surface.Y - math.Int(origin[1])
+            const zone = tile.ZoneAt(lx, ly)
+            tile.SetHovered(zone)
+            match zone {
+                Some(hit): {
+                    if found.IsNone() { found = .Some(SnapChoice { Layout = tile.Layout() Zone = hit }) }
+                }
+                None: {}
+            }
+        })
+        found
+    }
+
+    /// SnapPicker.button_left.
+    fn ButtonLeft(self) void {
+        var schedule = false
+        self.change(fn(&state snapPickerState) void capture(&schedule) {
+            state.buttonHovered = false
+            schedule = state.source == 0 && !state.pointerInside
+        })
+        if schedule { self.scheduleGrace(snapPickerGraceMs()) }
+    }
+
+    fn scheduleGrace(self, ms u32) void {
+        self.cancelGrace()
+        const picker = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), ms, fn() bool capture(picker) {
+            var leave = false
+            picker.change(fn(&state snapPickerState) void capture(&leave) {
+                state.graceId = 0
+                leave = !state.pointerInside && !state.buttonHovered
+            })
+            if leave { picker.Dismiss() }
+            false
+        })
+        self.change(fn(&state snapPickerState) void capture(id) { state.graceId = id })
+    }
+
+    fn cancelGrace(self) void {
+        var id u32 = 0
+        self.change(fn(&state snapPickerState) void capture(&id) {
+            id = state.graceId
+            state.graceId = 0
+        })
+        if id != 0 { discard sit.RemoveSource(id) }
+    }
+
+    /// SnapPicker.dismiss.
+    fn Dismiss(self) void {
+        self.cancelGrace()
+        const current = self.state() else { return }
+        if !self.Window.GetVisible() || current.closing return
+        self.change(fn(&state snapPickerState) void { state.closing = true })
+        self.tiles().Each(fn(index i32, tile SnapLayoutTile) void {
+            discard index
+            tile.SetHovered(.None)
+        })
+        const picker = self
+        sinty.Conceal(current.card.AsWidget(), .ScaleFade, 0).OnDone(fn() void capture(picker) {
+            var wasClosing = false
+            picker.change(fn(&state snapPickerState) void capture(&wasClosing) {
+                wasClosing = state.closing
+                state.closing = false
+            })
+            if !wasClosing return
+            CloseLayerWindow(picker.Window)
+            picker.emitClosed()
+        })
+    }
+
+    /// Destroys the picker window and forgets its state.
+    fn Destroy(self) void {
+        const key = self.key()
+        self.cancelGrace()
+        self.Window.Destroy()
+        snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new SnapPicker(app).
+fn NewSnapPicker(app sit.Application) SnapPicker {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-snap-picker")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("snap-picker-window")
+    const card = sit.NewBox(.Vertical, 8)
+    card.AddCssClass("snap-picker")
+    sinty.TrackBackgroundEffect(window, fn() col.Vec<sit.WidgetRef> capture(card) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(card.AsWidget())
+        shapes
+    })
+    const title = sit.NewLabel(gio.Gettext("Snap Layouts"))
+    title.AddCssClass("snap-picker-title")
+    title.SetHalign(.Start)
+    card.Append(title)
+    const grid = sit.NewGrid()
+    grid.SetRowSpacing(10)
+    grid.SetColumnSpacing(10)
+    card.Append(grid)
+    const cardBin = sinty.NewMotionBin(card)
+    window.SetChild(.Some(cardBin.Widget.AsWidget()))
+    const picker = SnapPicker { Window = window }
+    const key = picker.key()
+    snapPickers.Edit(fn(&table col.Map<snapPickerState>) void capture(key, cardBin, card, grid) {
+        const empty = SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }
+        table.Set(text.Copy(key), snapPickerState {
+            cardBin = cardBin card = card grid = grid tiles = col.NewVec<SnapLayoutTile>() area = empty surface = empty
+            monitor = .None source = 0 pointerInside = false buttonHovered = false graceId = 0 closing = false
+            cardRect = sit.RectangleInt { X = 0 Y = 0 Width = 0 Height = 0 }
+            zoneChosen = sinty.NewHandlersOf<SnapChoice>() closed = sinty.NewHandlers()
+        })
+    })
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnEnter(fn(x f64, y f64) void capture(picker) {
+        discard x
+        discard y
+        picker.change(fn(&state snapPickerState) void { state.pointerInside = true })
+        picker.cancelGrace()
+    })
+    discard motion.OnLeave(fn() void capture(picker) {
+        var schedule = false
+        picker.change(fn(&state snapPickerState) void capture(&schedule) {
+            state.pointerInside = false
+            schedule = state.source == 0
+        })
+        if schedule { picker.scheduleGrace(snapPickerGraceMs()) }
+    })
+    window.AddController(motion)
+    discard window.OnMap(fn() void capture(picker) { picker.applyInputRegion() })
+    picker
+}

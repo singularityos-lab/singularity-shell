@@ -1,0 +1,318 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+fn agentActivityName() String { "dev.sinty.Agent" }
+fn agentActivityPath() String { "/dev/sinty/Agent" }
+fn agentActivityIface() String { "dev.sinty.Agent1" }
+fn agentActivityIdleMs() u32 { 8000 }
+fn agentActivityCursorMs() u32 { 2500 }
+
+struct agentActivityState {
+    whoLabel sit.Label
+    orb AgentOrb
+    bus Option<sinty.Bus>
+    workingSub u32
+    pointerSub u32
+    idleTimer u32
+    cursor Option<sit.Window>
+    cursorLabel Option<sit.Label>
+    cursorTimer u32
+}
+
+@threadlocal
+var agentActivityStates col.Map<agentActivityState> = col.NewMap<agentActivityState>()
+
+/// AgentActivityIndicator.display_name.
+fn AgentActivityDisplayName(who String) String {
+    if who == "" || text.StartsWith(who, "/") || who == "unknown" return gio.Gettext("Sinty AI")
+    text.Copy(who)
+}
+
+struct agentMonitorArea {
+    monitor sit.Monitor
+    area sit.Rectangle
+}
+
+fn agentActivityMonitorAt(x i32, y i32) Option<agentMonitorArea> {
+    const display = sit.DisplayGetDefault() else { return .None }
+    const mons = display.GetMonitors()
+    var first Option<agentMonitorArea> = .None
+    var i = 0
+    while i < mons.Len() {
+        const mon = mons.At(i)
+        i += 1
+        const g = mon.GetGeometry()
+        if first.IsNone() { first = .Some(agentMonitorArea { monitor = mon area = g }) }
+        if x >= g.X && x < g.X + g.Width && y >= g.Y && y < g.Y + g.Height return .Some(agentMonitorArea { monitor = mon area = g })
+    }
+    first
+}
+
+/// Singularity.AgentActivityIndicator: the panel pill shown while Sinty AI acts on this computer, and its pointer.
+struct AgentActivityIndicator {
+    Button sit.Button
+
+    fn key(self) String { sinty.WidgetKey(self.Button) }
+
+    fn change(self, apply fn(&agentActivityState) void) void {
+        const key = self.key()
+        agentActivityStates.Edit(fn(&table col.Map<agentActivityState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state agentActivityState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn dispose(self) void {
+        var bus Option<sinty.Bus> = .None
+        var subs [2]u32 = [0, 0]
+        var timers [2]u32 = [0, 0]
+        var cursor Option<sit.Window> = .None
+        self.change(fn(&state agentActivityState) void capture(&bus, &subs, &timers, &cursor) {
+            bus = state.bus
+            subs = [state.workingSub, state.pointerSub]
+            timers = [state.idleTimer, state.cursorTimer]
+            state.workingSub = 0
+            state.pointerSub = 0
+            state.idleTimer = 0
+            state.cursorTimer = 0
+            cursor = replace state.cursor with .None
+        })
+        match bus {
+            Some(connection): {
+                if subs[0] != 0 { connection.Unsubscribe(subs[0]) }
+                if subs[1] != 0 { connection.Unsubscribe(subs[1]) }
+            }
+            None: {}
+        }
+        if timers[0] != 0 { discard sit.RemoveSource(timers[0]) }
+        if timers[1] != 0 { discard sit.RemoveSource(timers[1]) }
+        match cursor {
+            Some(window): window.Destroy()
+            None: {}
+        }
+        const key = self.key()
+        agentActivityStates.Edit(fn(&table col.Map<agentActivityState>) void capture(key) { discard table.Remove(key) })
+    }
+
+    fn showWorking(self, who String, tool String) void {
+        const name = AgentActivityDisplayName(who)
+        const message = gio.StrdupPrintf(gio.Gettext("%s is working on this computer. Click to stop it."), [gio.PrintfS(name)])
+        var label Option<sit.Label> = .None
+        var orb Option<AgentOrb> = .None
+        var previous u32 = 0
+        self.change(fn(&state agentActivityState) void capture(&label, &orb, &previous) {
+            label = .Some(state.whoLabel)
+            orb = .Some(state.orb)
+            previous = state.idleTimer
+        })
+        match label {
+            Some(found): found.SetLabel(name)
+            None: {}
+        }
+        self.Button.SetTooltipText(message)
+        self.Button.UpdateProperty(.Label, sit.AccessibleString(message))
+        self.Button.SetVisible(true)
+        match orb {
+            Some(found): {
+                found.SetState(if tool == "" { .Think } else { .Act })
+                found.Kick(0.4)
+            }
+            None: {}
+        }
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const indicator = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), agentActivityIdleMs(), fn() bool capture(indicator) {
+            indicator.change(fn(&state agentActivityState) void { state.idleTimer = 0 })
+            indicator.Button.SetVisible(false)
+            false
+        })
+        self.change(fn(&state agentActivityState) void capture(id) { state.idleTimer = id })
+    }
+
+    fn hideNow(self) void {
+        var timer u32 = 0
+        var cursor Option<sit.Window> = .None
+        self.change(fn(&state agentActivityState) void capture(&timer, &cursor) {
+            timer = state.idleTimer
+            state.idleTimer = 0
+            cursor = state.cursor
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        self.Button.SetVisible(false)
+        match cursor {
+            Some(window): window.SetVisible(false)
+            None: {}
+        }
+    }
+
+    fn ensureCursor(self) void {
+        var exists = false
+        self.change(fn(&state agentActivityState) void capture(&exists) { exists = state.cursor.IsSome() })
+        if exists return
+        const cursor = sit.NewWindow()
+        match sit.ApplicationGetDefault() {
+            Some(app): cursor.SetApplication(.Some(app))
+            None: {}
+        }
+        sit.LayerInitForWindow(cursor)
+        sit.LayerSetNamespace(cursor, "sinty-agent-cursor")
+        sit.LayerSetLayer(cursor, .Overlay)
+        sit.LayerSetKeyboardMode(cursor, .None)
+        sit.LayerSetExclusiveZone(cursor, -1)
+        sit.LayerSetAnchor(cursor, .Top, true)
+        sit.LayerSetAnchor(cursor, .Left, true)
+        cursor.AddCssClass("singularity")
+        cursor.AddCssClass("agent-cursor")
+        cursor.SetCanTarget(false)
+        const box = sit.NewBox(.Horizontal, 2)
+        const arrow = sit.NewDrawingArea()
+        arrow.SetContentWidth(16)
+        arrow.SetContentHeight(22)
+        arrow.SetValign(.Start)
+        arrow.AddCssClass("agent-cursor-arrow")
+        arrow.SetDrawFunc(fn(area sit.DrawingArea, cr sit.Canvas, w i32, h i32) void {
+            discard w
+            discard h
+            const fill = area.GetColor()
+            cr.MoveTo(1.5, 1.5)
+            cr.LineTo(1.5, 18.0)
+            cr.LineTo(5.5, 14.0)
+            cr.LineTo(8.5, 20.5)
+            cr.LineTo(11.0, 19.5)
+            cr.LineTo(8.0, 13.0)
+            cr.LineTo(13.5, 13.0)
+            cr.ClosePath()
+            cr.SetSourceRgba(f64.From(fill.Red), f64.From(fill.Green), f64.From(fill.Blue), f64.From(fill.Alpha))
+            cr.FillPreserve()
+            cr.SetSourceRgb(1.0, 1.0, 1.0)
+            cr.SetLineWidth(1.5)
+            cr.SetLineJoin(.Round)
+            cr.Stroke()
+        })
+        box.Append(arrow)
+        const label = sit.NewLabel("")
+        label.AddCssClass("agent-cursor-label")
+        label.SetValign(.Start)
+        label.SetMarginTop(14)
+        box.Append(label)
+        cursor.SetChild(.Some(box.AsWidget()))
+        discard cursor.OnMap(fn() void capture(cursor) {
+            const surface = cursor.GetSurface() else { return }
+            var region = sit.NewRegion()
+            surface.SetInputRegion(&region)
+        })
+        self.change(fn(&state agentActivityState) void capture(cursor, label) {
+            state.cursor = .Some(cursor)
+            state.cursorLabel = .Some(label)
+        })
+    }
+
+    fn showCursor(self, x i32, y i32, who String) void {
+        const found = agentActivityMonitorAt(x, y) else { return }
+        self.ensureCursor()
+        var window Option<sit.Window> = .None
+        var label Option<sit.Label> = .None
+        var previous u32 = 0
+        self.change(fn(&state agentActivityState) void capture(&window, &label, &previous) {
+            window = state.cursor
+            label = state.cursorLabel
+            previous = state.cursorTimer
+        })
+        const cursor = window else { return }
+        match label {
+            Some(caption): caption.SetLabel(AgentActivityDisplayName(who))
+            None: {}
+        }
+        sit.LayerSetMonitor(cursor, found.monitor)
+        sit.LayerSetMargin(cursor, .Left, math.MaxInt(0, x - found.area.X))
+        sit.LayerSetMargin(cursor, .Top, math.MaxInt(0, y - found.area.Y))
+        cursor.Present()
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const indicator = self
+        const id = sit.AddTimeout(sit.PriorityDefault(), agentActivityCursorMs(), fn() bool capture(indicator) {
+            var shown Option<sit.Window> = .None
+            indicator.change(fn(&state agentActivityState) void capture(&shown) {
+                state.cursorTimer = 0
+                shown = state.cursor
+            })
+            match shown {
+                Some(window): window.SetVisible(false)
+                None: {}
+            }
+            false
+        })
+        self.change(fn(&state agentActivityState) void capture(id) { state.cursorTimer = id })
+    }
+}
+
+/// new AgentActivityIndicator().
+fn NewAgentActivityIndicator() AgentActivityIndicator {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.SetValign(.Center)
+    button.SetVisible(false)
+    button.AddCssClass("system-pill-button")
+    button.AddCssClass("agent-activity-indicator")
+    const box = sit.NewBox(.Horizontal, 6)
+    const orb = NewAgentOrb(14)
+    orb.SetState(.Act)
+    orb.Widget.SetMarginStart(-6)
+    orb.Widget.SetMarginEnd(-6)
+    orb.Widget.SetMarginTop(-6)
+    orb.Widget.SetMarginBottom(-6)
+    box.Append(orb.Widget)
+    const whoLabel = sit.NewLabel(gio.Gettext("Sinty AI"))
+    whoLabel.SetEllipsize(.End)
+    whoLabel.SetMaxWidthChars(22)
+    box.Append(whoLabel)
+    button.SetChild(.Some(box.AsWidget()))
+    const indicator = AgentActivityIndicator { Button = button }
+    const key = indicator.key()
+    agentActivityStates.Edit(fn(&table col.Map<agentActivityState>) void capture(key, whoLabel, orb) {
+        table.Set(text.Copy(key), agentActivityState {
+            whoLabel = whoLabel orb = orb bus = .None workingSub = 0 pointerSub = 0 idleTimer = 0
+            cursor = .None cursorLabel = .None cursorTimer = 0
+        })
+    })
+    discard button.OnClicked(fn() void capture(indicator) {
+        var bus Option<sinty.Bus> = .None
+        indicator.change(fn(&state agentActivityState) void capture(&bus) { bus = state.bus })
+        match bus {
+            Some(connection): connection.CallWith(agentActivityName(), agentActivityPath(), agentActivityIface(), "Stop",
+                sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), -1, fn(reply Option<sinty.Variant>, failure String) void {
+                    discard reply
+                    discard failure
+                })
+            None: {}
+        }
+        indicator.hideNow()
+    })
+    discard button.OnDestroy(fn() void capture(indicator) { indicator.dispose() })
+    if !AgentConfigAvailable() return indicator
+    match sinty.SessionBusResult() {
+        Ok(bus): {
+            const working = bus.Subscribe(agentActivityName(), agentActivityIface(), "Working", agentActivityPath(), "",
+                fn(sender String, parameters sinty.Variant) void capture(indicator) {
+                    discard sender
+                    indicator.showWorking(parameters.At(0).Text(), parameters.At(1).Text())
+                })
+            const pointer = bus.Subscribe(agentActivityName(), agentActivityIface(), "PointerAt", agentActivityPath(), "",
+                fn(sender String, parameters sinty.Variant) void capture(indicator) {
+                    discard sender
+                    indicator.showCursor(parameters.At(0).Int32(), parameters.At(1).Int32(), parameters.At(2).Text())
+                })
+            indicator.change(fn(&state agentActivityState) void capture(bus, working, pointer) {
+                state.bus = .Some(bus)
+                state.workingSub = working
+                state.pointerSub = pointer
+            })
+        }
+        Err(error): sit.Warning("", "Cannot watch Sinty AI: " + error)
+    }
+    indicator
+}

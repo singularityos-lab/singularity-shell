@@ -1,0 +1,206 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn sintyInputBusName() String { "dev.sinty.Input1" }
+fn sintyInputPath() String { "/dev/sinty/Input1" }
+
+@threadlocal
+var sintyFrameworkCache Option<col.Vec<InputEngineInfo>> = .None
+
+struct sintyEngineState {
+    bus sinty.Bus
+}
+
+@threadlocal
+var sintyEngines col.Map<sintyEngineState> = col.NewMap<sintyEngineState>()
+
+/// SintyFramework.installed: the dev.sinty.Input1 D-Bus service file exists.
+fn SintyFrameworkInstalled() bool {
+    var found = false
+    InputFrameworkDataDirs().Each(fn(index i32, dir String) void capture(&found) {
+        discard index
+        if found return
+        const file = gio.BuildFilename3(gio.BuildFilename(dir, "dbus-1"), "services", sintyInputBusName() + ".service")
+        if gio.FileTest(file, gio.FileTestExists()) { found = true }
+    })
+    found
+}
+
+/// SintyFramework.forget.
+fn SintyFrameworkForget() void {
+    sintyFrameworkCache.Edit(fn(&cache Option<col.Vec<InputEngineInfo>>) void { cache = .None })
+}
+
+fn sintyCopyInfos(list col.Vec<InputEngineInfo>) col.Vec<InputEngineInfo> {
+    var copy = col.NewVec<InputEngineInfo>()
+    list.Each(fn(index i32, info InputEngineInfo) void capture(&copy) {
+        discard index
+        copy.Push(info.Clone())
+    })
+    copy
+}
+
+/// SintyFramework.engines: ListEngines, cached until forget.
+fn SintyFrameworkEngines() col.Vec<InputEngineInfo> {
+    var cached Option<col.Vec<InputEngineInfo>> = .None
+    sintyFrameworkCache.Edit(fn(&cache Option<col.Vec<InputEngineInfo>>) void capture(&cached) {
+        match cache {
+            Some(list): { cached = .Some(sintyCopyInfos(list)) }
+            None: {}
+        }
+    })
+    match cached {
+        Some(list): { return list }
+        None: {}
+    }
+    var result = col.NewVec<InputEngineInfo>()
+    const bus = match sinty.SessionBusResult() {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", "Input method: cannot list the Sinty engines: " + problem)
+            return result
+        }
+    }
+    match bus.CallSync(sintyInputBusName(), sintyInputPath(), sintyInputBusName(), "ListEngines", sinty.VariantTuple0(), 3000) {
+        Ok(reply): {
+            const list = reply.At(0)
+            var i = 0
+            while i < list.Len() {
+                const fields = list.At(i).Strings()
+                i += 1
+                if fields.Len() < 4 continue
+                result.Push(InputEngineInfo { Framework = "sinty" Name = fields.At(0) Label = fields.At(1) Symbol = fields.At(2) Language = fields.At(3) })
+            }
+            const stored = sintyCopyInfos(result)
+            sintyFrameworkCache.Edit(fn(&cache Option<col.Vec<InputEngineInfo>>) void capture(stored) { cache = .Some(stored) })
+        }
+        Err(problem): sit.Warning("", "Input method: cannot list the Sinty engines: " + problem)
+    }
+    result
+}
+
+/// SintyFramework.connect_engine.
+fn SintyFrameworkConnectEngine($done fn(Result<InputEngine, String>) void) void {
+    const bus = match sinty.SessionBusResult() {
+        Ok(found): found
+        Err(problem): {
+            done(.Err(problem))
+            return
+        }
+    }
+    const engine = NewInputEngine(.Sinty)
+    const key = text.Copy(engine.key)
+    sintyEngines.Edit(fn(&table col.Map<sintyEngineState>) void capture(key, bus) { table.Set(text.Copy(key), sintyEngineState { bus = bus.Share() }) })
+    sintySetup(engine, bus)
+    done(.Ok(engine))
+}
+
+fn sintySetup(engine InputEngine, bus sinty.Bus) void {
+    discard bus.SubscribeSignal(sintyInputBusName(), sintyInputBusName(), "", sintyInputPath(), "", 0, fn(origin sinty.BusSignal, parameters sinty.Variant) void capture(engine) {
+        sintyOnSignal(engine, origin.Member, parameters)
+    })
+    discard bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", sintyInputBusName(), fn(sender String, parameters sinty.Variant) void capture(engine) {
+        discard sender
+        if parameters.At(2).Text() == "" { engine.EmitLost() }
+    })
+}
+
+fn sintyOnSignal(engine InputEngine, member String, parameters sinty.Variant) void {
+    if member == "Commit" {
+        engine.EmitCommit(parameters.At(0).Text())
+        return
+    }
+    if member == "Preedit" {
+        engine.EmitPreedit(parameters.At(0).Text(), parameters.At(1).Int32())
+        return
+    }
+    if member == "Candidates" {
+        var list = NewInputCandidates()
+        list.Items = parameters.At(0).Strings()
+        list.Labels = parameters.At(1).Strings()
+        list.Selected = parameters.At(2).Int32()
+        list.HasPrevious = parameters.At(3).Bool()
+        list.HasNext = parameters.At(4).Bool()
+        list.Auxiliary = parameters.At(5).Text()
+        if list.Empty() {
+            engine.EmitCandidates(.None)
+            return
+        }
+        engine.EmitCandidates(.Some(list))
+    }
+}
+
+fn sintyEngineBus(key String) Option<sinty.Bus> {
+    var found Option<sinty.Bus> = .None
+    sintyEngines.Edit(fn(&table col.Map<sintyEngineState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state sintyEngineState) void capture(&found) { found = .Some(state.bus.Share()) })
+    })
+    found
+}
+
+fn sintyCall(key String, method String, args sinty.Variant) void {
+    const bus = sintyEngineBus(key) else { return }
+    bus.Call(sintyInputBusName(), sintyInputPath(), sintyInputBusName(), method, args, 2000, fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        discard problem
+    })
+}
+
+/// SintyEngine.process_key.
+fn SintyEngineProcessKey(key String, keysym u32, keycode u32, state u32, release bool, $done fn(bool) void) void {
+    const bus = sintyEngineBus(key) else {
+        done(false)
+        return
+    }
+    var args = sinty.NewVariantBuilder("(uuub)")
+    args.Add(sinty.VariantUint32(keysym))
+    args.Add(sinty.VariantUint32(keycode))
+    args.Add(sinty.VariantUint32(state))
+    args.Add(sinty.VariantBool(release))
+    bus.Call(sintyInputBusName(), sintyInputPath(), sintyInputBusName(), "ProcessKey", args.End(), 1000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        discard problem
+        match reply {
+            Some(found): done(found.At(0).Is("b") && found.At(0).Bool())
+            None: done(false)
+        }
+    })
+}
+
+/// SintyEngine.select_engine.
+fn SintyEngineSelectEngine(key String, name String, $done fn(Result<void, String>) void) void {
+    const bus = sintyEngineBus(key) else {
+        done(.Err("D-Bus connection closed"))
+        return
+    }
+    bus.Call(sintyInputBusName(), sintyInputPath(), sintyInputBusName(), "SelectEngine", sinty.VariantTuple1(sinty.VariantText(name)), 3000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        if reply.IsSome() {
+            done(.Ok)
+            return
+        }
+        done(.Err(problem))
+    })
+}
+
+fn SintyEngineFocusCall(key String, operation String) void {
+    if operation == "focus-in" { sintyCall(key, "FocusIn", sinty.VariantTuple0()) }
+    if operation == "focus-out" { sintyCall(key, "FocusOut", sinty.VariantTuple0()) }
+    if operation == "reset" { sintyCall(key, "Reset", sinty.VariantTuple0()) }
+}
+
+fn SintyEngineSetSurrounding(key String, value String, cursor u32) void {
+    sintyCall(key, "SetSurrounding", sinty.VariantTuple2(sinty.VariantText(value), sinty.VariantUint32(cursor)))
+}
+
+fn SintyEngineSelectCandidate(key String, index i32) void {
+    sintyCall(key, "SelectCandidate", sinty.VariantTuple1(sinty.VariantInt32(index)))
+}
+
+fn SintyEngineChangePage(key String, next bool) void {
+    sintyCall(key, "ChangePage", sinty.VariantTuple1(sinty.VariantBool(next)))
+}

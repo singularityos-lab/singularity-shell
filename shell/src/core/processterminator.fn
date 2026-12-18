@@ -1,0 +1,310 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn processTerminatorPollMs() u32 { 100 }
+
+struct processTerminatorState {
+    graceMs u32
+    procRoot String
+    cgroupRoot String
+    targets col.Vec<processTarget>
+}
+
+struct processTarget {
+    pid i32
+    start u64
+}
+
+struct processTerminatorHub {
+    next u64
+    terminators col.Map<processTerminatorState>
+}
+
+@threadlocal
+var processTerminators processTerminatorHub = processTerminatorHub {
+    next = 0
+    terminators = col.NewMap<processTerminatorState>()
+}
+
+/// new ProcessTerminator (grace_ms, proc_root, cgroup_root).
+fn NewProcessTerminator(graceMs u32, procRoot String, cgroupRoot String) ProcessTerminator {
+    const id = processTerminators.Edit(fn(&hub processTerminatorHub) u64 capture(graceMs, procRoot, cgroupRoot) {
+        hub.next += 1
+        hub.terminators.Set(format.U64(hub.next), processTerminatorState {
+            graceMs = graceMs procRoot = text.Copy(procRoot) cgroupRoot = text.Copy(cgroupRoot) targets = col.NewVec<processTarget>()
+        })
+        hub.next
+    })
+    ProcessTerminator { id = id }
+}
+
+/// new ProcessTerminator () with its defaults.
+fn NewDefaultProcessTerminator() ProcessTerminator {
+    NewProcessTerminator(3000, "/proc", "/sys/fs/cgroup")
+}
+
+fn processStatTail(stat String) Option<col.Vec<String>> {
+    const close = gio.Utf8Strrchr(stat, 41)
+    if close < 0 return .None
+    const closeAt = u64.From(close) else { return .None }
+    if closeAt + 2 > text.ByteLen(stat) return .None
+    const tail = text.Slice(stat, closeAt + 2, text.ByteLen(stat)) else { return .None }
+    .Some(gio.StrSplit(tail, " "))
+}
+
+fn processReadText(path String) Option<String> {
+    const contents = gio.FileGetContents(path) else { return .None }
+    const value = contents.Text() else { return .None }
+    .Some(value)
+}
+
+fn processTerminatorWith<R>(id u64, fallback R, change fn(&processTerminatorState) R) R {
+    const key = format.U64(id)
+    processTerminators.Edit(fn(&hub processTerminatorHub) R capture(key, fallback, change) {
+        var result = fallback
+        discard hub.terminators.Edit(key, fn(&state processTerminatorState) void capture(change, &result) { result = change(&state) })
+        result
+    })
+}
+
+/// ProcessTerminator: signals a set of processes, TERM first, KILL for those still alive after the grace time.
+struct ProcessTerminator {
+    id u64
+
+    fn key(self) String { format.U64(self.id) }
+
+    fn GraceMs(self) u32 { processTerminatorWith<u32>(self.id, 3000, fn(&s processTerminatorState) u32 { s.graceMs }) }
+    fn ProcRoot(self) String { processTerminatorWith<String>(self.id, "/proc", fn(&s processTerminatorState) String { text.Copy(s.procRoot) }) }
+    fn CgroupRoot(self) String { processTerminatorWith<String>(self.id, "/sys/fs/cgroup", fn(&s processTerminatorState) String { text.Copy(s.cgroupRoot) }) }
+
+    fn ListPids(self) col.Vec<i32> {
+        processTerminatorWith<col.Vec<i32>>(self.id, col.NewVec<i32>(), fn(&s processTerminatorState) col.Vec<i32> {
+            var list = col.NewVec<i32>()
+            s.targets.Each(fn(index i32, target processTarget) void capture(&list) {
+                discard index
+                list.Push(target.pid)
+            })
+            list
+        })
+    }
+
+    fn statPath(self, pid i32, leaf String) String {
+        self.ProcRoot() + "/" + format.I64(i64.From(pid)) + "/" + leaf
+    }
+
+    fn StartTime(self, pid i32) u64 {
+        const stat = processReadText(self.statPath(pid, "stat")) else { return 0 }
+        const fields = processStatTail(stat) else { return 0 }
+        if fields.Len() < 20 return 0
+        sinty.ParseUint64(col.TextAt(fields, 19))
+    }
+
+    fn parentOf(self, pid i32) i32 {
+        const stat = processReadText(self.statPath(pid, "stat")) else { return 0 }
+        const fields = processStatTail(stat) else { return 0 }
+        if fields.Len() > 1 return sinty.ParseInt(col.TextAt(fields, 1))
+        0
+    }
+
+    fn isAncestorOfSelf(self, pid i32) bool {
+        var current = gio.CurrentProcessId()
+        var depth = 0
+        while depth < 64 && current > 1 {
+            if current == pid return true
+            current = self.parentOf(current)
+            depth += 1
+        }
+        false
+    }
+
+    fn MaySignal(self, pid i32) bool {
+        if pid <= 1 || self.isAncestorOfSelf(pid) return false
+        const st = gio.Stat(self.ProcRoot() + "/" + format.I64(i64.From(pid))) else { return false }
+        st.Uid == gio.CurrentUserId() && self.StartTime(pid) != 0
+    }
+
+    fn CgroupOf(self, pid i32) Option<String> {
+        const contents = processReadText(self.statPath(pid, "cgroup")) else { return .None }
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const line = col.TextAt(lines, index)
+            index += 1
+            if text.StartsWith(line, "0::") {
+                const rest = text.Slice(line, 3, text.ByteLen(line)) else { return .Some("") }
+                return .Some(gio.StrStrip(rest))
+            }
+        }
+        .None
+    }
+
+    fn AppScopeOf(self, pid i32) Option<String> {
+        const path = self.CgroupOf(pid) else { return .None }
+        if text.ByteLen(path) == 0 || path == "/" return .None
+        const leaf = gio.PathBasename(path)
+        if !text.StartsWith(leaf, "app-") || !text.EndsWith(leaf, ".scope") return .None
+        match self.CgroupOf(gio.CurrentProcessId()) {
+            Some(mine): {
+                if text.Equal(mine, path) return .None
+            }
+            None: {}
+        }
+        .Some(path)
+    }
+
+    fn ScopeMembers(self, scope String) col.Vec<i32> {
+        var members = col.NewVec<i32>()
+        const contents = processReadText(self.CgroupRoot() + scope + "/cgroup.procs") else { return members }
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const p = sinty.ParseInt(gio.StrStrip(col.TextAt(lines, index)))
+            index += 1
+            if p > 0 { members.Push(p) }
+        }
+        members
+    }
+
+    fn contains(self, pid i32) bool {
+        processTerminatorWith<bool>(self.id, false, fn(&s processTerminatorState) bool capture(pid) {
+            var found = false
+            s.targets.Each(fn(index i32, target processTarget) void capture(pid, &found) {
+                discard index
+                if target.pid == pid { found = true }
+            })
+            found
+        })
+    }
+
+    fn insert(self, pid i32, start u64) void {
+        discard processTerminatorWith<bool>(self.id, false, fn(&s processTerminatorState) bool capture(pid, start) {
+            var index = 0
+            while index < s.targets.Len() {
+                var matched = false
+                s.targets.Visit(index, fn(target processTarget) void capture(pid, &matched) { matched = target.pid == pid })
+                if matched {
+                    s.targets.Edit(index, fn(&target processTarget) void capture(start) { target.start = start })
+                    return true
+                }
+                index += 1
+            }
+            s.targets.Push(processTarget { pid = pid start = start })
+            true
+        })
+    }
+
+    fn remove(self, pid i32) void {
+        discard processTerminatorWith<bool>(self.id, false, fn(&s processTerminatorState) bool capture(pid) {
+            var index = 0
+            while index < s.targets.Len() {
+                var matched = false
+                s.targets.Visit(index, fn(target processTarget) void capture(pid, &matched) { matched = target.pid == pid })
+                if matched {
+                    discard s.targets.RemoveAt(index)
+                    return true
+                }
+                index += 1
+            }
+            false
+        })
+    }
+
+    fn recorded(self, pid i32) Option<u64> {
+        processTerminatorWith<Option<u64>>(self.id, .None, fn(&s processTerminatorState) Option<u64> capture(pid) {
+            var found Option<u64> = .None
+            s.targets.Each(fn(index i32, target processTarget) void capture(pid, &found) {
+                discard index
+                if target.pid == pid { found = .Some(target.start) }
+            })
+            found
+        })
+    }
+
+    fn Add(self, pid i32, includeScope bool) bool {
+        if !self.MaySignal(pid) return false
+        self.insert(pid, self.StartTime(pid))
+        if !includeScope return true
+        const scope = self.AppScopeOf(pid) else { return true }
+        self.ScopeMembers(scope).Each(fn(index i32, member i32) void capture(self) {
+            discard index
+            if !self.contains(member) && self.MaySignal(member) { self.insert(member, self.StartTime(member)) }
+        })
+        true
+    }
+
+    fn sameProcess(self, pid i32) bool {
+        const started = self.recorded(pid) else { return false }
+        started != 0 && self.StartTime(pid) == started
+    }
+
+    fn signalAll(self, signal i32) i32 {
+        var sent = 0
+        self.ListPids().Each(fn(index i32, p i32) void capture(self, signal, &sent) {
+            discard index
+            if !self.sameProcess(p) || self.isZombie(p) {
+                self.remove(p)
+                return
+            }
+            if system.SignalProcess(p, signal) { sent += 1 }
+        })
+        sent
+    }
+
+    fn anyAlive(self) bool {
+        var alive = false
+        self.ListPids().Each(fn(index i32, p i32) void capture(self, &alive) {
+            discard index
+            if !alive && self.sameProcess(p) && !self.isZombie(p) { alive = true }
+        })
+        alive
+    }
+
+    fn isZombie(self, pid i32) bool {
+        const stat = processReadText(self.statPath(pid, "stat")) else { return true }
+        const close = gio.Utf8Strrchr(stat, 41)
+        if close < 0 return true
+        const at = u64.From(close) else { return true }
+        const state = text.ByteAt(stat, at + 2) else { return false }
+        state == 90
+    }
+
+    /// terminate: TERM to every target, then KILL to the survivors after the grace time; done gets how many got KILL.
+    fn Terminate(self, $done fn(i32) void) void {
+        if self.ListPids().Len() == 0 {
+            done(0)
+            return
+        }
+        discard self.signalAll(15)
+        self.waitStep(0, sinty.NewCallback<i32>($done))
+    }
+
+    fn waitStep(self, waited u32, done sinty.Callback<i32>) void {
+        if waited < self.GraceMs() && self.anyAlive() {
+            const reporter = done.Clone()
+            const terminator = ProcessTerminator { id = self.id }
+            discard sit.AddTimeout(sit.PriorityDefault(), processTerminatorPollMs(), fn() bool capture(terminator, waited, $reporter) {
+                terminator.waitStep(waited + processTerminatorPollMs(), reporter)
+                false
+            })
+            return
+        }
+        if !self.anyAlive() {
+            done.Call(0)
+            return
+        }
+        done.Call(self.signalAll(9))
+    }
+
+    /// Releases the terminator's state.
+    fn Close(self) void {
+        const key = self.key()
+        processTerminators.Edit(fn(&hub processTerminatorHub) void capture(key) { discard hub.terminators.Remove(key) })
+    }
+}

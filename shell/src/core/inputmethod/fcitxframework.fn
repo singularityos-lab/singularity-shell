@@ -1,0 +1,342 @@
+package shell
+
+import std.fs
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn fcitxBusName() String { "org.fcitx.Fcitx5" }
+fn fcitxContextIface() String { "org.fcitx.Fcitx.InputContext1" }
+fn fcitxController() String { "org.fcitx.Fcitx.Controller1" }
+fn fcitxCaps() u64 { 2 | 16 | 64 | 549755813888 }
+
+@threadlocal
+var fcitxDaemon Option<sinty.CommandProcess> = .None
+
+struct fcitxEngineState {
+    bus sinty.Bus
+    path String
+    subscription u32
+}
+
+@threadlocal
+var fcitxEngines col.Map<fcitxEngineState> = col.NewMap<fcitxEngineState>()
+
+/// FcitxFramework.daemon_binary.
+fn FcitxDaemonBinary() Option<String> {
+    const found = gio.FindProgramInPath("fcitx5")
+    if found == "" return .None
+    .Some(found)
+}
+
+fn FcitxFrameworkInstalled() bool { FcitxDaemonBinary().IsSome() }
+
+/// FcitxFramework.engines: the fcitx5/inputmethod/*.conf files, keyboard layouts left out.
+fn FcitxFrameworkEngines() col.Vec<InputEngineInfo> {
+    var result = col.NewVec<InputEngineInfo>()
+    var seen = texts.NewList()
+    InputFrameworkDataDirs().Each(fn(index i32, dir String) void capture(&result, &seen) {
+        discard index
+        const imDir = gio.BuildFilename3(dir, "fcitx5", "inputmethod")
+        const opened = fs.OpenDir(imDir) else { return }
+        var reader = opened
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if !text.EndsWith(name, ".conf") continue
+            const id = texts.Slice(name, 0, text.ByteLen(name) - 5)
+            if seen.Contains(id) || text.StartsWith(id, "keyboard-") continue
+            const data = gio.FileGetContents(gio.BuildFilename(imDir, name)) else { continue }
+            const contents = data.Text() else { continue }
+            const info = InputSerialParseFcitxConf(id, contents) else { continue }
+            seen.Append(text.Copy(id))
+            result.Push(info)
+        }
+        discard reader.Close()
+    })
+    result
+}
+
+fn fcitxRunning(bus sinty.Bus, $done fn(bool) void) void {
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", sinty.VariantTuple1(sinty.VariantText(fcitxBusName())), 1000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        discard problem
+        match reply {
+            Some(found): done(found.At(0).Bool())
+            None: done(false)
+        }
+    })
+}
+
+fn fcitxLaunch() Result<void, String> {
+    const running = fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) bool { daemon.IsSome() })
+    if running return .Ok
+    const binary = FcitxDaemonBinary() else { return .Err("fcitx5 is not installed") }
+    var argv = col.NewVec<String>()
+    argv.Push(binary)
+    argv.Push("--disable=wayland,waylandim")
+    const process = sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) else error { return .Err(error) }
+    fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess> ) void capture(process) { daemon = .Some(process.Clone()) })
+    process.WaitStatus(fn(code i32, reason String) void {
+        discard code
+        discard reason
+        fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) void { daemon = .None })
+    })
+    .Ok
+}
+
+fn fcitxWaitUp(bus sinty.Bus, attempt i32, $done fn(bool) void) void {
+    if attempt >= 80 {
+        done(false)
+        return
+    }
+    InputFrameworkWaitMs(100, fn() void capture(bus, attempt, $done) {
+        fcitxRunning(bus, fn(up bool) void capture(bus, attempt, $done) {
+            if up {
+                done(true)
+                return
+            }
+            fcitxWaitUp(bus, attempt + 1, $done)
+        })
+    })
+}
+
+/// FcitxFramework.connect_engine: starts fcitx5 when needed, then creates an input context.
+fn FcitxFrameworkConnectEngine($done fn(Result<InputEngine, String>) void) void {
+    const bus = match sinty.SessionBusResult() {
+        Ok(found): found
+        Err(problem): {
+            done(.Err(problem))
+            return
+        }
+    }
+    fcitxRunning(bus, fn(up bool) void capture(bus, $done) {
+        if up {
+            fcitxCreateContext(bus, $done)
+            return
+        }
+        match fcitxLaunch() {
+            Ok: {}
+            Err(problem): {
+                done(.Err(problem))
+                return
+            }
+        }
+        fcitxWaitUp(bus, 0, fn(started bool) void capture(bus, $done) {
+            if !started {
+                done(.Err("Fcitx did not start"))
+                return
+            }
+            fcitxCreateContext(bus, $done)
+        })
+    })
+}
+
+fn fcitxCreateContext(bus sinty.Bus, $done fn(Result<InputEngine, String>) void) void {
+    var pairs = sinty.NewVariantBuilder("a(ss)")
+    pairs.Add(sinty.VariantTuple2(sinty.VariantText("program"), sinty.VariantText("singularity-desktop")))
+    pairs.Add(sinty.VariantTuple2(sinty.VariantText("display"), sinty.VariantText("wayland:")))
+    bus.Call(fcitxBusName(), "/org/freedesktop/portal/inputmethod", "org.fcitx.Fcitx.InputMethod1", "CreateInputContext", sinty.VariantTuple1(pairs.End()), 3000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, $done) {
+        const found = reply else {
+            done(.Err(problem))
+            return
+        }
+        const path = found.At(0).Text()
+        const engine = NewInputEngine(.Fcitx)
+        const key = text.Copy(engine.key)
+        fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, bus, path) {
+            table.Set(text.Copy(key), fcitxEngineState { bus = bus.Share() path = text.Copy(path) subscription = 0 })
+        })
+        fcitxSetup(engine, bus, path, $done)
+    })
+}
+
+fn fcitxSetup(engine InputEngine, bus sinty.Bus, path String, $done fn(Result<InputEngine, String>) void) void {
+    const subscription = bus.SubscribeSignal(fcitxBusName(), fcitxContextIface(), "", path, "", 0, fn(origin sinty.BusSignal, parameters sinty.Variant) void capture(engine) {
+        fcitxOnSignal(engine, origin.Member, parameters)
+    })
+    const key = text.Copy(engine.key)
+    fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, subscription) {
+        discard table.Edit(key, fn(&state fcitxEngineState) void capture(subscription) { state.subscription = subscription })
+    })
+    discard bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", fcitxBusName(), fn(sender String, parameters sinty.Variant) void capture(engine) {
+        discard sender
+        if parameters.At(2).Text() == "" { engine.EmitLost() }
+    })
+    bus.Call(fcitxBusName(), path, fcitxContextIface(), "SetCapability", sinty.VariantTuple1(sinty.VariantUint64(fcitxCaps())), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(engine, $done) {
+        if reply.IsNone() {
+            done(.Err(problem))
+            return
+        }
+        done(.Ok(engine))
+    })
+}
+
+fn fcitxOnSignal(engine InputEngine, member String, parameters sinty.Variant) void {
+    if member == "CommitString" {
+        engine.EmitCommit(parameters.At(0).Text())
+        return
+    }
+    if member == "UpdateFormattedPreedit" {
+        engine.EmitPreedit(InputSerialFcitxFormatted(parameters.At(0)), parameters.At(1).Int32())
+        return
+    }
+    if member == "UpdateClientSideUI" {
+        const aux = InputSerialFcitxFormatted(parameters.At(2)) + InputSerialFcitxFormatted(parameters.At(0)) + InputSerialFcitxFormatted(parameters.At(3))
+        const list = InputSerialFcitxCandidates(parameters.At(4), parameters.At(5).Int32(), parameters.At(7).Bool(), parameters.At(8).Bool(), parameters.At(6).Int32(), aux)
+        if list.Empty() {
+            engine.EmitCandidates(.None)
+            return
+        }
+        engine.EmitCandidates(.Some(list))
+        return
+    }
+    if member == "ForwardKey" {
+        if !parameters.At(2).Bool() { engine.EmitForwardKey(parameters.At(0).Uint32(), 0, parameters.At(1).Uint32()) }
+        return
+    }
+    if member == "DeleteSurroundingText" {
+        engine.EmitDeleteSurrounding(parameters.At(0).Int32(), parameters.At(1).Uint32())
+    }
+}
+
+fn fcitxEngineTarget(key String) Option<fcitxEngineState> {
+    var found Option<fcitxEngineState> = .None
+    fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state fcitxEngineState) void capture(&found) {
+            found = .Some(fcitxEngineState { bus = state.bus.Share() path = text.Copy(state.path) subscription = state.subscription })
+        })
+    })
+    found
+}
+
+fn fcitxCall(key String, method String, args sinty.Variant) void {
+    const target = fcitxEngineTarget(key) else { return }
+    target.bus.Call(fcitxBusName(), target.path, fcitxContextIface(), method, args, 2000, fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        discard problem
+    })
+}
+
+/// FcitxEngine.process_key.
+fn FcitxEngineProcessKey(key String, keysym u32, keycode u32, state u32, release bool, $done fn(bool) void) void {
+    const target = fcitxEngineTarget(key) else {
+        done(false)
+        return
+    }
+    const stamp = u32.From((gio.GetMonotonicTime() / 1000) & 4294967295) else { 0 }
+    var args = sinty.NewVariantBuilder("(uuubu)")
+    args.Add(sinty.VariantUint32(keysym))
+    args.Add(sinty.VariantUint32(keycode))
+    args.Add(sinty.VariantUint32(state))
+    args.Add(sinty.VariantBool(release))
+    args.Add(sinty.VariantUint32(stamp))
+    target.bus.Call(fcitxBusName(), target.path, fcitxContextIface(), "ProcessKeyEvent", args.End(), 1000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        discard problem
+        match reply {
+            Some(found): done(found.At(0).Is("b") && found.At(0).Bool())
+            None: done(false)
+        }
+    })
+}
+
+/// FcitxEngine.select_engine: adds name to the current group when missing, then makes it current.
+fn FcitxEngineSelectEngine(key String, name String, $done fn(Result<void, String>) void) void {
+    const target = fcitxEngineTarget(key) else {
+        done(.Err("D-Bus connection closed"))
+        return
+    }
+    const bus = target.bus.Share()
+    const im = text.Copy(name)
+    bus.Call(fcitxBusName(), target.path, fcitxContextIface(), "FocusIn", sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, im, $done) {
+        if reply.IsNone() {
+            done(.Err(problem))
+            return
+        }
+        bus.Call(fcitxBusName(), "/controller", fcitxController(), "CurrentInputMethodGroup", sinty.VariantTuple0(), 2000, fn(group Option<sinty.Variant>, groupProblem String) void capture(bus, im, $done) {
+            const current = group else {
+                done(.Err(groupProblem))
+                return
+            }
+            const groupName = current.At(0).Text()
+            fcitxEnsureInGroup(bus, groupName, im, $done)
+        })
+    })
+}
+
+fn fcitxEnsureInGroup(bus sinty.Bus, groupName String, im String, $done fn(Result<void, String>) void) void {
+    bus.Call(fcitxBusName(), "/controller", fcitxController(), "InputMethodGroupInfo", sinty.VariantTuple1(sinty.VariantText(groupName)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, groupName, im, $done) {
+        const info = reply else {
+            done(.Err(problem))
+            return
+        }
+        const layout = info.At(0).Text()
+        const items = info.At(1)
+        var present = false
+        var builder = sinty.NewVariantBuilder("a(ss)")
+        var i = 0
+        while i < items.Len() {
+            const item = items.At(i)
+            const entry = item.At(0).Text()
+            if entry == im { present = true }
+            builder.Add(sinty.VariantTuple2(sinty.VariantText(entry), sinty.VariantText(item.At(1).Text())))
+            i += 1
+        }
+        if present {
+            fcitxSetCurrent(bus, im, $done)
+            return
+        }
+        builder.Add(sinty.VariantTuple2(sinty.VariantText(im), sinty.VariantText("")))
+        const args = sinty.VariantTuple3(sinty.VariantText(groupName), sinty.VariantText(layout), builder.End())
+        bus.Call(fcitxBusName(), "/controller", fcitxController(), "SetInputMethodGroupInfo", args, 2000, fn(set Option<sinty.Variant>, setProblem String) void capture(bus, im, $done) {
+            if set.IsNone() {
+                done(.Err(setProblem))
+                return
+            }
+            fcitxSetCurrent(bus, im, $done)
+        })
+    })
+}
+
+fn fcitxSetCurrent(bus sinty.Bus, im String, $done fn(Result<void, String>) void) void {
+    bus.Call(fcitxBusName(), "/controller", fcitxController(), "SetCurrentIM", sinty.VariantTuple1(sinty.VariantText(im)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        if reply.IsNone() {
+            done(.Err(problem))
+            return
+        }
+        done(.Ok)
+    })
+}
+
+fn FcitxEngineFocusCall(key String, operation String) void {
+    if operation == "focus-in" { fcitxCall(key, "FocusIn", sinty.VariantTuple0()) }
+    if operation == "focus-out" { fcitxCall(key, "FocusOut", sinty.VariantTuple0()) }
+    if operation == "reset" { fcitxCall(key, "Reset", sinty.VariantTuple0()) }
+}
+
+fn FcitxEngineSetSurrounding(key String, value String, cursor u32) void {
+    fcitxCall(key, "SetSurroundingText", sinty.VariantTuple3(sinty.VariantText(value), sinty.VariantUint32(cursor), sinty.VariantUint32(cursor)))
+}
+
+fn FcitxEngineSelectCandidate(key String, index i32) void {
+    fcitxCall(key, "SelectCandidate", sinty.VariantTuple1(sinty.VariantInt32(index)))
+}
+
+fn FcitxEngineChangePage(key String, next bool) void {
+    fcitxCall(key, if next { "NextPage" } else { "PrevPage" }, sinty.VariantTuple0())
+}
+
+/// FcitxFramework.shutdown: terminates the fcitx5 this shell started.
+fn FcitxFrameworkShutdown() void {
+    const daemon = fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) Option<sinty.CommandProcess> {
+        const found = daemon
+        daemon = .None
+        found
+    })
+    match daemon {
+        Some(process): process.Terminate()
+        None: {}
+    }
+}

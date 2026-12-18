@@ -1,499 +1,698 @@
 package shell
 
+import sinty
 import sinty.collections as col
-import sinty.i18n
-import std.format as format
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
 import std.text
 import texts
 
-// Built-in Hub account identifier for desktop notifications.
-fn HubNotificationsAccount() String {
-    "notifications"
+/// HubStore.NOTIFICATIONS.
+fn HubStoreNotifications() String { "notifications" }
+
+/// HubStore.APP_PREFIX.
+fn HubStoreAppPrefix() String { "app:" }
+
+/// HubStore.from_notifications.
+fn HubStoreFromNotifications(account String) bool {
+    account == HubStoreNotifications() || text.StartsWith(account, HubStoreAppPrefix())
 }
 
-// Prefix for synthetic Hub accounts created from messaging apps.
-fn HubAppAccountPrefix() String {
-    "app:"
-}
-
-// Returns true when account originates from the notification daemon.
-fn HubFromNotifications(account String) bool {
-    account == HubNotificationsAccount() ||
-        text.StartsWith(account, HubAppAccountPrefix())
-}
-
-// Returns true when invoking actionName keeps the user inside the Hub.
-fn HubActionStaysInHub(actionName String) bool {
-    if text.StartsWith(actionName, "attachment:") return true
-    if actionName == "mark-read" || actionName == "mark-unread" return true
-    if actionName == "flag" || actionName == "unflag" return true
-    actionName == "delete" || actionName == "restore"
-}
-
-// Action descriptor shown on a HubCard action bar.
-struct HubItemAction implements col.Cloner<HubItemAction> {
-    // Action identifier sent back to the owning account or daemon.
-    Id String
-    // Human-readable button label.
-    Label String
-    // Optional icon name displayed beside the label.
-    IconName String
-
-    // Returns a deep copy of this HubItemAction.
-    fn Clone(self) HubItemAction {
-        HubItemAction {
-            Id = text.Copy(self.Id)
-            Label = text.Copy(self.Label)
-            IconName = text.Copy(self.IconName)
-        }
-    }
-}
-
-// Registered Hub account source.
-struct HubAccount implements col.Cloner<HubAccount> {
-    // Unique account identifier.
-    Id String
-    // Localized display name.
-    Name String
-    // Optional secondary detail text (e.g. email address).
-    Detail String
-    // Icon name representing the account.
-    IconName String
-    // Associated desktop application identifier.
-    AppId String
-    // Account category ("notifications", "messaging", "mail", "calls").
-    Kind String
-
-    // Returns a deep copy of this HubAccount.
-    fn Clone(self) HubAccount {
-        HubAccount {
-            Id = text.Copy(self.Id)
-            Name = text.Copy(self.Name)
-            Detail = text.Copy(self.Detail)
-            IconName = text.Copy(self.IconName)
-            AppId = text.Copy(self.AppId)
-            Kind = text.Copy(self.Kind)
-        }
-    }
-}
-
-// Single unified inbox entry managed by HubStore.
-struct HubItem implements col.Cloner<HubItem> {
-    // Owning account identifier.
+/// The arguments of HubStore.action_requested.
+struct HubActionRequest {
     Account String
-    // Per-account item identifier.
     Id String
-    // Item kind ("notification", "message", "mail", "call").
-    Kind String
-    // Sender name.
-    Sender String
-    // Subject or title line.
-    Subject String
-    // Single-line preview text.
-    Preview String
-    // Full body text shown in HubCard.
-    Body String
-    // Arrival Unix timestamp in seconds.
-    Timestamp i64
-    // Grouped message count (>= 1).
-    Count i32
-    // True when unread.
-    Unread bool
-    // True when flagged/starred.
-    Flagged bool
-    // True when marked high-priority.
-    Priority bool
-    // True when the item carries an attachment.
-    Attachment bool
-    // Associated desktop application ID.
-    AppId String
-    // Optional URI target when opening in the owning app.
-    Target String
-    // Icon name or absolute image path.
-    Icon String
-    // Actions attached to this item.
-    Actions col.Vec<HubItemAction>
-
-    // Composite storage key combining Account and Id.
-    fn Key(self) String {
-        self.Account + "\n" + self.Id
-    }
-
-    // Returns a deep copy of this HubItem.
-    fn Clone(self) HubItem {
-        var acts = col.NewVec<HubItemAction>()
-        var i = 0
-        while i < self.Actions.Len() {
-            const act = col.At(self.Actions, i)
-            acts.Push($act)
-            i += 1
-        }
-        HubItem {
-            Account = text.Copy(self.Account)
-            Id = text.Copy(self.Id)
-            Kind = text.Copy(self.Kind)
-            Sender = text.Copy(self.Sender)
-            Subject = text.Copy(self.Subject)
-            Preview = text.Copy(self.Preview)
-            Body = text.Copy(self.Body)
-            Timestamp = self.Timestamp
-            Count = self.Count
-            Unread = self.Unread
-            Flagged = self.Flagged
-            Priority = self.Priority
-            Attachment = self.Attachment
-            AppId = text.Copy(self.AppId)
-            Target = text.Copy(self.Target)
-            Icon = text.Copy(self.Icon)
-            Actions = $acts
-        }
-    }
+    Action String
 }
 
-fn stripDesktopSuffix(id String) String {
-    const n = text.ByteLen(id)
-    if n >= 8 && text.EndsWith(id, ".desktop") {
-        return texts.Slice(id, 0, n - 8)
-    }
-    text.Copy(id)
+struct hubStoreState {
+    constructed bool
+    accounts col.Vec<services.HubAccount>
+    items col.Map<services.HubItem>
+    readNotifications col.Map<bool>
+    saveSource u32
+    changed sinty.Handlers
+    actionRequested sinty.HandlersOf<HubActionRequest>
+    bus Option<sinty.Bus>
+    export Option<own sinty.Export>
 }
 
-// In-memory store backing HubView and dev.sinty.Hub1 D-Bus operations.
+@threadlocal
+var hubStore hubStoreState = hubStoreState {
+    constructed = false accounts = col.NewVec<services.HubAccount>() items = col.NewMap<services.HubItem>()
+    readNotifications = col.NewMap<bool>() saveSource = 0 changed = sinty.NewHandlers()
+    actionRequested = sinty.NewHandlersOf<HubActionRequest>() bus = .None export = .None
+}
+
+fn hubStoreId(id String) u32 {
+    const parsed = gio.AsciiStrtoull(id, 10)
+    const narrow = u32.From(parsed.Unsigned & 4294967295) else { return 0 }
+    narrow
+}
+
+/// HubStore: the accounts and items of the Hub, with notifications mirrored in and the rest kept in hub.json.
 struct HubStore {
-    // Registered accounts in display order.
-    Accounts col.Vec<HubAccount>
-    // Published items keyed by HubItem.Key().
-    Items col.Vec<HubItem>
-    // Notification IDs marked read by the user.
-    ReadNotifications texts.List
-
-    // Finds an account by ID, or None if not registered.
-    fn FindAccount(self, id String) Option<HubAccount> {
-        var i = 0
-        while i < self.Accounts.Len() {
-            const acc = col.At(self.Accounts, i)
-            if acc.Id == id return .Some(acc)
-            i += 1
-        }
-        .None
+    /// HubStore.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        hubStore.Edit(fn(&s hubStoreState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
     }
 
-    // Registers or updates an account in the store.
-    fn RegisterAccount(&self, account HubAccount) void {
-        var next = col.NewVec<HubAccount>()
-        var replaced = false
-        var i = 0
-        while i < self.Accounts.Len() {
-            const cur = col.At(self.Accounts, i)
-            if cur.Id == account.Id {
-                next.Push(account.Clone())
-                replaced = true
-            } else {
-                next.Push($cur)
-            }
-            i += 1
-        }
-        if !replaced {
-            next.Push(account.Clone())
-        }
-        self.Accounts = $next
+    /// HubStore.changed.disconnect.
+    fn DisconnectChanged(self, id i32) void {
+        hubStore.Edit(fn(&s hubStoreState) void capture(id) { s.changed.Remove(id) })
     }
 
-    // Publishes or replaces an item for an existing account.
-    fn Publish(&self, item HubItem) bool {
-        match self.FindAccount(item.Account) {
-            None: {
-                return false
-            }
-            Some(_): {}
-        }
-        const key = item.Key()
-        var next = col.NewVec<HubItem>()
-        var replaced = false
-        var i = 0
-        while i < self.Items.Len() {
-            const cur = col.At(self.Items, i)
-            if cur.Key() == key {
-                next.Push(item.Clone())
-                replaced = true
-            } else {
-                next.Push($cur)
-            }
-            i += 1
-        }
-        if !replaced {
-            next.Push(item.Clone())
-        }
-        self.Items = $next
-        true
+    /// HubStore.action_requested.
+    fn OnActionRequested(self, $handler fn(HubActionRequest) void) i32 {
+        var pending Option<fn(HubActionRequest) void> = .Some($handler)
+        hubStore.Edit(fn(&s hubStoreState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.actionRequested.Add($callback)
+        })
     }
 
-    // Withdraws an item by account and item ID. Returns true if removed.
-    fn Withdraw(&self, account String, id String) bool {
-        const key = account + "\n" + id
-        var next = col.NewVec<HubItem>()
-        var removed = false
-        var i = 0
-        while i < self.Items.Len() {
-            const cur = col.At(self.Items, i)
-            if cur.Key() == key {
-                removed = true
-            } else {
-                next.Push($cur)
-            }
-            i += 1
-        }
-        self.Items = $next
-        removed
+    fn emitChanged(self) void {
+        const batch = hubStore.Edit(fn(&s hubStoreState) sinty.HandlerBatch { s.changed.Take() })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        hubStore.Edit(fn(&s hubStoreState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
     }
 
-    // Returns total unread count across all accounts or one filtered account.
-    fn UnreadCount(self, accountFilter String) i32 {
-        var total = 0
-        var i = 0
-        while i < self.Items.Len() {
-            const item = col.At(self.Items, i)
-            const matches = accountFilter == "" || item.Account == accountFilter
-            if item.Unread && matches {
-                var c = item.Count
-                if c < 1 {
-                    c = 1
+    fn emitActionRequested(self, account String, id String, actionId String) void {
+        const batch = hubStore.Edit(fn(&s hubStoreState) sinty.HandlerBatchOf<HubActionRequest> { s.actionRequested.Take() })
+        batch.Call(HubActionRequest { Account = text.Copy(account) Id = text.Copy(id) Action = text.Copy(actionId) })
+        var back Option<sinty.HandlerBatchOf<HubActionRequest>> = .Some(batch)
+        hubStore.Edit(fn(&s hubStoreState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.actionRequested.Restore($restored)
+        })
+    }
+
+    fn construct(self) void {
+        var notifications = services.HubAccount {
+            Id = HubStoreNotifications() Name = gio.Gettext("Notifications") Detail = "" IconName = "mail-unread-symbolic"
+            Kind = .Notifications AppId = ""
+        }
+        notifications.IconName = "preferences-system-notifications-symbolic"
+        hubStore.Edit(fn(&s hubStoreState) void capture($notifications) { s.accounts.Push($notifications) })
+        self.load()
+        const store = HubStore {}
+        discard SystemMonitorDefault().Notifications().OnHistoryChanged(fn() void capture(store) { store.syncNotifications() })
+        self.syncNotifications()
+        discard HubConfigDefault().OnChanged(fn() void capture(store) { store.syncNotifications() })
+        NewHubBus(self).Own()
+    }
+
+    /// HubStore.accounts.
+    fn Accounts(self) col.Vec<services.HubAccount> {
+        hubStore.Edit(fn(&s hubStoreState) col.Vec<services.HubAccount> {
+            var list = col.NewVec<services.HubAccount>()
+            s.accounts.Each(fn(index i32, a services.HubAccount) void capture(&list) {
+                discard index
+                list.Push(a.Copy())
+            })
+            list
+        })
+    }
+
+    /// HubStore.account.
+    fn Account(self, id String) Option<services.HubAccount> {
+        hubStore.Edit(fn(&s hubStoreState) Option<services.HubAccount> capture(id) {
+            var found Option<services.HubAccount> = .None
+            s.accounts.Each(fn(index i32, a services.HubAccount) void capture(id, &found) {
+                discard index
+                if found.IsNone() && text.Equal(a.Id, id) { found = .Some(a.Copy()) }
+            })
+            found
+        })
+    }
+
+    /// HubStore.items.
+    fn Items(self, account Option<String>) col.Vec<services.HubItem> {
+        var list = hubStore.Edit(fn(&s hubStoreState) col.Vec<services.HubItem> capture(account) {
+            var list = col.NewVec<services.HubItem>()
+            s.items.Each(fn(key String, item services.HubItem) void capture(account, &list) {
+                discard key
+                const wanted = match account {
+                    Some(id): text.Equal(item.Account, id)
+                    None: true
                 }
-                total += c
-            }
-            i += 1
-        }
-        total
-    }
-
-    // Returns items filtered by account (empty for all) sorted newest first.
-    fn ListItems(self, accountFilter String) col.Vec<HubItem> {
-        var list = col.NewVec<HubItem>()
-        var i = 0
-        while i < self.Items.Len() {
-            const item = col.At(self.Items, i)
-            if accountFilter == "" || item.Account == accountFilter {
-                list.Push($item)
-            }
-            i += 1
-        }
-        sortHubItems(&list)
+                if wanted { list.Push(item.Copy()) }
+            })
+            list
+        })
+        list.Sort(fn(a services.HubItem, b services.HubItem) i32 {
+            if a.Timestamp == b.Timestamp return text.Compare(a.Id, b.Id)
+            if a.Timestamp > b.Timestamp return -1
+            1
+        })
         list
     }
 
-    // Updates read/unread state for an item and tracks read notifications.
-    fn SetUnread(&self, account String, id String, unread bool) bool {
-        const key = account + "\n" + id
-        var next = col.NewVec<HubItem>()
-        var changed = false
-        var i = 0
-        while i < self.Items.Len() {
-            var cur = col.At(self.Items, i)
-            if cur.Key() == key && cur.Unread != unread {
-                cur.Unread = unread
-                changed = true
-            }
-            next.Push($cur)
-            i += 1
-        }
-        if !changed return false
-        self.Items = $next
-        if HubFromNotifications(account) {
-            self.setReadNotification(id, !unread)
-        }
-        true
-    }
-
-    // Updates flagged state for an item.
-    fn SetFlagged(&self, account String, id String, flagged bool) bool {
-        const key = account + "\n" + id
-        var next = col.NewVec<HubItem>()
-        var changed = false
-        var i = 0
-        while i < self.Items.Len() {
-            var cur = col.At(self.Items, i)
-            if cur.Key() == key && cur.Flagged != flagged {
-                cur.Flagged = flagged
-                changed = true
-            }
-            next.Push($cur)
-            i += 1
-        }
-        if !changed return false
-        self.Items = $next
-        true
-    }
-
-    fn setReadNotification(&self, id String, read bool) void {
-        var next = texts.NewList()
-        var i = 0
-        while i < self.ReadNotifications.Len() {
-            const cur = self.ReadNotifications.At(i)
-            if cur != id {
-                next.Append(text.Copy(cur))
-            }
-            i += 1
-        }
-        if read {
-            next.Append(text.Copy(id))
-        }
-        self.ReadNotifications = $next
-    }
-
-    // Syncs notification history entries into the notifications account.
-    fn SyncNotifications(
-        &self,
-        history col.Vec<NotificationEntry>,
-        showNotifications bool
-    ) void {
-        const config = NewHubConfig()
-        var keep = texts.NewList()
-        var i = 0
-        while showNotifications && i < history.Len() {
-            const n = col.At(history, i)
-            const idStr = format.U32(n.Id)
-
-            var app = text.Copy(n.DesktopEntry)
-            if app == "" {
-                app = text.Copy(n.AppKey)
-            }
-            app = stripDesktopSuffix(app)
-            const account = formHubSource(&self, app)
-            if account == "" {
-                i += 1
-                continue
-            }
-            keep.Append(text.Copy(idStr))
-            var sender = text.Copy(n.AppName)
-            if sender == "" {
-                sender = i18n.Tr("System")
-            }
-            const item = HubItem {
-                Account = text.Copy(account)
-                Id = text.Copy(idStr)
-                Kind = "notification"
-                Sender = text.Copy(sender)
-                Subject = text.Copy(n.Summary)
-                Preview = text.Copy(n.Body)
-                Body = text.Copy(n.Body)
-                Timestamp = n.Timestamp / 1000000
-                Count = 1
-                Unread = !notifListHas(self.ReadNotifications, idStr)
-                Flagged = false
-                Priority = config.IsPriority(n.TimeSensitive, sender, "")
-                Attachment = false
-                AppId = $app
-                Target = ""
-                Icon = text.Copy(n.Icon)
-                Actions = hubNotificationActions(n)
-            }
-            discard self.Publish(item)
-            i += 1
-        }
-        var next = col.NewVec<HubItem>()
-        var j = 0
-        while j < self.Items.Len() {
-            const cur = col.At(self.Items, j)
-            const stale = HubFromNotifications(cur.Account) &&
-                !notifListHas(keep, cur.Id)
-            if !stale {
-                next.Push($cur)
-            }
-            j += 1
-        }
-        self.Items = $next
-    }
-}
-
-fn findNewestHubItem(&list col.Vec<HubItem>, &used col.Vec<i32>) i32 {
-    var bestIdx = -1
-    var bestTs i64 = -1
-    var i = 0
-    const n = list.Len()
-    while i < n {
-        if !vecHasI32(&used, i) {
-            const cur = col.At(list, i)
-            if bestIdx < 0 || cur.Timestamp > bestTs {
-                bestIdx = i
-                bestTs = cur.Timestamp
-            }
-        }
-        i += 1
-    }
-    bestIdx
-}
-
-fn sortHubItems(&list col.Vec<HubItem>) void {
-    var out = col.NewVec<HubItem>()
-    var used = col.NewVec<i32>()
-    const n = list.Len()
-    var step = 0
-    while step < n {
-        const bestIdx = findNewestHubItem(&list, &used)
-        if bestIdx >= 0 {
-            used.Push(bestIdx)
-            const chosen = col.At(list, bestIdx)
-            out.Push($chosen)
-        }
-        step += 1
-    }
-    list = $out
-}
-
-fn vecHasI32(&vec col.Vec<i32>, value i32) bool {
-    var i = 0
-    while i < vec.Len() {
-        var cur = 0
-        vec.Visit(i, fn(v i32) void capture(&cur) {
-            cur = v
+    /// HubStore.unread.
+    fn Unread(self, account Option<String>) i32 {
+        hubStore.Edit(fn(&s hubStoreState) i32 capture(account) {
+            var n = 0
+            s.items.Each(fn(key String, item services.HubItem) void capture(account, &n) {
+                discard key
+                const wanted = match account {
+                    Some(id): text.Equal(item.Account, id)
+                    None: true
+                }
+                if item.Unread && wanted { n += item.Count }
+            })
+            n
         })
-        if cur == value return true
-        i += 1
+    }
+
+    /// HubStore.register_account.
+    fn RegisterAccount(self, account services.HubAccount) void {
+        const replaced = hubStore.Edit(fn(&s hubStoreState) bool capture(account) {
+            var at = -1
+            s.accounts.Each(fn(index i32, a services.HubAccount) void capture(account, &at) {
+                if at < 0 && text.Equal(a.Id, account.Id) { at = index }
+            })
+            if at < 0 return false
+            s.accounts.Put(at, account.Copy())
+            true
+        })
+        if replaced {
+            self.changedAndSave()
+            return
+        }
+        hubStore.Edit(fn(&s hubStoreState) void capture(account) { s.accounts.Push(account.Copy()) })
+        self.syncNotifications()
+        self.changedAndSave()
+    }
+
+    /// HubStore.publish.
+    fn Publish(self, item services.HubItem) void {
+        if self.Account(item.Account).IsNone() return
+        hubStore.Edit(fn(&s hubStoreState) void capture(item) { s.items.Set(item.Key(), item.Copy()) })
+        self.changedAndSave()
+    }
+
+    /// HubStore.withdraw.
+    fn Withdraw(self, account String, id String) void {
+        const key = account + "\n" + id
+        const removed = hubStore.Edit(fn(&s hubStoreState) bool capture(key) { s.items.Remove(key).IsSome() })
+        if removed { self.changedAndSave() }
+    }
+
+    fn editItem(self, key String, change fn(&services.HubItem) void) void {
+        hubStore.Edit(fn(&s hubStoreState) void capture(key, change) { discard s.items.Edit(key, change) })
+    }
+
+    /// HubStore.set_unread.
+    fn SetUnread(self, &item services.HubItem, unread bool) void {
+        if item.Unread == unread return
+        item.Unread = unread
+        self.editItem(item.Key(), fn(&stored services.HubItem) void capture(unread) { stored.Unread = unread })
+        if HubStoreFromNotifications(item.Account) {
+            const id = text.Copy(item.Id)
+            hubStore.Edit(fn(&s hubStoreState) void capture(unread, id) {
+                if unread {
+                    discard s.readNotifications.Remove(id)
+                } else {
+                    s.readNotifications.Set(id, true)
+                }
+            })
+        }
+        var verb = "mark-read"
+        if unread { verb = "mark-unread" }
+        self.emitActionRequested(item.Account, item.Id, verb)
+        self.changedAndSave()
+    }
+
+    /// HubStore.set_flagged.
+    fn SetFlagged(self, &item services.HubItem, flagged bool) void {
+        if item.Flagged == flagged return
+        item.Flagged = flagged
+        self.editItem(item.Key(), fn(&stored services.HubItem) void capture(flagged) { stored.Flagged = flagged })
+        var verb = "unflag"
+        if flagged { verb = "flag" }
+        self.emitActionRequested(item.Account, item.Id, verb)
+        self.changedAndSave()
+    }
+
+    /// HubStore.remove.
+    fn Remove(self, item services.HubItem) void {
+        const key = item.Key()
+        hubStore.Edit(fn(&s hubStoreState) void capture(key) { discard s.items.Remove(key) })
+        if HubStoreFromNotifications(item.Account) {
+            SystemMonitorDefault().Notifications().RemoveFromHistory(hubStoreId(item.Id))
+        } else {
+            self.emitActionRequested(item.Account, item.Id, "delete")
+        }
+        self.changedAndSave()
+    }
+
+    /// HubStore.restore.
+    fn Restore(self, item services.HubItem) void {
+        if HubStoreFromNotifications(item.Account) return
+        hubStore.Edit(fn(&s hubStoreState) void capture(item) { s.items.Set(item.Key(), item.Copy()) })
+        self.emitActionRequested(item.Account, item.Id, "restore")
+        self.changedAndSave()
+    }
+
+    /// HubStore.actions_for.
+    fn ActionsFor(self, item services.HubItem) col.Vec<services.HubAction> {
+        var list = col.NewVec<services.HubAction>()
+        var index = 0
+        while index < item.Actions.Len() {
+            match services.HubActionOf(item.Actions.At(index)) {
+                Some(found): list.Push(found)
+                None: {}
+            }
+            index += 1
+        }
+        if list.Len() == 0 && !HubStoreFromNotifications(item.Account) {
+            var defaults = services.DefaultHubActions(item.Kind)
+            while true {
+                const next = defaults.Dequeue() else { break }
+                list.Push(next)
+            }
+        }
+        list
+    }
+
+    fn expectWindow(self, item services.HubItem) void {
+        var app = text.Copy(item.AppId)
+        if app == "" {
+            match self.Account(item.Account) {
+                Some(acc): { app = text.Copy(acc.AppId) }
+                None: {}
+            }
+        }
+        if app != "" { HubPeekDefault().Expect(app) }
+    }
+
+    /// HubStore.invoke.
+    fn Invoke(self, item services.HubItem, actionId String) void {
+        if !hubStoreStaysInHub(actionId) { self.expectWindow(item) }
+        if HubStoreFromNotifications(item.Account) {
+            SystemMonitorDefault().Notifications().InvokeAction(hubStoreId(item.Id), actionId)
+            return
+        }
+        self.emitActionRequested(item.Account, item.Id, actionId)
+    }
+
+    /// HubStore.mark_seen.
+    fn MarkSeen(self, &item services.HubItem) void {
+        self.SetUnread(&item, false)
+    }
+
+    /// HubStore.open.
+    fn Open(self, &item services.HubItem) void {
+        self.SetUnread(&item, false)
+        self.expectWindow(item.Copy())
+        if HubStoreFromNotifications(item.Account) {
+            match SystemMonitorDefault().Notifications().Find(hubStoreId(item.Id)) {
+                Some(notif): NotificationItemOpenNotification(notif)
+                None: {}
+            }
+            return
+        }
+        self.emitActionRequested(item.Account, item.Id, "open")
+        if item.AppId == "" return
+        var desktop = text.Copy(item.AppId)
+        if !text.EndsWith(item.AppId, ".desktop") { desktop = item.AppId + ".desktop" }
+        const info = gio.NewDesktopAppInfo(desktop) else { return }
+        var context = gio.NewAppLaunchContext()
+        match sit.DisplayGetDefault() {
+            Some(display): { context = display.GetAppLaunchContext() }
+            None: {}
+        }
+        var uris = col.NewVec<String>()
+        if item.Target != "" { uris.Push(text.Copy(item.Target)) }
+        match info.LaunchUris(uris, context) {
+            Ok: {}
+            Err(problem): sit.Warning("", "hub: cannot open " + desktop + ": " + problem.Message)
+        }
+    }
+
+    fn appAccount(self, app String, fallbackName String) String {
+        const id = HubStoreAppPrefix() + app
+        if self.Account(id).IsSome() return id
+        const info = gio.NewDesktopAppInfo(app + ".desktop")
+        var name = text.Copy(app)
+        if fallbackName != "" { name = text.Copy(fallbackName) }
+        var iconName = "chat-message-new-symbolic"
+        match info {
+            Some(found): {
+                name = found.GetDisplayName()
+                match found.GetIcon() {
+                    Some(icon): {
+                        match icon {
+                            Themed(themed): {
+                                const names = themed.Names()
+                                if names.Len() > 0 {
+                                    var first = ""
+                                    names.Visit(0, fn(value String) void capture(&first) { first = text.Copy(value) })
+                                    match sit.DisplayGetDefault() {
+                                        Some(display): {
+                                            if sit.IconThemeGetForDisplay(display).HasIcon(first) { iconName = first }
+                                        }
+                                        None: {}
+                                    }
+                                }
+                            }
+                            _: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const account = services.HubAccount { Id = text.Copy(id) Name = name Detail = "" IconName = iconName Kind = .Messaging AppId = text.Copy(app) }
+        hubStore.Edit(fn(&s hubStoreState) void capture($account) { s.accounts.Push($account) })
+        id
+    }
+
+    fn syncNotifications(self) void {
+        var keep = col.NewMap<bool>()
+        var used = col.NewMap<bool>()
+        var ownedApps = col.NewMap<bool>()
+        hubStore.Edit(fn(&s hubStoreState) void capture(&ownedApps) {
+            s.accounts.Each(fn(index i32, a services.HubAccount) void capture(&ownedApps) {
+                discard index
+                if a.AppId != "" { ownedApps.Set(hubStoreStripDesktop(a.AppId), true) }
+            })
+        })
+        const history = SystemMonitorDefault().Notifications().History()
+        const show = HubConfigDefault().ShowNotifications()
+        var index = 0
+        while index < history.Len() {
+            if !show break
+            var picked Option<Notification> = .None
+            history.Visit(index, fn(n Notification) void capture(&picked) { picked = .Some(n.Clone()) })
+            index += 1
+            const n = picked else { continue }
+            const id = format.U64(u64.From(n.Id))
+            var app = text.Copy(n.AppKey)
+            if n.DesktopEntry != "" { app = text.Copy(n.DesktopEntry) }
+            app = hubStoreStripDesktop(app)
+            if ownedApps.Has(app) continue
+            keep.Set(text.Copy(id), true)
+            var account = HubStoreNotifications()
+            if hubStoreConversationApp(app) { account = self.appAccount(app, n.AppName) }
+            if account != HubStoreNotifications() { used.Set(text.Copy(account), true) }
+            var item = services.NewHubItem(account, id, .Notification)
+            item.Sender = gio.Gettext("System")
+            if n.AppName != "" { item.Sender = text.Copy(n.AppName) }
+            item.Subject = text.Copy(n.Summary)
+            item.Preview = n.MaskedBody()
+            item.Timestamp = n.Timestamp / 1000000
+            const read = hubStore.Edit(fn(&s hubStoreState) bool capture(id) { s.readNotifications.Has(id) })
+            item.Unread = !read
+            item.Priority = n.TimeSensitive
+            item.AppId = text.Copy(app)
+            item.Icon = text.Copy(n.Icon)
+            item.Body = n.MaskedBody()
+            var acts = texts.NewList()
+            var at = 0
+            while at + 1 < n.Actions.Len() {
+                var key = ""
+                var label = ""
+                n.Actions.Visit(at, fn(value String) void capture(&key) { key = text.Copy(value) })
+                n.Actions.Visit(at + 1, fn(value String) void capture(&label) { label = text.Copy(value) })
+                at += 2
+                if key == "default" || key == "" continue
+                const spec = services.HubAction { Id = key Label = label IconName = "" }
+                acts.Append(spec.Encode())
+            }
+            item.Actions = acts
+            hubStore.Edit(fn(&s hubStoreState) void capture($item) { s.items.Set(item.Key(), $item) })
+        }
+        hubStore.Edit(fn(&s hubStoreState) void capture(keep, used) {
+            var stale = col.NewVec<String>()
+            s.items.Each(fn(key String, item services.HubItem) void capture(keep, &stale) {
+                if HubStoreFromNotifications(item.Account) && !keep.Has(item.Id) { stale.Push(text.Copy(key)) }
+            })
+            stale.Each(fn(index i32, key String) void capture(&s) {
+                discard index
+                discard s.items.Remove(key)
+            })
+            var survivors = col.NewVec<services.HubAccount>()
+            while s.accounts.Len() > 0 {
+                const a = s.accounts.RemoveAt(0)
+                if text.StartsWith(a.Id, HubStoreAppPrefix()) && !used.Has(a.Id) continue
+                survivors.Push(a)
+            }
+            s.accounts = survivors
+            var gone = col.NewVec<String>()
+            s.readNotifications.Each(fn(key String, flag bool) void capture(keep, &gone) {
+                discard flag
+                if !keep.Has(key) { gone.Push(text.Copy(key)) }
+            })
+            gone.Each(fn(index i32, key String) void capture(&s) {
+                discard index
+                discard s.readNotifications.Remove(key)
+            })
+        })
+        self.emitChanged()
+    }
+
+    fn changedAndSave(self) void {
+        self.emitChanged()
+        const pending = hubStore.Edit(fn(&s hubStoreState) bool { s.saveSource != 0 })
+        if pending return
+        const store = HubStore {}
+        const source = sit.AddTimeout(0, 400, fn() bool capture(store) {
+            hubStore.Edit(fn(&s hubStoreState) void { s.saveSource = 0 })
+            store.save()
+            false
+        })
+        hubStore.Edit(fn(&s hubStoreState) void capture(source) { s.saveSource = source })
+    }
+
+    fn save(self) void {
+        const root = hubStore.Edit(fn(&s hubStoreState) sinty.Variant {
+            var accounts = sinty.NewVariantBuilder("aa{sv}")
+            s.accounts.Each(fn(index i32, a services.HubAccount) void capture(&accounts) {
+                discard index
+                if !HubStoreFromNotifications(a.Id) { accounts.Add(a.ToVariant()) }
+            })
+            var items = sinty.NewVariantBuilder("aa{sv}")
+            s.items.Each(fn(key String, item services.HubItem) void capture(&items) {
+                discard key
+                if !HubStoreFromNotifications(item.Account) { items.Add(item.ToVariant()) }
+            })
+            var read = texts.NewList()
+            s.readNotifications.Each(fn(key String, flag bool) void capture(&read) {
+                discard flag
+                read.Append(text.Copy(key))
+            })
+            sinty.VariantTuple3(accounts.End(), items.End(), sinty.VariantStrings(read))
+        })
+        const file = hubStorePath()
+        discard gio.MkdirWithParents(gio.PathDirname(file), 448)
+        const data = bytes.FromText(sinty.VariantToJson(root))
+        match gio.FileSetContents(file, data) {
+            Ok: {}
+            Err(problem): sit.Warning("", "hub: cannot save: " + problem.Message)
+        }
+    }
+
+    fn load(self) void {
+        const raw = gio.FileGetContents(hubStorePath()) else problem {
+            const missing = match problem.Domain {
+                File: problem.Code == 4
+                _: false
+            }
+            if !missing { sit.Warning("", "hub: cannot load: " + problem.Message) }
+            return
+        }
+        const data = raw.Text() else { return }
+        const root = sinty.VariantFromJson(data, "(aa{sv}aa{sv}as)") else {
+            sit.Warning("", "hub: cannot load: invalid data")
+            return
+        }
+        const accounts = root.At(0)
+        var index = 0
+        while index < accounts.Len() {
+            match services.HubAccountOf(accounts.At(index)) {
+                Some(a): {
+                    if !HubStoreFromNotifications(a.Id) { hubStore.Edit(fn(&s hubStoreState) void capture($a) { s.accounts.Push($a) }) }
+                }
+                None: {}
+            }
+            index += 1
+        }
+        const items = root.At(1)
+        index = 0
+        while index < items.Len() {
+            match services.HubItemOf(items.At(index)) {
+                Some(item): {
+                    if self.Account(item.Account).IsSome() { hubStore.Edit(fn(&s hubStoreState) void capture($item) { s.items.Set(item.Key(), $item) }) }
+                }
+                None: {}
+            }
+            index += 1
+        }
+        const read = root.At(2)
+        index = 0
+        while index < read.Len() {
+            const id = read.At(index).Text()
+            hubStore.Edit(fn(&s hubStoreState) void capture($id) { s.readNotifications.Set($id, true) })
+            index += 1
+        }
+    }
+}
+
+fn hubStoreStaysInHub(actionId String) bool {
+    if text.StartsWith(actionId, "attachment:") return true
+    actionId == "mark-read" || actionId == "mark-unread" || actionId == "flag" || actionId == "unflag" ||
+        actionId == "delete" || actionId == "restore"
+}
+
+fn hubStoreStripDesktop(app String) String {
+    if !text.EndsWith(app, ".desktop") return text.Copy(app)
+    const head = text.Slice(app, 0, text.ByteLen(app) - 8) else { return text.Copy(app) }
+    text.Copy(head)
+}
+
+fn hubStoreConversationApp(app String) bool {
+    if app == "" return false
+    const info = gio.NewDesktopAppInfo(app + ".desktop") else { return false }
+    const cats = info.GetCategories() else { return false }
+    const parts = texts.Split(cats, 59)
+    var index = 0
+    while index < parts.Len() {
+        const c = parts.At(index)
+        if c == "InstantMessaging" || c == "Chat" || c == "Email" || c == "Telephony" return true
+        index += 1
     }
     false
 }
 
-// Creates a HubStore seeded with the built-in Notifications account.
-fn hubEmptyStore() HubStore {
-    var accounts = col.NewVec<HubAccount>()
-    accounts.Push(
-        HubAccount {
-        Id = HubNotificationsAccount()
-        Name = i18n.Tr("Notifications")
-        Detail = ""
-        IconName = "preferences-system-notifications-symbolic"
-        AppId = ""
-        Kind = "notifications"
-    }
-    )
-    HubStore {
-        Accounts = $accounts
-        Items = col.NewVec<HubItem>()
-        ReadNotifications = texts.NewList()
-    }
+fn hubStorePath() String {
+    gio.BuildFilename3(gio.XdgUserStateDir(), "singularity", "hub.json")
 }
 
-fn hubNotificationActions(entry NotificationEntry) col.Vec<HubItemAction> {
-    var actions = col.NewVec<HubItemAction>()
-    if entry.Restored return actions
-    var index = 0
-    while index + 1 < entry.Actions.Len() {
-        const key = entry.Actions.At(index)
-        const label = entry.Actions.At(index + 1)
-        index += 2
-        if key == "" || key == "default" continue
-        actions.Push(HubItemAction {
-            Id = text.Copy(key)
-            Label = text.Copy(label)
-            IconName = ""
-        })
-    }
-    actions
-}
-
-// Reads the registered accounts shown by Hub settings.
-fn NewHubStore() HubStore {
-    var store = hubEmptyStore()
-    formHubLoad(&store, formHubRead(), true)
+/// HubStore.get_default.
+fn HubStoreDefault() HubStore {
+    const constructed = hubStore.Edit(fn(&s hubStoreState) bool { replace s.constructed with true })
+    const store = HubStore {}
+    if !constructed { store.construct() }
     store
+}
+
+fn hubBusName() String { "dev.sinty.Hub" }
+fn hubBusPath() String { "/dev/sinty/Hub" }
+fn hubBusInterface() String { "dev.sinty.Hub1" }
+
+fn hubBusXml() String {
+    "<node><interface name=\"dev.sinty.Hub1\">" +
+        "<method name=\"RegisterAccount\"><arg type=\"a{sv}\" name=\"account\" direction=\"in\"/></method>" +
+        "<method name=\"Publish\"><arg type=\"a{sv}\" name=\"item\" direction=\"in\"/></method>" +
+        "<method name=\"Withdraw\"><arg type=\"s\" name=\"account\" direction=\"in\"/><arg type=\"s\" name=\"id\" direction=\"in\"/></method>" +
+        "<signal name=\"ActionRequested\"><arg type=\"s\" name=\"account\"/><arg type=\"s\" name=\"id\"/><arg type=\"s\" name=\"action\"/></signal>" +
+        "</interface></node>"
+}
+
+/// HubBus: dev.sinty.Hub1, through which apps register accounts and publish items.
+struct HubBus {
+    store HubStore
+
+    /// HubBus.own.
+    fn Own(self) void {
+        const bus = sinty.SessionBus() else { return }
+        const hub = HubBus { store = HubStore {} }
+        match bus.Export(hubBusPath(), hubBusXml(), hubBusInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void capture(hub) {
+            hub.answer(call, parameters)
+        }) {
+            Ok(export): {
+                var pending Option<own sinty.Export> = .Some(export)
+                hubStore.Edit(fn(&s hubStoreState) void capture(&pending, bus) {
+                    s.export = replace pending with .None
+                    s.bus = .Some(bus)
+                })
+            }
+            Err(problem): sit.Warning("", "hub: cannot register: " + problem)
+        }
+        discard bus.OwnNameWith(hubBusName(), 3, fn() void { sit.Warning("", "hub: name lost") })
+    }
+
+    fn emitActionRequested(self, account String, id String, actionId String) void {
+        const bus = hubStore.Edit(fn(&s hubStoreState) Option<sinty.Bus> {
+            if s.export.IsNone() return .None
+            s.bus
+        }) else { return }
+        bus.Emit(hubBusPath(), hubBusInterface(), "ActionRequested",
+            sinty.VariantTuple3(sinty.VariantText(account), sinty.VariantText(id), sinty.VariantText(actionId)))
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Method == "RegisterAccount" {
+            match services.HubAccountOf(parameters.At(0)) {
+                Some(a): {
+                    if HubStoreFromNotifications(a.Id) {
+                        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "invalid account")
+                        return
+                    }
+                    self.store.RegisterAccount(a)
+                    call.ReturnEmpty()
+                }
+                None: call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "invalid account")
+            }
+            return
+        }
+        if call.Method == "Publish" {
+            match services.HubItemOf(parameters.At(0)) {
+                Some(i): {
+                    if HubStoreFromNotifications(i.Account) {
+                        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "invalid item")
+                        return
+                    }
+                    if self.store.Account(i.Account).IsNone() {
+                        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "unknown account " + i.Account)
+                        return
+                    }
+                    self.store.Publish(i)
+                    call.ReturnEmpty()
+                }
+                None: call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "invalid item")
+            }
+            return
+        }
+        if call.Method == "Withdraw" {
+            self.store.Withdraw(parameters.At(0).Text(), parameters.At(1).Text())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+}
+
+/// new HubBus(store): action requests go to the app that owns the account, or out as the ActionRequested signal.
+fn NewHubBus(store HubStore) HubBus {
+    const hub = HubBus { store = HubStore {} }
+    discard store.OnActionRequested(fn(request HubActionRequest) void capture(hub) {
+        match hub.store.Account(request.Account) {
+            Some(account): {
+                if account.AppId != "" {
+                    match sinty.SessionBus() {
+                        Some(bus): services.DeliverHubAction(bus, account.AppId, request.Account, request.Id, request.Action)
+                        None: {}
+                    }
+                    return
+                }
+            }
+            None: {}
+        }
+        hub.emitActionRequested(request.Account, request.Id, request.Action)
+    })
+    hub
 }

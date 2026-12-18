@@ -1,0 +1,699 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.collections
+import std.format
+import std.fs
+import std.text
+
+fn crashReporterMergeDelayMs() u32 { 2500 }
+fn crashReporterSchema() String { "dev.sinty.desktop.crash" }
+
+fn crashSymbolizerHasFrame(output Option<String>) Option<String> {
+    const found = output else { return .None }
+    if !text.Contains(found, "#0") return .None
+    .Some(found)
+}
+
+/// Crash.Symbolizer.fill: a backtrace for the report from gdb, eu-stack or the systemd-coredump journal entry.
+fn CrashSymbolizerFill(report CrashReport, config CrashConfig, $done fn(CrashReport) void) void {
+    const reporter = sinty.NewCallback<CrashReport>($done)
+    if report.Backtrace != "" {
+        reporter.Call(report.Clone())
+        return
+    }
+    if report.Source == .Coredumpctl {
+        crashFillFromCoredumpctl(report, reporter)
+        return
+    }
+    if report.CorePath == "" || !gio.FileTest(report.CorePath, gio.FileTestIsRegular()) {
+        reporter.Call(report.Clone())
+        return
+    }
+    const tool = config.BacktraceTool
+    const wantGdb = tool == "auto" || tool == "gdb"
+    const wantEu = tool == "auto" || tool == "eu-stack"
+    if wantGdb && gio.FindProgramInPath("gdb") != "" {
+        var argv = col.NewVec<String>()
+        argv.Push("gdb")
+        argv.Push("-batch")
+        argv.Push("-nx")
+        argv.Push("-iex")
+        argv.Push("set debuginfod enabled off")
+        argv.Push("-ex")
+        argv.Push("set pagination off")
+        argv.Push("-ex")
+        argv.Push("thread apply all bt")
+        argv.Push(text.Copy(report.Executable))
+        argv.Push(text.Copy(report.CorePath))
+        const held = report.Clone()
+        const settings = config.Clone()
+        const next = reporter.Clone()
+        CrashToolsRun(argv, config.BacktraceTimeout, fn(output Option<String>) void capture($held, $settings, wantEu, $next) {
+            var filled = held.Clone()
+            match crashSymbolizerHasFrame(output) {
+                Some(found): {
+                    filled.Backtrace = CrashTrimBacktrace(found, 200)
+                    filled.BacktraceTool = "gdb"
+                }
+                None: {}
+            }
+            crashSymbolizeEu(filled, settings, wantEu, next)
+        })
+        return
+    }
+    crashSymbolizeEu(report, config, wantEu, reporter)
+}
+
+fn crashSymbolizeEu(report CrashReport, config CrashConfig, wantEu bool, done sinty.Callback<CrashReport>) void {
+    if report.Backtrace == "" && wantEu && gio.FindProgramInPath("eu-stack") != "" {
+        var argv = col.NewVec<String>()
+        argv.Push("eu-stack")
+        argv.Push("-m")
+        argv.Push("-s")
+        argv.Push("--core=" + report.CorePath)
+        argv.Push("--executable=" + report.Executable)
+        const held = report.Clone()
+        const settings = config.Clone()
+        const next = done.Clone()
+        CrashToolsRun(argv, config.BacktraceTimeout, fn(output Option<String>) void capture($held, $settings, $next) {
+            var filled = held.Clone()
+            match crashSymbolizerHasFrame(output) {
+                Some(found): {
+                    filled.Backtrace = CrashTrimBacktrace(found, 200)
+                    filled.BacktraceTool = "eu-stack"
+                }
+                None: {}
+            }
+            crashSymbolizeFinish(filled, settings, next)
+        })
+        return
+    }
+    crashSymbolizeFinish(report, config, done)
+}
+
+fn crashSymbolizeFinish(report CrashReport, config CrashConfig, done sinty.Callback<CrashReport>) void {
+    var filled = report.Clone()
+    if filled.Backtrace != "" && config.DeleteCoreAfterBacktrace {
+        discard gio.Remove(filled.CorePath)
+        filled.CorePath = ""
+    }
+    discard filled.MarkSeen()
+    done.Call(filled)
+}
+
+fn crashJournalErrorText(failure system.JournalError) String {
+    match failure {
+        NotAvailable: "The system journal is not available"
+        Failed(message): text.Copy(message)
+    }
+}
+
+fn crashJournalMessages() col.Vec<String> {
+    var messages = col.NewVec<String>()
+    const listed = system.JournalQuery("", "", 2, "", 200) else failure {
+        sit.Debug("", "Crash: journal: " + crashJournalErrorText(failure))
+        return messages
+    }
+    var entries = listed
+    while true {
+        const entry = entries.Dequeue() else { break }
+        if entry.Identifier == "systemd-coredump" { messages.Push(text.Copy(entry.Message)) }
+    }
+    messages
+}
+
+fn crashFillFromCoredumpctl(report CrashReport, done sinty.Callback<CrashReport>) void {
+    if !system.JournalAvailable("") {
+        done.Call(report.Clone())
+        return
+    }
+    const held = report.Clone()
+    const next = done.Clone()
+    const queued = sinty.RunWithResult<col.Vec<String>>(
+        fn() col.Vec<String> { crashJournalMessages() },
+        fn(messages col.Vec<String>) void capture($held, $next) {
+            var filled = held.Clone()
+            const stack = CrashStackFromJournal(messages, filled.Pid)
+            if stack != "" {
+                filled.Backtrace = CrashTrimBacktrace(stack, 200)
+                filled.BacktraceTool = "systemd-coredump"
+            }
+            next.Call(filled)
+        }
+    )
+    if !queued { done.Call(report.Clone()) }
+}
+
+/// Crash.Metadata.resolve: app id, name, version and bug tracker from the desktop entry and metainfo, then the
+/// operating system and kernel.
+fn CrashMetadataResolve(&report CrashReport) void {
+    match CrashMetadataFindApp(report) {
+        Some(app): {
+            var id = ""
+            match app.GetId() {
+                Some(found): { id = found }
+                None: {}
+            }
+            if text.EndsWith(id, ".desktop") {
+                const trimmed = text.Slice(id, 0, text.ByteLen(id) - 8) else { "" }
+                id = text.Copy(trimmed)
+            }
+            if id != "" { report.AppId = id }
+            report.AppName = app.GetDisplayName()
+            var desktopBug = CrashSanitizeUrl(app.GetString("X-Singularity-Bug-Tracker"))
+            if desktopBug == "" { desktopBug = CrashSanitizeUrl(app.GetString("X-Bug-Tracker")) }
+            report.BugUrl = desktopBug
+            match app.GetString("X-AppVersion") {
+                Some(version): {
+                    if gio.StrStrip(version) != "" { report.AppVersion = gio.StrStrip(version) }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if report.AppId != "" {
+        match crashReadMetainfo(report.AppId) {
+            Some(xml): {
+                const version = CrashMetainfoVersion(xml)
+                if version != "" { report.AppVersion = version }
+                const bug = CrashMetainfoBugUrl(xml)
+                if bug != "" { report.BugUrl = bug }
+            }
+            None: {}
+        }
+    }
+    report.OsName = LoadOsIdentity().MenuLabel()
+    match gio.Uname() {
+        Some(names): { report.Kernel = names.Sysname + " " + names.Release + " " + names.Machine }
+        None: { report.Kernel = "  " }
+    }
+}
+
+/// Crash.Metadata.find_app: the desktop entry of the report's app id, desktop file or executable.
+fn CrashMetadataFindApp(report CrashReport) Option<gio.AppInfo> {
+    if report.AppId != "" {
+        match gio.NewDesktopAppInfo(report.AppId + ".desktop") {
+            Some(app): { return .Some(app) }
+            None: {}
+        }
+    }
+    if report.DesktopFile != "" && gio.FileTest(report.DesktopFile, gio.FileTestIsRegular()) {
+        match gio.NewDesktopAppInfoFromFilename(report.DesktopFile) {
+            Some(app): { return .Some(app) }
+            None: {}
+        }
+    }
+    if report.Executable == "" return .None
+    const exe = report.Executable
+    const baseName = gio.PathBasename(exe)
+    const all = gio.AppInfoGetAll()
+    var index = 0
+    while index < all.Len() {
+        const app = col.At(all, index)
+        index += 1
+        if app.GetNodisplay() continue
+        const program = app.GetExecutable() else { continue }
+        const resolved = if gio.PathIsAbsolute(program) { text.Copy(program) } else { gio.FindProgramInPath(program) }
+        if resolved == exe || program == exe return .Some(app)
+        if gio.PathBasename(program) == baseName && text.ByteLen(baseName) > 2 return .Some(app)
+    }
+    .None
+}
+
+fn crashReadMetainfo(appId String) Option<String> {
+    var dirs = col.NewVec<String>()
+    dirs.Push(gio.XdgUserDataDir())
+    const systemDirs = gio.XdgSystemDataDirs()
+    var at = 0
+    while at < systemDirs.Len() {
+        dirs.Push(col.TextAt(systemDirs, at))
+        at += 1
+    }
+    var names = col.NewVec<String>()
+    names.Push("metainfo/" + appId + ".metainfo.xml")
+    names.Push("metainfo/" + appId + ".appdata.xml")
+    names.Push("appdata/" + appId + ".appdata.xml")
+    names.Push("appdata/" + appId + ".metainfo.xml")
+    var dirIndex = 0
+    while dirIndex < dirs.Len() {
+        const dir = col.TextAt(dirs, dirIndex)
+        dirIndex += 1
+        var nameIndex = 0
+        while nameIndex < names.Len() {
+            const path = gio.BuildFilename(dir, col.TextAt(names, nameIndex))
+            nameIndex += 1
+            match fs.ReadTextSync(path, 1073741824) {
+                Ok(data): { return .Some(data) }
+                Err(_): {}
+            }
+        }
+    }
+    .None
+}
+
+/// Crash.Metadata.fill_package_version: the version of the dpkg or pacman package that owns the executable.
+fn CrashMetadataFillPackageVersion(report CrashReport, $done fn(CrashReport) void) void {
+    if report.AppVersion != "" || report.Executable == "" {
+        done(report.Clone())
+        return
+    }
+    const exe = text.Copy(report.Executable)
+    const held = report.Clone()
+    const queued = sinty.RunWithResult<Option<String>>(
+        fn() Option<String> capture($exe) {
+            match CrashDpkgVersion("/var/lib/dpkg", exe) {
+                Some(version): { return .Some(version) }
+                None: {}
+            }
+            CrashPacmanVersion("/var/lib/pacman/local", exe)
+        },
+        fn(version Option<String>) void capture($held, $done) {
+            var filled = held.Clone()
+            match version {
+                Some(found): { filled.AppVersion = text.Copy(found) }
+                None: {}
+            }
+            done(filled)
+        }
+    )
+    discard queued
+}
+
+struct crashReporterState {
+    created bool
+    config CrashConfig
+    activeKinds col.Vec<CrashSourceKind>
+    settings Option<gio.Settings>
+    sources col.Vec<CrashSource>
+    limiter CrashRateLimiter
+    pendingLauncher col.Map<CrashReport>
+    pendingTimers col.Map<u32>
+    handled col.Map<bool>
+    notified col.Map<CrashReport>
+    running bool
+    startedOnce bool
+    reported sinty.HandlersOf<CrashReport>
+}
+
+@threadlocal
+var crashReporter crashReporterState = crashReporterState {
+    created = false
+    config = NewCrashConfig()
+    activeKinds = col.NewVec<CrashSourceKind>()
+    settings = .None
+    sources = col.NewVec<CrashSource>()
+    limiter = NewDefaultCrashRateLimiter()
+    pendingLauncher = col.NewMap<CrashReport>()
+    pendingTimers = col.NewMap<u32>()
+    handled = col.NewMap<bool>()
+    notified = col.NewMap<CrashReport>()
+    running = false
+    startedOnce = false
+    reported = sinty.NewHandlersOf<CrashReport>()
+}
+
+/// Crash.Reporter.get_default.
+fn CrashReporterDefault() CrashReporter {
+    const fresh = crashReporter.Edit(fn(&state crashReporterState) bool {
+        if state.created return false
+        state.created = true
+        state.config = LoadCrashConfig()
+        true
+    })
+    if fresh {
+        const schema = gio.SettingsSchemaLookup(crashReporterSchema()) else { return CrashReporter {} }
+        discard schema
+        const settings = gio.NewSettings(crashReporterSchema())
+        discard settings.OnChanged("enabled", fn(key String) void {
+            discard key
+            CrashReporter {}.sync()
+        })
+        crashReporter.Edit(fn(&state crashReporterState) void capture(settings) { state.settings = .Some(settings) })
+    }
+    CrashReporter {}
+}
+
+/// Crash.Reporter: one per shell, reached through CrashReporterDefault.
+struct CrashReporter {
+    fn Config(self) CrashConfig {
+        crashReporter.Edit(fn(&state crashReporterState) CrashConfig { state.config.Clone() })
+    }
+
+    fn ActiveKinds(self) col.Vec<CrashSourceKind> {
+        crashReporter.Edit(fn(&state crashReporterState) col.Vec<CrashSourceKind> {
+            var copy = col.NewVec<CrashSourceKind>()
+            state.activeKinds.Each(fn(index i32, kind CrashSourceKind) void capture(&copy) {
+                discard index
+                copy.Push(kind)
+            })
+            copy
+        })
+    }
+
+    fn OnReported(self, $handler fn(CrashReport) void) i32 {
+        var pending Option<fn(CrashReport) void> = .Some(handler)
+        crashReporter.Edit(fn(&state crashReporterState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.reported.Add($callback)
+        })
+    }
+
+    fn DisconnectReported(self, handlerId i32) void {
+        crashReporter.Edit(fn(&state crashReporterState) void capture(handlerId) { state.reported.Remove(handlerId) })
+    }
+
+    fn emitReported(self, report CrashReport) void {
+        const handlers = crashReporter.Edit(fn(&state crashReporterState) sinty.HandlerBatchOf<CrashReport> {
+            state.reported.Take()
+        })
+        handlers.Call(report)
+        var restored Option<sinty.HandlerBatchOf<CrashReport>> = .Some(handlers)
+        crashReporter.Edit(fn(&state crashReporterState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.reported.Restore($found)
+        })
+    }
+
+    fn WatchesLaunches(self) bool {
+        crashReporter.Edit(fn(&state crashReporterState) bool {
+            if !state.running return false
+            var launcher = false
+            state.activeKinds.Each(fn(index i32, kind CrashSourceKind) void capture(&launcher) {
+                discard index
+                if kind == .Launcher { launcher = true }
+            })
+            launcher
+        })
+    }
+
+    fn Enabled(self) bool {
+        crashReporter.Edit(fn(&state crashReporterState) bool {
+            match state.settings {
+                Some(settings): settings.GetBoolean("enabled")
+                None: true
+            }
+        })
+    }
+
+    fn Start(self) void {
+        const notifications = SystemMonitorDefault().Notifications()
+        discard notifications.OnActionInvoked(fn(id u32, actionKey String) void {
+            const key = format.U32(id)
+            var found Option<CrashReport> = .None
+            crashReporter.Edit(fn(&state crashReporterState) void capture(key, &found) {
+                discard state.notified.Visit(key, fn(report CrashReport) void capture(&found) { found = .Some(report.Clone()) })
+            })
+            const report = found else { return }
+            const reporter = CrashReporter {}
+            const reopen = actionKey == "reopen"
+            const details = actionKey == "details" || actionKey == "default"
+            if !reopen && !details return
+            if reopen { reporter.Reopen(report) }
+            if details { reporter.ShowDetails(report) }
+            crashReporter.Edit(fn(&state crashReporterState) void capture(key) { discard state.notified.Remove(key) })
+            SystemMonitorDefault().Notifications().CloseNotification(id)
+        })
+        discard notifications.OnNotificationClosed(fn(id u32, reason u32) void {
+            discard reason
+            discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 600, fn() bool capture(id) {
+                const key = format.U32(id)
+                crashReporter.Edit(fn(&state crashReporterState) void capture(key) { discard state.notified.Remove(key) })
+                false
+            })
+        })
+        self.sync()
+    }
+
+    fn sync(self) void {
+        const enabled = self.Enabled()
+        const running = crashReporter.Edit(fn(&state crashReporterState) bool { state.running })
+        if enabled && !running {
+            const config = self.Config()
+            const kinds = CrashReporterDetect(config)
+            const startedOnce = crashReporter.Edit(fn(&state crashReporterState) bool {
+                state.running = true
+                state.startedOnce
+            })
+            var names = col.NewVec<String>()
+            var made = col.NewVec<CrashSource>()
+            kinds.Each(fn(index i32, kind CrashSourceKind) void capture(&made, &names, config, startedOnce) {
+                discard index
+                names.Push(CrashSourceKindId(kind))
+                const source = match kind {
+                    Handler: {
+                        const notBefore = if startedOnce { gio.GetRealTime() / 1000000 } else { 0 }
+                        NewSpoolSource(config, notBefore)
+                    }
+                    Coredumpctl: NewCoredumpctlSource()
+                    Launcher: NewLauncherSource()
+                }
+                discard source.ConnectCrashed(fn(report CrashReport) void { CrashReporter {}.onCrashed(report) })
+                made.Push(source)
+            })
+            crashReporter.Edit(fn(&state crashReporterState) void capture(&kinds, &made) {
+                state.activeKinds = replace kinds with col.NewVec<CrashSourceKind>()
+                state.sources = replace made with col.NewVec<CrashSource>()
+                state.startedOnce = true
+            })
+            const started = crashReporter.Edit(fn(&state crashReporterState) col.Vec<CrashSource> {
+                var copy = col.NewVec<CrashSource>()
+                state.sources.Each(fn(index i32, source CrashSource) void capture(&copy) {
+                    discard index
+                    copy.Push(CrashSource { id = source.id })
+                })
+                copy
+            })
+            started.Each(fn(index i32, source CrashSource) void {
+                discard index
+                source.Start()
+            })
+            sit.Message("", "Crash reporter: sources " + gio.StrJoinv(",", names))
+            return
+        }
+        if !enabled && running {
+            const stopping = crashReporter.Edit(fn(&state crashReporterState) col.Vec<CrashSource> {
+                state.running = false
+                state.activeKinds = col.NewVec<CrashSourceKind>()
+                replace state.sources with col.NewVec<CrashSource>()
+            })
+            stopping.Each(fn(index i32, source CrashSource) void {
+                discard index
+                source.Stop()
+            })
+            sit.Message("", "Crash reporter: off")
+        }
+    }
+
+    fn onCrashed(self, report CrashReport) void {
+        if !self.Enabled() return
+        const key = report.Key()
+        const seen = crashReporter.Edit(fn(&state crashReporterState) bool capture(key) { state.handled.Has(key) })
+        if seen return
+        const pidKey = format.I32(report.Pid)
+        if report.Source == .Launcher {
+            const held = report.Clone()
+            crashReporter.Edit(fn(&state crashReporterState) void capture(pidKey, $held) {
+                state.pendingLauncher.Set(text.Copy(pidKey), $held)
+            })
+            const timerKey = text.Copy(pidKey)
+            const timer = sit.AddTimeout(sit.PriorityDefault(), crashReporterMergeDelayMs(), fn() bool capture($timerKey) {
+                var waiting Option<CrashReport> = .None
+                crashReporter.Edit(fn(&state crashReporterState) void capture(timerKey, &waiting) {
+                    discard state.pendingTimers.Remove(timerKey)
+                    waiting = state.pendingLauncher.Remove(timerKey)
+                })
+                const launcher = waiting else { return false }
+                CrashReporter {}.process(launcher)
+                false
+            })
+            crashReporter.Edit(fn(&state crashReporterState) void capture(pidKey, timer) {
+                state.pendingTimers.Set(text.Copy(pidKey), timer)
+            })
+            return
+        }
+        var merged = report.Clone()
+        var launcherAppId Option<String> = .None
+        var timer u32 = 0
+        crashReporter.Edit(fn(&state crashReporterState) void capture(pidKey, &launcherAppId, &timer) {
+            const launcher = state.pendingLauncher.Remove(pidKey) else { return }
+            launcherAppId = .Some(text.Copy(launcher.AppId))
+            match state.pendingTimers.Remove(pidKey) {
+                Some(found): { timer = found }
+                None: {}
+            }
+        })
+        match launcherAppId {
+            Some(appId): {
+                if merged.AppId == "" { merged.AppId = appId }
+                if timer != 0 { discard sit.RemoveSource(timer) }
+            }
+            None: {}
+        }
+        self.process(merged)
+    }
+
+    fn process(self, report CrashReport) void {
+        const key = report.Key()
+        const seen = crashReporter.Edit(fn(&state crashReporterState) bool capture(key) {
+            if state.handled.Has(key) return true
+            state.handled.Set(text.Copy(key), true)
+            false
+        })
+        if seen return
+        var resolved = report.Clone()
+        CrashMetadataResolve(&resolved)
+        const known = resolved.AppName != ""
+        sit.Message("", "Crash reporter: " + resolved.DisplayName() + " pid " + format.I32(resolved.Pid) + " signal " +
+            format.I32(resolved.SignalNumber) + " from " + CrashSourceKindId(resolved.Source))
+        const crashedId = if resolved.AppId != "" { text.Copy(resolved.AppId) } else { text.Copy(resolved.Executable) }
+        ShellSealedLogCrashed(crashedId, resolved.SignalNumber)
+        if !known && !self.Config().NotifyUnknown {
+            discard resolved.MarkSeen()
+            return
+        }
+        CrashMetadataFillPackageVersion(resolved, fn(filled CrashReport) void { CrashReporter {}.notifyCrash(filled) })
+    }
+
+    fn notifyCrash(self, report CrashReport) void {
+        var filled = report.Clone()
+        const limited = if filled.AppId != "" { text.Copy(filled.AppId) } else { text.Copy(filled.Executable) }
+        const now = gio.GetRealTime() / 1000000
+        const verdict = crashReporter.Edit(fn(&state crashReporterState) CrashVerdict capture(limited, now) {
+            state.limiter.Check(limited, now)
+        })
+        discard filled.MarkSeen()
+        self.emitReported(filled)
+        if verdict == .Suppress {
+            sit.Message("", "Crash reporter: notification for " + filled.DisplayName() + " rate limited")
+            return
+        }
+        const name = filled.DisplayName()
+        var summary = ""
+        var body = ""
+        var actions = col.NewVec<String>()
+        if verdict == .Repeated {
+            summary = gio.StrdupPrintf(gio.Gettext("%s keeps quitting unexpectedly"), [gio.PrintfS(name)])
+            body = gio.Gettext("It quit several times in the last few minutes.")
+            actions.Push("default")
+            actions.Push(gio.Gettext("Details"))
+            actions.Push("details")
+            actions.Push(gio.Gettext("Details"))
+        } else {
+            summary = gio.StrdupPrintf(gio.Gettext("%s quit unexpectedly"), [gio.PrintfS(name)])
+            body = gio.Gettext("Nothing was sent anywhere.")
+            actions.Push("default")
+            actions.Push(gio.Gettext("Details"))
+            actions.Push("reopen")
+            actions.Push(gio.Gettext("Reopen"))
+            actions.Push("details")
+            actions.Push(gio.Gettext("Details"))
+        }
+        var hints = col.NewMap<sinty.Variant>()
+        hints.Set("urgency", sinty.VariantByte(1))
+        hints.Set("category", sinty.VariantText("x-singularity.crash"))
+        var icon = "dialog-warning"
+        match CrashMetadataFindApp(filled) {
+            Some(app): {
+                match app.GetIcon() {
+                    Some(found): {
+                        var appIcon = found
+                        match gio.IconToString(&appIcon) {
+                            Some(named): { icon = named }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const id = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Crash Reports"), 0, icon, summary, body,
+            actions, NotificationHints(hints), -1)
+        const key = format.U32(id)
+        const held = filled.Clone()
+        crashReporter.Edit(fn(&state crashReporterState) void capture(key, $held) {
+            state.notified.Set(text.Copy(key), $held)
+        })
+    }
+
+    fn Reopen(self, report CrashReport) void {
+        const app = CrashMetadataFindApp(report) else { return }
+        AppSystemLaunchApp(app, col.NewVec<String>(), false)
+    }
+
+    fn ShowDetails(self, report CrashReport) void {
+        match sit.ApplicationGetDefault() {
+            Some(app): {
+                var windows = app.GetWindows()
+                while true {
+                    const window = windows.PopFront() else { break }
+                    match SidebarForWindow(window) {
+                        Some(sidebar): sidebar.Dismiss()
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+        const window = NewCrashDetailsWindow(report, self.Config())
+        window.OpenDialog()
+    }
+
+    fn DescribeSources(self) String {
+        const running = crashReporter.Edit(fn(&state crashReporterState) bool { state.running })
+        const kinds = if running { self.ActiveKinds() } else { CrashReporterDetect(self.Config()) }
+        var handler = false
+        var coredump = false
+        var launcher = false
+        var first = -1
+        kinds.Each(fn(index i32, kind CrashSourceKind) void capture(&handler, &coredump, &launcher, &first) {
+            if kind == .Launcher {
+                launcher = true
+                return
+            }
+            if first >= 0 return
+            first = index
+            if kind == .Handler { handler = true }
+            if kind == .Coredumpctl { coredump = true }
+        })
+        if handler return gio.Gettext("Collected by the Singularity crash handler, with backtraces.")
+        if coredump return gio.Gettext("Collected by systemd-coredump, with backtraces.")
+        if launcher return gio.Gettext("Only apps opened from the desktop, without backtraces.")
+        gio.Gettext("No crash data is collected on this system.")
+    }
+
+    fn ClearUserReports(self) i32 {
+        const dir = self.Config().UserSpoolDir(crashCurrentUid())
+        const opened = fs.OpenDir(dir) else { return 0 }
+        var handle = opened
+        var names = col.NewVec<String>()
+        while true {
+            const next = handle.Next() else { break }
+            const name = next else { break }
+            if text.EndsWith(name, ".crash") || text.EndsWith(name, ".core") { names.Push(name) }
+        }
+        handle.Close()
+        var removed = 0
+        var index = 0
+        while index < names.Len() {
+            if gio.Remove(gio.BuildFilename(dir, col.TextAt(names, index))) == 0 { removed += 1 }
+            index += 1
+        }
+        removed
+    }
+}
+
+/// Crash.Reporter.detect: the sources this system can feed, from the core pattern and the spool directory.
+fn CrashReporterDetect(config CrashConfig) col.Vec<CrashSourceKind> {
+    const pattern = ReadCorePattern()
+    const handler = CrashPatternUsesHandler(pattern) || gio.FileTest(config.UserSpoolDir(crashCurrentUid()), gio.FileTestIsDir())
+    const coredump = CrashPatternUsesCoredump(pattern) && CoredumpctlSourceAvailable()
+    CrashSelectSources(config.Sources, handler, coredump)
+}

@@ -1,538 +1,707 @@
 package shell
 
-import linux
+import reals
 import sinty
 import sinty.collections as col
 import sinty.services as services
-import sinty.system as system
+import sit
 import sit.gio as gio
-import sit.glib
-import sit.gobject
+import std.bytes
 import std.format
 import std.fs
-import std.parse
-import std.path
 import std.text
-import texts
 
-fn desktopLifecycleCode() u64 { 110 }
-fn desktopLifecycleInhibitorsCode() u64 { 111 }
+fn appLifecycleSampleSeconds() u32 { 30 }
+fn appLifecycleReclaimAfterUs() i64 { 60 * 1000000 }
+fn appLifecycleFreezeAfterUs() i64 { 10 * 60 * 1000000 }
+fn appLifecycleQuietSamples() i32 { 3 }
+fn appLifecycleActiveCoreShare() f64 { 0.02 }
+fn appLifecycleActiveIoBytesPerSecond() f64 { 65536.0 }
+fn appLifecycleIoprioWhoProcess() i32 { 1 }
+fn appLifecycleIoprioIdleClass() i32 { 3 << 13 }
+fn appLifecycleSharedSessionDir() String { "/run/singularity/labwc-session" }
 
-fn appCounterChange(current u64, previous u64) f64 {
-    if current < previous return 0.0
-    const delta = f64.From(current - previous) else { return 0.0 }
-    delta
+/// AppState.
+enum AppState {
+    Foreground
+    BackgroundActive
+    BackgroundIdle
+    Suspended
 }
 
-fn appSampleBusy(elapsed i64, cpuDelta f64, ioDelta f64) bool {
-    const duration = f64.From(elapsed) else { return false }
-    cpuDelta / duration >= 0.02 || ioDelta * 1000000.0 / duration >= 65536.0
+fn appStateCode(state AppState) i32 {
+    match state {
+        Foreground: 0
+        BackgroundActive: 1
+        BackgroundIdle: 2
+        Suspended: 3
+    }
 }
 
-struct backgroundApplication implements col.Cloner<backgroundApplication> {
-    app String
+struct appLifecycleEntry {
+    appId String
     hiddenSince i64
-    sampled i64
-    lastCpu u64
-    lastIo u64
+    reclaimed bool
+    cls AppState
+    cpuUsec u64
+    ioBytes u64
+    sampledAt i64
     quiet i32
     measured bool
-    tier String
-    reclaimed bool
-    suspended bool
-
-    fn Clone(self) backgroundApplication {
-        backgroundApplication {
-            app = text.Copy(self.app) hiddenSince = self.hiddenSince
-            sampled = self.sampled lastCpu = self.lastCpu lastIo = self.lastIo
-            quiet = self.quiet measured = self.measured
-            tier = text.Copy(self.tier)
-            reclaimed = self.reclaimed suspended = self.suspended
-        }
-    }
+    frozenByUs bool
 }
 
-fn appScopeIo(directory String) u64 {
-    const data = fs.ReadTextSync(directory + "/io.stat",
-        65536) else { return 0 }
-    const fields = texts.Split(texts.Replace(data, "\n", " "), 32)
-    var sum u64 = 0
-    var index = 0
-    while index < fields.Len() {
-        const field = fields.At(index)
-        index += 1
-        if text.StartsWith(field, "rbytes=") || text.StartsWith(field,
-            "wbytes=") {
-            sum += unsignedOf(shortcutSuffix(field, 7))
-        }
-    }
-    sum
-}
-
-fn appScopeUsesMedia(pause AppPause, scope String) bool {
-    const members = pause.procs.ScopeMembers(scope)
-    const audio = NewShellMediaStreamControl(services.AudioManagerDefault())
-    var index = 0
-    while index < members.Len() {
-        const member = members.At(index)
-        index += 1
-        const pid = signedOf(member)
-        if pid <= 0 continue
-        if audio.FindStreams(pid, texts.NewList()).Found return true
-        const directory = pause.procs.ProcRoot + "/" + member + "/fd"
-        const files = system.DirectoryNames(directory)
-        var at = 0
-        while at < files.Len() {
-            const target = linux.ReadLink(directory + "/" + files.At(at))
-            else { at += 1 continue }
-            at += 1
-            if text.StartsWith(target, "/dev/video") ||
-                text.StartsWith(target, "/dev/snd/") { return true }
-        }
-    }
-    false
-}
-
-fn appScopeSockets(pause AppPause, members texts.List) texts.List {
-    var sockets = texts.NewList()
-    var index = 0
-    while index < members.Len() {
-        const member = members.At(index)
-        index += 1
-        const directory = pause.procs.ProcRoot + "/" + member + "/fd"
-        const files = system.DirectoryNames(directory)
-        var at = 0
-        while at < files.Len() {
-            const target = linux.ReadLink(directory + "/" + files.At(at))
-            else { at += 1 continue }
-            at += 1
-            if !text.StartsWith(target, "socket:[") || !text.EndsWith(target,
-                "]") {
-                continue
-            }
-            sockets.Append(texts.Slice(target, 8, text.ByteLen(target) - 1))
-        }
-    }
-    sockets
-}
-
-fn appScopeLoopback(host String) bool {
-    if host == "00000000000000000000000001000000" return true
-    if !text.EndsWith(host, "7F") return false
-    text.ByteLen(host) == 8 || text.StartsWith(host, "0000000000000000FFFF0000")
-}
-
-fn appScopeHasConnection(pause AppPause, members texts.List) bool {
-    const sockets = appScopeSockets(pause, members)
-    if sockets.Len() == 0 return false
-    for table in ["tcp", "tcp6"] {
-        const data = fs.ReadTextSync(pause.procs.ProcRoot + "/net/" + table,
-            4194304) else { return true }
-        const lines = texts.Lines(data)
-        var index = 0
-        while index < lines.Len() {
-            const fields = texts.Split(texts.Replace(lines.At(index), "\t",
-                    " "),
-                32).Without("")
-            index += 1
-            if fields.Len() < 10 || fields.At(3) != "01" ||
-                !sockets.Contains(fields.At(9)) { continue }
-            const host = texts.Split(fields.At(2), 58).At(0)
-            if appScopeLoopback(host) continue
-            return true
-        }
-    }
-    false
-}
-
-fn setAppScopeTier(directory String, tier String) void {
-    var weight = "100"
-    var capacity = "max"
-    var ioClass u32 = 0
-    if tier == "idle" {
-        weight = "10"
-        capacity = "25"
-        ioClass = 3
-    }
-    if tier == "active" { weight = "50" }
-    discard writeCgroupValue(directory + "/cpu.weight", weight)
-    discard writeCgroupValue(directory + "/cpu.uclamp.max", capacity)
-    discard writeCgroupValue(directory + "/io.weight", "default " + weight)
-    const data = fs.ReadTextSync(directory + "/cgroup.threads", 1048576) else {
-        return
-    }
-    const threads = texts.Lines(data)
-    var index = 0
-    while index < threads.Len() {
-        const thread = signedOf(texts.Trim(threads.At(index)))
-        index += 1
-        if thread > 0 {
-            // An exiting thread may disappear before the update.
-            discard linux.SetIOPriority(thread, ioClass, 0)
-        }
-    }
-}
-
-fn reclaimAppScope(
-    &item backgroundApplication,
-    tier String,
-    working bool,
-    now i64,
-    directory String
-) void {
-    if tier == "idle" && !working && !item.reclaimed &&
-        now - item.hiddenSince >= 60000000 {
-        item.reclaimed = true
-        const value = appScopeValue(directory + "/memory.current", "") / 4
-        if value >= 16777216 {
-            const reclaim = directory + "/memory.reclaim"
-            discard writeCgroupValue(reclaim, format.U64(value))
-        }
-    }
-}
-
-// Coordinates idle application suspension and inhibitors.
-struct AppLifecycle {
-    entries col.Map<backgroundApplication>
+struct appLifecycleState {
+    cgroupRoot String
+    procRoot String
     flag String
     list String
-    state gio.Cancellable
-    timer u32
+    settings Option<gio.Settings>
+    monitor Option<gio.FileMonitor>
+    sampleSource u32
+    entries col.Map<appLifecycleEntry>
     active bool
-    saving bool
-    gaming bool
-    inhibitorRequest bool
+    changed sinty.Handlers
+}
 
-    // Identifies active work that prevents suspension.
-    fn ContinuousWork(self, pause AppPause) String {
-        const scopes = pause.ScopeNames()
-        var index = 0
-        while index < scopes.Len() {
-            const name = scopes.At(index)
-            index += 1
-            const app = pause.ScopeId(name)
-            if app == "" || pause.IsPaused(app) continue
-            if appScopeUsesMedia(pause, pause.slice + "/" + name) {
-                return app + " is playing media"
-            }
-            match col.Get(self.entries, name) {
-                Some(item): {
-                    if item.tier == "active" {
-                        return app + " is working in the background"
-                    }
-                }
-                None: {}
-            }
-        }
-        const load = fs.ReadTextSync(pause.procs.ProcRoot + "/loadavg", 4096)
-        else { return "" }
-        const average = parse.F64(texts.Split(load, 32).At(0)) else {
-            return ""
-        }
-        if average >= 1.5 return "the processor is busy"
-        ""
-    }
+struct appLifecycleHub {
+    next u64
+    defaultId u64
+    instances col.Map<appLifecycleState>
+}
 
-    fn release(
-        self,
-        pause AppPause,
-        name String,
-        item backgroundApplication
-    ) void {
-        const directory = pause.procs.CgroupRoot + pause.slice + "/" + name
-        if item.suspended { discard pause.Change(item.app, false) }
-        setAppScopeTier(directory, "")
-    }
+@threadlocal
+var appLifecycles appLifecycleHub = appLifecycleHub { next = 0 defaultId = 0 instances = col.NewMap<appLifecycleState>() }
 
-    // Clears prior activity samples.
-    fn Reset(&self, pause AppPause) void {
-        if self.active { discard glib.Unlink(self.flag) }
-        self.active = false
-        while self.entries.Len() != 0 {
-            const name = self.entries.KeyAt(self.entries.Len() - 1)
-            match self.entries.Remove(name) {
-                Some(item): self.release(pause, name, item)
-                None: { break }
-            }
-        }
-    }
+fn appLifecycleWith<R>(id u64, fallback R, change fn(&appLifecycleState) R) R {
+    const key = format.U64(id)
+    appLifecycles.Edit(fn(&hub appLifecycleHub) R capture(key, fallback, change) {
+        var result = fallback
+        discard hub.instances.Edit(key, fn(&state appLifecycleState) void capture(change, &result) { result = change(&state) })
+        result
+    })
+}
 
-    // Ends application activity tracking.
-    fn Stop(&self, pause AppPause) void {
-        if self.timer != 0 { discard glib.SourceRemove(self.timer) }
-        sinty.ForgetWatch(self.state.Pointer(), "hidden-applications")
-        self.Reset(pause)
-    }
+/// AppLifecycle.get_default.
+fn AppLifecycleDefault() AppLifecycle {
+    const existing = appLifecycles.Edit(fn(&hub appLifecycleHub) u64 { hub.defaultId })
+    if existing != 0 return AppLifecycle { id = existing }
+    const made = NewAppLifecycle("/sys/fs/cgroup", "/proc")
+    appLifecycles.Edit(fn(&hub appLifecycleHub) void capture(made) { hub.defaultId = made.id })
+    made
+}
 
-    // Reconciles window activity with the suspension policy.
-    fn Update(
-        &self,
-        pause AppPause,
-        settings gio.Settings,
-        onBattery bool,
-        emitter sinty.Emitter
-    ) void {
-        if !pause.Available() return
-        const form = sinty.FormFactorCurrent()
-        const power = services.PowerProfilesManagerDefault().ActiveProfile()
-        self.saving = onBattery || power == "power-saver" ||
-            sinty.FormFactorKindEquals(form, .Tv) ||
-            sinty.FormFactorKindEquals(form, .Home)
-        const automatic = gio.SettingsHasKey(settings, "background-apps") &&
-            settings.GetBoolean("background-apps")
-        self.gaming = services.GameModeManagerDefault().Active()
-        if !self.saving && !automatic && !self.gaming {
-            self.Reset(pause)
-            return
-        }
-        if !self.active {
-            if !glib.FileTest(self.flag, glib.FileTestExists()) &&
-                !writeLabwcConfig(self.flag, "",
-                glib.FileSetContentsFlagsConsistent(),
-                384) { return }
-            self.active = true
-        }
-        self.sampleScopes(pause, emitter)
-    }
+/// new AppLifecycle (cgroup_root, proc_root).
+fn NewAppLifecycle(cgroupRoot String, procRoot String) AppLifecycle {
+    var dir = gio.BuildFilename(gio.XdgUserRuntimeDir(), "singularity")
+    if LabwcBackendDefault().SharedSession() { dir = appLifecycleSharedSessionDir() }
+    const flag = gio.BuildFilename(dir, "background-apps")
+    const list = gio.BuildFilename(dir, "background-apps.list")
+    const id = appLifecycles.Edit(fn(&hub appLifecycleHub) u64 capture(cgroupRoot, procRoot, flag, list) {
+        hub.next += 1
+        hub.instances.Set(format.U64(hub.next), appLifecycleState {
+            cgroupRoot = text.Copy(cgroupRoot) procRoot = text.Copy(procRoot) flag = text.Copy(flag) list = text.Copy(list)
+            settings = .None monitor = .None sampleSource = 0 entries = col.NewMap<appLifecycleEntry>() active = false
+            changed = sinty.NewHandlers()
+        })
+        hub.next
+    })
+    AppLifecycle { id = id }
+}
 
-    fn sampleScopes(&self, pause AppPause, emitter sinty.Emitter) void {
-        const data = match fs.ReadTextSync(self.list, 262144) {
-            Ok(contents): contents
-            Err(problem): {
-                discard problem
-                ""
-            }
-        }
-        const hidden = texts.Lines(data).Without("")
-        const scopes = pause.ScopeNames()
-        var eligible = false
-        var index = 0
-        while index < scopes.Len() {
-            const name = scopes.At(index)
-            index += 1
-            const app = pause.ScopeId(name)
-            if app == "" continue
-            const scope = pause.slice + "/" + name
-            const former = col.Get(self.entries, name)
-            if !hidden.Contains(scope) {
-                match self.entries.Remove(name) {
-                    Some(item): self.release(pause, name, item)
-                    None: {}
-                }
-                continue
-            }
-            if self.Sample(pause, app, name, $former) { eligible = true }
-        }
-        var removed = texts.NewList()
-        self.entries.Each(fn(name String, item backgroundApplication) void
-            capture($scopes, &removed) {
-                discard item
-                if !scopes.Contains(name) { removed.Append(text.Copy(name)) }
-            })
-        index = 0
-        while index < removed.Len() {
-            discard self.entries.Remove(removed.At(index))
-            index += 1
-        }
-        if eligible { self.RequestInhibitors(emitter) }
-    }
+fn appLifecycleLoopback(remote String) bool {
+    const pieces = gio.StrSplit(remote, ":")
+    const addr = col.TextAt(pieces, 0)
+    if text.ByteLen(addr) == 8 return text.EndsWith(addr, "7F")
+    text.Equal(addr, "00000000000000000000000001000000")
+        || (text.StartsWith(addr, "0000000000000000FFFF0000") && text.EndsWith(addr, "7F"))
+}
 
-    // Samples application activity before suspending idle scopes.
-    fn Sample(
-        &self,
-        pause AppPause,
-        app String,
-        name String,
-        $previous Option<backgroundApplication>
-    ) bool {
-        const now = glib.GetMonotonicTime()
-        const scope = pause.slice + "/" + name
-        const directory = pause.procs.CgroupRoot + scope
-        const cpu = appScopeValue(directory + "/cpu.stat", "usage_usec")
-        const io = appScopeIo(directory)
-        var item = match $previous {
-            Some(found): found
-            None: backgroundApplication {
-                app = text.Copy(app) hiddenSince = now sampled = now
-                lastCpu = cpu lastIo = io quiet = 0 measured = false tier = ""
-                reclaimed = false suspended = false
-            }
-        }
-        if item.suspended && !self.saving {
-            discard pause.Change(app, false)
-            item.suspended = false
-            item.hiddenSince = now
-            item.quiet = 0
-        }
-        if pause.IsPaused(app) {
-            self.entries.Set(name, $item)
-            return false
-        }
-        if item.suspended {
-            item.suspended = false
-            item.hiddenSince = now
-            item.quiet = 0
-        }
-        const elapsed = now - item.sampled
-        if elapsed >= 25000000 {
-            const cpuDelta = appCounterChange(cpu, item.lastCpu)
-            const ioDelta = appCounterChange(io, item.lastIo)
-            const busy = appSampleBusy(elapsed, cpuDelta, ioDelta)
-            if busy { item.quiet = 0 }
-            else { item.quiet += 1 }
-            item.measured = true
-            item.sampled = now
-            item.lastCpu = cpu
-            item.lastIo = io
-        }
-        const working = item.measured && item.quiet == 0
-        const media = appScopeUsesMedia(pause, scope)
-        var tier = "idle"
-        if media || (working && !self.gaming) { tier = "active" }
-        if tier != item.tier {
-            setAppScopeTier(directory, tier)
-            item.tier = text.Copy(tier)
-        }
-        reclaimAppScope(&item, tier, working, now, directory)
-        const eligible = self.saving && tier == "idle" && item.quiet >= 3 &&
-            now - item.hiddenSince >= 600000000
-        self.entries.Set(name, $item)
-        eligible
-    }
-
-    // Asks the session for current idle inhibitors.
-    fn RequestInhibitors(&self, emitter sinty.Emitter) void {
-        if self.inhibitorRequest return
-        const bus = match sinty.SystemBus() {
-            Some(found): found
-            None: { return }
-        }
-        self.inhibitorRequest = true
-        bus.CallWith(loginBus(), loginManagerPath(), loginManagerInterface(),
-            "ListInhibitors", sinty.VariantTuple0(), 0, 2000,
-            fn(reply Option<sinty.Variant>,
-                problem String) void capture(emitter) {
-                var value = ""
-                match reply {
-                    Some(rows): {
-                        if problem == "" && rows.Is("(a(ssssuu))") {
-                            value = rows.Print()
-                        }
-                    }
-                    None: {}
-                }
-                desktopTextEvent(emitter, desktopLifecycleInhibitorsCode(),
-                    value)
-            })
-    }
-
-    // Applies the suspension decision to application scopes.
-    fn Freeze(&self, pause AppPause, data String, emitter sinty.Emitter) void {
-        self.inhibitorRequest = false
-        if !self.active || !self.saving || data == "" return
-        const result = match sinty.ParseVariant("(a(ssssuu))", data) {
-            Some(found): found
-            None: { return }
-        }
-        const rows = result.At(0)
-        var occupied = texts.NewList()
-        var index = 0
-        while index < rows.Len() {
-            occupied.Append(format.U32(rows.At(index).At(5).Uint32()))
-            index += 1
-        }
-        const file = fs.ReadTextSync(self.list, 262144) else { return }
-        const hidden = texts.Lines(file)
-        var eligible = texts.NewList()
-        const now = glib.GetMonotonicTime()
-        const slice = text.Copy(pause.slice)
-        self.entries.Each(fn(name String, item backgroundApplication) void
-            capture($slice, now, $hidden, &eligible) {
-                if item.suspended || item.tier != "idle" || item.quiet < 3 ||
-                    now - item.hiddenSince < 600000000 { return }
-                if hidden.Contains(slice + "/" + name) {
-                    eligible.Append(text.Copy(name))
-                }
-            })
-        index = 0
-        while index < eligible.Len() {
-            const name = eligible.At(index)
-            index += 1
-            const entry = match col.Get(self.entries, name) {
-                Some(found): found
-                None: { continue }
-            }
-            var item = entry
-            const scope = pause.slice + "/" + name
-            const members = pause.procs.ScopeMembers(scope)
-            var held = false
-            var at = 0
-            while at < members.Len() {
-                if occupied.Contains(members.At(at)) {
-                    held = true
-                    break
-                }
-                at += 1
-            }
-            if held || appScopeUsesMedia(pause, scope) ||
-                appScopeHasConnection(pause, members) { continue }
-            if pause.Change(item.app, true) {
-                item.suspended = true
-                self.entries.Set(name, $item)
-                emitter.Emit(desktopScopeChangedCode())
-            }
-        }
+fn appLifecycleFormFactorSaves() bool {
+    match sinty.FormFactorCurrent() {
+        Tv: true
+        Home: true
+        _: false
     }
 }
 
-// Initializes session activity tracking.
-fn StartAppLifecycle(
-    pause AppPause,
-    settings gio.Settings,
-    emitter sinty.Emitter
-) AppLifecycle {
-    const config = LabwcBackend.New()
-    var dir = path.Join(glib.GetUserRuntimeDir(), "singularity")
-    if config.SharedSession() { dir = "/run/singularity/labwc-session" }
-    const state = gio.NewCancellable()
-    const file = path.Join(dir, "background-apps.list")
-    var timer u32 = 0
-    if pause.Available() {
-        discard glib.MkdirWithParents(dir, 448)
-        discard sinty.WatchPathOn(state.Pointer(), "hidden-applications", file,
-            false, fn(name String, other String, event sinty.FileEvent) void
-            capture(emitter) {
-                discard name
-                discard other
-                discard event
-                emitter.Emit(desktopLifecycleCode())
-            })
-        discard connectDesktopLifecycleSettings(settings, emitter)
-        timer = glib.TimeoutAddSecondsFull(0, 30, fn() bool capture(emitter) {
-            emitter.Emit(desktopLifecycleCode())
+/// AppLifecycle: lowers, reclaims and, when saving power, suspends apps sent to the background.
+struct AppLifecycle {
+    id u64
+
+    fn cgroupRoot(self) String { appLifecycleWith<String>(self.id, "", fn(&s appLifecycleState) String { text.Copy(s.cgroupRoot) }) }
+    fn procRoot(self) String { appLifecycleWith<String>(self.id, "", fn(&s appLifecycleState) String { text.Copy(s.procRoot) }) }
+    fn flag(self) String { appLifecycleWith<String>(self.id, "", fn(&s appLifecycleState) String { text.Copy(s.flag) }) }
+    fn list(self) String { appLifecycleWith<String>(self.id, "", fn(&s appLifecycleState) String { text.Copy(s.list) }) }
+    fn active(self) bool { appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool { s.active }) }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appLifecycleWith<i32>(self.id, -1, fn(&s appLifecycleState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn DisconnectChanged(self, handlerId i32) void {
+        discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(handlerId) {
+            s.changed.Remove(handlerId)
             true
         })
-        services.PowerProfilesManagerDefault().OnProfileChanged(
-            emitter.Handler(desktopLifecycleCode())
-        )
-        services.GameModeManagerDefault().OnStateChanged(
-            emitter.Handler(desktopLifecycleCode())
-        )
-        emitter.Emit(desktopLifecycleCode())
     }
-    AppLifecycle {
-        entries = col.NewMap<backgroundApplication>()
-        flag = path.Join(dir, "background-apps") list = file state = state
-        timer = timer active = false saving = false gaming = false
-        inhibitorRequest = false
-    }
-}
 
-fn connectDesktopLifecycleSettings(
-    settings gio.Settings,
-    emitter sinty.Emitter
-) u64 {
-    if !gio.SettingsHasKey(settings, "background-apps") return 0
-    gobject.ConnectNotice(settings.Pointer(), "changed::background-apps",
-        emitter.Handler(desktopLifecycleCode()))
+    fn emitChanged(self) void {
+        const batch = appLifecycleWith<Option<sinty.HandlerBatch>>(self.id, .None,
+            fn(&s appLifecycleState) Option<sinty.HandlerBatch> { .Some(s.changed.Take()) })
+        const handlers = batch else { return }
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return false }
+            s.changed.Restore($found)
+            true
+        })
+    }
+
+    fn Saving(self) bool {
+        IdleManagerDefault().OnBattery()
+            || text.Equal(SystemMonitorDefault().PowerProfiles().ActiveProfile(), "power-saver")
+            || appLifecycleFormFactorSaves()
+    }
+
+    fn gaming(self) bool { services.GameModeManagerDefault().Active() }
+
+    fn entry(self, path String) Option<appLifecycleEntry> {
+        appLifecycleWith<Option<appLifecycleEntry>>(self.id, .None, fn(&s appLifecycleState) Option<appLifecycleEntry> capture(path) {
+            var found Option<appLifecycleEntry> = .None
+            discard s.entries.Visit(path, fn(entry appLifecycleEntry) void capture(&found) {
+                found = .Some(appLifecycleEntry {
+                    appId = text.Copy(entry.appId) hiddenSince = entry.hiddenSince reclaimed = entry.reclaimed cls = entry.cls
+                    cpuUsec = entry.cpuUsec ioBytes = entry.ioBytes sampledAt = entry.sampledAt quiet = entry.quiet
+                    measured = entry.measured frozenByUs = entry.frozenByUs
+                })
+            })
+            found
+        })
+    }
+
+    fn editEntry(self, path String, change fn(&appLifecycleEntry) void) bool {
+        appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(path, change) {
+            s.entries.Edit(path, fn(&entry appLifecycleEntry) void capture(change) { change(&entry) })
+        })
+    }
+
+    fn entryPaths(self) col.Vec<String> {
+        appLifecycleWith<col.Vec<String>>(self.id, col.NewVec<String>(), fn(&s appLifecycleState) col.Vec<String> {
+            var keys = col.NewVec<String>()
+            var index = 0
+            while index < s.entries.Len() {
+                keys.Push(text.Copy(s.entries.KeyAt(index)))
+                index += 1
+            }
+            keys
+        })
+    }
+
+    fn entryCount(self) i32 { appLifecycleWith<i32>(self.id, 0, fn(&s appLifecycleState) i32 { s.entries.Len() }) }
+
+    fn IsLowered(self, path String) bool {
+        const found = self.entry(path) else { return false }
+        appStateCode(found.cls) == appStateCode(.BackgroundIdle)
+    }
+
+    fn ClassOf(self, path String) AppState {
+        const found = self.entry(path) else { return .Foreground }
+        found.cls
+    }
+
+    fn ContinuousWork(self) Option<String> {
+        const pause = AppPauseDefault()
+        var work Option<String> = .None
+        const lifecycle = AppLifecycle { id = self.id }
+        pause.Groups().Each(fn(index i32, group AppPauseGroup) void capture(pause, lifecycle, &work) {
+            discard index
+            if work.IsSome() || group.Paused return
+            if pause.UsesMedia(group.Path) {
+                work = .Some(gio.StrdupPrintf("%s is playing media", [gio.PrintfS(group.AppId)]))
+                return
+            }
+            const found = lifecycle.entry(group.Path) else { return }
+            if appStateCode(found.cls) == appStateCode(.BackgroundActive) {
+                work = .Some(gio.StrdupPrintf("%s is working in the background", [gio.PrintfS(group.AppId)]))
+            }
+        })
+        if work.IsSome() return work
+        const load = processReadText(self.procRoot() + "/loadavg") else { return .None }
+        if sinty.ParseDouble(col.TextAt(gio.StrSplit(load, " "), 0)) >= 1.5 return .Some("the processor is busy")
+        .None
+    }
+
+    fn Start(self) void {
+        if !AppPauseDefault().Available() return
+        const lifecycle = AppLifecycle { id = self.id }
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(settings) {
+            s.settings = .Some(settings)
+            true
+        })
+        discard settings.OnChanged("background-apps", fn(key String) void capture(lifecycle) {
+            discard key
+            lifecycle.update()
+        })
+        discard IdleManagerDefault().OnNotify("on-battery", fn() void capture(lifecycle) { lifecycle.update() })
+        discard SystemMonitorDefault().PowerProfiles().ConnectProfileChanged(fn() void capture(lifecycle) { lifecycle.update() })
+        discard services.GameModeManagerDefault().ConnectStateChanged(fn() void capture(lifecycle) { lifecycle.update() })
+        discard sinty.FormFactorDefault().OnChanged(fn(previous sinty.FormFactorKind) void capture(lifecycle) {
+            discard previous
+            lifecycle.update()
+        })
+        discard AppPauseDefault().OnChanged(fn(change AppPauseChange) void capture(lifecycle) {
+            if change.Paused return
+            const appId = text.Copy(change.AppId)
+            discard appLifecycleWith<bool>(lifecycle.id, false, fn(&s appLifecycleState) bool capture(appId) {
+                var index = 0
+                while index < s.entries.Len() {
+                    const key = s.entries.KeyAt(index)
+                    discard s.entries.Edit(key, fn(&entry appLifecycleEntry) void capture(appId) {
+                        if text.Equal(entry.appId, appId) { entry.frozenByUs = false }
+                    })
+                    index += 1
+                }
+                true
+            })
+        })
+        const list = self.list()
+        discard gio.MkdirWithParents(gio.PathDirname(list), 448)
+        match gio.MonitorPath(list, false, fn(name String, other String, event gio.FileEvent) void capture(lifecycle) {
+            discard name
+            discard other
+            discard event
+            if lifecycle.active() { lifecycle.apply() }
+        }) {
+            Some(monitor): {
+                discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(monitor) {
+                    s.monitor = .Some(monitor)
+                    true
+                })
+            }
+            None: { sit.Warning("", "app-lifecycle: cannot watch " + list + ": " + gio.ErrorStringForErrno(gio.CurrentErrno())) }
+        }
+        self.update()
+    }
+
+    fn update(self) void {
+        const stored = appLifecycleWith<Option<gio.Settings>>(self.id, .None, fn(&s appLifecycleState) Option<gio.Settings> { s.settings })
+        var enabled = false
+        match stored {
+            Some(settings): { enabled = SettingsGuardHas(settings, "background-apps") && settings.GetBoolean("background-apps") }
+            None: {}
+        }
+        const saving = self.Saving()
+        const want = enabled || saving || self.gaming()
+        if want {
+            const written = gio.FileSetContents(self.flag(), bytes.FromText(""))
+            match written {
+                Ok: {}
+                Err(problem): { sit.Warning("", "app-lifecycle: " + problem.Message) }
+            }
+            discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool {
+                s.active = true
+                true
+            })
+            if !saving {
+                const paths = self.entryPaths()
+                const lifecycle = AppLifecycle { id = self.id }
+                paths.Each(fn(index i32, path String) void capture(lifecycle) {
+                    discard index
+                    const found = lifecycle.entry(path) else { return }
+                    if !found.frozenByUs return
+                    discard AppPauseDefault().Resume(found.appId)
+                    const now = gio.GetMonotonicTime()
+                    discard lifecycle.editEntry(path, fn(&entry appLifecycleEntry) void capture(now) {
+                        entry.frozenByUs = false
+                        entry.cls = .BackgroundIdle
+                        entry.hiddenSince = now
+                    })
+                    sit.Message("", gio.StrdupPrintf("app-lifecycle: %s resumed, no longer saving power", [gio.PrintfS(found.appId)]))
+                })
+            }
+            self.apply()
+        } else {
+            discard gio.Unlink(self.flag())
+            discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool {
+                s.active = false
+                true
+            })
+            const paths = self.entryPaths()
+            const lifecycle = AppLifecycle { id = self.id }
+            paths.Each(fn(index i32, path String) void capture(lifecycle) {
+                discard index
+                lifecycle.release(path, lifecycle.entry(path))
+            })
+            const source = appLifecycleWith<u32>(self.id, 0, fn(&s appLifecycleState) u32 {
+                s.entries.Clear()
+                const id = s.sampleSource
+                s.sampleSource = 0
+                id
+            })
+            if source != 0 { discard sit.RemoveSource(source) }
+            self.emitChanged()
+        }
+        const state = if self.active() { "on" } else { "off" }
+        const power = if saving { "saving power" } else { "on mains" }
+        sit.Message("", gio.StrdupPrintf("app-lifecycle: %s (%s)", [gio.PrintfS(state), gio.PrintfS(power)]))
+    }
+
+    fn hiddenGroups(self) col.Map<bool> {
+        var hidden = col.NewMap<bool>()
+        const contents = processReadText(self.list()) else { return hidden }
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const line = gio.StrStrip(col.TextAt(lines, index))
+            index += 1
+            if text.ByteLen(line) > 0 { hidden.Set(line, true) }
+        }
+        hidden
+    }
+
+    fn apply(self) void {
+        const hidden = self.hiddenGroups()
+        const pause = AppPauseDefault()
+        var current = col.NewMap<bool>()
+        const now = gio.GetMonotonicTime()
+        var anyChange = false
+        const gaming = self.gaming()
+        const lifecycle = AppLifecycle { id = self.id }
+        pause.Groups().Each(fn(index i32, group AppPauseGroup) void capture(pause, lifecycle, hidden, now, gaming, &current, &anyChange) {
+            discard index
+            current.Set(text.Copy(group.Path), true)
+            const existing = lifecycle.entry(group.Path)
+            if !hidden.Has(group.Path) {
+                match existing {
+                    Some(found): {
+                        lifecycle.release(group.Path, .Some(found))
+                        discard appLifecycleWith<bool>(lifecycle.id, false, fn(&s appLifecycleState) bool capture(group) {
+                            discard s.entries.Remove(group.Path)
+                            true
+                        })
+                        sit.Message("", gio.StrdupPrintf("app-lifecycle: %s back in the foreground", [gio.PrintfS(group.AppId)]))
+                        anyChange = true
+                    }
+                    None: {}
+                }
+                return
+            }
+            if existing.IsNone() {
+                const io = lifecycle.ioBytes(group.Path)
+                discard appLifecycleWith<bool>(lifecycle.id, false, fn(&s appLifecycleState) bool capture(group, now, io) {
+                    s.entries.Set(text.Copy(group.Path), appLifecycleEntry {
+                        appId = text.Copy(group.AppId) hiddenSince = now reclaimed = false cls = .Foreground
+                        cpuUsec = group.CpuUsec ioBytes = io sampledAt = now quiet = 0 measured = false frozenByUs = false
+                    })
+                    true
+                })
+                anyChange = true
+            }
+            if group.Paused return
+            const entry = lifecycle.entry(group.Path) else { return }
+            const working = entry.measured && entry.quiet == 0
+            const next AppState = if pause.UsesMedia(group.Path) || (working && !gaming) { .BackgroundActive } else { .BackgroundIdle }
+            if appStateCode(next) != appStateCode(entry.cls) {
+                lifecycle.setClass(group.Path, entry.appId, next)
+                anyChange = true
+            }
+            const after = lifecycle.entry(group.Path) else { return }
+            if appStateCode(after.cls) == appStateCode(.BackgroundIdle) && !working && !after.reclaimed
+                && now - after.hiddenSince >= appLifecycleReclaimAfterUs() {
+                discard lifecycle.editEntry(group.Path, fn(&e appLifecycleEntry) void { e.reclaimed = true })
+                lifecycle.reclaim(group.Path, group.Memory / 4)
+            }
+        })
+        const paths = self.entryPaths()
+        paths.Each(fn(index i32, path String) void capture(lifecycle, current, &anyChange) {
+            discard index
+            if current.Has(path) return
+            discard appLifecycleWith<bool>(lifecycle.id, false, fn(&s appLifecycleState) bool capture(path) {
+                discard s.entries.Remove(path)
+                true
+            })
+            anyChange = true
+        })
+        const count = self.entryCount()
+        const source = appLifecycleWith<u32>(self.id, 0, fn(&s appLifecycleState) u32 { s.sampleSource })
+        if count > 0 && source == 0 {
+            const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), appLifecycleSampleSeconds(), fn() bool capture(lifecycle) {
+                lifecycle.sample()
+                true
+            })
+            discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool capture(id) {
+                s.sampleSource = id
+                true
+            })
+        } else {
+            if count == 0 && source != 0 {
+                discard sit.RemoveSource(source)
+                discard appLifecycleWith<bool>(self.id, false, fn(&s appLifecycleState) bool {
+                    s.sampleSource = 0
+                    true
+                })
+            }
+        }
+        if anyChange { self.emitChanged() }
+    }
+
+    fn sample(self) void {
+        const now = gio.GetMonotonicTime()
+        const lifecycle = AppLifecycle { id = self.id }
+        AppPauseDefault().Groups().Each(fn(index i32, group AppPauseGroup) void capture(lifecycle, now) {
+            discard index
+            const entry = lifecycle.entry(group.Path) else { return }
+            if group.Paused return
+            const secs = reals.Of(now - entry.sampledAt) / 1000000.0
+            const io = lifecycle.ioBytes(group.Path)
+            var busy = false
+            if secs > 0.0 {
+                var share = 0.0
+                if group.CpuUsec >= entry.cpuUsec { share = reals.OfUnsigned(group.CpuUsec - entry.cpuUsec) / (secs * 1000000.0) }
+                var rate = 0.0
+                if io >= entry.ioBytes { rate = reals.OfUnsigned(io - entry.ioBytes) / secs }
+                busy = share >= appLifecycleActiveCoreShare() || rate >= appLifecycleActiveIoBytesPerSecond()
+            }
+            const cpu = group.CpuUsec
+            discard lifecycle.editEntry(group.Path, fn(&e appLifecycleEntry) void capture(cpu, io, now, busy) {
+                e.cpuUsec = cpu
+                e.ioBytes = io
+                e.sampledAt = now
+                e.measured = true
+                e.quiet = if busy { 0 } else { e.quiet + 1 }
+            })
+        })
+        self.apply()
+        self.considerFreezing()
+    }
+
+    fn considerFreezing(self) void {
+        if !self.Saving() return
+        self.considerFreezingFrom(self.entryPaths(), 0, gio.GetMonotonicTime())
+    }
+
+    fn considerFreezingFrom(self, paths col.Vec<String>, start i32, now i64) void {
+        var index = start
+        while index < paths.Len() {
+            const path = col.TextAt(paths, index)
+            index += 1
+            const entry = self.entry(path) else { continue }
+            if appStateCode(entry.cls) != appStateCode(.BackgroundIdle) continue
+            if now - entry.hiddenSince < appLifecycleFreezeAfterUs() || entry.quiet < appLifecycleQuietSamples() continue
+            if AppPauseDefault().UsesMedia(path) || self.holdsConnections(path) continue
+            const lifecycle = AppLifecycle { id = self.id }
+            const appId = text.Copy(entry.appId)
+            const hiddenSince = entry.hiddenSince
+            const next = index
+            var rest = paths
+            self.holdsInhibitor(path, fn(holds bool) void capture(lifecycle, $path, $appId, hiddenSince, now, $rest, next) {
+                if !holds {
+                    lifecycle.freeze(path, appId, hiddenSince, now)
+                }
+                lifecycle.considerFreezingFrom(rest, next, now)
+            })
+            return
+        }
+    }
+
+    fn freeze(self, path String, appId String, hiddenSince i64, now i64) void {
+        if !AppPauseDefault().Pause(appId) return
+        discard self.editEntry(path, fn(&e appLifecycleEntry) void {
+            e.frozenByUs = true
+            e.cls = .Suspended
+        })
+        const minutes = (now - hiddenSince) / 60000000
+        sit.Message("", gio.StrdupPrintf("app-lifecycle: %s suspended after %d minutes in the background",
+            [gio.PrintfS(appId), gio.PrintfD(minutes)]))
+        self.emitChanged()
+    }
+
+    fn setClass(self, path String, appId String, cls AppState) void {
+        discard self.editEntry(path, fn(&e appLifecycleEntry) void capture(cls) { e.cls = cls })
+        match cls {
+            BackgroundIdle: {
+                discard self.write(path + "/cpu.weight", "10")
+                discard self.write(path + "/cpu.uclamp.max", "25")
+                discard self.write(path + "/io.weight", "default 10")
+                self.setIoprio(path, appLifecycleIoprioIdleClass())
+                sit.Message("", gio.StrdupPrintf("app-lifecycle: %s idle in the background", [gio.PrintfS(appId)]))
+            }
+            BackgroundActive: {
+                discard self.write(path + "/cpu.weight", "50")
+                discard self.write(path + "/cpu.uclamp.max", "max")
+                discard self.write(path + "/io.weight", "default 50")
+                self.setIoprio(path, 0)
+                sit.Message("", gio.StrdupPrintf("app-lifecycle: %s working in the background", [gio.PrintfS(appId)]))
+            }
+            _: {}
+        }
+    }
+
+    fn release(self, path String, entry Option<appLifecycleEntry>) void {
+        discard self.write(path + "/cpu.weight", "100")
+        discard self.write(path + "/cpu.uclamp.max", "max")
+        discard self.write(path + "/io.weight", "default 100")
+        self.setIoprio(path, 0)
+        const found = entry else { return }
+        if !found.frozenByUs return
+        discard AppPauseDefault().Resume(found.appId)
+        discard self.editEntry(path, fn(&e appLifecycleEntry) void { e.frozenByUs = false })
+    }
+
+    fn members(self, path String) col.Vec<i32> {
+        var pids = col.NewVec<i32>()
+        const contents = processReadText(self.cgroupRoot() + path + "/cgroup.procs") else { return pids }
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const pid = sinty.ParseInt(gio.StrStrip(col.TextAt(lines, index)))
+            index += 1
+            if pid > 0 { pids.Push(pid) }
+        }
+        pids
+    }
+
+    fn holdsConnections(self, path String) bool {
+        var sockets = col.NewMap<bool>()
+        const procRoot = self.procRoot()
+        self.members(path).Each(fn(index i32, pid i32) void capture(procRoot, &sockets) {
+            discard index
+            const fdDir = procRoot + "/" + format.I64(i64.From(pid)) + "/fd"
+            const opened = fs.OpenDir(fdDir) else { return }
+            var fds = opened
+            while true {
+                const next = fds.Next() else { break }
+                const fd = next else { break }
+                const target = gio.FileReadLink(fdDir + "/" + fd) else { break }
+                if text.StartsWith(target, "socket:[") {
+                    const inode = text.Slice(target, 8, text.ByteLen(target) - 1) else { "" }
+                    sockets.Set(inode, true)
+                }
+            }
+            fds.Close()
+        })
+        if sockets.Len() == 0 return false
+        var tables = col.NewVec<String>()
+        tables.Push("tcp")
+        tables.Push("tcp6")
+        var found = false
+        tables.Each(fn(index i32, table String) void capture(procRoot, sockets, &found) {
+            discard index
+            if found return
+            const contents = processReadText(procRoot + "/net/" + table) else { return }
+            const lines = gio.StrSplit(contents, "\n")
+            var row = 0
+            while row < lines.Len() {
+                const fields = gio.StrSplitSet(gio.StrStrip(col.TextAt(lines, row)), " \t")
+                row += 1
+                var cols = col.NewVec<String>()
+                fields.Each(fn(position i32, field String) void capture(&cols) {
+                    discard position
+                    if text.ByteLen(field) > 0 { cols.Push(text.Copy(field)) }
+                })
+                if cols.Len() < 10 || !text.Equal(col.TextAt(cols, 3), "01") continue
+                if appLifecycleLoopback(col.TextAt(cols, 2)) continue
+                if sockets.Has(col.TextAt(cols, 9)) {
+                    found = true
+                    return
+                }
+            }
+        })
+        found
+    }
+
+    fn holdsInhibitor(self, path String, $done fn(bool) void) void {
+        var pids = col.NewMap<bool>()
+        self.members(path).Each(fn(index i32, pid i32) void capture(&pids) {
+            discard index
+            const unsigned = u32.From(pid) else { 0 }
+            pids.Set(format.U64(u64.From(unsigned)), true)
+        })
+        const bus = sinty.SystemBus() else {
+            done(true)
+            return
+        }
+        bus.CallWith("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+            "ListInhibitors", sinty.VariantTuple0(), 0, 2000,
+            fn(reply Option<sinty.Variant>, problem String) void capture($pids, $done) {
+                discard problem
+                const value = reply else {
+                    done(true)
+                    return
+                }
+                if !value.Is("(a(ssssuu))") {
+                    done(true)
+                    return
+                }
+                const inhibitors = value.At(0)
+                var index = 0
+                while index < inhibitors.Len() {
+                    const pid = inhibitors.At(index).At(5).Uint32()
+                    index += 1
+                    if pids.Has(format.U64(u64.From(pid))) {
+                        done(true)
+                        return
+                    }
+                }
+                done(false)
+            })
+    }
+
+    fn ioBytes(self, path String) u64 {
+        const contents = processReadText(self.cgroupRoot() + path + "/io.stat") else { return 0 }
+        var total u64 = 0
+        const lines = gio.StrSplit(contents, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const parts = gio.StrSplit(col.TextAt(lines, index), " ")
+            index += 1
+            var part = 0
+            while part < parts.Len() {
+                const piece = col.TextAt(parts, part)
+                part += 1
+                if text.StartsWith(piece, "rbytes=") || text.StartsWith(piece, "wbytes=") {
+                    const number = text.Slice(piece, 7, text.ByteLen(piece)) else { "" }
+                    total += sinty.ParseUint64(number)
+                }
+            }
+        }
+        total
+    }
+
+    fn setIoprio(self, path String, ioprio i32) void {
+        const threads = processReadText(self.cgroupRoot() + path + "/cgroup.threads") else { return }
+        const lines = gio.StrSplit(threads, "\n")
+        var index = 0
+        while index < lines.Len() {
+            const tid = sinty.ParseInt(gio.StrStrip(col.TextAt(lines, index)))
+            index += 1
+            if tid > 0 {
+                // SAFETY: ioprio_set takes only integers.
+                unsafe { discard syscall("ioprio_set", appLifecycleIoprioWhoProcess(), tid, ioprio) }
+            }
+        }
+    }
+
+    fn reclaim(self, path String, amount u64) void {
+        if amount < 16 * 1024 * 1024 return
+        const target = self.cgroupRoot() + path + "/memory.reclaim"
+        if !gio.FileTest(target, gio.FileTestExists()) return
+        const value = format.U64(amount)
+        discard sinty.RunWithResult<bool>(fn() bool capture($target, $value) {
+            discard sinty.WriteKernelFile(target, value)
+            true
+        }, fn(done bool) void { discard done })
+    }
+
+    fn write(self, relative String, value String) bool {
+        sinty.WriteKernelFile(self.cgroupRoot() + relative, value)
+    }
 }

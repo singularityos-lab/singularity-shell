@@ -1,0 +1,787 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.json as tree
+import std.text
+
+fn updateIndicatorSocket() String { "/run/updated.sock" }
+fn updateIndicatorPollSeconds() u32 { 5 }
+fn updateIndicatorRetrySeconds() u32 { 1 }
+fn updateIndicatorWaitSeconds() u32 { 330 }
+fn updateIndicatorAbsentMaxSeconds() u32 { 60 }
+fn updateIndicatorApplyLiveSeconds() u32 { 300 }
+/// UpdateIndicator.RELOAD_EXIT_CODE.
+fn UpdateIndicatorReloadExitCode() i32 { 79 }
+
+/// UpdateIndicator::live-requested.
+struct UpdateLiveRequest {
+    Version String
+    LiveClass String
+}
+
+struct updateIndicatorState {
+    state String
+    latest String
+    productName String
+    productVersion String
+    productBuild String
+    error String
+    consentToken String
+    percent i32
+    liveClass String
+    applyingLive bool
+    liveFailed String
+    agentAvailable bool
+    polling bool
+    pollId u32
+    interval u32
+    tag String
+    live bool
+    refreshPending bool
+    waiting Option<u64>
+    absentSeconds u32
+    socketMonitor Option<gio.FileMonitor>
+    restartRequested sinty.HandlersOf<String>
+    liveRequested sinty.HandlersOf<UpdateLiveRequest>
+    reloadNeeded sinty.Handlers
+}
+
+struct updateRequestEntry {
+    source concurrent.CancellationSource
+    timeoutId u32
+}
+
+@threadlocal
+var updateIndicators col.Map<updateIndicatorState> = col.NewMap<updateIndicatorState>()
+
+@threadlocal
+var updateRequests col.Map<updateRequestEntry> = col.NewMap<updateRequestEntry>()
+
+/// Singularity.UpdateIndicator: the dock button that offers and applies system updates from updated.
+struct UpdateIndicator {
+    Button sit.Button
+
+    fn key(self) String { sinty.WidgetKey(self.Button) }
+
+    fn change(self, apply fn(&updateIndicatorState) void) void {
+        const key = self.key()
+        updateIndicators.Edit(fn(&table col.Map<updateIndicatorState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state updateIndicatorState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn text(self, read fn(updateIndicatorState) String) String {
+        var found = ""
+        self.change(fn(&state updateIndicatorState) void capture(read, &found) { found = read(state) })
+        found
+    }
+
+    fn flag(self, read fn(updateIndicatorState) bool) bool {
+        var found = false
+        self.change(fn(&state updateIndicatorState) void capture(read, &found) { found = read(state) })
+        found
+    }
+
+    fn number(self, read fn(updateIndicatorState) u32) u32 {
+        var found u32 = 0
+        self.change(fn(&state updateIndicatorState) void capture(read, &found) { found = read(state) })
+        found
+    }
+
+    fn setVisible(self, visible bool) void { self.Button.SetVisible(visible) }
+
+    /// UpdateIndicator::restart-requested.
+    fn OnRestartRequested(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state updateIndicatorState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.restartRequested.Add($run)
+        })
+        id
+    }
+
+    /// UpdateIndicator::live-requested.
+    fn OnLiveRequested(self, $handler fn(UpdateLiveRequest) void) i32 {
+        var pending Option<fn(UpdateLiveRequest) void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state updateIndicatorState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.liveRequested.Add($run)
+        })
+        id
+    }
+
+    /// UpdateIndicator::reload-needed.
+    fn OnReloadNeeded(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state updateIndicatorState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.reloadNeeded.Add($run)
+        })
+        id
+    }
+
+    fn emitRestartRequested(self, version String) void {
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&batch) { batch = .Some(state.restartRequested.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(text.Copy(version))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($run)
+        self.change(fn(&state updateIndicatorState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.restartRequested.Restore($kept)
+        })
+    }
+
+    fn emitLiveRequested(self, version String, liveClass String) void {
+        var batch Option<sinty.HandlerBatchOf<UpdateLiveRequest>> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&batch) { batch = .Some(state.liveRequested.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call(UpdateLiveRequest { Version = text.Copy(version) LiveClass = text.Copy(liveClass) })
+        var back Option<sinty.HandlerBatchOf<UpdateLiveRequest>> = .Some($run)
+        self.change(fn(&state updateIndicatorState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.liveRequested.Restore($kept)
+        })
+    }
+
+    fn emitReloadNeeded(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&batch) { batch = .Some(state.reloadNeeded.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call()
+        var back Option<sinty.HandlerBatch> = .Some($run)
+        self.change(fn(&state updateIndicatorState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.reloadNeeded.Restore($kept)
+        })
+    }
+
+    fn unroot(self) void {
+        var waiting Option<u64> = .None
+        var monitor Option<gio.FileMonitor> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&waiting, &monitor) {
+            state.live = false
+            waiting = state.waiting
+            monitor = replace state.socketMonitor with .None
+        })
+        self.stopTimer()
+        match monitor {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        match waiting {
+            Some(id): updateRequestCancel(id)
+            None: {}
+        }
+    }
+
+    fn stopTimer(self) void {
+        var id u32 = 0
+        self.change(fn(&state updateIndicatorState) void capture(&id) {
+            id = state.pollId
+            state.pollId = 0
+            state.interval = 0
+        })
+        if id != 0 { discard sit.RemoveSource(id) }
+    }
+
+    fn waitForAgent(self) void {
+        self.stopTimer()
+        const watching = self.flag(fn(state updateIndicatorState) bool { state.socketMonitor.IsSome() })
+        if !watching {
+            const indicator = self
+            match gio.MonitorPath(updateIndicatorSocket(), false, fn(name String, otherName String, event gio.FileEvent) void capture(indicator) {
+                discard name
+                discard otherName
+                match event {
+                    Created: {
+                        indicator.change(fn(&state updateIndicatorState) void { state.absentSeconds = 0 })
+                        indicator.poll()
+                    }
+                    _: {}
+                }
+            }) {
+                Some(monitor): self.change(fn(&state updateIndicatorState) void capture(monitor) { state.socketMonitor = .Some(monitor) })
+                None: {}
+            }
+        }
+        var seconds u32 = 0
+        self.change(fn(&state updateIndicatorState) void capture(&seconds) {
+            state.absentSeconds = UpdateIndicatorAbsentBackoff(state.absentSeconds)
+            seconds = state.absentSeconds
+        })
+        const indicator = self
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(indicator) {
+            indicator.change(fn(&state updateIndicatorState) void { state.pollId = 0 })
+            indicator.poll()
+            false
+        })
+        self.change(fn(&state updateIndicatorState) void capture(id) { state.pollId = id })
+    }
+
+    fn wantInterval(self) u32 {
+        var agent = false
+        var current = ""
+        self.change(fn(&state updateIndicatorState) void capture(&agent, &current) {
+            agent = state.agentAvailable
+            current = text.Copy(state.state)
+        })
+        UpdateIndicatorPollInterval(agent, current)
+    }
+
+    fn arm(self, secs u32) void {
+        var previous u32 = 0
+        self.change(fn(&state updateIndicatorState) void capture(&previous) { previous = state.pollId })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const indicator = self
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), secs, fn() bool capture(indicator) { indicator.onTick() })
+        self.change(fn(&state updateIndicatorState) void capture(secs, id) {
+            state.interval = secs
+            state.pollId = id
+        })
+    }
+
+    fn adjustInterval(self) void {
+        if !self.flag(fn(state updateIndicatorState) bool { state.live }) return
+        if !self.flag(fn(state updateIndicatorState) bool { state.agentAvailable }) {
+            self.waitForAgent()
+            return
+        }
+        var monitor Option<gio.FileMonitor> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&monitor) {
+            state.absentSeconds = 0
+            monitor = replace state.socketMonitor with .None
+        })
+        match monitor {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        if self.text(fn(state updateIndicatorState) String { text.Copy(state.tag) }) != "" {
+            self.stopTimer()
+            const indicator = self
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(indicator) {
+                indicator.poll()
+                false
+            })
+            return
+        }
+        const want = self.wantInterval()
+        if want != self.number(fn(state updateIndicatorState) u32 { state.interval }) { self.arm(want) }
+    }
+
+    fn onTick(self) bool {
+        self.poll()
+        const want = self.wantInterval()
+        if want != self.number(fn(state updateIndicatorState) u32 { state.interval }) {
+            self.change(fn(&state updateIndicatorState) void { state.pollId = 0 })
+            self.arm(want)
+            return false
+        }
+        true
+    }
+
+    fn poll(self) void {
+        var polling = false
+        var waiting Option<u64> = .None
+        self.change(fn(&state updateIndicatorState) void capture(&polling, &waiting) {
+            polling = state.polling
+            waiting = state.waiting
+        })
+        if !polling {
+            self.pollAsync()
+            return
+        }
+        match waiting {
+            Some(id): {
+                self.change(fn(&state updateIndicatorState) void { state.refreshPending = true })
+                updateRequestCancel(id)
+            }
+            None: {}
+        }
+    }
+
+    fn pollAsync(self) void {
+        var known = ""
+        self.change(fn(&state updateIndicatorState) void capture(&known) {
+            state.polling = true
+            known = if state.refreshPending { "" } else { text.Copy(state.tag) }
+            state.refreshPending = false
+        })
+        const waits = known != ""
+        const seconds = if waits { updateIndicatorWaitSeconds() } else { 2 }
+        const indicator = self
+        const id = updateIndicatorRequest("GET", UpdateIndicatorStatusPath(known), seconds, fn(body Option<String>) void capture(indicator) {
+            indicator.pollDone(body)
+        })
+        if waits { self.change(fn(&state updateIndicatorState) void capture(id) { state.waiting = .Some(id) }) }
+    }
+
+    fn agentLost(self) void {
+        self.change(fn(&state updateIndicatorState) void {
+            state.tag = ""
+            state.agentAvailable = false
+        })
+        self.setVisible(false)
+        self.adjustInterval()
+    }
+
+    fn pollDone(self, body Option<String>) void {
+        var live = false
+        var refresh = false
+        self.change(fn(&state updateIndicatorState) void capture(&live, &refresh) {
+            state.waiting = .None
+            state.polling = false
+            live = state.live
+            refresh = state.refreshPending
+        })
+        if !live return
+        if refresh {
+            self.poll()
+            return
+        }
+        const raw = body else {
+            self.agentLost()
+            return
+        }
+        const parsed = tree.Parse(raw) else {
+            self.agentLost()
+            return
+        }
+        var o = match parsed {
+            Object(found): found
+            _: {
+                self.agentLost()
+                return
+            }
+        }
+        const nextState = json.TakeText(&o, "state", "idle")
+        const latest = json.TakeText(&o, "latest", "")
+        const productName = json.TakeText(&o, "product_name", "")
+        const productVersion = json.TakeText(&o, "product_version", "")
+        const productBuild = json.TakeText(&o, "product_build", "")
+        const error = json.TakeText(&o, "error", "")
+        const token = json.TakeText(&o, "consent_token", "")
+        const percent = sinty.CastI32(json.TakeInt(&o, "percent", 0))
+        const liveFailed = self.text(fn(state updateIndicatorState) String { text.Copy(state.liveFailed) })
+        var liveClass = ""
+        if !(latest != "" && latest == liveFailed) { liveClass = UpdateIndicatorParseLiveClass(&o) }
+        const tag = json.TakeText(&o, "tag", "")
+        self.change(fn(&state updateIndicatorState) void capture(nextState, latest, productName, productVersion, productBuild, error, token, percent, liveClass, tag) {
+            state.state = text.Copy(nextState)
+            state.latest = text.Copy(latest)
+            state.productName = text.Copy(productName)
+            state.productVersion = text.Copy(productVersion)
+            state.productBuild = text.Copy(productBuild)
+            state.error = text.Copy(error)
+            state.consentToken = if UpdateIndicatorValidConsentToken(token) { text.Copy(token) } else { "" }
+            state.percent = percent
+            state.liveClass = text.Copy(liveClass)
+            state.tag = text.Copy(tag)
+            state.agentAvailable = true
+        })
+        self.render()
+        self.adjustInterval()
+        if nextState == "ready" && liveClass == "silent" { self.ApplyLive(fn(applied bool) void { discard applied }) }
+    }
+
+    fn render(self) void {
+        const version = self.displayVersion()
+        var current = ""
+        var percent = 0
+        var liveClass = ""
+        var error = ""
+        self.change(fn(&state updateIndicatorState) void capture(&current, &percent, &liveClass, &error) {
+            current = text.Copy(state.state)
+            percent = state.percent
+            liveClass = text.Copy(state.liveClass)
+            error = text.Copy(state.error)
+        })
+        if current == "available" {
+            self.Button.SetTooltipText(gio.StrdupPrintf(gio.Gettext("Download %s"), [gio.PrintfS(version)]))
+            self.setVisible(true)
+            return
+        }
+        if current == "downloading" {
+            self.Button.SetTooltipText(gio.StrdupPrintf(gio.Gettext("Downloading %s: %d%%"), [gio.PrintfS(version), gio.PrintfD(i64.From(percent))]))
+            self.setVisible(true)
+            return
+        }
+        if current == "ready" {
+            self.Button.SetTooltipText(UpdateIndicatorReadyTooltip(liveClass, version))
+            self.setVisible(true)
+            return
+        }
+        if current == "error" {
+            self.Button.SetTooltipText(UpdateIndicatorFormatError(error))
+            self.setVisible(true)
+            return
+        }
+        if current == "checking" {
+            self.Button.SetTooltipText(gio.Gettext("Checking for updates"))
+            self.setVisible(true)
+            return
+        }
+        self.setVisible(false)
+    }
+
+    fn displayVersion(self) String {
+        var latest = ""
+        var name = ""
+        var version = ""
+        var build = ""
+        self.change(fn(&state updateIndicatorState) void capture(&latest, &name, &version, &build) {
+            latest = text.Copy(state.latest)
+            name = text.Copy(state.productName)
+            version = text.Copy(state.productVersion)
+            build = text.Copy(state.productBuild)
+        })
+        UpdateIndicatorFormatVersion(latest, name, version, build)
+    }
+
+    fn onClicked(self) void {
+        const current = self.text(fn(state updateIndicatorState) String { text.Copy(state.state) })
+        if current == "available" {
+            self.startDownload()
+            return
+        }
+        if current == "ready" {
+            const liveClass = self.text(fn(state updateIndicatorState) String { text.Copy(state.liveClass) })
+            if liveClass == "reload" || liveClass == "relogin" {
+                self.emitLiveRequested(self.displayVersion(), liveClass)
+            } else {
+                self.emitRestartRequested(self.displayVersion())
+            }
+            return
+        }
+        if current == "error" { self.retryCheck() }
+    }
+
+    fn startDownload(self) void {
+        const token = self.text(fn(state updateIndicatorState) String { text.Copy(state.consentToken) })
+        if !UpdateIndicatorValidConsentToken(token) {
+            self.poll()
+            return
+        }
+        self.change(fn(&state updateIndicatorState) void {
+            state.state = "downloading"
+            state.percent = 0
+        })
+        self.render()
+        self.adjustInterval()
+        const indicator = self
+        discard updateIndicatorRequest("POST", "/download?token=" + token, 2, fn(body Option<String>) void capture(indicator) {
+            discard body
+            indicator.poll()
+            if indicator.text(fn(state updateIndicatorState) String { text.Copy(state.tag) }) == "" { indicator.arm(updateIndicatorRetrySeconds()) }
+        })
+    }
+
+    fn retryCheck(self) void {
+        self.change(fn(&state updateIndicatorState) void { state.state = "checking" })
+        self.render()
+        const indicator = self
+        discard updateIndicatorRequest("GET", "/check", 2, fn(body Option<String>) void capture(indicator) {
+            discard body
+            indicator.poll()
+        })
+    }
+
+    /// UpdateIndicator.apply_live: asks updated to apply the ready update without a restart.
+    fn ApplyLive(self, $done fn(bool) void) void {
+        var refused = false
+        var applied = ""
+        self.change(fn(&state updateIndicatorState) void capture(&refused, &applied) {
+            if state.applyingLive || state.state != "ready" || state.liveClass == "" {
+                refused = true
+                return
+            }
+            state.applyingLive = true
+            applied = text.Copy(state.liveClass)
+        })
+        if refused {
+            done(false)
+            return
+        }
+        const indicator = self
+        discard updateIndicatorRequest("POST", "/apply-live", updateIndicatorApplyLiveSeconds(), fn(body Option<String>) void capture(indicator, $applied, $done) {
+            indicator.change(fn(&state updateIndicatorState) void { state.applyingLive = false })
+            if body.IsNone() {
+                indicator.change(fn(&state updateIndicatorState) void {
+                    state.liveFailed = text.Copy(state.latest)
+                    state.liveClass = ""
+                })
+                indicator.render()
+                indicator.poll()
+                done(false)
+                return
+            }
+            indicator.poll()
+            if applied == "reload" { indicator.emitReloadNeeded() }
+            done(true)
+        })
+    }
+
+    /// UpdateIndicator.apply_update: reboots into the ready update.
+    fn ApplyUpdate(self) void {
+        if self.text(fn(state updateIndicatorState) String { text.Copy(state.state) }) == "ready" {
+            discard updateIndicatorRequest("POST", "/reboot", 2, fn(body Option<String>) void { discard body })
+        }
+    }
+}
+
+/// new UpdateIndicator(icon_size).
+fn NewUpdateIndicator(iconSize i32) UpdateIndicator {
+    const button = sit.NewButton()
+    const indicator = UpdateIndicator { Button = button }
+    const key = indicator.key()
+    updateIndicators.Edit(fn(&table col.Map<updateIndicatorState>) void capture(key) {
+        table.Set(text.Copy(key), updateIndicatorState {
+            state = "idle" latest = "" productName = "" productVersion = "" productBuild = "" error = ""
+            consentToken = "" percent = 0 liveClass = "" applyingLive = false liveFailed = ""
+            agentAvailable = false polling = false pollId = 0 interval = 0 tag = "" live = true
+            refreshPending = false waiting = .None absentSeconds = 0 socketMonitor = .None
+            restartRequested = sinty.NewHandlersOf<String>() liveRequested = sinty.NewHandlersOf<UpdateLiveRequest>()
+            reloadNeeded = sinty.NewHandlers()
+        })
+    })
+    button.AddCssClass("dock-update-indicator")
+    button.AddCssClass("dock-item")
+    button.AddCssClass("flat")
+    button.SetHasFrame(false)
+    button.SetSizeRequest(iconSize + 4, iconSize + 4)
+    const overlay = sit.NewOverlay()
+    const logo = sit.NewImageFromIconName("sinty")
+    logo.SetPixelSize(iconSize)
+    overlay.SetChild(.Some(logo.AsWidget()))
+    const badge = sit.NewImageFromIconName("dev.sinty.installer")
+    badge.SetPixelSize(math.MaxInt(14, (iconSize * 11) / 24))
+    badge.SetHalign(.End)
+    badge.SetValign(.End)
+    overlay.AddOverlay(badge)
+    button.SetChild(.Some(overlay.AsWidget()))
+    button.SetVisible(false)
+    discard button.OnClicked(fn() void capture(indicator) { indicator.onClicked() })
+    discard button.OnNotify("root", fn() void capture(indicator) {
+        if indicator.Button.GetRoot().IsNone() { indicator.unroot() }
+    })
+    const forget = text.Copy(key)
+    discard button.OnDestroy(fn() void capture($forget) {
+        updateIndicators.Edit(fn(&table col.Map<updateIndicatorState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    indicator.poll()
+    indicator
+}
+
+/// UpdateIndicator.status_path.
+fn UpdateIndicatorStatusPath(tag String) String {
+    if tag == "" return "/status"
+    "/status?wait=" + gio.UriEscapeString(tag, "", true)
+}
+
+/// UpdateIndicator.absent_backoff.
+fn UpdateIndicatorAbsentBackoff(previous u32) u32 {
+    if previous == 0 return updateIndicatorRetrySeconds()
+    math.Min(previous * 2, updateIndicatorAbsentMaxSeconds())
+}
+
+/// UpdateIndicator.poll_interval.
+fn UpdateIndicatorPollInterval(agentAvailable bool, state String) u32 {
+    if !agentAvailable || state == "downloading" return updateIndicatorRetrySeconds()
+    updateIndicatorPollSeconds()
+}
+
+/// UpdateIndicator.parse_live_class.
+fn UpdateIndicatorParseLiveClass(&status tree.Object) String {
+    const found = json.TakeObject(&status, "live") else { return "" }
+    var live = found
+    if !json.TakeBool(&live, "eligible", false) return ""
+    const klass = json.TakeText(&live, "class", "")
+    if klass == "silent" || klass == "reload" || klass == "relogin" return klass
+    ""
+}
+
+/// UpdateIndicator.ready_tooltip.
+fn UpdateIndicatorReadyTooltip(liveClass String, version String) String {
+    if liveClass == "reload" return gio.StrdupPrintf(gio.Gettext("Update ready: apply %s now"), [gio.PrintfS(version)])
+    if liveClass == "relogin" return gio.StrdupPrintf(gio.Gettext("Update ready: log out and back in to apply %s"), [gio.PrintfS(version)])
+    if liveClass == "silent" return gio.StrdupPrintf(gio.Gettext("Applying %s"), [gio.PrintfS(version)])
+    gio.StrdupPrintf(gio.Gettext("Update ready: restart to apply %s"), [gio.PrintfS(version)])
+}
+
+/// UpdateIndicator.format_version.
+fn UpdateIndicatorFormatVersion(latest String, productName String, productVersion String, productBuild String) String {
+    var label = gio.StrStrip(productName)
+    const version = gio.StrStrip(productVersion)
+    const build = gio.StrStrip(productBuild)
+    const hasPublicMetadata = label != "" || version != "" || build != ""
+    if version != "" && !text.Contains(label, version) {
+        label = if label == "" { text.Copy(version) } else { label + " " + version }
+    }
+    if build != "" {
+        label = if label == "" {
+            gio.StrdupPrintf(gio.Gettext("Build %s"), [gio.PrintfS(build)])
+        } else {
+            gio.StrdupPrintf(gio.Gettext("%s (Build %s)"), [gio.PrintfS(label), gio.PrintfS(build)])
+        }
+    }
+    if !hasPublicMetadata { label = gio.StrStrip(latest) }
+    if label != "" return label
+    gio.Gettext("system update")
+}
+
+/// UpdateIndicator.valid_consent_token: 64 lowercase hexadecimal digits.
+fn UpdateIndicatorValidConsentToken(token String) bool {
+    if text.ByteLen(token) != 64 return false
+    const data = bytes.FromText(token)
+    var i u64 = 0
+    while i < 64 {
+        const c = data.At(i) else { return false }
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) return false
+        i += 1
+    }
+    true
+}
+
+/// UpdateIndicator.format_error.
+fn UpdateIndicatorFormatError(error String) String {
+    const detail = gio.StrStrip(error)
+    if detail == "" return gio.Gettext("Update failed. Click to try again.")
+    gio.StrdupPrintf(gio.Gettext("Update failed: %s. Click to try again."), [gio.PrintfS(detail)])
+}
+
+fn updateRequestCancel(id u64) void {
+    const key = format.U64(id)
+    updateRequests.Edit(fn(&table col.Map<updateRequestEntry>) void capture(key) {
+        discard table.Visit(key, fn(entry updateRequestEntry) void { entry.source.Cancel() })
+    })
+}
+
+fn updateIndicatorRequest(method String, path String, seconds u32, $done fn(Option<String>) void) u64 {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    const timeoutId = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture(id) {
+        const name = format.U64(id)
+        updateRequests.Edit(fn(&table col.Map<updateRequestEntry>) void capture(name) {
+            discard table.Edit(name, fn(&entry updateRequestEntry) void {
+                entry.timeoutId = 0
+                entry.source.Cancel()
+            })
+        })
+        false
+    })
+    var held Option<concurrent.CancellationSource> = .Some(source)
+    updateRequests.Edit(fn(&table col.Map<updateRequestEntry>) void capture(key, &held, timeoutId) {
+        const taken = replace held with .None
+        const found = taken else { return }
+        table.Set(text.Copy(key), updateRequestEntry { source = found timeoutId = timeoutId })
+    })
+    const request = method + " " + path + " HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    const queued = sinty.RunCancellable<Option<String>>(token, fn(stop concurrent.Cancellation) Option<String> capture($request, seconds) {
+        const reply = sinty.ExchangeOverUnixSocketCancellable(updateIndicatorSocket(), bytes.FromText(request), 65536 + 16384, seconds, stop) else error {
+            discard error
+            return .None
+        }
+        const raw = reply.Text() else error {
+            discard error
+            return .None
+        }
+        UpdateIndicatorReadReply(raw)
+    }, fn(body Option<String>) void capture(id, $done) {
+        updateRequestFinish(id)
+        done(body)
+    })
+    if !queued {
+        updateRequestFinish(id)
+        done(.None)
+    }
+    id
+}
+
+fn updateRequestFinish(id u64) void {
+    const key = format.U64(id)
+    var timeoutId u32 = 0
+    updateRequests.Edit(fn(&table col.Map<updateRequestEntry>) void capture(key, &timeoutId) {
+        discard table.Visit(key, fn(entry updateRequestEntry) void capture(&timeoutId) { timeoutId = entry.timeoutId })
+        discard table.Remove(key)
+    })
+    if timeoutId != 0 { discard sit.RemoveSource(timeoutId) }
+}
+
+/// The body of a 2xx HTTP/1.0 answer read line by line as GDataInputStream.read_line does, or None.
+fn UpdateIndicatorReadReply(raw String) Option<String> {
+    var lines = gio.StrSplit(raw, "\n")
+    if text.EndsWith(raw, "\n") { discard lines.Pop() }
+    if text.ByteLen(raw) == 0 { lines = col.NewVec<String>() }
+    var body = ""
+    var gotStatus = false
+    var inBody = false
+    var index = 0
+    while index < lines.Len() {
+        const line = col.TextAt(lines, index)
+        index += 1
+        if !gotStatus {
+            const parts = gio.StrSplit(gio.StrChomp(line), " ")
+            if parts.Len() < 2 return .None
+            const statusCode = updateIndicatorParseInt(col.TextAt(parts, 1)) else { return .None }
+            if statusCode < 200 || statusCode >= 300 return .None
+            gotStatus = true
+            continue
+        }
+        if inBody {
+            if text.ByteLen(body) + text.ByteLen(line) > 65536 return .None
+            body = body + line
+            continue
+        }
+        if text.ByteLen(line) == 0 || line == "\r" { inBody = true }
+    }
+    if !gotStatus || !inBody return .None
+    .Some(body)
+}
+
+fn updateIndicatorParseInt(value String) Option<i64> {
+    const data = bytes.FromText(value)
+    const size = text.ByteLen(value)
+    var i u64 = 0
+    var negative = false
+    if size > 0 {
+        const first = data.At(0) else { return .None }
+        if first == 43 || first == 45 {
+            negative = first == 45
+            i = 1
+        }
+    }
+    if i >= size return .None
+    var result i64 = 0
+    while i < size {
+        const c = data.At(i) else { return .None }
+        if c < 48 || c > 57 return .None
+        result = result * 10 + i64.From(c - 48)
+        if result > 2147483648 return .None
+        i += 1
+    }
+    if negative return .Some(-result)
+    if result > 2147483647 return .None
+    .Some(result)
+}

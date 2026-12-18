@@ -1,0 +1,217 @@
+package shell
+
+import sinty
+import sit
+import std.text
+
+fn screenKeyboardBusName() String { "dev.sinty.ScreenKeyboard" }
+fn screenKeyboardPath() String { "/dev/sinty/ScreenKeyboard" }
+
+fn screenKeyboardXml() String {
+    "<node><interface name=\"dev.sinty.ScreenKeyboard\">" +
+        "<method name=\"Open\"><arg type=\"s\" name=\"text\" direction=\"in\"/><arg type=\"i\" name=\"cursor\" direction=\"in\"/></method>" +
+        "<method name=\"SetText\"><arg type=\"s\" name=\"text\" direction=\"in\"/><arg type=\"i\" name=\"cursor\" direction=\"in\"/></method>" +
+        "<method name=\"Navigate\"><arg type=\"s\" name=\"direction\" direction=\"in\"/></method>" +
+        "<method name=\"Activate\"/>" +
+        "<method name=\"Close\"/>" +
+        "<signal name=\"Closed\"><arg type=\"b\" name=\"accepted\"/></signal>" +
+        "</interface></node>"
+}
+
+struct screenKeyboardServiceState {
+    acquire Option<fn() OnScreenKeyboard>
+    release Option<fn() void>
+    keyboard Option<OnScreenKeyboard>
+    doneHandler i32
+    clientWatch u32
+    bus Option<sinty.Bus>
+    export Option<own sinty.Export>
+    closed sinty.HandlersOf<bool>
+}
+
+@threadlocal
+var screenKeyboardService screenKeyboardServiceState = screenKeyboardServiceState {
+    acquire = .None release = .None keyboard = .None doneHandler = -1 clientWatch = 0 bus = .None export = .None
+    closed = sinty.NewHandlersOf<bool>()
+}
+
+/// Singularity.ScreenKeyboardService: dev.sinty.ScreenKeyboard, the keyboard other processes open for a remote field.
+struct ScreenKeyboardService {}
+
+/// new ScreenKeyboardService(acquire, release).
+fn NewScreenKeyboardService($acquire fn() OnScreenKeyboard, $release fn() void) ScreenKeyboardService {
+    var pendingAcquire Option<fn() OnScreenKeyboard> = .Some($acquire)
+    var pendingRelease Option<fn() void> = .Some($release)
+    screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&pendingAcquire, &pendingRelease) {
+        s.acquire = replace pendingAcquire with .None
+        s.release = replace pendingRelease with .None
+    })
+    ScreenKeyboardService {}
+}
+
+methods ScreenKeyboardService {
+    /// ScreenKeyboardService::closed.
+    fn OnClosed(self, $handler fn(bool) void) i32 {
+        var pending Option<fn(bool) void> = .Some($handler)
+        screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.closed.Add($callback)
+        })
+    }
+
+    fn emitClosed(self, accepted bool) void {
+        const batch = screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) sinty.HandlerBatchOf<bool> { s.closed.Take() })
+        batch.Call(accepted)
+        var back Option<sinty.HandlerBatchOf<bool>> = .Some($batch)
+        screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.closed.Restore($kept)
+        })
+        const bus = screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) Option<sinty.Bus> { s.bus }) else { return }
+        bus.Emit(screenKeyboardPath(), screenKeyboardBusName(), "Closed", sinty.VariantTuple1(sinty.VariantBool(accepted)))
+    }
+
+    /// ScreenKeyboardService.own_bus.
+    fn OwnBus(self) void {
+        const bus = sinty.SessionBus() else {
+            sit.Warning("", "ScreenKeyboardService: cannot register: no session bus")
+            return
+        }
+        screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(bus) { s.bus = .Some(bus) })
+        const owner = self
+        match bus.Export(screenKeyboardPath(), screenKeyboardXml(), screenKeyboardBusName(), fn(call sinty.Invocation, parameters sinty.Variant) void capture(owner) {
+            owner.answer(call, parameters)
+        }) {
+            Ok(export): {
+                var pending Option<own sinty.Export> = .Some(export)
+                screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&pending) { s.export = replace pending with .None })
+            }
+            Err(problem): sit.Warning("", "ScreenKeyboardService: cannot register: " + problem)
+        }
+        discard bus.OwnNameWith(screenKeyboardBusName(), 3, fn() void { sit.Warning("", "ScreenKeyboardService: name lost") })
+    }
+
+    fn answer(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Method == "Open" {
+            self.Open(parameters.At(0).Text(), parameters.At(1).Int32(), call.Sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "SetText" {
+            self.SetText(parameters.At(0).Text(), parameters.At(1).Int32())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Navigate" {
+            self.Navigate(parameters.At(0).Text())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Activate" {
+            self.Activate()
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Close" {
+            self.Close()
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }
+
+    fn keyboard(self) Option<OnScreenKeyboard> {
+        screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) Option<OnScreenKeyboard> { s.keyboard })
+    }
+
+    /// ScreenKeyboardService.open: shows the keyboard in remote mode until the caller leaves the bus.
+    fn Open(self, value String, cursor i32, sender String) void {
+        const watch = screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) u32 {
+            const found = s.clientWatch
+            s.clientWatch = 0
+            found
+        })
+        if watch != 0 { sinty.UnwatchBusName(watch) }
+        const owner = self
+        match screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) Option<sinty.Bus> { s.bus }) {
+            Some(bus): {
+                const id = bus.WatchNameWith(sender, fn(name String, holder String) void {
+                    discard name
+                    discard holder
+                }, fn(name String) void capture(owner) {
+                    discard name
+                    owner.finish(false)
+                })
+                screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(id) { s.clientWatch = id })
+            }
+            None: {}
+        }
+        var keyboard = self.keyboard()
+        if keyboard.IsNone() {
+            var acquire Option<fn() OnScreenKeyboard> = .None
+            screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&acquire) { acquire = replace s.acquire with .None })
+            const make = replace acquire with .None else { return }
+            const made = make()
+            var back Option<fn() OnScreenKeyboard> = .Some($make)
+            screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&back) { s.acquire = replace back with .None })
+            const handler = made.OnRemoteDone(fn(accepted bool) void capture(owner) { owner.finish(accepted) })
+            screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(made, handler) {
+                s.keyboard = .Some(made)
+                s.doneHandler = handler
+            })
+            keyboard = .Some(made)
+        }
+        const current = keyboard else { return }
+        current.StartRemote(value, cursor)
+    }
+
+    /// ScreenKeyboardService.set_text.
+    fn SetText(self, value String, cursor i32) void {
+        const keyboard = self.keyboard() else { return }
+        keyboard.SetPreview(value, cursor)
+    }
+
+    /// ScreenKeyboardService.navigate.
+    fn Navigate(self, direction String) void {
+        const keyboard = self.keyboard() else { return }
+        keyboard.Navigate(direction)
+    }
+
+    /// ScreenKeyboardService.activate.
+    fn Activate(self) void {
+        const keyboard = self.keyboard() else { return }
+        keyboard.ActivateHighlighted()
+    }
+
+    /// ScreenKeyboardService.close.
+    fn Close(self) void { self.finish(false) }
+
+    fn finish(self, accepted bool) void {
+        const watch = screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) u32 {
+            const found = s.clientWatch
+            s.clientWatch = 0
+            found
+        })
+        if watch != 0 { sinty.UnwatchBusName(watch) }
+        const keyboard = self.keyboard() else { return }
+        const handler = screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) i32 {
+            const found = s.doneHandler
+            s.doneHandler = -1
+            s.keyboard = .None
+            found
+        })
+        keyboard.DisconnectRemoteDone(handler)
+        keyboard.StopRemote()
+        var release Option<fn() void> = .None
+        screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&release) { release = replace s.release with .None })
+        match replace release with .None {
+            Some(done): {
+                done()
+                var back Option<fn() void> = .Some($done)
+                screenKeyboardService.Edit(fn(&s screenKeyboardServiceState) void capture(&back) { s.release = replace back with .None })
+            }
+            None: {}
+        }
+        self.emitClosed(accepted)
+    }
+}

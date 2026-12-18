@@ -1,0 +1,289 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+/// DockMagnifier.MAX_SCALE.
+fn DockMagnifierMaxScale() f64 { 1.5 }
+fn dockMagnifierRange() f64 { 2.5 }
+
+struct dockMagnifierState {
+    enabled bool
+    changed sinty.Handlers
+}
+
+@threadlocal
+var dockMagnifiers col.Map<dockMagnifierState> = col.NewMap<dockMagnifierState>()
+
+fn dockFindButton(widget sit.WidgetRef) Option<sit.Button> {
+    match widget.AsButton() {
+        Some(button): { return .Some(button) }
+        None: {}
+    }
+    var child = widget.GetFirstChild()
+    while true {
+        const current = child else { break }
+        match dockFindButton(current) {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        child = current.GetNextSibling()
+    }
+    .None
+}
+
+fn dockVecReal(values col.Vec<f64>, index i32) f64 {
+    var found = 0.0
+    values.Visit(index, fn(value f64) void capture(&found) { found = value })
+    found
+}
+
+/// Singularity.DockMagnifier: grows the dock icons near the pointer.
+struct DockMagnifier {
+    Box sit.Box
+    Settings gio.Settings
+
+    fn key(self) String { sinty.WidgetKey(self.Box) }
+
+    fn change(self, apply fn(&dockMagnifierState) void) void {
+        const key = self.key()
+        dockMagnifiers.Edit(fn(&table col.Map<dockMagnifierState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state dockMagnifierState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// DockMagnifier.enabled.
+    fn Enabled(self) bool {
+        var found = false
+        self.change(fn(&state dockMagnifierState) void capture(&found) { found = state.enabled })
+        found
+    }
+
+    /// DockMagnifier::changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&state dockMagnifierState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.changed.Add($run)
+        })
+        id
+    }
+
+    /// DockMagnifier.disconnect_changed.
+    fn DisconnectChanged(self, handlerId i32) void {
+        self.change(fn(&state dockMagnifierState) void capture(handlerId) { state.changed.Remove(handlerId) })
+    }
+
+    fn emitChanged(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state dockMagnifierState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+        const taken = replace batch with .None
+        const run = taken else { return }
+        run.Call()
+        var back Option<sinty.HandlerBatch> = .Some($run)
+        self.change(fn(&state dockMagnifierState) void capture(&back) {
+            const restored = replace back with .None
+            const kept = restored else { return }
+            state.changed.Restore($kept)
+        })
+    }
+
+    /// DockMagnifier.headroom: the room the dock keeps for magnified icons.
+    fn Headroom(self, allowed bool) i32 {
+        if !self.Enabled() || !allowed return 0
+        const size = FormShellDockIconSize(self.Settings, FormFactorMonitorOf(self.Box))
+        sinty.CastI32(math.Ceil(f64.From(size) * (DockMagnifierMaxScale() - 1.0))) + 4
+    }
+
+    /// DockMagnifier.wrap: puts icon, sharpened when it is an image, in a bin the magnifier scales.
+    fn Wrap(self, icon sit.WidgetRef) sinty.MotionBin {
+        var child = icon
+        var sharp = false
+        match icon.AsImage() {
+            Some(image): {
+                child = NewDockSharpIcon(image, DockMagnifierMaxScale()).Widget
+                sharp = true
+            }
+            None: {}
+        }
+        const bin = sinty.NewMotionBin(child)
+        bin.Widget.SetHalign(.Center)
+        bin.Widget.SetValign(.Center)
+        if sharp {
+            const widget = bin.Widget
+            bin.OnScaleChanged(fn() void capture(widget) {
+                match sinty.MotionBinFor(widget) {
+                    Some(found): dockMagnifierSyncSharp(found)
+                    None: {}
+                }
+            })
+        }
+        bin
+    }
+
+    fn binOf(self, item sit.WidgetRef) Option<sinty.MotionBin> {
+        var button Option<sit.Button> = dockItemButton(item)
+        if button.IsNone() { button = dockFindButton(item) }
+        const found = button else { return .None }
+        const child = found.GetChild() else { return .None }
+        match sinty.MotionBinFor(child) {
+            Some(bin): { return .Some(bin) }
+            None: {}
+        }
+        found.SetChild(.None)
+        const bin = self.Wrap(child)
+        found.SetChild(.Some(bin.Widget.AsWidget()))
+        .Some(bin)
+    }
+
+    fn placeOrigin(self, bin sinty.MotionBin) void {
+        const position = self.Settings.GetString("dock-position")
+        if position == "left" {
+            bin.SetOriginX(0.0)
+            bin.SetOriginY(0.5)
+            return
+        }
+        if position == "right" {
+            bin.SetOriginX(1.0)
+            bin.SetOriginY(0.5)
+            return
+        }
+        bin.SetOriginX(0.5)
+        bin.SetOriginY(1.0)
+    }
+
+    fn track(self, x f64, y f64) void {
+        if !self.Enabled() || self.Settings.GetBoolean("bar-layout-edit-mode") return
+        const vertical = self.Box.GetOrientation() == .Vertical
+        const cursor = if vertical { y } else { x }
+        const size = math.Max(1.0, f64.From(FormShellDockIconSize(self.Settings, FormFactorMonitorOf(self.Box))))
+        const range = size * dockMagnifierRange()
+        var bins = col.NewVec<sinty.MotionBin>()
+        var extras = col.NewVec<f64>()
+        var centers = col.NewVec<f64>()
+        var anchor = -1
+        var nearest = 1.7976931348623157e308
+        var item = self.Box.GetFirstChild()
+        while true {
+            const current = item else { break }
+            item = current.GetNextSibling()
+            const bin = self.binOf(current) else { continue }
+            if !bin.Widget.GetMapped() continue
+            const button = bin.Widget.GetParent() else { continue }
+            const center = button.ComputePoint(self.Box, f64.From(button.GetWidth()) / 2.0, f64.From(button.GetHeight()) / 2.0) else { continue }
+            const position = if vertical { center[1] } else { center[0] }
+            const distance = math.Abs(position - cursor)
+            const falloff = if distance < range { (math.Cos(math.Pi() * distance / range) + 1.0) / 2.0 } else { 0.0 }
+            bins.Push(bin)
+            centers.Push(position)
+            extras.Push((DockMagnifierMaxScale() - 1.0) * falloff * size)
+            if distance < nearest {
+                nearest = distance
+                anchor = bins.Len() - 1
+            }
+        }
+        if anchor < 0 return
+        const anchorExtra = dockVecReal(extras, anchor)
+        var i = 0
+        while i < bins.Len() {
+            const extra = dockVecReal(extras, i)
+            var offset = 0.0
+            if i < anchor {
+                offset -= anchorExtra / 2.0 + extra / 2.0
+                var j = i + 1
+                while j < anchor {
+                    offset -= dockVecReal(extras, j)
+                    j += 1
+                }
+            }
+            if i > anchor {
+                offset += anchorExtra / 2.0 + extra / 2.0
+                var j = anchor + 1
+                while j < i {
+                    offset += dockVecReal(extras, j)
+                    j += 1
+                }
+            }
+            const scale = 1.0 + extra / size
+            const magnifier = DockMagnifier { Box = self.Box Settings = self.Settings }
+            bins.Visit(i, fn(bin sinty.MotionBin) void capture(magnifier, scale, offset, vertical) {
+                magnifier.placeOrigin(bin)
+                magnifier.apply(bin, scale, offset, vertical, false)
+            })
+            i += 1
+        }
+    }
+
+    fn rest(self, instant bool) void {
+        const vertical = self.Box.GetOrientation() == .Vertical
+        var item = self.Box.GetFirstChild()
+        while true {
+            const current = item else { break }
+            item = current.GetNextSibling()
+            const bin = self.binOf(current) else { continue }
+            self.apply(bin, 1.0, 0.0, vertical, instant)
+        }
+    }
+
+    fn apply(self, bin sinty.MotionBin, scale f64, offset f64, vertical bool, instant bool) void {
+        const axis = if vertical { "translate-y" } else { "translate-x" }
+        const other = if vertical { "translate-x" } else { "translate-y" }
+        if instant || sinty.MotionReduced() {
+            sinty.CancelMotion(bin, "scale")
+            sinty.CancelMotion(bin, axis)
+            sinty.CancelMotion(bin, other)
+            bin.SetScale(scale)
+            bin.SetTranslateX(if vertical { 0.0 } else { offset })
+            bin.SetTranslateY(if vertical { offset } else { 0.0 })
+            dockMagnifierSyncSharp(bin)
+            return
+        }
+        self.spring(bin, "scale", bin.ScaleX(), scale)
+        self.spring(bin, axis, if vertical { bin.TranslateY() } else { bin.TranslateX() }, offset)
+    }
+
+    fn spring(self, bin sinty.MotionBin, property String, current f64, target f64) void {
+        const playing = sinty.MotionRunning(bin, property)
+        if !playing && math.Abs(current - target) < 0.001 return
+        discard sinty.SpringTo(bin, property, target, .Snappy, .None)
+    }
+}
+
+fn dockMagnifierSyncSharp(bin sinty.MotionBin) void {
+    const child = bin.Child() else { return }
+    const sharp = DockSharpIconFor(child) else { return }
+    sharp.SetScale(math.Max(bin.ScaleX(), bin.ScaleY()))
+}
+
+/// new DockMagnifier(box, settings).
+fn NewDockMagnifier(box sit.Box, settings gio.Settings) DockMagnifier {
+    const magnifier = DockMagnifier { Box = box Settings = settings }
+    const key = magnifier.key()
+    const enabled = FormShellDockMagnifies(settings, FormFactorMonitorOf(box))
+    dockMagnifiers.Edit(fn(&table col.Map<dockMagnifierState>) void capture(key, enabled) {
+        table.Set(text.Copy(key), dockMagnifierState { enabled = enabled changed = sinty.NewHandlers() })
+    })
+    const forget = text.Copy(key)
+    discard box.OnDestroy(fn() void capture($forget) {
+        dockMagnifiers.Edit(fn(&table col.Map<dockMagnifierState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    discard settings.OnChanged("dock-magnification", fn(changedKey String) void capture(magnifier) {
+        discard changedKey
+        const now = FormShellDockMagnifies(magnifier.Settings, FormFactorMonitorOf(magnifier.Box))
+        magnifier.change(fn(&state dockMagnifierState) void capture(now) { state.enabled = now })
+        magnifier.rest(true)
+        magnifier.emitChanged()
+    })
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnEnter(fn(x f64, y f64) void capture(magnifier) { magnifier.track(x, y) })
+    discard motion.OnMotion(fn(x f64, y f64) void capture(magnifier) { magnifier.track(x, y) })
+    discard motion.OnLeave(fn() void capture(magnifier) { magnifier.rest(false) })
+    box.AddController(motion)
+    magnifier
+}

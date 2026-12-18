@@ -1,0 +1,159 @@
+package shell
+
+import sinty.services as services
+import sinty.wayland as wayland
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn kioskMaxBackoff() u32 { 30 }
+fn kioskSteadyUs() i64 { 60 * 1000000 }
+
+struct kioskModeState {
+    constructed bool
+    app Option<gio.AppInfo>
+    childAlive bool
+    started i64
+    backoff u32
+    relaunchId u32
+}
+
+@threadlocal
+var kioskMode kioskModeState = kioskModeState { constructed = false app = .None childAlive = false started = 0 backoff = 1 relaunchId = 0 }
+
+/// KioskMode.
+struct KioskMode {}
+
+/// KioskMode.get_default.
+fn KioskModeDefault() KioskMode {
+    const constructed = kioskMode.Edit(fn(&s kioskModeState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { kioskModeConstruct() }
+    KioskMode {}
+}
+
+fn kioskModeConstruct() void {
+    const configured = services.ManagedPolicyDefault().Text(services.PolicyKioskApp()) else { return }
+    if gio.StrStrip(configured) == "" return
+    var id = gio.StrStrip(configured)
+    if !text.EndsWith(id, ".desktop") { id = id + ".desktop" }
+    const app = gio.NewDesktopAppInfo(id)
+    if app.IsNone() { sit.Warning("", "KioskMode: " + id + " is not installed, the desktop starts as usual") }
+    kioskMode.Edit(fn(&s kioskModeState) void capture(app) { s.app = app })
+}
+
+fn kioskModeApp() Option<gio.AppInfo> {
+    kioskMode.Edit(fn(&s kioskModeState) Option<gio.AppInfo> { s.app })
+}
+
+fn kioskStripDesktop(value String) String {
+    if text.EndsWith(value, ".desktop") return texts.Slice(value, 0, text.ByteLen(value) - 8)
+    text.Copy(value)
+}
+
+methods KioskMode {
+    /// KioskMode.active.
+    fn Active(self) bool { kioskModeApp().IsSome() }
+
+    /// KioskMode.app_name.
+    fn AppName(self) String {
+        const app = kioskModeApp() else { return "" }
+        app.GetDisplayName()
+    }
+
+    /// KioskMode.permits.
+    fn Permits(self, appId Option<String>) bool {
+        const app = kioskModeApp() else { return true }
+        const given = appId else { return true }
+        if given == "" return true
+        const id = kioskStripDesktop(gio.Utf8Strdown(given))
+        const appOwnId = app.GetId() else { "" }
+        const kioskId = kioskStripDesktop(gio.Utf8Strdown(appOwnId))
+        if id == kioskId return true
+        const wmClass = app.GetStartupWmClass() else { return false }
+        id == gio.Utf8Strdown(wmClass)
+    }
+
+    /// KioskMode.start.
+    fn Start(self) void {
+        const app = kioskModeApp() else { return }
+        const appId = app.GetId() else { "" }
+        sit.Message("", "KioskMode: this device runs " + appId + " only")
+        const apps = AppSystemDefault()
+        const kiosk = KioskMode {}
+        discard apps.OnAppOpened(fn(handle String, opened String) void capture(kiosk) {
+            if kiosk.Permits(.Some(opened)) { wayland.Maximize(handle, true) }
+        })
+        discard apps.OnAppClosed(fn(handle String) void capture(kiosk) {
+            discard handle
+            kiosk.schedule()
+        })
+        self.launch()
+    }
+
+    fn running(self) bool {
+        if kioskMode.Edit(fn(&s kioskModeState) bool { s.childAlive }) return true
+        const windows = AppSystemDefault().GetWindows()
+        var index = 0
+        while index < windows.Len() {
+            if self.Permits(.Some(col.At(windows, index).AppId())) return true
+            index += 1
+        }
+        false
+    }
+
+    fn launch(self) void {
+        const app = kioskModeApp() else { return }
+        kioskMode.Edit(fn(&s kioskModeState) void { s.started = gio.GetMonotonicTime() })
+        var context = gio.NewAppLaunchContext()
+        match sit.DisplayGetDefault() {
+            Some(display): { context = display.GetAppLaunchContext() }
+            None: {}
+        }
+        const kiosk = KioskMode {}
+        const pidCallback Option<fn($gio.AppInfo, i32) void> = .Some(fn(info gio.AppInfo, pid i32) void capture(kiosk) {
+            discard info
+            kioskMode.Edit(fn(&s kioskModeState) void { s.childAlive = true })
+            discard sit.AddChildWatch(sit.PriorityDefault(), pid, fn(child i32, status i32) void capture(kiosk) {
+                discard child
+                discard status
+                kioskMode.Edit(fn(&s kioskModeState) void { s.childAlive = false })
+                kiosk.schedule()
+            })
+        })
+        match app.LaunchUrisAsManager(col.NewVec<String>(), context, gio.SpawnSearchPath() | gio.SpawnDoNotReapChild(), .None, $pidCallback) {
+            Ok: {}
+            Err(problem): {
+                const appId = app.GetId() else { "" }
+                sit.Warning("", "KioskMode: cannot start " + appId + ": " + problem.Message)
+                self.schedule()
+            }
+        }
+    }
+
+    fn schedule(self) void {
+        if kioskMode.Edit(fn(&s kioskModeState) bool { s.relaunchId != 0 }) return
+        const now = gio.GetMonotonicTime()
+        const backoff = kioskMode.Edit(fn(&s kioskModeState) u32 capture(now) {
+            if now - s.started > kioskSteadyUs() { s.backoff = 1 }
+            s.backoff
+        })
+        const kiosk = KioskMode {}
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), backoff, fn() bool capture(kiosk) {
+            kioskMode.Edit(fn(&s kioskModeState) void { s.relaunchId = 0 })
+            if !kiosk.running() { kiosk.launch() }
+            false
+        })
+        kioskMode.Edit(fn(&s kioskModeState) void capture(id) {
+            s.relaunchId = id
+            var next = s.backoff * 2
+            if next > kioskMaxBackoff() { next = kioskMaxBackoff() }
+            s.backoff = next
+        })
+    }
+}

@@ -1,0 +1,298 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+struct appMenuListState {
+    overlay sit.Overlay
+    scrolled sit.ScrolledWindow
+    list sit.ListBox
+    stickyLetter sit.Label
+    iconSize i32
+    headers col.Vec<sit.ListBoxRow>
+    apps col.Map<gio.AppInfo>
+    onAppLaunched Option<fn() void>
+}
+
+@threadlocal
+var appMenuLists col.Map<appMenuListState> = col.NewMap<appMenuListState>()
+
+fn appMenuListSectionLetter(name String) String {
+    const ch = gio.Utf8GetChar(gio.StrStrip(name), 0)
+    if gio.UnicharIsAlpha(ch) return gio.UnicharToUtf8(gio.UnicharToupper(ch))
+    "#"
+}
+
+fn appMenuListResolveIcon(img sit.Image, app gio.AppInfo) void {
+    const icon = app.GetIcon() else {
+        img.SetFromIconName("application-x-executable")
+        return
+    }
+    match icon {
+        Themed(themed): {
+            const display = sit.DisplayGetDefault() else {
+                img.SetFromIconName("application-x-executable")
+                return
+            }
+            const theme = sit.IconThemeGetForDisplay(display)
+            var chosen Option<String> = .None
+            themed.Names().Each(fn(index i32, name String) void capture(theme, &chosen) {
+                discard index
+                if chosen.IsSome() return
+                if theme.HasIcon(name) { chosen = .Some(text.Copy(name)) }
+            })
+            const name = chosen else { "application-x-executable" }
+            img.SetFromIconName(name)
+            return
+        }
+        _: {}
+    }
+    img.SetFromGicon($icon)
+}
+
+/// Singularity.AppMenuList: every app in an alphabetical list with section letters and a sticky letter on top.
+struct AppMenuList {
+    Box sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Box) }
+
+    fn state(self) Option<appMenuListState> {
+        const key = self.key()
+        var found Option<appMenuListState> = .None
+        appMenuLists.Edit(fn(&table col.Map<appMenuListState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state appMenuListState) void capture(&found) { found = .Some(state) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&appMenuListState) void) void {
+        const key = self.key()
+        appMenuLists.Edit(fn(&table col.Map<appMenuListState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state appMenuListState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// AppMenuList.on_app_launched.
+    fn SetOnAppLaunched(self, $callback fn() void) void {
+        var pending Option<fn() void> = .Some(callback)
+        self.change(fn(&state appMenuListState) void capture(&pending) { state.onAppLaunched = replace pending with .None })
+    }
+
+    fn appLaunched(self) void {
+        var callback Option<fn() void> = .None
+        self.change(fn(&state appMenuListState) void capture(&callback) { callback = state.onAppLaunched })
+        match callback {
+            Some(run): run()
+            None: {}
+        }
+    }
+
+    /// AppMenuList.set_max_height.
+    fn SetMaxHeight(self, maxH i32) void {
+        const current = self.state() else { return }
+        current.scrolled.SetPropagateNaturalHeight(true)
+        current.scrolled.SetMaxContentHeight(maxH)
+    }
+
+    /// AppMenuList.populate.
+    fn Populate(self) void {
+        const current = self.state() else { return }
+        const list = current.list
+        while true {
+            const child = list.GetFirstChild() else { break }
+            list.Remove(child)
+        }
+        self.change(fn(&state appMenuListState) void {
+            state.headers.Clear()
+            state.apps.Clear()
+        })
+        var apps = col.NewVec<gio.AppInfo>()
+        AppSystemDefault().GetAllApps().Each(fn(index i32, a gio.AppInfo) void capture(&apps) {
+            discard index
+            if !a.ShouldShow() return
+            if gio.StrStrip(a.GetName()) == "" return
+            apps.Push(gio.CloneAppInfo(a))
+        })
+        apps.Sort(fn(a gio.AppInfo, b gio.AppInfo) i32 { gio.Utf8Collate(gio.Utf8Strdown(a.GetName()), gio.Utf8Strdown(b.GetName())) })
+        var current_ = ""
+        const menu = self
+        apps.Each(fn(index i32, app gio.AppInfo) void capture(menu, list, &current_) {
+            discard index
+            const letter = appMenuListSectionLetter(app.GetName())
+            if letter != current_ {
+                current_ = text.Copy(letter)
+                const h = menu.makeHeader(letter)
+                menu.change(fn(&state appMenuListState) void capture(h) { state.headers.Push(h) })
+                list.Append(h)
+            }
+            list.Append(menu.makeRow(app))
+        })
+        self.updateSticky()
+    }
+
+    fn makeHeader(self, letter String) sit.ListBoxRow {
+        const row = sit.NewListBoxRow()
+        row.SetActivatable(false)
+        row.SetSelectable(false)
+        row.SetCanFocus(false)
+        row.AddCssClass("app-menu-section")
+        sinty.SetWidgetData(row, "letter", letter)
+        const l = sit.NewLabel(letter)
+        l.SetHalign(.Start)
+        l.SetXalign(0.0)
+        l.AddCssClass("app-menu-section-label")
+        row.SetChild(.Some(l.AsWidget()))
+        row
+    }
+
+    fn makeRow(self, app gio.AppInfo) sit.ListBoxRow {
+        const row = sit.NewListBoxRow()
+        row.SetActivatable(true)
+        row.AddCssClass("app-menu-row")
+        const rowKey = sinty.WidgetKey(row)
+        const stored = gio.CloneAppInfo(app)
+        var pendingApp Option<gio.AppInfo> = .Some(stored)
+        self.change(fn(&state appMenuListState) void capture(rowKey, &pendingApp) {
+            const kept = replace pendingApp with .None else { return }
+            state.apps.Set(text.Copy(rowKey), kept)
+        })
+        const hb = sit.NewBox(.Horizontal, 12)
+        const img = sit.NewImage()
+        const iconSize = self.state() else { return row }
+        img.SetPixelSize(iconSize.iconSize)
+        appMenuListResolveIcon(img, app)
+        hb.Append(img)
+        const label = sit.NewLabel(app.GetName())
+        label.SetHalign(.Start)
+        label.SetXalign(0.0)
+        label.SetEllipsize(.End)
+        label.SetHexpand(true)
+        hb.Append(label)
+        row.SetChild(.Some(hb.AsWidget()))
+        const rc = sit.NewGestureClick()
+        rc.SetButton(3)
+        const menu = self
+        const menuApp = gio.CloneAppInfo(app)
+        discard rc.OnPressed(fn(n i32, x f64, y f64) void capture(rc, menu, row, menuApp) {
+            discard n
+            discard rc.SetState(.Claimed)
+            menu.showContextMenu(row, menuApp, x, y)
+        })
+        row.AddController(rc)
+        row
+    }
+
+    fn appFor(self, row sit.ListBoxRow) Option<gio.AppInfo> {
+        const rowKey = sinty.WidgetKey(row)
+        var found Option<gio.AppInfo> = .None
+        self.change(fn(&state appMenuListState) void capture(rowKey, &found) {
+            discard state.apps.Visit(rowKey, fn(app gio.AppInfo) void capture(&found) { found = .Some(gio.CloneAppInfo(app)) })
+        })
+        found
+    }
+
+    fn onRowActivated(self, row sit.ListBoxRow) void {
+        const app = self.appFor(row) else { return }
+        AppSystemLaunchApp(app, col.NewVec<String>(), false)
+        self.appLaunched()
+    }
+
+    fn showContextMenu(self, parent sit.ListBoxRow, app gio.AppInfo, x f64, y f64) void {
+        const appId = app.GetId()
+        const menu = sinty.NewContextMenu(parent)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const list = self
+        const launched = gio.CloneAppInfo(app)
+        menu.AddItem("Open", "system-run-symbolic", fn() void capture(launched, list) {
+            AppSystemLaunchApp(launched, col.NewVec<String>(), false)
+            list.appLaunched()
+        })
+        const placed = gio.CloneAppInfo(app)
+        menu.AddItem("Add to Desktop", "user-desktop-symbolic", fn() void capture(placed) { discard AppSystemAddAppToDesktop(placed) })
+        menu.AddSeparator()
+        match appId {
+            Some(id): {
+                const capturedId = text.Copy(id)
+                const appSystem = AppSystemDefault()
+                if appSystem.IsPinned(capturedId) {
+                    menu.AddItem("Unpin from Dock", "list-remove-symbolic", fn() void capture(appSystem, capturedId) { appSystem.UnpinApp(capturedId) })
+                } else {
+                    menu.AddItem("Pin to Dock", "starred-symbolic", fn() void capture(appSystem, capturedId) { appSystem.PinApp(capturedId) })
+                }
+            }
+            None: {}
+        }
+        menu.Popup()
+    }
+
+    fn updateSticky(self) void {
+        const current = self.state() else { return }
+        const scroll = current.scrolled.GetVadjustment().GetValue()
+        var letter = ""
+        var done = false
+        const list = current.list
+        current.headers.Each(fn(index i32, h sit.ListBoxRow) void capture(list, scroll, &letter, &done) {
+            discard index
+            if done return
+            const r = h.ComputeBounds(list) else { return }
+            if r.Y <= scroll + 1.0 {
+                const found = sinty.WidgetData(h, "letter") else { "" }
+                letter = found
+            } else {
+                done = true
+            }
+        })
+        current.stickyLetter.SetLabel(letter)
+        current.stickyLetter.SetVisible(letter != "")
+    }
+
+    fn dispose(self) void {
+        const key = self.key()
+        appMenuLists.Edit(fn(&table col.Map<appMenuListState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+/// new AppMenuList(icon_size).
+fn NewAppMenuList(iconSize i32) AppMenuList {
+    const box = sit.NewBox(.Vertical, 0)
+    const menu = AppMenuList { Box = box }
+    const overlay = sit.NewOverlay()
+    overlay.SetHexpand(true)
+    overlay.SetVexpand(true)
+    const scrolled = sit.NewScrolledWindow()
+    scrolled.SetPolicy(.Never, .Automatic)
+    scrolled.SetHexpand(true)
+    scrolled.SetVexpand(true)
+    const list = sit.NewListBox()
+    list.SetSelectionMode(.None)
+    list.AddCssClass("app-menu-list")
+    scrolled.SetChild(.Some(list.AsWidget()))
+    overlay.SetChild(.Some(scrolled.AsWidget()))
+    const stickyLetter = sit.NewLabel("")
+    stickyLetter.AddCssClass("app-menu-sticky-letter")
+    stickyLetter.SetHalign(.Fill)
+    stickyLetter.SetValign(.Start)
+    stickyLetter.SetXalign(0.0)
+    stickyLetter.SetCanTarget(false)
+    overlay.AddOverlay(stickyLetter)
+    box.Append(overlay)
+    const key = menu.key()
+    appMenuLists.Edit(fn(&table col.Map<appMenuListState>) void capture(key, overlay, scrolled, list, stickyLetter, iconSize) {
+        table.Set(text.Copy(key), appMenuListState {
+            overlay = overlay scrolled = scrolled list = list stickyLetter = stickyLetter iconSize = iconSize
+            headers = col.NewVec<sit.ListBoxRow>() apps = col.NewMap<gio.AppInfo>() onAppLaunched = .None
+        })
+    })
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void capture(menu) { menu.onRowActivated(row) })
+    discard scrolled.GetVadjustment().OnValueChanged(fn() void capture(menu) { menu.updateSticky() })
+    const sid = AppSystemDefault().OnAppsChanged(fn() void capture(menu) { menu.Populate() })
+    discard box.OnDestroy(fn() void capture(menu, sid) {
+        AppSystemDefault().DisconnectAppsChanged(sid)
+        menu.dispose()
+    })
+    menu
+}

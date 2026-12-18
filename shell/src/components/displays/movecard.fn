@@ -1,217 +1,238 @@
 package shell
 
-import sinty
-import sinty.i18n as i18n
 import sinty.services as services
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
 import sit
-import sit.display
-import sit.gio
+import sit.gio as gio
+import std.concurrent
 import std.text
-import texts
 
-fn moveWindowClass(app String) String {
-    match gio.DesktopAppInfoNew(app + ".desktop") {
-        Some(info): gio.DesktopAppInfoGetString(info, "StartupWMClass")
-        None: ""
+fn moveCardShadowSpace() i32 { 32 }
+fn moveCardGap() i32 { 12 }
+fn moveCardPictureWidth() i32 { 240 }
+fn moveCardPictureHeight() i32 { 150 }
+
+struct moveCardState {
+    closing bool
+    cancel Option<concurrent.CancellationSource>
+}
+
+@threadlocal
+var moveCards col.Map<moveCardState> = col.NewMap<moveCardState>()
+
+@threadlocal
+var moveCardCurrent Option<MoveCard> = .None
+
+/// Singularity.Shell.MoveCard: the card at the screen edge while an app is dragged toward another device.
+struct MoveCard {
+    Window sit.Window
+    deviceId String
+    appId String
+    side String
+    card sit.Box
+    cardMotion sinty.MotionBin
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn share(self) MoveCard {
+        MoveCard {
+            Window = self.Window deviceId = text.Copy(self.deviceId) appId = text.Copy(self.appId) side = text.Copy(self.side)
+            card = self.card cardMotion = self.cardMotion
+        }
+    }
+
+    fn change(self, apply fn(&moveCardState) void) void {
+        const key = self.key()
+        moveCards.Edit(fn(&table col.Map<moveCardState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state moveCardState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn cancelled(self) bool {
+        var closing = true
+        self.change(fn(&state moveCardState) void capture(&closing) { closing = state.closing })
+        closing
+    }
+
+    fn place(self, position f64) void {
+        const along = sinty.RoundToInt(position) - moveCardShadowSpace() - moveCardPictureHeight() / 2
+        if self.side == "left" || self.side == "right" {
+            sit.LayerSetMargin(self.Window, .Top, math.MaxInt(0, along))
+            sit.LayerSetMargin(self.Window, if self.side == "left" { .Left } else { .Right }, moveCardGap())
+            return
+        }
+        sit.LayerSetMargin(self.Window, .Left, math.MaxInt(0, sinty.RoundToInt(position) - moveCardShadowSpace() - moveCardPictureWidth() / 2))
+        sit.LayerSetMargin(self.Window, if self.side == "top" { .Top } else { .Bottom }, moveCardGap())
+    }
+
+    /// MoveCard.dismiss(thrown).
+    fn Dismiss(self, thrown bool) void {
+        var closing = false
+        var source Option<concurrent.CancellationSource> = .None
+        self.change(fn(&state moveCardState) void capture(&closing, &source) {
+            closing = state.closing
+            state.closing = true
+            source = replace state.cancel with .None
+        })
+        if closing return
+        match source {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        const key = self.key()
+        moveCardCurrent.Edit(fn(&current Option<MoveCard>) void capture(key) {
+            match current {
+                Some(open): {
+                    if sinty.WidgetKey(open.Window) == key { current = .None }
+                }
+                None: {}
+            }
+        })
+        const reduced = sinty.MotionReduced()
+        if thrown && !reduced {
+            const distance = f64.From(moveCardPictureWidth() + moveCardShadowSpace() * 2 + moveCardGap())
+            const property = if self.side == "left" || self.side == "right" { "translate-x" } else { "translate-y" }
+            const sign = if self.side == "left" || self.side == "top" { -1.0 } else { 1.0 }
+            discard sinty.Tween(self.cardMotion, property, sign * distance, sinty.DurationMs(.Medium), .Exit)
+        }
+        if !thrown && !reduced {
+            discard sinty.Tween(self.cardMotion, "scale", 0.92, sinty.DurationMs(.Small), .Exit)
+        }
+        const length = if thrown { sinty.DurationMs(.Medium) } else { sinty.DurationMs(.Small) }
+        const fade = sinty.Tween(self.cardMotion, "opacity", 0.0, length, .Exit)
+        const card = self.share()
+        fade.OnDone(fn() void capture(card) {
+            CloseLayerWindow(card.Window)
+            card.Window.Destroy()
+        })
+    }
+
+    fn showWindow(self, picture sit.Picture, preview sit.Stack) void {
+        const handle = moveCardDraggedWindow(self.appId) else { return }
+        const card = self.share()
+        PreviewCacheDefault().Request(.Some(handle), moveCardPictureWidth(), moveCardPictureHeight(), fn(found Option<sit.Texture>) void capture(card, picture, preview) {
+            const texture = found else { return }
+            if card.cancelled() return
+            picture.SetPaintable(texture)
+            preview.SetVisibleChildName("picture")
+        })
     }
 }
 
-fn moveDraggedWindow(tracker AppWindows, app String) String {
-    const focused = tracker.Focused()
-    const windows = tracker.Windows()
-    const target = moveWindowClass(app)
-    var first = ""
-    var i = 0
-    while i < windows.Len() {
-        const key = windows.At(i)
-        i += 1
-        const current = tracker.AppId(key)
-        if !DesktopAppIdsMatch(current, app, moveWindowClass(current), target) {
-            continue
+fn moveCardLabelOf(appId String) String {
+    match gio.NewDesktopAppInfo(appId + ".desktop") {
+        Some(info): info.GetDisplayName()
+        None: text.Copy(appId)
+    }
+}
+
+fn moveCardIconOf(appId String) gio.Icon {
+    match gio.NewDesktopAppInfo(appId + ".desktop") {
+        Some(info): {
+            match info.GetIcon() {
+                Some(icon): { return icon }
+                None: {}
+            }
         }
-        if key == focused return focused
-        if first == "" { first = text.Copy(key) }
+        None: {}
+    }
+    var names = col.NewVec<String>()
+    names.Push(text.Copy(appId))
+    names.Push("application-x-executable")
+    .Themed(gio.NewThemedIconFromNames(names))
+}
+
+fn moveCardDraggedWindow(appId String) Option<String> {
+    const apps = AppSystemDefault()
+    const focused = apps.GetFocusedWindowHandle()
+    var first Option<String> = .None
+    const windows = apps.GetWindows()
+    var index = 0
+    while index < windows.Len() {
+        var handle Option<String> = .None
+        windows.Visit(index, fn(win AppSystemWindow) void capture(apps, appId, &handle) {
+            if !apps.AppIdsMatch(.Some(win.AppId()), .Some(text.Copy(appId))) return
+            handle = .Some(win.Handle())
+        })
+        index += 1
+        const found = handle else { continue }
+        match focused {
+            Some(current): {
+                if text.Equal(current, found) return .Some(found)
+            }
+            None: {}
+        }
+        if first.IsNone() { first = .Some(found) }
     }
     first
 }
 
-fn showMoveTexture(window *void, texture display.Texture) void {
-    if sinty.ObjectHas(window, "closing") return
-    const picture = sit.PictureFrom(sinty.ObjectPointer(window, "move-picture"),
-        false)
-    picture.SetPaintable(texture)
-    sit.StackFrom(sinty.ObjectPointer(window, "move-preview"),
-        false).SetVisibleChildName("picture")
-}
-
-fn moveWindowPreview(window *void) void {
-    if sinty.ObjectHas(window, "closing") return
-    const carrier = sinty.ObjectPointer(window, "move-tracker")
-    const tracker = AppWindows { carrier = gio.CancellableFrom(carrier, false) }
-    const key = moveDraggedWindow(tracker, sinty.ObjectText(window, "move-app"))
-    if key == "" return
-    const win = sit.WindowFrom(window, false)
-    RequestShellPreview(key, 240, 150,
-        fn(texture display.Texture) void capture($win) {
-        showMoveTexture(win.Pointer(), texture)
-    })
-}
-
-fn moveSnapshotTexture(reply sinty.Variant) Option<display.Texture> {
-    if !reply.Is("(v)") return .None
-    const pictures = reply.At(0).Unboxed()
-    if !pictures.Is("a(siiay)") return .None
-    var i = 0
-    while i < pictures.Len() {
-        const item = pictures.At(i)
-        i += 1
-        const width = item.At(1).Int32()
-        const height = item.At(2).Int32()
-        if width <= 0 || height <= 0 continue
-        const pixels = item.At(3)
-        const stride = i64.From(width) * 4
-        if stride > 2147483647 || i64.From(pixels.Len()) != stride * i64.From(
-            height) {
-            continue
-        }
-        const bytes = u64.From(stride) else { continue }
-        const data = sinty.VariantBytes(pixels)
-        return .Some(display.NewMemoryTexture(width, height, .R8G8B8A8, data,
-            bytes))
+fn moveCardText(mode String, appName String, device String) [2]String {
+    if mode == "move" {
+        return [gio.StrdupPrintf(gio.Gettext("Let Go to Move %s to %s"), [gio.PrintfS(appName), gio.PrintfS(device)]),
+            gio.Gettext("It closes here and continues there in the same state.")]
     }
-    .None
+    if mode == "cast" {
+        return [gio.StrdupPrintf(gio.Gettext("Let Go to Use %s on %s"), [gio.PrintfS(appName), gio.PrintfS(device)]),
+            gio.Gettext("It runs here and shows there.")]
+    }
+    if mode == "close" {
+        return [gio.StrdupPrintf(gio.Gettext("Let Go to Stop Showing %s Here"), [gio.PrintfS(appName)]),
+            gio.Gettext("It keeps running on its original device.")]
+    }
+    [gio.StrdupPrintf(gio.Gettext("%s Cannot Move to %s"), [gio.PrintfS(appName), gio.PrintfS(device)]), ""]
 }
 
-fn finishMoveSnapshot(window *void, reply Option<sinty.Variant>) void {
-    if sinty.ObjectHas(window, "closing") return
-    match reply {
-        Some(value): {
-            match moveSnapshotTexture(value) {
-                Some(texture): {
-                    showMoveTexture(window, texture)
-                    return
-                }
-                None: {}
-            }
-        }
+fn newMoveCard(app sit.Application, deviceId String, appId String, mode String, output String, side String, position f64) MoveCard {
+    const window = sit.NewWindow()
+    window.SetApplication(.Some(app))
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-move-card")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    match edgeApproachMonitorNamed(output) {
+        Some(monitor): sit.LayerSetMonitor(window, monitor)
         None: {}
     }
-    moveWindowPreview(window)
-}
-
-fn moveSnapshot(state *void, window *void, app String) void {
-    const bus = sinty.ObjectPointer(state, "edge-session")
-    if isNull(bus) || !gio.ApplicationIdIsValid(app) {
-        moveWindowPreview(window)
-        return
-    }
-    const path = "/" + texts.Replace(texts.Replace(app, ".", "/"), "-", "_")
-    const win = sit.WindowFrom(window, false)
-    const cancel = gio.NewCancellable()
-    sinty.SetObjectReference(window, "edge-cancel", cancel.Pointer())
-    sinty.CallCancellable(sinty.BorrowBus(bus), app, path,
-        "dev.sinty.Migration1", "Snapshot",
-        sinty.VariantTuple0(), sinty.BusCallNoAutoStart(), 5000, cancel,
-        fn(reply Option<sinty.Variant>, problem String) void capture($win) {
-            discard problem
-            finishMoveSnapshot(win.Pointer(), reply)
-        })
-}
-
-fn moveCardPicture(card sit.Box, window *void, app String) String {
+    const vertical = side == "left" || side == "right"
+    sit.LayerSetAnchor(window, .Left, side == "left" || !vertical)
+    sit.LayerSetAnchor(window, .Right, side == "right")
+    sit.LayerSetAnchor(window, .Top, side == "top" || vertical)
+    sit.LayerSetAnchor(window, .Bottom, side == "bottom")
+    window.SetCanTarget(false)
+    window.AddCssClass("singularity")
+    window.AddCssClass("edge-chooser-window")
+    const card = sit.NewBox(.Vertical, 8)
+    card.AddCssClass("edge-chooser")
+    card.SetSizeRequest(moveCardPictureWidth() + 20, -1)
+    sinty.TrackBackgroundEffect(window, fn() col.Vec<sit.WidgetRef> capture(card) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(card.AsWidget())
+        shapes
+    })
     const picture = sit.NewPicture()
     picture.AddCssClass("edge-window")
     picture.SetContentFit(.Contain)
     picture.SetCanShrink(true)
-    picture.SetSizeRequest(-1, 150)
-    const icon = sit.NewImageFromIconName("application-x-executable")
-    if sit.IconThemeGetForDisplay(card.GetDisplay()).HasIcon(app) {
-        icon.SetFromIconName(app)
-    }
-    var label = text.Copy(app)
-    match gio.DesktopAppInfoNew(app + ".desktop") {
-        Some(info): {
-            label = info.GetDisplayName()
-            match info.GetIcon() {
-                Some(found): icon.SetFromGicon(found)
-                None: {}
-            }
-        }
-        None: {}
-    }
+    picture.SetSizeRequest(-1, moveCardPictureHeight())
+    const icon = sit.NewImageFromGicon(moveCardIconOf(appId))
     icon.SetPixelSize(96)
-    icon.SetSizeRequest(-1, 150)
+    icon.SetSizeRequest(-1, moveCardPictureHeight())
     const preview = sit.NewStack()
-    discard preview.AddNamed(sinty.NewClamp(picture, 240), "picture")
-    discard preview.AddNamed(icon, "icon")
+    preview.AddNamed(sinty.NewClamp(picture, moveCardPictureWidth()), "picture")
+    preview.AddNamed(icon, "icon")
     preview.SetVisibleChildName("icon")
     card.Append(preview)
-    sinty.SetObjectPointer(window, "move-picture", picture.Pointer())
-    sinty.SetObjectPointer(window, "move-preview", preview.Pointer())
-    label
-}
-
-fn moveCardHeading(mode String, app String, device String) String {
-    if mode == "close" {
-        return texts.Replace(i18n.Tr("Let Go to Stop Showing %s Here"), "%s",
-            app)
+    var device = gio.Gettext("the other device")
+    match services.NearbyClientDefault().Find(deviceId) {
+        Some(found): { device = text.Copy(found.Name) }
+        None: {}
     }
-    var message = i18n.Tr("%s Cannot Move to %s")
-    if mode == "move" { message = i18n.Tr("Let Go to Move %s to %s") }
-    if mode == "cast" { message = i18n.Tr("Let Go to Use %s on %s") }
-    const at = match text.Find(message, "%s") {
-        Some(found): found
-        None: {
-            return texts.Replace(texts.Replace(message, "%1$s", app), "%2$s",
-                device)
-        }
-    }
-    const suffix = texts.Slice(message, at + 2, text.ByteLen(message))
-    texts.Slice(message, 0, at) + app + texts.Replace(suffix, "%s", device)
-}
-
-fn moveCardDetail(mode String) String {
-    if mode == "move" {
-        return i18n.Tr("It closes here and continues there in the same state.")
-    }
-    if mode == "cast" return i18n.Tr("It runs here and shows there.")
-    if mode == "close" {
-        return i18n.Tr("It keeps running on its original device.")
-    }
-    ""
-}
-
-fn openMoveCard(
-    state *void,
-    client services.NearbyClient,
-    device String,
-    app String,
-    mode String,
-    args sinty.Variant
-) void {
-    const side = args.At(5).Text()
-    if !edgeSide(side) return
-    edgeDismiss(state, "edge-move", false)
-    const win = edgeWindow(state, "edge-move", "singularity-move-card",
-        "edge-chooser-window", false)
-    const window = win.Pointer()
-    sinty.SetObjectText(window, "move-device", device)
-    sinty.SetObjectText(window, "move-app", app)
-    sinty.SetObjectReference(window, "move-tracker", sinty.ObjectPointer(state,
-        "edge-tracker"))
-    discard win.ConnectDestroy(fn() void capture(window) {
-        sinty.SetObjectNumber(window, "closing", 1.0)
-        const cancel = sinty.ObjectPointer(window, "edge-cancel")
-        if !isNull(cancel) { gio.CancellableFrom(cancel, false).Cancel() }
-    })
-    edgePassThrough(win)
-    const card = edgeCard(win, side, 8)
-    const label = moveCardPicture(card, window, app)
-    const destination = match client.Find(device) {
-        Some(found): text.Copy(found.Name)
-        None: i18n.Tr("the other device")
-    }
-    const title = sit.NewLabel(moveCardHeading(mode, label, destination))
+    const words = moveCardText(mode, moveCardLabelOf(appId), device)
+    const title = sit.NewLabel(words[0])
     title.AddCssClass("heading")
     title.SetWrap(true)
     title.SetMaxWidthChars(26)
@@ -219,27 +240,84 @@ fn openMoveCard(
     title.SetMarginStart(6)
     title.SetMarginEnd(6)
     card.Append(title)
-    card.Append(edgeHint(moveCardDetail(mode), 6, 4))
-    edgePlaceCard(win, args.At(4).Text(), side, args.At(6).Double(), false)
-    moveSnapshot(state, window, app)
-    win.Present()
+    const hint = sit.NewLabel(words[1])
+    hint.AddCssClass("dim-label")
+    hint.AddCssClass("caption")
+    hint.SetWrap(true)
+    hint.SetMaxWidthChars(30)
+    hint.SetXalign(0.0)
+    hint.SetMarginStart(6)
+    hint.SetMarginEnd(6)
+    hint.SetMarginBottom(4)
+    hint.SetVisible(words[1] != "")
+    card.Append(hint)
+    const cardMotion = sinty.NewMotionBin(card)
+    cardMotion.Widget.SetMarginTop(moveCardShadowSpace())
+    cardMotion.Widget.SetMarginBottom(moveCardShadowSpace())
+    cardMotion.Widget.SetMarginStart(moveCardShadowSpace())
+    cardMotion.Widget.SetMarginEnd(moveCardShadowSpace())
+    window.SetChild(.Some(cardMotion.Widget.AsWidget()))
+    const moveCard = MoveCard {
+        Window = window deviceId = text.Copy(deviceId) appId = text.Copy(appId) side = text.Copy(side) card = card cardMotion = cardMotion
+    }
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    var held Option<concurrent.CancellationSource> = .Some(source)
+    const key = moveCard.key()
+    moveCards.Edit(fn(&table col.Map<moveCardState>) void capture(key, &held) {
+        table.Set(text.Copy(key), moveCardState { closing = false cancel = replace held with .None })
+    })
+    const forget = text.Copy(key)
+    discard window.OnDestroy(fn() void capture($forget) {
+        moveCards.Edit(fn(&table col.Map<moveCardState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    moveCard.place(position)
+    const forFetch = moveCard.share()
+    sinty.MigrationPreviewFetch(appId, .Some(token), fn(previews col.Vec<sinty.MigrationPreview>, problem String) void capture(forFetch, picture, preview) {
+        if forFetch.cancelled() return
+        if previews.Len() > 0 {
+            previews.Visit(0, fn(first sinty.MigrationPreview) void capture(picture) { picture.SetPaintable(first.Texture) })
+            preview.SetVisibleChildName("picture")
+            return
+        }
+        if problem != "" { sit.Debug("", "move card: " + problem) }
+        forFetch.showWindow(picture, preview)
+    })
+    discard window.OnMap(fn() void capture(cardMotion) {
+        cardMotion.Widget.SetOpacity(0.0)
+        if !sinty.MotionReduced() { cardMotion.SetScale(0.88) }
+        discard sinty.Tween(cardMotion, "opacity", 1.0, sinty.DurationMs(.Small), .Enter)
+        discard sinty.Tween(cardMotion, "scale", 1.0, sinty.DurationMs(.Small), .Enter)
+    })
+    moveCard
 }
 
-fn edgeMoveCard(
-    state *void,
-    client services.NearbyClient,
-    args sinty.Variant
-) void {
-    const device = args.At(0).Text()
-    const app = args.At(1).Text()
-    const event = args.At(2).Text()
-    const mode = args.At(3).Text()
-    if event == "entered" {
-        openMoveCard(state, client, device, app, mode, args)
-        return
-    }
-    const window = sinty.ObjectPointer(state, "edge-move")
-    if isNull(window) || sinty.ObjectText(window, "move-device") != device ||
-        sinty.ObjectText(window, "move-app") != app { return }
-    edgeDismiss(state, "edge-move", event == "dropped" && mode != "")
+/// MoveCard.start(app): follows apps dragged across an edge toward a nearby device.
+fn MoveCardStart(app sit.Application) void {
+    services.NearbyClientDefault().OnAppDragged(fn(drag services.NearbyAppDrag) void capture(app) {
+        if drag.State == "entered" {
+            if !InputSidesHas(drag.Side) return
+            var previous Option<MoveCard> = .None
+            moveCardCurrent.Edit(fn(&current Option<MoveCard>) void capture(&previous) { previous = replace current with .None })
+            match previous {
+                Some(open): open.Dismiss(false)
+                None: {}
+            }
+            const card = newMoveCard(app, drag.DeviceId, drag.AppId, drag.Mode, drag.Output, drag.Side, drag.Position)
+            var pending Option<MoveCard> = .Some(card.share())
+            moveCardCurrent.Edit(fn(&current Option<MoveCard>) void capture(&pending) { current = replace pending with .None })
+            card.Window.Present()
+            return
+        }
+        var found Option<MoveCard> = .None
+        moveCardCurrent.Edit(fn(&current Option<MoveCard>) void capture(&found) {
+            match current {
+                Some(open): { found = .Some(open.share()) }
+                None: {}
+            }
+        })
+        const open = found else { return }
+        if open.deviceId != drag.DeviceId || open.appId != drag.AppId return
+        open.Dismiss(drag.State == "dropped" && drag.Mode != "")
+    })
 }

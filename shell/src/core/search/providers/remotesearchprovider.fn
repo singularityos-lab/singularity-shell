@@ -1,0 +1,539 @@
+package shell
+
+import keyfile
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.text
+import texts
+
+fn remoteSearchIface() String { "dev.sinty.SearchProvider1" }
+fn remoteSearchQueryTimeoutMs() i32 { 2500 }
+fn remoteSearchMaxResults() i32 { 5 }
+
+/// RemoteSearchProviderInfo: one [Search Provider] file of an installed app.
+struct RemoteSearchProviderInfo implements col.Cloner<RemoteSearchProviderInfo> {
+    Id String
+    DesktopId String
+    BusName String
+    ObjectPath String
+    DefaultDisabled bool
+    Name String
+    AppIcon Option<gio.Icon>
+
+    fn Clone(self) RemoteSearchProviderInfo {
+        RemoteSearchProviderInfo {
+            Id = text.Copy(self.Id) DesktopId = text.Copy(self.DesktopId) BusName = text.Copy(self.BusName)
+            ObjectPath = text.Copy(self.ObjectPath) DefaultDisabled = self.DefaultDisabled Name = text.Copy(self.Name)
+            AppIcon = self.AppIcon
+        }
+    }
+}
+
+/// RemoteSearchProviderInfo.load.
+fn RemoteSearchProviderInfoLoad(path String) Option<RemoteSearchProviderInfo> {
+    const group = "Search Provider"
+    const file = match keyfile.Open(path, keyfile.NoFlags()) {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", "Search provider " + path + ": " + problem.Message)
+            return .None
+        }
+    }
+    if !file.HasGroup(group) return .None
+    var version = 1
+    if file.HasKey(group, "Version") {
+        match file.Integer(group, "Version") {
+            Ok(found): { version = found }
+            Err(problem): {
+                sit.Warning("", "Search provider " + path + ": " + problem.Message)
+                return .None
+            }
+        }
+    }
+    if version != 1 {
+        sit.Warning("", gio.StrdupPrintf("Search provider %s: unsupported version %d", [gio.PrintfS(path), gio.PrintfD(i64.From(version))]))
+        return .None
+    }
+    const desktopId = match file.String(group, "DesktopId") {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", "Search provider " + path + ": " + problem.Message)
+            return .None
+        }
+    }
+    const busName = match file.String(group, "BusName") {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", "Search provider " + path + ": " + problem.Message)
+            return .None
+        }
+    }
+    const objectPath = match file.String(group, "ObjectPath") {
+        Ok(found): found
+        Err(problem): {
+            sit.Warning("", "Search provider " + path + ": " + problem.Message)
+            return .None
+        }
+    }
+    var defaultDisabled = false
+    if file.HasKey(group, "DefaultDisabled") {
+        match file.Boolean(group, "DefaultDisabled") {
+            Ok(found): { defaultDisabled = found }
+            Err(problem): {
+                sit.Warning("", "Search provider " + path + ": " + problem.Message)
+                return .None
+            }
+        }
+    }
+    const baseName = gio.PathBasename(path)
+    const id = remoteSearchStem(baseName)
+    if !sinty.IsObjectPath(objectPath) || !gio.DbusIsName(busName) {
+        sit.Warning("", gio.StrdupPrintf("Search provider %s: invalid bus name or object path", [gio.PrintfS(path)]))
+        return .None
+    }
+    const app = AppSystemDefault().GetAppInfo(desktopId) else {
+        sit.Debug("", gio.StrdupPrintf("Search provider %s: app %s is not installed", [gio.PrintfS(path), gio.PrintfS(desktopId)]))
+        return .None
+    }
+    .Some(RemoteSearchProviderInfo {
+        Id = id DesktopId = desktopId BusName = busName ObjectPath = objectPath DefaultDisabled = defaultDisabled
+        Name = app.GetDisplayName() AppIcon = app.GetIcon()
+    })
+}
+
+fn remoteSearchStem(name String) String {
+    var dot u64 = 0
+    var found = false
+    var index u64 = 0
+    while index < text.ByteLen(name) {
+        const code = text.ByteAt(name, index) else { break }
+        if code == 46 {
+            dot = index
+            found = true
+        }
+        index += 1
+    }
+    if !found return text.Copy(name)
+    const head = text.Slice(name, 0, dot) else { return text.Copy(name) }
+    text.Copy(head)
+}
+
+/// RemoteSearchProviderInfo.load_all.
+fn RemoteSearchProviderInfoLoadAll() col.Vec<RemoteSearchProviderInfo> {
+    var all = col.NewVec<RemoteSearchProviderInfo>()
+    const paths = sinty.RuntimeFindDataFiles("singularity/search-providers", ".ini")
+    var index = 0
+    while index < paths.Len() {
+        match RemoteSearchProviderInfoLoad(paths.At(index)) {
+            Some(info): all.Push(info)
+            None: {}
+        }
+        index += 1
+    }
+    all
+}
+
+struct remoteSearchMemory {
+    terms texts.List
+    ids texts.List
+}
+
+@threadlocal
+var remoteSearchMemories col.Map<remoteSearchMemory> = col.NewMap<remoteSearchMemory>()
+
+fn remoteSearchRemembered(id String) remoteSearchMemory {
+    remoteSearchMemories.Edit(fn(&memories col.Map<remoteSearchMemory>) remoteSearchMemory capture(id) {
+        var found = remoteSearchMemory { terms = texts.NewList() ids = texts.NewList() }
+        discard memories.Visit(id, fn(value remoteSearchMemory) void capture(&found) {
+            found = remoteSearchMemory { terms = value.terms.Copy() ids = value.ids.Copy() }
+        })
+        found
+    })
+}
+
+fn remoteSearchRemember(id String, terms texts.List, ids texts.List) void {
+    remoteSearchMemories.Edit(fn(&memories col.Map<remoteSearchMemory>) void capture(id, terms, ids) {
+        memories.Set(text.Copy(id), remoteSearchMemory { terms = terms.Copy() ids = ids.Copy() })
+    })
+}
+
+fn remoteSearchSplitTerms(query String) texts.List {
+    var terms = texts.NewList()
+    gio.StrSplitSet(gio.StrStrip(query), " \t\n").Each(fn(index i32, term String) void capture(&terms) {
+        discard index
+        if term != "" { terms.Append(text.Copy(term)) }
+    })
+    terms
+}
+
+fn remoteSearchRefines(previous texts.List, terms texts.List) bool {
+    if terms.Len() < previous.Len() return false
+    var index = 0
+    while index < previous.Len() {
+        if !text.StartsWith(terms.At(index), previous.At(index)) return false
+        index += 1
+    }
+    true
+}
+
+fn remoteSearchCancelled(cancellation Option<concurrent.Cancellation>) bool {
+    match cancellation {
+        Some(token): token.IsRequested()
+        None: false
+    }
+}
+
+/// RemoteSearchProvider.event_time.
+fn RemoteSearchProviderEventTime() u32 {
+    const millis = gio.GetMonotonicTime() / 1000
+    u32.From(millis & 4294967295) else { 0 }
+}
+
+/// RemoteSearchProvider: a provider served by an app over dev.sinty.SearchProvider1.
+fn NewRemoteSearchProvider(info RemoteSearchProviderInfo) sinty.SearchProvider {
+    const held = info.Clone()
+    sinty.NewSearchProvider(info.Id, info.Name, .Remote, fn(query String, $cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void capture(held) {
+        remoteSearch(held, query, cancellation, $done)
+    })
+}
+
+fn remoteSearch(info RemoteSearchProviderInfo, query String, cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    const terms = remoteSearchSplitTerms(query)
+    if terms.Len() == 0 {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    const bus = sinty.SessionBus() else {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    const memory = remoteSearchRemembered(info.Id)
+    var method = "GetInitialResultSet"
+    var parameters = sinty.VariantTuple1(sinty.VariantStrings(terms))
+    if memory.ids.Len() > 0 && remoteSearchRefines(memory.terms, terms) {
+        method = "GetSubsearchResultSet"
+        parameters = sinty.VariantTuple2(sinty.VariantStrings(memory.ids), sinty.VariantStrings(terms))
+    }
+    const held = info.Clone()
+    bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), method, parameters, 0, remoteSearchQueryTimeoutMs(),
+        fn(reply Option<sinty.Variant>, problem String) void capture(held, terms, cancellation, bus, $done) {
+            if remoteSearchCancelled(cancellation) {
+                done(col.NewVec<sinty.SearchResult>())
+                return
+            }
+            const value = reply else {
+                sit.Warning("", "Search provider " + held.Name + " error: " + problem)
+                done(col.NewVec<sinty.SearchResult>())
+                return
+            }
+            const ids = value.At(0).Strings()
+            remoteSearchRemember(held.Id, terms, ids)
+            if ids.Len() == 0 {
+                done(col.NewVec<sinty.SearchResult>())
+                return
+            }
+            var wanted = texts.NewList()
+            var index = 0
+            while index < ids.Len() && index < remoteSearchMaxResults() {
+                wanted.Append(ids.At(index))
+                index += 1
+            }
+            bus.CallWith(held.BusName, held.ObjectPath, remoteSearchIface(), "GetResultMetas",
+                sinty.VariantTuple1(sinty.VariantStrings(wanted)), 0, remoteSearchQueryTimeoutMs(),
+                fn(metasReply Option<sinty.Variant>, metasProblem String) void capture(held, terms, cancellation, $done) {
+                    if remoteSearchCancelled(cancellation) {
+                        done(col.NewVec<sinty.SearchResult>())
+                        return
+                    }
+                    const metasValue = metasReply else {
+                        sit.Warning("", "Search provider " + held.Name + " error: " + metasProblem)
+                        done(col.NewVec<sinty.SearchResult>())
+                        return
+                    }
+                    const metas = metasValue.At(0)
+                    var results = col.NewVec<sinty.SearchResult>()
+                    var images = col.NewVec<remotePreviewImage>()
+                    var position = 0
+                    while position < metas.Len() {
+                        match remoteBuildResult(held, metas.At(position), terms, position) {
+                            Some(built): {
+                                match built.image {
+                                    Some(image): images.Push(remotePreviewImage { index = results.Len() path = text.Copy(image) large = built.large })
+                                    None: {}
+                                }
+                                results.Push(built.result)
+                            }
+                            None: {}
+                        }
+                        position += 1
+                    }
+                    remoteLoadPreviews(results, images, 0, cancellation, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+                })
+        })
+}
+
+struct remotePreviewImage {
+    index i32
+    path String
+    large bool
+}
+
+struct remoteBuilt {
+    result sinty.SearchResult
+    image Option<String>
+    large bool
+}
+
+fn remoteLoadPreviews(results col.Vec<sinty.SearchResult>, images col.Vec<remotePreviewImage>, next i32, cancellation Option<concurrent.Cancellation>, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    if next >= images.Len() {
+        done($results)
+        return
+    }
+    var image = remotePreviewImage { index = -1 path = "" large = false }
+    images.Visit(next, fn(found remotePreviewImage) void capture(&image) {
+        image = remotePreviewImage { index = found.index path = text.Copy(found.path) large = found.large }
+    })
+    var path = text.Copy(image.path)
+    if !text.StartsWith(image.path, "/") {
+        match gio.FileUriPath(image.path) {
+            Some(found): { path = found }
+            None: {}
+        }
+    }
+    const shown = text.Copy(image.path)
+    const target = image.index
+    const large = image.large
+    sinty.RunWithResult<Result<own bytes.Bytes, gio.GioError>>(fn() Result<own bytes.Bytes, gio.GioError> capture(path) {
+        gio.FileGetContents(path)
+    }, fn($loaded Result<own bytes.Bytes, gio.GioError>) void capture(results, images, next, cancellation, shown, target, large, $done) {
+        if remoteSearchCancelled(cancellation) {
+            done(col.NewVec<sinty.SearchResult>())
+            return
+        }
+        var updated = results
+        match loaded {
+            Ok(data): {
+                match sit.NewTextureFromBytes(data) {
+                    Ok(texture): {
+                        var preview = sinty.SearchResultPreviewForPaintable(texture.AsPaintable())
+                        preview.Large = large
+                        updated.Edit(target, fn(&result sinty.SearchResult) void capture(preview) { result.Preview = .Some(preview) })
+                    }
+                    Err(problem): sit.Debug("", "Search preview " + shown + ": " + problem.Message)
+                }
+            }
+            Err(problem): sit.Debug("", "Search preview " + shown + ": " + problem.Message)
+        }
+        remoteLoadPreviews(updated, images, next + 1, cancellation, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+    })
+}
+
+fn remoteBuildResult(info RemoteSearchProviderInfo, meta sinty.Variant, terms texts.List, index i32) Option<remoteBuilt> {
+    const idValue = meta.Lookup("id") else { return .None }
+    const nameValue = meta.Lookup("name") else { return .None }
+    if !idValue.Is("s") || !nameValue.Is("s") return .None
+    const resultId = idValue.Text()
+    const title = nameValue.Text()
+    var description Option<String> = .None
+    match meta.Lookup("description") {
+        Some(found): { if found.Is("s") { description = .Some(found.Text()) } }
+        None: {}
+    }
+    var icon Option<gio.Icon> = .None
+    match meta.Lookup("icon") {
+        Some(found): { icon = sinty.VariantIcon(found) }
+        None: {}
+    }
+    match icon {
+        Some(_): {}
+        None: { icon = info.AppIcon }
+    }
+    var result = sinty.NewSearchResultFrom(info.Id, info.Name, title, description, .None, icon, .None)
+    var score = 19.0 - reals.Of(i64.From(index)) * 0.01
+    match meta.Lookup("score") {
+        Some(found): { if found.Is("d") { score = reals.Smaller(found.Double(), 60.0) } }
+        None: {}
+    }
+    result.Score = score
+    match meta.Lookup("keeps-open") {
+        Some(found): { if found.Is("b") { result.KeepsOpen = found.Bool() } }
+        None: {}
+    }
+    result.Preview = remoteBuildPreview(meta)
+    var image Option<String> = .None
+    var large = false
+    const previewMissing = match result.Preview {
+        Some(_): false
+        None: true
+    }
+    if previewMissing {
+        match meta.Lookup("preview-image") {
+            Some(found): {
+                if found.Is("s") {
+                    image = .Some(found.Text())
+                    large = meta.LookupBool("preview-large", false)
+                }
+            }
+            None: {}
+        }
+    }
+    match meta.Lookup("actions") {
+        Some(actions): {
+            if actions.Is("a(sss)") {
+                var position = 0
+                while position < actions.Len() {
+                    const entry = actions.At(position)
+                    const actionId = entry.At(0).Text()
+                    const label = entry.At(1).Text()
+                    const iconName = entry.At(2).Text()
+                    var named Option<String> = .None
+                    if iconName != "" { named = .Some(iconName) }
+                    result.AddAction(NewRemoteSearchAction(info, resultId, actionId, label, named, terms))
+                    position += 1
+                }
+            }
+        }
+        None: {}
+    }
+    const held = info.Clone()
+    const activatedId = text.Copy(resultId)
+    const activatedTerms = terms.Copy()
+    result.SetActivateOverride(fn() void capture(held, activatedId, activatedTerms) {
+        var builder = sinty.NewVariantBuilder("r")
+        builder.Add(sinty.VariantText(activatedId))
+        builder.Add(sinty.VariantStrings(activatedTerms))
+        builder.Add(sinty.VariantUint32(RemoteSearchProviderEventTime()))
+        RemoteSearchProviderCallActivation(held, "ActivateResult", builder.End())
+    })
+    .Some(remoteBuilt { result = result image = image large = large })
+}
+
+fn remoteBuildPreview(meta sinty.Variant) Option<sinty.SearchResultPreview> {
+    const kind = remoteBuildPreviewKind(meta) else { return .None }
+    var preview = kind
+    match meta.Lookup("preview-large") {
+        Some(found): { if found.Is("b") { preview.Large = found.Bool() } }
+        None: {}
+    }
+    .Some(preview)
+}
+
+fn remoteBuildPreviewKind(meta sinty.Variant) Option<sinty.SearchResultPreview> {
+    match meta.Lookup("preview-color") {
+        Some(found): {
+            if found.Is("s") {
+                match sinty.SearchResultPreviewForColor(found.Text()) {
+                    Some(preview): { return .Some(preview) }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    match meta.Lookup("preview-icon") {
+        Some(found): {
+            match sinty.VariantIcon(found) {
+                Some(icon): { return .Some(sinty.SearchResultPreviewForIcon(icon)) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    match meta.Lookup("preview-text") {
+        Some(found): { if found.Is("s") { return .Some(sinty.SearchResultPreviewForText(found.Text())) } }
+        None: {}
+    }
+    .None
+}
+
+/// RemoteSearchProvider.call_activation.
+fn RemoteSearchProviderCallActivation(info RemoteSearchProviderInfo, method String, parameters sinty.Variant) void {
+    const bus = sinty.SessionBus() else {
+        sit.Warning("", "Search provider " + info.Id + ": " + method + " failed: no session bus")
+        return
+    }
+    const id = text.Copy(info.Id)
+    const called = text.Copy(method)
+    bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), method, parameters, 0, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(id, called) {
+            const value = reply else {
+                sit.Warning("", "Search provider " + id + ": " + called + " failed: " + problem)
+                return
+            }
+            remoteSearchApplyReply(value.At(0))
+        })
+}
+
+/// RemoteSearchProvider.launch_search.
+fn RemoteSearchProviderLaunchSearch(info RemoteSearchProviderInfo, terms texts.List) void {
+    const bus = sinty.SessionBus() else {
+        sit.Warning("", "Search provider " + info.Id + ": LaunchSearch failed: no session bus")
+        return
+    }
+    bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), "LaunchSearch",
+        sinty.VariantTuple2(sinty.VariantStrings(terms), sinty.VariantUint32(RemoteSearchProviderEventTime())), 0, 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn remoteSearchApplyReply(reply sinty.Variant) void {
+    const copied = reply.Lookup("copy-text") else { return }
+    if !copied.Is("s") return
+    const sensitive = reply.LookupBool("copy-sensitive", false)
+    var clearAfter u32 = 0
+    match reply.Lookup("copy-clear-after") {
+        Some(found): { if found.Is("u") { clearAfter = found.Uint32() } }
+        None: {}
+    }
+    SearchClipboardCopy(copied.Text(), sensitive, clearAfter)
+}
+
+/// RemoteSearchAction.
+fn NewRemoteSearchAction(info RemoteSearchProviderInfo, resultId String, actionId String, label String, iconName Option<String>, terms texts.List) sinty.SearchAction {
+    const made = sinty.NewSearchAction(actionId, label, iconName)
+    const held = info.Clone()
+    const result = text.Copy(resultId)
+    const command = text.Copy(actionId)
+    const words = terms.Copy()
+    made.SetActivateOverride(fn() void capture(held, result, command, words) {
+        var builder = sinty.NewVariantBuilder("r")
+        builder.Add(sinty.VariantText(result))
+        builder.Add(sinty.VariantText(command))
+        builder.Add(sinty.VariantStrings(words))
+        builder.Add(sinty.VariantUint32(RemoteSearchProviderEventTime()))
+        RemoteSearchProviderCallActivation(held, "ActivateAction", builder.End())
+    })
+    made
+}
+
+/// SearchClipboard.copy: puts text on the clipboard, marked secret when sensitive, cleared after clearAfter seconds.
+fn SearchClipboardCopy(value String, sensitive bool, clearAfter u32) void {
+    const display = sit.DisplayGetDefault() else { return }
+    const clipboard = display.GetClipboard()
+    var provider = sit.NewContentProviderForValue(sit.ContentValueOfString(value))
+    if sensitive {
+        provider = sit.NewContentProviderUnion([
+            sit.NewContentProviderForValue(sit.ContentValueOfString(value)),
+            sit.NewContentProviderForBytes("x-kde-passwordManagerHint", bytes.FromText("secret"))
+        ])
+    }
+    discard clipboard.SetContent(provider)
+    if clearAfter == 0 return
+    const providerId = provider.Id
+    discard sit.AddTimeoutSeconds(0, clearAfter, fn() bool capture(clipboard, providerId) {
+        match clipboard.GetContent() {
+            Some(current): {
+                if current.Id == providerId { discard clipboard.UnsetContent() }
+            }
+            None: {}
+        }
+        false
+    })
+}
