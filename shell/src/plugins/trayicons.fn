@@ -1,0 +1,594 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn trayWatcherName() String { "org.kde.StatusNotifierWatcher" }
+fn trayWatcherPath() String { "/StatusNotifierWatcher" }
+fn trayItemInterface() String { "org.kde.StatusNotifierItem" }
+
+fn trayWatcherXml() String {
+    "<node><interface name=\"org.kde.StatusNotifierWatcher\">" +
+    "<method name=\"RegisterStatusNotifierItem\"><arg type=\"s\" name=\"service\" direction=\"in\"/></method>" +
+    "<method name=\"RegisterStatusNotifierHost\"><arg type=\"s\" name=\"service\" direction=\"in\"/></method>" +
+    "<signal name=\"StatusNotifierItemRegistered\"><arg type=\"s\" name=\"service\"/></signal>" +
+    "<signal name=\"StatusNotifierItemUnregistered\"><arg type=\"s\" name=\"service\"/></signal>" +
+    "<signal name=\"StatusNotifierHostRegistered\"/><signal name=\"StatusNotifierHostUnregistered\"/>" +
+    "<property type=\"as\" name=\"RegisteredStatusNotifierItems\" access=\"read\"/>" +
+    "<property type=\"b\" name=\"IsStatusNotifierHostRegistered\" access=\"read\"/>" +
+    "<property type=\"i\" name=\"ProtocolVersion\" access=\"read\"/>" +
+    "</interface></node>"
+}
+
+/// An app in the tray. Its properties come from the cache of the proxy.
+struct trayItem {
+    key String
+    busName String
+    button sit.Button
+    image sit.Image
+    proxy Option<sinty.BusProxy>
+    menuPath String
+    themePath String
+    watch u32
+}
+
+struct trayState {
+    container Option<sit.Box>
+    export Option<own sinty.Export>
+    owned u32
+    hosts texts.List
+    hostWatches col.Vec<u32>
+    items col.Vec<trayItem>
+}
+
+@threadlocal
+var tray trayState = trayState {
+    container = .None export = .None owned = 0 hosts = texts.NewList()
+    hostWatches = col.NewVec<u32>() items = col.NewVec<trayItem>()
+}
+
+fn trayIndex(items col.Vec<trayItem>, key String) i32 {
+    var at = -1
+    items.Each(fn(index i32, item trayItem) void capture(key, &at) {
+        if text.Equal(item.key, key) { at = index }
+    })
+    at
+}
+
+fn trayWith(key String, use fn(&trayItem) void) void {
+    tray.Edit(fn(&state trayState) void capture(key, use) {
+        const at = trayIndex(state.items, key)
+        if at >= 0 { discard state.items.Edit(at, use) }
+    })
+}
+
+fn trayProxy(key String) Option<sinty.BusProxy> {
+    var found Option<sinty.BusProxy> = .None
+    trayWith(key, fn(&item trayItem) void capture(&found) {
+        match item.proxy {
+            Some(proxy): { found = .Some(proxy) }
+            None: {}
+        }
+    })
+    found
+}
+
+fn trayEmit(member String, parameters sinty.Variant) void {
+    const bus = sinty.SessionBus() else { return }
+    bus.Emit(trayWatcherPath(), trayWatcherName(), member, parameters)
+}
+
+fn trayProperties() sinty.Variant {
+    var names = sinty.NewVariantBuilder("as")
+    var hosted = false
+    tray.With(fn(state trayState) void capture(&names, &hosted) {
+        state.items.Each(fn(index i32, item trayItem) void capture(&names) {
+            discard index
+            names.Add(sinty.VariantText(item.key))
+        })
+        hosted = state.hosts.Len() > 0
+    })
+    var properties = sinty.NewVariantBuilder("a{sv}")
+    properties.AddEntry("RegisteredStatusNotifierItems", names.End())
+    properties.AddEntry("IsStatusNotifierHostRegistered", sinty.VariantBool(hosted))
+    properties.AddEntry("ProtocolVersion", sinty.VariantInt32(0))
+    properties.End()
+}
+
+fn trayAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Interface == "org.freedesktop.DBus.Properties" {
+        const properties = trayProperties()
+        if call.Method == "GetAll" {
+            call.ReturnPropertiesAll(properties)
+            return
+        }
+        const name = parameters.At(1).Text()
+        const value = properties.Lookup(name) else {
+            call.FailNoSuchProperty(name)
+            return
+        }
+        if call.Method == "Get" {
+            call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+            return
+        }
+        call.FailPropertyNotWritable(name)
+        return
+    }
+    if call.Method == "RegisterStatusNotifierItem" {
+        const target = parameters.At(0).Text()
+        const sender = text.Copy(call.Sender)
+        call.ReturnEmpty()
+        if text.StartsWith(target, "/") {
+            trayRegister(sender, target)
+            return
+        }
+        trayRegister(target, "/StatusNotifierItem")
+        return
+    }
+    if call.Method == "RegisterStatusNotifierHost" {
+        trayRegisterHost(parameters.At(0).Text())
+        call.ReturnEmpty()
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+fn trayRegisterHost(target String) void {
+    const bus = sinty.SessionBus() else { return }
+    const known = tray.Edit(fn(&state trayState) bool capture(target) {
+            if systemViewListContains(state.hosts, target) return true
+            state.hosts.Append(text.Copy(target))
+            false
+        })
+    if known return
+    trayEmit("StatusNotifierHostRegistered", sinty.VariantTuple0())
+    const watch = bus.WatchNameWith(target, fn(name String, owner String) void {
+            discard name
+            discard owner
+        }, fn(name String) void {
+            tray.Edit(fn(&state trayState) void capture(name) {
+                var kept = texts.NewList()
+                var index = 0
+                while index < state.hosts.Len() {
+                    if !text.Equal(state.hosts.At(index), name) { kept.Append(text.Copy(state.hosts.At(index))) }
+                    index += 1
+                }
+                state.hosts = kept
+            })
+        })
+    tray.Edit(fn(&state trayState) void capture(watch) { state.hostWatches.Push(watch) })
+}
+
+fn trayRegister(busName String, path String) void {
+    const bus = sinty.SessionBus() else { return }
+    const key = busName + "\n" + path
+    const known = tray.With(fn(state trayState) bool capture(key) { trayIndex(state.items, key) >= 0 })
+    if known return
+    const container = tray.With(fn(state trayState) Option<sit.Box> { state.container }) else { return }
+    const button = sit.NewButton()
+    button.AddCssClass("flat")
+    button.AddCssClass("tray-icon")
+    const image = sit.NewImageFromIconName("image-loading-symbolic")
+    image.SetPixelSize(16)
+    button.SetChild(image.AsWidget())
+    const clicked = text.Copy(key)
+    discard button.OnClicked(fn() void capture($clicked) { trayAsk(clicked, "Activate") })
+    const secondary = sit.NewGestureClick()
+    secondary.SetButton(3)
+    const pressed = text.Copy(key)
+    discard secondary.OnPressed(fn(count i32, x f64, y f64) void capture($pressed) {
+        discard count
+        discard x
+        discard y
+        trayMenu(pressed)
+    })
+    button.AddController(secondary)
+    var pending Option<trayItem> = .Some(trayItem {
+        key = text.Copy(key) busName = text.Copy(busName) button = button image = image
+        proxy = .None menuPath = "" themePath = "" watch = 0
+    })
+    tray.Edit(fn(&state trayState) void capture(&pending) {
+        const made = replace pending with .None else { return }
+        state.items.Push($made)
+    })
+    container.Append(button)
+    trayEmit("StatusNotifierItemRegistered", sinty.VariantTuple1(sinty.VariantText(key)))
+    const gone = text.Copy(key)
+    const watch = bus.WatchNameWith(busName, fn(name String, owner String) void {
+            discard name
+            discard owner
+        }, fn(name String) void capture($gone) {
+            discard name
+            trayUnregister(gone)
+        })
+    trayWith(key, fn(&item trayItem) void capture(watch) { item.watch = watch })
+    trayConnect(key, busName, path)
+}
+
+fn trayUnregister(key String) void {
+    const taken = tray.Edit(fn(&state trayState) Option<trayItem> capture(key) {
+            const at = trayIndex(state.items, key)
+            if at < 0 return .None
+            .Some(state.items.RemoveAt(at))
+        })
+    const item = taken else { return }
+    trayRelease(item)
+    trayEmit("StatusNotifierItemUnregistered", sinty.VariantTuple1(sinty.VariantText(key)))
+}
+
+fn trayRelease(item trayItem) void {
+    sinty.UnwatchBusName(item.watch)
+    match item.proxy {
+        Some(proxy): proxy.Dispose()
+        None: {}
+    }
+    match tray.With(fn(state trayState) Option<sit.Box> { state.container }) {
+        Some(container): container.Remove(item.button)
+        None: {}
+    }
+}
+
+fn trayConnect(key String, busName String, path String) void {
+    const wanted = text.Copy(key)
+    const peer = text.Copy(busName)
+    sinty.NewBusProxyForBus(false, sinty.BusProxyFlagsGetInvalidatedProperties(), busName, path, trayItemInterface(),
+        fn(result Result<sinty.BusProxy, String>) void capture($wanted, $peer) {
+            match result {
+                Ok(proxy): trayReady(wanted, proxy)
+                Err(problem): {
+                    sit.Warning("", "TrayItem: proxy failed for " + peer + ": " + problem)
+                    trayWith(wanted, fn(&item trayItem) void { item.image.SetFromIconName("image-missing-symbolic") })
+                }
+            }
+        })
+}
+
+fn trayReady(key String, proxy sinty.BusProxy) void {
+    var kept = false
+    trayWith(key, fn(&item trayItem) void capture(proxy, &kept) {
+        item.proxy = .Some(proxy)
+        kept = true
+    })
+    if !kept {
+        proxy.Dispose()
+        return
+    }
+    const changed = text.Copy(key)
+    discard proxy.OnPropertiesChanged(fn(change sinty.BusProxyPropertiesChange) void capture($changed) {
+        var icon = false
+        var tip = false
+        var index = 0
+        while index < change.Changed.Len() {
+            const name = change.Changed.At(index).At(0).Text()
+            index += 1
+            if name == "IconName" || name == "IconPixmap" || name == "AttentionIconName" || name == "OverlayIconName" { icon = true }
+            if name == "Title" || name == "ToolTip" { tip = true }
+        }
+        index = 0
+        while index < change.Invalidated.Len() {
+            const name = change.Invalidated.At(index)
+            index += 1
+            if name == "IconName" || name == "IconPixmap" { icon = true }
+            if name == "Title" || name == "ToolTip" { tip = true }
+        }
+        if icon { trayUpdateIcon(changed) }
+        if tip { trayUpdateTooltip(changed) }
+    })
+    const signalled = text.Copy(key)
+    discard proxy.OnSignal(fn(event sinty.BusProxySignal) void capture($signalled) {
+        if event.Name == "NewIcon" || event.Name == "NewAttentionIcon" || event.Name == "NewOverlayIcon" {
+            trayRefresh(signalled, "IconName", "IconPixmap", fn(key String) void { trayUpdateIcon(key) })
+        }
+        if event.Name == "NewTitle" || event.Name == "NewToolTip" {
+            trayRefresh(signalled, "Title", "ToolTip", fn(key String) void { trayUpdateTooltip(key) })
+        }
+    })
+    trayUpdateIcon(key)
+    trayUpdateTooltip(key)
+    const menu = proxy.GetCachedProperty("Menu") else { return }
+    if !menu.Is("o") return
+    const path = menu.Text()
+    if path == "" || path == "/NO_DBUSMENU" return
+    trayWith(key, fn(&item trayItem) void capture(path) { item.menuPath = text.Copy(path) })
+}
+
+/// Items announce a new icon or title with a signal and seldom with PropertiesChanged,
+/// so the two properties behind it are read again before the update.
+fn trayRefresh(key String, first String, second String, $update fn(String) void) void {
+    const proxy = trayProxy(key) else { return }
+    const bus = sinty.SessionBus() else { return }
+    var name = ""
+    trayWith(key, fn(&item trayItem) void capture(&name) { name = text.Copy(item.busName) })
+    const path = texts.Slice(key, text.ByteLen(name) + 1, text.ByteLen(key))
+    const wanted = text.Copy(key)
+    const one = text.Copy(first)
+    const two = text.Copy(second)
+    bus.Call(name, path, "org.freedesktop.DBus.Properties", "GetAll", sinty.VariantTuple1(sinty.VariantText(trayItemInterface())), 1000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($wanted, $one, $two, $update, proxy) {
+            discard problem
+            match reply {
+                Some(found): {
+                    proxy.SetCachedProperty(one, found.At(0).Lookup(one))
+                    proxy.SetCachedProperty(two, found.At(0).Lookup(two))
+                }
+                None: {}
+            }
+            update(wanted)
+        })
+}
+
+fn trayText(proxy sinty.BusProxy, name String) String {
+    const value = proxy.GetCachedProperty(name) else { return "" }
+    if !value.Is("s") return ""
+    value.Text()
+}
+
+fn trayUpdateIcon(key String) void {
+    const proxy = trayProxy(key) else { return }
+    const theme = trayText(proxy, "IconThemePath")
+    var added = false
+    trayWith(key, fn(&item trayItem) void capture(theme, &added) {
+        if theme == "" || theme == item.themePath return
+        item.themePath = text.Copy(theme)
+        added = true
+    })
+    if added {
+        match sit.DisplayGetDefault() {
+            Some(display): sit.IconThemeGetForDisplay(display).AddSearchPath(theme)
+            None: {}
+        }
+    }
+    const image = trayImage(key) else { return }
+    const name = trayText(proxy, "IconName")
+    if name != "" {
+        if text.StartsWith(name, "/") {
+            image.SetFromFile(name)
+            return
+        }
+        image.SetFromIconName(name)
+        return
+    }
+    match proxy.GetCachedProperty("IconPixmap") {
+        Some(pixmap): {
+            match trayPixmap(pixmap) {
+                Some(texture): {
+                    image.SetFromPaintable(texture)
+                    return
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    image.SetFromIconName("image-missing-symbolic")
+}
+
+fn trayImage(key String) Option<sit.Image> {
+    var found Option<sit.Image> = .None
+    trayWith(key, fn(&item trayItem) void capture(&found) { found = .Some(item.image) })
+    found
+}
+
+/// The picture of an item closest to 22 pixels, the larger one when none matches.
+fn trayPixmap(pixmaps sinty.Variant) Option<sit.Texture> {
+    if !pixmaps.Is("a(iiay)") || pixmaps.Len() == 0 return .None
+    var best = 0
+    var bestWidth = 0
+    var index = 0
+    while index < pixmaps.Len() {
+        const width = pixmaps.At(index).At(0).Int32()
+        if bestWidth == 0 || (width >= 22 && width < bestWidth) || (bestWidth < 22 && width > bestWidth) {
+            bestWidth = width
+            best = index
+        }
+        index += 1
+    }
+    const picture = pixmaps.At(best)
+    const width = picture.At(0).Int32()
+    const height = picture.At(1).Int32()
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 return .None
+    if picture.At(2).Len() < width * height * 4 return .None
+    const stride = u64.From(width * 4) else { return .None }
+    const data = picture.At(2).DataAsBytes()
+    .Some(sit.NewMemoryTexture(width, height, .A8R8G8B8, data, stride))
+}
+
+fn trayUpdateTooltip(key String) void {
+    const proxy = trayProxy(key) else { return }
+    var tip = ""
+    match proxy.GetCachedProperty("ToolTip") {
+        Some(value): {
+            if value.Is("s") { tip = value.Text() }
+            if text.StartsWith(value.TypeString(), "(") {
+                var index = value.Len() - 1
+                while index >= 0 && tip == "" {
+                    const child = value.At(index)
+                    if child.Is("s") { tip = child.Text() }
+                    index -= 1
+                }
+            }
+        }
+        None: {}
+    }
+    if tip == "" { tip = trayText(proxy, "Title") }
+    trayWith(key, fn(&item trayItem) void capture(tip) { item.button.SetTooltipText(tip) })
+}
+
+/// Asks the item to act, with the place of its icon on the screen.
+fn trayAsk(key String, method String) void {
+    const proxy = trayProxy(key) else { return }
+    var x = 0
+    var y = 0
+    var held Option<sit.Button> = .None
+    trayWith(key, fn(&item trayItem) void capture(&held) { held = .Some(item.button) })
+    const button = held else { return }
+    match button.GetNative() {
+        Some(native): {
+            const offset = native.GetSurfaceTransform()
+            match button.ComputePoint(native, 0.0, 0.0) {
+                Some(point): {
+                    x = sinty.TruncateToInt(point[0] + offset[0])
+                    y = sinty.TruncateToInt(point[1] + offset[1])
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    proxy.Call(method, sinty.VariantTuple2(sinty.VariantInt32(x), sinty.VariantInt32(y)), 0, 1000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn trayMenu(key String) void {
+    var name = ""
+    var path = ""
+    var held Option<sit.Button> = .None
+    trayWith(key, fn(&item trayItem) void capture(&name, &path, &held) {
+        name = text.Copy(item.busName)
+        path = text.Copy(item.menuPath)
+        held = .Some(item.button)
+    })
+    if path == "" {
+        trayAsk(key, "ContextMenu")
+        return
+    }
+    const button = held else { return }
+    const bus = sinty.SessionBus() else { return }
+    var wanted = sinty.NewVariantBuilder("as")
+    const peer = text.Copy(name)
+    const object = text.Copy(path)
+    bus.Call(name, path, "com.canonical.dbusmenu", "GetLayout",
+        sinty.VariantTuple3(sinty.VariantInt32(0), sinty.VariantInt32(-1), wanted.End()), 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(button, $peer, $object) {
+            match reply {
+                Some(result): {
+                    if result.Len() < 2 || result.At(1).Len() < 3 return
+                    const menu = sinty.NewContextMenu(button)
+                    menu.Popover.SetPosition(.Top)
+                    trayFillMenu(menu, result.At(1).At(2), peer, object)
+                    menu.Popup()
+                }
+                None: sit.Warning("", "DBusMenuClient: GetLayout failed: " + problem)
+            }
+        })
+}
+
+fn trayFlag(properties sinty.Variant, name String) bool {
+    const value = properties.Lookup(name) else { return true }
+    if value.Is("b") return value.Bool()
+    if value.Is("i") return value.Int32() != 0
+    true
+}
+
+fn trayFillMenu(menu sinty.ContextMenu, children sinty.Variant, busName String, path String) void {
+    var separated = true
+    var index = 0
+    while index < children.Len() {
+        const node = children.At(index).Unboxed()
+        index += 1
+        if !node.Is("(ia{sv}av)") continue
+        const properties = node.At(1)
+        if !trayFlag(properties, "visible") continue
+        if properties.LookupText("type", "") == "separator" {
+            if !separated { menu.AddSeparator() }
+            separated = true
+            continue
+        }
+        const label = texts.Replace(properties.LookupText("label", ""), "_", "")
+        if label == "" || !trayFlag(properties, "enabled") continue
+        separated = false
+        const id = node.At(0).Int32()
+        const peer = text.Copy(busName)
+        const object = text.Copy(path)
+        const icon = properties.LookupText("icon-name", "")
+        const picture = trayMenuPicture(properties)
+        if icon == "" && picture.IsSome() {
+            menu.AddIconItem(label, $picture, fn() void capture($peer, $object, id) { trayChoose(peer, object, id) })
+            continue
+        }
+        menu.AddItem(label, icon, fn() void capture($peer, $object, id) { trayChoose(peer, object, id) })
+    }
+}
+
+/// Qt and KDE apps send the icon of a menu row as a picture and leave out its name.
+fn trayMenuPicture(properties sinty.Variant) Option<gio.Icon> {
+    const data = properties.Lookup("icon-data") else { return .None }
+    if !data.Is("ay") || data.Len() == 0 return .None
+    .Some(.Bytes(data.DataAsBytes()))
+}
+
+fn trayChoose(busName String, path String, id i32) void {
+    const bus = sinty.SessionBus() else { return }
+    const time = u32.From((gio.GetRealTime() / 1000) % 4294967296) else { 0 }
+    var arguments = sinty.NewVariantBuilder("(isvu)")
+    arguments.Add(sinty.VariantInt32(id))
+    arguments.Add(sinty.VariantText("clicked"))
+    arguments.Add(sinty.VariantBoxed(sinty.VariantInt32(0)))
+    arguments.Add(sinty.VariantUint32(time))
+    bus.Call(busName, path, "com.canonical.dbusmenu", "Event", arguments.End(), 1000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn trayIconsActivate(context PluginContext) void {
+    const container = sit.NewBox(.Horizontal, 2)
+    container.AddCssClass("tray-icons")
+    container.SetValign(.Center)
+    tray.Edit(fn(&state trayState) void capture(container) { state.container = .Some(container) })
+    context.AddPanelWidget(container, .End)
+    const bus = sinty.SessionBus() else {
+        sit.Warning("", "TrayIcons: cannot get session bus")
+        return
+    }
+    match bus.Export(trayWatcherPath(), trayWatcherXml(), trayWatcherName(), fn(call sinty.Invocation, parameters sinty.Variant) void { trayAnswer(call, parameters) }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            tray.Edit(fn(&state trayState) void capture(&pending) { state.export = replace pending with .None })
+        }
+        Err(problem): {
+            sit.Warning("", "TrayIcons: register_object failed: " + problem)
+            return
+        }
+    }
+    const owned = bus.OwnNameWith(trayWatcherName(), 3, fn() void { sit.Warning("", "TrayIcons: lost StatusNotifierWatcher name") })
+    tray.Edit(fn(&state trayState) void capture(owned) { state.owned = owned })
+    trayRegisterHost(bus.UniqueName())
+}
+
+fn trayIconsDeactivate() void {
+    var items = col.NewVec<trayItem>()
+    var watches = col.NewVec<u32>()
+    var owned u32 = 0
+    var container Option<sit.Box> = .None
+    tray.Edit(fn(&state trayState) void capture(&items, &watches, &owned, &container) {
+        items = replace state.items with col.NewVec<trayItem>()
+        watches = replace state.hostWatches with col.NewVec<u32>()
+        owned = replace state.owned with 0
+        container = state.container
+        state.hosts = texts.NewList()
+        state.export = .None
+    })
+    items.Each(fn(index i32, item trayItem) void {
+        discard index
+        trayRelease(item)
+    })
+    watches.Each(fn(index i32, watch u32) void {
+        discard index
+        sinty.UnwatchBusName(watch)
+    })
+    if owned != 0 { sinty.UnownBusName(owned) }
+    tray.Edit(fn(&state trayState) void { state.container = .None })
+    match container {
+        Some(found): PluginContext {}.RemovePanelWidget(found)
+        None: {}
+    }
+}

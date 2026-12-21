@@ -1,0 +1,427 @@
+package shell
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn launcherEntryCss() String {
+    ".launcher-entry-icon-badge { min-width: 16px; min-height: 14px; padding: 0 4px; border-radius: 9999px; font-size: 10px;" +
+    " font-weight: 700; color: white; background-color: @accent_bg_color;" +
+    " box-shadow: 0 0 0 2px @window_bg_color, 0 1px 3px alpha(black, 0.4); margin-bottom: -2px; }\n" +
+    ".launcher-entry-icon-badge.launcher-entry-urgent { background-color: #e01b24; }\n"
+}
+
+/// What an app shows on its dock item with the com.canonical.Unity.LauncherEntry signal.
+struct launcherEntry {
+    desktopId String
+    count i64
+    countVisible bool
+    progress f64
+    progressVisible bool
+    urgent bool
+    label String
+    sender String
+    appOwned bool
+}
+
+struct launcherEntryState {
+    extension Option<DockItemExtension>
+    style Option<sit.CssProvider>
+    updates u32
+    owners u32
+    saveTimer u32
+    entries col.Map<launcherEntry>
+    keys texts.List
+}
+
+@threadlocal
+var launcherEntries launcherEntryState = launcherEntryState {
+    extension = .None style = .None updates = 0 owners = 0 saveTimer = 0
+    entries = col.NewMap<launcherEntry>() keys = texts.NewList()
+}
+
+fn newLauncherEntry(desktopId String) launcherEntry {
+    launcherEntry {
+        desktopId = text.Copy(desktopId) count = 0 countVisible = false progress = 0.0 progressVisible = false
+        urgent = false label = "" sender = "" appOwned = false
+    }
+}
+
+fn launcherEntryCopy(entry launcherEntry) launcherEntry {
+    launcherEntry {
+        desktopId = text.Copy(entry.desktopId) count = entry.count countVisible = entry.countVisible progress = entry.progress
+        progressVisible = entry.progressVisible urgent = entry.urgent label = text.Copy(entry.label)
+        sender = text.Copy(entry.sender) appOwned = entry.appOwned
+    }
+}
+
+fn launcherEntryVisible(entry launcherEntry) bool { entry.countVisible || entry.progressVisible || entry.urgent }
+
+fn launcherEntryDesktopId(uri String) String {
+    var id = text.Copy(uri)
+    if text.StartsWith(id, "application://") { id = texts.Slice(id, 14, text.ByteLen(id)) }
+    if text.EndsWith(id, ".desktop") { id = texts.Slice(id, 0, text.ByteLen(id) - 8) }
+    id
+}
+
+fn launcherEntryMerge(&entry launcherEntry, properties sinty.Variant) void {
+    match properties.Lookup("count") {
+        Some(value): {
+            const count = value.Unboxed()
+            if count.Is("x") { entry.count = count.Int64() }
+            if count.Is("i") { entry.count = i64.From(count.Int32()) }
+        }
+        None: {}
+    }
+    match properties.Lookup("progress") {
+        Some(value): {
+            const progress = value.Unboxed()
+            if progress.Is("d") { entry.progress = progress.Double() }
+        }
+        None: {}
+    }
+    entry.countVisible = properties.LookupBool("count-visible", entry.countVisible)
+    entry.progressVisible = properties.LookupBool("progress-visible", entry.progressVisible)
+    entry.urgent = properties.LookupBool("urgent", entry.urgent)
+    var kept = ""
+    if entry.count != 0 { kept = text.Copy(entry.label) }
+    entry.label = properties.LookupText("label", kept)
+}
+
+fn launcherEntryFind(key String) Option<launcherEntry> {
+    launcherEntries.With(fn(state launcherEntryState) Option<launcherEntry> capture(key) {
+        var found Option<launcherEntry> = .None
+        discard state.entries.Visit(key, fn(entry launcherEntry) void capture(&found) { found = .Some(launcherEntryCopy(entry)) })
+        found
+    })
+}
+
+fn launcherEntryPut(key String, entry launcherEntry) void {
+    launcherEntries.Edit(fn(&state launcherEntryState) void capture(key, entry) {
+        if launcherEntryVisible(entry) {
+            state.entries.Set(text.Copy(key), launcherEntryCopy(entry))
+            if !systemViewListContains(state.keys, key) { state.keys.Append(text.Copy(key)) }
+            return
+        }
+        launcherEntryDrop(&state, key)
+    })
+}
+
+fn launcherEntryDrop(&state launcherEntryState, key String) void {
+    discard state.entries.Remove(key)
+    var kept = texts.NewList()
+    var index = 0
+    while index < state.keys.Len() {
+        const held = state.keys.At(index)
+        if held != key { kept.Append(text.Copy(held)) }
+        index += 1
+    }
+    state.keys = kept
+}
+
+fn launcherEntryChanged() void {
+    const extension = launcherEntries.With(fn(state launcherEntryState) Option<DockItemExtension> {
+            dockItemExtensionCopy(state.extension)
+        }) else { return }
+    extension.EmitChanged("")
+}
+
+/// Takes away what an app showed about itself once it left the bus.
+fn launcherEntrySenderVanished(sender String) void {
+    const gone = launcherEntries.Edit(fn(&state launcherEntryState) bool capture(sender) {
+            var keys = texts.NewList()
+            var index = 0
+            while index < state.keys.Len() {
+                const key = state.keys.At(index)
+                index += 1
+                discard state.entries.Visit(key, fn(entry launcherEntry) void capture(key, sender, &keys) {
+                        if entry.appOwned && text.Equal(entry.sender, sender) { keys.Append(text.Copy(key)) }
+                    })
+            }
+            index = 0
+            while index < keys.Len() {
+                launcherEntryDrop(&state, keys.At(index))
+                index += 1
+            }
+            keys.Len() > 0
+        })
+    if !gone return
+    launcherEntryScheduleSave()
+    launcherEntryChanged()
+}
+
+fn launcherEntryUpdate(sender String, parameters sinty.Variant) void {
+    if !parameters.Is("(sa{sv})") return
+    const desktopId = launcherEntryDesktopId(parameters.At(0).Text())
+    if desktopId == "" return
+    const key = gio.Utf8Strdown(desktopId)
+    const known = launcherEntryFind(key) else { newLauncherEntry(desktopId) }
+    var entry = known
+    entry.desktopId = text.Copy(desktopId)
+    if entry.sender != sender { entry.appOwned = false }
+    entry.sender = text.Copy(sender)
+    launcherEntryMerge(&entry, parameters.At(1))
+    launcherEntryPut(key, entry)
+    if sender != "" && launcherEntryVisible(entry) { launcherEntryResolveOwner(key, desktopId, sender) }
+    launcherEntryScheduleSave()
+    launcherEntryChanged()
+}
+
+fn launcherEntryResolveOwner(key String, desktopId String, sender String) void {
+    const bus = sinty.SessionBus() else { return }
+    const held = text.Copy(key)
+    const wanted = text.Copy(sender)
+    bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+        sinty.VariantTuple1(sinty.VariantText(desktopId)), 0, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($held, $wanted) {
+            discard problem
+            var owned = false
+            match reply {
+                Some(found): { owned = found.At(0).Text() == wanted }
+                None: {}
+            }
+            const changed = launcherEntries.Edit(fn(&state launcherEntryState) bool capture(held, wanted, owned) {
+                    var different = false
+                    discard state.entries.Edit(held, fn(&entry launcherEntry) void capture(wanted, owned, &different) {
+                            if entry.sender != wanted || entry.appOwned == owned return
+                            entry.appOwned = owned
+                            different = true
+                        })
+                    different
+                })
+            if changed { launcherEntryScheduleSave() }
+        })
+}
+
+fn launcherEntryCachePath() String { gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity", "launcher-entries.ini") }
+
+fn launcherEntryLoad() void {
+    const data = sinty.ReadTextFile(launcherEntryCachePath())
+    if data == "" return
+    const file = keyfile.Parse(data, keyfile.NoFlags()) else { return }
+    const groups = file.Groups()
+    var index = 0
+    while index < groups.Len() {
+        const group = groups.At(index)
+        index += 1
+        const read = launcherEntryRead(file, group) else { continue }
+        launcherEntryPut(gio.Utf8Strdown(group), read)
+        if read.appOwned && read.sender != "" { launcherEntryCheckAlive(read.sender) }
+    }
+    if groups.Len() > 0 { launcherEntryChanged() }
+}
+
+fn launcherEntryRead(file keyfile.KeyFile, group String) Option<launcherEntry> {
+    const count = file.Int64(group, "count") else { return .None }
+    const countVisible = file.Boolean(group, "count-visible") else { return .None }
+    const progress = file.Double(group, "progress") else { return .None }
+    const progressVisible = file.Boolean(group, "progress-visible") else { return .None }
+    const urgent = file.Boolean(group, "urgent") else { return .None }
+    const appOwned = file.Boolean(group, "app-owned") else { return .None }
+    const label = file.String(group, "label") else { "" }
+    const sender = file.String(group, "sender") else { "" }
+    .Some(launcherEntry {
+        desktopId = text.Copy(group) count = count countVisible = countVisible progress = progress
+        progressVisible = progressVisible urgent = urgent label = label sender = sender appOwned = appOwned
+    })
+}
+
+fn launcherEntryCheckAlive(sender String) void {
+    const bus = sinty.SessionBus() else { return }
+    const wanted = text.Copy(sender)
+    bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+        sinty.VariantTuple1(sinty.VariantText(sender)), 0, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($wanted) {
+            discard problem
+            match reply {
+                Some(found): {
+                    if found.At(0).Bool() return
+                }
+                None: {}
+            }
+            launcherEntrySenderVanished(wanted)
+        })
+}
+
+fn launcherEntryScheduleSave() void {
+    const waiting = launcherEntries.With(fn(state launcherEntryState) bool { state.saveTimer != 0 })
+    if waiting return
+    const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool {
+            launcherEntries.Edit(fn(&state launcherEntryState) void { state.saveTimer = 0 })
+            launcherEntrySave()
+            false
+        })
+    launcherEntries.Edit(fn(&state launcherEntryState) void capture(timer) { state.saveTimer = timer })
+}
+
+fn launcherEntrySave() void {
+    const path = launcherEntryCachePath()
+    var file = keyfile.New()
+    const count = launcherEntries.With(fn(state launcherEntryState) i32 capture(&file) {
+            var index = 0
+            while index < state.keys.Len() {
+                discard state.entries.Visit(state.keys.At(index), fn(entry launcherEntry) void capture(&file) { launcherEntryWrite(&file, entry) })
+                index += 1
+            }
+            state.keys.Len()
+        })
+    if count == 0 {
+        discard gio.Remove(path)
+        return
+    }
+    discard sinty.MakeFolder(gio.PathDirname(path))
+    if !sinty.WriteTextFile(path, file.Text()) { sit.Warning("", "launcher-entry-dock: cannot save " + path) }
+}
+
+fn launcherEntryWrite(&file keyfile.KeyFile, entry launcherEntry) void {
+    const group = text.Copy(entry.desktopId)
+    discard file.SetInt64(group, "count", entry.count)
+    discard file.SetBoolean(group, "count-visible", entry.countVisible)
+    discard file.Set(group, "progress", sjson.DoubleText(entry.progress))
+    discard file.SetBoolean(group, "progress-visible", entry.progressVisible)
+    discard file.SetBoolean(group, "urgent", entry.urgent)
+    if entry.label != "" { discard file.SetString(group, "label", entry.label) }
+    if entry.sender != "" { discard file.SetString(group, "sender", entry.sender) }
+    discard file.SetBoolean(group, "app-owned", entry.appOwned)
+}
+
+fn launcherEntryBadge(appId String) Option<sit.WidgetRef> {
+    const entry = launcherEntryFind(pluginAppKey(appId)) else { return .None }
+    if !entry.countVisible || entry.count <= 0 {
+        if !entry.urgent return .None
+        const dot = sit.NewLabel("!")
+        dot.AddCssClass("launcher-entry-icon-badge")
+        dot.AddCssClass("launcher-entry-urgent")
+        return .Some(dot.AsWidget())
+    }
+    const badge = sit.NewLabel(launcherEntryCount(entry.count))
+    badge.AddCssClass("launcher-entry-icon-badge")
+    var tip = "%lld pending"
+    if entry.urgent {
+        badge.AddCssClass("launcher-entry-urgent")
+        tip = "%lld item(s) need attention"
+    }
+    badge.SetTooltipText(gio.StrdupPrintf(tip, [gio.PrintfD(entry.count)]))
+    .Some(badge.AsWidget())
+}
+
+fn launcherEntryCount(count i64) String {
+    if count > 99 return "99+"
+    gio.StrdupPrintf("%lld", [gio.PrintfD(count)])
+}
+
+fn launcherEntryRing(entry launcherEntry, diameter i32) sinty.CircularProgress {
+    var fraction = entry.progress
+    if fraction < 0.0 { fraction = 0.0 }
+    if fraction > 1.0 { fraction = 1.0 }
+    const ring = sinty.NewCircularProgress(diameter)
+    ring.SetFraction(fraction)
+    ring.SetLabel(gio.StrdupPrintf("%d", [gio.PrintfD(i64.From(sinty.TruncateToInt(entry.progress * 100.0)))]))
+    var color = "#3584e4"
+    if entry.urgent { color = "#e01b24" }
+    ring.SetColor(color)
+    ring
+}
+
+fn launcherEntrySuffix(appId String) Option<sit.WidgetRef> {
+    const entry = launcherEntryFind(pluginAppKey(appId)) else { return .None }
+    if !entry.progressVisible return .None
+    if entry.label == "" {
+        const box = sit.NewBox(.Horizontal, 4)
+        box.SetValign(.Center)
+        const ring = launcherEntryRing(entry, 30)
+        ring.Widget.SetTooltipText(gio.StrdupPrintf("%d%% complete", [gio.PrintfD(i64.From(sinty.TruncateToInt(entry.progress * 100.0)))]))
+        box.Append(ring.Widget)
+        return .Some(box.AsWidget())
+    }
+    const row = sit.NewBox(.Horizontal, 8)
+    row.AddCssClass("dock-suffix-progress-row")
+    row.SetValign(.Center)
+    const label = sit.NewLabel(entry.label)
+    label.SetEllipsize(.Middle)
+    label.SetMaxWidthChars(22)
+    label.SetHalign(.Start)
+    label.SetHexpand(true)
+    label.AddCssClass("dock-suffix-progress-row-label")
+    row.Append(label)
+    row.Append(launcherEntryRing(entry, 22).Widget)
+    var tip = text.Copy(entry.label)
+    if entry.countVisible && entry.count > 0 {
+        tip = gio.StrdupPrintf("%s · %s item(s)", [gio.PrintfS(entry.label), gio.PrintfS(launcherEntryCount(entry.count))])
+    }
+    row.SetTooltipText(tip)
+    .Some(row.AsWidget())
+}
+
+fn launcherEntryDockActivate(context PluginContext) void {
+    const style = pluginStyleAdd(launcherEntryCss())
+    const extension = NewDockItemExtension("launcher-entry-dock", DockItemActions {
+        Matches = fn(appId String) bool { launcherEntryFind(pluginAppKey(appId)).IsSome() }
+        IconOverride = fn(appId String) Option<sit.Texture> {
+            discard appId
+            .None
+        }
+        SuffixWidget = fn(appId String) Option<sit.WidgetRef> { launcherEntrySuffix(appId) }
+        IconOverlay = fn(appId String) Option<sit.WidgetRef> { launcherEntryBadge(appId) }
+    })
+    launcherEntries.Edit(fn(&state launcherEntryState) void capture(style, extension) {
+        state.style = .Some(style)
+        state.extension = .Some(cloneDockItemExtension(extension))
+    })
+    context.AddDockItemExtension(extension)
+    const bus = sinty.SessionBus() else { return }
+    const updates = bus.Subscribe("", "com.canonical.Unity.LauncherEntry", "Update", "", "",
+        fn(sender String, parameters sinty.Variant) void { launcherEntryUpdate(sender, parameters) })
+    const owners = bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            const name = parameters.At(0).Text()
+            if text.StartsWith(name, ":") && parameters.At(2).Text() == "" { launcherEntrySenderVanished(name) }
+        })
+    launcherEntries.Edit(fn(&state launcherEntryState) void capture(updates, owners) {
+        state.updates = updates
+        state.owners = owners
+    })
+    launcherEntryLoad()
+}
+
+fn launcherEntryDockDeactivate() void {
+    var updates u32 = 0
+    var owners u32 = 0
+    var timer u32 = 0
+    var style Option<sit.CssProvider> = .None
+    const held = launcherEntries.Edit(fn(&state launcherEntryState) Option<DockItemExtension> capture(&updates, &owners, &timer, &style) {
+            updates = replace state.updates with 0
+            owners = replace state.owners with 0
+            timer = replace state.saveTimer with 0
+            style = replace state.style with .None
+            replace state.extension with .None
+        })
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Unsubscribe(updates)
+            bus.Unsubscribe(owners)
+        }
+        None: {}
+    }
+    if timer != 0 {
+        discard sit.RemoveSource(timer)
+        launcherEntrySave()
+    }
+    match style {
+        Some(found): pluginStyleRemove(found)
+        None: {}
+    }
+    launcherEntries.Edit(fn(&state launcherEntryState) void {
+        state.entries = col.NewMap<launcherEntry>()
+        state.keys = texts.NewList()
+    })
+    const extension = held else { return }
+    PluginContext {}.RemoveDockItemExtension(extension)
+    extension.Close()
+}

@@ -1,0 +1,182 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+struct tailscaleState {
+    provider Option<sinty.VpnProvider>
+    timer u32
+    running bool
+    name String
+    status sinty.VpnState
+    needsLogin bool
+}
+
+@threadlocal
+var tailscale tailscaleState = tailscaleState {
+    provider = .None timer = 0 running = false name = "Tailscale" status = .Disconnected needsLogin = false
+}
+
+struct tailscaleReport {
+    valid bool
+    name String
+    status sinty.VpnState
+    needsLogin bool
+}
+
+fn tailscaleProvider() Option<sinty.VpnProvider> {
+    tailscale.With(fn(state tailscaleState) Option<sinty.VpnProvider> {
+        tailscaleProviderCopy(state.provider)
+    })
+}
+
+fn tailscaleProviderCopy(provider Option<sinty.VpnProvider>) Option<sinty.VpnProvider> {
+    match provider {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn tailscaleParse(output String) tailscaleReport {
+    var report = tailscaleReport { valid = true name = "Tailscale" status = .Disconnected needsLogin = false }
+    const parsed = tree.Parse(output) else { return report }
+    var root = match parsed {
+        Object(found): found
+        _: { return report }
+    }
+    const backend = sjson.TakeText(&root, "BackendState", "")
+    if backend == "Running" { report.status = .Connected }
+    if backend == "Starting" { report.status = .Connecting }
+    report.needsLogin = backend == "NeedsLogin" || backend == "NoState"
+    const found = sjson.TakeObject(&root, "Self") else { return report }
+    var node = found
+    const host = sjson.TakeText(&node, "HostName", "")
+    if host != "" { report.name = "Tailscale (" + host + ")" }
+    report
+}
+
+fn tailscaleRefresh() void {
+    const start = tailscale.Edit(fn(&state tailscaleState) bool {
+            if state.running || state.provider.IsNone() return false
+            state.running = true
+            true
+        })
+    if !start return
+    var command = texts.NewList()
+    command.Append("tailscale")
+    command.Append("status")
+    command.Append("--json")
+    discard sinty.RunWithResult<tailscaleReport>(
+        fn() tailscaleReport capture($command) {
+            const result = sinty.RunCommand(command, sinty.CommandFlagsCapture()) else {
+                return tailscaleReport { valid = false name = "" status = .Disconnected needsLogin = false }
+            }
+            tailscaleParse(result.Output)
+        },
+        fn(report tailscaleReport) void {
+            const changed = tailscale.Edit(fn(&state tailscaleState) bool capture(report) {
+                    state.running = false
+                    if !report.valid return false
+                    const different = report.name != state.name || tailscaleRank(report.status) != tailscaleRank(state.status)
+                    state.name = text.Copy(report.name)
+                    state.status = report.status
+                    state.needsLogin = report.needsLogin
+                    different
+                })
+            if !changed return
+            const provider = tailscaleProvider() else { return }
+            provider.EmitChanged()
+        })
+}
+
+fn tailscaleRank(status sinty.VpnState) i32 {
+    match status {
+        Disconnected: 0
+        Connecting: 1
+        Connected: 2
+    }
+}
+
+fn tailscaleRun(verb String, failure String, $done fn(bool, String) void) void {
+    var command = col.NewVec<String>()
+    command.Push("tailscale")
+    command.Push(text.Copy(verb))
+    const message = text.Copy(failure)
+    ShellSubprocessRunAsync(command, NewShellCancellable(), fn(success bool, output String) void capture($message, $done) {
+        discard output
+        var problem = ""
+        if !success { problem = text.Copy(message) }
+        done(success, problem)
+        tailscaleRefresh()
+    })
+}
+
+fn tailscaleConnections() col.Vec<sinty.VpnConnection> {
+    var list = col.NewVec<sinty.VpnConnection>()
+    var name = ""
+    var status sinty.VpnState = .Disconnected
+    tailscale.With(fn(state tailscaleState) void capture(&name, &status) {
+        name = text.Copy(state.name)
+        status = state.status
+    })
+    list.Push(sinty.VpnConnection {
+        IdValue = "tailscale" DisplayNameValue = name StateValue = status IconNameValue = "network-vpn-symbolic" CanRemoveValue = false
+        OnActivate = fn($done fn(bool, String) void) void {
+            const locked = tailscale.With(fn(state tailscaleState) bool { state.needsLogin })
+            if locked {
+                done(false, "Tailscale needs login. Open a terminal and run: tailscale login")
+                return
+            }
+            tailscaleRun("up", "Could not bring Tailscale up.", $done)
+        }
+        OnDeactivate = fn($done fn(bool, String) void) void { tailscaleRun("down", "Could not bring Tailscale down.", $done) }
+        OnRemove = fn($done fn(bool, String) void) void { done(false, "") }
+    })
+    list
+}
+
+fn tailscaleActivate(context PluginContext) void {
+    const installed = gio.FindProgramInPath("tailscale") != ""
+    const provider = sinty.NewVpnProvider("tailscale", "Tailscale", fn() col.Vec<sinty.VpnConnection> capture(installed) {
+            if !installed return col.NewVec<sinty.VpnConnection>()
+            tailscaleConnections()
+        })
+    var timer u32 = 0
+    if installed {
+        timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 5, fn() bool {
+                tailscaleRefresh()
+                true
+            })
+    }
+    tailscale.Edit(fn(&state tailscaleState) void capture(provider, timer) {
+        state.provider = .Some(provider.Clone())
+        state.timer = timer
+    })
+    if installed { tailscaleRefresh() }
+    context.AddVpnProvider(provider)
+}
+
+fn tailscaleDeactivate() void {
+    var timer u32 = 0
+    tailscale.Edit(fn(&state tailscaleState) void capture(&timer) {
+        timer = replace state.timer with 0
+        state.provider = .None
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+    PluginContext {}.RemoveVpnProvider("tailscale")
+}
+
+fn tailscaleSettings() sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 8)
+    const label = sit.NewLabel("Adds your Tailscale connection to the Network settings, with connect and disconnect controls. Requires the tailscale CLI and a running tailscaled daemon.")
+    label.SetWrap(true)
+    label.SetXalign(0.0)
+    box.Append(label)
+    box.AsWidget()
+}
