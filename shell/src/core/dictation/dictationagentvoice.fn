@@ -1,0 +1,186 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.format
+import std.text as text
+import sit
+
+struct DictationChunkSignal {
+    Length u32
+    Silence u32
+    Heard bool
+}
+
+/// One dictation session driven by the Agent voice panel: engine, capture and silence detector.
+struct dictationAgentSession {
+    Engine Option<DictationEngine>
+    Capture Option<AudioCapture>
+    Detector SilenceDetector
+    PauseSent bool
+    Chunk sinty.Callback<DictationChunkSignal>
+}
+
+@threadlocal
+var dictationAgentSessions col.Map<dictationAgentSession> = col.NewMap<dictationAgentSession>()
+
+fn dictationEngineCopy(value Option<DictationEngine>) Option<DictationEngine> {
+    match value {
+        Some(found): .Some(found.share())
+        None: .None
+    }
+}
+
+fn dictationCaptureCopy(value Option<AudioCapture>) Option<AudioCapture> {
+    match value {
+        Some(found): .Some(found.share())
+        None: .None
+    }
+}
+
+fn dictationAgentEdit(key u64, apply fn(&dictationAgentSession) void) void {
+    const mapKey = format.U64(key)
+    dictationAgentSessions.Edit(fn(&table col.Map<dictationAgentSession>) void capture(mapKey, apply) {
+        discard table.Edit(mapKey, fn(&st dictationAgentSession) void capture(apply) { apply(&st) })
+    })
+}
+
+fn dictationAgentDrop(key u64) void {
+    const mapKey = format.U64(key)
+    dictationAgentSessions.Edit(fn(&table col.Map<dictationAgentSession>) void capture(mapKey) {
+        discard table.Remove(mapKey)
+    })
+}
+
+/// Dictation.EngineLocator.create plus DictationEngine.start for one Agent voice session.
+fn DictationEngineStart(key u64, settings gio.Settings, &reason String) bool {
+    const created = match DictationCreateEngine(settings) {
+        Ok(found): found
+        Err(problem): {
+            reason = problem
+            return false
+        }
+    }
+    const language = settings.GetString("dictation-language")
+    match created.Start(if language == "" { "auto" } else { language }) {
+        Ok: {}
+        Err(problem): {
+            discard problem
+            created.Release()
+            reason = gio.Gettext("The speech engine could not start")
+            return false
+        }
+    }
+    dictationAgentSessions.Edit(fn(&table col.Map<dictationAgentSession>) void capture(key, created) {
+        table.Set(format.U64(key), dictationAgentSession {
+            Engine = .Some(created.share())
+            Capture = .None
+            Detector = NewSilenceDetector()
+            PauseSent = false
+            Chunk = sinty.NewCallback<DictationChunkSignal>(fn(signal DictationChunkSignal) void { discard signal })
+        })
+    })
+    true
+}
+
+/// DictationEngine signals forwarded to one Agent voice session.
+fn DictationEngineConnect(key u64, $onPartial fn(String) void, $onSegment fn(String) void, $onFinished fn() void, $onFail fn(String) void) void {
+    var engine Option<DictationEngine> = .None
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void capture(&engine) {
+        match dictationEngineCopy(st.Engine) {
+            Some(found): { engine = .Some(found.share()) }
+            None: {}
+        }
+    })
+    match engine {
+        Some(found): {
+            discard found.OnPartial($onPartial)
+            discard found.OnSegmentReady($onSegment)
+            discard found.OnFinished($onFinished)
+            discard found.OnFailed($onFail)
+        }
+        None: {}
+    }
+}
+
+/// DictationEngine.finish: waits for the final transcription.
+fn DictationEngineFinish(key u64) void {
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void {
+        match dictationEngineCopy(st.Engine) {
+            Some(found): found.Finish()
+            None: {}
+        }
+    })
+}
+
+/// DictationEngine.cancel: drops the engine and its state.
+fn DictationEngineCancel(key u64) void {
+    var engine Option<DictationEngine> = .None
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void capture(&engine) {
+        engine = replace st.Engine with .None
+    })
+    match engine {
+        Some(found): {
+            found.Cancel()
+            found.Release()
+        }
+        None: {}
+    }
+    dictationAgentDrop(key)
+}
+
+/// AudioCapture start with a silence detector, reporting chunk length, silence and speech.
+fn DictationCaptureStart(key u64, device Option<String>, $onChunk fn(u32, u32, bool) void, $onFail fn(String) void) void {
+    var source = ""
+    match device {
+        Some(found): { source = text.Copy(found) }
+        None: {}
+    }
+    const recorder = NewAudioCapture(source)
+    const chunkCallback = sinty.NewCallback<DictationChunkSignal>(fn(signal DictationChunkSignal) void capture($onChunk) { onChunk(signal.Length, signal.Silence, signal.Heard) })
+    const chunkCallbackCopy = chunkCallback.Clone()
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void capture(recorder, $chunkCallbackCopy) {
+        st.Capture = .Some(recorder.share())
+        st.Chunk = chunkCallbackCopy.Clone()
+    })
+    discard recorder.OnChunk(fn(pcm col.Vec<u8>) void capture(key) { dictationAgentChunk(key, pcm) })
+    match recorder.Start() {
+        Ok: {
+            discard recorder.OnFailed(fn(message String) void capture(key, $onFail) { onFail(message) })
+        }
+        Err(problem): {
+            onFail(problem)
+        }
+    }
+}
+
+/// AudioCapture stop: releases the recorder of one session.
+fn DictationCaptureStop(key u64) void {
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void {
+        match dictationCaptureCopy(st.Capture) {
+            Some(found): found.Stop()
+            None: {}
+        }
+    })
+}
+
+fn dictationAgentChunk(key u64, pcm col.Vec<u8>) void {
+    const length = u32.From(pcm.Len()) else { 0 }
+    dictationAgentEdit(key, fn(&st dictationAgentSession) void capture(pcm, length) {
+        discard st.Detector.Feed(pcm)
+        const heard = st.Detector.HeardSpeech()
+        const silence = st.Detector.SilenceMs()
+        if heard && silence >= agentVoiceTurnPauseMs() && !st.PauseSent {
+            st.PauseSent = true
+        }
+        if silence < agentVoiceTurnPauseMs() {
+            st.PauseSent = false
+        }
+        match dictationEngineCopy(st.Engine) {
+            Some(engine): { engine.Feed(pcm) }
+            None: {}
+        }
+        st.Chunk.Call(DictationChunkSignal { Length = length Silence = silence Heard = heard })
+    })
+}

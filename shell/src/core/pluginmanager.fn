@@ -1,0 +1,286 @@
+package shell
+
+import sit
+import sit.gio as gio
+import sit.peas as peas
+import sinty.collections as col
+import sinty.plugins as pluginspkg
+import std.env as env
+import std.path as stdpath
+import std.text
+import texts
+
+struct pluginManagerState {
+    loadedExtensions col.Map<BuiltinPlugin>
+    missing col.Map<bool>
+    settings gio.Settings
+    engineReady bool
+}
+
+@threadlocal
+var pluginManagerOpt col.Map<pluginManagerState> = col.NewMap<pluginManagerState>()
+
+fn pluginManagerOptHas() bool {
+    pluginManagerOpt.With(fn(table col.Map<pluginManagerState>) bool {
+        table.Has("s")
+    })
+}
+
+fn pluginManagerOptSet($st pluginManagerState) void {
+    var held Option<pluginManagerState> = .Some(st)
+    pluginManagerOpt.Edit(fn(&table col.Map<pluginManagerState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn pluginManagerOptClear() void {
+    pluginManagerOpt.Edit(fn(&table col.Map<pluginManagerState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn pluginManagerOptDo(apply fn(&pluginManagerState) void) void {
+    pluginManagerOpt.Edit(fn(&table col.Map<pluginManagerState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn pluginManagerOptGet<R>($fallback R, apply fn(&pluginManagerState) R) R {
+    var res = $fallback
+    pluginManagerOpt.Edit(fn(&table col.Map<pluginManagerState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st pluginManagerState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// PluginManagerDefault returns the shared PluginManager singleton.
+fn PluginManagerDefault() PluginManager {
+    if !pluginManagerOptHas() {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        pluginManagerOptSet(pluginManagerState {
+            loadedExtensions = col.NewMap<BuiltinPlugin>()
+            missing = col.NewMap<bool>()
+            settings = settings
+            engineReady = false
+        })
+        discard settings.OnChanged("enabled-plugins", fn(k String) void {
+            discard k
+            if SafeModeDefault().Allows(.Plugins) {
+                pluginManagerEnableConfigured()
+            }
+        })
+        discard settings.OnChanged("disabled-plugins", fn(k String) void {
+            discard k
+            if SafeModeDefault().Allows(.Plugins) {
+                pluginManagerEnableConfigured()
+            }
+        })
+    }
+    PluginManager {}
+}
+
+fn pluginManagerEnginePlugins() col.Vec<peas.PluginInfo> {
+    pluginManagerEnsureEngine()
+    const engine = peas.EngineGetDefault()
+    engine.RescanPlugins()
+    var plugins = col.NewVec<peas.PluginInfo>()
+    const count = engine.GetNItems()
+    var index u32 = 0
+    while index < count {
+        match engine.GetObject(index) {
+            Some(obj): {
+                plugins.Push(peas.PluginInfoFrom(obj.Pointer(), false))
+            }
+            None: {}
+        }
+        index += 1
+    }
+    plugins
+}
+
+fn pluginManagerAvailablePlugins() col.Vec<peas.PluginInfo> {
+    var result = col.NewVec<peas.PluginInfo>()
+    pluginManagerEnginePlugins().Each(fn(index i32, info peas.PluginInfo) void capture(&result) {
+        discard index
+        if !pluginspkg.IsAppPlugin(info) { result.Push(peas.PluginInfoFrom(info.Pointer(), false)) }
+    })
+    result
+}
+
+fn pluginManagerSettings() gio.Settings {
+    discard PluginManagerDefault()
+    pluginManagerOptGet<gio.Settings>(gio.NewSettings("dev.sinty.desktop"), fn(&st pluginManagerState) gio.Settings { return st.settings })
+}
+
+fn pluginManagerIsPluginEnabled(moduleName String) bool {
+    pluginManagerEnsureEngine()
+    const engine = peas.EngineGetDefault()
+    const info = engine.GetPluginInfo(moduleName)
+    if info.IsNull() {
+        return pluginManagerSettings().GetStrv("enabled-plugins").Contains(moduleName)
+    }
+    return pluginspkg.IsPluginEnabled(pluginManagerSettings(), info)
+}
+
+fn pluginManagerSetPluginEnabled(moduleName String, enabled bool) void {
+    pluginManagerEnsureEngine()
+    const engine = peas.EngineGetDefault()
+    const info = engine.GetPluginInfo(moduleName)
+    if info.IsNull() { return }
+    const settings = pluginManagerSettings()
+    if pluginspkg.IsPluginEnabled(settings, info) != enabled {
+        pluginspkg.SetPluginEnabled(settings, info, enabled)
+    }
+    if !SafeModeDefault().Allows(.Plugins) { return }
+    if enabled { pluginManagerLoad(info) } else { pluginManagerUnload(moduleName) }
+}
+
+fn pluginManagerIsLoaded(moduleName String) bool {
+    pluginManagerOptGet<bool>(false, fn(&st pluginManagerState) bool capture(moduleName) { st.loadedExtensions.Has(moduleName) })
+}
+
+fn pluginManagerLoad(info peas.PluginInfo) void {
+    const name = info.GetModuleName()
+    if pluginManagerIsLoaded(name) || pluginspkg.IsAppPlugin(info) { return }
+    const plugin = BuiltinPluginFor(name) else {
+        const first = pluginManagerOptGet<bool>(false, fn(&st pluginManagerState) bool capture(name) {
+                if st.missing.Has(name) return false
+                st.missing.Set(text.Copy(name), true)
+                true
+            })
+        if first { sit.Warning("", "Failed to load plugin " + name + ": this shell has no such plugin") }
+        return
+    }
+    discard pluginspkg.BindPluginTranslations(info)
+    plugin.Activate(PluginContext {})
+    var pending Option<BuiltinPlugin> = .Some(plugin)
+    pluginManagerOptDo(fn(&st pluginManagerState) void capture(name, &pending) {
+        const found = replace pending with .None else { return }
+        st.loadedExtensions.Set(text.Copy(name), $found)
+    })
+}
+
+fn pluginManagerUnload(moduleName String) void {
+    const plugin = pluginManagerTake(moduleName) else { return }
+    plugin.Deactivate()
+}
+
+fn pluginManagerTake(moduleName String) Option<BuiltinPlugin> {
+    pluginManagerOptGet<Option<BuiltinPlugin>>(.None, fn(&st pluginManagerState) Option<BuiltinPlugin> capture(moduleName) {
+        st.loadedExtensions.Remove(moduleName)
+    })
+}
+
+/// PluginManager: discovers, loads, enables and unloads native shell plugins.
+struct PluginManager {
+    fn LoadPlugins(self) void {
+        if !SafeModeDefault().Allows(.Plugins) { return }
+        pluginManagerRetireLegacy()
+        pluginManagerEnsureEngine()
+        pluginManagerEnableConfigured()
+    }
+
+    fn Context(self) PluginContext {
+        discard self
+        PluginContext {}
+    }
+
+    fn GetContext(self) PluginContext {
+        self.Context()
+    }
+
+    fn IsPluginEnabled(self, moduleName String) bool {
+        pluginManagerIsPluginEnabled(moduleName)
+    }
+
+    fn SetPluginEnabled(self, moduleName String, enabled bool) void {
+        pluginManagerSetPluginEnabled(moduleName, enabled)
+    }
+
+    fn GetAvailablePlugins(self) col.Vec<peas.PluginInfo> {
+        pluginManagerAvailablePlugins()
+    }
+
+    fn GetPluginSettingsWidget(self, moduleName String) Option<sit.WidgetRef> {
+        const plugin = pluginManagerTake(moduleName) else { return .None }
+        const widget = plugin.SettingsWidget()
+        var pending Option<BuiltinPlugin> = .Some(plugin)
+        pluginManagerOptDo(fn(&st pluginManagerState) void capture(moduleName, &pending) {
+            const found = replace pending with .None else { return }
+            st.loadedExtensions.Set(text.Copy(moduleName), $found)
+        })
+        widget
+    }
+}
+
+fn pluginManagerEnsureEngine() void {
+    const already = pluginManagerOptGet<bool>(true, fn(&st pluginManagerState) bool {
+        if st.engineReady { return true }
+        st.engineReady = true
+        return false
+    })
+    if already { return }
+
+    var dirs = col.NewVec<String>()
+    const envValue = match env.Get("SINGULARITY_PLUGIN_PATH") {
+        Ok(value): value
+        Err(problem): {
+            discard problem
+            Option<String>.None
+        }
+    }
+    const envPath = envValue else { "" }
+    if text.ByteLen(envPath) > 0 {
+        const parts = texts.Split(envPath, 58)
+        var i i32 = 0
+        while i < parts.Len() {
+            const part = parts.At(i)
+            if text.ByteLen(part) > 0 { dirs.Push(text.Copy(part)) }
+            i = i + 1
+        }
+    }
+    const exe = match gio.FileReadLink("/proc/self/exe") { Ok(_v): _v Err(_): "" }
+    if shellStrLen(exe) > 0 {
+        const prefix = gio.PathDirname(gio.PathDirname(exe))
+        dirs.Push(prefix + "/share/singularity/plugins")
+        dirs.Push(prefix + "/lib/singularity/plugins")
+        dirs.Push(prefix + "/lib64/singularity/plugins")
+        dirs.Push(prefix + "/lib/x86_64-linux-gnu/singularity/plugins")
+        dirs.Push(prefix + "/lib/aarch64-linux-gnu/singularity/plugins")
+    }
+    dirs.Push(gio.XdgUserDataDir() + "/singularity/plugins")
+    const system = gio.XdgSystemDataDirs()
+    system.Each(fn(index i32, dir String) void capture(&dirs) {
+        discard index
+        dirs.Push(dir + "/singularity/plugins")
+    })
+    const engine = peas.EngineGetDefault()
+    dirs.Each(fn(index i32, dir String) void capture(engine) {
+        discard index
+        engine.AddSearchPath(dir, dir)
+    })
+}
+
+fn pluginManagerRetireLegacy() void {
+    const dir = PomodoroPluginMigrationStateDir()
+    if !PomodoroPluginMigrationNeeded(dir) { return }
+    pluginManagerOptDo(fn(&st pluginManagerState) void capture(dir) {
+        discard PomodoroPluginMigrationRun(st.settings, dir)
+    })
+}
+
+fn pluginManagerEnableConfigured() void {
+    if !SafeModeDefault().Allows(.Plugins) { return }
+    const settings = pluginManagerSettings()
+    pluginManagerAvailablePlugins().Each(fn(index i32, info peas.PluginInfo) void capture(settings) {
+        discard index
+        if pluginspkg.IsPluginEnabled(settings, info) {
+            pluginManagerLoad(info)
+            return
+        }
+        pluginManagerUnload(info.GetModuleName())
+    })
+}

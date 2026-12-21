@@ -1,0 +1,966 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.numeric as numeric
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+fn channelLabel(name String) String {
+    if name == "canary" return gio.Gettext("Canary")
+    gio.Gettext("Stable")
+}
+
+fn updateStateBusy(value services.UpdateState) bool {
+    match value {
+        Checking: { return true }
+        Downloading: { return true }
+        _: {}
+    }
+    false
+}
+
+fn updatesParseObject(body String) Option<own tree.Object> {
+    const value = tree.Parse(body) else { return .None }
+    match value {
+        Object(fields): .Some(fields)
+        _: .None
+    }
+}
+
+struct updatesPageState {
+    sv SettingsView
+    provider Option<services.UpdateProvider>
+    welcome Option<sinty.WelcomePage>
+    systemGroup sinty.PreferencesGroup
+    osRow Option<sinty.ActionRow>
+    osBtn Option<sit.Button>
+    osSpinner Option<sit.Spinner>
+    progressBar Option<sit.ProgressBar>
+    progressRow Option<sinty.ActionRow>
+    cancelBtn Option<sit.Button>
+    notesRow Option<sinty.ExpanderRow>
+    laterRow Option<sinty.ActionRow>
+    newerRow Option<sinty.ActionRow>
+    firmwareRow Option<sinty.ActionRow>
+    autoRow Option<sinty.ActionRow>
+    channelRow Option<sinty.SelectionRow>
+    neighboursRow Option<sinty.SwitchRow>
+    neighboursSyncing bool
+    settings gio.Settings
+    providerHandler i32
+    firmwareHandler u32
+    busy bool
+}
+
+@threadlocal
+var updatesPages col.Map<updatesPageState> = col.NewMap<updatesPageState>()
+
+/// SidebarPages.UpdatesPage.
+struct UpdatesPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<updatesPageState> {
+        const k = self.key()
+        var found Option<updatesPageState> = .None
+        updatesPages.Edit(fn(&t col.Map<updatesPageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s updatesPageState) void capture(&found) { found = .Some(s) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&updatesPageState) void) void {
+        const k = self.key()
+        updatesPages.Edit(fn(&t col.Map<updatesPageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s updatesPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn applyChannel(self, &state tree.Object) void {
+        var hasCanary = false
+        match json.TakeArray(&state, "channels") {
+            Some(list): {
+                var entries = list
+                while true {
+                    const next = entries.PopFront() else { break }
+                    match next {
+                        Text(value): {
+                            if value == "canary" { hasCanary = true }
+                        }
+                        _: {}
+                    }
+                }
+            }
+            None: {}
+        }
+        const channel = json.TakeText(&state, "channel", "stable")
+        const st = self.state() else { return }
+        match st.channelRow {
+            Some(channelRow): {
+                channelRow.Row().SetVisible(hasCanary)
+                channelRow.SetCurrentValue(channelLabel(channel))
+            }
+            None: {}
+        }
+    }
+
+    fn applyNeighbours(self, &state tree.Object) void {
+        const value = match state.Take("enabled") {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        var enabled = false
+        match value {
+            Bool(flag): { enabled = flag }
+            _: { return }
+        }
+        const st = self.state() else { return }
+        const neighboursRow = st.neighboursRow else { return }
+        self.change(fn(&s updatesPageState) void { s.neighboursSyncing = true })
+        neighboursRow.Switch.SetActive(enabled)
+        self.change(fn(&s updatesPageState) void { s.neighboursSyncing = false })
+        neighboursRow.Action.Row.SetVisible(true)
+    }
+
+    fn loadNeighbours(self) void {
+        const upPage = self.share()
+        const upPageShare1 = upPage.share()
+        services.UpdatedRequest("GET", "/neighbours", 5, fn(reply Result<String, String>) void capture($upPageShare1) {
+            match reply {
+                Ok(body): {
+                    match updatesParseObject(body) {
+                        Some(found): {
+                            var object = found
+                            upPageShare1.applyNeighbours(&object)
+                        }
+                        None: {}
+                    }
+                }
+                Err(problem): { sit.Debug("", gio.StrdupPrintf("Nearby updates: %s", [gio.PrintfS(problem)])) }
+            }
+        })
+    }
+
+    fn setNeighbours(self, enable bool) void {
+        const upPage = self.share()
+        var suffix = "0"
+        if enable { suffix = "1" }
+        const upPageShare1 = upPage.share()
+        services.UpdatedRequest("POST", "/neighbours?enable=" + suffix, 5, fn(reply Result<String, String>) void capture($upPageShare1) {
+            match reply {
+                Ok(body): {
+                    match updatesParseObject(body) {
+                        Some(found): {
+                            var object = found
+                            upPageShare1.applyNeighbours(&object)
+                        }
+                        None: {}
+                    }
+                }
+                Err(problem): {
+                    sit.Warning("", gio.StrdupPrintf("Nearby updates: %s", [gio.PrintfS(problem)]))
+                    upPageShare1.loadNeighbours()
+                }
+            }
+        })
+    }
+
+    fn loadChannel(self) void {
+        const upPage = self.share()
+        const upPageShare1 = upPage.share()
+        services.UpdatedRequest("GET", "/channel", 5, fn(reply Result<String, String>) void capture($upPageShare1) {
+            match reply {
+                Ok(body): {
+                    match updatesParseObject(body) {
+                        Some(found): {
+                            var object = found
+                            upPageShare1.applyChannel(&object)
+                        }
+                        None: {}
+                    }
+                }
+                Err(problem): { sit.Debug("", gio.StrdupPrintf("Update channel: %s", [gio.PrintfS(problem)])) }
+            }
+        })
+    }
+
+    fn setChannel(self, name String) void {
+        const upPage = self.share()
+        const upPageShare1 = upPage.share()
+        services.UpdatedRequest("POST", "/channel?name=" + name, 60, fn(reply Result<String, String>) void capture($upPageShare1) {
+            match reply {
+                Ok(body): {
+                    match updatesParseObject(body) {
+                        Some(found): {
+                            var object = found
+                            upPageShare1.applyChannel(&object)
+                            const error = json.TakeText(&object, "error", "")
+                            if error != "" {
+                                const st = upPageShare1.state() else { return }
+                                match st.osRow {
+                                    Some(osRow): osRow.SetSubtitle(error)
+                                    None: {}
+                                }
+                                return
+                            }
+                            upPageShare1.runAction("check")
+                        }
+                        None: {}
+                    }
+                }
+                Err(problem): {
+                    const st = upPageShare1.state() else { return }
+                    match st.osRow {
+                        Some(osRow): osRow.SetSubtitle(problem)
+                        None: {}
+                    }
+                    upPageShare1.loadChannel()
+                }
+            }
+        })
+    }
+
+    fn load(self) void {
+        const upPage = self.share()
+        const upPageShare2 = upPage.share()
+        services.UpdateProviderDefault(fn(provider services.UpdateProvider) void capture($upPageShare2) {
+            upPageShare2.change(fn(&s updatesPageState) void capture(provider) { s.provider = .Some(provider) })
+            const upPageShare1 = upPageShare2.share()
+            const handler = provider.ConnectChanged(fn() void capture($upPageShare1) { upPageShare1.updateStatus() })
+            upPageShare2.change(fn(&s updatesPageState) void capture(handler) { s.providerHandler = handler })
+            upPageShare2.buildWelcome()
+            const st = upPageShare2.state() else { return }
+            match st.autoRow {
+                Some(autoRow): autoRow.Row.SetVisible(provider.Kind() != "none")
+                None: {}
+            }
+            upPageShare2.updateStatus()
+            upPageShare2.loadFirmware()
+        })
+    }
+
+    fn buildWelcome(self) void {
+        const welcome = sinty.NewWelcomePage("singularity-updates", "", "")
+        welcome.SetSection(true)
+        welcome.SetEmbedded(true)
+        welcome.SetCompact(true)
+        welcome.SetState(true)
+        const upPage = self.share()
+        const upPageShare2 = upPage.share()
+        welcome.AddAction("dev.sinty.store", gio.Gettext("App Updates"), gio.Gettext("Apps are updated in Store"), fn() void capture($upPageShare2) { upPageShare2.openStore() })
+        const upPageShare1 = upPage.share()
+        welcome.AddAction("document-open-recent", gio.Gettext("Update History"), "", fn() void capture($upPageShare1) { upPageShare1.openHistory() })
+        self.change(fn(&s updatesPageState) void capture(welcome) { s.welcome = .Some(welcome) })
+        match self.Page.TopSpacer() {
+            Some(spacer): { self.Page.ContentBox.InsertChildAfter(welcome.Root, spacer) }
+            None: { self.Page.ContentBox.Prepend(welcome.Root) }
+        }
+    }
+
+    fn openStore(self) void {
+        const info = gio.NewDesktopAppInfo("dev.sinty.store.desktop") else {
+            const st = self.state() else { return }
+            match st.osRow {
+                Some(osRow): osRow.SetSubtitle(gio.Gettext("Store is not installed"))
+                None: {}
+            }
+            return
+        }
+        const display = sit.DisplayGetDefault() else { return }
+        const context = display.GetAppLaunchContext()
+        if info.HasAction("updates") {
+            info.LaunchAction("updates", context)
+            return
+        }
+        match info.LaunchUris(col.NewVec<String>(), context) {
+            Ok: {}
+            Err(problem): sit.Warning("", gio.StrdupPrintf("Updates: cannot open Store: %s", [gio.PrintfS(problem.Message)]))
+        }
+    }
+
+    fn openFirmware(self) void {
+        const st = self.state() else { return }
+        const sv = st.sv
+        const page = NewFirmwarePage(sv)
+        page.Page.BackBtn.SetVisible(true)
+        discard page.Page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("updates") })
+        sv.OpenSubpage(page.Page.Root, "firmware")
+    }
+
+    fn openAutomatic(self) void {
+        const st = self.state() else { return }
+        const sv = st.sv
+        const page = NewAutomaticUpdatesPage(sv)
+        page.Page.BackBtn.SetVisible(true)
+        discard page.Page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("updates") })
+        sv.OpenSubpage(page.Page.Root, "automatic-updates")
+    }
+
+    fn openHistory(self) void {
+        const st = self.state() else { return }
+        const sv = st.sv
+        const page = NewUpdateHistoryPage(sv)
+        page.Page.BackBtn.SetVisible(true)
+        discard page.Page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("updates") })
+        sv.OpenSubpage(page.Page.Root, "update-history")
+    }
+
+    fn lastCheck(self) i64 {
+        const st = self.state() else { return 0 }
+        const stored = st.settings.GetInt64("updates-last-check")
+        const provider = st.provider else { return stored }
+        const checked = provider.LastCheck()
+        if stored > checked { return stored }
+        checked
+    }
+
+    fn packageSummary(self) String {
+        const st = self.state() else { return "" }
+        const provider = st.provider else { return "" }
+        const packages = provider.Packages()
+        const count = packages.Len()
+        var security = 0
+        packages.Each(fn(index i32, pkg services.UpdatePackage) void capture(&security) {
+            discard index
+            if pkg.Security { security += 1 }
+        })
+        const countU64 = u64.From(count) else { 0 }
+        var summary = gio.StrdupPrintf(gio.Ngettext("%d package", "%d packages", countU64), [gio.PrintfD(i64.From(count))])
+        if security > 0 {
+            summary = gio.StrdupPrintf(gio.Gettext("%s, %d with security fixes"), [gio.PrintfS(summary), gio.PrintfD(i64.From(security))])
+        }
+        const size = provider.DownloadSize()
+        if size > 0 {
+            summary = gio.StrdupPrintf("%s, %s", [gio.PrintfS(summary), gio.PrintfS(shellFormatSize(size))])
+        }
+        summary
+    }
+
+    fn heldDate(self, seconds i64) String {
+        const st = self.state() else { return "" }
+        const when = gio.NewDateTimeFromUnixLocal(seconds) else { return "" }
+        const today = gio.NewDateTimeNowLocal() else { return "" }
+        var pattern = "%H:%M"
+        if st.settings.GetBoolean("clock-use-12h") { pattern = "%l:%M %p" }
+        var timeText = ""
+        match when.Format(pattern) {
+            Some(formatted): { timeText = gio.StrStrip(formatted) }
+            None: {}
+        }
+        if when.GetYear() == today.GetYear() && when.GetDayOfYear() == today.GetDayOfYear() {
+            return gio.StrdupPrintf(gio.Gettext("today at %s"), [gio.PrintfS(timeText)])
+        }
+        const tomorrow = today.AddDays(1) else { return "" }
+        if when.GetYear() == tomorrow.GetYear() && when.GetDayOfYear() == tomorrow.GetDayOfYear() {
+            return gio.StrdupPrintf(gio.Gettext("tomorrow at %s"), [gio.PrintfS(timeText)])
+        }
+        var dayText = ""
+        match when.Format("%A %e %B") {
+            Some(formatted): { dayText = texts.Replace(formatted, "  ", " ") }
+            None: {}
+        }
+        gio.StrdupPrintf(gio.Gettext("%s at %s"), [gio.PrintfS(dayText), gio.PrintfS(timeText)])
+    }
+
+    fn liveClass(self) String {
+        const st = self.state() else { return "" }
+        const provider = st.provider else { return "" }
+        provider.LiveClass()
+    }
+
+    fn updateStatus(self) void {
+        const st = self.state() else { return }
+        const provider = st.provider else { return }
+        const osRow = st.osRow else { return }
+        const osSpinner = st.osSpinner else { return }
+        const osBtn = st.osBtn else { return }
+        const progressRow = st.progressRow else { return }
+        const progressBar = st.progressBar else { return }
+        const cancelBtn = st.cancelBtn else { return }
+        const laterRow = st.laterRow else { return }
+        const newerRow = st.newerRow else { return }
+        var title = gio.Gettext("Updates")
+        var detail = ""
+        var button = ""
+        const spinning = updateStateBusy(provider.State()) || st.busy
+        var osTitle = system.OsName()
+        if provider.Kind() != "none" { osTitle = provider.Name() }
+        osRow.SetTitle(osTitle)
+        var version = system.OsName()
+        if provider.CurrentVersion() != "" { version = provider.CurrentVersion() }
+        match provider.State() {
+            Checking: {
+                title = gio.Gettext("Checking for Updates")
+                detail = ""
+            }
+            UpToDate: {
+                title = gio.Gettext("Up to Date")
+                detail = gio.StrdupPrintf(gio.Gettext("%s. Last checked %s."), [gio.PrintfS(version), gio.PrintfS(UpdatesPageAgo(self.lastCheck()))])
+                button = gio.Gettext("Check")
+            }
+            Available: {
+                const availableVersion = provider.AvailableVersion()
+                if availableVersion != "" {
+                    title = gio.Gettext("Update Available")
+                    if provider.DownloadSize() > 0 {
+                        detail = gio.StrdupPrintf(gio.Gettext("%s, %s to download"), [gio.PrintfS(availableVersion), gio.PrintfS(shellFormatSize(provider.DownloadSize()))])
+                    } else {
+                        detail = availableVersion
+                    }
+                } else {
+                    const packages = provider.Packages()
+                    const count = packages.Len()
+                    const countU64 = u64.From(count) else { 0 }
+                    title = gio.StrdupPrintf(gio.Ngettext("%d Update Available", "%d Updates Available", countU64), [gio.PrintfD(i64.From(count))])
+                    detail = self.packageSummary()
+                }
+                var label = gio.Gettext("Install on Restart")
+                if provider.CanDownload() { label = gio.Gettext("Download") }
+                button = label
+            }
+            Held: {
+                title = gio.Gettext("Update Scheduled")
+                const availableVersion = provider.AvailableVersion()
+                if provider.HeldUntil() > 0 {
+                    detail = gio.StrdupPrintf(gio.Gettext("%s. Your organization makes it available from %s."), [gio.PrintfS(availableVersion), gio.PrintfS(self.heldDate(provider.HeldUntil()))])
+                } else {
+                    detail = gio.StrdupPrintf(gio.Gettext("%s. Your organization makes it available later."), [gio.PrintfS(availableVersion)])
+                }
+                button = gio.Gettext("Check")
+            }
+            Downloading: {
+                title = gio.Gettext("Downloading Updates")
+                detail = ""
+            }
+            Ready: {
+                title = gio.Gettext("Ready to Install")
+                detail = gio.Gettext("Downloaded. Choose Install on Restart to install it when the computer starts again.")
+                button = gio.Gettext("Install on Restart")
+            }
+            Scheduled: {
+                const live = self.liveClass()
+                if live == "reload" {
+                    title = gio.Gettext("Ready to Apply")
+                    detail = gio.Gettext("Some parts of the desktop restart. Your work and apps stay open.")
+                    button = gio.Gettext("Apply Now")
+                } else {
+                    if live == "relogin" {
+                        title = gio.Gettext("Log Out to Finish Updating")
+                        detail = ""
+                        button = gio.Gettext("Log Out")
+                    } else {
+                        if live == "silent" {
+                            title = gio.Gettext("Applying Update")
+                            detail = ""
+                        } else {
+                            title = gio.Gettext("Restart to Finish Updating")
+                            detail = ""
+                            button = gio.Gettext("Restart")
+                        }
+                    }
+                }
+            }
+            Failed: {
+                title = gio.Gettext("Update Failed")
+                var errorText = gio.Gettext("The update service reported a problem")
+                if provider.LastError() != "" { errorText = provider.LastError() }
+                detail = errorText
+                button = gio.Gettext("Try Again")
+            }
+            _: {
+                if provider.Kind() == "none" {
+                    title = gio.Gettext("Updated Outside Settings")
+                    detail = gio.Gettext("This system has no update service Settings can use. Use your distribution's own tools to update it.")
+                } else {
+                    const checked = self.lastCheck()
+                    if checked > 0 {
+                        title = gio.StrdupPrintf(gio.Gettext("Checked %s"), [gio.PrintfS(UpdatesPageAgo(checked))])
+                    } else {
+                        title = gio.Gettext("Not Checked Yet")
+                    }
+                    detail = version
+                    button = gio.Gettext("Check")
+                }
+            }
+        }
+        match st.welcome {
+            Some(welcome): {
+                welcome.SetTitle(title)
+                var subtitle = provider.Description()
+                if provider.Kind() == "none" { subtitle = text.Copy(detail) }
+                welcome.SetSubtitle(subtitle)
+            }
+            None: {}
+        }
+        var osSubtitle = text.Copy(detail)
+        if provider.Kind() == "none" { osSubtitle = gio.Gettext("Updated with the tools of your distribution") }
+        osRow.SetSubtitle(osSubtitle)
+        osSpinner.SetVisible(spinning)
+        osSpinner.SetSpinning(spinning)
+        osBtn.SetVisible(button != "" && !spinning)
+        osBtn.SetLabel(button)
+        const stateValue = provider.State()
+        if stateValue == .Available || stateValue == .Ready {
+            osBtn.AddCssClass("suggested-action")
+        } else {
+            osBtn.RemoveCssClass("suggested-action")
+        }
+        progressRow.Row.SetVisible(stateValue == .Downloading)
+        cancelBtn.SetVisible(provider.CanCancel() && !st.busy)
+        const progress = provider.Progress()
+        if progress >= 0.0 {
+            progressBar.SetFraction(numeric.Clamp(progress, 0.0, 1.0))
+            progressRow.SetSubtitle(gio.StrdupPrintf("%d%%", [gio.PrintfD(i64.From(numeric.RoundInt(progress * 100.0)))]))
+        } else {
+            progressBar.Pulse()
+            progressRow.SetSubtitle("")
+        }
+        laterRow.Row.SetVisible(stateValue == .Scheduled && provider.CanUnschedule())
+        newerRow.Row.SetVisible(stateValue == .Scheduled && !st.busy)
+        self.updateNotes()
+    }
+
+    fn updateNotes(self) void {
+        const st = self.state() else { return }
+        const provider = st.provider else { return }
+        const notesRow = st.notesRow else { return }
+        const stateValue = provider.State()
+        var show = false
+        if stateValue == .Available || stateValue == .Downloading || stateValue == .Ready || stateValue == .Scheduled {
+            show = true
+        }
+        notesRow.ClearRows()
+        const releaseNotes = provider.ReleaseNotes()
+        const packages = provider.Packages()
+        if !show || (releaseNotes == "" && packages.Len() == 0) {
+            notesRow.Row().SetVisible(false)
+            return
+        }
+        notesRow.Row().SetVisible(true)
+        if releaseNotes != "" {
+            var subtitle = ""
+            if provider.AvailableVersion() != "" { subtitle = provider.AvailableVersion() }
+            notesRow.Action.SetSubtitle(subtitle)
+            const label = sit.NewLabel(releaseNotes)
+            label.SetWrap(true)
+            label.SetWrapMode(.WordChar)
+            label.SetXalign(0.0)
+            label.SetMarginStart(12)
+            label.SetMarginEnd(12)
+            label.SetMarginTop(6)
+            label.SetMarginBottom(10)
+            label.SetSelectable(true)
+            notesRow.AddRow(label.AsWidget())
+            return
+        }
+        notesRow.Action.SetSubtitle(self.packageSummary())
+        var shown = 0
+        packages.Each(fn(index i32, pkg services.UpdatePackage) void capture(notesRow, &shown) {
+            discard index
+            if shown == 30 { return }
+            const row = sinty.NewActionRow(pkg.Name, pkg.Version)
+            if pkg.Security { row.SetIconName("security-high-symbolic") }
+            if pkg.Summary != "" { row.Row.SetTooltipText(pkg.Summary) }
+            notesRow.AddRow(row.Row)
+            shown += 1
+        })
+        if packages.Len() > shown {
+            const moreRow = sinty.NewActionRow(gio.StrdupPrintf(gio.Gettext("%d more"), [gio.PrintfD(i64.From(packages.Len() - shown))]), "")
+            notesRow.AddRow(moreRow.Row)
+        }
+    }
+
+    fn onPrimary(self) void {
+        const st = self.state() else { return }
+        const provider = st.provider else { return }
+        match provider.State() {
+            Available: {
+                var command = "schedule"
+                if provider.CanDownload() { command = "download" }
+                self.runAction(command)
+            }
+            Ready: { self.runAction("schedule") }
+            Scheduled: {
+                const live = self.liveClass()
+                if live == "reload" {
+                    self.runAction("apply-live")
+                } else {
+                    if live == "relogin" {
+                        services.SessionManagerDefault().Logout()
+                    } else {
+                        self.confirmRestart()
+                    }
+                }
+            }
+            _: { self.runAction("check") }
+        }
+    }
+
+    fn confirmRestart(self) void {
+        const app = sit.ApplicationGetDefault()
+        const dialog = sinty.NewShellConfirmDialog(app, gio.Gettext("Restart to Update?"), "singularity-updates", gio.Gettext("Save your work first. Apps close, and the update installs before the system starts again."), gio.Gettext("Restart"), .Suggested)
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void {
+            if response == .Primary { services.SessionManagerDefault().Reboot() }
+        })
+        dialog.Present()
+    }
+
+    fn finishAction(self, command String, problem String) void {
+        if problem != "" {
+            sit.Debug("", gio.StrdupPrintf("Updates: %s failed: %s", [gio.PrintfS(command), gio.PrintfS(problem)]))
+        }
+        self.change(fn(&s updatesPageState) void { s.busy = false })
+        self.updateStatus()
+    }
+
+    fn runAction(self, command String) void {
+        const st = self.state() else { return }
+        const provider = st.provider else { return }
+        if st.busy return
+        self.change(fn(&s updatesPageState) void { s.busy = true })
+        self.updateStatus()
+        const upPage = self.share()
+        if command == "check" {
+            const settings = st.settings
+            const upPageShare6 = upPage.share()
+            provider.Check(fn(problem String) void capture($upPageShare6, settings) {
+                if problem == "" { discard settings.SetInt64("updates-last-check", gio.GetRealTime() / 1000000) }
+                upPageShare6.finishAction("check", problem)
+            })
+            return
+        }
+        if command == "download" {
+            const upPageShare5 = upPage.share()
+            provider.Download(fn(problem String) void capture($upPageShare5) { upPageShare5.finishAction("download", problem) })
+            return
+        }
+        if command == "schedule" {
+            const upPageShare4 = upPage.share()
+            provider.Schedule(fn(problem String) void capture($upPageShare4) { upPageShare4.finishAction("schedule", problem) })
+            return
+        }
+        if command == "unschedule" {
+            const upPageShare3 = upPage.share()
+            provider.Unschedule(fn(problem String) void capture($upPageShare3) { upPageShare3.finishAction("unschedule", problem) })
+            return
+        }
+        if command == "cancel" {
+            const upPageShare2 = upPage.share()
+            provider.CancelDownload(fn(problem String) void capture($upPageShare2) { upPageShare2.finishAction("cancel", problem) })
+            return
+        }
+        if command == "apply-live" {
+            if provider.Kind() != "image" {
+                self.finishAction("apply-live", "")
+                return
+            }
+            const reload = provider.LiveClass() == "reload"
+            const upPageShare1 = upPage.share()
+            provider.ApplyLive(fn(problem String) void capture($upPageShare1, reload) {
+                if problem == "" && reload {
+                    SystemMonitorDefault().Notifications().SaveNow()
+                    return
+                }
+                upPageShare1.finishAction("apply-live", problem)
+            })
+            return
+        }
+        self.finishAction(command, "")
+    }
+
+    fn loadFirmware(self) void {
+        const st = self.state() else { return }
+        const firmwareRow = st.firmwareRow else { return }
+        const bus = sinty.SystemBus() else {
+            firmwareRow.SetSubtitle(gio.Gettext("Firmware updates are not available on this system"))
+            return
+        }
+        if !services.FirmwareServicePresent(bus) {
+            firmwareRow.SetSubtitle(gio.Gettext("Firmware updates are not available on this system"))
+            return
+        }
+        if st.firmwareHandler == 0 {
+            const upPage = self.share()
+            const upPageShare1 = upPage.share()
+            const handler = services.WatchFirmware(bus, fn() void capture($upPageShare1) { upPageShare1.refreshFirmware() })
+            self.change(fn(&s updatesPageState) void capture(handler) { s.firmwareHandler = handler })
+        }
+        self.refreshFirmware()
+    }
+
+    fn refreshFirmware(self) void {
+        const upPage = self.share()
+        const bus = sinty.SystemBus() else { return }
+        const upPageShare2 = upPage.share()
+        discard sinty.RunWithResult<Result<col.Vec<services.FirmwareDevice>, String>>(
+            fn() Result<col.Vec<services.FirmwareDevice>, String> capture(bus) { services.FirmwareDevices(bus) },
+            fn(devicesResult Result<col.Vec<services.FirmwareDevice>, String>) void capture($upPageShare2, bus) {
+                const devices = match devicesResult {
+                    Ok(found): col.CloneVec(found)
+                    Err(failure): {
+                        const st = upPageShare2.state() else { return }
+                        match st.firmwareRow {
+                            Some(firmwareRow): firmwareRow.SetSubtitle(failure)
+                            None: {}
+                        }
+                        return
+                    }
+                }
+                const upPageShare1 = upPageShare2.share()
+                discard sinty.RunWithResult<Result<services.FirmwareDaemon, String>>(
+                    fn() Result<services.FirmwareDaemon, String> capture(bus) { services.ReadFirmwareDaemon(bus) },
+                    fn(daemonResult Result<services.FirmwareDaemon, String>) void capture($upPageShare1, $devices) {
+                        match daemonResult {
+                            Err(failure): {
+                                const st = upPageShare1.state() else { return }
+                                match st.firmwareRow {
+                                    Some(firmwareRow): firmwareRow.SetSubtitle(failure)
+                                    None: {}
+                                }
+                            }
+                            Ok(daemon): {
+                                var updatable = 0
+                                var pending = 0
+                                devices.Each(fn(index i32, device services.FirmwareDevice) void capture(&updatable, &pending) {
+                                        discard index
+                                        if device.Upgrades.Len() > 0 { updatable += 1 }
+                                        if device.UpdateState == 4 { pending += 1 }
+                                    })
+                                var subtitle = ""
+                                if daemon.PendingReboot || pending > 0 {
+                                    subtitle = gio.Gettext("Restart the computer to finish a firmware update")
+                                } else {
+                                    if updatable > 0 {
+                                        const count = u64.From(updatable) else { 0 }
+                                        subtitle = gio.StrdupPrintf(gio.Ngettext("%d device has an update", "%d devices have updates", count), [gio.PrintfD(i64.From(updatable))])
+                                    } else {
+                                        const total = devices.Len()
+                                        const totalU64 = u64.From(total) else { 0 }
+                                        subtitle = gio.StrdupPrintf(gio.Ngettext("Up to date, %d device", "Up to date, %d devices", totalU64), [gio.PrintfD(i64.From(total))])
+                                    }
+                                }
+                                const st = upPageShare1.state() else { return }
+                                match st.firmwareRow {
+                                    Some(firmwareRow): firmwareRow.SetSubtitle(subtitle)
+                                    None: {}
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        )
+    }
+
+    fn share(self) UpdatesPage { UpdatesPage { Page = self.Page } }
+}
+
+/// UpdatesPage.ago.
+fn UpdatesPageAgo(time i64) String {
+    if time <= 0 return gio.Gettext("never")
+    const seconds = gio.GetRealTime() / 1000000 - time
+    if seconds < 90 return gio.Gettext("just now")
+    if seconds < 3600 {
+        const minutes = i32.From(seconds / 60) else { return "" }
+        const count = u64.From(minutes) else { 0 }
+        return gio.StrdupPrintf(gio.Ngettext("%d minute ago", "%d minutes ago", count), [gio.PrintfD(i64.From(minutes))])
+    }
+    if seconds < 86400 {
+        const hours = i32.From(seconds / 3600) else { return "" }
+        const count = u64.From(hours) else { 0 }
+        return gio.StrdupPrintf(gio.Ngettext("%d hour ago", "%d hours ago", count), [gio.PrintfD(i64.From(hours))])
+    }
+    if seconds < 172800 return gio.Gettext("yesterday")
+    const date = gio.NewDateTimeFromUnixLocal(time) else { return "" }
+    match date.Format(gio.Gettext("%-d %B %Y")) {
+        Some(formatted): { return gio.StrStrip(formatted) }
+        None: {}
+    }
+    ""
+}
+
+/// new SidebarPages.UpdatesPage(view).
+fn NewUpdatesPage(sv SettingsView) UpdatesPage {
+    const page = NewSettingsPage(gio.Gettext("Updates"))
+    const upPage = UpdatesPage { Page = page }
+    discard page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const systemGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("System and Firmware"), gio.Gettext("Updates for the operating system and for the firmware inside your devices."))
+    const k = upPage.key()
+    updatesPages.Edit(fn(&t col.Map<updatesPageState>) void capture(k, sv, settings, systemGroup) {
+        t.Set(text.Copy(k), updatesPageState {
+            sv = sv provider = .None welcome = .None systemGroup = systemGroup
+            osRow = .None osBtn = .None osSpinner = .None progressBar = .None progressRow = .None cancelBtn = .None
+            notesRow = .None laterRow = .None newerRow = .None firmwareRow = .None autoRow = .None
+            channelRow = .None neighboursRow = .None neighboursSyncing = false settings = settings
+            providerHandler = -1 firmwareHandler = 0 busy = false
+        })
+    })
+    const osRow = sinty.NewActionRow(system.OsName(), gio.Gettext("Looking for the update service..."))
+    osRow.SetIconName("computer-symbolic")
+    const osSpinner = sit.NewSpinner()
+    osSpinner.SetValign(.Center)
+    osSpinner.SetVisible(false)
+    osRow.AddSuffix(osSpinner)
+    const osBtn = sit.NewButtonWithLabel(gio.Gettext("Check"))
+    osBtn.SetValign(.Center)
+    osBtn.SetVisible(false)
+    discard osBtn.OnClicked(fn() void capture(upPage) { upPage.onPrimary() })
+    osRow.AddSuffix(osBtn)
+    systemGroup.AddRow(osRow.Row)
+    const progressRow = sinty.NewActionRow(gio.Gettext("Downloading"), "")
+    const progressBar = sit.NewProgressBar()
+    progressBar.SetValign(.Center)
+    progressBar.SetSizeRequest(120, -1)
+    progressRow.AddSuffix(progressBar)
+    const cancelBtn = sit.NewButtonWithLabel(gio.Gettext("Cancel"))
+    cancelBtn.SetValign(.Center)
+    discard cancelBtn.OnClicked(fn() void capture(upPage) { upPage.runAction("cancel") })
+    progressRow.AddSuffix(cancelBtn)
+    progressRow.Row.SetVisible(false)
+    systemGroup.AddRow(progressRow.Row)
+    const notesRow = sinty.NewExpanderRow(gio.Gettext("What's New"), "", "text-x-generic-symbolic")
+    notesRow.Row().SetVisible(false)
+    systemGroup.AddRow(notesRow.Row())
+    const laterRow = sinty.NewActionRow(gio.Gettext("Install Another Time"), gio.Gettext("Keep the download without installing it on restart"))
+    const laterBtn = sit.NewButtonWithLabel(gio.Gettext("Cancel"))
+    laterBtn.SetValign(.Center)
+    discard laterBtn.OnClicked(fn() void capture(upPage) { upPage.runAction("unschedule") })
+    laterRow.AddSuffix(laterBtn)
+    laterRow.Row.SetVisible(false)
+    systemGroup.AddRow(laterRow.Row)
+    const newerRow = sinty.NewActionRow(gio.Gettext("Newer Update"), gio.Gettext("Look for a version released after this download"))
+    const newerBtn = sit.NewButtonWithLabel(gio.Gettext("Check"))
+    newerBtn.SetValign(.Center)
+    discard newerBtn.OnClicked(fn() void capture(upPage) { upPage.runAction("check") })
+    newerRow.AddSuffix(newerBtn)
+    newerRow.Row.SetVisible(false)
+    systemGroup.AddRow(newerRow.Row)
+    const firmwareRow = sinty.NewActionRow(gio.Gettext("Firmware"), gio.Gettext("Looking for devices..."))
+    firmwareRow.SetIconName("application-x-firmware-symbolic")
+    firmwareRow.Row.SetActivatable(true)
+    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+    chevron.SetPixelSize(12)
+    chevron.AddCssClass("dim-label")
+    chevron.SetValign(.Center)
+    firmwareRow.AddSuffix(chevron)
+    firmwareRow.OnActivated(fn() void capture(upPage) { upPage.openFirmware() })
+    systemGroup.AddRow(firmwareRow.Row)
+    const autoRow = sinty.NewActionRow(gio.Gettext("Automatic Updates"), AutomaticUpdatesSummary(settings))
+    autoRow.SetIconName("preferences-system-time-symbolic")
+    autoRow.Row.SetActivatable(true)
+    const autoChevron = sit.NewImageFromIconName("go-next-symbolic")
+    autoChevron.SetPixelSize(12)
+    autoChevron.AddCssClass("dim-label")
+    autoChevron.SetValign(.Center)
+    autoRow.AddSuffix(autoChevron)
+    autoRow.OnActivated(fn() void capture(upPage) { upPage.openAutomatic() })
+    autoRow.Row.SetVisible(false)
+    systemGroup.AddRow(autoRow.Row)
+    discard settings.OnChanged("", fn(key String) void capture(settings, autoRow) {
+        if text.StartsWith(key, "updates-automatic") || text.Equal(key, "updates-check-frequency") {
+            autoRow.SetSubtitle(AutomaticUpdatesSummary(settings))
+        }
+    })
+    upPage.change(fn(&s updatesPageState) void capture(osRow, osBtn, osSpinner, progressBar, progressRow, cancelBtn, notesRow, laterRow, newerRow, firmwareRow, autoRow) {
+        s.osRow = .Some(osRow)
+        s.osBtn = .Some(osBtn)
+        s.osSpinner = .Some(osSpinner)
+        s.progressBar = .Some(progressBar)
+        s.progressRow = .Some(progressRow)
+        s.cancelBtn = .Some(cancelBtn)
+        s.notesRow = .Some(notesRow)
+        s.laterRow = .Some(laterRow)
+        s.newerRow = .Some(newerRow)
+        s.firmwareRow = .Some(firmwareRow)
+        s.autoRow = .Some(autoRow)
+    })
+    if system.IsSintyOs() && BootChainGroupAvailable() {
+        var channelLabels = texts.NewList()
+        channelLabels.Append(gio.Gettext("Stable"))
+        channelLabels.Append(gio.Gettext("Canary"))
+        const channelRow = sinty.NewSelectionRow(gio.Gettext("Update Channel"), channelLabels, gio.Gettext("Stable"))
+        channelRow.Expander.Action.SetSubtitle(gio.Gettext("Canary receives every build as soon as it is signed, before it reaches Stable."))
+        channelRow.Expander.Action.SetIconName("software-update-available-symbolic")
+        channelRow.Row().SetVisible(false)
+        channelRow.OnSelected(fn(val String) void capture(upPage) {
+            var chosen = "stable"
+            if val == gio.Gettext("Canary") { chosen = "canary" }
+            upPage.setChannel(chosen)
+        })
+        systemGroup.AddRow(channelRow.Row())
+        upPage.change(fn(&s updatesPageState) void capture(channelRow) { s.channelRow = .Some(channelRow) })
+        upPage.loadChannel()
+        const neighboursRow = sinty.NewSwitchRow(gio.Gettext("Share Updates Nearby"), gio.Gettext("Pass downloaded updates to your other devices on home and work networks. Every piece is checked against the signed release."), false)
+        neighboursRow.Action.SetIconName("send-to-symbolic")
+        neighboursRow.Action.Row.SetVisible(false)
+        discard neighboursRow.Switch.OnNotify("active", fn() void capture(upPage, neighboursRow) {
+            const onSt = upPage.state() else { return }
+            if onSt.neighboursSyncing return
+            upPage.setNeighbours(neighboursRow.Switch.GetActive())
+        })
+        systemGroup.AddRow(neighboursRow.Action.Row)
+        upPage.change(fn(&s updatesPageState) void capture(neighboursRow) { s.neighboursRow = .Some(neighboursRow) })
+        upPage.loadNeighbours()
+    }
+    page.AddGroup(systemGroup.Root)
+    page.AddSearchAction(gio.Gettext("Check for Updates"), gio.Gettext("Look for a newer version of the system now"), fn() void capture(upPage) { upPage.runAction("check") })
+    page.AddSearchAction(gio.Gettext("Firmware"), gio.Gettext("Device firmware, drivers and security metadata"), fn() void capture(upPage) { upPage.openFirmware() })
+    page.AddSearchAction(gio.Gettext("Automatic Updates"), gio.Gettext("Check for and download updates in the background"), fn() void capture(upPage) { upPage.openAutomatic() })
+    const searchSt = upPage.state()
+    if searchSt.IsSome() {
+        match searchSt {
+            Some(found): {
+                match found.channelRow {
+                    Some(channelRow): {
+                        page.AddSearchAction(gio.Gettext("Update Channel"), gio.Gettext("Choose between Stable and Canary builds"), fn() void capture(channelRow) {
+                            channelRow.Expander.SetExpanded(true)
+                        })
+                    }
+                    None: {}
+                }
+                match found.neighboursRow {
+                    Some(neighboursRow): {
+                        page.AddSearchAction(gio.Gettext("Share Updates Nearby"), gio.Gettext("Pass updates to your other devices on the same network"), fn() void capture(neighboursRow) {
+                            discard neighboursRow.Action.Row.GrabFocus()
+                        })
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+    page.AddSearchAction(gio.Gettext("Update History"), "", fn() void capture(upPage) { upPage.openHistory() })
+    discard page.Root.OnDestroy(fn() void capture(upPage, $k) {
+        const st = upPage.state() else {
+            updatesPages.Edit(fn(&t col.Map<updatesPageState>) void capture(k) { discard t.Remove(k) })
+            return
+        }
+        match st.provider {
+            Some(provider): {
+                if st.providerHandler >= 0 { provider.DisconnectChanged(st.providerHandler) }
+            }
+            None: {}
+        }
+        if st.firmwareHandler != 0 {
+            match sinty.SystemBus() {
+                Some(bus): bus.Unsubscribe(st.firmwareHandler)
+                None: {}
+            }
+        }
+        updatesPages.Edit(fn(&t col.Map<updatesPageState>) void capture(k) { discard t.Remove(k) })
+    })
+    upPage.load()
+    upPage
+}

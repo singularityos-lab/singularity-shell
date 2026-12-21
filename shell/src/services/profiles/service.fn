@@ -1,0 +1,609 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.gio as gio
+import sit
+import texts
+import std.collections
+import std.text as text
+import std.format as format
+
+fn profilesServiceWriteStrings(&writer sjson.Writer, key String, values texts.List) void {
+    writer.SetMemberName(key)
+    writer.BeginArray()
+    var index = 0
+    while index < values.Len() {
+        writer.AddStringValue(values.At(index))
+        index = index + 1
+    }
+    writer.EndArray()
+}
+
+fn profilesServiceAreasJson(areas col.Vec<sinty.ProfileAreaInfo>) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var index = 0
+    while index < areas.Len() {
+        col.At(areas, index).WriteJson(&writer)
+        index = index + 1
+    }
+    writer.EndArray()
+    writer.Text()
+}
+
+fn profilesServiceStateGet(id u64) ProfilesServiceState {
+    var found Option<ProfilesServiceState> = .None
+    profilesServiceStates.Edit(fn(&table col.Map<ProfilesServiceState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st ProfilesServiceState) void capture(&found) { found = .Some(profilesServiceStateCopy(st)) })
+    })
+    match found {
+        Some(value): value
+        None: panic("missing profiles service")
+    }
+}
+
+fn profilesServiceStateCopy(source ProfilesServiceState) ProfilesServiceState {
+    var watches = col.NewMap<u32>()
+    source.WatchedOwners.Each(fn(key String, value u32) void capture(&watches) { watches.Set(text.Copy(key), value) })
+    ProfilesServiceState {
+        Conn = source.Conn
+        LastNotice = source.LastNotice
+        WatchedOwners = watches
+        StatusHandlers = sinty.NewHandlersOf<sinty.Variant>()
+        ProfileHandlers = sinty.NewHandlers()
+    }
+}
+
+fn profilesServiceStateEdit(id u64, apply fn(&ProfilesServiceState) void) void {
+    profilesServiceStates.Edit(fn(&table col.Map<ProfilesServiceState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), fn(&state ProfilesServiceState) void capture(apply) { apply(&state) })
+    })
+}
+
+@threadlocal
+var profilesServiceSeq u64 = 0
+
+@threadlocal
+var profilesServiceStates col.Map<ProfilesServiceState> = col.NewMap<ProfilesServiceState>()
+
+@threadlocal
+var profilesServiceExports col.Map<own sinty.Export> = col.NewMap<own sinty.Export>()
+
+fn ProfilesServiceXml() String {
+    const input = "<arg type='s' direction='in'/>"
+    const output = "<arg type='s' direction='out'/>"
+    return "<node><interface name='dev.sinty.Profiles1'>" +
+        "<property name='ActiveProfile' type='s' access='read'/>" +
+        "<property name='Reason' type='s' access='read'/>" +
+        "<signal name='StatusChanged'><arg type='a{sv}'/></signal>" +
+        "<signal name='ProfilesChanged'/>" +
+        "<method name='ListProfiles'>" + output + "</method>" +
+        "<method name='ListAreas'>" + output + "</method>" +
+        "<method name='CurrentFacts'>" + output + "</method>" +
+        "<method name='SaveProfile'>" + input + output + "</method>" +
+        "<method name='DeleteProfile'>" + input + "</method>" +
+        "<method name='CaptureCurrent'>" + input + output + "</method>" +
+        "<method name='Activate'>" + input + "</method>" +
+        "<method name='ActivateFrom'>" + input + input + "</method>" +
+        "<method name='Deactivate'/>" +
+        "<method name='Status'><arg type='a{sv}' direction='out'/></method>" +
+        "<method name='RegisterArea'>" + input + "<arg type='o' direction='in'/></method>" +
+        "<method name='UnregisterArea'>" + input + "</method>" +
+        "</interface></node>"
+}
+
+struct ProfilesServiceState {
+    Conn Option<sinty.Bus>
+    LastNotice u32
+    WatchedOwners col.Map<u32>
+    StatusHandlers sinty.HandlersOf<sinty.Variant>
+    ProfileHandlers sinty.Handlers
+}
+
+/// NewProfilesService exports the dev.sinty.Profiles1 DBus interface backed by ProfilesEngine.
+fn NewProfilesService(engine Engine) ProfilesService {
+    const id = profilesServiceSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    profilesServiceStates.Edit(fn(&table col.Map<ProfilesServiceState>) void capture(id) {
+        table.Set(format.U64(id), ProfilesServiceState {
+            Conn = .None
+            LastNotice = 0
+            WatchedOwners = col.NewMap<u32>()
+            StatusHandlers = sinty.NewHandlersOf<sinty.Variant>()
+            ProfileHandlers = sinty.NewHandlers()
+        })
+    })
+    const svc = ProfilesService { ProfilesEngine = engine Id = id }
+    engine.OnStatusChanged(fn() void capture(svc) {
+        svc.emitProperties()
+        svc.emitStatusChanged(svc.BuildStatus())
+    })
+    engine.OnProfilesChanged(fn() void capture(svc) { svc.emitProfilesChanged() })
+    engine.OnAnnounce(fn(p sinty.Profile, message String) void capture(svc) {
+        svc.notifyActivation(p, message)
+    })
+    svc
+}
+
+/// ProfilesService handles DBus requests for dev.sinty.Profiles1.
+struct ProfilesService {
+    ProfilesEngine Engine
+    Id u64
+
+    fn ActiveProfile(self) String { self.ProfilesEngine.ActiveId() }
+    fn Reason(self) String { self.ProfilesEngine.Reason() }
+
+    fn OnStatusChanged(self, $handler fn(sinty.Variant) void) void {
+        const id = self.Id
+        var pending Option<fn(sinty.Variant) void> = .Some($handler)
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&pending) {
+            const moved = replace pending with .None else { return }
+            discard s.StatusHandlers.Add($moved)
+        })
+    }
+
+    fn DisconnectStatusChanged(self, handlerId i32) void {
+        const id = self.Id
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(handlerId) {
+            s.StatusHandlers.Remove(handlerId)
+        })
+    }
+
+    fn emitStatusChanged(self, status sinty.Variant) void {
+        const id = self.Id
+        var batchOpt Option<sinty.HandlerBatchOf<sinty.Variant>> = .None
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&batchOpt) {
+            batchOpt = .Some(s.StatusHandlers.Take())
+        })
+        const taken = replace batchOpt with .None
+        const batch = taken else { return }
+        batch.Call(status.Copy())
+        var restoreOpt Option<sinty.HandlerBatchOf<sinty.Variant>> = .Some(batch)
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&restoreOpt) {
+            const back = replace restoreOpt with .None
+            const found = back else { return }
+            s.StatusHandlers.Restore($found)
+        })
+        const st = profilesServiceStateGet(self.Id)
+        const conn = st.Conn else { return }
+        conn.Emit(sinty.ProfilesServicePath(), sinty.ProfilesServiceInterface(), "StatusChanged", sinty.VariantTuple1(status))
+    }
+
+    fn OnProfilesChanged(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&pending) {
+            const moved = replace pending with .None else { return }
+            discard s.ProfileHandlers.Add($moved)
+        })
+    }
+
+    fn DisconnectProfilesChanged(self, handlerId i32) void {
+        const id = self.Id
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(handlerId) {
+            s.ProfileHandlers.Remove(handlerId)
+        })
+    }
+
+    fn emitProfilesChanged(self) void {
+        const id = self.Id
+        var batchOpt Option<sinty.HandlerBatch> = .None
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&batchOpt) {
+            batchOpt = .Some(s.ProfileHandlers.Take())
+        })
+        const taken = replace batchOpt with .None
+        const batch = taken else { return }
+        batch.Call()
+        var restoreOpt Option<sinty.HandlerBatch> = .Some(batch)
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(&restoreOpt) {
+            const back = replace restoreOpt with .None
+            const found = back else { return }
+            s.ProfileHandlers.Restore($found)
+        })
+        const st = profilesServiceStateGet(self.Id)
+        const conn = st.Conn else { return }
+        conn.Emit(sinty.ProfilesServicePath(), sinty.ProfilesServiceInterface(), "ProfilesChanged", sinty.VariantTuple0())
+    }
+
+    fn BuildStatus(self) sinty.Variant {
+        var status = sinty.NewVariantBuilder("a{sv}")
+        status.AddEntry("active", sinty.VariantText(self.ProfilesEngine.ActiveId()))
+        status.AddEntry("reason", sinty.VariantText(self.ProfilesEngine.Reason()))
+        status.AddEntry("detail", sinty.VariantText(self.ProfilesEngine.Detail()))
+        status.End()
+    }
+
+    fn Status(self, $done fn(sinty.Variant) void) void {
+        done(self.BuildStatus())
+    }
+
+    /// Attach binds the DBus connection and listens for notification Turn Off actions.
+    fn Attach(self, conn sinty.Bus) void {
+        const id = self.Id
+        const shared = conn.Share()
+        profilesServiceStateEdit(id, fn(&s ProfilesServiceState) void capture(shared) {
+            s.Conn = .Some(shared)
+        })
+        const svc = ProfilesService { ProfilesEngine = self.ProfilesEngine Id = self.Id }
+        match conn.Export(sinty.ProfilesServicePath(), ProfilesServiceXml(), sinty.ProfilesServiceInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void capture(svc) {
+            svc.handleCall(call, parameters)
+        }) {
+            Ok(export): {
+                var pending Option<own sinty.Export> = .Some(export)
+                profilesServiceExports.Edit(fn(&table col.Map<own sinty.Export>) void capture(id, &pending) {
+                    const moved = replace pending with .None else { return }
+                    table.Set(format.U64(id), $moved)
+                })
+            }
+            Err(problem): { sit.Warning("", "profiles: could not export the service: " + problem) }
+        }
+        discard conn.Subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", "ActionInvoked", "/org/freedesktop/Notifications", "", fn(sender String, parameters sinty.Variant) void capture(svc) {
+            discard sender
+            if parameters.Len() < 2 { return }
+            const nid = parameters.At(0).Uint32()
+            const actKey = parameters.At(1).Text()
+            const cur = profilesServiceStateGet(svc.Id)
+            if nid == cur.LastNotice && actKey == "turn-off" { svc.ProfilesEngine.Deactivate() }
+        })
+    }
+
+    fn propertiesDict(self) sinty.Variant {
+        var changed = sinty.NewVariantBuilder("a{sv}")
+        changed.AddEntry("ActiveProfile", sinty.VariantText(self.ActiveProfile()))
+        changed.AddEntry("Reason", sinty.VariantText(self.Reason()))
+        changed.End()
+    }
+
+    fn handleProperties(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Method == "GetAll" {
+            if parameters.Len() < 1 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Missing interface")
+                return
+            }
+            if parameters.At(0).Text() != sinty.ProfilesServiceInterface() {
+                call.Fail("org.freedesktop.DBus.Error.UnknownInterface", parameters.At(0).Text())
+                return
+            }
+            call.Return(sinty.VariantTuple1(self.propertiesDict()))
+            return
+        }
+        if call.Method == "Set" {
+            call.Fail("org.freedesktop.DBus.Error.PropertyReadOnly", "The property is read-only")
+            return
+        }
+        if call.Method == "Get" {
+            if parameters.Len() < 2 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Missing property")
+                return
+            }
+            if parameters.At(0).Text() != sinty.ProfilesServiceInterface() {
+                call.Fail("org.freedesktop.DBus.Error.UnknownInterface", parameters.At(0).Text())
+                return
+            }
+            const key = parameters.At(1).Text()
+            if key == "ActiveProfile" {
+                call.Return(sinty.VariantTuple1(sinty.VariantBoxed(sinty.VariantText(self.ActiveProfile()))))
+                return
+            }
+            if key == "Reason" {
+                call.Return(sinty.VariantTuple1(sinty.VariantBoxed(sinty.VariantText(self.Reason()))))
+                return
+            }
+            call.Fail("org.freedesktop.DBus.Error.UnknownProperty", key)
+            return
+        }
+        call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+    }
+
+    fn handleCall(self, call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Interface == "org.freedesktop.DBus.Properties" {
+            self.handleProperties(call, parameters)
+            return
+        }
+        if call.Method == "ListProfiles" {
+            call.Return(sinty.VariantTuple1(sinty.VariantText(self.ListProfiles())))
+            return
+        }
+        if call.Method == "ListAreas" {
+            call.Return(sinty.VariantTuple1(sinty.VariantText(self.ListAreas())))
+            return
+        }
+        if call.Method == "CurrentFacts" {
+            call.Return(sinty.VariantTuple1(sinty.VariantText(self.CurrentFacts())))
+            return
+        }
+        if call.Method == "Deactivate" {
+            self.ProfilesEngine.Deactivate()
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "Status" {
+            call.Return(sinty.VariantTuple1(self.BuildStatus()))
+            return
+        }
+        if parameters.Len() < 1 {
+            call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+            return
+        }
+        const id = parameters.At(0).Text()
+        if call.Method == "SaveProfile" {
+            match sinty.ProfileFromData(id) {
+                Some(profile): {
+                    match self.ProfilesEngine.SaveProfile(profile) {
+                        Ok(saved): call.Return(sinty.VariantTuple1(sinty.VariantText(saved)))
+                        Err(problem): call.Fail("org.freedesktop.DBus.Error.InvalidArgs", problem)
+                    }
+                }
+                None: call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Unreadable profile")
+            }
+            return
+        }
+        if call.Method == "DeleteProfile" {
+            match self.ProfilesEngine.DeleteProfile(id) {
+                Ok(_found): call.ReturnEmpty()
+                Err(problem): {
+                    if text.Contains(problem, "Built-in") {
+                        call.Fail("org.freedesktop.DBus.Error.AccessDenied", problem)
+                        return
+                    }
+                    call.Fail("org.freedesktop.DBus.Error.InvalidArgs", problem)
+                }
+            }
+            return
+        }
+        if call.Method == "CaptureCurrent" {
+            call.Return(sinty.VariantTuple1(sinty.VariantText(self.ProfilesEngine.Capture(id).ToData())))
+            return
+        }
+        if call.Method == "Activate" {
+            if self.ProfilesEngine.Set().Find(id) < 0 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "No profile named " + id)
+                return
+            }
+            self.ProfilesEngine.Activate(id, "")
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "ActivateFrom" {
+            if parameters.Len() < 2 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Missing source")
+                return
+            }
+            if self.ProfilesEngine.Set().Find(id) < 0 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "No profile named " + id)
+                return
+            }
+            self.ProfilesEngine.Activate(id, parameters.At(1).Text())
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "RegisterArea" {
+            if parameters.Len() < 2 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Missing area path")
+                return
+            }
+            if text.ByteLen(texts.Trim(id)) == 0 {
+                call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "An area needs an id")
+                return
+            }
+            const idCopy = text.Copy(id)
+            const reply = call.DeferReply()
+            self.RegisterArea(id, parameters.At(1).Text(), call.Sender, fn(ok bool) void capture($reply, $idCopy) {
+                if !ok {
+                    reply(.Err("The area " + idCopy + " does not answer"))
+                    return
+                }
+                reply(.Ok(sinty.VariantTuple0()))
+            })
+            return
+        }
+        if call.Method == "UnregisterArea" {
+            self.UnregisterArea(id, call.Sender)
+            call.ReturnEmpty()
+            return
+        }
+        call.Fail("org.freedesktop.DBus.Error.UnknownMethod", call.Method)
+    }
+
+    fn emitProperties(self) void {
+        const st = profilesServiceStateGet(self.Id)
+        const conn = st.Conn else { return }
+        var changed = sinty.NewVariantBuilder("a{sv}")
+        changed.AddEntry("ActiveProfile", sinty.VariantText(self.ProfilesEngine.ActiveId()))
+        changed.AddEntry("Reason", sinty.VariantText(self.ProfilesEngine.Reason()))
+        var empty = sinty.NewVariantBuilder("as")
+        conn.Emit(sinty.ProfilesServicePath(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            sinty.VariantTuple3(sinty.VariantText("dev.sinty.Profiles1"), changed.End(), empty.End()))
+    }
+
+    fn notifyActivation(self, p sinty.Profile, message String) void {
+        const st = profilesServiceStateGet(self.Id)
+        const conn = st.Conn else { return }
+        const title = gio.StrdupPrintf(gio.Gettext("%s is on"), [gio.PrintfS(sinty.ProfileDisplayName(p))])
+        const svc = ProfilesService { ProfilesEngine = self.ProfilesEngine Id = self.Id }
+        var hints = sinty.NewVariantBuilder("a{sv}")
+        hints.AddEntry("urgency", sinty.VariantInt32(0))
+        hints.AddEntry("transient", sinty.VariantBool(true))
+        hints.AddEntry("category", sinty.VariantText("x-sinty.profile"))
+        hints.AddEntry("desktop-entry", sinty.VariantText("dev.sinty.settings"))
+        var actions = sinty.NewVariantBuilder("as")
+        actions.Add(sinty.VariantText("turn-off"))
+        actions.Add(sinty.VariantText(gio.Gettext("Turn Off")))
+        var notify = sinty.NewVariantBuilder("(susssasa{sv}i)")
+        notify.Add(sinty.VariantText(gio.Gettext("Profiles")))
+        notify.Add(sinty.VariantUint32(st.LastNotice))
+        notify.Add(sinty.VariantText(p.IconName))
+        notify.Add(sinty.VariantText(title))
+        notify.Add(sinty.VariantText(message))
+        notify.Add(actions.End())
+        notify.Add(hints.End())
+        notify.Add(sinty.VariantInt32(6000))
+        conn.Call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+            notify.End(), 5000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(svc) {
+                if problem != "" {
+                    sit.Debug("", "profiles: could not notify: " + problem)
+                    return
+                }
+                match reply {
+                    Some(found): {
+                        if found.Len() > 0 {
+                            const nid = found.At(0).Uint32()
+                            profilesServiceStateEdit(svc.Id, fn(&cur ProfilesServiceState) void capture(nid) { cur.LastNotice = nid })
+                        }
+                    }
+                    None: {}
+                }
+            })
+    }
+
+    fn ListProfiles(self) String { self.ProfilesEngine.Set().ToData() }
+
+    fn ListAreas(self) String {
+        const all = self.ProfilesEngine.Areas()
+        var ids = col.NewVec<String>()
+        var i = 0
+        while i < all.Len() {
+            const handle = col.At(all, i)
+            const id = text.Copy(handle.Id)
+            i = i + 1
+            if !col.HasText(ids, id) { ids.Push(text.Copy(id)) }
+        }
+        ids.Sort(fn(left String, right String) i32 { return text.Compare(left, right) })
+        var areas = col.NewVec<sinty.ProfileAreaInfo>()
+        var j = 0
+        while j < ids.Len() {
+            const id = col.TextAt(ids, j)
+            j = j + 1
+            if id == sinty.ProfileAreaState() { continue }
+            const elected = self.ProfilesEngine.Area(id) else { continue }
+            var info = elected.Info().Clone()
+            var k = 0
+            while k < all.Len() {
+                const other = col.At(all, k)
+                k = k + 1
+                if other.Id != id || other.SystemBus || other.Ref == elected.Ref { continue }
+                const otherInfo = other.Info()
+                info.Label = text.Copy(otherInfo.Label)
+                info.IconName = text.Copy(otherInfo.IconName)
+                var oi = 0
+                while oi < info.Options.Len() {
+                    var option = col.At(info.Options, oi).Clone()
+                    const localIndex = otherInfo.Find(option.Key)
+                    if localIndex < 0 {
+                        oi = oi + 1
+                        continue
+                    }
+                    const localOption = col.At(otherInfo.Options, localIndex).Clone()
+                    option.Label = text.Copy(localOption.Label)
+                    option.Subtitle = text.Copy(localOption.Subtitle)
+                    var ci = 0
+                    while ci < option.Choices.Len() {
+                        const choice = col.At(option.Choices, ci)
+                        const label = localOption.LabelFor(choice.Value)
+                        match label {
+                            Some(found): {
+                                if found != "" {
+                                    var updated = choice.Clone()
+                                    updated.Label = text.Copy(found)
+                                    option.Choices.Put(ci, $updated)
+                                }
+                            }
+                            None: {}
+                        }
+                        ci = ci + 1
+                    }
+                    info.Options.Put(oi, $option)
+                    oi = oi + 1
+                }
+            }
+            areas.Push($info)
+        }
+        profilesServiceAreasJson(areas)
+    }
+
+    fn CurrentFacts(self) String {
+        const f = self.ProfilesEngine.Facts()
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("wifi")
+        writer.AddStringValue(f.WifiSsid)
+        profilesServiceWriteStrings(&writer, "known-wifi", self.ProfilesEngine.KnownWifi())
+        profilesServiceWriteStrings(&writer, "screens", f.Screens)
+        profilesServiceWriteStrings(&writer, "devices", f.Devices)
+        writer.SetMemberName("key-owner")
+        writer.AddStringValue(f.KeyOwner)
+        writer.EndObject()
+        writer.Text()
+    }
+
+    fn SaveProfile(self, data String) String {
+        const p = sinty.ProfileFromData(data) else { return "" }
+        match self.ProfilesEngine.SaveProfile(p) {
+            Ok(id): id
+            Err(problem): { discard problem "" }
+        }
+    }
+
+    fn DeleteProfile(self, id String) bool {
+        match self.ProfilesEngine.DeleteProfile(id) {
+            Ok(found): found
+            Err(problem): { discard problem false }
+        }
+    }
+
+    fn CaptureCurrent(self, id String, done fn(String) void) void {
+        done(self.ProfilesEngine.Capture(id).ToData())
+    }
+
+    fn Activate(self, id String) void { self.ProfilesEngine.Activate(id, "") }
+    fn ActivateFrom(self, id String, src String) void { self.ProfilesEngine.Activate(id, src) }
+    fn Deactivate(self) void { self.ProfilesEngine.Deactivate() }
+
+    fn RegisterArea(self, id String, path String, sender String, $done fn(bool) void) void {
+        if text.ByteLen(texts.Trim(id)) == 0 {
+            done(false)
+            return
+        }
+        const svc = ProfilesService { ProfilesEngine = self.ProfilesEngine Id = self.Id }
+        const senderCb = text.Copy(sender)
+        AreaHandleConnectRemote(id, false, sender, path, sender, 1, fn(handle Option<AreaHandle>) void capture(svc, $senderCb, $done) {
+            match handle {
+                Some(found): {
+                    svc.ProfilesEngine.AddArea(found)
+                    const st = profilesServiceStateGet(svc.Id)
+                    if !st.WatchedOwners.Has(senderCb) {
+                        var wid u32 = 0
+                        const session = sinty.SessionBus() else { done(false) return }
+                        const senderWatch = text.Copy(senderCb)
+                        wid = session.WatchName(senderCb, fn(present bool) void capture(svc, $senderWatch) {
+                                if present { return }
+                                svc.ProfilesEngine.RemoveOwner(senderWatch, false)
+                                const cur = profilesServiceStateGet(svc.Id)
+                                if cur.WatchedOwners.Has(senderWatch) {
+                                    var old u32 = 0
+                                    cur.WatchedOwners.Visit(senderWatch, fn(value u32) void capture(&old) { old = value })
+                                    const watchBus = sinty.SessionBus() else { return }
+                                    watchBus.Unsubscribe(old)
+                                    const senderRemove = text.Copy(senderWatch)
+                                    profilesServiceStateEdit(svc.Id, fn(&s ProfilesServiceState) void capture(senderRemove) { discard s.WatchedOwners.Remove(senderRemove) })
+                                }
+                            })
+                        const senderSet = text.Copy(senderCb)
+                        profilesServiceStateEdit(svc.Id, fn(&s ProfilesServiceState) void capture(senderSet, wid) { s.WatchedOwners.Set(text.Copy(senderSet), wid) })
+                    }
+                    done(true)
+                }
+                None: { done(false) }
+            }
+        })
+    }
+
+    fn UnregisterArea(self, id String, sender String) void {
+        self.ProfilesEngine.RemoveArea(id, sender, false)
+    }
+}

@@ -1,0 +1,584 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.text as text
+
+fn signInAnswerTimeoutMs() i32 { 240000 }
+fn signInIfaceName() String { "dev.sinty.IdentityAgent1" }
+fn signInObjectPath() String { "/dev/sinty/IdentityAgent1" }
+
+/// SignInRequest.
+struct SignInRequest implements col.Cloner<SignInRequest> {
+    Id String
+    Kind String
+    Name String
+    Address String
+
+    fn Clone(self) SignInRequest {
+        SignInRequest { Id = text.Copy(self.Id) Kind = text.Copy(self.Kind) Name = text.Copy(self.Name) Address = text.Copy(self.Address) }
+    }
+
+    /// SignInRequest.is_login.
+    fn IsLogin(self) bool { self.Kind == "login" }
+}
+
+fn signInCopyRequest(request Option<SignInRequest>) Option<SignInRequest> {
+    match request {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+struct signInDialogState {
+    request Option<SignInRequest>
+    finished bool
+}
+
+@threadlocal
+var signInDialog signInDialogState = signInDialogState { request = .None finished = false }
+
+struct signInState {
+    started bool
+    connected bool
+    dialog Option<SignInDialog>
+    queue col.Vec<SignInRequest>
+    handled col.Map<bool>
+    organization String
+    askedWaiting bool
+}
+
+@threadlocal
+var signInConfirm signInState = signInState {
+    started = false
+    connected = false
+    dialog = .None
+    queue = col.NewVec<SignInRequest>()
+    handled = col.NewMap<bool>()
+    organization = ""
+    askedWaiting = false
+}
+
+fn signInDigits(value String) String {
+    var kept = text.NewBuilder()
+    const length = text.ByteLen(value)
+    var index u64 = 0
+    while index < length {
+        const byte = text.ByteAt(value, index) else { break }
+        index += 1
+        if byte >= 48 && byte <= 57 { discard kept.WriteCodePoint(u64.From(byte)) }
+    }
+    const found = kept.Finish() else { return "" }
+    found
+}
+
+/// SignInDialog.
+struct SignInDialog {
+    Dialog sinty.ShellDialog
+    title sit.Label
+    message sit.Label
+    numberGroup sinty.PreferencesGroup
+    number sinty.EntryRow
+    problem sit.Label
+    deny sit.Button
+    allow sit.Button
+
+    fn share(self) SignInDialog {
+        SignInDialog {
+            Dialog = self.Dialog title = self.title message = self.message numberGroup = self.numberGroup
+            number = self.number problem = self.problem deny = self.deny allow = self.allow
+        }
+    }
+
+    /// SignInDialog.request.
+    fn Request(self) Option<SignInRequest> {
+        discard self
+        signInDialog.Edit(fn(&s signInDialogState) Option<SignInRequest> { signInCopyRequest(s.request) })
+    }
+
+    fn finished(self) bool {
+        discard self
+        signInDialog.Edit(fn(&s signInDialogState) bool { s.finished })
+    }
+
+    fn setCurrent(self, request Option<SignInRequest>, finished bool) void {
+        discard self
+        var pending = signInCopyRequest(request)
+        signInDialog.Edit(fn(&s signInDialogState) void capture(&pending, finished) {
+            s.request = replace pending with .None
+            s.finished = finished
+        })
+    }
+
+    fn updateAllow(self) void {
+        const request = self.Request() else {
+            self.allow.SetSensitive(true)
+            return
+        }
+        self.allow.SetSensitive(!request.IsLogin() || text.ByteLen(signInDigits(self.number.Text())) == 2)
+    }
+
+    fn setBusy(self, busy bool) void {
+        self.deny.SetSensitive(!busy)
+        self.number.AsWidget().SetSensitive(!busy)
+        if busy {
+            self.allow.SetSensitive(false)
+            return
+        }
+        self.updateAllow()
+    }
+
+    fn accept(self) void {
+        const request = self.Request() else {
+            self.close()
+            SignInConfirm {}.reconfirm()
+            return
+        }
+        discard request
+        self.setBusy(true)
+        SignInConfirm {}.answer(true, signInDigits(self.number.Text()))
+    }
+
+    fn refuse(self) void {
+        if self.finished() {
+            self.close()
+            return
+        }
+        self.setBusy(true)
+        SignInConfirm {}.answer(false, "")
+    }
+
+    /// SignInDialog.show_request.
+    fn ShowRequest(self, request SignInRequest, organization String) void {
+        self.setCurrent(.Some(request.Clone()), false)
+        const login = request.IsLogin()
+        self.title.SetLabel(gio.StrdupPrintf(if login { gio.Gettext("Sign In to %s?") } else { gio.Gettext("Trust %s?") }, [gio.PrintfS(request.Name)]))
+        self.message.SetLabel(signInMessage(request, organization))
+        self.numberGroup.AsWidget().SetVisible(login)
+        self.number.SetText("")
+        self.problem.SetVisible(false)
+        self.allow.SetLabel(gio.Gettext("Allow"))
+        self.allow.SetVisible(true)
+        self.deny.SetLabel(gio.Gettext("Deny"))
+        self.setBusy(false)
+        self.open()
+    }
+
+    /// SignInDialog.show_device_waiting.
+    fn ShowDeviceWaiting(self, device String, organization String) void {
+        self.setCurrent(.None, true)
+        self.title.SetLabel(gio.Gettext("Confirm This Device"))
+        self.message.SetLabel(gio.StrdupPrintf(gio.Gettext("Approve %s from a device you already use to sign in at %s. If this is your first device, sign in again to confirm it."),
+            [gio.PrintfS(device), gio.PrintfS(organization)]))
+        self.numberGroup.AsWidget().SetVisible(false)
+        self.problem.SetVisible(false)
+        self.allow.SetLabel(gio.Gettext("Sign In Again"))
+        self.allow.SetVisible(true)
+        self.allow.SetSensitive(true)
+        self.deny.SetLabel(gio.Gettext("Not Now"))
+        self.deny.SetSensitive(true)
+        self.open()
+    }
+
+    /// SignInDialog.show_error.
+    fn ShowError(self, message String, last bool) void {
+        self.problem.SetLabel(message)
+        self.problem.SetVisible(true)
+        self.setCurrent(self.Request(), last)
+        if last {
+            self.allow.SetVisible(false)
+            self.deny.SetLabel(gio.Gettext("Close"))
+            self.deny.SetSensitive(true)
+            self.number.AsWidget().SetSensitive(false)
+        } else {
+            self.setBusy(false)
+        }
+        self.open()
+    }
+
+    fn open(self) void {
+        self.Dialog.FadeIn()
+        if self.numberGroup.AsWidget().GetVisible() && self.number.AsWidget().GetSensitive() { discard self.number.GrabFocus() }
+    }
+
+    fn close(self) void {
+        if !self.finished() && !self.deny.GetSensitive() return
+        const request = self.Request()
+        self.setCurrent(.None, self.finished())
+        self.Dialog.FadeOut()
+        SignInConfirm {}.dismissed(request)
+    }
+}
+
+fn signInMessage(request SignInRequest, organization String) String {
+    if !request.IsLogin() {
+        return gio.StrdupPrintf(gio.Gettext("A new device wants to confirm your sign-ins at %s. Allow it only if you are setting it up now."), [gio.PrintfS(organization)])
+    }
+    if request.Address != "" {
+        return gio.StrdupPrintf(gio.Gettext("Someone is signing in as you at %s, from %s. If it is you, type the number shown on the sign-in page."),
+            [gio.PrintfS(organization), gio.PrintfS(request.Address)])
+    }
+    gio.StrdupPrintf(gio.Gettext("Someone is signing in as you at %s. If it is you, type the number shown on the sign-in page."), [gio.PrintfS(organization)])
+}
+
+fn signInCentredLabel(cssClass String, width i32) sit.Label {
+    const label = sit.NewLabel("")
+    label.AddCssClass(cssClass)
+    label.SetWrap(true)
+    label.SetMaxWidthChars(width)
+    label.SetJustify(.Center)
+    label
+}
+
+/// new SignInDialog(app).
+fn NewSignInDialog(app sit.Application) SignInDialog {
+    const dialog = sinty.NewAnchoredShellDialog(.Some(app), true, true, true, true)
+    dialog.Window.AddCssClass("auth-dialog")
+    const box = sit.NewBox(.Vertical, 16)
+    box.SetHalign(.Center)
+    box.SetValign(.Center)
+    box.AddCssClass("power-card")
+    box.SetMarginTop(28)
+    box.SetMarginBottom(24)
+    box.SetMarginStart(40)
+    box.SetMarginEnd(40)
+    dialog.ContentBox().Append(box)
+    const icon = sit.NewImageFromIconName("dialog-password")
+    icon.SetPixelSize(64)
+    box.Append(icon)
+    const title = signInCentredLabel("title-2", 36)
+    box.Append(title)
+    const message = signInCentredLabel("dim-label", 42)
+    box.Append(message)
+    const group = sinty.NewPreferencesGroup("")
+    const number = sinty.NewEntryRow(gio.Gettext("Number on the Sign-in Page"), "")
+    number.Entry.SetInputPurpose(.Digits)
+    number.Entry.SetMaxLength(2)
+    group.AddRow(number.Row)
+    box.Append(group.AsWidget())
+    const problem = signInCentredLabel("error", 42)
+    problem.SetVisible(false)
+    box.Append(problem)
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    box.Append(buttons)
+    const deny = sit.NewButtonWithLabel(gio.Gettext("Deny"))
+    deny.AddCssClass("pill")
+    deny.SetSizeRequest(120, -1)
+    buttons.Append(deny)
+    const allow = sit.NewButtonWithLabel(gio.Gettext("Allow"))
+    allow.AddCssClass("pill")
+    allow.AddCssClass("suggested-action")
+    allow.SetSizeRequest(140, -1)
+    buttons.Append(allow)
+    dialog.Window.SetVisible(false)
+    const created = SignInDialog {
+        Dialog = dialog title = title message = message numberGroup = group number = number problem = problem deny = deny allow = allow
+    }
+    const typed = created.share()
+    number.OnChanged(fn() void capture($typed) { typed.updateAllow() })
+    const entered = created.share()
+    number.OnEntryActivated(fn() void capture($entered) { if entered.allow.GetSensitive() { entered.accept() } })
+    const refused = created.share()
+    discard deny.OnClicked(fn() void capture($refused) { refused.refuse() })
+    const accepted = created.share()
+    discard allow.OnClicked(fn() void capture($accepted) { accepted.accept() })
+    const closed = created.share()
+    dialog.OverrideCloseDialog(fn() void capture($closed) { closed.close() })
+    created
+}
+
+fn signInHostOf(address String) String {
+    match gio.ParseUri(text.Copy(address)) {
+        Ok(parts): {
+            const host = accountsUriHost(parts) else { return text.Copy(address) }
+            host
+        }
+        Err(problem): {
+            discard problem
+            text.Copy(address)
+        }
+    }
+}
+
+/// SignInConfirm.
+struct SignInConfirm {
+    fn dialog(self) Option<SignInDialog> {
+        discard self
+        signInConfirm.Edit(fn(&s signInState) Option<SignInDialog> { signInCopyDialog(s.dialog) })
+    }
+
+    fn dialogShown(self) bool {
+        const found = self.dialog() else { return false }
+        found.Dialog.Window.GetVisible()
+    }
+
+    fn organization(self) String {
+        discard self
+        signInConfirm.Edit(fn(&s signInState) String { text.Copy(s.organization) })
+    }
+
+    fn connected(self) bool {
+        discard self
+        signInConfirm.Edit(fn(&s signInState) bool { s.connected })
+    }
+
+    fn handle(self, id String) void {
+        discard self
+        signInConfirm.Edit(fn(&s signInState) void capture(id) { s.handled.Set(id, true) })
+    }
+
+    fn ensureDialog(self) Option<SignInDialog> {
+        match self.dialog() {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        const app = sit.ApplicationGetDefault() else { return .None }
+        const created = NewSignInDialog(app)
+        const kept = created.share()
+        signInConfirm.Edit(fn(&s signInState) void capture($kept) { s.dialog = .Some(kept) })
+        .Some(created)
+    }
+
+    fn agentGone(self) void {
+        signInConfirm.Edit(fn(&s signInState) void {
+            s.connected = false
+            s.queue = col.NewVec<SignInRequest>()
+        })
+        const found = self.dialog() else { return }
+        if found.Dialog.Window.GetVisible() { found.Dialog.FadeOut() }
+    }
+
+    fn refresh(self) void {
+        const bus = sinty.SessionBus() else { return }
+        bus.CallWith(signInIfaceName(), signInObjectPath(), "org.freedesktop.DBus.Properties", "GetAll",
+            sinty.VariantTuple1(sinty.VariantText(signInIfaceName())), 0, -1,
+            fn(reply Option<sinty.Variant>, failure String) void {
+                match reply {
+                    Some(answer): {
+                        if answer.Is("(a{sv})") { SignInConfirm {}.apply(answer.At(0)) }
+                    }
+                    None: { sit.Warning("", "sign-in confirmations: " + failure) }
+                }
+            })
+    }
+
+    fn apply(self, props sinty.Variant) void {
+        match props.Lookup("Organization") {
+            Some(found): {
+                const host = signInHostOf(found.Text())
+                signInConfirm.Edit(fn(&s signInState) void capture(host) { s.organization = text.Copy(host) })
+            }
+            None: {}
+        }
+        var waiting = col.NewMap<bool>()
+        match props.Lookup("Requests") {
+            Some(list): {
+                var index = 0
+                while index < list.Len() {
+                    const item = list.At(index)
+                    index += 1
+                    waiting.Set(item.At(0).Text(), true)
+                    self.enqueue(SignInRequest { Id = item.At(0).Text() Kind = item.At(1).Text() Name = item.At(2).Text() Address = item.At(3).Text() })
+                }
+            }
+            None: {}
+        }
+        signInConfirm.Edit(fn(&s signInState) void capture(waiting) {
+            var still = col.NewVec<SignInRequest>()
+            s.queue.Each(fn(index i32, request SignInRequest) void capture(waiting, &still) {
+                discard index
+                if waiting.Has(request.Id) { still.Push(request.Clone()) }
+            })
+            s.queue = still
+        })
+        match self.dialog() {
+            Some(found): {
+                match found.Request() {
+                    Some(shown): { if found.Dialog.Window.GetVisible() && !waiting.Has(shown.Id) { found.Dialog.FadeOut() } }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        self.showNext()
+        const state = props.Lookup("State") else { return }
+        if state.Text() != "waiting" || self.dialogShown() return
+        const ask = signInConfirm.Edit(fn(&s signInState) bool {
+            if s.askedWaiting || s.queue.Len() > 0 return false
+            s.askedWaiting = true
+            true
+        })
+        if !ask return
+        const dialog = self.ensureDialog() else { return }
+        dialog.ShowDeviceWaiting(gio.GetHostName(), self.organization())
+    }
+
+    fn enqueue(self, request SignInRequest) void {
+        match self.dialog() {
+            Some(found): {
+                match found.Request() {
+                    Some(shown): { if shown.Id == request.Id return }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        signInConfirm.Edit(fn(&s signInState) void capture(request) {
+            if s.handled.Has(request.Id) return
+            var queued = false
+            s.queue.Each(fn(index i32, other SignInRequest) void capture(request, &queued) {
+                discard index
+                if other.Id == request.Id { queued = true }
+            })
+            if !queued { s.queue.Push(request.Clone()) }
+        })
+    }
+
+    fn showNext(self) void {
+        if self.dialogShown() return
+        const next = signInConfirm.Edit(fn(&s signInState) Option<SignInRequest> {
+            if s.queue.Len() == 0 return .None
+            .Some(s.queue.RemoveAt(0))
+        }) else { return }
+        const dialog = self.ensureDialog() else { return }
+        dialog.ShowRequest(next, self.organization())
+    }
+
+    fn showNextLater(self) void {
+        discard self
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+            SignInConfirm {}.showNext()
+            false
+        })
+    }
+
+    fn dismissed(self, request Option<SignInRequest>) void {
+        match request {
+            Some(found): { self.handle(found.Id) }
+            None: {}
+        }
+        self.showNextLater()
+    }
+
+    fn reconfirm(self) void {
+        discard self
+        const manager = sinty.AccountsManagerDefault()
+        manager.Load(fn() void capture(manager) {
+            var chosen Option<sinty.Account> = .None
+            var picked = false
+            manager.GetAccounts().Each(fn(index i32, account sinty.Account) void capture(&chosen, &picked) {
+                discard index
+                if account.Provider() != "sinty" || picked { return }
+                picked = true
+                chosen = .Some(account.Clone())
+            })
+            const account = chosen else { return }
+            account.StepUp("sinty:2", fn(result Result<void, String>) void {
+                match result {
+                    Ok: { SignInConfirm {}.retry() }
+                    Err(problem): { sit.Warning("", "sign-in confirmations: " + problem) }
+                }
+            })
+        })
+    }
+
+    fn retry(self) void {
+        if !self.connected() return
+        const bus = sinty.SessionBus() else { return }
+        bus.Call(signInIfaceName(), signInObjectPath(), signInIfaceName(), "Retry", sinty.VariantTuple0(), 60000,
+            fn(reply Option<sinty.Variant>, failure String) void {
+                match reply {
+                    Some(found): { discard found }
+                    None: { sit.Warning("", "sign-in confirmations: " + failure) }
+                }
+            })
+    }
+
+    fn answer(self, allow bool, number String) void {
+        const dialog = self.dialog() else { return }
+        const request = dialog.Request() else { return }
+        if !self.connected() return
+        const bus = sinty.SessionBus() else { return }
+        if allow { dialog.Dialog.FadeOut() }
+        const id = text.Copy(request.Id)
+        const body = sinty.VariantTuple3(sinty.VariantText(id), sinty.VariantText(number), sinty.VariantBool(allow))
+        bus.Call(signInIfaceName(), signInObjectPath(), signInIfaceName(), "Answer", body, signInAnswerTimeoutMs(),
+            fn(reply Option<sinty.Variant>, failure String) void capture($dialog, $id) {
+                match reply {
+                    Some(found): {
+                        discard found
+                        SignInConfirm {}.handle(id)
+                        if dialog.Dialog.Window.GetVisible() { dialog.Dialog.FadeOut() }
+                        SignInConfirm {}.showNextLater()
+                    }
+                    None: { SignInConfirm {}.refused(dialog, id, failure) }
+                }
+            })
+    }
+
+    fn refused(self, dialog SignInDialog, id String, failure String) void {
+        const name = sinty.RemoteErrorName(failure) else {
+            dialog.ShowError(gio.Gettext("The sign-in could not be answered. Check your connection and try again."), false)
+            return
+        }
+        const prefix = signInIfaceName() + ".Error."
+        if name == prefix + "NotConfirmed" {
+            dialog.ShowError(gio.Gettext("Your PIN was not confirmed. Choose Allow to try again."), false)
+            return
+        }
+        if name == prefix + "WrongNumber" {
+            self.handle(id)
+            dialog.ShowError(gio.Gettext("That is not the number on the sign-in page, so the sign-in was refused. Start it again there."), true)
+            return
+        }
+        if name == prefix + "Gone" {
+            self.handle(id)
+            dialog.ShowError(gio.Gettext("This request is no longer waiting."), true)
+            return
+        }
+        if name == prefix + "LockedOut" {
+            dialog.ShowError(gio.Gettext("Too many wrong PINs. Wait a moment and try again."), false)
+            return
+        }
+        dialog.ShowError(gio.Gettext("The sign-in could not be answered. Check your connection and try again."), false)
+    }
+}
+
+fn signInCopyDialog(dialog Option<SignInDialog>) Option<SignInDialog> {
+    match dialog {
+        Some(found): .Some(found.share())
+        None: .None
+    }
+}
+
+/// SignInConfirm.setup.
+fn SignInConfirmSetup() void {
+    const first = signInConfirm.Edit(fn(&s signInState) bool {
+        const fresh = !s.started
+        s.started = true
+        fresh
+    })
+    if !first return
+    const bus = sinty.SessionBus() else { return }
+    discard bus.Subscribe(signInIfaceName(), "org.freedesktop.DBus.Properties", "PropertiesChanged", signInObjectPath(), "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            discard parameters
+            const confirm = SignInConfirm {}
+            if confirm.connected() { confirm.refresh() }
+        })
+    discard bus.WatchNameWith(signInIfaceName(),
+        fn(name String, owner String) void {
+            discard name
+            discard owner
+            signInConfirm.Edit(fn(&s signInState) void { s.connected = true })
+            SignInConfirm {}.refresh()
+        },
+        fn(name String) void {
+            discard name
+            SignInConfirm {}.agentGone()
+        })
+}

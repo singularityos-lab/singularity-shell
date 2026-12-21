@@ -1,0 +1,592 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn dictationStatus(settings gio.Settings) String {
+    if !settings.GetBoolean("dictation-enabled") return gio.Gettext("Off")
+    gio.Gettext("Press Super+H in any text field")
+}
+
+
+struct dictationPageState {
+    settings gio.Settings
+    sv SettingsView
+    welcome Option<sinty.WelcomePage>
+    engineGroup Option<sinty.PreferencesGroup>
+    modelsGroup Option<sinty.PreferencesGroup>
+    recognitionGroup Option<sinty.PreferencesGroup>
+    engineRow Option<sinty.ActionRow>
+    handlers col.Vec<u64>
+
+    fn copy(self) dictationPageState {
+        var hs = col.NewVec<u64>()
+        var i = 0
+        while i < self.handlers.Len() {
+            self.handlers.Visit(i, fn(value u64) void capture(&hs) { hs.Push(value) })
+            i += 1
+        }
+        dictationPageState {
+            settings = self.settings
+            sv = self.sv
+            welcome = self.welcome
+            engineGroup = self.engineGroup
+            modelsGroup = self.modelsGroup
+            recognitionGroup = self.recognitionGroup
+            engineRow = self.engineRow
+            handlers = $hs
+        }
+    }
+}
+
+@threadlocal
+var dictationPages col.Map<dictationPageState> = col.NewMap<dictationPageState>()
+
+/// SidebarPages.DictationPage.
+struct DictationPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<dictationPageState> {
+        const k = self.key()
+        var found Option<dictationPageState> = .None
+        dictationPages.Edit(fn(&t col.Map<dictationPageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s dictationPageState) void capture(&found) { found = .Some(s.copy()) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&dictationPageState) void) void {
+        const k = self.key()
+        dictationPages.Edit(fn(&t col.Map<dictationPageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s dictationPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn openModels(self) void {
+        const st = self.state() else { return }
+        st.sv.OpenSubpage(NewDictationModelsPage(st.sv).Page.Root, "dictation-models")
+    }
+
+    fn dispose(self) void {
+        const st = self.state() else { return }
+        const settings = st.settings
+        st.handlers.Each(fn(index i32, id u64) void capture(settings) {
+            discard index
+            discard settings.Disconnect(id)
+        })
+        self.change(fn(&s dictationPageState) void { s.handlers = col.NewVec<u64>() })
+    }
+
+    fn refresh(self) void {
+        const st = self.state() else { return }
+        const dp = self.share()
+        const settings = st.settings
+        const welcome = st.welcome else { return }
+        const modelsGroup = st.modelsGroup else { return }
+        const engineRow = st.engineRow else { return }
+        const installed = DictationInstalledModels()
+        const created = DictationCreateEngine(settings)
+        var engineReady = false
+        var engineLabel = ""
+        var reason = ""
+        match created {
+            Ok(engine): {
+                engineReady = true
+                var name = gio.Gettext("a custom program")
+                const id = engine.Id()
+                if id == "whisper" { name = "whisper.cpp" }
+                if id == "vosk" { name = "Vosk" }
+                engineLabel = name
+            }
+            Err(problem): { reason = problem }
+        }
+        if engineReady {
+            engineRow.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Ready, using %s"), [gio.PrintfS(engineLabel)]))
+        } else {
+            engineRow.SetSubtitle(reason)
+        }
+        const whisper = DictationWhisperBinary()
+        const vosk = DictationVoskHelper()
+        var anyEngine = false
+        match whisper {
+            Some(_): { anyEngine = true }
+            None: {}
+        }
+        match vosk {
+            Some(_): { anyEngine = true }
+            None: {}
+        }
+        if !anyEngine { anyEngine = gio.StrStrip(settings.GetString("dictation-command")) != "" }
+        welcome.Root.SetVisible(installed.Len() == 0 && anyEngine)
+        modelsGroup.Root.SetVisible(installed.Len() > 0 || !anyEngine)
+        modelsGroup.Clear()
+        if !anyEngine {
+            const empty = sinty.NewActionRow(gio.Gettext("No Speech Engine Installed"), gio.Gettext("Install whisper.cpp or Vosk with your software manager to dictate."))
+            empty.SetIconName("dialog-information-symbolic")
+            modelsGroup.AddRow(empty.Row)
+            return
+        }
+        const preferred = settings.GetString("dictation-model")
+        const engineSetting = settings.GetString("dictation-engine")
+        var wanted = ""
+        if engineSetting == "vosk" {
+            wanted = "vosk"
+        } else {
+            if engineSetting == "whisper" { wanted = "whisper" }
+        }
+        var chosenPath = ""
+        match DictationPickModel(wanted, preferred) {
+            Some(found): { chosenPath = text.Copy(found.Path) }
+            None: {}
+        }
+        const catalog = DictationLoadCatalog()
+        installed.Each(fn(index i32, model DictationInstalledModel) void capture(dp, settings, modelsGroup, $catalog, chosenPath) {
+            discard index
+            var engineName = "Vosk"
+            if model.Engine == "whisper" { engineName = "whisper.cpp" }
+            const ownedEngineName = text.Copy(engineName)
+            var title = text.Copy(model.Name)
+            var subtitle = text.Copy(ownedEngineName)
+            catalog.Each(fn(infoIndex i32, info DictationModelInfo) void capture(model, ownedEngineName, &title, &subtitle) {
+                    discard infoIndex
+                    if gio.PathBasename(model.Path) != info.File { return }
+                    title = text.Copy(info.Name)
+                    subtitle = gio.StrdupPrintf("%s, %s", [gio.PrintfS(ownedEngineName), gio.PrintfS(DictationPageModelLanguage(info.Language))])
+                })
+            const row = sinty.NewActionRow(title, subtitle)
+            var active = false
+            if chosenPath != "" && chosenPath == model.Path { active = true }
+            if active {
+                const check = sit.NewImageFromIconName("object-select-symbolic")
+                check.SetValign(.Center)
+                check.SetTooltipText(gio.Gettext("In Use"))
+                row.AddSuffix(check)
+            } else {
+                row.Row.SetActivatable(true)
+                const path = text.Copy(model.Path)
+                row.OnActivated(fn() void capture(settings, $path) {
+                        discard settings.SetString("dictation-model", path)
+                    })
+            }
+            if model.Removable {
+                const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+                remove.AddCssClass("flat")
+                remove.AddCssClass("destructive-action")
+                remove.SetValign(.Center)
+                remove.SetTooltipText(gio.Gettext("Remove Model"))
+                discard remove.OnClicked(fn() void capture(row) {
+                        sinty.PreferencesRowOf(row.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+                    })
+                const target = DictationInstalledModel {
+                    Engine = text.Copy(model.Engine)
+                    Path = text.Copy(model.Path)
+                    Name = text.Copy(model.Name)
+                    Removable = model.Removable
+                }
+                sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture(dp, $target) {
+                        match DictationRemoveModel(target) {
+                            Ok: {}
+                            Err(message): {
+                                sit.Warning("", gio.StrdupPrintf("Dictation: cannot remove %s: %s", [gio.PrintfS(target.Path), gio.PrintfS(message)]))
+                            }
+                        }
+                        dp.refresh()
+                    })
+                row.AddSuffix(remove)
+            }
+            modelsGroup.AddRow(row.Row)
+        })
+        const more = sinty.NewActionRow(gio.Gettext("Download Models"), gio.Gettext("More languages and sizes"))
+        more.SetIconName("folder-download-symbolic")
+        more.Row.SetActivatable(true)
+        more.AddSuffix(PermissionRowsChevron())
+        more.OnActivated(fn() void capture(dp) { dp.openModels() })
+        modelsGroup.AddRow(more.Row)
+    }
+    fn share(self) DictationPage { DictationPage { Page = self.Page } }
+}
+
+/// DictationPage.entry_row.
+fn DictationPageEntryRow(sv SettingsView) sinty.ActionRow {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const row = sinty.NewActionRow(gio.Gettext("Dictation"), dictationStatus(settings))
+    row.SetIconName("audio-input-microphone-symbolic")
+    row.Row.SetActivatable(true)
+    row.AddSuffix(PermissionRowsChevron())
+    row.OnActivated(fn() void capture(sv) {
+        sv.OpenSubpage(NewDictationPage(sv).Page.Root, "dictation")
+    })
+    const handler = settings.OnChanged("dictation-enabled", fn(changed String) void capture(settings, row) {
+        discard changed
+        row.SetSubtitle(dictationStatus(settings))
+    })
+    discard row.Row.OnDestroy(fn() void capture(settings, handler) {
+        settings.Disconnect(handler)
+    })
+    row
+}
+
+/// DictationPage.size_label.
+fn DictationPageSizeLabel(bytes i64) String {
+    const amount = u64.From(bytes) else { 0 }
+    shellFormatSize(amount)
+}
+
+/// DictationPage.model_language.
+fn DictationPageModelLanguage(code String) String {
+    if code == "multilingual" return gio.Gettext("Many languages")
+    InputMethodsPageLanguageName(code)
+}
+
+/// new SidebarPages.DictationPage(view).
+fn NewDictationPage(sv SettingsView) DictationPage {
+    const page = NewSettingsPage(gio.Gettext("Dictation"))
+    const dp = DictationPage { Page = page }
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("keyboard") })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const k = dp.key()
+    dictationPages.Edit(fn(&t col.Map<dictationPageState>) void capture(k, sv, settings) {
+        t.Set(text.Copy(k), dictationPageState {
+            settings = settings sv = sv welcome = .None engineGroup = .None modelsGroup = .None
+            recognitionGroup = .None engineRow = .None handlers = col.NewVec<u64>()
+        })
+    })
+    const general = sinty.NewDescribedPreferencesGroup(gio.Gettext("Shortcut"), gio.Gettext("Speak in any text field. Speech is recognized on this computer and never leaves it."))
+    const enabled = sinty.NewSwitchRow(gio.Gettext("Dictation Shortcut"), gio.Gettext("Press Super+H in a text field to start and stop, Esc cancels"), false)
+    sit.SettingsBind(settings, "dictation-enabled", enabled.Switch, "active", sit.SettingsBindDefault())
+    general.AddRow(enabled.Action.Row)
+    page.AddGroup(general.Root)
+    const welcome = sinty.NewWelcomePage("singularity-dictation", gio.Gettext("Get a Speech Model"), "")
+    welcome.SetSection(true)
+    welcome.SetEmbedded(true)
+    welcome.SetCompact(true)
+    welcome.AddAction("singularity-dictation", gio.Gettext("Download a Speech Model"), gio.Gettext("Pick a language and a size"), fn() void capture(dp) { dp.openModels() })
+    page.AddWidget(welcome.Root)
+    dp.change(fn(&s dictationPageState) void capture(welcome) { s.welcome = .Some(welcome) })
+    const engineGroup = sinty.NewPreferencesGroup(gio.Gettext("Speech Engine"))
+    const engineRow = sinty.NewActionRow(gio.Gettext("Engine"), "")
+    engineRow.SetIconName("system-run-symbolic")
+    engineGroup.AddRow(engineRow.Row)
+    var options = col.NewVec<sinty.AppSettingOption>()
+    const ids = ["auto", "whisper", "vosk", "command"]
+    const names = [gio.Gettext("Automatic"), "whisper.cpp", "Vosk", gio.Gettext("Custom Program")]
+    var i = 0
+    while i < (match i32.From(len(ids)) { Ok(_n): _n Err(_): 0 }) {
+        options.Push(sinty.AppSettingOption { Id = text.Copy(ids[match usize.From(i) { Ok(_u): _u Err(_): 0 }]) Label = text.Copy(names[match usize.From(i) { Ok(_u): _u Err(_): 0 }]) Subtitle = "" })
+        i += 1
+    }
+    const choice = sinty.NewOptionsSelectionRow(gio.Gettext("Use"), options, settings.GetString("dictation-engine"))
+    choice.OnSelected(fn(id String) void capture(settings) { discard settings.SetString("dictation-engine", id) })
+    engineGroup.AddRow(choice.Row())
+    page.AddGroup(engineGroup.Root)
+    dp.change(fn(&s dictationPageState) void capture(engineGroup, engineRow) {
+        s.engineGroup = .Some(engineGroup)
+        s.engineRow = .Some(engineRow)
+    })
+    const modelsGroup = sinty.NewPreferencesGroup(gio.Gettext("Speech Models"))
+    page.AddGroup(modelsGroup.Root)
+    dp.change(fn(&s dictationPageState) void capture(modelsGroup) { s.modelsGroup = .Some(modelsGroup) })
+    const recognitionGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Recognition"), gio.Gettext("Say comma, period, question mark, new line or new paragraph. In Italian say virgola, punto, punto interrogativo, a capo or nuovo paragrafo."))
+    var languages = col.NewVec<sinty.AppSettingOption>()
+    const codes = ["auto", "en", "it", "de", "fr", "es", "pt", "nl", "zh", "ja", "ko"]
+    var c = 0
+    while c < (match i32.From(len(codes)) { Ok(_n): _n Err(_): 0 }) {
+        const code = text.Copy(codes[match usize.From(c) { Ok(_u): _u Err(_): 0 }])
+        c += 1
+        var label = gio.Gettext("Detect Automatically")
+        if code != "auto" { label = InputMethodsPageLanguageName(code) }
+        languages.Push(sinty.AppSettingOption { Id = code Label = text.Copy(label) Subtitle = "" })
+    }
+    const language = sinty.NewOptionsSelectionRow(gio.Gettext("Language"), languages, settings.GetString("dictation-language"))
+    language.OnSelected(fn(id String) void capture(settings) { discard settings.SetString("dictation-language", id) })
+    recognitionGroup.AddRow(language.Row())
+    const punctuation = sinty.NewSwitchRow(gio.Gettext("Automatic Punctuation"), gio.Gettext("Add periods and commas where you pause. Spoken commands always work."), false)
+    sit.SettingsBind(settings, "dictation-auto-punctuation", punctuation.Switch, "active", sit.SettingsBindDefault())
+    recognitionGroup.AddRow(punctuation.Action.Row)
+    const autoStop = sinty.NewSwitchRow(gio.Gettext("Stop When Silent"), gio.Gettext("Finish after a pause in speech"), false)
+    sit.SettingsBind(settings, "dictation-auto-stop", autoStop.Switch, "active", sit.SettingsBindDefault())
+    recognitionGroup.AddRow(autoStop.Action.Row)
+    const pause = sinty.NewSpinRow(gio.Gettext("Pause Before Stopping"), gio.Gettext("Seconds of silence"), 1.0, 30.0, 1.0, f64.From(settings.GetUint("dictation-silence-seconds")))
+    discard pause.Spin.OnValueChanged(fn() void capture(settings, pause) {
+        const value = u32.From(pause.Spin.GetValue()) else { 0 }
+        discard settings.SetUint("dictation-silence-seconds", value)
+    })
+    sit.SettingsBind(settings, "dictation-auto-stop", pause.Row, "sensitive", sit.SettingsBindGet())
+    recognitionGroup.AddRow(pause.Row)
+    page.AddGroup(recognitionGroup.Root)
+    dp.change(fn(&s dictationPageState) void capture(recognitionGroup) { s.recognitionGroup = .Some(recognitionGroup) })
+    const engineHandler = settings.OnChanged("dictation-engine", fn(changed String) void capture(dp) {
+        discard changed
+        dp.refresh()
+    })
+    const modelHandler = settings.OnChanged("dictation-model", fn(changed String) void capture(dp) {
+        discard changed
+        dp.refresh()
+    })
+    dp.change(fn(&s dictationPageState) void capture(engineHandler, modelHandler) {
+        s.handlers.Push(engineHandler)
+        s.handlers.Push(modelHandler)
+    })
+    dp.refresh()
+    discard page.Root.OnDestroy(fn() void capture(dp, $k) {
+        dp.dispose()
+        dictationPages.Edit(fn(&t col.Map<dictationPageState>) void capture(k) { discard t.Remove(k) })
+    })
+    dp
+}
+
+struct dictationModelsPageState {
+    sv SettingsView
+    groupsBox sit.Box
+    downloads col.Map<DictationModelDownloader>
+    progressLabels col.Map<sit.Label>
+    percents col.Map<i32>
+    voskUsable bool
+}
+
+@threadlocal
+var dictationModelsPages col.Map<dictationModelsPageState> = col.NewMap<dictationModelsPageState>()
+
+/// SidebarPages.DictationModelsPage.
+struct DictationModelsPage {
+    Page SettingsPage
+
+    fn share(self) DictationModelsPage { DictationModelsPage { Page = self.Page } }
+
+    fn key(self) String { self.Page.key() }
+
+    fn change(self, apply fn(&dictationModelsPageState) void) void {
+        const k = self.key()
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s dictationModelsPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn dispose(self) void {
+        const k = self.key()
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k) {
+            discard t.Edit(k, fn(&s dictationModelsPageState) void {
+                    s.downloads.Each(fn(dKey String, downloader DictationModelDownloader) void {
+                            discard dKey
+                            downloader.Cancel()
+                        })
+                    s.downloads.Clear()
+                })
+        })
+    }
+
+    fn installed(self, info DictationModelInfo) bool {
+        discard self
+        gio.FileTest(info.InstallPath(), gio.FileTestExists())
+    }
+
+    fn build(self) void {
+        const k = self.key()
+        var groupsBoxOpt Option<sit.Box> = .None
+        var voskUsable = false
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k, &groupsBoxOpt, &voskUsable) {
+            discard t.Visit(k, fn(s dictationModelsPageState) void capture(&groupsBoxOpt, &voskUsable) {
+                    groupsBoxOpt = .Some(s.groupsBox)
+                    voskUsable = s.voskUsable
+                })
+        })
+        const groupsBox = groupsBoxOpt else { return }
+        const dmPage = self.share()
+        var child = groupsBox.GetFirstChild()
+        while true {
+            const current = child else { break }
+            const next = current.GetNextSibling()
+            groupsBox.Remove(current)
+            child = next
+        }
+        const catalog = DictationLoadCatalog()
+        if catalog.Len() == 0 {
+            const empty = sinty.NewStatusPage("singularity-dictation", gio.Gettext("No Model List"), gio.Gettext("This system does not provide a list of speech models to download."))
+            groupsBox.Append(empty.Root)
+            return
+        }
+        var whisper = false
+        match DictationWhisperBinary() {
+            Some(_): { whisper = true }
+            None: {}
+        }
+        const vosk = voskUsable
+        const engines = ["whisper", "vosk"]
+        var e = 0
+        while e < (match i32.From(len(engines)) { Ok(_n): _n Err(_): 0 }) {
+            const engine = text.Copy(engines[match usize.From(e) { Ok(_u): _u Err(_): 0 }])
+            e += 1
+            var usable = vosk
+            if engine == "whisper" { usable = whisper }
+            var title = "Vosk"
+            if engine == "whisper" { title = "whisper.cpp" }
+            var description = gio.Gettext("Light and fast, shows words while you speak.")
+            if engine == "whisper" { description = gio.Gettext("Accurate, with punctuation. Larger models need a faster computer.") }
+            if !usable { description = gio.StrdupPrintf(gio.Gettext("Install %s to use these models."), [gio.PrintfS(title)]) }
+            const group = sinty.NewDescribedPreferencesGroup(title, description)
+            var any = false
+            catalog.Each(fn(index i32, info DictationModelInfo) void capture(dmPage, engine, usable, group, &any) {
+                discard index
+                if info.Engine != engine { return }
+                any = true
+                group.AddRow(dmPage.modelRow(info, usable).Row)
+            })
+            if any { groupsBox.Append(group.Root) }
+        }
+        const source = sinty.NewDescribedPreferencesGroup(gio.Gettext("Where Models Come From"), gio.Gettext("Models are downloaded from their upstream projects and checked against a known checksum before use."))
+        groupsBox.Append(source.Root)
+    }
+
+    fn modelRow(self, info DictationModelInfo, usable bool) sinty.ActionRow {
+        const subtitle = gio.StrdupPrintf("%s, %s", [gio.PrintfS(DictationPageModelLanguage(info.Language)), gio.PrintfS(DictationPageSizeLabel(info.Size))])
+        const row = sinty.NewActionRow(info.Name, subtitle)
+        if self.installed(info) {
+            const check = sit.NewImageFromIconName("object-select-symbolic")
+            check.SetValign(.Center)
+            check.SetTooltipText(gio.Gettext("Installed"))
+            row.AddSuffix(check)
+            return row
+        }
+        const button = sit.NewButtonWithLabel(gio.Gettext("Download"))
+        button.SetValign(.Center)
+        button.SetSensitive(usable)
+        const progress = sit.NewLabel("")
+        progress.AddCssClass("dim-label")
+        progress.AddCssClass("numeric")
+        progress.SetVisible(false)
+        row.AddSuffix(progress)
+        row.AddSuffix(button)
+        const k = self.key()
+        const infoIdCheck = text.Copy(info.Id)
+        var hasDl = false
+        var percent = 0
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k, infoIdCheck, &hasDl, &percent) {
+            discard t.Visit(k, fn(s dictationModelsPageState) void capture(infoIdCheck, &hasDl, &percent) {
+                    if s.downloads.Has(infoIdCheck) {
+                        hasDl = true
+                        discard s.percents.Visit(infoIdCheck, fn(value i32) void capture(&percent) { percent = value })
+                    }
+                })
+        })
+        if hasDl {
+            button.SetLabel(gio.Gettext("Cancel"))
+            progress.SetVisible(true)
+            progress.SetLabel(gio.StrdupPrintf("%d%%", [gio.PrintfD(i64.From(percent))]))
+            const id = text.Copy(info.Id)
+            self.change(fn(&s dictationModelsPageState) void capture(id, progress) { s.progressLabels.Set(id, progress) })
+        }
+        const ownedInfo = DictationModelInfo {
+            Id = text.Copy(info.Id)
+            Engine = text.Copy(info.Engine)
+            Name = text.Copy(info.Name)
+            Language = text.Copy(info.Language)
+            Size = info.Size
+            Url = text.Copy(info.Url)
+            Sha256 = text.Copy(info.Sha256)
+            File = text.Copy(info.File)
+            Archive = info.Archive
+        }
+        const dmPage = self.share()
+        discard button.OnClicked(fn() void capture($dmPage, $ownedInfo, row, $button, $progress) {
+            dmPage.startDownload(ownedInfo, row, button, progress)
+        })
+        row
+    }
+
+    fn startDownload(self, info DictationModelInfo, row sinty.ActionRow, button sit.Button, progress sit.Label) void {
+        const k = self.key()
+        const infoId = text.Copy(info.Id)
+        var alreadyRunning = false
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k, infoId, &alreadyRunning) {
+            discard t.Visit(k, fn(s dictationModelsPageState) void capture(infoId, &alreadyRunning) {
+                    if s.downloads.Has(infoId) {
+                        alreadyRunning = true
+                        discard s.downloads.Visit(infoId, fn(downloader DictationModelDownloader) void { downloader.Cancel() })
+                    }
+                })
+        })
+        if alreadyRunning { return }
+        const dmPage = self.share()
+        const downloader = NewDictationModelDownloader()
+        button.SetLabel(gio.Gettext("Cancel"))
+        progress.SetVisible(true)
+        progress.SetLabel("0%")
+        const id = text.Copy(info.Id)
+        const installPath = info.InstallPath()
+        discard downloader.OnProgress(fn(fraction f64) void capture(dmPage, $id) {
+            const pct = sinty.TruncateToInt(fraction * 100.0)
+            dmPage.change(fn(&s dictationModelsPageState) void capture(id, pct) {
+                    s.percents.Set(text.Copy(id), pct)
+                    if !s.progressLabels.Has(id) { return }
+                    discard s.progressLabels.Visit(id, fn(label sit.Label) void capture(pct) {
+                            label.SetLabel(gio.StrdupPrintf("%d%%", [gio.PrintfD(i64.From(pct))]))
+                        })
+                })
+        })
+        const infoIdFinish = text.Copy(infoId)
+        downloader.Download(info, fn(outcome Result<void, String>) void capture($dmPage, $infoIdFinish, $installPath, row, button, progress) {
+            dmPage.change(fn(&s dictationModelsPageState) void capture(infoIdFinish) {
+                    discard s.downloads.Remove(text.Copy(infoIdFinish))
+                    discard s.progressLabels.Remove(text.Copy(infoIdFinish))
+                    discard s.percents.Remove(text.Copy(infoIdFinish))
+                })
+            match outcome {
+                Ok: {
+                    const settings = gio.NewSettings("dev.sinty.desktop")
+                    if settings.GetString("dictation-model") == "" {
+                        discard settings.SetString("dictation-model", installPath)
+                    }
+                    dmPage.build()
+                }
+                Err(message): {
+                    progress.SetVisible(false)
+                    button.SetLabel(gio.Gettext("Download"))
+                    if message != "Download cancelled" {
+                        row.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Download failed: %s"), [gio.PrintfS(message)]))
+                    }
+                }
+            }
+        })
+        const downloaderStore = downloader.share()
+        self.change(fn(&s dictationModelsPageState) void capture($infoId, $downloaderStore, progress) {
+            s.downloads.Set(text.Copy(infoId), downloaderStore.share())
+            s.progressLabels.Set(text.Copy(infoId), progress)
+        })
+    }
+}
+
+/// new SidebarPages.DictationModelsPage(view).
+fn NewDictationModelsPage(sv SettingsView) DictationModelsPage {
+    const page = NewSettingsPage(gio.Gettext("Speech Models"))
+    const dmPage = DictationModelsPage { Page = page }
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) {
+        sv.OpenSubpage(NewDictationPage(sv).Page.Root, "dictation")
+    })
+    const groupsBox = sit.NewBox(.Vertical, 0)
+    page.AddWidget(groupsBox)
+    const k = dmPage.key()
+    dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k, sv, groupsBox) {
+        t.Set(text.Copy(k), dictationModelsPageState {
+            sv = sv groupsBox = groupsBox downloads = col.NewMap<DictationModelDownloader>()
+            progressLabels = col.NewMap<sit.Label>() percents = col.NewMap<i32>() voskUsable = false
+        })
+    })
+    dmPage.build()
+    DictationVoskReady(fn(ready bool) void capture(dmPage) {
+        dmPage.change(fn(&s dictationModelsPageState) void capture(ready) { s.voskUsable = ready })
+        if ready { dmPage.build() }
+    })
+    discard page.Root.OnDestroy(fn() void capture(dmPage, $k) {
+        dmPage.dispose()
+        dictationModelsPages.Edit(fn(&t col.Map<dictationModelsPageState>) void capture(k) { discard t.Remove(k) })
+    })
+    dmPage
+}

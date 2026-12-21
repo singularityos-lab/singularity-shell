@@ -1,0 +1,417 @@
+package shell
+
+import std.text as text
+import texts
+import sinty
+import sinty.wayland as wl
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import sinty.json as sjson
+import std.json as json
+import std.format as format
+
+fn profileAppsPlaceTimeoutSec() u32 { 60 }
+
+/// ProfileAppEntry describes an app open/close rule in a profile.
+struct ProfileAppEntry implements col.Cloner<ProfileAppEntry> {
+    app String
+    workspace i32
+    output String
+
+    fn Clone(self) ProfileAppEntry {
+        ProfileAppEntry {
+            app = text.Copy(self.app)
+            workspace = self.workspace
+            output = text.Copy(self.output)
+        }
+    }
+
+    fn ToJsonValue(self) json.Value {
+        var obj = json.NewObject()
+        discard obj.Set("app", json.Value.Text(text.Copy(self.app)))
+        discard obj.Set("workspace", json.Value.Number(format.I32(self.workspace)))
+        discard obj.Set("output", json.Value.Text(text.Copy(self.output)))
+        json.Value.Object($obj)
+    }
+}
+
+/// ProfileAppEntryListFrom parses a JSON array of profile app entries.
+fn ProfileAppEntryListFrom(jsonText String) col.Vec<ProfileAppEntry> {
+    var list = col.NewVec<ProfileAppEntry>()
+    const parsed = json.Parse(jsonText)
+    match parsed {
+        Ok(root): {
+            match root {
+                Array(arrValue): {
+                    var arr = arrValue
+                    while true {
+                        const itemOpt = arr.PopFront()
+                        const item = itemOpt else { break }
+                        var appId = ""
+                        var ws i32 = -1
+                        var out = ""
+                        match item {
+                            Text(s): { appId = shellStrTrim(s) }
+                            Object(objectValue): {
+                                var object = objectValue
+                                appId = shellStrTrim(sjson.TakeText(&object, "app", ""))
+                                ws = match i32.From(sjson.TakeInt(&object, "workspace", -1)) { Ok(val): val Err(_): -1 }
+                                out = sjson.TakeText(&object, "output", "")
+                            }
+                            _: {}
+                        }
+                        if shellStrLen(appId) > 0 && ProfileAppEntryFind(list, appId).IsNone() {
+                            list.Push(ProfileAppEntry { app = appId workspace = ws output = out })
+                        }
+                    }
+                }
+                _: {}
+            }
+        }
+        Err(err): { discard err }
+    }
+    list
+}
+
+/// ProfileAppEntryListTo serializes profile app entries to JSON.
+fn ProfileAppEntryListTo(list col.Vec<ProfileAppEntry>) String {
+    var arr = json.NewArray()
+    var i i32 = 0
+    while i < list.Len() {
+        discard list.Visit(i, fn(e ProfileAppEntry) void capture(&arr) {
+            arr.Add(e.ToJsonValue())
+        })
+        i = i + 1
+    }
+    match json.Stringify(json.Value.Array($arr)) {
+        Ok(encoded): encoded
+        Err(err): {
+            discard err
+            "[]"
+        }
+    }
+}
+
+/// ProfileAppEntryFind returns the first entry matching app, if any.
+fn ProfileAppEntryFind(list col.Vec<ProfileAppEntry>, app String) Option<ProfileAppEntry> {
+    var i i32 = 0
+    while i < list.Len() {
+        const e = col.At(list, i)
+        if e.app == app { return .Some(e) }
+        i = i + 1
+    }
+    .None
+}
+
+struct profileAppsState {
+    opened col.Vec<ProfileAppEntry>
+    closed col.Vec<ProfileAppEntry>
+    pending col.Map<ProfileAppEntry>
+    area Option<sinty.ProfileArea>
+}
+
+@threadlocal
+var profileAppsOpt col.Map<profileAppsState> = col.NewMap<profileAppsState>()
+
+fn profileAppsOptHas() bool {
+    profileAppsOpt.With(fn(table col.Map<profileAppsState>) bool {
+        table.Has("s")
+    })
+}
+
+fn profileAppsOptSet($st profileAppsState) void {
+    var held Option<profileAppsState> = .Some(st)
+    profileAppsOpt.Edit(fn(&table col.Map<profileAppsState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn profileAppsOptClear() void {
+    profileAppsOpt.Edit(fn(&table col.Map<profileAppsState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn profileAppsOptDo(apply fn(&profileAppsState) void) void {
+    profileAppsOpt.Edit(fn(&table col.Map<profileAppsState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn profileAppsOptGet<R>($fallback R, apply fn(&profileAppsState) R) R {
+    var res = $fallback
+    profileAppsOpt.Edit(fn(&table col.Map<profileAppsState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st profileAppsState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+fn profileAppsWindowCopy(win AppSystemWindow) AppSystemWindow {
+    AppSystemWindow { key = text.Copy(win.key) }
+}
+
+fn profileAreaOptNotify(area Option<sinty.ProfileArea>, keys texts.List) void {
+    match area {
+        Some(found): { found.NotifyChanged(keys.Copy()) }
+        None: {}
+    }
+}
+
+/// ProfileApps: manages profile-driven app launch, close and placement rules.
+struct ProfileApps {
+    fn Build(self) sinty.ProfileArea {
+        profileAppsOptSet(profileAppsState {
+            opened = col.NewVec<ProfileAppEntry>()
+            closed = col.NewVec<ProfileAppEntry>()
+            pending = col.NewMap<ProfileAppEntry>()
+            area = .None
+        })
+        const a = sinty.NewProfileArea(sinty.ProfileAreaApps(), sinty.ProfileAreaLabel(sinty.ProfileAreaApps()), "view-app-grid-symbolic")
+        discard a.Add(sinty.NewProfileOption("open", gio.Gettext("Open Apps"), "structured"))
+        discard a.Add(sinty.NewProfileOption("close", gio.Gettext("Close Apps"), "structured"))
+        var running = sinty.NewProfileOption("running", gio.Gettext("Open Now"), "structured")
+        running.ReadOnly = true
+        discard a.Add(running)
+        profileAreasRegister(a,
+            fn(key String) Option<String> {
+                profileAppsOptGet<Option<String>>(.None, fn(&st profileAppsState) Option<String> capture(key) {
+                    if text.Equal(key, "open") { return .Some(ProfileAppEntryListTo(st.opened)) }
+                    if text.Equal(key, "close") { return .Some(ProfileAppEntryListTo(st.closed)) }
+                    if text.Equal(key, "running") { return .Some(ProfileAppEntryListTo(profileAppsRunningEntries())) }
+                    .None
+                })
+            },
+            fn(key String, jsonText String) void {
+                if key == "open" {
+                    profileAppsApplyOpen(ProfileAppEntryListFrom(jsonText))
+                    return
+                }
+                if key == "close" {
+                    profileAppsApplyClose(ProfileAppEntryListFrom(jsonText))
+                }
+            }
+        )
+        const apps = AppSystemDefault()
+        const runningArea = profileAreaCopy(a)
+        discard apps.OnRunningAppsChanged(fn() void capture($runningArea) {
+            runningArea.NotifyChanged(profileAreasKeys1("running"))
+        })
+        discard apps.OnAppOpened(fn(handleKey String, appId String) void {
+            profileAppsOnOpened(handleKey, appId)
+        })
+        profileAppsOptDo(fn(&st profileAppsState) void capture(a) { st.area = .Some(profileAreaCopy(a)) })
+        a
+    }
+}
+
+/// NewProfileApps returns the ProfileApps builder handle.
+fn NewProfileApps() ProfileApps {
+    ProfileApps {}
+}
+
+fn profileAppsIdFor(windowAppId String) String {
+    const infoOpt = AppSystemDefault().ResolveAppForId(windowAppId)
+    var id = text.Copy(windowAppId)
+    match infoOpt {
+        Some(info): {
+            match info.GetId() {
+                Some(desktopId): { id = desktopId }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if shellStrEndsWith(id, ".desktop") {
+        return shellStrSub(id, 0, shellStrLen(id) - 8)
+    }
+    text.Copy(id)
+}
+
+fn profileAppsSame(windowAppId String, app String) bool {
+    if shellStrLower(windowAppId) == shellStrLower(app) { return true }
+    shellStrLower(profileAppsIdFor(windowAppId)) == shellStrLower(app)
+}
+
+fn profileAppsWindowsOf(app String) col.Vec<AppSystemWindow> {
+    var list = col.NewVec<AppSystemWindow>()
+    const wins = AppSystemDefault().GetWindows()
+    wins.Each(fn(index i32, w AppSystemWindow) void capture(app, &list) {
+        discard index
+        const aid = w.AppId()
+        if shellStrLen(aid) > 0 && profileAppsSame(aid, app) {
+            list.Push(profileAppsWindowCopy(w))
+        }
+    })
+    list
+}
+
+fn profileAppsIsRunning(app String) bool {
+    AppSystemDefault().IsAppRunning(app + ".desktop") || profileAppsWindowsOf(app).Len() > 0
+}
+
+fn profileAppsRunningEntries() col.Vec<ProfileAppEntry> {
+    var list = col.NewVec<ProfileAppEntry>()
+    const apps = AppSystemDefault()
+    const wins = apps.GetWindows()
+    wins.Each(fn(index i32, w AppSystemWindow) void capture(apps, &list) {
+        discard index
+        const aid = w.AppId()
+        if shellStrLen(aid) > 0 && !shellStrStartsWith(aid, "dev.sinty.desktop") {
+            const id = profileAppsIdFor(aid)
+            if ProfileAppEntryFind(list, id).IsNone() && apps.ResolveAppForId(aid).IsSome() {
+                list.Push(ProfileAppEntry {
+                    app = id
+                    workspace = apps.WorkspaceIndexOf(w)
+                    output = match apps.OutputOf(w) { Some(_v): _v None: "" }
+                })
+            }
+        }
+    })
+    list
+}
+
+fn profileAppsLaunch(app String) void {
+    var infoOpt = AppSystemDefault().ResolveAppForId(app)
+    if infoOpt.IsNone() {
+        match gio.NewDesktopAppInfo(app + ".desktop") {
+            Some(di): { infoOpt = .Some(di) }
+            None: {}
+        }
+    }
+    match infoOpt {
+        Some(info): { AppSystemLaunchApp(info, col.NewVec<String>(), false) }
+        None: {}
+    }
+}
+
+fn profileAppsClosePolitely(app String) void {
+    const wins = profileAppsWindowsOf(app)
+    wins.Each(fn(index i32, w AppSystemWindow) void {
+        discard index
+        wl.CloseWindow(w.Handle())
+    })
+}
+
+fn profileAppsApplyOpen(wanted col.Vec<ProfileAppEntry>) void {
+    profileAppsOptDo(fn(&st profileAppsState) void capture(wanted) {
+        var i i32 = 0
+        while i < wanted.Len() {
+            const e = col.At(wanted, i)
+            if ProfileAppEntryFind(st.opened, e.app).IsNone() && !profileAppsIsRunning(e.app) {
+                st.opened.Push(e.Clone())
+                if e.workspace >= 0 || shellStrLen(e.output) > 0 {
+                    profileAppsWatchPlacement(&st, e)
+                }
+                profileAppsLaunch(e.app)
+            }
+            i = i + 1
+        }
+        var kept = col.NewVec<ProfileAppEntry>()
+        i = 0
+        while i < st.opened.Len() {
+            const e = col.At(st.opened, i)
+            if ProfileAppEntryFind(wanted, e.app).IsSome() {
+                kept.Push(e.Clone())
+            } else {
+                discard st.pending.Remove(e.app)
+                profileAppsClosePolitely(e.app)
+            }
+            i = i + 1
+        }
+        st.opened = kept
+        profileAreaOptNotify(st.area, profileAreasKeys1("open"))
+    })
+}
+
+fn profileAppsApplyClose(wanted col.Vec<ProfileAppEntry>) void {
+    const apps = AppSystemDefault()
+    profileAppsOptDo(fn(&st profileAppsState) void capture(wanted, apps) {
+        var i i32 = 0
+        while i < wanted.Len() {
+            const e = col.At(wanted, i)
+            if ProfileAppEntryFind(st.closed, e.app).IsNone() {
+                const wins = profileAppsWindowsOf(e.app)
+                if wins.Len() > 0 {
+                    var winOpt Option<AppSystemWindow> = .None
+                    discard wins.Visit(0, fn(w AppSystemWindow) void capture(&winOpt) {
+                            winOpt = .Some(profileAppsWindowCopy(w))
+                        })
+                    const win = winOpt else { continue }
+                    const outStr = match apps.OutputOf(win) { Some(v): v None: "" }
+                    st.closed.Push(ProfileAppEntry {
+                        app = text.Copy(e.app)
+                        workspace = apps.WorkspaceIndexOf(win)
+                        output = outStr
+                    })
+                    profileAppsClosePolitely(e.app)
+                }
+            }
+            i = i + 1
+        }
+        var kept = col.NewVec<ProfileAppEntry>()
+        i = 0
+        while i < st.closed.Len() {
+            const e = col.At(st.closed, i)
+            if ProfileAppEntryFind(wanted, e.app).IsSome() {
+                kept.Push(e.Clone())
+            } else {
+                if !profileAppsIsRunning(e.app) {
+                    if e.workspace >= 0 || shellStrLen(e.output) > 0 {
+                        profileAppsWatchPlacement(&st, e)
+                    }
+                    profileAppsLaunch(e.app)
+                }
+            }
+            i = i + 1
+        }
+        st.closed = kept
+        profileAreaOptNotify(st.area, profileAreasKeys1("close"))
+    })
+}
+
+fn profileAppsWatchPlacement(&st profileAppsState, e ProfileAppEntry) void {
+    st.pending.Set(text.Copy(e.app), e.Clone())
+    const appName = text.Copy(e.app)
+    discard sit.AddTimeoutSeconds(sit.PriorityDefault(), profileAppsPlaceTimeoutSec(), fn() bool capture($appName) {
+        profileAppsOptDo(fn(&cur profileAppsState) void capture(appName) { discard cur.pending.Remove(appName) })
+        false
+    })
+}
+
+fn profileAppsOnOpened(handleKey String, windowAppId String) void {
+    const matchedOpt = profileAppsOptGet<Option<ProfileAppEntry>>(.None, fn(&st profileAppsState) Option<ProfileAppEntry> capture(windowAppId) {
+        if st.pending.Len() == 0 { return .None }
+        var foundKey = ""
+        var foundEntry Option<ProfileAppEntry> = .None
+        st.pending.Each(fn(k String, e ProfileAppEntry) void capture(windowAppId, &foundKey, &foundEntry) {
+                if foundEntry.IsNone() && profileAppsSame(windowAppId, e.app) {
+                    foundKey = text.Copy(k)
+                    foundEntry = .Some(e.Clone())
+                }
+            })
+        if shellStrLen(foundKey) > 0 {
+            discard st.pending.Remove(foundKey)
+            return foundEntry
+        }
+        .None
+    })
+    match matchedOpt {
+        Some(entry): {
+            const hk = text.Copy(handleKey)
+            const en = entry.Clone()
+            discard sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool capture($hk, $en) {
+                const apps = AppSystemDefault()
+                match apps.GetWindowByHandle(hk) {
+                    Some(win): { apps.PlaceWindowOn(win, .Some(text.Copy(en.output)), en.workspace) }
+                    None: {}
+                }
+                false
+            })
+        }
+        None: {}
+    }
+}

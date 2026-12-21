@@ -1,0 +1,658 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.text
+
+fn appMenuCopyState(s appMenuState) appMenuState {
+    appMenuState {
+        appList = s.appList
+        widgetsGrid = s.widgetsGrid
+        carousel = s.carousel
+        searchEntry = s.searchEntry
+        searchManager = s.searchManager
+        searchResultsList = s.searchResultsList
+        contentStack = s.contentStack
+        widgetsScrolled = s.widgetsScrolled
+        searchScrolled = s.searchScrolled
+        settings = s.settings
+        mainBox = s.mainBox
+        menuAnimation = overviewCopyAnimationOption(s.menuAnimation)
+        menuAnimationSerial = s.menuAnimationSerial
+        isOpen = s.isOpen
+        gestureActive = s.gestureActive
+        gestureOpening = s.gestureOpening
+        searchRows = s.searchRows.share()
+        searchSession = overviewCopySessionOption(s.searchSession)
+        shown = sinty.NewHandlers()
+        hidden = sinty.NewHandlers()
+    }
+}
+
+struct appMenuState {
+    appList AppMenuList
+    widgetsGrid Option<AppLauncherGrid>
+    carousel Option<sinty.Carousel>
+    searchEntry sinty.SearchEntry
+    searchManager SearchManager
+    searchResultsList sit.ListBox
+    contentStack sit.Stack
+    widgetsScrolled Option<sit.ScrolledWindow>
+    searchScrolled sit.ScrolledWindow
+    settings gio.Settings
+    mainBox sit.Box
+    menuAnimation Option<sinty.Animation>
+    menuAnimationSerial u64
+    isOpen bool
+    gestureActive bool
+    gestureOpening bool
+    searchRows SearchRowCache
+    searchSession Option<SearchSession>
+    shown sinty.Handlers
+    hidden sinty.Handlers
+}
+
+@threadlocal
+var appMenus col.Map<appMenuState> = col.NewMap<appMenuState>()
+
+struct AppMenu {
+    Window sit.Window
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn state(self) Option<appMenuState> {
+        const key = self.key()
+        var found Option<appMenuState> = .None
+        appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state appMenuState) void capture(&found) { found = .Some(appMenuCopyState(state)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&appMenuState) void) void {
+        const key = self.key()
+        appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state appMenuState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// AppMenu.shown.
+    fn OnShown(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state appMenuState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.shown.Add($callback)
+        })
+        id
+    }
+
+    /// AppMenu.hidden.
+    fn OnHidden(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state appMenuState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.hidden.Add($callback)
+        })
+        id
+    }
+
+    fn emitShown(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state appMenuState) void capture(&batch) { batch = .Some(state.shown.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state appMenuState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.shown.Restore($found)
+                })
+        })
+    }
+
+    fn emitHidden(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state appMenuState) void capture(&batch) { batch = .Some(state.hidden.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state appMenuState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.hidden.Restore($found)
+                })
+        })
+    }
+
+    fn applyMonitorSizing(self) void {
+        var monitor = sit.LayerGetMonitor(self.Window)
+        if monitor.IsNone() {
+            match sit.DisplayGetDefault() {
+                Some(display): {
+                    var monitors = display.GetMonitors()
+                    if monitors.Len() > 0 { monitor = monitors.At(0, fn(m sit.Monitor) sit.Monitor { m }) }
+                }
+                None: {}
+            }
+        }
+        const mon = monitor else { return }
+        const geo = mon.GetGeometry()
+        const targetW = math.MinInt(340, geo.Width - 24)
+        const current = self.state() else { return }
+        current.mainBox.SetSizeRequest(targetW, -1)
+        var maxH = geo.Height - 120
+        if maxH < 240 { maxH = math.MaxInt(200, geo.Height - 24) }
+        current.appList.SetMaxHeight(maxH)
+        match current.widgetsScrolled {
+            Some(scrolled): {
+                scrolled.SetPropagateNaturalHeight(true)
+                scrolled.SetMaxContentHeight(maxH)
+            }
+            None: {}
+        }
+        current.searchScrolled.SetPropagateNaturalHeight(true)
+        current.searchScrolled.SetMaxContentHeight(maxH)
+    }
+
+    fn updateAnchor(self) void {
+        const current = self.state() else { return }
+        const pos = current.settings.GetString("dock-position")
+        const style = current.settings.GetString("dock-style")
+        const align = current.settings.GetString("dock-alignment")
+        const fusion = current.settings.GetBoolean("panel-fusion")
+        sit.LayerSetAnchor(self.Window, .Bottom, false)
+        sit.LayerSetAnchor(self.Window, .Top, false)
+        sit.LayerSetAnchor(self.Window, .Left, false)
+        sit.LayerSetAnchor(self.Window, .Right, false)
+        const launcherAtTop = if fusion || pos == "top" { true } else { false }
+        if launcherAtTop {
+            sit.LayerSetAnchor(self.Window, .Top, true)
+            sit.LayerSetMargin(self.Window, .Top, 8)
+        } else {
+            sit.LayerSetAnchor(self.Window, .Bottom, true)
+            sit.LayerSetMargin(self.Window, .Bottom, 8)
+        }
+        if fusion {
+            sit.LayerSetAnchor(self.Window, .Left, true)
+            sit.LayerSetMargin(self.Window, .Left, 8)
+            return
+        }
+        if style != "panel" { return }
+        if align == "end" {
+            sit.LayerSetAnchor(self.Window, .Right, true)
+            sit.LayerSetMargin(self.Window, .Right, 8)
+            return
+        }
+        if align != "center" {
+            sit.LayerSetAnchor(self.Window, .Left, true)
+            sit.LayerSetMargin(self.Window, .Left, 8)
+        }
+    }
+
+    fn onSearchChanged(self) void {
+        const current = self.state() else { return }
+        const query = gio.StrStrip(current.searchEntry.Entry.GetText())
+        if query == "" {
+            current.contentStack.SetVisibleChildName("grid")
+            self.stopSearch()
+            return
+        }
+        current.contentStack.SetVisibleChildName("search")
+        self.runSearch(query)
+    }
+
+    fn runSearch(self, query String) void {
+        var previous Option<SearchSession> = .None
+        self.change(fn(&state appMenuState) void capture(&previous) {
+            previous = replace state.searchSession with .None
+        })
+        match previous {
+            Some(session): session.Cancel()
+            None: {}
+        }
+        const current = self.state() else { return }
+        const session = current.searchManager.Start(query)
+        var pendingSession Option<SearchSession> = .Some(overviewCopySessionValue(session))
+        self.change(fn(&state appMenuState) void capture(&pendingSession) { state.searchSession = replace pendingSession with .None })
+        const selfRef7 = self.share()
+        discard session.OnResultsUpdated(fn(results col.Vec<sinty.SearchResult>) void capture($selfRef7) {
+            selfRef7.updateSearchResults(results)
+        })
+    }
+
+    fn stopSearch(self) void {
+        var previous Option<SearchSession> = .None
+        self.change(fn(&state appMenuState) void capture(&previous) {
+            previous = replace state.searchSession with .None
+        })
+        match previous {
+            Some(session): session.Cancel()
+            None: {}
+        }
+        const current = self.state() else { return }
+        current.searchRows.Clear(current.searchResultsList)
+    }
+
+    fn updateSearchResults(self, results col.Vec<sinty.SearchResult>) void {
+        const current = self.state() else { return }
+        var keepTop = true
+        match current.searchResultsList.GetSelectedRow() {
+            Some(selected): { keepTop = selected.GetIndex() == 0 }
+            None: {}
+        }
+        current.searchRows.Apply(current.searchResultsList, results)
+        match current.searchResultsList.GetRowAtIndex(0) {
+            Some(first): {
+                if keepTop { current.searchResultsList.SelectRow(first) }
+            }
+            None: {}
+        }
+    }
+
+    /// AppMenu.toggle.
+    fn Toggle(self) void {
+        if DebugManagerDefault().OverviewPinned() {
+            const current = self.state() else { return }
+            if current.isOpen { return }
+        }
+        const initial = self.state() else { return }
+        if initial.isOpen {
+            initial.searchEntry.Root.SetOpacity(1.0)
+            initial.contentStack.SetOpacity(1.0)
+            self.change(fn(&state appMenuState) void { state.isOpen = false })
+            var previous Option<sinty.Animation> = .None
+            self.change(fn(&state appMenuState) void capture(&previous) {
+                previous = replace state.menuAnimation with .None
+                state.menuAnimationSerial += 1
+            })
+            match previous {
+                Some(running): running.Skip()
+                None: {}
+            }
+            const from = self.Window.GetOpacity()
+            const animation = sinty.NewTimedAnimation(from, 0.0, 140, .EaseInCubic)
+            animation.Drive(self.Window)
+            var serial u64 = 0
+            var kept Option<sinty.Animation> = .Some(animation.Share())
+            self.change(fn(&state appMenuState) void capture(&serial, &kept) {
+                state.menuAnimationSerial += 1
+                serial = state.menuAnimationSerial
+                state.menuAnimation = replace kept with .None
+            })
+            const selfRef6 = self.share()
+            animation.OnValue(fn(value f64) void capture($selfRef6) {
+                selfRef6.Window.SetOpacity(value)
+            })
+            self.stopSearch()
+            const selfRef5 = self.share()
+            animation.OnDone(fn() void capture($selfRef5, serial) {
+                const current = selfRef5.state() else { return }
+                if current.isOpen { return }
+                if current.menuAnimationSerial == serial {
+                    selfRef5.change(fn(&state appMenuState) void capture(serial) {
+                            if state.menuAnimationSerial == serial { state.menuAnimation = .None }
+                        })
+                }
+                CloseLayerWindow(selfRef5.Window)
+                match current.widgetsGrid {
+                    Some(grid): grid.Depopulate()
+                    None: {}
+                }
+                selfRef5.emitHidden()
+            })
+            animation.Play()
+            return
+        }
+        initial.searchEntry.Root.SetOpacity(1.0)
+        initial.contentStack.SetOpacity(1.0)
+        self.change(fn(&state appMenuState) void { state.isOpen = true })
+        self.updateAnchor()
+        self.applyMonitorSizing()
+        initial.searchEntry.Entry.SetText("")
+        initial.contentStack.SetVisibleChildName("grid")
+        if !self.Window.GetVisible() {
+            self.Window.SetOpacity(0.0)
+            self.Window.Present()
+        }
+        initial.appList.Populate()
+        match initial.widgetsGrid {
+            Some(grid): grid.Populate(false)
+            None: {}
+        }
+        match initial.carousel {
+            Some(found): found.ScrollToIndex(0, false)
+            None: {}
+        }
+        var previous Option<sinty.Animation> = .None
+        self.change(fn(&state appMenuState) void capture(&previous) {
+            previous = replace state.menuAnimation with .None
+            state.menuAnimationSerial += 1
+        })
+        match previous {
+            Some(running): running.Skip()
+            None: {}
+        }
+        const from = self.Window.GetOpacity()
+        const animation = sinty.NewTimedAnimation(from, 1.0, 190, .EaseOutCubic)
+        animation.Drive(self.Window)
+        var serial u64 = 0
+        var kept Option<sinty.Animation> = .Some(animation.Share())
+        self.change(fn(&state appMenuState) void capture(&serial, &kept) {
+            state.menuAnimationSerial += 1
+            serial = state.menuAnimationSerial
+            state.menuAnimation = replace kept with .None
+        })
+        const selfRef4 = self.share()
+        animation.OnValue(fn(value f64) void capture($selfRef4) {
+            selfRef4.Window.SetOpacity(value)
+        })
+        const selfRef3 = self.share()
+        animation.OnDone(fn() void capture($selfRef3, serial) {
+            selfRef3.change(fn(&state appMenuState) void capture(serial) {
+                    if state.menuAnimationSerial == serial { state.menuAnimation = .None }
+                })
+        })
+        animation.Play()
+        discard initial.searchEntry.Entry.GrabFocus()
+        self.emitShown()
+    }
+
+    /// AppMenu.begin_gesture.
+    fn BeginGesture(self, opening bool) void {
+        const initial = self.state() else { return }
+        if !opening && !initial.isOpen { return }
+        if !opening && DebugManagerDefault().OverviewPinned() { return }
+        if opening {
+            if !initial.isOpen { self.Toggle() }
+            const after = self.state() else { return }
+            if !after.isOpen { return }
+        }
+        var previous Option<sinty.Animation> = .None
+        self.change(fn(&state appMenuState) void capture(&previous) {
+            previous = replace state.menuAnimation with .None
+            state.menuAnimationSerial += 1
+        })
+        match previous {
+            Some(running): running.Reset()
+            None: {}
+        }
+        self.change(fn(&state appMenuState) void capture(opening) {
+            state.gestureActive = true
+            state.gestureOpening = opening
+        })
+        const current = self.state() else { return }
+        self.Window.SetOpacity(1.0)
+        current.searchEntry.Root.SetOpacity(1.0)
+        current.contentStack.SetOpacity(1.0)
+        var topMargin = 0
+        if opening { topMargin = 72 }
+        current.contentStack.SetMarginTop(topMargin)
+    }
+
+    /// AppMenu.update_gesture.
+    fn UpdateGesture(self, dy f64) void {
+        const current = self.state() else { return }
+        if !current.gestureActive { return }
+        const distance = math.Abs(dy)
+        const progress = math.Clamp(distance / 240.0, 0.0, 1.0)
+        var value = 1.0 - progress
+        if current.gestureOpening { value = progress }
+        current.searchEntry.Root.SetOpacity(value)
+        current.contentStack.SetOpacity(value)
+        current.contentStack.SetMarginTop(math.RoundInt((1.0 - value) * 72.0))
+    }
+
+    /// AppMenu.end_gesture.
+    fn EndGesture(self, committed bool) void {
+        const initial = self.state() else { return }
+        if !initial.gestureActive { return }
+        const stayOpen = if initial.gestureOpening { committed } else { !committed }
+        self.change(fn(&state appMenuState) void capture(stayOpen) {
+            state.gestureActive = false
+            state.isOpen = stayOpen
+        })
+        var target = 0.0
+        if stayOpen { target = 1.0 }
+        const current = self.state() else { return }
+        const currentOpacity = current.contentStack.GetOpacity()
+        if !sinty.AnimationsEnabled() || math.Abs(currentOpacity - target) < 0.001 {
+            current.searchEntry.Root.SetOpacity(target)
+            current.contentStack.SetOpacity(target)
+            current.contentStack.SetMarginTop(0)
+            if stayOpen {
+                discard current.searchEntry.Entry.GrabFocus()
+                return
+            }
+            CloseLayerWindow(self.Window)
+            match current.widgetsGrid {
+                Some(grid): grid.Depopulate()
+                None: {}
+            }
+            self.emitHidden()
+            return
+        }
+        const rawDuration = math.Max(80.0, 180.0 * math.Abs(target - currentOpacity))
+        const duration = u32.From(math.Int(rawDuration)) else { 0 }
+        const animation = sinty.NewTimedAnimation(currentOpacity, target, duration, .EaseOutCubic)
+        animation.Drive(self.Window)
+        var serial u64 = 0
+        var kept Option<sinty.Animation> = .Some(animation.Share())
+        self.change(fn(&state appMenuState) void capture(&serial, &kept) {
+            state.menuAnimationSerial += 1
+            serial = state.menuAnimationSerial
+            state.menuAnimation = replace kept with .None
+        })
+        const selfRef2 = self.share()
+        animation.OnValue(fn(value f64) void capture($selfRef2) {
+            const menu = selfRef2.state() else { return }
+            menu.searchEntry.Root.SetOpacity(value)
+            menu.contentStack.SetOpacity(value)
+            menu.contentStack.SetMarginTop(math.RoundInt((1.0 - value) * 72.0))
+        })
+        const selfRef1 = self.share()
+        animation.OnDone(fn() void capture($selfRef1, target, stayOpen, serial) {
+            const menu = selfRef1.state() else { return }
+            menu.searchEntry.Root.SetOpacity(target)
+            menu.contentStack.SetOpacity(target)
+            menu.contentStack.SetMarginTop(0)
+            selfRef1.change(fn(&state appMenuState) void capture(serial) {
+                    if state.menuAnimationSerial == serial { state.menuAnimation = .None }
+                })
+            if stayOpen {
+                discard menu.searchEntry.Entry.GrabFocus()
+                return
+            }
+            CloseLayerWindow(selfRef1.Window)
+            match menu.widgetsGrid {
+                Some(grid): grid.Depopulate()
+                None: {}
+            }
+            selfRef1.emitHidden()
+        })
+        animation.Play()
+    }
+
+    fn dispose(self) void {
+        var session Option<SearchSession> = .None
+        var rows Option<SearchRowCache> = .None
+        self.change(fn(&state appMenuState) void capture(&session, &rows) {
+            session = replace state.searchSession with .None
+            rows = .Some(state.searchRows.share())
+        })
+        match session {
+            Some(found): found.Cancel()
+            None: {}
+        }
+        match rows {
+            Some(found): found.Dispose()
+            None: {}
+        }
+        const key = self.key()
+        appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key) { discard table.Remove(key) })
+    }
+
+    fn share(self) AppMenu { AppMenu { Window = self.Window } }
+}
+
+/// new AppMenu(app).
+fn NewAppMenu(app sit.Application) AppMenu {
+    const window = sit.NewWindow()
+    window.SetApplication(app)
+    window.SetDecorated(false)
+    const menu = AppMenu { Window = window }
+    const searchManager = SearchManagerDefault()
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    sit.LayerInitForWindow(window)
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetKeyboardMode(window, .OnDemand)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("app-menu-window")
+    window.SetDefaultSize(340, 620)
+    const outer = sit.NewBox(.Vertical, 0)
+    outer.SetMarginTop(12)
+    outer.SetMarginBottom(12)
+    outer.SetMarginStart(12)
+    outer.SetMarginEnd(12)
+    window.SetChild(outer)
+    const mainBox = sit.NewBox(.Vertical, 0)
+    mainBox.SetOverflow(.Hidden)
+    mainBox.AddCssClass("app-menu-card")
+    sinty.TrackBackgroundEffect(window, fn() col.Vec<sit.WidgetRef> capture(mainBox) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(mainBox.AsWidget())
+        shapes
+    })
+    mainBox.SetHexpand(true)
+    mainBox.SetVexpand(true)
+    outer.Append(mainBox)
+    const searchEntry = sinty.NewSearchEntry("")
+    searchEntry.Entry.SetPlaceholderText(i18n.Tr(gio.Gettext("Search...")))
+    searchEntry.Root.SetMarginTop(12)
+    searchEntry.Root.SetMarginBottom(8)
+    searchEntry.Root.SetMarginStart(12)
+    searchEntry.Root.SetMarginEnd(12)
+    searchEntry.Root.SetHexpand(true)
+    searchEntry.Entry.SetSearchDelay(0)
+    mainBox.Append(searchEntry.Root)
+    const contentStack = sit.NewStack()
+    contentStack.SetTransitionType(.Crossfade)
+    contentStack.SetVexpand(true)
+    mainBox.Append(contentStack)
+    const carousel = sinty.NewCarousel()
+    carousel.SetTransitionDuration(220)
+    carousel.Root.SetHexpand(true)
+    carousel.Root.SetVexpand(true)
+    const appList = NewAppMenuList(32)
+    appList.SetOnAppLaunched(fn() void capture(menu) { menu.Toggle() })
+    carousel.AppendPage(appList.Box)
+    const widgetsScrolled = sit.NewScrolledWindow()
+    widgetsScrolled.SetVexpand(true)
+    widgetsScrolled.SetPolicy(.Never, .Automatic)
+    const widgetsGrid = NewAppLauncherGrid(app, 64, 2, 12)
+    widgetsGrid.SetKindFilter(.WidgetsOnly)
+    widgetsGrid.SetFillHorizontally(true)
+    widgetsGrid.SetOnAppLaunched(fn() void capture(menu) { menu.Toggle() })
+    widgetsScrolled.SetChild(widgetsGrid.Box)
+    carousel.AppendPage(widgetsScrolled)
+    discard contentStack.AddNamed(carousel.Root, "grid")
+    const searchScrolled = sit.NewScrolledWindow()
+    searchScrolled.SetVexpand(true)
+    searchScrolled.SetPolicy(.Never, .Automatic)
+    const resultsList = sit.NewListBox()
+    resultsList.AddCssClass("search-results-list")
+    searchScrolled.SetChild(resultsList)
+    discard contentStack.AddNamed(searchScrolled, "search")
+    const rows = NewSearchRowCache(fn($result sinty.SearchResult) sit.ListBoxRow capture(menu) {
+        const row = NewSearchResultRow(result)
+        discard row.OnRequestClose(fn() void capture(menu) { menu.Toggle() })
+        row.Row
+    })
+    const key = menu.key()
+    var pendingRows Option<SearchRowCache> = .Some(rows)
+    appMenus.Edit(fn(&table col.Map<appMenuState>) void capture(key, appList, widgetsGrid, carousel, searchEntry, searchManager, resultsList, contentStack, widgetsScrolled, searchScrolled, settings, mainBox, &pendingRows) {
+        const rowsValue = replace pendingRows with .None else { return }
+        table.Set(text.Copy(key), appMenuState {
+            appList = appList
+            widgetsGrid = .Some(widgetsGrid)
+            carousel = .Some(carousel)
+            searchEntry = searchEntry
+            searchManager = searchManager
+            searchResultsList = resultsList
+            contentStack = contentStack
+            widgetsScrolled = .Some(widgetsScrolled)
+            searchScrolled = searchScrolled
+            settings = settings
+            mainBox = mainBox
+            menuAnimation = .None
+            menuAnimationSerial = 0
+            isOpen = false
+            gestureActive = false
+            gestureOpening = false
+            searchRows = rowsValue
+            searchSession = .None
+            shown = sinty.NewHandlers()
+            hidden = sinty.NewHandlers()
+        })
+    })
+    discard window.OnNotify("is-active", fn() void capture(menu) {
+        if menu.Window.GetVisible() && !menu.Window.IsActive() &&
+            !DebugManagerDefault().OverviewPinned() {
+            menu.Toggle()
+        }
+    })
+    discard searchEntry.Entry.OnSearchChanged(fn() void capture(menu) { menu.onSearchChanged() })
+    discard resultsList.OnRowActivated(fn(row sit.ListBoxRow) void capture(menu) {
+        const resultRow = SearchResultRow { Row = row }
+        match resultRow.Result() {
+            Some(result): {
+                result.Activate()
+                if !result.KeepsOpen { menu.Toggle() }
+            }
+            None: {}
+        }
+    })
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(.Capture)
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(menu) {
+        discard code
+        discard state
+        if keyval == 65307 {
+            menu.Toggle()
+            return true
+        }
+        if keyval == 65293 || keyval == 65421 {
+            const current = menu.state() else { return false }
+            if current.contentStack.GetVisibleChildName() != "search" { return false }
+            var chosen = current.searchResultsList.GetSelectedRow()
+            if chosen.IsNone() { chosen = current.searchResultsList.GetRowAtIndex(0) }
+            match chosen {
+                Some(row): {
+                    const resultRow = SearchResultRow { Row = row }
+                    match resultRow.Result() {
+                        Some(result): {
+                            result.Activate()
+                            if !result.KeepsOpen { menu.Toggle() }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            return true
+        }
+        false
+    })
+    window.AddController(keys)
+    discard window.OnDestroy(fn() void capture(menu) { menu.dispose() })
+    CloseLayerWindow(window)
+    menu
+}

@@ -1,0 +1,738 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.print as print
+import sit
+import sit.gio as gio
+import std.format as format
+import std.text as text
+import texts
+
+@threadlocal
+var printersRowActivated col.Map<sinty.Handlers> = col.NewMap<sinty.Handlers>()
+
+fn printersRowKey(row sinty.PreferencesRow) String {
+    sinty.WidgetKey(row.Row)
+}
+
+fn printersRowEmit(key String) void {
+    var taken Option<sinty.HandlerBatch> = .None
+    const keyTake = text.Copy(key)
+    printersRowActivated.Edit(fn(&table col.Map<sinty.Handlers>) void capture(keyTake, &taken) {
+        discard table.Edit(keyTake, fn(&h sinty.Handlers) void capture(&taken) {
+            taken = .Some(h.Take())
+        })
+    })
+    const batchOpt = replace taken with .None
+    match batchOpt {
+        Some(batch): {
+            batch.Call()
+            var pending Option<sinty.HandlerBatch> = .Some(batch)
+            const keyRestore = text.Copy(key)
+            printersRowActivated.Edit(fn(&table col.Map<sinty.Handlers>) void capture(keyRestore, &pending) {
+                discard table.Edit(keyRestore, fn(&h sinty.Handlers) void capture(&pending) {
+                    const movedOpt = replace pending with .None
+                    const moved = match movedOpt {
+                        Some(found): found
+                        None: { return }
+                    }
+                    h.Restore($moved)
+                })
+            })
+        }
+        None: {}
+    }
+}
+
+/// SidebarPages.PrinterListRow.
+struct PrinterListRow {
+    Row sinty.PreferencesRow
+    Card print.PrinterCard
+
+    fn OnActivated(self, $handler fn() void) void {
+        const key = printersRowKey(self.Row)
+        var pending Option<fn() void> = .Some($handler)
+        printersRowActivated.Edit(fn(&table col.Map<sinty.Handlers>) void capture(key, &pending) {
+            var handlers = sinty.NewHandlers()
+            const callbackOpt = replace pending with .None
+            match callbackOpt {
+                Some(callback): { discard handlers.Add($callback) }
+                None: {}
+            }
+            table.Set(key, $handlers)
+        })
+    }
+
+    fn Update(self, printer print.Printer) void {
+        self.Card.Update(printer)
+        sinty.SetWidgetData(self.Row.Row, "settings-title", printer.DisplayName())
+        sinty.SetWidgetData(self.Row.Row, "settings-subtitle", printer.StatusText())
+    }
+}
+
+/// new SidebarPages.PrinterListRow(printer).
+fn NewPrinterListRow(printer print.Printer) PrinterListRow {
+    const row = sinty.NewPreferencesRow()
+    const box = sit.NewBox(.Horizontal, 12)
+    box.SetMarginTop(10)
+    box.SetMarginBottom(10)
+    box.SetMarginStart(12)
+    box.SetMarginEnd(12)
+    const card = print.NewPrinterCard(printer, 48)
+    card.Root.SetHexpand(true)
+    box.Append(card.Root)
+    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+    chevron.SetPixelSize(12)
+    chevron.AddCssClass("dim-label")
+    chevron.SetValign(.Center)
+    box.Append(chevron)
+    row.Row.SetChild(box.AsWidget())
+    row.Row.SetActivatable(true)
+    sinty.SetWidgetData(row.Row, "settings-title", printer.DisplayName())
+    sinty.SetWidgetData(row.Row, "settings-subtitle", printer.StatusText())
+    const key = printersRowKey(row)
+    printersRowActivated.Edit(fn(&table col.Map<sinty.Handlers>) void capture(key) {
+        table.Set(key, sinty.NewHandlers())
+    })
+    const gesture = sit.NewGestureClick()
+    const keyGesture = text.Copy(key)
+    gesture.OnReleased(fn(presses i32, x f64, y f64) void capture($keyGesture) {
+        discard presses
+        discard x
+        discard y
+        printersRowEmit(keyGesture)
+    })
+    row.Row.AddController(gesture)
+    const keyActivate = text.Copy(key)
+    discard row.Row.OnActivate(fn() void capture($keyActivate) {
+        printersRowEmit(keyActivate)
+    })
+    PrinterListRow { Row = row Card = card }
+}
+
+@threadlocal
+var printersDeviceMarkers col.Map<col.Vec<print.Marker>> = col.NewMap<col.Vec<print.Marker>>()
+
+@threadlocal
+var printersDeviceChecked col.Map<i64> = col.NewMap<i64>()
+
+@threadlocal
+var printersReachChecked col.Map<i64> = col.NewMap<i64>()
+
+@threadlocal
+var printersUnreachable col.Map<bool> = col.NewMap<bool>()
+
+@threadlocal
+var printersProbing col.Map<bool> = col.NewMap<bool>()
+
+/// SidebarPages.PrintersUi.mark_reachability.
+fn PrintersUiMarkReachability(&p print.Printer) void {
+    const uri = text.Copy(p.DeviceUri)
+    if p.Offline() || (!shellStrStartsWith(uri, "ipp://") && !shellStrStartsWith(uri, "ipps://")) { return }
+    const stuck = p.State == 4 && p.StateMessage != ""
+    if !stuck { return }
+    var isUnreachable = false
+    printersUnreachable.Edit(fn(&table col.Map<bool>) void capture(uri, &isUnreachable) {
+        discard table.Visit(uri, fn(v bool) void capture(&isUnreachable) { isUnreachable = v })
+    })
+    if isUnreachable {
+        p.Reasons.Push("offline-report")
+    }
+    const now = gio.GetMonotonicTime()
+    var probing = false
+    printersProbing.Edit(fn(&table col.Map<bool>) void capture(uri, &probing) {
+        discard table.Visit(uri, fn(v bool) void capture(&probing) { probing = v })
+    })
+    var recently = false
+    printersReachChecked.Edit(fn(&table col.Map<i64>) void capture(uri, now, &recently) {
+        discard table.Visit(uri, fn(v i64) void capture(now, &recently) { recently = now - v < 20000000 })
+    })
+    if probing || recently { return }
+    printersProbing.Edit(fn(&table col.Map<bool>) void capture(uri) { table.Set(uri, true) })
+    printersReachChecked.Edit(fn(&table col.Map<i64>) void capture(uri, now) { table.Set(uri, now) })
+    const uriWorker = text.Copy(uri)
+    const uriCb = text.Copy(uri)
+    const queued = sinty.RunWithResult<bool>(
+        fn() bool capture($uriWorker) {
+            match print.ProbeDevice(uriWorker) {
+                Ok(_): true
+                Err(err): match err.Kind {
+                    Unreachable: false
+                    _: true
+                }
+            }
+        },
+        fn(ok bool) void capture($uriCb) {
+            if ok {
+                printersUnreachable.Edit(fn(&table col.Map<bool>) void capture(uriCb) { discard table.Remove(uriCb) })
+            } else {
+                printersUnreachable.Edit(fn(&table col.Map<bool>) void capture(uriCb) { table.Set(uriCb, true) })
+            }
+            printersProbing.Edit(fn(&table col.Map<bool>) void capture(uriCb) { discard table.Remove(uriCb) })
+        })
+    if !queued {
+        printersProbing.Edit(fn(&table col.Map<bool>) void capture(uri) { discard table.Remove(uri) })
+    }
+}
+
+/// SidebarPages.PrintersUi.error_text.
+fn PrintersUiErrorText(err print.PrintError) String {
+    if err.Kind == .NotAuthorized {
+        const detail = shellStrTrim(err.Message)
+        if detail != "" {
+            return gio.StrdupPrintf(gio.Gettext("Only administrators can change printers. %s"), [gio.PrintfS(detail)])
+        }
+        return gio.Gettext("Only administrators can change printers.")
+    }
+    if err.Kind == .Unreachable {
+        return gio.Gettext("The print service does not answer. Check that it is running, then try again.")
+    }
+    text.Copy(err.Message)
+}
+
+/// SidebarPages.PrintersUi.error_title.
+fn PrintersUiErrorTitle(err print.PrintError) String {
+    if err.Kind == .NotAuthorized { return gio.Gettext("Not Allowed") }
+    if err.Kind == .Unreachable { return gio.Gettext("Print Service Unavailable") }
+    gio.Gettext("Something Went Wrong")
+}
+
+/// SidebarPages.PrintersUi.fill_markers.
+fn PrintersUiFillMarkers(printer print.Printer, $done fn(print.Printer) void) void {
+    if printer.Markers.Len() > 0 {
+        done(printer.Clone())
+        return
+    }
+    const key = text.Copy(printer.DeviceUri)
+    if key == "" {
+        done(printer.Clone())
+        return
+    }
+    const now = gio.GetMonotonicTime()
+    var recently = false
+    printersDeviceChecked.Edit(fn(&table col.Map<i64>) void capture(key, now, &recently) {
+        discard table.Visit(key, fn(v i64) void capture(now, &recently) { recently = now - v < 60000000 })
+    })
+    if recently {
+        var copy = printer.Clone()
+        printersDeviceMarkers.Edit(fn(&table col.Map<col.Vec<print.Marker>>) void capture(key, &copy) {
+            discard table.Visit(key, fn(markers col.Vec<print.Marker>) void capture(&copy) {
+                    copy.Markers = col.CloneVec(markers)
+                })
+        })
+        done(copy)
+        return
+    }
+    printersDeviceChecked.Edit(fn(&table col.Map<i64>) void capture(key, now) { table.Set(key, now) })
+    const pCopy = printer.Clone()
+    const callback = sinty.NewCallback<print.Printer>($done)
+    const callbackCopy = callback.Clone()
+    const queued = sinty.RunWithResult<print.Printer>(
+        fn() print.Printer capture($pCopy) {
+            var updated = pCopy.Clone()
+            print.FillMarkers(&updated)
+            updated
+        },
+        fn(filled print.Printer) void capture($key, $callbackCopy) {
+            if filled.Markers.Len() > 0 {
+                printersDeviceMarkers.Edit(fn(&table col.Map<col.Vec<print.Marker>>) void capture(key, filled) {
+                        table.Set(text.Copy(key), col.CloneVec(filled.Markers))
+                    })
+            } else {
+                printersDeviceMarkers.Edit(fn(&table col.Map<col.Vec<print.Marker>>) void capture(key) {
+                        discard table.Remove(key)
+                    })
+            }
+            callbackCopy.Call(filled)
+        })
+    if !queued {
+        printersDeviceChecked.Edit(fn(&table col.Map<i64>) void capture(key) { discard table.Remove(key) })
+        callback.Call(printer.Clone())
+    }
+}
+
+fn printersUiSpawnQueue(printerName String) void {
+    const exe = gio.FindProgramInPath("singularity-printers")
+    if exe == "" {
+        sit.Warning("", "printers: the Printers app is not installed")
+        return
+    }
+    var argv = col.NewVec<String>()
+    argv.Push(text.Copy(exe))
+    argv.Push("--queue")
+    argv.Push(text.Copy(printerName))
+    match sinty.LaunchSubprocess(argv, 0, gio.ProcessEnvironment()) {
+        Ok(proc): { discard proc }
+        Err(problem): { sit.Warning("", "printers: " + problem) }
+    }
+}
+
+/// SidebarPages.PrintersUi.open_queue.
+fn PrintersUiOpenQueue(printerName String) void {
+    const bus = sinty.SessionBus() else {
+        printersUiSpawnQueue(printerName)
+        return
+    }
+    var args = sinty.NewVariantBuilder("av")
+    args.Add(sinty.VariantBoxed(sinty.VariantText(printerName)))
+    var emptyBuilder = sinty.NewVariantBuilder("a{sv}")
+    const params = sinty.VariantTuple3(sinty.VariantText("open-queue"), args.End(), emptyBuilder.End())
+    const name = text.Copy(printerName)
+    bus.Call(print.PrintersServiceName(), print.PrintersServicePath(), "org.gtk.Actions", "Activate", params, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($name) {
+            discard reply
+            if problem != "" {
+                printersUiSpawnQueue(name)
+            }
+        })
+}
+
+/// SidebarPages.PrintersUi.job_time.
+fn PrintersUiJobTime(when i64) String {
+    if when <= 0 { return "" }
+    const moment = gio.NewDateTimeFromUnixLocal(when) else { return "" }
+    const nowOpt = gio.NewDateTimeNowLocal()
+    const now = nowOpt else { return "" }
+    if moment.GetYear() == now.GetYear() && moment.GetDayOfYear() == now.GetDayOfYear() {
+        match moment.Format("%H:%M") {
+            Some(formatted): { return text.Copy(formatted) }
+            None: { return "" }
+        }
+    }
+    match moment.Format("%x") {
+        Some(formatted): { return text.Copy(formatted) }
+        None: { return "" }
+    }
+}
+
+/// SidebarPages.PrintersUi.job_summary.
+fn PrintersUiJobSummary(job print.JobInfo, blocked String) String {
+    var parts = texts.NewList()
+    if blocked != "" && !print.JobFinished(job.State) {
+        parts.Append(gio.StrdupPrintf(gio.Gettext("Waiting: %s"), [gio.PrintfS(blocked)]))
+    } else {
+        if job.State == .Processing && job.PagesTotal > 0 {
+            var pages = job.PagesDone
+            if pages < 1 { pages = 1 }
+            parts.Append(gio.StrdupPrintf(gio.Gettext("Printing page %d of %d"), [gio.PrintfD(i64.From(pages)), gio.PrintfD(i64.From(job.PagesTotal))]))
+        } else {
+            parts.Append(print.JobStateLabel(job.State))
+        }
+    }
+    if job.State == .Aborted && job.StateMessage != "" {
+        parts.Append(text.Copy(job.StateMessage))
+    }
+    if print.JobFinished(job.State) && job.PagesDone > 0 && job.State == .Completed {
+        const count = match u64.From(job.PagesDone) {
+            Ok(v): v
+            Err(_): 0
+        }
+        parts.Append(gio.StrdupPrintf(gio.Ngettext("%d page", "%d pages", count), [gio.PrintfD(i64.From(job.PagesDone))]))
+    }
+    var stamp = job.Created
+    if print.JobFinished(job.State) && job.Completed > 0 {
+        stamp = job.Completed
+    }
+    const when = PrintersUiJobTime(stamp)
+    if when != "" {
+        parts.Append($when)
+    }
+    if job.User != "" && job.User != gio.GetUserName() {
+        parts.Append(text.Copy(job.User))
+    }
+    texts.Join(parts, ", ")
+}
+
+/// SidebarPages.PrintersUi.job_icon.
+fn PrintersUiJobIcon(job print.JobInfo) String {
+    match job.State {
+        Completed: "emblem-ok-symbolic"
+        Aborted: "dialog-error-symbolic"
+        Canceled: "action-unavailable-symbolic"
+        Held: "media-playback-pause-symbolic"
+        Stopped: "dialog-warning-symbolic"
+        _: "document-print-symbolic"
+    }
+}
+
+/// SidebarPages.PrintersUi.round_button.
+fn PrintersUiRoundButton(iconName String, tooltip String) sit.Button {
+    const btn = sit.NewButtonFromIconName(iconName)
+    btn.AddCssClass("flat")
+    btn.AddCssClass("circular")
+    btn.SetValign(.Center)
+    btn.SetTooltipText(tooltip)
+    sit.UpdateAccessibleText(btn, .Label, tooltip)
+    btn
+}
+
+struct printersPageState {
+    rows col.Vec<PrinterListRow>
+    rowNames col.Vec<String>
+    order col.Vec<String>
+    refreshId u32
+    loading bool
+    changedHandler i32
+    pending col.Vec<print.Printer>
+}
+
+@threadlocal
+var printersPageSeq u64 = 0
+
+@threadlocal
+var printersPageStates col.Map<printersPageState> = col.NewMap<printersPageState>()
+
+fn printersPageStatesEdit(id u64, apply fn(&printersPageState) void) void {
+    printersPageStates.Edit(fn(&table col.Map<printersPageState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn printersPageStateGet(id u64) printersPageState {
+    var found Option<printersPageState> = .None
+    printersPageStates.Edit(fn(&table col.Map<printersPageState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st printersPageState) void capture(&found) {
+                var rows = col.NewVec<PrinterListRow>()
+                var ri = 0
+                while ri < st.rows.Len() {
+                    st.rows.Visit(ri, fn(row PrinterListRow) void capture(&rows) { rows.Push(row) })
+                    ri = ri + 1
+                }
+                found = .Some(printersPageState {
+                    rows = rows
+                    rowNames = col.CloneTexts(st.rowNames)
+                    order = col.CloneTexts(st.order)
+                    refreshId = st.refreshId
+                    loading = st.loading
+                    changedHandler = st.changedHandler
+                    pending = col.CloneVec(st.pending)
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: printersPageState { rows = col.NewVec<PrinterListRow>() rowNames = col.NewVec<String>() order = col.NewVec<String>() refreshId = 0 loading = false changedHandler = 0 pending = col.NewVec<print.Printer>() }
+    }
+}
+
+fn printersStateHas(flags col.Vec<String>, needle String) bool {
+    var index = 0
+    while index < flags.Len() {
+        if col.TextAt(flags, index) == needle { return true }
+        index = index + 1
+    }
+    false
+}
+
+/// SidebarPages.PrintersPage.
+struct PrintersPage {
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    Banner sinty.Banner
+    Unavailable sinty.StatusPage
+    Welcome sinty.WelcomePage
+    PrintersGroup sinty.PreferencesGroup
+    AddBtn sit.Button
+
+    fn Backend(self) print.PrinterBackend {
+        discard self
+        print.DefaultPrinterBackend()
+    }
+
+    fn canAdd(self) bool {
+        self.Backend().Can(.AddUri) || self.Backend().Can(.AddDiscovered)
+    }
+
+    fn stopRefresh(self) void {
+        const st = printersPageStateGet(self.Id)
+        if st.refreshId != 0 {
+            discard sit.RemoveSource(st.refreshId)
+            printersPageStatesEdit(self.Id, fn(&s printersPageState) void { s.refreshId = 0 })
+        }
+    }
+
+    fn showError(self, err print.PrintError) void {
+        self.Banner.SetTitle(PrintersUiErrorText(err))
+        self.Banner.AsWidget().SetVisible(true)
+    }
+
+    fn openAdd(self, address bool) void {
+        const sub = NewAddPrinterPage(self.View, address)
+        self.View.OpenSubpage(sub.Widget(), "add-printer")
+    }
+
+    fn openPrinter(self, name String) void {
+        const sub = NewPrinterDetailPage(self.View, name)
+        self.View.OpenSubpage(sub.Page.AsWidget(), "printer-detail")
+    }
+
+    fn refresh(self) void {
+        if printersPageStateGet(self.Id).loading { return }
+        printersPageStatesEdit(self.Id, fn(&s printersPageState) void { s.loading = true })
+        const page = self.share()
+        const queued = sinty.RunWithResult<Result<col.Vec<print.Printer>, print.PrintError>>(
+            fn() Result<col.Vec<print.Printer>, print.PrintError> {
+                const listing = spawn print.ListPrinters()
+                $listing.wait()
+            },
+            fn(outcome Result<col.Vec<print.Printer>, print.PrintError>) void capture(page) {
+                page.fillOutcome(outcome)
+            })
+        if !queued {
+            printersPageStatesEdit(self.Id, fn(&s printersPageState) void { s.loading = false })
+            self.Unavailable.SetDescription(PrintersUiErrorText(print.PrintError { Kind = .Unreachable Message = "" }))
+            self.Unavailable.Root.SetVisible(true)
+            self.Welcome.Root.SetVisible(false)
+            self.PrintersGroup.Root.SetVisible(false)
+            self.AddBtn.SetVisible(false)
+        }
+    }
+
+    fn fillOutcome(self, outcome Result<col.Vec<print.Printer>, print.PrintError>) void {
+        printersPageStatesEdit(self.Id, fn(&s printersPageState) void { s.loading = false })
+        match outcome {
+            Err(err): {
+                self.Unavailable.SetDescription(PrintersUiErrorText(err))
+                self.Unavailable.Root.SetVisible(true)
+                self.Welcome.Root.SetVisible(false)
+                self.PrintersGroup.Root.SetVisible(false)
+                self.AddBtn.SetVisible(false)
+            }
+            Ok(list): {
+                printersPageStatesEdit(self.Id, fn(&s printersPageState) void capture(list) {
+                    s.pending = col.NewVec<print.Printer>()
+                    var i = 0
+                    while i < list.Len() {
+                        s.pending.Push(col.At(list, i).Clone())
+                        i = i + 1
+                    }
+                })
+                self.fillNext(0)
+            }
+        }
+    }
+
+    fn fillNext(self, index i32) void {
+        const st = printersPageStateGet(self.Id)
+        if index >= st.pending.Len() {
+            self.renderList()
+            return
+        }
+        const pending = col.CloneVec(st.pending)
+        var p = print.Printer { Name = "" Info = "" Location = "" MakeModel = "" DeviceUri = "" PrinterUri = "" State = 0 Reasons = col.NewVec<String>() StateMessage = "" Default = false Accepting = false Shared = false Remote = false QueuedJobs = 0 Temporary = false Markers = col.NewVec<print.Marker>() }
+        pending.Visit(index, fn(item print.Printer) void capture(&p) { p = item.Clone() })
+        PrintersUiMarkReachability(&p)
+        const page = self.share()
+        PrintersUiFillMarkers(p, fn(filled print.Printer) void capture(page, index) {
+            printersPageStatesEdit(page.Id, fn(&s printersPageState) void capture(index, filled) {
+                    s.pending.Put(index, filled.Clone())
+                })
+            page.fillNext(index + 1)
+        })
+    }
+
+    fn renderList(self) void {
+        const st = printersPageStateGet(self.Id)
+        const list = col.CloneVec(st.pending)
+        self.Unavailable.Root.SetVisible(false)
+        self.Welcome.Root.SetVisible(list.Len() == 0)
+        self.PrintersGroup.Root.SetVisible(list.Len() > 0)
+        self.AddBtn.SetVisible(self.canAdd() && list.Len() > 0)
+        var names = col.NewVec<String>()
+        var ni = 0
+        while ni < list.Len() {
+            var name = ""
+            list.Visit(ni, fn(p print.Printer) void capture(&name) { name = text.Copy(p.Name) })
+            names.Push($name)
+            ni = ni + 1
+        }
+        var joined = ""
+        ni = 0
+        while ni < names.Len() {
+            if ni > 0 { joined += "\n" }
+            joined += col.TextAt(names, ni)
+            ni = ni + 1
+        }
+        var prev = ""
+        var oi = 0
+        while oi < st.order.Len() {
+            if oi > 0 { prev += "\n" }
+            prev += col.TextAt(st.order, oi)
+            oi = oi + 1
+        }
+        if joined != prev {
+            self.PrintersGroup.Clear()
+            printersPageStatesEdit(self.Id, fn(&s printersPageState) void capture(&names) {
+                s.rows = col.NewVec<PrinterListRow>()
+                s.rowNames = col.NewVec<String>()
+                s.order = col.CloneTexts(names)
+            })
+            var i = 0
+            while i < list.Len() {
+                var p = print.Printer { Name = "" Info = "" Location = "" MakeModel = "" DeviceUri = "" PrinterUri = "" State = 0 Reasons = col.NewVec<String>() StateMessage = "" Default = false Accepting = false Shared = false Remote = false QueuedJobs = 0 Temporary = false Markers = col.NewVec<print.Marker>() }
+                list.Visit(i, fn(item print.Printer) void capture(&p) { p = item.Clone() })
+                const name = text.Copy(p.Name)
+                const row = NewPrinterListRow(p)
+                const page = self.share()
+                row.OnActivated(fn() void capture(page, $name) {
+                    page.openPrinter(name)
+                })
+                self.PrintersGroup.AddRow(row.Row.Row)
+                printersPageStatesEdit(self.Id, fn(&s printersPageState) void capture(name, row) {
+                    s.rows.Push(row)
+                    s.rowNames.Push(text.Copy(name))
+                })
+                i = i + 1
+            }
+            return
+        }
+        var i = 0
+        while i < list.Len() {
+            var p = print.Printer { Name = "" Info = "" Location = "" MakeModel = "" DeviceUri = "" PrinterUri = "" State = 0 Reasons = col.NewVec<String>() StateMessage = "" Default = false Accepting = false Shared = false Remote = false QueuedJobs = 0 Temporary = false Markers = col.NewVec<print.Marker>() }
+            list.Visit(i, fn(item print.Printer) void capture(&p) { p = item.Clone() })
+            const name = text.Copy(p.Name)
+            var found = false
+            var rowIndex = 0
+            var idx = 0
+            while idx < st.rowNames.Len() {
+                if col.TextAt(st.rowNames, idx) == name {
+                    found = true
+                    rowIndex = idx
+                }
+                idx = idx + 1
+            }
+            if found {
+                printersPageStatesEdit(self.Id, fn(&s printersPageState) void capture(rowIndex, p) {
+                    s.rows.Edit(rowIndex, fn(&item PrinterListRow) void capture(p) { item.Update(p) })
+                })
+            }
+            i = i + 1
+        }
+    }
+
+    fn share(self) PrintersPage {
+        PrintersPage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            Banner = self.Banner
+            Unavailable = self.Unavailable
+            Welcome = self.Welcome
+            PrintersGroup = self.PrintersGroup
+            AddBtn = self.AddBtn
+        }
+    }
+}
+
+/// new SidebarPages.PrintersPage(view).
+fn NewPrintersPage(viewArg SettingsView) PrintersPage {
+    const page = NewSettingsPage(gio.Gettext("Printers"))
+    const id = printersPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    printersPageStatesEdit(id, fn(&s printersPageState) void {
+        s.rows = col.NewVec<PrinterListRow>()
+        s.rowNames = col.NewVec<String>()
+        s.order = col.NewVec<String>()
+        s.refreshId = 0
+        s.loading = false
+        s.changedHandler = 0
+        s.pending = col.NewVec<print.Printer>()
+    })
+    const backend = print.DefaultPrinterBackend()
+    discard page.OnBackClicked(fn() void capture(viewArg) {
+        viewArg.GoHome()
+    })
+
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(true)
+    page.Header.Append(spacer.AsWidget())
+    const addBtn = sit.NewButton()
+    const addBox = sit.NewBox(.Horizontal, 6)
+    addBox.Append(sit.NewImageFromIconName("list-add-symbolic").AsWidget())
+    addBox.Append(sit.NewLabel(gio.Gettext("Add Printer…")).AsWidget())
+    addBtn.SetChild(addBox.AsWidget())
+    addBtn.SetValign(.Center)
+    addBtn.SetTooltipText(gio.Gettext("Add Printer"))
+    page.Header.Append(addBtn.AsWidget())
+
+    const banner = sinty.NewBanner("", .Error)
+    banner.SetIconName("dialog-warning-symbolic")
+    banner.Root.SetMarginTop(12)
+    banner.Root.SetVisible(false)
+    page.AddWidget(banner.Root.AsWidget())
+
+    const unavailable = sinty.NewStatusPage("printer", gio.Gettext("Print Service Unavailable"), "")
+    unavailable.Root.SetVisible(false)
+    const retry = sit.NewButtonWithLabel(gio.Gettext("Try Again"))
+    retry.AddCssClass("pill")
+    retry.SetHalign(.Center)
+    unavailable.SetChild(.Some(retry.AsWidget()))
+    page.AddWidget(unavailable.Root.AsWidget())
+
+    const welcome = sinty.NewWelcomePage("dev.sinty.Printers", gio.Gettext("No Printers Yet"), gio.Gettext("Add a printer to print from every app. Modern printers work without installing drivers."))
+    welcome.SetSection(true)
+    welcome.SetEmbedded(true)
+    welcome.SetCompact(true)
+    welcome.SetState(true)
+    welcome.Root.SetVisible(false)
+    page.AddWidget(welcome.Root.AsWidget())
+
+    const printersGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Your Printers"), gio.Gettext("Select a printer to see its supplies, waiting documents and options."))
+    printersGroup.Root.SetVisible(false)
+    page.AddGroup(printersGroup.Root)
+
+    const result = PrintersPage {
+        Page = page
+        View = viewArg
+        Id = id
+        Banner = banner
+        Unavailable = unavailable
+        Welcome = welcome
+        PrintersGroup = printersGroup
+        AddBtn = addBtn
+    }
+    addBtn.SetVisible(result.canAdd())
+    discard addBtn.OnClicked(fn() void capture(result) { result.openAdd(false) })
+    discard retry.OnClicked(fn() void capture(result) { result.refresh() })
+    if backend.Can(.AddDiscovered) {
+        welcome.AddAction("printer-network", gio.Gettext("Add a Nearby Printer"), gio.Gettext("Printers on your network or connected by cable"), fn() void capture(result) {
+            result.openAdd(false)
+        })
+    }
+    if backend.Can(.AddUri) {
+        welcome.AddAction("printer", gio.Gettext("Add by Address"), gio.Gettext("Enter the address or host name of a network printer"), fn() void capture(result) {
+            result.openAdd(true)
+        })
+    }
+    if result.canAdd() {
+        page.AddSearchAction(gio.Gettext("Add Printer"), gio.Gettext("Printer, scanner, IPP, AirPrint, network printer"), fn() void capture(result) {
+            result.openAdd(false)
+        })
+    }
+    page.AddSearchAction(gio.Gettext("Printer Supplies and Queues"), gio.Gettext("Ink, toner, paper, documents waiting, cancel printing"), fn() void {})
+
+    const changedHandler = backend.ConnectPrintersChanged(fn() void capture(result) { result.refresh() })
+    printersPageStatesEdit(id, fn(&s printersPageState) void capture(changedHandler) { s.changedHandler = changedHandler })
+    discard page.Root.OnDestroy(fn() void capture(result) {
+        print.DefaultPrinterBackend().DisconnectPrintersChanged(printersPageStateGet(result.Id).changedHandler)
+        result.stopRefresh()
+    })
+    discard page.Root.OnMap(fn() void capture(result) {
+        result.refresh()
+        if printersPageStateGet(result.Id).refreshId == 0 {
+            const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 3, fn() bool capture(result) {
+                    result.refresh()
+                    true
+                })
+            printersPageStatesEdit(result.Id, fn(&s printersPageState) void capture(timer) { s.refreshId = timer })
+        }
+    })
+    discard page.Root.OnUnmap(fn() void capture(result) {
+        result.stopRefresh()
+    })
+    result
+}

@@ -1,0 +1,417 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn foldManagerActionKey() String { "fold-close-action" }
+fn foldManagerSettleMs() u32 { 400 }
+
+struct foldManagerState {
+    started bool
+    fold Option<sinty.Fold>
+    settings Option<gio.Settings>
+    pending u32
+    actedClosed bool
+    tucked col.Vec<String>
+    inputsSuspended bool
+    inputsSuspendedChanged sinty.Handlers
+    foldSignalId i32
+    monitorsSignalId i32
+}
+
+@threadlocal
+var foldManager foldManagerState = foldManagerState {
+    started = false
+    fold = .None
+    settings = .None
+    pending = 0
+    actedClosed = false
+    tucked = col.NewVec<String>()
+    inputsSuspended = false
+    inputsSuspendedChanged = sinty.NewHandlers()
+    foldSignalId = -1
+    monitorsSignalId = -1
+}
+
+fn foldManagerFold() sinty.Fold {
+    const kept = foldManager.Edit(fn(&state foldManagerState) Option<sinty.Fold> { state.fold })
+    match kept {
+        Some(found): found
+        None: sinty.FoldDefault()
+    }
+}
+
+fn foldManagerSettings() Option<gio.Settings> {
+    foldManager.Edit(fn(&state foldManagerState) Option<gio.Settings> { state.settings })
+}
+
+/// FoldManager.get_default.
+fn FoldManagerDefault() FoldManager {
+    const fresh = foldManager.Edit(fn(&state foldManagerState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if !fresh return FoldManager {}
+    const fold = sinty.FoldDefault()
+    foldManager.Edit(fn(&state foldManagerState) void capture(fold) {
+        state.fold = .Some(fold)
+        state.settings = .Some(gio.NewSettings("dev.sinty.desktop"))
+    })
+    if !fold.Foldable() return FoldManager {}
+    const manager = FoldManager {}
+    const foldSignalId = fold.OnChanged(fn(posture sinty.FoldPosture) void capture(manager) {
+        discard posture
+        manager.schedule()
+    })
+    const monitorsSignalId = DisplayManagerDefault().OnMonitorsChanged(fn() void capture(manager) {
+        const current = foldManagerFold()
+        if !current.Convertible() && manager.screensDisagree() { manager.schedule() }
+    })
+    foldManager.Edit(fn(&state foldManagerState) void capture(foldSignalId, monitorsSignalId) {
+        state.foldSignalId = foldSignalId
+        state.monitorsSignalId = monitorsSignalId
+    })
+    manager.schedule()
+    FoldManager {}
+}
+
+struct FoldManager {
+    fn Foldable(self) bool {
+        discard self
+        foldManagerFold().Foldable()
+    }
+
+    fn InputsSuspended(self) bool {
+        discard self
+        foldManager.Edit(fn(&state foldManagerState) bool { state.inputsSuspended })
+    }
+
+    fn OnNotifyInputsSuspended(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        foldManager.Edit(fn(&state foldManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.inputsSuspendedChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectNotifyInputsSuspended(self, id i32) void {
+        discard self
+        foldManager.Edit(fn(&state foldManagerState) void capture(id) { state.inputsSuspendedChanged.Remove(id) })
+    }
+
+    fn emitInputsSuspended(self) void {
+        discard self
+        const handlers = foldManager.Edit(fn(&state foldManagerState) sinty.HandlerBatch { state.inputsSuspendedChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        foldManager.Edit(fn(&state foldManagerState) void capture(&back) {
+            const found = replace back with .None else { return }
+            state.inputsSuspendedChanged.Restore($found)
+        })
+    }
+
+    fn setInputsSuspended(self, value bool) void {
+        var changed = false
+        foldManager.Edit(fn(&state foldManagerState) void capture(value, &changed) {
+            if state.inputsSuspended == value return
+            state.inputsSuspended = value
+            changed = true
+        })
+        if changed { self.emitInputsSuspended() }
+    }
+
+    fn CloseAction(self) String {
+        discard self
+        const settings = foldManagerSettings() else { return "continue" }
+        if !settings.GetSettingsSchema().HasKey(foldManagerActionKey()) return "continue"
+        settings.GetString(foldManagerActionKey())
+    }
+
+    fn SetCloseAction(self, id String) bool {
+        discard self
+        const settings = foldManagerSettings() else { return false }
+        if !settings.GetSettingsSchema().HasKey(foldManagerActionKey()) return false
+        if !sinty.SettingsAcceptsString(settings, foldManagerActionKey(), id) return false
+        settings.SetString(foldManagerActionKey(), id)
+    }
+
+    fn HasCloseAction(self) bool {
+        discard self
+        const settings = foldManagerSettings() else { return false }
+        settings.GetSettingsSchema().HasKey(foldManagerActionKey())
+    }
+
+    fn schedule(self) void {
+        var previous = 0
+        foldManager.Edit(fn(&state foldManagerState) void capture(&previous) {
+            const pending = i32.From(state.pending) else { 0 }
+            previous = pending
+            state.pending = 0
+        })
+        if previous != 0 { discard sit.RemoveSource(match u32.From(previous) { Ok(_u): _u Err(_): 0 }) }
+        const manager = self.share()
+        const id = sit.AddTimeout(sit.PriorityDefault(), foldManagerSettleMs(), fn() bool capture(manager) {
+            foldManager.Edit(fn(&state foldManagerState) void { state.pending = 0 })
+            manager.act()
+            false
+        })
+        foldManager.Edit(fn(&state foldManagerState) void capture(id) { state.pending = id })
+    }
+
+    fn folded(self) bool {
+        match foldManagerFold().Posture() {
+            Closed: true
+            _: false
+        }
+    }
+
+    fn isInner(self, m DisplayMonitor) bool {
+        var width = 0
+        var height = 0
+        match m.CurrentMode() {
+            Some(mode): {
+                width = mode.Width
+                height = mode.Height
+            }
+            None: {}
+        }
+        foldManagerFold().IsInnerOutput(m.Name(), width, height)
+    }
+
+    fn isCover(self, m DisplayMonitor) bool {
+        var width = 0
+        var height = 0
+        match m.CurrentMode() {
+            Some(mode): {
+                width = mode.Width
+                height = mode.Height
+            }
+            None: {}
+        }
+        foldManagerFold().IsCoverOutput(m.Name(), width, height)
+    }
+
+    fn hasCover(self) bool {
+        const manager = self.share()
+        var found = false
+        DisplayManagerDefault().GetMonitors().Each(fn(index i32, m DisplayMonitor) void capture(manager, &found) {
+            discard index
+            if found return
+            if manager.isCover(m) { found = true }
+        })
+        found
+    }
+
+    fn screensDisagree(self) bool {
+        const manager = self.share()
+        const closed = self.folded()
+        var found = false
+        DisplayManagerDefault().GetMonitors().Each(fn(index i32, m DisplayMonitor) void capture(manager, closed, &found) {
+            discard index
+            if found return
+            if manager.isInner(m) && m.Enabled() == closed {
+                found = true
+                return
+            }
+            if manager.isCover(m) && m.Enabled() != closed {
+                found = true
+            }
+        })
+        found
+    }
+
+    fn act(self) void {
+        const fold = foldManagerFold()
+        const suspend = fold.Convertible() && sinty.FoldPostureIsTablet(fold.Posture())
+        var wasSuspended = false
+        foldManager.Edit(fn(&state foldManagerState) void capture(&wasSuspended) { wasSuspended = state.inputsSuspended })
+        if suspend != wasSuspended {
+            self.setInputsSuspended(suspend)
+            const stateWord = if suspend { "off" } else { "on" }
+            sit.Debug("", "FoldManager: built-in keyboard and touchpad " + stateWord)
+            SystemMonitorDefault().Shortcuts().WriteLabwcRcXml()
+        }
+        if fold.Convertible() return
+        const closed = self.folded()
+        var actionId = self.CloseAction()
+        if closed && !self.hasCover() { actionId = "suspend" }
+        var actedClosed = false
+        foldManager.Edit(fn(&state foldManagerState) void capture(&actedClosed) { actedClosed = state.actedClosed })
+        const newlyClosed = closed && !actedClosed
+        const newlyOpen = !closed && actedClosed
+        foldManager.Edit(fn(&state foldManagerState) void capture(closed) { state.actedClosed = closed })
+        if fold.Clamshell() && newlyClosed { self.tuckWindows() }
+        if self.screensDisagree() { self.switchScreens(closed) }
+        if fold.Clamshell() && newlyOpen {
+            const manager = self.share()
+            discard sit.AddTimeout(sit.PriorityDefault(), foldManagerSettleMs(), fn() bool capture(manager) {
+                if !manager.folded() { manager.untuckWindows() }
+                false
+            })
+        }
+        if !newlyClosed return
+        sit.Debug("", "FoldManager: folded, action " + actionId)
+        if actionId == "lock" {
+            services.SessionManagerDefault().LockScreen()
+            return
+        }
+        if actionId == "suspend" {
+            services.SessionManagerDefault().Suspend()
+            return
+        }
+    }
+
+    fn tuckWindows(self) void {
+        discard self
+        foldManager.Edit(fn(&state foldManagerState) void { state.tucked = col.NewVec<String>() })
+        AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void {
+            discard index
+            if win.IsMinimized() return
+            const handle = win.Handle()
+            foldManager.Edit(fn(&state foldManagerState) void capture(handle) { state.tucked.Push(text.Copy(handle)) })
+            wayland.Minimize(handle, true)
+        })
+        var count = 0
+        foldManager.Edit(fn(&state foldManagerState) void capture(&count) { count = state.tucked.Len() })
+        const unsigned = u64.From(i64.From(count)) else { 0 }
+        sit.Debug("", gio.StrdupPrintf("FoldManager: %u windows wait for the inner screen", [gio.PrintfU(unsigned)]))
+    }
+
+    fn untuckWindows(self) void {
+        discard self
+        var tucked = col.NewVec<String>()
+        foldManager.Edit(fn(&state foldManagerState) void capture(&tucked) { tucked = replace state.tucked with col.NewVec<String>() })
+        var open = col.NewVec<String>()
+        AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(&open) {
+            discard index
+            open.Push(win.Handle())
+        })
+        var index = 0
+        while index < tucked.Len() {
+            var handle = ""
+            tucked.Visit(index, fn(value String) void capture(&handle) { handle = text.Copy(value) })
+            if foldManagerHandleOpen(open, handle) { wayland.Minimize(handle, false) }
+            index += 1
+        }
+    }
+
+    fn switchScreens(self, closed bool) void {
+        const manager = self.share()
+        const dm = DisplayManagerDefault()
+        var changed = false
+        dm.GetMonitors().Each(fn(index i32, m DisplayMonitor) void capture(manager, closed, &changed) {
+            discard index
+            var wanted = m.Enabled()
+            if manager.isInner(m) { wanted = !closed }
+            if manager.isCover(m) { wanted = closed }
+            if wanted == m.Enabled() return
+            m.SetEnabled(wanted)
+            changed = true
+        })
+        if !changed return
+        const label = if closed { "outer screen" } else { "inner screen" }
+        sit.Debug("", "FoldManager: " + label)
+        dm.ApplyConfiguration()
+    }
+    fn share(self) FoldManager {
+        discard self
+        FoldManager {}
+    }
+}
+
+/// FoldManager.builtin_keyboards.
+fn FoldManagerBuiltinKeyboards(listingPath String) texts.List {
+    const contents = gio.FileGetContents(listingPath) else { return texts.NewList() }
+    const listing = contents.Text() else { return texts.NewList() }
+    FoldManagerKeyboardsIn(listing)
+}
+
+/// FoldManager.keyboards_in.
+fn FoldManagerKeyboardsIn(listing String) texts.List {
+    var found = texts.NewList()
+    const blocks = foldManagerSplitBlocks(listing)
+    var blockIndex = 0
+    while blockIndex < blocks.Len() {
+        const block = blocks.At(blockIndex)
+        blockIndex += 1
+        var bus = ""
+        var name = ""
+        const lines = texts.Split(block, 10)
+        var lineIndex = 0
+        while lineIndex < lines.Len() {
+            const line = lines.At(lineIndex)
+            lineIndex += 1
+            if text.StartsWith(line, "I: ") {
+                match text.Find(line, "Bus=") {
+                    Some(position): {
+                        const slice = text.Slice(line, position + 4, position + 8) else { "" }
+                        bus = slice
+                    }
+                    None: {}
+                }
+            }
+            if text.StartsWith(line, "N: Name=\"") && text.EndsWith(line, "\"") {
+                const length = text.ByteLen(line)
+                if length >= 10 {
+                    const slice = text.Slice(line, 9, length - 1) else { "" }
+                    name = slice
+                }
+            }
+        }
+        const internalBus = bus == "0011" || bus == "0018" || bus == "001c" || bus == "001C"
+        if internalBus && text.Contains(texts.Lower(name), "keyboard") {
+            if !foldManagerListHas(found, name) { found.Append(text.Copy(name)) }
+        }
+    }
+    found
+}
+
+fn foldManagerListHas(list texts.List, value String) bool {
+    var index = 0
+    while index < list.Len() {
+        if text.Equal(list.At(index), value) return true
+        index += 1
+    }
+    false
+}
+
+fn foldManagerHandleOpen(open col.Vec<String>, handle String) bool {
+    var found = false
+    var index = 0
+    while index < open.Len() {
+        open.Visit(index, fn(entry String) void capture(handle, &found) {
+            if text.Equal(entry, handle) { found = true }
+        })
+        index += 1
+    }
+    found
+}
+
+fn foldManagerSplitBlocks(listing String) texts.List {
+    var blocks = texts.NewList()
+    var rest = text.Copy(listing)
+    var running = true
+    while running {
+        match text.Find(rest, "\n\n") {
+            Some(at): {
+                const block = text.Slice(rest, 0, at) else { "" }
+                blocks.Append($block)
+                const next = text.Slice(rest, at + 2, text.ByteLen(rest)) else { "" }
+                rest = next
+            }
+            None: {
+                blocks.Append(text.Copy(rest))
+                running = false
+            }
+        }
+    }
+    blocks
+}

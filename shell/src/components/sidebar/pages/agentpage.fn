@@ -1,0 +1,853 @@
+package shell
+
+import std.format
+import std.text as text
+import sit
+import sit.gio as gio
+import sinty
+import sinty.services as services
+import sinty.system as system
+import sinty.collections as col
+import std.json as tree
+
+fn AgentProviders() col.Vec<String> {
+    var v = col.NewVec<String>()
+    v.Push("local")
+    v.Push("claude-code")
+    v.Push("codex")
+    v.Push("claude-api")
+    v.Push("ollama")
+    return v
+}
+
+fn AgentModes() col.Vec<String> {
+    var v = col.NewVec<String>()
+    v.Push("plan")
+    v.Push("ask")
+    v.Push("auto")
+    return v
+}
+
+fn agentPhonesSummary() String {
+    var names = col.NewVec<String>()
+    const devices = services.NearbyClientDefault().Devices()
+    var i i32 = 0
+    while i < devices.Len() {
+        discard devices.Visit(i, fn(d services.NearbyDevice) void capture(&names) {
+            if d.Paired && d.HasPlugin("sinty-ai") {
+                names.Push(text.Copy(d.Name))
+            }
+        })
+        i = i + 1
+    }
+    if names.Len() == 0 {
+        return gio.Gettext("Turn on Sinty AI for a phone in Connected Devices")
+    }
+    var joined = ""
+    var ji i32 = 0
+    while ji < names.Len() {
+        if ji > 0 { joined = joined + ", " }
+        names.Visit(ji, fn(n String) void capture(&joined) { joined = joined + n })
+        ji = ji + 1
+    }
+    return joined
+}
+
+fn agentTasksPath() String {
+    return shellPathBuild3(gio.XdgUserConfigDir(), "sinty-agent", "tasks.json")
+}
+
+fn agentStatePath(name String) String {
+    return shellPathBuild3(shellUserStateDir(), "sinty-agent", name)
+}
+
+fn agentReadJson(path String) ShellJsonNode {
+    var parser = NewShellJsonParser()
+    if !parser.LoadFromFile(path) {
+        return ShellJsonNode { Raw = "" Valid = false }
+    }
+    return parser.GetRoot()
+}
+
+fn agentWriteJson(path String, node ShellJsonNode) bool {
+    var gen = NewShellJsonGenerator()
+    gen.SetPretty(true)
+    gen.SetRoot(node)
+    shellDirCreateWithParents(shellPathDirname(path), 448)
+    return shellFileSetContents(path, gen.ToData())
+}
+
+fn agentTriggerText(taskObj ShellJsonObject) String {
+    if taskObj.HasMember("every_minutes") {
+        const m = taskObj.GetIntMember("every_minutes")
+        if m % 60 == 0 {
+            const h = m / 60
+            return shellFormatI64(gio.Ngettext("Every hour", "Every %d hours", match u64.From(h) { Ok(_u): _u Err(_): 0 }), h)
+        }
+        return shellFormatI64(gio.Ngettext("Every minute", "Every %d minutes", match u64.From(m) { Ok(_u): _u Err(_): 0 }), m)
+    }
+    if taskObj.HasMember("at") {
+        return shellFormatStr(gio.Gettext("Every day at %s"), taskObj.GetStringMember("at"))
+    }
+    const ev = taskObj.GetStringMemberWithDefault("event", "")
+    if ev == "login" {
+        return gio.Gettext("When you log in")
+    }
+    if shellStrStartsWith(ev, "files:") {
+        return shellFormatStr(gio.Gettext("When files arrive in %s"), shellPathBasename(shellStrSlice(ev, 6, shellStrLen(ev))))
+    }
+    return ""
+}
+
+fn agentClockText(unix i64) String {
+    var out = ""
+    match gio.NewDateTimeFromUnixLocal(unix) {
+        Some(when): {
+            match when.Format("%H:%M") {
+                Some(formatted): { out = formatted }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    out
+}
+
+fn agentLastText(runs ShellJsonObject, id String) String {
+    if runs.IsNone() || !runs.HasMember(id) {
+        return gio.Gettext("Not run yet")
+    }
+    const r = runs.GetMember(id).GetObject()
+    var day = ""
+    match gio.NewDateTimeFromUnixLocal(r.GetIntMemberWithDefault("time", 0)) {
+        Some(when): {
+            match when.Format("%x %H:%M") {
+                Some(formatted): { day = formatted }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if r.GetBooleanMemberWithDefault("ok", false) {
+        return shellFormatStr(gio.Gettext("Last run %s"), day)
+    }
+    return shellFormatStr(gio.Gettext("Did not finish %s"), day)
+}
+
+@threadlocal
+var agentPageSeq u64 = 0
+
+@threadlocal
+var agentPageStates col.Map<AgentPageState> = col.NewMap<AgentPageState>()
+
+struct AgentPageState {
+    Page SettingsPage
+    ProviderRow sinty.SelectionRow
+    ModelRow sinty.EntryRow
+    EndpointRow sinty.EntryRow
+    KeyRow sinty.EntryRow
+    EnabledRow sinty.SwitchRow
+    HeroOrb AgentOrb
+    ModeRow sinty.SelectionRow
+    VoiceRow sinty.SwitchRow
+    BackgroundRow sinty.SwitchRow
+    ModelGroup sinty.PreferencesGroup
+    BehaviourGroup sinty.PreferencesGroup
+    TasksGroup sinty.PreferencesGroup
+    ChangesGroup sinty.PreferencesGroup
+    Loading bool
+    KeyTimeout u32
+    StoredKey String
+
+    fn copy(self) AgentPageState {
+        AgentPageState {
+            Page = self.Page
+            ProviderRow = self.ProviderRow
+            ModelRow = self.ModelRow
+            EndpointRow = self.EndpointRow
+            KeyRow = self.KeyRow
+            EnabledRow = self.EnabledRow
+            HeroOrb = self.HeroOrb
+            ModeRow = self.ModeRow
+            VoiceRow = self.VoiceRow
+            BackgroundRow = self.BackgroundRow
+            ModelGroup = self.ModelGroup
+            BehaviourGroup = self.BehaviourGroup
+            TasksGroup = self.TasksGroup
+            ChangesGroup = self.ChangesGroup
+            Loading = self.Loading
+            KeyTimeout = self.KeyTimeout
+            StoredKey = text.Copy(self.StoredKey)
+        }
+    }
+}
+
+fn nextAgentPageId() u64 {
+    agentPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn agentPageStateOf(id u64) Option<AgentPageState> {
+    const key = format.U64(id)
+    var out Option<AgentPageState> = .None
+    agentPageStates.Edit(fn(&table col.Map<AgentPageState>) void capture(key, &out) {
+        discard table.Visit(key, fn(st AgentPageState) void capture(&out) {
+                out = .Some(st.copy())
+            })
+    })
+    out
+}
+
+fn agentPageChange(id u64, apply fn(&AgentPageState) void) void {
+    const key = format.U64(id)
+    agentPageStates.Edit(fn(&table col.Map<AgentPageState>) void capture(key, apply) {
+        discard table.Edit(key, fn(&st AgentPageState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+struct AgentPage {
+    id u64
+
+    fn Widget(self) sit.WidgetRef {
+        const st = agentPageStateOf(self.id) else { return sit.NewBox(.Vertical, 0).AsWidget() }
+        return st.Page.AsWidget()
+    }
+
+    fn reload(self) void {
+        const me = self.id
+        agentPageChange(me, fn(&s AgentPageState) void {
+            s.Loading = true
+        })
+        const st = agentPageStateOf(me) else { return }
+        const cfg = AgentConfigLoad()
+        st.EnabledRow.SetActive(AgentConfigConfigured())
+        if cfg.Provider != "" {
+            st.ProviderRow.SetCurrentValue(cfg.Provider)
+        }
+        if st.ModelRow.Text() != cfg.Model {
+            st.ModelRow.SetText(cfg.Model)
+        }
+        if st.EndpointRow.Text() != cfg.Endpoint {
+            st.EndpointRow.SetText(cfg.Endpoint)
+        }
+        var modeNames = col.NewVec<String>()
+        modeNames.Push(gio.Gettext("Plan"))
+        modeNames.Push(gio.Gettext("Ask First"))
+        modeNames.Push(gio.Gettext("Automatic"))
+        const modes = AgentModes()
+        const curMode = AgentConfigMode()
+        var i i32 = 0
+        while i < modes.Len() {
+            if col.TextAt(modes, i) == curMode {
+                st.ModeRow.SetCurrentValue(col.TextAt(modeNames, i))
+            }
+            i = i + 1
+        }
+        st.VoiceRow.SetActive(AgentConfigFlag("voice", true))
+        st.BackgroundRow.SetActive(AgentConfigFlag("background", false))
+        self.fillTasks()
+        agentPageChange(me, fn(&s AgentPageState) void {
+            s.Loading = false
+        })
+    }
+
+    fn fillTasks(self) void {
+        const me = self.id
+        const st = agentPageStateOf(me) else { return }
+        st.TasksGroup.Clear()
+        const root = agentReadJson(agentTasksPath())
+        const state = agentReadJson(agentStatePath("tasks-state.json"))
+        var runs = ShellJsonObject { Raw = "" Valid = false }
+        if state.IsSome() && state.IsObject() {
+            runs = state.GetObject()
+        }
+        var shown i32 = 0
+        if root.IsSome() && root.IsArray() {
+            const list = root.GetArray()
+            const n = list.GetLength()
+            var i i32 = 0
+            while i < n {
+                const node = list.GetElement(i)
+                i = i + 1
+                if !node.IsObject() {
+                    continue
+                }
+                const taskObj = node.GetObject()
+                const tid = taskObj.GetStringMemberWithDefault("id", "")
+                if tid == "" {
+                    continue
+                }
+                const title = taskObj.GetStringMemberWithDefault("title", tid)
+                const sub = agentTriggerText(taskObj) + " · " + agentLastText(runs, tid)
+                const row = sinty.NewSwitchRow(title, sub, taskObj.GetBooleanMemberWithDefault("enabled", true))
+                row.AsWidget().SetTooltipText(taskObj.GetStringMemberWithDefault("prompt", ""))
+                const tidRemove = text.Copy(tid)
+                row.OnActiveChanged(fn() void capture(me, $tid, row) {
+                    const p = AgentPage { id = me }
+                    p.setTask(tid, row.GetActive(), false)
+                })
+                const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+                remove.AddCssClass("flat")
+                remove.SetValign(sit.Align.Center)
+                remove.SetTooltipText(gio.Gettext("Remove Task"))
+                remove.OnClicked(fn() void capture(me, $tidRemove) {
+                    const p = AgentPage { id = me }
+                    p.setTask(tidRemove, false, true)
+                })
+                row.Action.AddSuffix(remove.AsWidget())
+                st.TasksGroup.AddRow(row.AsWidget())
+                shown = shown + 1
+            }
+        }
+        const plans = agentReadJson(agentStatePath("plans.json"))
+        if plans.IsSome() && plans.IsArray() {
+            const list = plans.GetArray()
+            const n = list.GetLength()
+            var i i32 = 0
+            while i < n {
+                const plan = list.GetElement(i).GetObject()
+                i = i + 1
+                if plan.GetStringMemberWithDefault("status", "active") != "active" {
+                    continue
+                }
+                const steps = plan.GetMember("steps").GetArray()
+                var done i32 = 0
+                const sn = steps.GetLength()
+                var j i32 = 0
+                while j < sn {
+                    if steps.GetElement(j).GetObject().GetBooleanMemberWithDefault("done", false) {
+                        done = done + 1
+                    }
+                    j = j + 1
+                }
+                const pid = plan.GetStringMemberWithDefault("id", "")
+                const row = shellActionRow(
+                    plan.GetStringMemberWithDefault("title", pid),
+                    shellFormatInt2(gio.Gettext("Plan, %u of %u steps done. It continues after a restart."), done, sn),
+                    ""
+                )
+                const stop = sit.NewButtonWithLabel(gio.Gettext("Stop"))
+                stop.SetValign(sit.Align.Center)
+                stop.OnClicked(fn() void capture(me, $pid) {
+                    const p = AgentPage { id = me }
+                    p.stopPlan(pid)
+                })
+                row.AddSuffix(stop.AsWidget())
+                st.TasksGroup.AddRow(row.AsWidget())
+                shown = shown + 1
+            }
+        }
+        if shown == 0 {
+            st.TasksGroup.AddRow(shellActionRow(gio.Gettext("No tasks yet"), "", "").AsWidget())
+        }
+    }
+
+    fn setTask(self, tid String, enabled bool, remove bool) void {
+        const root = agentReadJson(agentTasksPath())
+        if root.IsNone() || !root.IsArray() {
+            return
+        }
+        var kept = NewShellJsonArray()
+        const list = root.GetArray()
+        const n = list.GetLength()
+        var i i32 = 0
+        while i < n {
+            var node = list.GetElement(i)
+            i = i + 1
+            if node.IsObject() && node.GetObject().GetStringMemberWithDefault("id", "") == tid {
+                if remove {
+                    continue
+                }
+                var obj = node.GetObject()
+                obj.SetBooleanMember("enabled", enabled)
+                node = ShellJsonNode { Raw = text.Copy(obj.Raw) Valid = obj.Valid }
+            }
+            kept.AddElement(node)
+        }
+        const saved = NewShellJsonNodeArray(kept)
+        if !agentWriteJson(agentTasksPath(), saved) {
+            sit.Warning("", "Cannot save the AI tasks")
+        }
+        if remove {
+            self.fillTasks()
+        }
+    }
+
+    fn stopPlan(self, pid String) void {
+        const root = agentReadJson(agentStatePath("plans.json"))
+        if root.IsNone() || !root.IsArray() {
+            return
+        }
+        var updated = NewShellJsonArray()
+        const list = root.GetArray()
+        const n = list.GetLength()
+        var i i32 = 0
+        while i < n {
+            var node = list.GetElement(i)
+            const plan = node.GetObject()
+            if plan.GetStringMemberWithDefault("id", "") == pid {
+                match tree.Parse(plan.Raw) {
+                    Ok(parsed): {
+                        match parsed {
+                            Object(obj): {
+                                var mobj = obj
+                                discard mobj.Set("status", tree.Value.Text("paused"))
+                                const raw = tree.Stringify(tree.Value.Object(mobj)) else { "" }
+                                node = ShellJsonNode { Raw = raw Valid = true }
+                            }
+                            _: {}
+                        }
+                    }
+                    Err(_): {}
+                }
+            }
+            updated.AddElement(node)
+            i = i + 1
+        }
+        if !agentWriteJson(agentStatePath("plans.json"), NewShellJsonNodeArray(updated)) {
+            sit.Warning("", "Cannot save the AI plans")
+        }
+        self.fillTasks()
+    }
+
+    fn fillChanges(self) void {
+        const me = self.id
+        const st = agentPageStateOf(me) else { return }
+        st.ChangesGroup.Clear()
+        ShellDBusCallSessionAsync("dev.sinty.Agent", "/dev/sinty/Agent", "dev.sinty.Agent1", "ListChanges", "", 5000, fn(json String, errMsg String) void capture(me) {
+            const cur = agentPageStateOf(me) else { return }
+            var payload = text.Copy(json)
+            if errMsg != "" {
+                sit.Debug("", "Sinty AI changes: " + errMsg)
+                payload = "[]"
+            }
+            var shown i32 = 0
+            var parser = NewShellJsonParser()
+            if parser.LoadFromData(payload) && parser.GetRoot().Valid && parser.GetRoot().IsArray() {
+                const list = parser.GetRoot().GetArray()
+                const n = list.GetLength()
+                var i i32 = 0
+                while i < n && shown < 10 {
+                    const ch = list.GetElement(i).GetObject()
+                    i = i + 1
+                    const cid = ch.GetIntMember("id")
+                    const app = ch.GetStringMemberWithDefault("app", "")
+                    var where = gio.Gettext("System")
+                    if app != "" {
+                        match gio.NewDesktopAppInfo(app + ".desktop") {
+                            Some(di): { where = di.GetDisplayName() }
+                            None: {}
+                        }
+                    }
+                    const when = agentClockText(ch.GetIntMemberWithDefault("time", 0))
+                    const row = shellActionRow(
+                        ch.GetStringMemberWithDefault("summary", ""),
+                        where + " · " + when,
+                        ""
+                    )
+                    if ch.GetBooleanMemberWithDefault("undone", false) {
+                        const undoneLabel = gio.Gettext("Undone")
+                        row.SetSubtitle(row.Subtitle() + " · " + undoneLabel)
+                    } else {
+                        const undo = sit.NewButtonWithLabel(gio.Gettext("Undo"))
+                        undo.SetValign(sit.Align.Center)
+                        undo.OnClicked(fn() void capture(me, cid, undo) {
+                                const p = AgentPage { id = me }
+                                const cidNumber = i32.From(cid) else { 0 }
+                                p.undoChange(cidNumber, undo)
+                            })
+                        row.AddSuffix(undo.AsWidget())
+                    }
+                    cur.ChangesGroup.AddRow(row.AsWidget())
+                    shown = shown + 1
+                }
+            }
+            if shown == 0 {
+                cur.ChangesGroup.AddRow(shellActionRow(gio.Gettext("No changes yet"), "", "").AsWidget())
+            }
+        })
+    }
+
+    fn undoChange(self, cid i32, button sit.Button) void {
+        const me = self.id
+        button.SetSensitive(false)
+        ShellDBusCallSessionUndoAsync("dev.sinty.Agent", "/dev/sinty/Agent", "dev.sinty.Agent1", gio.Gettext("Undo"), format.I32(cid), 130000, fn(json String, errMsg String) void capture(me) {
+            const p = AgentPage { id = me }
+            if errMsg != "" {
+                sit.Warning("", "Sinty AI undo: " + errMsg)
+                p.fillChanges()
+                return
+            }
+            var parser = NewShellJsonParser()
+            if parser.LoadFromData(json) && parser.GetRoot().Valid && parser.GetRoot().IsObject() {
+                const obj = parser.GetRoot().GetObject()
+                if obj.HasMember("instruction") && !obj.GetMember("instruction").IsNull() {
+                    const instr = obj.GetStringMember("instruction")
+                    AgentConfigGrantSession(fn(tokenOpt Option<String>) void capture(me, $instr) {
+                            discard tokenOpt
+                            ShellSpawnAgentAskAsync(instr)
+                            const ap = AgentPage { id = me }
+                            ap.fillChanges()
+                        })
+                    return
+                }
+            }
+            p.fillChanges()
+        })
+    }
+
+    fn save(self) void {
+        const st = agentPageStateOf(self.id) else { return }
+        if st.Loading || !st.EnabledRow.GetActive() {
+            return
+        }
+        discard AgentConfigSave(st.ProviderRow.CurrentValue(), shellStrTrim(st.ModelRow.Text()), shellStrTrim(st.EndpointRow.Text()))
+    }
+
+    fn saveFlag(self, name String, value bool) void {
+        const st = agentPageStateOf(self.id) else { return }
+        if st.Loading || !st.EnabledRow.GetActive() {
+            return
+        }
+        discard AgentConfigSetFlag(name, value)
+    }
+
+    fn finishKey(self) void {
+        const me = self.id
+        const st = agentPageStateOf(me) else { return }
+        if st.KeyTimeout != 0 {
+            sit.RemoveSource(st.KeyTimeout)
+            agentPageChange(me, fn(&s AgentPageState) void {
+                s.KeyTimeout = 0
+            })
+        }
+        self.storeKey(fn(ok bool) void capture(me) {
+            if ok {
+                const cur = agentPageStateOf(me) else { return }
+                cur.KeyRow.SetText("")
+            }
+        })
+    }
+
+    fn refreshKeyState(self) void {
+        const me = self.id
+        const st = agentPageStateOf(me) else { return }
+        const prov = st.ProviderRow.CurrentValue()
+        const usesKey = prov == "claude-api" || prov == "ollama"
+        st.KeyRow.AsWidget().SetVisible(usesKey)
+        if !usesKey {
+            return
+        }
+        AgentConfigKeyState(prov, fn(state i32) void capture(me) {
+            const cur = agentPageStateOf(me) else { return }
+            if state < 0 {
+                cur.KeyRow.Entry.SetPlaceholderText(gio.Gettext("Keyring locked"))
+            } else {
+                if state > 0 {
+                    cur.KeyRow.Entry.SetPlaceholderText(gio.Gettext("Saved in the keyring"))
+                } else {
+                    cur.KeyRow.Entry.SetPlaceholderText(gio.Gettext("Not set"))
+                }
+            }
+        })
+    }
+
+    fn storeKey(self, $done fn(bool) void) void {
+        const me = self.id
+        const st = agentPageStateOf(me) else { return }
+        const key = shellStrTrim(st.KeyRow.Text())
+        if key == "" {
+            done(false)
+            return
+        }
+        if key == st.StoredKey {
+            done(true)
+            return
+        }
+        var argv = col.NewVec<String>()
+        argv.Push("key")
+        argv.Push(st.ProviderRow.CurrentValue())
+        const keyArg = text.Copy(key)
+        ShellSubprocessCommunicateAsync(AgentConfigBinary(), argv, key, fn(ok bool, errMsg String) void capture(me, $keyArg, $done) {
+            const cur = agentPageStateOf(me) else { return }
+            if !ok {
+                if errMsg != "" {
+                    sit.Warning("", "Cannot store the API key: " + errMsg)
+                }
+                cur.KeyRow.Entry.SetPlaceholderText(gio.Gettext("Not saved: the keyring refused the key"))
+                done(false)
+                return
+            }
+            agentPageChange(me, fn(&s AgentPageState) void capture(keyArg) {
+                    s.StoredKey = text.Copy(keyArg)
+                })
+            const p = AgentPage { id = me }
+            p.refreshKeyState()
+            done(true)
+        })
+    }
+}
+
+fn NewAgentPage(viewArg SettingsView) AgentPage {
+    const page = NewSettingsPage(gio.Gettext("Sinty AI"))
+    page.SetBackVisible(true)
+    page.OnBackClicked(fn() void capture(viewArg) {
+        viewArg.GoHome()
+    })
+
+    const heroOrb = NewAgentOrb(56)
+    heroOrb.AsWidget().SetHalign(sit.Align.Center)
+    heroOrb.AsWidget().SetMarginTop(8)
+    heroOrb.AsWidget().SetMarginBottom(4)
+    page.AddWidget(heroOrb.AsWidget())
+
+    const general = shellPreferencesGroup(
+        gio.Gettext("Sinty AI"),
+        gio.Gettext("Off unless you turn it on. Without a model nothing on this computer uses AI.")
+    )
+    const enabledRow = sinty.NewSwitchRow(gio.Gettext("Use AI"), gio.Gettext("Press Super+A to ask"), false)
+    general.AddRow(enabledRow.AsWidget())
+    page.AddGroup(general.AsWidget())
+
+    const cfg = AgentConfigLoad()
+    enabledRow.SetActive(AgentConfigConfigured())
+
+    const modelGroup = shellPreferencesGroup(
+        gio.Gettext("Model"),
+        gio.Gettext("Claude Code and Codex use your own login in their programs. Keys stay in the keyring.")
+    )
+    var providerNames = col.NewVec<String>()
+    providerNames.Push(gio.Gettext("This Computer"))
+    providerNames.Push(gio.Gettext("Claude Code"))
+    providerNames.Push(gio.Gettext("Codex"))
+    providerNames.Push(gio.Gettext("Claude API"))
+    providerNames.Push(gio.Gettext("Ollama Cloud"))
+    const providers = AgentProviders()
+    var providerOptions = col.NewVec<sinty.AppSettingOption>()
+    var i i32 = 0
+    while i < providers.Len() {
+        providerOptions.Push(sinty.AppSettingOption {
+            Id = col.TextAt(providers, i)
+            Label = col.TextAt(providerNames, i) Subtitle = "" })
+        i = i + 1
+    }
+    var curProv = text.Copy(cfg.Provider)
+    if curProv == "" {
+        curProv = col.TextAt(providers, 0)
+    }
+    const providerRow = sinty.NewOptionsSelectionRow(gio.Gettext("Provider"), providerOptions, curProv)
+    modelGroup.AddRow(providerRow.AsWidget())
+
+    const modelRow = sinty.NewEntryRow(gio.Gettext("Model Name"), "")
+    modelRow.SetText(cfg.Model)
+    modelGroup.AddRow(modelRow.AsWidget())
+
+    const endpointRow = sinty.NewEntryRow(gio.Gettext("Server Address"), "")
+    endpointRow.SetText(cfg.Endpoint)
+    modelGroup.AddRow(endpointRow.AsWidget())
+
+    const keyRow = sinty.NewPasswordRow(gio.Gettext("API Key"), "")
+    modelGroup.AddRow(keyRow.AsWidget())
+    page.AddGroup(modelGroup.AsWidget())
+
+    const behaviourGroup = shellPreferencesGroup(
+        gio.Gettext("Behaviour"),
+        gio.Gettext("Plan only reads and suggests. Ask First asks before lasting changes. Automatic asks only before what cannot be undone.")
+    )
+    var modeNames = col.NewVec<String>()
+    modeNames.Push(gio.Gettext("Plan"))
+    modeNames.Push(gio.Gettext("Ask First"))
+    modeNames.Push(gio.Gettext("Automatic"))
+    const modes = AgentModes()
+    var modeIndex i32 = 1
+    const curMode = AgentConfigMode()
+    var mi i32 = 0
+    while mi < modes.Len() {
+        if col.TextAt(modes, mi) == curMode {
+            modeIndex = mi
+        }
+        mi = mi + 1
+    }
+    const modeRow = sinty.NewSelectionRow(gio.Gettext("Mode"), shellVecToList(modeNames), col.TextAt(modeNames, modeIndex))
+    behaviourGroup.AddRow(modeRow.AsWidget())
+
+    const voiceRow = sinty.NewSwitchRow(
+        gio.Gettext("Voice"),
+        gio.Gettext("Listen while Super+Shift+A is held"),
+        AgentConfigFlag("voice", true)
+    )
+    behaviourGroup.AddRow(voiceRow.AsWidget())
+
+    const backgroundRow = sinty.NewSwitchRow(
+        gio.Gettext("Work in the Background"),
+        gio.Gettext("Finish tasks while you use other apps. It still asks before anything that cannot be undone."),
+        AgentConfigFlag("background", false)
+    )
+    behaviourGroup.AddRow(backgroundRow.AsWidget())
+    page.AddGroup(behaviourGroup.AsWidget())
+
+    const tasksGroup = shellPreferencesGroup(
+        gio.Gettext("Background Tasks"),
+        gio.Gettext("Ask Sinty AI for one, such as: every morning at 8 sort my mail. They run only while Work in the Background is on.")
+    )
+    page.AddGroup(tasksGroup.AsWidget())
+
+    const changesGroup = shellPreferencesGroup(gio.Gettext("Recent Changes"), gio.Gettext("What Sinty AI changed on this computer, newest first."))
+    page.AddGroup(changesGroup.AsWidget())
+
+    const phones = shellPreferencesGroup(
+        gio.Gettext("Phones"),
+        gio.Gettext("Ask Sinty AI from a paired phone. It has the same powers as this panel and asks you the same questions.")
+    )
+    const phonesRow = shellActionRow(gio.Gettext("Paired Phones"), agentPhonesSummary(), "phone-symbolic")
+    phonesRow.Row.SetActivatable(true)
+    const arrow = sit.NewImageFromIconName("go-next-symbolic")
+    arrow.SetPixelSize(12)
+    arrow.AddCssClass("dim-label")
+    arrow.SetValign(sit.Align.Center)
+    phonesRow.AddSuffix(arrow.AsWidget())
+    phonesRow.OnActivated(fn() void capture(viewArg) {
+        viewArg.NavigateTo("connected-devices")
+    })
+    const nearby = services.NearbyClientDefault()
+    nearby.OnChanged(fn() void capture(phonesRow) {
+        phonesRow.SetSubtitle(agentPhonesSummary())
+    })
+    phones.AddRow(phonesRow.AsWidget())
+    page.AddGroup(phones.AsWidget())
+
+    const activeNow = enabledRow.GetActive()
+    modelGroup.SetSensitive(activeNow)
+    behaviourGroup.SetSensitive(activeNow)
+    tasksGroup.SetSensitive(activeNow)
+    if activeNow {
+        heroOrb.SetState(AgentOrbState.Idle)
+    } else {
+        heroOrb.SetState(AgentOrbState.Off)
+    }
+
+    const id = nextAgentPageId()
+    agentPageStates.Edit(fn(&table col.Map<AgentPageState>) void capture(id, page, providerRow, modelRow, endpointRow, keyRow, enabledRow, heroOrb, modeRow, voiceRow, backgroundRow, modelGroup, behaviourGroup, tasksGroup, changesGroup) {
+        table.Set(format.U64(id), AgentPageState {
+            Page = page
+            ProviderRow = providerRow
+            ModelRow = modelRow
+            EndpointRow = endpointRow
+            KeyRow = keyRow
+            EnabledRow = enabledRow
+            HeroOrb = heroOrb
+            ModeRow = modeRow
+            VoiceRow = voiceRow
+            BackgroundRow = backgroundRow
+            ModelGroup = modelGroup
+            BehaviourGroup = behaviourGroup
+            TasksGroup = tasksGroup
+            ChangesGroup = changesGroup
+            Loading = true
+            KeyTimeout = 0
+            StoredKey = ""
+        })
+    })
+
+    providerRow.OnSelected(fn(_k String) void capture(id) {
+        const p = AgentPage { id = id }
+        p.save()
+        p.refreshKeyState()
+    })
+    modelRow.OnChanged(fn() void capture(id) {
+        const p = AgentPage { id = id }
+        p.save()
+    })
+    endpointRow.OnChanged(fn() void capture(id) {
+        const p = AgentPage { id = id }
+        p.save()
+    })
+    keyRow.OnEntryActivated(fn() void capture(id) {
+        const p = AgentPage { id = id }
+        p.finishKey()
+    })
+    keyRow.OnChanged(fn() void capture(id) {
+        const st = agentPageStateOf(id) else { return }
+        if st.KeyTimeout != 0 {
+            sit.RemoveSource(st.KeyTimeout)
+        }
+        const tid = sit.AddTimeout(sit.PriorityDefault(), 800, fn() bool capture(id) {
+                agentPageChange(id, fn(&s AgentPageState) void {
+                        s.KeyTimeout = 0
+                    })
+                const p = AgentPage { id = id }
+                p.storeKey(fn(ok bool) void {})
+                return false
+            })
+        agentPageChange(id, fn(&s AgentPageState) void capture(tid) {
+                s.KeyTimeout = tid
+            })
+    })
+    const keyFocus = sit.NewEventControllerFocus()
+    keyFocus.OnLeave(fn() void capture(id) {
+        const p = AgentPage { id = id }
+        p.finishKey()
+    })
+    keyRow.AsWidget().AddController(keyFocus)
+
+    modeRow.OnSelected(fn(_k String) void capture(id) {
+        const st = agentPageStateOf(id) else { return }
+        const idx = st.ModeRow.SelectedIndex()
+        const ms = AgentModes()
+        if idx < 0 || idx >= ms.Len() {
+            return
+        }
+        discard AgentConfigSetMode(col.TextAt(ms, idx))
+    })
+    voiceRow.OnActiveChanged(fn() void capture(id) {
+        const st = agentPageStateOf(id) else { return }
+        const p = AgentPage { id = id }
+        p.saveFlag("voice", st.VoiceRow.GetActive())
+    })
+    backgroundRow.OnActiveChanged(fn() void capture(id) {
+        const st = agentPageStateOf(id) else { return }
+        const p = AgentPage { id = id }
+        p.saveFlag("background", st.BackgroundRow.GetActive())
+    })
+
+    enabledRow.OnActiveChanged(fn() void capture(id) {
+        const st = agentPageStateOf(id) else { return }
+        const on = st.EnabledRow.GetActive()
+        st.ModelGroup.SetSensitive(on)
+        st.BehaviourGroup.SetSensitive(on)
+        st.TasksGroup.SetSensitive(on)
+        if on {
+            st.HeroOrb.SetState(AgentOrbState.Idle)
+        } else {
+            st.HeroOrb.SetState(AgentOrbState.Off)
+        }
+        if on && !st.Loading {
+            st.HeroOrb.Kick(1)
+        }
+        if on {
+            const p = AgentPage { id = id }
+            p.save()
+        } else {
+            if !st.Loading {
+                AgentConfigRemove()
+            }
+        }
+    })
+
+    const ap = AgentPage { id = id }
+    ap.refreshKeyState()
+    ap.fillTasks()
+    ap.fillChanges()
+    agentPageChange(id, fn(&s AgentPageState) void {
+        s.Loading = false
+    })
+    page.AsWidget().OnMap(fn() void capture(id) {
+        const p = AgentPage { id = id }
+        p.reload()
+    })
+    return ap
+}

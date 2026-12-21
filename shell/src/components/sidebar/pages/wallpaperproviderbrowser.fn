@@ -1,0 +1,1867 @@
+package shell
+
+import std.text as text
+import std.bytes as bytes
+
+import sit
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import std.concurrent
+import texts
+import std.format as format
+
+fn CrawlWorkers() i32 { 4 }
+fn CrawlItemCap() i32 { 4000 }
+fn ThumbnailFetchLanes() i32 { 8 }
+fn CardBuildBatchSize() i32 { 150 }
+fn ViewportPrefetchMarginPx() i32 { 400 }
+fn ViewportEvictMarginPx() i32 { 1600 }
+fn CrawlCategoryTimeout() i32 { 60 }
+
+enum CacheLoadResult {
+    None
+    Fresh
+    Stale
+}
+
+struct ProviderCard implements col.Cloner<ProviderCard> {
+    Item sinty.WallpaperItem
+    Card WallpaperCard
+    Button sit.Button
+    Matches bool
+
+    fn Clone(self) ProviderCard {
+        ProviderCard { Item = self.Item.Clone() Card = self.Card Button = self.Button Matches = self.Matches }
+    }
+}
+
+struct CrawlState {
+    Errors col.Vec<String>
+    Results col.Vec<WallpaperBrowseCacheEntry>
+    SeenKeys col.Map<bool>
+    Background bool
+    Generation i32
+    Provider String
+    Backend sinty.WallpaperProvider
+    Todo col.Vec<String>
+    NextIndex i32
+    DoneCount i32
+    ItemCount i32
+    Total i32
+    Cancel ShellCancellable
+    TodoLock ShellMutex
+    CountLock ShellMutex
+}
+
+fn wpBrowserSelectionItems(options col.Vec<sinty.AppSettingOption>) col.Vec<sinty.SelectionItem> {
+    var items = col.NewVec<sinty.SelectionItem>()
+    options.Each(fn(index i32, option sinty.AppSettingOption) void capture(&items) {
+        discard index
+        items.Push(sinty.SelectionItem {
+            Id = text.Copy(option.Id)
+            Label = text.Copy(option.Label)
+            Subtitle = text.Copy(option.Subtitle)
+            Icon = .None
+        })
+    })
+    items
+}
+
+fn wpBrowserSetChoices(row sinty.SelectionRow, options col.Vec<sinty.AppSettingOption>, current String) void {
+    row.SetDetailedItems(wpBrowserSelectionItems(options))
+    row.SetCurrentValue(current)
+}
+
+fn wpBrowserJoinErrors(errors col.Vec<String>) String {
+    var list = texts.NewList()
+    errors.Each(fn(index i32, err String) void capture(&list) {
+        discard index
+        list.Append(text.Copy(err))
+    })
+    texts.Join(list, " · ")
+}
+
+fn wpBrowserSessionCopy(source ShellSoupSession) ShellSoupSession {
+    ShellSoupSession { TimeoutSec = source.TimeoutSec UserAgent = text.Copy(source.UserAgent) }
+}
+
+fn wpBrowserCancelCopy(source ShellCancellable) ShellCancellable {
+    ShellCancellable { Cancelled = source.Cancelled }
+}
+
+fn wpBrowserResultCopy(source sinty.WallpaperProviderResult) sinty.WallpaperProviderResult {
+    sinty.WallpaperProviderResult {
+        Items = col.CloneVec(source.Items)
+        PageCount = source.PageCount
+        Stale = source.Stale
+        Warning = text.Copy(source.Warning)
+    }
+}
+
+struct wpBrowserBatchState {
+    Me u64
+    Gen i32
+    Cancel ShellCancellable
+    Entries col.Vec<WallpaperBrowseCacheEntry>
+    Index i32
+}
+
+@threadlocal
+var wpBrowserBatches col.Map<wpBrowserBatchState> = col.NewMap<wpBrowserBatchState>()
+
+@threadlocal
+var wpBrowserBatchDones col.Map<fn() void> = col.NewMap<fn() void>()
+
+fn wpBrowserBatchDone(key String) void {
+    var found Option<fn() void> = .None
+    wpBrowserBatchDones.Edit(fn(&table col.Map<fn() void>) void capture(key, &found) {
+        const removed = table.Remove(key)
+        match removed {
+            Some(done): { found = .Some(done) }
+            None: {}
+        }
+    })
+    wpBrowserBatches.Edit(fn(&table col.Map<wpBrowserBatchState>) void capture(key) {
+        const removed = table.Remove(key)
+        match removed {
+            Some(batch): { discard batch }
+            None: {}
+        }
+    })
+    match found {
+        Some(done): { done() }
+        None: {}
+    }
+}
+
+fn providerCardCopy(card ProviderCard) ProviderCard {
+    card.Clone()
+}
+
+fn wpCardAppend(card WallpaperCard, child sit.Widget) void {
+    match card.AsWidget().AsBox() {
+        Some(box): { box.Append(child) }
+        None: {}
+    }
+}
+
+fn wpBrowserCacheAge(seconds i64) String {
+    if seconds < 120 {
+        return gio.Gettext("loaded just now")
+    }
+    if seconds < 7200 {
+        return shellFormatI64(gio.Gettext("loaded %d minutes ago"), seconds / 60)
+    }
+    return shellFormatI64(gio.Gettext("loaded %d hours ago"), seconds / 3600)
+}
+
+@threadlocal
+var wpBrowserSeq u64 = 0
+
+@threadlocal
+var wpBrowserStates col.Map<WallpaperProviderBrowserState> = col.NewMap<WallpaperProviderBrowserState>()
+
+@threadlocal
+var wpBrowserImportedHandlers col.Map<col.Vec<fn() void>> = col.NewMap<col.Vec<fn() void>>()
+
+fn wpBrowserStatesEdit(id u64, apply fn(&WallpaperProviderBrowserState) void) void {
+    wpBrowserStates.Edit(fn(&table col.Map<WallpaperProviderBrowserState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn wpBrowserStateCopy(st WallpaperProviderBrowserState) WallpaperProviderBrowserState {
+    var cards = col.NewVec<ProviderCard>()
+    st.Cards.Each(fn(idx i32, c ProviderCard) void capture(&cards) {
+        discard idx
+        cards.Push(c.Clone())
+    })
+    var importedKeys = col.NewMap<bool>()
+    st.ImportedKeys.Each(fn(k String, v bool) void capture(&importedKeys) { importedKeys.Set(text.Copy(k), v) })
+    var requested = col.NewMap<bool>()
+    st.ThumbnailRequested.Each(fn(k String, v bool) void capture(&requested) { requested.Set(text.Copy(k), v) })
+    var pending = col.NewMap<bool>()
+    st.ThumbnailPending.Each(fn(k String, v bool) void capture(&pending) { pending.Set(text.Copy(k), v) })
+    WallpaperProviderBrowserState {
+        Page = st.Page
+        ViewArg = st.ViewArg
+        ProviderRegistry = st.ProviderRegistry
+        OnlineSearchGroup = st.OnlineSearchGroup
+        OnlineSearch = st.OnlineSearch
+        PreviousPage = st.PreviousPage
+        NextPage = st.NextPage
+        PhotoPage = st.PhotoPage
+        PhotoPageCount = st.PhotoPageCount
+        ForceRefresh = st.ForceRefresh
+        ImportedKeys = importedKeys
+        ActiveImportKey = text.Copy(st.ActiveImportKey)
+        Providers = col.CloneVec(st.Providers)
+        Categories = col.CloneVec(st.Categories)
+        Cards = cards
+        ThumbnailRequested = requested
+        ThumbnailPending = pending
+        ActiveCategoryId = text.Copy(st.ActiveCategoryId)
+        ProviderGroup = st.ProviderGroup
+        ProviderRow = st.ProviderRow
+        CategoryRow = st.CategoryRow
+        SearchRow = st.SearchRow
+        RefreshBtn = st.RefreshBtn
+        Spinner = st.Spinner
+        StatusLabel = st.StatusLabel
+        Grid = st.Grid
+        Session = wpBrowserSessionCopy(st.Session)
+        ThumbnailCache = st.ThumbnailCache
+        ReqCancel = wpBrowserCancelCopy(st.ReqCancel)
+        Generation = st.Generation
+        Loading = st.Loading
+        Updating = st.Updating
+        MappedOnce = st.MappedOnce
+    }
+}
+
+fn wpBrowserStateGet(id u64) WallpaperProviderBrowserState {
+    var found Option<WallpaperProviderBrowserState> = .None
+    wpBrowserStates.Edit(fn(&table col.Map<WallpaperProviderBrowserState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st WallpaperProviderBrowserState) void capture(&found) {
+                found = .Some(wpBrowserStateCopy(st))
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing state")
+    }
+}
+
+fn wpBrowserStateSet(id u64, st WallpaperProviderBrowserState) void {
+    const key = format.U64(id)
+    wpBrowserStates.Edit(fn(&table col.Map<WallpaperProviderBrowserState>) void capture(key, st) {
+        table.Set(text.Copy(key), wpBrowserStateCopy(st))
+    })
+}
+
+struct WallpaperProviderBrowserState {
+    Page SettingsPage
+    ViewArg SettingsView
+    ProviderRegistry sinty.WallpaperProviderRegistry
+    OnlineSearchGroup sinty.PreferencesGroup
+    OnlineSearch sinty.EntryRow
+    PreviousPage sit.Button
+    NextPage sit.Button
+    PhotoPage i32
+    PhotoPageCount i32
+    ForceRefresh bool
+    ImportedKeys col.Map<bool>
+    ActiveImportKey String
+    Providers col.Vec<sinty.WallpaperProviderChoice>
+    Categories col.Vec<sinty.WallpaperProviderChoice>
+    Cards col.Vec<ProviderCard>
+    ThumbnailRequested col.Map<bool>
+    ThumbnailPending col.Map<bool>
+    ActiveCategoryId String
+    ProviderGroup sinty.PreferencesGroup
+    ProviderRow sinty.SelectionRow
+    CategoryRow sinty.SelectionRow
+    SearchRow sinty.EntryRow
+    RefreshBtn sit.Button
+    Spinner sit.Spinner
+    StatusLabel sit.Label
+    Grid sit.FlowBox
+    Session ShellSoupSession
+    ThumbnailCache WallpaperThumbnailCache
+    ReqCancel ShellCancellable
+    Generation i32
+    Loading bool
+    Updating bool
+    MappedOnce bool
+}
+
+@threadlocal
+var wpBrowserCrawls col.Map<CrawlState> = col.NewMap<CrawlState>()
+
+@threadlocal
+var wpBrowserCrawlSeq i64 = 0
+
+fn wpBrowserCrawlCopy(source CrawlState) CrawlState {
+    var errors = col.NewVec<String>()
+    source.Errors.Each(fn(index i32, err String) void capture(&errors) {
+        discard index
+        errors.Push(text.Copy(err))
+    })
+    var seen = col.NewMap<bool>()
+    source.SeenKeys.Each(fn(key String, value bool) void capture(&seen) {
+        seen.Set(text.Copy(key), value)
+    })
+    CrawlState {
+        Errors = errors
+        Results = col.CloneVec(source.Results)
+        SeenKeys = seen
+        Background = source.Background
+        Generation = source.Generation
+        Provider = text.Copy(source.Provider)
+        Backend = source.Backend.Clone()
+        Todo = col.CloneTexts(source.Todo)
+        NextIndex = source.NextIndex
+        DoneCount = source.DoneCount
+        ItemCount = source.ItemCount
+        Total = source.Total
+        Cancel = wpBrowserCancelCopy(source.Cancel)
+        TodoLock = NewShellMutex()
+        CountLock = NewShellMutex()
+    }
+}
+
+fn wpBrowserCrawlKey() String {
+    const seq = wpBrowserCrawlSeq.Edit(fn(&v i64) i64 {
+        v = v + 1
+        v + 0
+    })
+    "crawl-" + format.I64(seq)
+}
+
+fn wpBrowserCrawlCreate(backend sinty.WallpaperProvider, provider String, todo col.Vec<String>, total i32, gen i32, background bool, cancel ShellCancellable) String {
+    const key = wpBrowserCrawlKey()
+    var pending Option<CrawlState> = .Some(CrawlState {
+        Errors = col.NewVec<String>()
+        Results = col.NewVec<WallpaperBrowseCacheEntry>()
+        SeenKeys = col.NewMap<bool>()
+        Background = background
+        Generation = gen
+        Provider = text.Copy(provider)
+        Backend = backend.Clone()
+        Todo = col.CloneTexts(todo)
+        NextIndex = 0
+        DoneCount = 0
+        ItemCount = 0
+        Total = total
+        Cancel = wpBrowserCancelCopy(cancel)
+        TodoLock = NewShellMutex()
+        CountLock = NewShellMutex()
+    })
+    const keyStore = text.Copy(key)
+    wpBrowserCrawls.Edit(fn(&table col.Map<CrawlState>) void capture(keyStore, &pending) {
+        const moved = replace pending with .None
+        const state = moved else { return }
+        table.Set(text.Copy(keyStore), $state)
+    })
+    key
+}
+
+fn wpBrowserCrawlGet(key String) CrawlState {
+    var found Option<CrawlState> = .None
+    wpBrowserCrawls.Edit(fn(&table col.Map<CrawlState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state CrawlState) void capture(&found) {
+                found = .Some(wpBrowserCrawlCopy(state))
+            })
+    })
+    match found {
+        Some(state): state
+        None: panic("missing crawl state")
+    }
+}
+
+fn wpBrowserCrawlEdit(key String, apply fn(&CrawlState) void) void {
+    wpBrowserCrawls.Edit(fn(&table col.Map<CrawlState>) void capture(key, apply) {
+        discard table.Edit(key, apply)
+    })
+}
+
+fn wpBrowserCrawlRemove(key String) void {
+    wpBrowserCrawls.Edit(fn(&table col.Map<CrawlState>) void capture(key) {
+        const removed = table.Remove(key)
+        match removed {
+            Some(state): { discard state }
+            None: {}
+        }
+    })
+}
+
+fn wpBrowserApplyThumbnail(me u64, gen i32, idx i32, pb ShellPixbuf) void {
+    if !pb.Valid {
+        return
+    }
+    const paintable = WallpaperTextureFromPixbuf(pb)
+    sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, gen, idx, paintable) {
+        const cur = wpBrowserStateGet(me)
+        if gen == cur.Generation && cur.ThumbnailRequested.Has(format.I32(idx)) && idx >= 0 && idx < cur.Cards.Len() {
+            const card = col.At(cur.Cards, idx)
+            card.Card.SetPaintable(paintable)
+        }
+        return false
+    })
+}
+
+struct WallpaperProviderBrowserPage {
+    id u64
+
+    fn Widget(self) sit.WidgetRef {
+        return wpBrowserStateGet(self.id).Page.AsWidget()
+    }
+
+    fn OnImported(self, $handler fn() void) void {
+        const key = format.U64(self.id)
+        var pending Option<fn() void> = .Some($handler)
+        wpBrowserImportedHandlers.Edit(fn(&table col.Map<col.Vec<fn() void>>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&list col.Vec<fn() void>) void capture(&pending) {
+                    const moved = replace pending with .None
+                    const handler = moved else { return }
+                    list.Push($handler)
+                })
+        })
+    }
+
+    fn emitImported(self) void {
+        const key = format.U64(self.id)
+        var handlers = col.NewVec<fn() void>()
+        wpBrowserImportedHandlers.Edit(fn(&table col.Map<col.Vec<fn() void>>) void capture(key, &handlers) {
+            discard table.Edit(key, fn(&list col.Vec<fn() void>) void capture(&handlers) {
+                    while list.Len() > 0 {
+                        const h = list.Take(0)
+                        handlers.Push($h)
+                    }
+                })
+        })
+        handlers.Each(fn(idx i32, h fn() void) void {
+            discard idx
+            h()
+        })
+        wpBrowserImportedHandlers.Edit(fn(&table col.Map<col.Vec<fn() void>>) void capture(key, &handlers) {
+            discard table.Edit(key, fn(&list col.Vec<fn() void>) void capture(&handlers) {
+                    while handlers.Len() > 0 {
+                        const h = handlers.Take(0)
+                        list.Push($h)
+                    }
+                })
+        })
+    }
+
+    fn updateControls(self) void {
+        const st = wpBrowserStateGet(self.id)
+        const idleImport = st.ActiveImportKey == ""
+        st.SearchRow.AsWidget().SetSensitive(idleImport)
+        st.RefreshBtn.SetSensitive(idleImport && !st.Loading)
+        st.Cards.Each(fn(idx i32, card ProviderCard) void capture(idleImport, st) {
+            discard idx
+            card.Button.SetSensitive(idleImport && !st.ImportedKeys.Has(card.Item.Key()))
+        })
+        st.CategoryRow.AsWidget().SetSensitive(!st.Loading)
+        st.PreviousPage.SetSensitive(!st.Loading && idleImport && st.PhotoPage > 1)
+        st.NextPage.SetSensitive(!st.Loading && idleImport && st.PhotoPage < st.PhotoPageCount)
+        st.OnlineSearch.AsWidget().SetSensitive(idleImport && !st.Loading)
+        if st.Loading || st.ActiveImportKey != "" {
+            st.Spinner.Start()
+        } else {
+            st.Spinner.Stop()
+        }
+    }
+
+    fn initialize(self) void {
+        const st = wpBrowserStateGet(self.id)
+        var firstProvider = ""
+        const provList = st.ProviderRegistry.List()
+        var pi i32 = 0
+        while pi < provList.Len() {
+            discard provList.Visit(pi, fn(provider sinty.WallpaperProvider) void capture(&firstProvider) {
+                if provider.Id() != "singularity" {
+                    firstProvider = text.Copy(provider.Id())
+                }
+            })
+            if firstProvider != "" { break }
+            pi = pi + 1
+        }
+        self.rebuildProviderRow(firstProvider)
+        if firstProvider != "" {
+            self.selectProvider(firstProvider)
+        } else {
+            st.StatusLabel.SetLabel(gio.Gettext("Enable a wallpaper source plugin to browse additional wallpapers."))
+        }
+    }
+
+    fn rebuildProviderRow(self, current String) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Providers.Clear()
+        })
+        var options = col.NewVec<sinty.AppSettingOption>()
+        const provs = st.ProviderRegistry.List()
+        var pvi i32 = 0
+        while pvi < provs.Len() {
+            discard provs.Visit(pvi, fn(provider sinty.WallpaperProvider) void capture(me, &options) {
+                if provider.Id() != "singularity" {
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(provider) {
+                            s.Providers.Push(sinty.WallpaperProviderChoice {
+                                Id = text.Copy(provider.Id())
+                                Name = gio.Gettext(provider.DisplayName())
+                            })
+                        })
+                    options.Push(sinty.AppSettingOption {
+                        Id = text.Copy(provider.Id())
+                        Label = gio.Gettext(provider.DisplayName()) Subtitle = "" })
+                }
+            })
+            pvi = pvi + 1
+        }
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Updating = true
+        })
+        wpBrowserSetChoices(st.ProviderRow, options, current)
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Updating = false
+        })
+    }
+
+    fn resetThumbnailLoading(self) void {
+        wpBrowserStatesEdit(self.id, fn(&s WallpaperProviderBrowserState) void {
+            s.ThumbnailRequested.Clear()
+            s.ThumbnailPending.Clear()
+        })
+    }
+
+    fn hasCard(self, item sinty.WallpaperItem) bool {
+        const st = wpBrowserStateGet(self.id)
+        var ci i32 = 0
+        while ci < st.Cards.Len() {
+            var hit = false
+            discard st.Cards.Visit(ci, fn(existing ProviderCard) void capture(item, &hit) {
+                if existing.Item.Key() == item.Key() || (existing.Item.ProviderId == item.ProviderId && existing.Item.Id == item.Id) {
+                    hit = true
+                }
+            })
+            if hit { return true }
+            ci = ci + 1
+        }
+        return false
+    }
+
+    fn addCard(self, rawItem sinty.WallpaperItem) void {
+        const me = self.id
+        if self.hasCard(rawItem) {
+            return
+        }
+        var item = rawItem.Clone()
+        if item.ProviderId != "openverse" && item.ProviderId != "unsplash" {
+            item.Name = WallpaperSidecarPlainText(item.Name)
+            item.Author = WallpaperSidecarPlainText(item.Author)
+            item.License = WallpaperSidecarPlainText(item.License)
+        }
+        const st = wpBrowserStateGet(me)
+        var cardTitle = text.Copy(item.Name)
+        if cardTitle == "" {
+            cardTitle = gio.Gettext("Wallpaper")
+        }
+        const wcard = NewWallpaperCardPlaceholderOnly(item.Key(), cardTitle)
+        var authorText = text.Copy(item.Author)
+        if authorText == "" {
+            authorText = gio.Gettext("Unknown author")
+        }
+        var licenseText = text.Copy(item.License)
+        if licenseText == "" {
+            licenseText = gio.Gettext("No license stated")
+        }
+        wcard.SetBadge(gio.StrdupPrintf("%s · %s  ·  %s", [gio.PrintfS(authorText), gio.PrintfS(item.ProviderId), gio.PrintfS(licenseText)]))
+        if item.Attribution != "" || item.PageUrl != "" || item.LicenseUrl != "" {
+            var attrAuthor = text.Copy(item.Attribution)
+            if attrAuthor == "" {
+                attrAuthor = text.Copy(item.Author)
+            }
+            const metadata = WallpaperAttribution {
+                Title = ""
+                Author = attrAuthor
+                Source = gio.StrdupPrintf("%s · %s", [gio.PrintfS(item.ProviderId), gio.PrintfS(item.License)])
+                PageUrl = text.Copy(item.PageUrl)
+                LicenseUrl = text.Copy(item.LicenseUrl)
+                Valid = true
+            }
+            const credit = sit.NewLabel(WallpaperSidecarDisplayText(metadata))
+            credit.SetUseMarkup(false)
+            credit.SetWrap(true)
+            credit.SetSelectable(true)
+            credit.SetMaxWidthChars(28)
+            wpCardAppend(wcard, credit.AsWidget())
+            if shellStrStartsWith(item.CreatorUrl, "https://") || shellStrStartsWith(item.CreatorUrl, "http://") {
+                wpCardAppend(wcard, sit.NewLinkButtonWithLabel(text.Copy(item.CreatorUrl), .Some(gio.Gettext("Creator page"))).AsWidget())
+            }
+            if shellStrStartsWith(item.PageUrl, "https://") || shellStrStartsWith(item.PageUrl, "http://") {
+                wpCardAppend(wcard, sit.NewLinkButtonWithLabel(text.Copy(item.PageUrl), .Some(gio.Gettext("Original image / attribution"))).AsWidget())
+            }
+            if shellStrStartsWith(item.LicenseUrl, "https://") || shellStrStartsWith(item.LicenseUrl, "http://") {
+                wpCardAppend(wcard, sit.NewLinkButtonWithLabel(text.Copy(item.LicenseUrl), .Some(text.Copy(item.License))).AsWidget())
+            }
+        }
+        var btn = sit.NewButtonWithLabel(gio.Gettext("Import"))
+        if item.LocalPath != "" {
+            btn = sit.NewButtonWithLabel(gio.Gettext("Set as Wallpaper"))
+            const localPath = text.Copy(item.LocalPath)
+            btn.OnClicked(fn() void capture(me, $localPath) {
+                const cur = wpBrowserStateGet(me)
+                if sinty.LocalWallpaperApply(localPath) {
+                    cur.StatusLabel.SetLabel(gio.Gettext("Wallpaper changed."))
+                } else {
+                    cur.StatusLabel.SetLabel(gio.Gettext("This image is no longer available."))
+                }
+            })
+        } else {
+            var btnLabel = gio.Gettext("Import")
+            if st.ImportedKeys.Has(item.Key()) {
+                btnLabel = gio.Gettext("Added")
+            }
+            btn = sit.NewButtonWithLabel(btnLabel)
+            btn.SetSensitive(!st.ImportedKeys.Has(item.Key()))
+        }
+        const pcard = ProviderCard {
+            Item = item
+            Card = wcard
+            Button = btn
+            Matches = true
+        }
+        if pcard.Item.LocalPath == "" {
+            const pcardForClick = providerCardCopy(pcard)
+            btn.OnClicked(fn() void capture(me, $pcardForClick) {
+                const p = WallpaperProviderBrowserPage { id = me }
+                p.importCard(pcardForClick)
+            })
+        }
+        wcard.AppendActionButton(btn.AsWidget())
+        st.Grid.Append(wcard.AsWidget())
+        var pendingCard Option<ProviderCard> = .Some(pcard)
+        const key = format.U64(me)
+        wpBrowserStates.Edit(fn(&table col.Map<WallpaperProviderBrowserState>) void capture(key, &pendingCard) {
+            discard table.Edit(key, fn(&s WallpaperProviderBrowserState) void capture(&pendingCard) {
+                    const moved = replace pendingCard with .None
+                    const card = moved else { return }
+                    s.Cards.Push($card)
+                })
+        })
+    }
+
+    fn cardMatches(self, item sinty.WallpaperItem, query String) bool {
+        if query != "" {
+            return shellStrContains(shellStrLower(gio.StrdupPrintf("%s %s", [gio.PrintfS(item.Name), gio.PrintfS(item.Author)])), query)
+        }
+        return true
+    }
+
+    fn filterCards(self) void {
+        const me = self.id
+        const st = wpBrowserStateGet(self.id)
+        var rawQuery = ""
+        rawQuery = st.SearchRow.Text()
+        const query = shellStrLower(shellStrTrim(rawQuery))
+        var count i32 = 0
+        var i i32 = 0
+        const n = st.Cards.Len()
+        while i < n {
+            const c = col.At(st.Cards, i)
+            const matched = self.cardMatches(c.Item, query)
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(i, matched) {
+                    s.Cards.Edit(i, fn(&slot ProviderCard) void capture(matched) { slot.Matches = matched })
+                })
+            if matched {
+                count = count + 1
+            }
+            i = i + 1
+        }
+        st.Grid.InvalidateFilter()
+        self.queueViewportThumbnails()
+        if !st.Loading && st.ActiveImportKey == "" {
+            if st.Cards.Len() == 0 {
+                st.StatusLabel.SetLabel(gio.Gettext("No importable wallpapers for this category."))
+            } else {
+                if count == 0 {
+                    st.StatusLabel.SetLabel(gio.Gettext("No matches among loaded wallpapers. Clear the filter or refresh."))
+                } else {
+                    st.StatusLabel.SetLabel(shellFormatInt2(gio.Gettext("%d wallpapers shown · %d loaded"), count, st.Cards.Len()))
+                }
+            }
+        }
+    }
+
+    fn filterGridChild(self, child sit.FlowBoxChild) bool {
+        const st = wpBrowserStateGet(self.id)
+        const index = child.GetIndex()
+        if index < 0 || index >= st.Cards.Len() {
+            return false
+        }
+        const inner = child.GetChild() else { return false }
+        const card = col.At(st.Cards, index)
+        return sinty.WidgetKey(card.Card.AsWidget()) == sinty.WidgetKey(inner) && card.Matches
+    }
+
+    fn showThumbUnavailable(self, card ProviderCard) void {
+        const me = self.id
+        const cardCopy = providerCardCopy(card)
+        sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, $cardCopy) {
+            const st = wpBrowserStateGet(me)
+            if st.Generation >= 0 {
+                cardCopy.Card.AsWidget().SetTooltipText(gio.Gettext("Preview unavailable"))
+            }
+            return false
+        })
+    }
+
+    fn queueViewportThumbnails(self) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        const gen = st.Generation
+        sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, gen) {
+            const cur = wpBrowserStateGet(me)
+            if gen != cur.Generation || cur.ReqCancel.IsCancelled() {
+                return false
+            }
+            const top = cur.Page.Scroller.GetVadjustment().GetValue()
+            const bottom = top + cur.Page.Scroller.GetVadjustment().GetPageSize()
+            const prefetchMargin = f64.From(ViewportPrefetchMarginPx())
+            const evictMargin = f64.From(ViewportEvictMarginPx())
+            var queued = false
+            var i i32 = 0
+            const n = cur.Cards.Len()
+            while i < n {
+                const childOpt = cur.Grid.GetChildAtIndex(i)
+                if childOpt.IsNone() {
+                    i = i + 1
+                    continue
+                }
+                const child = childOpt else {
+                    i = i + 1
+                    continue
+                }
+                const card = col.At(cur.Cards, i)
+                if !card.Matches {
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(i) {
+                            s.ThumbnailRequested.Remove(format.I32(i))
+                            s.ThumbnailPending.Remove(format.I32(i))
+                        })
+                    card.Card.SetPaintable(WallpaperTextureFromPixbuf(ShellPixbuf { Tex = .None Valid = false }))
+                    i = i + 1
+                    continue
+                }
+                const boundsOpt = child.ComputeBounds(cur.Page.ContentBox)
+                if boundsOpt.IsNone() {
+                    i = i + 1
+                    continue
+                }
+                const bounds = boundsOpt else {
+                    i = i + 1
+                    continue
+                }
+                const childTop = bounds.Y
+                const childBottom = childTop + bounds.Height
+                const near = childBottom >= top - prefetchMargin && childTop <= bottom + prefetchMargin
+                const far = childBottom < top - evictMargin || childTop > bottom + evictMargin
+                if near && !cur.ThumbnailRequested.Has(format.I32(i)) {
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(i) {
+                            s.ThumbnailRequested.Set(format.I32(i), true)
+                            s.ThumbnailPending.Set(format.I32(i), true)
+                        })
+                    queued = true
+                } else {
+                    if far && cur.ThumbnailRequested.Has(format.I32(i)) {
+                        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(i) {
+                                s.ThumbnailRequested.Remove(format.I32(i))
+                                s.ThumbnailPending.Remove(format.I32(i))
+                            })
+                        card.Card.SetPaintable(WallpaperTextureFromPixbuf(ShellPixbuf { Tex = .None Valid = false }))
+                    }
+                }
+                i = i + 1
+            }
+            if queued {
+                const p = WallpaperProviderBrowserPage { id = me }
+                var lane i32 = 0
+                while lane < ThumbnailFetchLanes() {
+                    p.runThumbnailsLane(lane, gen, cur.ReqCancel)
+                    lane = lane + 1
+                }
+            }
+            return false
+        })
+    }
+
+    fn runThumbnailsLane(self, idx i32, gen i32, cancel ShellCancellable) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        if idx >= st.Cards.Len() || gen != st.Generation || cancel.IsCancelled() {
+            return
+        }
+        if !st.ThumbnailPending.Has(format.I32(idx)) {
+            self.runThumbnailsLane(idx + ThumbnailFetchLanes(), gen, cancel)
+            return
+        }
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(idx) {
+            s.ThumbnailPending.Remove(format.I32(idx))
+        })
+        const card = providerCardCopy(col.At(st.Cards, idx))
+        const nextIdx = idx + ThumbnailFetchLanes()
+        if card.Item.ThumbnailPath != "" {
+            const cardForCb = providerCardCopy(card)
+            const cancelCall = wpBrowserCancelCopy(cancel)
+            const cancelCb = wpBrowserCancelCopy(cancel)
+            ShellLoadScaledPixbufFromPathAsync(text.Copy(card.Item.ThumbnailPath), 344, 208, 4194304, cancelCall, fn(pb ShellPixbuf, errMsg String) void capture(me, $cardForCb, idx, nextIdx, gen, cancelCb) {
+                const p = WallpaperProviderBrowserPage { id = me }
+                if !pb.Valid {
+                    if errMsg != "" && !cancelCb.IsCancelled() {
+                        p.showThumbUnavailable(cardForCb)
+                    }
+                    p.runThumbnailsLane(nextIdx, gen, cancelCb)
+                    return
+                }
+                if gen == wpBrowserStateGet(me).Generation && !cancelCb.IsCancelled() {
+                    wpBrowserApplyThumbnail(me, gen, idx, pb)
+                }
+                p.runThumbnailsLane(nextIdx, gen, cancelCb)
+            })
+            return
+        }
+        const url = text.Copy(card.Item.Preview)
+        if !shellStrStartsWith(url, "https://") && !text.StartsWith(url, "http://") {
+            self.runThumbnailsLane(nextIdx, gen, cancel)
+            return
+        }
+        match st.ThumbnailCache.Get(url) {
+            Some(cached): {
+                const cardForCb = providerCardCopy(card)
+                const cancelCall = wpBrowserCancelCopy(cancel)
+                const cancelCb = wpBrowserCancelCopy(cancel)
+                ShellLoadScaledPixbufFromBytesAsync(cached, 344, 208, cancelCall, fn(pb ShellPixbuf, errMsg String) void capture(me, $cardForCb, idx, nextIdx, gen, cancelCb) {
+                    const p = WallpaperProviderBrowserPage { id = me }
+                    if !pb.Valid {
+                        if errMsg != "" && !cancelCb.IsCancelled() {
+                            p.showThumbUnavailable(cardForCb)
+                        }
+                        p.runThumbnailsLane(nextIdx, gen, cancelCb)
+                        return
+                    }
+                    if gen == wpBrowserStateGet(me).Generation && !cancelCb.IsCancelled() {
+                        wpBrowserApplyThumbnail(me, gen, idx, pb)
+                    }
+                    p.runThumbnailsLane(nextIdx, gen, cancelCb)
+                })
+                return
+            }
+            None: {}
+        }
+        const cardForFetch = providerCardCopy(card)
+        const cancelFetch = wpBrowserCancelCopy(cancel)
+        const cancelFetchCb = wpBrowserCancelCopy(cancel)
+        const urlFetch = text.Copy(url)
+        st.Session.FetchBytesAsync(urlFetch, 4194304, cancelFetch, fn(fetched bytes.Bytes, errMsg String) void capture(me, $cardForFetch, idx, nextIdx, gen, cancelFetchCb) {
+            discard errMsg
+            const p = WallpaperProviderBrowserPage { id = me }
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture($cardForFetch, fetched) {
+                    s.ThumbnailCache.Put(cardForFetch.Item.Preview, fetched)
+                })
+            const cancelNext = wpBrowserCancelCopy(cancelFetchCb)
+            const pbCancel = wpBrowserCancelCopy(cancelFetchCb)
+            ShellLoadScaledPixbufFromBytesAsync(fetched, 344, 208, cancelNext, fn(pb ShellPixbuf, pbErr String) void capture(me, pbCancel, idx, nextIdx, gen) {
+                    const pageObj = WallpaperProviderBrowserPage { id = me }
+                    if pb.Valid && gen == wpBrowserStateGet(me).Generation && !pbCancel.IsCancelled() {
+                        wpBrowserApplyThumbnail(me, gen, idx, pb)
+                    }
+                    pageObj.runThumbnailsLane(nextIdx, gen, pbCancel)
+                })
+        })
+    }
+
+    fn populateCardsBatched(self, entries col.Vec<WallpaperBrowseCacheEntry>, offset i32, gen i32, cancel ShellCancellable, $done fn() void) void {
+        const me = self.id
+        const key = "batch-" + format.U64(me) + "-" + format.I32(gen)
+        const keyDone = text.Copy(key)
+        var pendingDone Option<fn() void> = .Some($done)
+        wpBrowserBatchDones.Edit(fn(&table col.Map<fn() void>) void capture(keyDone, &pendingDone) {
+            const moved = replace pendingDone with .None
+            const callback = moved else { return }
+            table.Set(text.Copy(keyDone), $callback)
+        })
+        const keyBatch = text.Copy(key)
+        var pending Option<wpBrowserBatchState> = .Some(wpBrowserBatchState {
+            Me = me
+            Gen = gen
+            Cancel = wpBrowserCancelCopy(cancel)
+            Entries = col.CloneVec(entries)
+            Index = offset
+        })
+        wpBrowserBatches.Edit(fn(&table col.Map<wpBrowserBatchState>) void capture(keyBatch, &pending) {
+            const moved = replace pending with .None
+            const batch = moved else { return }
+            table.Set(text.Copy(keyBatch), $batch)
+        })
+        self.populateCardsBatchNext(key)
+    }
+
+    fn populateCardsBatchNext(self, key String) void {
+        var me u64 = 0
+        var gen i32 = 0
+        var cancel = NewShellCancellable()
+        var items = col.NewVec<WallpaperBrowseCacheEntry>()
+        var hasMore = false
+        wpBrowserBatches.Edit(fn(&table col.Map<wpBrowserBatchState>) void capture(key, &me, &gen, &cancel, &items, &hasMore) {
+            discard table.Edit(key, fn(&b wpBrowserBatchState) void capture(&me, &gen, &cancel, &items, &hasMore) {
+                    me = b.Me
+                    gen = b.Gen
+                    cancel = wpBrowserCancelCopy(b.Cancel)
+                    var processed i32 = 0
+                    while b.Index < b.Entries.Len() && processed < CardBuildBatchSize() {
+                        items.Push(col.At(b.Entries, b.Index).Clone())
+                        b.Index = b.Index + 1
+                        processed = processed + 1
+                    }
+                    hasMore = b.Index < b.Entries.Len()
+                })
+        })
+        const st = wpBrowserStateGet(me)
+        if gen != st.Generation || cancel.IsCancelled() {
+            wpBrowserBatchDone(key)
+            return
+        }
+        items.Each(fn(index i32, entry WallpaperBrowseCacheEntry) void capture(self) {
+            discard index
+            self.addCard(entry.Item.Clone())
+        })
+        if hasMore {
+            self.queueViewportThumbnails()
+            const keyCopy = text.Copy(key)
+            sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, $keyCopy) {
+                const p = WallpaperProviderBrowserPage { id = me }
+                p.populateCardsBatchNext(keyCopy)
+                return false
+            })
+            return
+        }
+        wpBrowserBatchDone(key)
+    }
+
+    fn loadCached(self, provider String, category String, gen i32, cancel ShellCancellable, $done fn(CacheLoadResult) void) void {
+        const me = self.id
+        const at = WallpaperBrowseCacheNow()
+        var cached Option<WallpaperBrowseCache> = .None
+        const path = WallpaperBrowseCachePathFor(provider, category)
+        if shellFileTest(path, 2) {
+            const data = shellFileGetContents(path)
+            if data != "" {
+                match WallpaperBrowseCacheParse(data, provider) {
+                    Ok(parsed): { cached = .Some(parsed) }
+                    Err(problem): {
+                        discard problem
+                    }
+                }
+            } else {
+                sit.Message("", "Discarding unreadable wallpaper browse cache " + path)
+            }
+        }
+        const cache = cached else {
+            done(CacheLoadResult.None)
+            return
+        }
+        if cache.Entries.Len() == 0 {
+            done(CacheLoadResult.None)
+            return
+        }
+        const cancelArg = wpBrowserCancelCopy(cancel)
+        const cancelDone = wpBrowserCancelCopy(cancel)
+        const cacheAge = wpBrowserCacheAge(cache.Age(at))
+        const cacheFresh = cache.Fresh(at)
+        self.populateCardsBatched(cache.Entries, 0, gen, cancelArg, fn() void capture(me, at, gen, cancelDone, $done, $cacheAge, cacheFresh) {
+            const cur = wpBrowserStateGet(me)
+            if gen != cur.Generation || cancelDone.IsCancelled() {
+                done(CacheLoadResult.Fresh)
+                return
+            }
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                    s.Loading = false
+                })
+            const p = WallpaperProviderBrowserPage { id = me }
+            p.filterCards()
+            const wpWord = gio.Gettext("wallpapers")
+            const refreshHint = gio.Gettext("Refresh for new uploads")
+            cur.StatusLabel.SetLabel(format.I32(cur.Cards.Len()) + " " + wpWord + " · " + cacheAge + " · " + refreshHint)
+            p.updateControls()
+            p.queueViewportThumbnails()
+            if cacheFresh {
+                done(CacheLoadResult.Fresh)
+            } else {
+                done(CacheLoadResult.Stale)
+            }
+        })
+    }
+
+    fn storeCache(self, provider String, category String, partial bool) void {
+        const st = wpBrowserStateGet(self.id)
+        var snapshot = col.NewVec<WallpaperBrowseCacheEntry>()
+        st.Cards.Each(fn(idx i32, card ProviderCard) void capture(&snapshot, category) {
+            discard idx
+            snapshot.Push(WallpaperBrowseCacheEntry {
+                Item = card.Item.Clone()
+                Category = text.Copy(category)
+            })
+        })
+        WallpaperBrowseCacheSave(provider, category, snapshot, partial, WallpaperBrowseCacheNow())
+    }
+
+    fn runCrawlWorker(self, key String) void {
+        const me = self.id
+        const snapshot = wpBrowserCrawlGet(key)
+        const st = wpBrowserStateGet(me)
+        if snapshot.Generation != st.Generation || snapshot.Cancel.IsCancelled() {
+            return
+        }
+        var myIndex i32 = -1
+        var capHit = false
+        var capDone i32 = 0
+        var capCount i32 = 0
+        var capTotal i32 = 0
+        wpBrowserCrawlEdit(key, fn(&state CrawlState) void capture(&myIndex, &capHit, &capDone, &capCount, &capTotal) {
+            state.TodoLock.Lock()
+            if state.NextIndex >= state.Todo.Len() {
+                state.TodoLock.Unlock()
+                return
+            }
+            myIndex = state.NextIndex
+            state.NextIndex = state.NextIndex + 1
+            state.TodoLock.Unlock()
+            state.CountLock.Lock()
+            if state.ItemCount >= CrawlItemCap() {
+                capHit = true
+                state.DoneCount = state.DoneCount + 1
+                capDone = state.DoneCount
+                capCount = state.ItemCount
+                capTotal = state.Total
+            }
+            state.CountLock.Unlock()
+        })
+        if myIndex < 0 {
+            return
+        }
+        if capHit {
+            const keyIdle = text.Copy(key)
+            sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, $keyIdle, capDone, capCount, capTotal) {
+                const stateNow = wpBrowserCrawlGet(keyIdle)
+                const cur = wpBrowserStateGet(me)
+                if !stateNow.Background && stateNow.Generation == cur.Generation {
+                    cur.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("Loaded %d/%d · %d wallpapers (cap reached)"), [gio.PrintfD(i64.From(capDone)), gio.PrintfD(i64.From(capTotal)), gio.PrintfD(i64.From(capCount))]))
+                }
+                return false
+            })
+            return
+        }
+
+        const category = text.Copy(col.TextAt(snapshot.Todo, myIndex))
+        const forceRefresh = st.ForceRefresh
+        const backend = snapshot.Backend.Clone()
+        const keyCb = text.Copy(key)
+        const categoryCb = text.Copy(category)
+        backend.Browse(text.Copy(categoryCb), "", 1, forceRefresh, .None, fn(res Result<sinty.WallpaperProviderResult, String>) void capture(me, $keyCb, $categoryCb) {
+            const p = WallpaperProviderBrowserPage { id = me }
+            const cur = wpBrowserStateGet(me)
+            var result = sinty.NewWallpaperProviderResult()
+            match res {
+                Err(errMsg): {
+                    const stateErr = wpBrowserCrawlGet(keyCb)
+                    if stateErr.Cancel.IsCancelled() {
+                        return
+                    }
+                    const errCopy = text.Copy(errMsg)
+                    const errStatus = text.Copy(errMsg)
+                    var doneCount i32 = 0
+                    var doneCount2 i32 = 0
+                    var itemCount i32 = 0
+                    var total i32 = 0
+                    wpBrowserCrawlEdit(keyCb, fn(&state CrawlState) void capture($errCopy, &doneCount, &itemCount, &total) {
+                            if !col.HasText(state.Errors, errCopy) {
+                                state.Errors.Push(text.Copy(errCopy))
+                            }
+                            state.DoneCount = state.DoneCount + 1
+                            doneCount = state.DoneCount
+                            itemCount = state.ItemCount
+                            total = state.Total
+                        })
+                    doneCount2 = doneCount
+                    const categoryCopy = text.Copy(categoryCb)
+                    const keyIdle = text.Copy(keyCb)
+                    sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, $keyIdle, doneCount2, itemCount, $categoryCopy, $errStatus) {
+                            const stateNow = wpBrowserCrawlGet(keyIdle)
+                            const c = wpBrowserStateGet(me)
+                            if stateNow.Generation != c.Generation || stateNow.Background {
+                                return false
+                            }
+                            c.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("Loaded %d/%d · %d wallpapers · %s failed: %s"), [gio.PrintfD(i64.From(doneCount2)), gio.PrintfD(i64.From(stateNow.Total)), gio.PrintfD(i64.From(itemCount)), gio.PrintfS(categoryCopy), gio.PrintfS(errStatus)]))
+                            return false
+                        })
+                    p.runCrawlWorker(keyCb)
+                    return
+                }
+                Ok(okResult): {
+                    result = wpBrowserResultCopy(okResult)
+                }
+            }
+
+            const stateAfter = wpBrowserCrawlGet(keyCb)
+            if stateAfter.Generation != cur.Generation || stateAfter.Cancel.IsCancelled() {
+                return
+            }
+            var warnErr = ""
+            if result.Warning != "" {
+                warnErr = gio.Gettext(result.Warning)
+            }
+            const background = stateAfter.Background
+            var ri i32 = 0
+            while ri < result.Items.Len() {
+                const item = col.At(result.Items, ri)
+                const itemKey = text.Copy(item.Key())
+                var skip = false
+                if background {
+                    var already = false
+                    wpBrowserCrawlEdit(keyCb, fn(&state CrawlState) void capture(itemKey, &already) {
+                            already = state.SeenKeys.Has(itemKey)
+                        })
+                    skip = already
+                } else {
+                    if p.hasCard(item) {
+                        skip = true
+                    }
+                }
+                if !skip {
+                    var overflow = false
+                    wpBrowserCrawlEdit(keyCb, fn(&state CrawlState) void capture(&overflow) {
+                            if state.ItemCount >= CrawlItemCap() {
+                                overflow = true
+                            } else {
+                                state.ItemCount = state.ItemCount + 1
+                            }
+                        })
+                    if overflow {
+                        break
+                    }
+                    if background {
+                        var pendingEntry Option<WallpaperBrowseCacheEntry> = .Some(WallpaperBrowseCacheEntry {
+                            Item = item.Clone()
+                            Category = text.Copy(categoryCb)
+                        })
+                        wpBrowserCrawlEdit(keyCb, fn(&state CrawlState) void capture(itemKey, &pendingEntry) {
+                                if state.SeenKeys.Has(itemKey) {
+                                    return
+                                }
+                                state.SeenKeys.Set(text.Copy(itemKey), true)
+                                const moved = replace pendingEntry with .None
+                                const entry = moved else { return }
+                                state.Results.Push($entry)
+                            })
+                    } else {
+                        p.addCard(item.Clone())
+                    }
+                }
+                ri = ri + 1
+            }
+            const warnCopy = text.Copy(warnErr)
+            var doneCount i32 = 0
+            var snapCount i32 = 0
+            var totalCount i32 = 0
+            wpBrowserCrawlEdit(keyCb, fn(&state CrawlState) void capture($warnCopy, &doneCount, &snapCount, &totalCount) {
+                    if warnCopy != "" && !col.HasText(state.Errors, warnCopy) {
+                        state.Errors.Push(text.Copy(warnCopy))
+                    }
+                    state.DoneCount = state.DoneCount + 1
+                    doneCount = state.DoneCount
+                    snapCount = state.ItemCount
+                    totalCount = state.Total
+                })
+            const categoryCopy = text.Copy(categoryCb)
+            const warnStatus = text.Copy(warnErr)
+            const keyIdle = text.Copy(keyCb)
+            sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(me, $keyIdle, doneCount, snapCount, $categoryCopy, $warnStatus) {
+                    const stateNow = wpBrowserCrawlGet(keyIdle)
+                    const c = wpBrowserStateGet(me)
+                    if stateNow.Generation != c.Generation || stateNow.Background {
+                        return false
+                    }
+                    if text.ByteLen(warnStatus) > 0 {
+                        c.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("Loaded %d/%d · %d wallpapers · %s failed: %s"), [gio.PrintfD(i64.From(doneCount)), gio.PrintfD(i64.From(stateNow.Total)), gio.PrintfD(i64.From(snapCount)), gio.PrintfS(categoryCopy), gio.PrintfS(warnStatus)]))
+                    } else {
+                        c.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("Loaded %d/%d · %d wallpapers so far"), [gio.PrintfD(i64.From(doneCount)), gio.PrintfD(i64.From(stateNow.Total)), gio.PrintfD(i64.From(snapCount))]))
+                    }
+                    return false
+                })
+            p.runCrawlWorker(keyCb)
+        })
+    }
+
+    fn revalidateCached(self, backend sinty.WallpaperProvider, provider String, category String, todo col.Vec<String>, gen i32, cancel ShellCancellable) void {
+        const me = self.id
+        if todo.Len() == 0 {
+            return
+        }
+        const key = wpBrowserCrawlCreate(backend, provider, todo, todo.Len(), gen, true, cancel)
+        self.runCrawlWorker(key)
+        var wi i32 = 1
+        while wi < CrawlWorkers() && wi < todo.Len() {
+            self.runCrawlWorker(key)
+            wi = wi + 1
+        }
+        const providerCopy = text.Copy(provider)
+        const categoryCopy = text.Copy(category)
+        const cancelCopy = wpBrowserCancelCopy(cancel)
+        const keyCb = text.Copy(key)
+        sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(me, $keyCb, $providerCopy, $categoryCopy, gen, cancelCopy) {
+            const cur = wpBrowserStateGet(me)
+            if gen != cur.Generation || cancelCopy.IsCancelled() {
+                wpBrowserCrawlRemove(keyCb)
+                return false
+            }
+            const stateNow = wpBrowserCrawlGet(keyCb)
+            if stateNow.DoneCount < stateNow.Total {
+                return true
+            }
+            const results = col.CloneVec(stateNow.Results)
+            const errorCount = stateNow.Errors.Len()
+            const errorJoin = wpBrowserJoinErrors(stateNow.Errors)
+            wpBrowserCrawlRemove(keyCb)
+            if results.Len() == 0 {
+                sit.Warning("", shellFormatStr2("Background wallpaper cache revalidation for %s/%s produced no usable results", providerCopy, categoryCopy))
+                return false
+            }
+            WallpaperBrowseCacheSave(providerCopy, categoryCopy, results, errorCount > 0, WallpaperBrowseCacheNow())
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                    s.Cards.Clear()
+                })
+            const p = WallpaperProviderBrowserPage { id = me }
+            p.resetThumbnailLoading()
+            cur.Grid.RemoveAll()
+            const cancelArg = wpBrowserCancelCopy(cancelCopy)
+            const cancelDone = wpBrowserCancelCopy(cancelCopy)
+            const errorDone = text.Copy(errorJoin)
+            p.populateCardsBatched(results, 0, gen, cancelArg, fn() void capture(me, gen, cancelDone, $errorDone) {
+                    const c = wpBrowserStateGet(me)
+                    if gen != c.Generation || cancelDone.IsCancelled() {
+                        return
+                    }
+                    const po = WallpaperProviderBrowserPage { id = me }
+                    po.filterCards()
+                    if text.ByteLen(errorDone) > 0 {
+                        c.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("%d wallpapers loaded · %s"), [gio.PrintfD(i64.From(c.Cards.Len())), gio.PrintfS(errorDone)]))
+                    }
+                    po.updateControls()
+                    po.queueViewportThumbnails()
+                })
+            return false
+        })
+    }
+
+    fn browseCategory(self, category String) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        const gen = st.Generation + 1
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.ReqCancel.Cancel()
+        })
+        const cancel = NewShellCancellable()
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(gen, cancel) {
+            s.Generation = gen
+            s.ReqCancel = wpBrowserCancelCopy(cancel)
+        })
+        if st.ProviderRow.CurrentValue() == "" {
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                s.Loading = false
+            })
+            st.StatusLabel.SetLabel(gio.Gettext("No usable wallpaper providers."))
+            self.updateControls()
+            return
+        }
+        const provider = text.Copy(st.ProviderRow.CurrentValue())
+        const selectedOpt = st.ProviderRegistry.Lookup(provider)
+        const selectedProvider = selectedOpt else {
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                s.Loading = false
+            })
+            st.StatusLabel.SetLabel(gio.Gettext("No usable wallpaper providers."))
+            self.updateControls()
+            return
+        }
+        var todo = col.NewVec<String>()
+        todo.Push(text.Copy(category))
+        const total = 1
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Cards.Clear()
+        })
+        self.resetThumbnailLoading()
+        st.Grid.RemoveAll()
+        var categoryName = text.Copy(category)
+        var cati i32 = 0
+        while cati < st.Categories.Len() {
+            const choice = col.At(st.Categories, cati)
+            if text.Equal(choice.Id, category) {
+                categoryName = text.Copy(choice.Name)
+            }
+            if !text.Equal(categoryName, "") { break }
+            cati = cati + 1
+        }
+        if !st.ForceRefresh {
+            const backend = selectedProvider.Clone()
+            const providerCopy = text.Copy(provider)
+            const categoryCopy = text.Copy(category)
+            const categoryNameCopy = text.Copy(categoryName)
+            const todoCopy = col.CloneTexts(todo)
+            const cancelCopy = wpBrowserCancelCopy(cancel)
+            self.loadCached(provider, category, gen, cancel, fn(res CacheLoadResult) void capture(me, $backend, $providerCopy, $categoryCopy, $categoryNameCopy, $todoCopy, gen, cancelCopy, total) {
+                const p = WallpaperProviderBrowserPage { id = me }
+                match res {
+                    Fresh: {
+                        return
+                    }
+                    Stale: {
+                        p.revalidateCached(backend, providerCopy, categoryCopy, todoCopy, gen, cancelCopy)
+                        return
+                    }
+                    None: {
+                        p.startNetworkCrawl(backend, providerCopy, categoryCopy, categoryNameCopy, todoCopy, total, gen, cancelCopy)
+                        return
+                    }
+                }
+            })
+            return
+        }
+        self.startNetworkCrawl(selectedProvider, provider, category, categoryName, todo, total, gen, cancel)
+    }
+
+    fn startNetworkCrawl(self, backend sinty.WallpaperProvider, provider String, category String, categoryName String, todo col.Vec<String>, total i32, gen i32, cancel ShellCancellable) void {
+        const me = self.id
+        const p = WallpaperProviderBrowserPage { id = me }
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Loading = true
+        })
+        const cur = wpBrowserStateGet(me)
+        cur.StatusLabel.SetLabel(shellFormatStr(gio.Gettext("Loading %s…"), categoryName))
+        p.updateControls()
+        const key = wpBrowserCrawlCreate(backend, provider, todo, total, gen, false, cancel)
+        p.runCrawlWorker(key)
+        const keyCb = text.Copy(key)
+        const providerCopy = text.Copy(provider)
+        const categoryCopy = text.Copy(category)
+        const cancelCopy = wpBrowserCancelCopy(cancel)
+        sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(me, $keyCb, $providerCopy, $categoryCopy, gen, total, cancelCopy) {
+            const c = wpBrowserStateGet(me)
+            if gen != c.Generation {
+                wpBrowserCrawlRemove(keyCb)
+                return false
+            }
+            const stateNow = wpBrowserCrawlGet(keyCb)
+            if stateNow.DoneCount < total && !cancelCopy.IsCancelled() && stateNow.ItemCount < CrawlItemCap() {
+                return true
+            }
+            const errorCount = stateNow.Errors.Len()
+            const errJoined = wpBrowserJoinErrors(stateNow.Errors)
+            wpBrowserCrawlRemove(keyCb)
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                    s.Loading = false
+                    s.ForceRefresh = false
+                })
+            const po = WallpaperProviderBrowserPage { id = me }
+            po.filterCards()
+            if errJoined != "" {
+                c.StatusLabel.SetLabel(gio.StrdupPrintf(gio.Gettext("%d wallpapers loaded · %s"), [gio.PrintfD(i64.From(c.Cards.Len())), gio.PrintfS(errJoined)]))
+            }
+            po.updateControls()
+            if !cancelCopy.IsCancelled() && c.Cards.Len() > 0 {
+                po.storeCache(providerCopy, categoryCopy, errorCount > 0)
+            }
+            po.queueViewportThumbnails()
+            return false
+        })
+    }
+
+    fn browseStock(self, provider sinty.WallpaperProvider) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        const gen = st.Generation + 1
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.ReqCancel.Cancel()
+        })
+        const cancel = NewShellCancellable()
+        const refreshNow = st.ForceRefresh
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(gen, cancel) {
+            s.Generation = gen
+            s.ReqCancel = cancel
+            s.Loading = true
+            s.ForceRefresh = false
+            s.PhotoPageCount = 1
+        })
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Cards.Clear()
+        })
+        self.resetThumbnailLoading()
+        st.Grid.RemoveAll()
+        st.StatusLabel.SetLabel(gio.Gettext("Searching Stock Photos…"))
+        self.updateControls()
+        const providerForCb = provider.Clone()
+        provider.Browse("", st.OnlineSearch.Text(), st.PhotoPage, refreshNow, .None, fn(res Result<sinty.WallpaperProviderResult, String>) void capture(me, gen, $providerForCb) {
+            const cur = wpBrowserStateGet(me)
+            if gen != cur.Generation {
+                return
+            }
+            const p = WallpaperProviderBrowserPage { id = me }
+            var resultStatus = ""
+            match res {
+                Err(errMsg): {
+                    resultStatus = shellFormatStr2(gio.Gettext("%s search failed: %s"), providerForCb.DisplayName(), errMsg)
+                }
+                Ok(result): {
+                    const pageCount = result.PageCount
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(pageCount) {
+                            s.PhotoPageCount = pageCount
+                        })
+                    result.Items.Each(fn(idx i32, item sinty.WallpaperItem) void capture(p) {
+                            discard idx
+                            p.addCard(item.Clone())
+                        })
+                    if result.Stale {
+                        resultStatus = shellFormatStr(gio.Gettext("Showing cached %s results; refresh failed."), providerForCb.DisplayName())
+                    } else {
+                        resultStatus = gio.StrdupPrintf(gio.Gettext("%s · page %d of %d · %d images"), [gio.PrintfS(providerForCb.DisplayName()), gio.PrintfD(i64.From(cur.PhotoPage)), gio.PrintfD(i64.From(result.PageCount)), gio.PrintfD(i64.From(cur.Cards.Len()))])
+                    }
+                }
+            }
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                    s.Loading = false
+                })
+            p.filterCards()
+            cur.StatusLabel.SetLabel(resultStatus)
+            p.queueViewportThumbnails()
+            p.updateControls()
+        })
+    }
+
+    fn browseAll(self) void {
+        const st = wpBrowserStateGet(self.id)
+        const selectedOpt = st.ProviderRegistry.Lookup(st.ProviderRow.CurrentValue())
+        match selectedOpt {
+            Some(selected): {
+                if selected.SupportsSearch() {
+                    self.browseStock(selected)
+                    return
+                }
+            }
+            None: {}
+        }
+        if st.ProviderRow.CurrentValue() == "" {
+            wpBrowserStatesEdit(self.id, fn(&s WallpaperProviderBrowserState) void {
+                s.Loading = false
+            })
+            st.StatusLabel.SetLabel(gio.Gettext("No usable wallpaper providers."))
+            self.updateControls()
+            return
+        }
+        if st.ActiveCategoryId == "" {
+            return
+        }
+        self.browseCategory(st.ActiveCategoryId)
+    }
+
+    fn rebuildCategoryRow(self) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        var options = col.NewVec<sinty.AppSettingOption>()
+        options.Push(sinty.AppSettingOption {
+            Id = ""
+            Label = gio.Gettext("Select a category…") Subtitle = "" })
+        st.Categories.Each(fn(idx i32, choice sinty.WallpaperProviderChoice) void capture(&options) {
+            discard idx
+            options.Push(sinty.AppSettingOption {
+                Id = text.Copy(choice.Id)
+                Label = gio.Gettext(choice.Name) Subtitle = "" })
+        })
+        st.CategoryRow.AsWidget().SetVisible(st.Categories.Len() > 1)
+        const wasUpdating = st.Updating
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.Updating = true
+        })
+        wpBrowserSetChoices(st.CategoryRow, options, st.ActiveCategoryId)
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(wasUpdating) {
+            s.Updating = wasUpdating
+        })
+    }
+
+    fn onCategoryRowSelected(self, cid String) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(cid) {
+            s.ActiveCategoryId = text.Copy(cid)
+        })
+        if cid == "" {
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                s.ReqCancel.Cancel()
+                s.Generation = s.Generation + 1
+                s.Loading = false
+                s.Cards.Clear()
+            })
+            self.resetThumbnailLoading()
+            st.Grid.RemoveAll()
+            st.StatusLabel.SetLabel("")
+            self.updateControls()
+            return
+        }
+        self.browseCategory(cid)
+    }
+
+    fn selectProviderChoices(self, provider sinty.WallpaperProvider) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        const gen = st.Generation + 1
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.ReqCancel.Cancel()
+        })
+        const cancel = NewShellCancellable()
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(gen, cancel) {
+            s.Generation = gen
+            s.ReqCancel = wpBrowserCancelCopy(cancel)
+            s.Loading = true
+        })
+        st.StatusLabel.SetLabel(shellFormatStr(gio.Gettext("Loading %s choices…"), provider.DisplayName()))
+        self.updateControls()
+        const providerForCb = provider.Clone()
+        provider.Choices("", .None, fn(res Result<col.Vec<sinty.WallpaperProviderChoice>, String>) void capture(me, gen, $providerForCb) {
+            const cur = wpBrowserStateGet(me)
+            if gen != cur.Generation {
+                return
+            }
+            const p = WallpaperProviderBrowserPage { id = me }
+            match res {
+                Err(errMsg): {
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                            s.Loading = false
+                        })
+                    cur.StatusLabel.SetLabel(shellFormatStr2(gio.Gettext("Could not load %s choices: %s"), providerForCb.DisplayName(), errMsg))
+                    p.updateControls()
+                    return
+                }
+                Ok(loaded): {
+                    const loadedCount = loaded.Len()
+                    var onlyId = ""
+                    if loadedCount == 1 {
+                        onlyId = text.Copy(col.At(loaded, 0).Id)
+                    }
+                    p.rebuildProviderRow(providerForCb.Id())
+                    var pending Option<col.Vec<sinty.WallpaperProviderChoice>> = .Some(col.CloneVec(loaded))
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(&pending) {
+                            const moved = replace pending with .None
+                            const categories = moved else { return }
+                            s.Categories = $categories
+                            s.ActiveCategoryId = ""
+                        })
+                    p.rebuildCategoryRow()
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                            s.Cards.Clear()
+                        })
+                    p.resetThumbnailLoading()
+                    cur.Grid.RemoveAll()
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                            s.Loading = false
+                        })
+                    p.updateControls()
+                    if !cur.CategoryRow.AsWidget().GetVisible() && loadedCount == 1 {
+                        const onlyIdCopy = text.Copy(onlyId)
+                        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(onlyIdCopy) {
+                                s.ActiveCategoryId = text.Copy(onlyIdCopy)
+                            })
+                        p.browseCategory(onlyId)
+                    } else {
+                        cur.StatusLabel.SetLabel("")
+                    }
+                    return
+                }
+            }
+        })
+    }
+
+    fn selectProvider(self, providerId String) void {
+        const me = self.id
+        if providerId == "" {
+            return
+        }
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.ForceRefresh = false
+        })
+        const st = wpBrowserStateGet(me)
+        const providerOpt = st.ProviderRegistry.Lookup(providerId)
+        const provider = providerOpt else {
+            return
+        }
+        const photos = provider.SupportsSearch()
+        st.OnlineSearchGroup.AsWidget().SetVisible(photos)
+        st.CategoryRow.AsWidget().SetVisible(!photos)
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+            s.ActiveCategoryId = ""
+        })
+        if photos {
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                s.PhotoPage = 1
+                s.Categories.Clear()
+            })
+            self.browseAll()
+            return
+        }
+        self.selectProviderChoices(provider)
+    }
+
+    fn importCard(self, card ProviderCard) void {
+        const me = self.id
+        const st = wpBrowserStateGet(me)
+        if st.ActiveImportKey != "" || st.ImportedKeys.Has(card.Item.Key()) {
+            return
+        }
+        const cardKey = text.Copy(card.Item.Key())
+        wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture(cardKey) {
+            s.ActiveImportKey = text.Copy(cardKey)
+        })
+        card.Button.SetLabel(gio.Gettext("Importing…"))
+        st.StatusLabel.SetLabel(gio.Gettext("Downloading and preparing wallpaper pack…"))
+        self.updateControls()
+        var owner = text.Copy(card.Item.OwnerId)
+        if owner == "" {
+            owner = text.Copy(card.Item.ProviderId)
+        }
+        const providerOpt = st.ProviderRegistry.Lookup(owner)
+        const provider = providerOpt else {
+            card.Button.SetLabel(gio.Gettext("Retry import"))
+            st.StatusLabel.SetLabel("Import failed: Wallpaper provider is not active.")
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                s.ActiveImportKey = ""
+            })
+            self.updateControls()
+            return
+        }
+        const cardForCb = providerCardCopy(card)
+        provider.ImportItem(card.Item.Clone(), .None, fn(res Result<String, String>) void capture(me, $cardForCb) {
+            const cur = wpBrowserStateGet(me)
+            const p = WallpaperProviderBrowserPage { id = me }
+            match res {
+                Err(errMsg): {
+                    cardForCb.Button.SetLabel(gio.Gettext("Retry import"))
+                    cur.StatusLabel.SetLabel(shellFormatStr(gio.Gettext("Import failed: %s"), errMsg))
+                }
+                Ok(_): {
+                    const importedKey = text.Copy(cardForCb.Item.Key())
+                    wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void capture($importedKey) {
+                            s.ImportedKeys.Set(importedKey, true)
+                        })
+                    cardForCb.Button.SetLabel(gio.Gettext("Added"))
+                    cur.StatusLabel.SetLabel(gio.Gettext("Theme pack updated. Choose it in Wallpaper Source."))
+                    p.emitImported()
+                }
+            }
+            wpBrowserStatesEdit(me, fn(&s WallpaperProviderBrowserState) void {
+                    s.ActiveImportKey = ""
+                })
+            p.updateControls()
+        })
+    }
+}
+
+fn NewWallpaperProviderBrowserPage(viewArg SettingsView) WallpaperProviderBrowserPage {
+    const page = NewSettingsPage(gio.Gettext("Wallpaper Sources"))
+    var session = NewShellSoupSession()
+    session.SetTimeout(25)
+    session.SetUserAgent("Singularity-Wallpaper-Browser/1")
+
+    const providerGroup = shellPreferencesGroup("", "")
+    const providerRow = sinty.NewOptionsSelectionRow(gio.Gettext("Wallpaper source"), col.NewVec<sinty.AppSettingOption>(), "")
+    providerGroup.AddRow(providerRow.AsWidget())
+    page.AddGroup(providerGroup.AsWidget())
+
+    const onlineSearchGroup = shellPreferencesGroup("", "")
+    const onlineSearch = sinty.NewEntryRow(gio.Gettext("Search wallpapers"), "")
+    onlineSearch.SetText("nature")
+    const onlineSearchApply = sit.NewButtonFromIconName("object-select-symbolic")
+    onlineSearchApply.SetTooltipText(gio.Gettext("Search"))
+    onlineSearchApply.SetValign(sit.Align.Center)
+    onlineSearchApply.AddCssClass("flat")
+    onlineSearch.AddSuffix(onlineSearchApply.AsWidget())
+    onlineSearchGroup.AddRow(onlineSearch.AsWidget())
+    const pagination = shellActionRow(gio.Gettext("Search results"), "", "")
+    const previousPage = sit.NewButtonWithLabel(gio.Gettext("Previous"))
+    const nextPage = sit.NewButtonWithLabel(gio.Gettext("Next"))
+    previousPage.SetValign(sit.Align.Center)
+    nextPage.SetValign(sit.Align.Center)
+    pagination.AddSuffix(previousPage.AsWidget())
+    pagination.AddSuffix(nextPage.AsWidget())
+    onlineSearchGroup.AddRow(pagination.AsWidget())
+    page.AddGroup(onlineSearchGroup.AsWidget())
+
+    const searchGroup = shellPreferencesGroup("", "")
+    const searchRow = sinty.NewEntryRow(gio.Gettext("Filter loaded wallpapers"), "")
+    const refreshBtn = sit.NewButtonFromIconName("view-refresh-symbolic")
+    refreshBtn.SetTooltipText(gio.Gettext("Refresh now (ignore cached results)"))
+    refreshBtn.SetValign(sit.Align.Center)
+    searchRow.AddSuffix(refreshBtn.AsWidget())
+    searchGroup.AddRow(searchRow.AsWidget())
+    page.AddGroup(searchGroup.AsWidget())
+
+    const categoryGroup = shellPreferencesGroup("", "")
+    const categoryRow = sinty.NewOptionsSelectionRow(gio.Gettext("Category"), col.NewVec<sinty.AppSettingOption>(), "")
+    categoryGroup.AddRow(categoryRow.AsWidget())
+    page.AddGroup(categoryGroup.AsWidget())
+
+    const resultsGroup = shellPreferencesGroup("", "")
+    const progressRow = sinty.NewPreferencesRow()
+    progressRow.Row.SetActivatable(false)
+    const progress = sit.NewBox(sit.Orientation.Horizontal, 8)
+    progress.SetMarginStart(8)
+    progress.SetMarginEnd(8)
+    progress.SetMarginTop(6)
+    progress.SetMarginBottom(6)
+    const spinner = sit.NewSpinner()
+    spinner.SetValign(sit.Align.Center)
+    progress.Append(spinner.AsWidget())
+    const statusLabel = sit.NewLabel("")
+    statusLabel.SetWrap(true)
+    statusLabel.SetXalign(0.0)
+    statusLabel.SetHexpand(true)
+    progress.Append(statusLabel.AsWidget())
+    progressRow.Row.SetChild(progress.AsWidget())
+    resultsGroup.AddRow(progressRow.AsWidget())
+
+    const grid = sit.NewFlowBox()
+    grid.AddCssClass("wallpaper-gallery")
+    grid.SetValign(sit.Align.Start)
+    grid.SetHalign(sit.Align.Fill)
+    grid.SetHexpand(true)
+    grid.SetMaxChildrenPerLine(2)
+    grid.SetMinChildrenPerLine(2)
+    grid.SetSelectionMode(sit.SelectionMode.None)
+    grid.SetColumnSpacing(14)
+    grid.SetRowSpacing(14)
+    grid.SetMarginTop(10)
+    grid.SetMarginBottom(10)
+    grid.SetMarginStart(10)
+    grid.SetMarginEnd(10)
+    const gridRow = sinty.NewPreferencesRow()
+    gridRow.Row.SetActivatable(false)
+    gridRow.Row.SetChild(grid.AsWidget())
+    resultsGroup.AddRow(gridRow.AsWidget())
+    page.AddGroup(resultsGroup.AsWidget())
+
+    const id = wpBrowserSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    wpBrowserStateSet(id, WallpaperProviderBrowserState {
+        Page = page
+        ViewArg = viewArg
+        ProviderRegistry = sinty.WallpaperProviderRegistryDefault()
+        OnlineSearchGroup = onlineSearchGroup
+        OnlineSearch = onlineSearch
+        PreviousPage = previousPage
+        NextPage = nextPage
+        PhotoPage = 1
+        PhotoPageCount = 1
+        ForceRefresh = false
+        ImportedKeys = col.NewMap<bool>()
+        ActiveImportKey = ""
+        Providers = col.NewVec<sinty.WallpaperProviderChoice>()
+        Categories = col.NewVec<sinty.WallpaperProviderChoice>()
+        Cards = col.NewVec<ProviderCard>()
+        ThumbnailRequested = col.NewMap<bool>()
+        ThumbnailPending = col.NewMap<bool>()
+        ActiveCategoryId = ""
+        ProviderGroup = providerGroup
+        ProviderRow = providerRow
+        CategoryRow = categoryRow
+        SearchRow = searchRow
+        RefreshBtn = refreshBtn
+        Spinner = spinner
+        StatusLabel = statusLabel
+        Grid = grid
+        Session = session
+        ThumbnailCache = NewWallpaperThumbnailCache()
+        ReqCancel = NewShellCancellable()
+        Generation = 0
+        Loading = false
+        Updating = false
+        MappedOnce = false
+    })
+    wpBrowserImportedHandlers.Edit(fn(&table col.Map<col.Vec<fn() void>>) void capture(id) {
+        table.Set(format.U64(id), col.NewVec<fn() void>())
+    })
+
+    page.AsWidget().OnMap(fn() void capture(id) {
+        const st = wpBrowserStateGet(id)
+        if !st.MappedOnce {
+            wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                    s.MappedOnce = true
+                })
+            return
+        }
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    page.OnBackClicked(fn() void capture(viewArg) {
+        viewArg.NavigateTo("desktop")
+        viewArg.ShowPageName("desktop-wallpapers")
+    })
+    onlineSearchApply.OnClicked(fn() void capture(id) {
+        wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                s.PhotoPage = 1
+            })
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    onlineSearch.OnEntryActivated(fn() void capture(id) {
+        wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                s.PhotoPage = 1
+            })
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    previousPage.OnClicked(fn() void capture(id) {
+        wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                s.PhotoPage = s.PhotoPage - 1
+            })
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    nextPage.OnClicked(fn() void capture(id) {
+        wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                s.PhotoPage = s.PhotoPage + 1
+            })
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    searchRow.OnChanged(fn() void capture(id) {
+        const st = wpBrowserStateGet(id)
+        if !st.Updating {
+            const p = WallpaperProviderBrowserPage { id = id }
+            p.filterCards()
+        }
+    })
+    refreshBtn.OnClicked(fn() void capture(id) {
+        wpBrowserStatesEdit(id, fn(&s WallpaperProviderBrowserState) void {
+                s.ForceRefresh = true
+            })
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.browseAll()
+    })
+    grid.SetFilterFunc(fn(child sit.FlowBoxChild) bool capture(id) {
+        const p = WallpaperProviderBrowserPage { id = id }
+        return p.filterGridChild(child)
+    })
+    page.Scroller.GetVadjustment().OnValueChanged(fn() void capture(id) {
+        const p = WallpaperProviderBrowserPage { id = id }
+        p.queueViewportThumbnails()
+    })
+    providerRow.OnSelected(fn(pid String) void capture(id) {
+        const st = wpBrowserStateGet(id)
+        if !st.Updating {
+            const p = WallpaperProviderBrowserPage { id = id }
+            p.selectProvider(pid)
+        }
+    })
+    categoryRow.OnSelected(fn(cid String) void capture(id) {
+        const st = wpBrowserStateGet(id)
+        if !st.Updating {
+            const p = WallpaperProviderBrowserPage { id = id }
+            p.onCategoryRowSelected(cid)
+        }
+    })
+
+    const wpb = WallpaperProviderBrowserPage { id = id }
+    wpb.initialize()
+    return wpb
+}

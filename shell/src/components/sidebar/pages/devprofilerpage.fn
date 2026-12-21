@@ -1,0 +1,647 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import std.format
+import sit
+import sit.gio as gio
+import std.fs as fs
+import std.parse as parse
+import std.text
+import texts
+
+fn devProfilerIntervalMs() u32 { 500 }
+fn devProfilerTop() i32 { 15 }
+
+/// SidebarPages.DevProfilerPage.Sample.
+struct devProfilerSample {
+    Name String
+    LastTicks u64
+    Sum f64
+    Peak f64
+    Count i32
+    RssKb u64
+    Threads col.Map<devProfilerSample>
+}
+
+struct devProfilerStat {
+    Comm String
+    Ticks u64
+    RssPages u64
+}
+
+struct devProfilerPageState {
+    View SettingsView
+    RecordBtn sit.Button
+    Status sit.Label
+    CpuLine sinty.SparkLine
+    MemLine sinty.SparkLine
+    Results sinty.PreferencesGroup
+    ResultRows col.Vec<sit.WidgetRef>
+    Procs col.Map<devProfilerSample>
+    LastTotal u64
+    Started i64
+    Timer u32
+    Ncpu i32
+    PageKb i64
+    PerfOutput sit.Label
+    PerfBtn sit.Button
+}
+
+@threadlocal
+var devProfilerPages col.Map<devProfilerPageState> = col.NewMap<devProfilerPageState>()
+
+/// SidebarPages.DevProfilerPage.
+struct DevProfilerPage {
+    key String
+    Page SettingsPage
+
+    fn AsWidget(self) sit.WidgetRef {
+        self.Page.AsWidget()
+    }
+}
+
+fn devProfilerStateEdit(key String, change fn(&devProfilerPageState) void) void {
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state devProfilerPageState) void capture(change) { change(&state) })
+    })
+}
+
+fn devProfilerLastParen(content String) Option<u64> {
+    const size = text.ByteLen(content)
+    if size == 0 return .None
+    var index = size
+    while index > 0 {
+        index = index - 1
+        const b = text.ByteAt(content, index) else { continue }
+        if b == 41 return .Some(index)
+    }
+    .None
+}
+
+fn devProfilerCpuCount() i32 {
+    const content = shellFileGetContents("/proc/stat")
+    if content == "" return 1
+    const lines = texts.Split(content, 10)
+    var count = 0
+    var i = 0
+    while i < lines.Len() {
+        const parts = texts.Split(lines.At(i), 32)
+        if parts.Len() > 0 {
+            const token = parts.At(0)
+            if token != "cpu" && text.StartsWith(token, "cpu") {
+                count = count + 1
+            }
+        }
+        i = i + 1
+    }
+    if count <= 0 return 1
+    count
+}
+
+fn devProfilerReadTotal() u64 {
+    const content = shellFileGetContents("/proc/stat")
+    if content == "" return 0
+    const lines = texts.Split(content, 10)
+    const line = lines.At(0)
+    const parts = texts.Split(line, 32)
+    var total u64 = 0
+    var i = 1
+    while i < parts.Len() {
+        const part = parts.At(i)
+        if part != "" {
+            const parsed = parse.U64(part) else { 0 }
+            total = total + parsed
+        }
+        i = i + 1
+    }
+    total
+}
+
+fn devProfilerReadStat(path String) Option<devProfilerStat> {
+    const content = shellFileGetContents(path)
+    if content == "" return .None
+    const open = text.Find(content, "(") else { return .None }
+    const close = devProfilerLastParen(content) else { return .None }
+    if close <= open return .None
+    const comm = text.Slice(content, open + 1, close) else { "" }
+    const tail = text.Slice(content, close + 2, text.ByteLen(content)) else { "" }
+    const fields = texts.Split(tail, 32)
+    if fields.Len() < 22 return .None
+    const t1 = parse.U64(fields.At(11)) else { 0 }
+    const t2 = parse.U64(fields.At(12)) else { 0 }
+    const rss = parse.U64(fields.At(21)) else { 0 }
+    .Some(devProfilerStat { Comm = text.Copy(comm) Ticks = t1 + t2 RssPages = rss })
+}
+
+fn devProfilerMemoryUsedPercent() f64 {
+    const content = shellFileGetContents("/proc/meminfo")
+    if content == "" return 0.0
+    var total = 0.0
+    var available = 0.0
+    const lines = texts.Split(content, 10)
+    var i = 0
+    while i < lines.Len() {
+        const line = lines.At(i)
+        if text.StartsWith(line, "MemTotal:") {
+            const rest = text.Slice(line, 9, text.ByteLen(line)) else { "" }
+            const words = texts.Split(texts.Trim(rest), 32)
+            if words.Len() > 0 {
+                const parsedTotal = parse.F64(words.At(0)) else { 0.0 }
+                total = parsedTotal
+            }
+        } else {
+            if text.StartsWith(line, "MemAvailable:") {
+                const rest = text.Slice(line, 13, text.ByteLen(line)) else { "" }
+                const words = texts.Split(texts.Trim(rest), 32)
+                if words.Len() > 0 {
+                    const parsedAvailable = parse.F64(words.At(0)) else { 0.0 }
+                    available = parsedAvailable
+                }
+            }
+        }
+        i = i + 1
+    }
+    if total > 0.0 {
+        return (total - available) / total * 100.0
+    }
+    0.0
+}
+
+fn devProfilerSampleThreads(key String, pidKey String, pid i32, deltaTotal f64, ncpu i32) void {
+    const dirOpt = fs.OpenDir(gio.StrdupPrintf("/proc/%d/task", [gio.PrintfD(i64.From(pid))]))
+    const opened = dirOpt else { return }
+    var dir = opened
+    while true {
+        var entryOpt Option<String> = .None
+        match dir.Next() {
+            Ok(found): { entryOpt = found }
+            Err(_): { break }
+        }
+        var n = ""
+        match entryOpt {
+            Some(name): { n = name }
+            None: { break }
+        }
+        const tid = parse.I32(n) else { continue }
+        if tid <= 0 { continue }
+        const statPath = gio.StrdupPrintf("/proc/%d/task/%d/stat", [gio.PrintfD(i64.From(pid)), gio.PrintfD(i64.From(tid))])
+        const statOpt = devProfilerReadStat(statPath)
+        const stat = statOpt else { continue }
+        const tidKey = format.I32(tid)
+        devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(pidKey, tidKey, stat, deltaTotal, ncpu) {
+            discard st.Procs.Edit(pidKey, fn(&proc devProfilerSample) void capture(tidKey, stat, deltaTotal, ncpu) {
+                    var hasTid = false
+                    proc.Threads.Visit(tidKey, fn(t devProfilerSample) void capture(&hasTid) { hasTid = true })
+                    if !hasTid {
+                        proc.Threads.Set(tidKey, devProfilerSample {
+                            Name = text.Copy(stat.Comm)
+                            LastTicks = stat.Ticks
+                            Sum = 0.0
+                            Peak = 0.0
+                            Count = 0
+                            RssKb = 0
+                            Threads = col.NewMap<devProfilerSample>()
+                        })
+                        return
+                    }
+                    proc.Threads.Edit(tidKey, fn(&t devProfilerSample) void capture(stat, deltaTotal, ncpu) {
+                            var pct = 0.0
+                            if deltaTotal > 0.0 {
+                                const dticks = i64.From(stat.Ticks) else { 0 }
+                                const lticks = i64.From(t.LastTicks) else { 0 }
+                                const diff = i32.From(dticks - lticks) else { 0 }
+                                pct = sinty.FloatOfInt(diff) / (deltaTotal / sinty.FloatOfInt(ncpu)) * 100.0
+                            }
+                            t.LastTicks = stat.Ticks
+                            t.Sum = t.Sum + pct
+                            t.Count = t.Count + 1
+                            if pct > t.Peak { t.Peak = pct }
+                        })
+                })
+        })
+    }
+}
+
+fn devProfilerSamplePage(key String) void {
+    var total u64 = devProfilerReadTotal()
+    var lastTotal u64 = 0
+    var ncpu i32 = 1
+    var pageKb i64 = 4
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, &lastTotal, &ncpu, &pageKb) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(&lastTotal, &ncpu, &pageKb) {
+                lastTotal = st.LastTotal
+                ncpu = st.Ncpu
+                pageKb = st.PageKb
+            })
+    })
+    var deltaTotal = 0.0
+    if total > lastTotal {
+        const diff = i32.From(total - lastTotal) else { 0 }
+        deltaTotal = sinty.FloatOfInt(diff)
+    }
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(total) { st.LastTotal = total })
+    var busySum = 0.0
+    const dirOpt = fs.OpenDir("/proc")
+    const opened = dirOpt else { return }
+    var dir = opened
+    while true {
+        var entryOpt Option<String> = .None
+        match dir.Next() {
+            Ok(found): { entryOpt = found }
+            Err(_): { break }
+        }
+        var n = ""
+        match entryOpt {
+            Some(name): { n = name }
+            None: { break }
+        }
+        const pid = parse.I32(n) else { continue }
+        if pid <= 0 { continue }
+        const statOpt = devProfilerReadStat(gio.StrdupPrintf("/proc/%d/stat", [gio.PrintfD(i64.From(pid))]))
+        const stat = statOpt else { continue }
+        const pidKey = format.I32(pid)
+        var hasKey = false
+        devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, pidKey, &hasKey) {
+            discard table.Visit(key, fn(st devProfilerPageState) void capture(pidKey, &hasKey) {
+                    hasKey = st.Procs.Has(pidKey)
+                })
+        })
+        if !hasKey {
+            devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(pidKey, stat) {
+                st.Procs.Set(pidKey, devProfilerSample {
+                    Name = text.Copy(stat.Comm)
+                    LastTicks = stat.Ticks
+                    Sum = 0.0
+                    Peak = 0.0
+                    Count = 0
+                    RssKb = 0
+                    Threads = col.NewMap<devProfilerSample>()
+                })
+            })
+            continue
+        }
+        var pct f64 = 0.0
+        var callThreads = false
+        devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(pidKey, stat, deltaTotal, pageKb, ncpu, &pct, &callThreads) {
+            discard st.Procs.Edit(pidKey, fn(&s devProfilerSample) void capture(stat, deltaTotal, pageKb, ncpu, &pct, &callThreads) {
+                    if deltaTotal > 0.0 {
+                        const dticks = i64.From(stat.Ticks) else { 0 }
+                        const lticks = i64.From(s.LastTicks) else { 0 }
+                        const diff = i32.From(dticks - lticks) else { 0 }
+                        pct = sinty.FloatOfInt(diff) / (deltaTotal / sinty.FloatOfInt(ncpu)) * 100.0
+                    }
+                    s.LastTicks = stat.Ticks
+                    s.Sum = s.Sum + pct
+                    s.Count = s.Count + 1
+                    if pct > s.Peak { s.Peak = pct }
+                    const rssKb = u64.From(pageKb) else { 0 }
+                    s.RssKb = stat.RssPages * rssKb
+                    if s.Count > 1 && s.Sum / sinty.FloatOfInt(s.Count) > 1.0 { callThreads = true }
+                })
+        })
+        busySum = busySum + pct
+        if callThreads { devProfilerSampleThreads(key, pidKey, pid, deltaTotal, ncpu) }
+    }
+    var cpuValue = busySum / sinty.FloatOfInt(ncpu)
+    if cpuValue > 100.0 { cpuValue = 100.0 }
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, cpuValue) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(cpuValue) {
+                sinty.PushSpark(st.CpuLine, cpuValue / 100.0)
+                sinty.PushSpark(st.MemLine, devProfilerMemoryUsedPercent() / 100.0)
+            })
+    })
+    var started i64 = 0
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, &started) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(&started) { started = st.Started })
+    })
+    const now = gio.GetMonotonicTime()
+    var secs i32 = 0
+    if now > started {
+        const elapsed = i32.From((now - started) / 1000000) else { 0 }
+        secs = elapsed
+    }
+    const label = gio.StrdupPrintf("%d:%02d", [gio.PrintfD(i64.From(secs / 60)), gio.PrintfD(i64.From(secs % 60))])
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, label) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(label) { st.Status.SetLabel(label) })
+    })
+    if secs % 2 == 0 { devProfilerRender(key) }
+}
+
+fn devProfilerStart(key String) void {
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void {
+        st.Procs.Clear()
+        st.LastTotal = devProfilerReadTotal()
+        st.Started = gio.GetMonotonicTime()
+        st.RecordBtn.SetLabel(gio.Gettext("Stop"))
+        st.RecordBtn.RemoveCssClass("suggested-action")
+        st.RecordBtn.AddCssClass("destructive-action")
+    })
+    devProfilerSamplePage(key)
+    const timerKey = text.Copy(key)
+    const timer = sit.AddTimeout(sit.PriorityDefault(), devProfilerIntervalMs(), fn() bool capture($timerKey) {
+        devProfilerSamplePage(timerKey)
+        true
+    })
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(timer) { st.Timer = timer })
+}
+
+fn devProfilerStop(key String) void {
+    var timer u32 = 0
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, &timer) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(&timer) { timer = st.Timer })
+    })
+    if timer == 0 { return }
+    discard sit.RemoveSource(timer)
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void {
+        st.Timer = 0
+        st.RecordBtn.SetLabel(gio.Gettext("Record"))
+        st.RecordBtn.RemoveCssClass("destructive-action")
+        st.RecordBtn.AddCssClass("suggested-action")
+    })
+    devProfilerRender(key)
+}
+
+fn devProfilerRender(key String) void {
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void {
+        while st.ResultRows.Len() > 0 {
+            const w = st.ResultRows.RemoveAt(0)
+            st.Results.RemoveRow(w)
+        }
+    })
+    var pids = col.NewVec<String>()
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, &pids) {
+        discard table.Visit(key, fn(st devProfilerPageState) void capture(&pids) {
+                st.Procs.Each(fn(pidKey String, s devProfilerSample) void capture(&pids) {
+                        if s.Count > 0 { pids.Push(text.Copy(pidKey)) }
+                    })
+            })
+    })
+    if pids.Len() == 0 {
+        devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key) {
+            discard table.Visit(key, fn(st devProfilerPageState) void { st.Results.SetDescription("") })
+        })
+        return
+    }
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key) {
+        discard table.Visit(key, fn(st devProfilerPageState) void {
+                st.Results.SetDescription(gio.Gettext("Average and peak use of one core while recording."))
+            })
+    })
+    var limit = devProfilerTop()
+    if pids.Len() < limit { limit = pids.Len() }
+    var i = 0
+    while i < limit {
+        const pidKey = col.TextAt(pids, i)
+        i = i + 1
+        devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, pidKey) {
+            discard table.Edit(key, fn(&pageState devProfilerPageState) void capture(pidKey) {
+                    var sample = devProfilerSample {
+                        Name = ""
+                        LastTicks = 0
+                        Sum = 0.0
+                        Peak = 0.0
+                        Count = 0
+                        RssKb = 0
+                        Threads = col.NewMap<devProfilerSample>()
+                    }
+                    discard pageState.Procs.Visit(pidKey, fn(found devProfilerSample) void capture(&sample) {
+                            sample.Name = text.Copy(found.Name)
+                            sample.Sum = found.Sum
+                            sample.Peak = found.Peak
+                            sample.Count = found.Count
+                            sample.RssKb = found.RssKb
+                        })
+                    const avg = sample.Sum / sinty.FloatOfInt(sample.Count)
+                    const pidNum = parse.I32(pidKey) else { 0 }
+                    const title = gio.StrdupPrintf(gio.Gettext("%s  (%d)"), [gio.PrintfS(sample.Name), gio.PrintfD(i64.From(pidNum))])
+                    const subtitle = gio.StrdupPrintf(gio.Gettext("%.1f%% average, %.0f%% peak, %s memory"), [gio.PrintfF(avg), gio.PrintfF(sample.Peak), gio.PrintfS(shellFormatSize(sample.RssKb * 1024))])
+                    const exp = sinty.NewExpanderRow(title, subtitle, "")
+                    var threadKeys = col.NewVec<String>()
+                    sample.Threads.Each(fn(tidKey String, t devProfilerSample) void capture(&threadKeys) {
+                            if t.Count > 0 { threadKeys.Push(text.Copy(tidKey)) }
+                        })
+                    var count = 0
+                    while count < threadKeys.Len() && count < 8 {
+                        const tidKey = col.TextAt(threadKeys, count)
+                        count = count + 1
+                        var t = devProfilerSample {
+                            Name = ""
+                            LastTicks = 0
+                            Sum = 0.0
+                            Peak = 0.0
+                            Count = 0
+                            RssKb = 0
+                            Threads = col.NewMap<devProfilerSample>()
+                        }
+                        discard sample.Threads.Visit(tidKey, fn(found devProfilerSample) void capture(&t) {
+                                t.Name = text.Copy(found.Name)
+                                t.Sum = found.Sum
+                                t.Peak = found.Peak
+                                t.Count = found.Count
+                            })
+                        const tavg = t.Sum / sinty.FloatOfInt(t.Count)
+                        const tsub = gio.StrdupPrintf(gio.Gettext("%.1f%% average, %.0f%% peak"), [gio.PrintfF(tavg), gio.PrintfF(t.Peak)])
+                        const trow = sinty.NewActionRow(t.Name, tsub)
+                        exp.AddRow(trow.Row)
+                    }
+                    if threadKeys.Len() == 0 {
+                        const trow = sinty.NewActionRow(gio.Gettext("Threads"), gio.Gettext("Too little activity to rank its threads"))
+                        exp.AddRow(trow.Row)
+                    }
+                    pageState.Results.AddRow(exp.Row())
+                    pageState.ResultRows.Push(exp.AsWidget())
+                })
+        })
+    }
+}
+
+fn devProfilerCapturePerf(key String) void {
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void {
+        st.PerfBtn.SetSensitive(false)
+        st.PerfOutput.AsWidget().SetVisible(true)
+        st.PerfOutput.SetLabel(gio.Gettext("Capturing for ten seconds..."))
+    })
+    var dataPath = ""
+    var runtimeDir = gio.XdgUserRuntimeDir()
+    if runtimeDir == "" { runtimeDir = "/run/user/1000" }
+    dataPath = gio.BuildFilename(runtimeDir, gio.StrdupPrintf("singularity-perf-%d.data", [gio.PrintfD(i64.From(gio.CurrentProcessId()))]))
+    var recordArgs = texts.NewList()
+    recordArgs.Append("perf")
+    recordArgs.Append("record")
+    recordArgs.Append("-F")
+    recordArgs.Append("99")
+    recordArgs.Append("-g")
+    recordArgs.Append("-a")
+    recordArgs.Append("-o")
+    recordArgs.Append(text.Copy(dataPath))
+    recordArgs.Append("--")
+    recordArgs.Append("sleep")
+    recordArgs.Append("10")
+    match sinty.RunCommand(recordArgs, sinty.CommandFlagsCapture()) {
+        Ok(recorded): {
+            if recorded.ExitCode != 0 {
+                devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(recorded) {
+                    st.PerfOutput.SetLabel(gio.StrdupPrintf(gio.Gettext("perf could not record: %s"), [gio.PrintfS(shellStrTrim(recorded.Output))]))
+                    st.PerfBtn.SetSensitive(true)
+                })
+                return
+            }
+        }
+        Err(problem): {
+            devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(problem) {
+                st.PerfOutput.SetLabel(problem)
+                st.PerfBtn.SetSensitive(true)
+            })
+            return
+        }
+    }
+    var reportArgs = texts.NewList()
+    reportArgs.Append("perf")
+    reportArgs.Append("report")
+    reportArgs.Append("-i")
+    reportArgs.Append(text.Copy(dataPath))
+    reportArgs.Append("--stdio")
+    reportArgs.Append("--no-children")
+    reportArgs.Append("--sort")
+    reportArgs.Append("comm,symbol")
+    reportArgs.Append("--percent-limit")
+    reportArgs.Append("1")
+    var outputText = ""
+    match sinty.RunCommand(reportArgs, sinty.CommandFlagsCapture()) {
+        Ok(reported): { outputText = text.Copy(reported.Output) }
+        Err(problem): { discard problem }
+    }
+    var lines = texts.NewList()
+    const outputLines = texts.Split(outputText, 10)
+    var kept = 0
+    var i = 0
+    while i < outputLines.Len() && kept < 40 {
+        const l = shellStrTrim(outputLines.At(i))
+        i = i + 1
+        if l == "" || text.StartsWith(l, "#") || !text.Contains(l, "%") { continue }
+        lines.Append(text.Copy(l))
+        kept = kept + 1
+    }
+    var joined = ""
+    if kept > 0 {
+        joined = texts.Join(lines, "\n")
+    } else {
+        joined = gio.Gettext("No samples were recorded.")
+    }
+    devProfilerStateEdit(key, fn(&st devProfilerPageState) void capture(joined, dataPath) {
+        st.PerfOutput.SetLabel(joined)
+        st.PerfBtn.SetSensitive(true)
+        discard fs.RemoveFile(dataPath)
+        discard fs.RemoveFile(dataPath + ".old")
+    })
+}
+
+fn NewDevProfilerPage(sv SettingsView) DevProfilerPage {
+    const page = NewSettingsPage(gio.Gettext("Profiler"))
+    page.SetBackVisible(true)
+    const key = page.key()
+    const keyBack = text.Copy(key)
+    discard page.OnBackClicked(fn() void capture($keyBack, sv) {
+        devProfilerStop(keyBack)
+        sv.NavigateTo("developer")
+    })
+    const ncpu = devProfilerCpuCount()
+    var pageKb i64 = 4
+    const pageSize = sinty.PageSizeBytes()
+    if pageSize > 0 { pageKb = pageSize / 1024 }
+
+    const control = sinty.NewPreferencesGroup(gio.Gettext("Recording"))
+    control.SetDescription(gio.Gettext("Samples every process twice a second and ranks what used the processor while recording."))
+    const row = sinty.NewActionRow(gio.Gettext("System Activity"), gio.Gettext("Not recording"))
+    const status = sit.NewLabel("")
+    status.AddCssClass("dim-label")
+    status.SetValign(sit.Align.Center)
+    row.AddSuffix(status.AsWidget())
+    const recordBtn = sit.NewButtonWithLabel(gio.Gettext("Record"))
+    recordBtn.AddCssClass("pill")
+    recordBtn.AddCssClass("suggested-action")
+    recordBtn.SetValign(sit.Align.Center)
+    const keyRecord = text.Copy(key)
+    discard recordBtn.OnClicked(fn() void capture($keyRecord) {
+        var running = false
+        devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(keyRecord, &running) {
+                discard table.Visit(text.Copy(keyRecord), fn(st devProfilerPageState) void capture(&running) { running = st.Timer != 0 })
+            })
+        if running {
+            devProfilerStop(keyRecord)
+        } else {
+            devProfilerStart(keyRecord)
+        }
+    })
+    row.AddSuffix(recordBtn.AsWidget())
+    control.AddRow(row.Row)
+    page.AddGroup(control.Root)
+
+    const charts = sinty.NewPreferencesGroup(gio.Gettext("Timeline"))
+    const cpuRow = sinty.NewActionRow(gio.Gettext("Processor"), gio.Gettext("Total use of all cores"))
+    const cpuLine = sinty.NewSparkLine(120, "")
+    cpuLine.Area.SetSizeRequest(220, 36)
+    cpuRow.AddSuffix(cpuLine.Area)
+    charts.AddRow(cpuRow.Row)
+    const memRow = sinty.NewActionRow(gio.Gettext("Memory"), gio.Gettext("Used memory"))
+    const memLine = sinty.NewSparkLine(120, "")
+    memLine.Area.SetSizeRequest(220, 36)
+    memRow.AddSuffix(memLine.Area)
+    charts.AddRow(memRow.Row)
+    page.AddGroup(charts.Root)
+
+    const results = sinty.NewDescribedPreferencesGroup(gio.Gettext("Busiest Processes"), gio.Gettext("Start a recording to see which processes and threads use the processor."))
+    results.SetDescription("")
+    page.AddGroup(results.Root)
+
+    const perfGroup = sinty.NewPreferencesGroup(gio.Gettext("Call Stacks"))
+    const havePerf = gio.FindProgramInPath("perf") != ""
+    var perfDesc = gio.Gettext("Install perf to sample call stacks and find the hottest functions.")
+    if havePerf { perfDesc = gio.Gettext("Samples the call stacks of the whole system for ten seconds with perf and lists the hottest functions.") }
+    perfGroup.SetDescription(perfDesc)
+    const perfRow = sinty.NewActionRow(gio.Gettext("Capture Call Stacks"), gio.Gettext("Ten seconds"))
+    const perfBtn = sit.NewButtonWithLabel(gio.Gettext("Capture"))
+    perfBtn.AddCssClass("pill")
+    perfBtn.SetValign(sit.Align.Center)
+    perfBtn.SetSensitive(havePerf)
+    const keyPerf = text.Copy(key)
+    discard perfBtn.OnClicked(fn() void capture($keyPerf) { devProfilerCapturePerf(keyPerf) })
+    perfRow.AddSuffix(perfBtn.AsWidget())
+    perfGroup.AddRow(perfRow.Row)
+    const perfOutput = sit.NewLabel("")
+    perfOutput.AddCssClass("monospace")
+    perfOutput.SetXalign(0.0)
+    perfOutput.SetSelectable(true)
+    perfOutput.SetWrap(true)
+    perfOutput.SetWrapMode(sit.WrapMode.Char)
+    perfOutput.AsWidget().SetVisible(false)
+    perfOutput.SetMarginStart(12)
+    perfOutput.SetMarginEnd(12)
+    perfOutput.SetMarginTop(8)
+    page.AddGroup(perfGroup.Root)
+    page.AddWidget(perfOutput.AsWidget())
+
+    devProfilerPages.Edit(fn(&table col.Map<devProfilerPageState>) void capture(key, sv, recordBtn, status, cpuLine, memLine, results, perfOutput, perfBtn, ncpu, pageKb) {
+        table.Set(key, devProfilerPageState {
+            View = sv
+            RecordBtn = recordBtn
+            Status = status
+            CpuLine = cpuLine
+            MemLine = memLine
+            Results = results
+            ResultRows = col.NewVec<sit.WidgetRef>()
+            Procs = col.NewMap<devProfilerSample>()
+            LastTotal = 0
+            Started = 0
+            Timer = 0
+            Ncpu = ncpu
+            PageKb = pageKb
+            PerfOutput = perfOutput
+            PerfBtn = perfBtn
+        })
+    })
+    const keyUnmap = text.Copy(key)
+    discard page.AsWidget().OnUnmap(fn() void capture($keyUnmap) { devProfilerStop(keyUnmap) })
+    DevProfilerPage { key = key Page = page }
+}

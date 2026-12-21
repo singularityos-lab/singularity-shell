@@ -1,0 +1,975 @@
+package shell
+
+import std.bytes as bytes
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+import xdg
+
+/// MobilePage.PAGE.
+fn MobilePageId() String { "network-mobile" }
+
+/// EsimPage.PAGE.
+fn EsimPageId() String { "network-esim" }
+
+/// ModemPage.PAGE.
+fn ModemPageId() String { "dev-modem" }
+
+struct mobileSubpageState {
+    sv SettingsView
+    mobile services.MobileNetwork
+    resultGroup sinty.PreferencesGroup
+    resultRow sinty.ActionRow
+    changedId i32
+}
+
+@threadlocal
+var mobileSubpages col.Map<mobileSubpageState> = col.NewMap<mobileSubpageState>()
+
+fn mobileProblemSummary(failure String) String {
+    match services.ModemProblemOf(failure) {
+        Unauthorized: gio.Gettext("Permission denied")
+        NotRegistered: gio.Gettext("Not registered on a mobile network")
+        IncorrectPassword: gio.Gettext("Incorrect code or password")
+        NoEsimChip: gio.Gettext("No eSIM chip found")
+        NoEsimProfile: gio.Gettext("eSIM profile not found")
+        EsimActive: gio.Gettext("Disable this eSIM profile before removing it")
+        InvalidActivationCode: gio.Gettext("Invalid activation code")
+        ConfirmationNeeded: gio.Gettext("A confirmation code is required")
+        InvalidName: gio.Gettext("Profile name is too long")
+        InvalidAccessPoint: gio.Gettext("Invalid access point name")
+        ServiceMissing: gio.Gettext("Mobile network service is not running")
+        TimedOut: gio.Gettext("The modem did not respond in time")
+        Other: text.Copy(failure)
+    }
+}
+
+/// MobileSubpage.
+struct MobileSubpage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn share(self) MobileSubpage {
+        MobileSubpage { Page = self.Page }
+    }
+
+    fn report(self, title String, detail String) void {
+        const k = self.key()
+        mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture(k, title, detail) {
+            discard t.Visit(k, fn(s mobileSubpageState) void capture(title, detail) {
+                    s.resultRow.SetTitle(title)
+                    s.resultRow.SetSubtitle(detail)
+                    s.resultGroup.Root.SetVisible(true)
+                })
+        })
+        self.Page.Scroller.GetVadjustment().SetValue(0.0)
+    }
+
+    fn actionRow(self, group sinty.PreferencesGroup, title String, subtitle String, icon String) sinty.ActionRow {
+        discard self
+        const row = sinty.NewActionRow(title, subtitle)
+        if icon != "" { row.SetIconName(icon) }
+        row.Row.SetActivatable(true)
+        group.AddRow(row.Row)
+        row
+    }
+
+    fn linkRow(self, group sinty.PreferencesGroup, title String, subtitle String, icon String, page String) sinty.ActionRow {
+        const row = self.actionRow(group, title, subtitle, icon)
+        row.AddSuffix(PermissionRowsChevron())
+        const k = self.key()
+        const pageName = text.Copy(page)
+        row.OnActivated(fn() void capture($k, $pageName) {
+            mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture(k, pageName) {
+                    discard t.Visit(k, fn(s mobileSubpageState) void capture(pageName) { s.sv.NavigateTo(pageName) })
+                })
+        })
+        row
+    }
+
+    fn apply(self, command services.MobileCommand, args Option<sinty.Variant>, doneText String, busy Option<sit.WidgetRef>, $after fn(Option<sinty.Variant>) void) void {
+        match busy {
+            Some(w): w.SetSensitive(false)
+            None: {}
+        }
+        self.report(gio.Gettext("Working…"), "")
+        const sub = self.share()
+        const subShare1 = sub.share()
+        const doneCopy = text.Copy(doneText)
+        services.MobileNetworkDefault().Run(command, args, fn(reply Option<sinty.Variant>, failure String) void capture(subShare1, $doneCopy, busy, $after) {
+            if failure != "" {
+                subShare1.report(gio.Gettext("That did not work"), mobileProblemSummary(failure))
+            } else {
+                subShare1.report(doneCopy, "")
+            }
+            match busy {
+                Some(w): w.SetSensitive(true)
+                None: {}
+            }
+            after(reply)
+        })
+    }
+}
+
+fn mobileSyncSummary(mobile services.MobileNetwork, stateRow sinty.ActionRow, fwRow sinty.ActionRow) void {
+    stateRow.SetSubtitle(MobilePageSummary(mobile))
+    fwRow.SetSubtitle(mobile.Revision())
+    fwRow.Row.SetVisible(mobile.Revision() != "")
+}
+
+fn newMobileSubpage(sv SettingsView, title String, parent String) MobileSubpage {
+    const page = NewSettingsPage(title)
+    const mobile = services.MobileNetworkDefault()
+    const parentName = text.Copy(parent)
+    discard page.OnBackClicked(fn() void capture(sv, $parentName) { sv.NavigateTo(parentName) })
+    const resultGroup = sinty.NewPreferencesGroup(gio.Gettext("Last Action"))
+    const resultRow = sinty.NewActionRow("", "")
+    resultGroup.AddRow(resultRow.Row)
+    resultGroup.Root.SetVisible(false)
+    page.AddGroup(resultGroup.AsWidget())
+    const sub = MobileSubpage { Page = page }
+    const k = sub.key()
+    mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture(k, sv, mobile, resultGroup, resultRow) {
+        t.Set(k, mobileSubpageState { sv = sv mobile = mobile resultGroup = resultGroup resultRow = resultRow changedId = 0 })
+    })
+    sub
+}
+
+struct mobilePageState {
+    statusRow sinty.ActionRow
+    signalRow sinty.ActionRow
+    callsRow sinty.ActionRow
+    radioRow sinty.SwitchRow
+    dataRow sinty.SwitchRow
+    roamingRow sinty.SwitchRow
+    lteRow sinty.SwitchRow
+    usageRow sinty.ActionRow
+    apnRow sinty.EntryRow
+    pinGroup sinty.PreferencesGroup
+    operatorsBox sit.Box
+    pinRow sinty.EntryRow
+    pukRow sinty.EntryRow
+    newPinRow sinty.EntryRow
+    unblockRow sinty.ActionRow
+    currentPinRow sinty.EntryRow
+    nextPinRow sinty.EntryRow
+    changePinRow sinty.ActionRow
+    syncing bool
+}
+
+@threadlocal
+var mobilePages col.Map<mobilePageState> = col.NewMap<mobilePageState>()
+
+/// MobilePage.
+struct MobilePage {
+    Sub MobileSubpage
+
+    fn key(self) String { self.Sub.key() }
+
+    fn state(self) Option<mobilePageState> {
+        const k = self.key()
+        var found Option<mobilePageState> = .None
+        mobilePages.Edit(fn(&t col.Map<mobilePageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s mobilePageState) void capture(&found) { found = .Some(s) })
+        })
+        found
+    }
+
+    fn bindSwitch(self, row sinty.SwitchRow, command services.MobileCommand) void {
+        const mp = self.share()
+        const mpShare2 = mp.share()
+        discard row.Switch.OnActive(fn() void capture($mpShare2, row, command) {
+            const st = mpShare2.state() else { return }
+            if st.syncing return
+            const mpShare1 = mpShare2.share()
+            mpShare2.Sub.apply(command, .Some(sinty.VariantTuple1(sinty.VariantBool(row.Active()))),
+                gio.Gettext("Saved"), .Some(row.Action.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture($mpShare1) {
+                    discard r
+                    mpShare1.sync()
+                })
+        })
+    }
+
+    fn searchNetworks(self, row sit.WidgetRef) void {
+        row.SetSensitive(false)
+        self.Sub.report(gio.Gettext("Searching…"), "")
+        const mp = self.share()
+        const mpShare1 = mp.share()
+        services.MobileNetworkDefault().SearchOperators(fn(list col.Vec<services.MobileOperator>, failure String) void capture($mpShare1, row) {
+            if failure != "" {
+                mpShare1.Sub.report(gio.Gettext("The search did not work"), mobileProblemSummary(failure))
+            } else {
+                mpShare1.showOperators(list)
+                mpShare1.Sub.report(gio.Gettext("Search finished"), "")
+            }
+            row.SetSensitive(true)
+        })
+    }
+
+    fn showOperators(self, found col.Vec<services.MobileOperator>) void {
+        const st = self.state() else { return }
+        var child = st.operatorsBox.GetFirstChild()
+        while true {
+            const c = child else { break }
+            st.operatorsBox.Remove(c)
+            child = st.operatorsBox.GetFirstChild()
+        }
+        const group = sinty.NewPreferencesGroup(gio.Gettext("Networks Found"))
+        if found.Len() == 0 {
+            group.AddRow(sinty.NewActionRow(gio.Gettext("No network found"), "").Row)
+        }
+        const mobile = services.MobileNetworkDefault()
+        const mp = self.share()
+        var i = 0
+        while i < found.Len() {
+            const mpShare3 = mp.share()
+            found.Visit(i, fn(op services.MobileOperator) void capture($mpShare3, mobile, group) {
+                var opState = ""
+                if op.Status == 2 {
+                    opState = gio.Gettext("In use")
+                } else {
+                    if op.Status == 3 { opState = gio.Gettext("Not allowed for this SIM") }
+                }
+                var title = text.Copy(op.Code)
+                if op.Status == 2 && mobile.OperatorName() != "" { title = mobile.OperatorName() }
+                const row = mpShare3.Sub.actionRow(group, title, opState, "network-cellular-symbolic")
+                const code = text.Copy(op.Code)
+                const mpShare2 = mpShare3.share()
+                row.OnActivated(fn() void capture($mpShare2, $code, row) {
+                        const mpShare1 = mpShare2.share()
+                        mpShare2.Sub.apply(.SelectNetwork, .Some(sinty.VariantTuple1(sinty.VariantText(code))),
+                            gio.Gettext("Network chosen"), .Some(row.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture($mpShare1) {
+                                discard r
+                                mpShare1.sync()
+                            })
+                    })
+            })
+            i += 1
+        }
+        st.operatorsBox.Append(group.Root)
+    }
+
+    fn unblock(self) void {
+        const st = self.state() else { return }
+        if st.pukRow.Text() == "" || st.newPinRow.Text() == "" {
+            self.Sub.report(gio.Gettext("Enter the PUK and a new PIN"), "")
+            return
+        }
+        const mp = self.share()
+        const mpShare1 = mp.share()
+        self.Sub.apply(.SendPuk, .Some(sinty.VariantTuple2(sinty.VariantText(st.pukRow.Text()), sinty.VariantText(st.newPinRow.Text()))),
+            gio.Gettext("SIM unblocked"), .Some(st.unblockRow.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture($mpShare1) {
+                discard r
+                mpShare1.sync()
+            })
+        st.pukRow.SetText("")
+        st.newPinRow.SetText("")
+    }
+
+    fn changePin(self) void {
+        const st = self.state() else { return }
+        if st.currentPinRow.Text() == "" || st.nextPinRow.Text() == "" {
+            self.Sub.report(gio.Gettext("Enter the current PIN and a new one"), "")
+            return
+        }
+        const mp = self.share()
+        const mpShare1 = mp.share()
+        self.Sub.apply(.ChangePin, .Some(sinty.VariantTuple2(sinty.VariantText(st.currentPinRow.Text()), sinty.VariantText(st.nextPinRow.Text()))),
+            gio.Gettext("SIM PIN changed"), .Some(st.changePinRow.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture($mpShare1) {
+                discard r
+                mpShare1.sync()
+            })
+        st.currentPinRow.SetText("")
+        st.nextPinRow.SetText("")
+    }
+
+    fn sync(self) void {
+        const k = self.key()
+        mobilePages.Edit(fn(&t col.Map<mobilePageState>) void capture(k) {
+            discard t.Edit(k, fn(&s mobilePageState) void { s.syncing = true })
+        })
+        const st = self.state() else { return }
+        const mobile = services.MobileNetworkDefault()
+        st.statusRow.SetSubtitle(MobilePageSummary(mobile))
+        const netGen = mobilePageGeneration(mobile.Technology())
+        st.signalRow.Row.SetVisible(netGen != "")
+        st.signalRow.SetSubtitle(netGen + ", " + format.U32(mobile.SignalQuality()) + "%")
+        st.callsRow.Row.SetVisible(mobile.HasVoice())
+        var callsSub = gio.Gettext("Not ready, emergency calls only")
+        if mobile.CallsReady() { callsSub = gio.Gettext("Ready") }
+        st.callsRow.SetSubtitle(callsSub)
+        st.radioRow.SetActive(mobile.Available() && mobile.State() != 3)
+        st.radioRow.Action.Row.SetSensitive(mobile.Available())
+        st.dataRow.SetActive(mobile.DataEnabled())
+        st.roamingRow.SetActive(mobile.RoamingEnabled())
+        st.lteRow.SetActive(mobile.LteOnly())
+        st.lteRow.Action.Row.SetVisible(mobile.HasModes())
+        st.usageRow.Row.SetVisible(mobile.HasUsage())
+        st.usageRow.SetSubtitle(format.U64(mobile.DataUsed()) + " B")
+        const hasSettings = mobile.HasSettings()
+        st.dataRow.Action.Row.SetSensitive(hasSettings)
+        st.roamingRow.Action.Row.SetSensitive(hasSettings)
+        st.apnRow.Row.SetSensitive(hasSettings)
+        if !st.apnRow.Entry.HasFocus() { st.apnRow.SetText(mobile.Apn()) }
+        const canChange = mobile.UnlockRequired() == 1 && !mobile.SimMissing()
+        st.pinGroup.Root.SetVisible(mobile.UnlockRequired() == 2 || mobile.UnlockRequired() == 4 || canChange)
+        st.currentPinRow.Row.SetVisible(canChange)
+        st.nextPinRow.Row.SetVisible(canChange)
+        st.changePinRow.Row.SetVisible(canChange)
+        st.pinRow.Row.SetVisible(mobile.UnlockRequired() == 2)
+        st.pukRow.Row.SetVisible(mobile.UnlockRequired() == 4)
+        st.newPinRow.Row.SetVisible(mobile.UnlockRequired() == 4)
+        st.unblockRow.Row.SetVisible(mobile.UnlockRequired() == 4)
+        mobilePages.Edit(fn(&t col.Map<mobilePageState>) void capture(k) {
+            discard t.Edit(k, fn(&s mobilePageState) void { s.syncing = false })
+        })
+    }
+
+    fn share(self) MobilePage { MobilePage { Sub = self.Sub } }
+}
+
+/// MobilePage.summary.
+fn MobilePageSummary(mobile services.MobileNetwork) String {
+    if !mobile.Available() return gio.Gettext("Modem not responding")
+    if mobile.UnlockRequired() == 2 return gio.Gettext("SIM PIN needed")
+    if mobile.UnlockRequired() == 4 return gio.Gettext("SIM blocked")
+    if mobile.SimMissing() return gio.Gettext("No active SIM or eSIM")
+    if mobile.State() == -1 return gio.Gettext("Could not connect")
+    if mobile.State() == 1 return gio.Gettext("Starting")
+    if mobile.State() == 3 return gio.Gettext("Off")
+    if mobile.Registration() == 3 return gio.Gettext("The network refused this SIM")
+    if mobile.Registration() != 1 && mobile.Registration() != 5 return gio.Gettext("Searching for a network")
+    var name = gio.Gettext("Connected")
+    if mobile.OperatorName() != "" { name = mobile.OperatorName() }
+    if mobile.Roaming() return gio.StrdupPrintf(gio.Gettext("%s, roaming"), [gio.PrintfS(name)])
+    name
+}
+
+fn mobilePageGeneration(technology u32) String {
+    if (technology & 32768) != 0 return "5G"
+    if (technology & 16384) != 0 return "4G"
+    if (technology & 992) != 0 return "3G"
+    if technology != 0 return "2G"
+    ""
+}
+
+/// new MobilePage(view).
+fn NewMobilePage(sv SettingsView) MobilePage {
+    const sub = newMobileSubpage(sv, gio.Gettext("Mobile Network"), "network")
+    const connection = sinty.NewPreferencesGroup(gio.Gettext("Connection"))
+    const statusRow = sinty.NewActionRow(gio.Gettext("Carrier"), "")
+    statusRow.SetIconName("network-cellular-symbolic")
+    connection.AddRow(statusRow.Row)
+    const signalRow = sinty.NewActionRow(gio.Gettext("Signal"), "")
+    connection.AddRow(signalRow.Row)
+    const callsRow = sinty.NewActionRow(gio.Gettext("Calls over 4G (VoLTE)"), "")
+    connection.AddRow(callsRow.Row)
+    const radioRow = sinty.NewSwitchRow(gio.Gettext("Mobile Network"), gio.Gettext("Calls, messages and data"), false)
+    connection.AddRow(radioRow.Action.Row)
+    sub.Page.AddGroup(connection.AsWidget())
+
+    const pinGroup = sinty.NewPreferencesGroup(gio.Gettext("SIM Lock"))
+    const pinRow = sinty.NewPasswordRow(gio.Gettext("SIM PIN"), "")
+    pinGroup.AddRow(pinRow.Row)
+    const pukRow = sinty.NewPasswordRow(gio.Gettext("PUK from Your Carrier"), "")
+    pinGroup.AddRow(pukRow.Row)
+    const newPinRow = sinty.NewPasswordRow(gio.Gettext("New SIM PIN"), "")
+    pinGroup.AddRow(newPinRow.Row)
+    const unblockRow = sub.actionRow(pinGroup, gio.Gettext("Unblock SIM"), gio.Gettext("Too many wrong PUKs disable the SIM for good"), "dialog-password-symbolic")
+    const currentPinRow = sinty.NewPasswordRow(gio.Gettext("Current SIM PIN"), "")
+    pinGroup.AddRow(currentPinRow.Row)
+    const nextPinRow = sinty.NewPasswordRow(gio.Gettext("New SIM PIN"), "")
+    pinGroup.AddRow(nextPinRow.Row)
+    const changePinRow = sub.actionRow(pinGroup, gio.Gettext("Change SIM PIN"), gio.Gettext("Too many wrong PINs block the SIM"), "dialog-password-symbolic")
+    pinGroup.Root.SetVisible(false)
+    sub.Page.AddGroup(pinGroup.AsWidget())
+
+    const sims = sinty.NewPreferencesGroup(gio.Gettext("SIMs"))
+    discard sub.linkRow(sims, gio.Gettext("eSIM"), gio.Gettext("Add, switch, rename and delete"), "media-flash-symbolic", EsimPageId())
+    const useEsim = sub.actionRow(sims, gio.Gettext("Use the eSIM"), gio.Gettext("Moves the line to the built-in chip"), "media-flash-symbolic")
+    const useSim = sub.actionRow(sims, gio.Gettext("Use the SIM Card"), gio.Gettext("Moves the line to the card tray"), "media-flash-symbolic")
+    sub.Page.AddGroup(sims.AsWidget())
+
+    const choice = sinty.NewPreferencesGroup(gio.Gettext("Carrier Selection"))
+    const automatic = sub.actionRow(choice, gio.Gettext("Choose Automatically"), "", "emblem-ok-symbolic")
+    const search = sub.actionRow(choice, gio.Gettext("Search Networks"), gio.Gettext("Can take up to three minutes"), "system-search-symbolic")
+    sub.Page.AddGroup(choice.AsWidget())
+    const operatorsBox = sit.NewBox(.Vertical, 0)
+    sub.Page.AddWidget(operatorsBox)
+
+    const data = sinty.NewPreferencesGroup(gio.Gettext("Mobile Data"))
+    const dataRow = sinty.NewSwitchRow(gio.Gettext("Mobile Data"), gio.Gettext("Internet away from Wi-Fi"), false)
+    data.AddRow(dataRow.Action.Row)
+    const roamingRow = sinty.NewSwitchRow(gio.Gettext("Data Roaming"), gio.Gettext("Your carrier may charge for data abroad"), false)
+    data.AddRow(roamingRow.Action.Row)
+    const lteRow = sinty.NewSwitchRow(gio.Gettext("4G Only"), gio.Gettext("No signal where there is no 4G"), false)
+    data.AddRow(lteRow.Action.Row)
+    const usageRow = sinty.NewActionRow(gio.Gettext("Used This Month"), "")
+    data.AddRow(usageRow.Row)
+    const apnRow = sinty.NewEntryRow(gio.Gettext("Access Point Name"), "")
+    apnRow.Entry.SetPlaceholderText(gio.Gettext("Automatic"))
+    data.AddRow(apnRow.Row)
+    sub.Page.AddGroup(data.AsWidget())
+
+    const device = sinty.NewPreferencesGroup(gio.Gettext("Identifiers and Help"))
+    const imeiRow = sub.actionRow(device, gio.Gettext("IMEI"), gio.Gettext("Tap to show"), "phone-symbolic")
+    discard sub.linkRow(device, gio.Gettext("Modem Recovery"), gio.Gettext("Restart, lines, requests and diagnostics"), "view-refresh-symbolic", ModemPageId())
+    sub.Page.AddGroup(device.AsWidget())
+
+    const mp = MobilePage { Sub = sub }
+    const k = mp.key()
+    mobilePages.Edit(fn(&t col.Map<mobilePageState>) void capture(k, statusRow, signalRow, callsRow, radioRow, dataRow, roamingRow, lteRow, usageRow, apnRow, pinGroup, operatorsBox, pinRow, pukRow, newPinRow, unblockRow, currentPinRow, nextPinRow, changePinRow) {
+        t.Set(k, mobilePageState {
+            statusRow = statusRow signalRow = signalRow callsRow = callsRow radioRow = radioRow
+            dataRow = dataRow roamingRow = roamingRow lteRow = lteRow usageRow = usageRow apnRow = apnRow
+            pinGroup = pinGroup operatorsBox = operatorsBox pinRow = pinRow pukRow = pukRow newPinRow = newPinRow
+            unblockRow = unblockRow currentPinRow = currentPinRow nextPinRow = nextPinRow changePinRow = changePinRow
+            syncing = false
+        })
+    })
+    discard pinRow.Entry.OnActivate(fn() void capture(mp, pinRow) {
+        if pinRow.Text() == "" return
+        mp.Sub.apply(.SendPin, .Some(sinty.VariantTuple1(sinty.VariantText(pinRow.Text()))),
+            gio.Gettext("SIM unlocked"), .Some(pinRow.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp) {
+                discard r
+                mp.sync()
+            })
+        pinRow.SetText("")
+    })
+    discard newPinRow.Entry.OnActivate(fn() void capture(mp) { mp.unblock() })
+    unblockRow.OnActivated(fn() void capture(mp) { mp.unblock() })
+    discard nextPinRow.Entry.OnActivate(fn() void capture(mp) { mp.changePin() })
+    changePinRow.OnActivated(fn() void capture(mp) { mp.changePin() })
+    useEsim.OnActivated(fn() void capture(mp, useEsim) {
+        mp.Sub.apply(.SelectSlot, .Some(sinty.VariantTuple1(sinty.VariantUint32(services.MobileNetworkEsimSlot()))),
+            gio.Gettext("Switching to the eSIM, the modem is restarting"), .Some(useEsim.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp) {
+                discard r
+                mp.sync()
+            })
+    })
+    useSim.OnActivated(fn() void capture(mp, useSim) {
+        mp.Sub.apply(.SelectSlot, .Some(sinty.VariantTuple1(sinty.VariantUint32(services.MobileNetworkSimSlot()))),
+            gio.Gettext("Switching to the SIM card, the modem is restarting"), .Some(useSim.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp) {
+                discard r
+                mp.sync()
+            })
+    })
+    automatic.OnActivated(fn() void capture(mp, automatic) {
+        mp.Sub.apply(.SelectNetwork, .Some(sinty.VariantTuple1(sinty.VariantText(""))),
+            gio.Gettext("The modem chooses the network"), .Some(automatic.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp) {
+                discard r
+                mp.sync()
+            })
+    })
+    search.OnActivated(fn() void capture(mp, search) { mp.searchNetworks(search.Row.AsWidget()) })
+    discard apnRow.Entry.OnActivate(fn() void capture(mp, apnRow) {
+        mp.Sub.apply(.SetApn, .Some(sinty.VariantTuple1(sinty.VariantText(gio.StrStrip(apnRow.Text())))),
+            gio.Gettext("Access point saved"), .Some(apnRow.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp) {
+                discard r
+                mp.sync()
+            })
+    })
+    imeiRow.OnActivated(fn() void capture(mp, imeiRow) {
+        mp.Sub.apply(.GetImei, .None, gio.Gettext("IMEI shown"), .Some(imeiRow.Row.AsWidget()), fn(r Option<sinty.Variant>) void capture(mp, imeiRow) {
+                match r {
+                    Some(v): imeiRow.SetSubtitle(v.At(0).Text())
+                    None: {}
+                }
+                mp.sync()
+            })
+    })
+    mp.bindSwitch(radioRow, .SetRadio)
+    mp.bindSwitch(dataRow, .SetData)
+    mp.bindSwitch(roamingRow, .SetRoaming)
+    mp.bindSwitch(lteRow, .SetLteOnly)
+    const mobile = services.MobileNetworkDefault()
+    const cid = mobile.OnChanged(fn() void capture(mp) { mp.sync() })
+    const kDestroy = text.Copy(k)
+    discard sub.Page.Root.OnDestroy(fn() void capture(mobile, cid, $kDestroy) {
+        mobile.DisconnectChanged(cid)
+        const k1 = text.Copy(kDestroy)
+        const k2 = text.Copy(kDestroy)
+        mobilePages.Edit(fn(&t col.Map<mobilePageState>) void capture($k1) { discard t.Remove(k1) })
+        mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture($k2) { discard t.Remove(k2) })
+    })
+    mp.sync()
+    mobile.Refresh(fn() void {})
+    mp
+}
+
+struct esimPageState {
+    profilesBox sit.Box
+    codeRow sinty.EntryRow
+    confirmationRow sinty.EntryRow
+    profiles col.Vec<services.MobileProfile>
+}
+
+@threadlocal
+var esimPages col.Map<esimPageState> = col.NewMap<esimPageState>()
+
+fn esimPageRead<R>(key String, $fallback R, read fn(&esimPageState) R) R {
+    var result Option<R> = .None
+    esimPages.Edit(fn(&t col.Map<esimPageState>) void capture(key, read, &result) {
+        discard t.Edit(key, fn(&s esimPageState) void capture(read, &result) { result = .Some(read(&s)) })
+    })
+    const found = result else { return fallback }
+    found
+}
+
+/// EsimPage.
+struct EsimPage {
+    Sub MobileSubpage
+
+    fn share(self) EsimPage { EsimPage { Sub = self.Sub.share() } }
+
+    fn setProfiles(self, $profiles col.Vec<services.MobileProfile>) void {
+        const k = self.Sub.key()
+        var kept Option<col.Vec<services.MobileProfile>> = .Some(profiles)
+        esimPages.Edit(fn(&t col.Map<esimPageState>) void capture(k, &kept) {
+            discard t.Edit(k, fn(&s esimPageState) void capture(&kept) {
+                const given = replace kept with .None else { return }
+                s.profiles = given
+            })
+        })
+        self.showProfiles()
+    }
+
+    fn profiles(self) col.Vec<services.MobileProfile> {
+        esimPageRead<col.Vec<services.MobileProfile>>(self.Sub.key(), col.NewVec<services.MobileProfile>(), fn(&s esimPageState) col.Vec<services.MobileProfile> {
+            var list = col.NewVec<services.MobileProfile>()
+            s.profiles.Each(fn(index i32, profile services.MobileProfile) void capture(&list) {
+                discard index
+                list.Push(esimCopyProfile(profile))
+            })
+            list
+        })
+    }
+
+    fn paste(self, codeRow sinty.EntryRow) void {
+        const display = sit.DisplayGetDefault() else { return }
+        const page = self.share()
+        display.GetClipboard().ReadTextAsync(.None, fn(source sit.Clipboard, $result sit.ClipboardReadResult) void capture($page, codeRow) {
+            match source.ReadTextFinish($result) {
+                Ok(found): { codeRow.SetText(gio.StrStrip(found)) }
+                Err(problem): {
+                    discard problem
+                    page.Sub.report(gio.Gettext("Nothing to paste"), "")
+                }
+            }
+        })
+    }
+
+    fn install(self, codeRow sinty.EntryRow, confirmationRow sinty.EntryRow, busy sit.WidgetRef) void {
+        const code = gio.StrStrip(codeRow.Text())
+        if code == "" {
+            self.Sub.report(gio.Gettext("Enter the activation code first"), "")
+            return
+        }
+        const page = self.share()
+        self.Sub.apply(.AddProfile, .Some(sinty.VariantTuple2(sinty.VariantText(code), sinty.VariantText(confirmationRow.Text()))),
+            gio.Gettext("eSIM added. Turn it on below."), .Some(busy), fn(reply Option<sinty.Variant>) void capture($page, codeRow, confirmationRow) {
+                if reply.IsNone() return
+                codeRow.SetText("")
+                confirmationRow.SetText("")
+                page.reload()
+            })
+    }
+
+    fn change(self, command services.MobileCommand, args sinty.Variant, doneText String, busy sit.WidgetRef) void {
+        const page = self.share()
+        const iccid = args.At(0).Text()
+        self.Sub.apply(command, .Some(args.Copy()), doneText, .Some(busy), fn(reply Option<sinty.Variant>) void capture($page, $iccid, command) {
+            if !reply.IsNone() {
+                match command {
+                    EnableProfile: {
+                        page.markActive(iccid)
+                        return
+                    }
+                    DisableProfile: {
+                        page.markActive("")
+                        return
+                    }
+                    _: {}
+                }
+            }
+            page.reload()
+        })
+    }
+
+    fn markActive(self, iccid String) void {
+        var updated = col.NewVec<services.MobileProfile>()
+        self.profiles().Each(fn(index i32, profile services.MobileProfile) void capture(iccid, &updated) {
+            discard index
+            var entry = esimCopyProfile(profile)
+            entry.Enabled = text.Equal(profile.Iccid, iccid)
+            updated.Push($entry)
+        })
+        self.setProfiles($updated)
+    }
+
+    fn reload(self) void {
+        const page = self.share()
+        services.MobileNetworkDefault().ListProfiles(fn(found col.Vec<services.MobileProfile>, failure String) void capture($page) {
+            if failure != "" {
+                page.Sub.report(gio.Gettext("The eSIMs could not be read"), mobileProblemSummary(failure))
+                return
+            }
+            var list = col.NewVec<services.MobileProfile>()
+            found.Each(fn(index i32, profile services.MobileProfile) void capture(&list) {
+                discard index
+                list.Push(esimCopyProfile(profile))
+            })
+            page.setProfiles($list)
+        })
+    }
+
+    fn showProfiles(self) void {
+        const box = esimPageRead<Option<sit.Box>>(self.Sub.key(), .None, fn(&s esimPageState) Option<sit.Box> { .Some(s.profilesBox) }) else { return }
+        while true {
+            const child = box.GetFirstChild() else { break }
+            box.Remove(child)
+        }
+        const profiles = self.profiles()
+        if profiles.Len() == 0 {
+            const empty = sinty.NewPreferencesGroup(gio.Gettext("Installed"))
+            const none = sinty.NewActionRow(gio.Gettext("No eSIM yet"), "")
+            none.SetIconName("media-flash-symbolic")
+            empty.AddRow(none.Row)
+            box.Append(empty.AsWidget())
+        }
+        const page = self.share()
+        profiles.Each(fn(index i32, profile services.MobileProfile) void capture(page, box) {
+            discard index
+            box.Append(page.buildProfile(profile))
+        })
+    }
+
+    fn buildProfile(self, profile services.MobileProfile) sit.WidgetRef {
+        const group = sinty.NewPreferencesGroup(profile.Title())
+        const useRow = sinty.NewSwitchRow(gio.Gettext("Use This eSIM"), profile.Name, profile.Enabled)
+        const usePage = self.share()
+        const useId = text.Copy(profile.Iccid)
+        discard useRow.Switch.OnActive(fn() void capture($usePage, $useId, useRow) {
+            const command services.MobileCommand = if useRow.Active() { .EnableProfile } else { .DisableProfile }
+            usePage.change(command, sinty.VariantTuple1(sinty.VariantText(useId)), gio.Gettext("Saved. The modem is reloading."), useRow.Action.Row.AsWidget())
+        })
+        group.AddRow(useRow.Action.Row)
+        const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), "")
+        nameRow.SetText(profile.Nickname)
+        nameRow.Entry.SetPlaceholderText(profile.Title())
+        const namePage = self.share()
+        const nameId = text.Copy(profile.Iccid)
+        nameRow.OnEntryActivated(fn() void capture($namePage, $nameId, nameRow) {
+            namePage.change(.RenameProfile, sinty.VariantTuple2(sinty.VariantText(nameId), sinty.VariantText(gio.StrStrip(nameRow.Text()))),
+                gio.Gettext("Renamed"), nameRow.Row.AsWidget())
+        })
+        group.AddRow(nameRow.Row)
+        const deleteRow = sinty.NewConfirmRow(gio.Gettext("Delete eSIM"),
+            if profile.Enabled { gio.Gettext("Turn it off first") } else { gio.Gettext("It cannot be undone and may need a new code from the carrier") },
+            "user-trash-symbolic")
+        deleteRow.Action.Row.SetSensitive(!profile.Enabled)
+        deleteRow.SetConfirmLabel(gio.Gettext("Delete"))
+        const deletePage = self.share()
+        const deleteId = text.Copy(profile.Iccid)
+        deleteRow.OnConfirmed(fn() void capture($deletePage, $deleteId, deleteRow) {
+            deletePage.change(.DeleteProfile, sinty.VariantTuple1(sinty.VariantText(deleteId)), gio.Gettext("eSIM deleted"), deleteRow.Action.Row.AsWidget())
+        })
+        group.AddRow(deleteRow.Action.Row)
+        group.AsWidget()
+    }
+}
+
+fn esimCopyProfile(profile services.MobileProfile) services.MobileProfile {
+    services.MobileProfile {
+        Iccid = text.Copy(profile.Iccid) Name = text.Copy(profile.Name) Nickname = text.Copy(profile.Nickname)
+        Provider = text.Copy(profile.Provider) Enabled = profile.Enabled
+    }
+}
+
+/// new EsimPage(view).
+fn NewEsimPage(sv SettingsView) MobileSubpage {
+    const sub = newMobileSubpage(sv, gio.Gettext("eSIM"), MobilePageId())
+    const profilesBox = sit.NewBox(.Vertical, 0)
+    sub.Page.AddWidget(profilesBox)
+    const add = sinty.NewDescribedPreferencesGroup(gio.Gettext("Add an eSIM"),
+        gio.Gettext("Scan the carrier's QR code with Camera and paste it here, or type the activation code. Adding needs Wi-Fi."))
+    const codeRow = sinty.NewEntryRow(gio.Gettext("Activation Code"), "")
+    codeRow.Entry.SetPlaceholderText("LPA:1$")
+    add.AddRow(codeRow.Row)
+    const confirmationRow = sinty.NewPasswordRow(gio.Gettext("Confirmation Code, if Requested"), "")
+    add.AddRow(confirmationRow.Row)
+    const page = EsimPage { Sub = sub.share() }
+    const k = sub.key()
+    esimPages.Edit(fn(&t col.Map<esimPageState>) void capture(k, profilesBox, codeRow, confirmationRow) {
+        t.Set(k, esimPageState {
+            profilesBox = profilesBox codeRow = codeRow confirmationRow = confirmationRow profiles = col.NewVec<services.MobileProfile>()
+        })
+    })
+    const gone = sub.key()
+    discard sub.Page.Root.OnDestroy(fn() void capture($gone) {
+        const subKey = text.Copy(gone)
+        const pageKey = text.Copy(gone)
+        esimPages.Edit(fn(&t col.Map<esimPageState>) void capture($pageKey) { discard t.Remove(pageKey) })
+        mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture($subKey) { discard t.Remove(subKey) })
+    })
+    const pasteRow = sub.actionRow(add, gio.Gettext("Paste Code"), "", "edit-paste-symbolic")
+    const pastePage = page.share()
+    pasteRow.OnActivated(fn() void capture($pastePage, codeRow) { pastePage.paste(codeRow) })
+    const installRow = sub.actionRow(add, gio.Gettext("Download eSIM"), gio.Gettext("Can take a few minutes"), "list-add-symbolic")
+    const installPage = page.share()
+    installRow.OnActivated(fn() void capture($installPage, codeRow, confirmationRow, installRow) {
+        installPage.install(codeRow, confirmationRow, installRow.Row.AsWidget())
+    })
+    sub.Page.AddGroup(add.AsWidget())
+
+    const chip = sinty.NewPreferencesGroup(gio.Gettext("eSIM Chip"))
+    const eidRow = sub.actionRow(chip, gio.Gettext("EID"), gio.Gettext("Tap to show"), "media-flash-symbolic")
+    eidRow.OnActivated(fn() void capture(sub, eidRow) {
+        sub.apply(.GetEid, .None, gio.Gettext("EID shown"), .Some(eidRow.Row.AsWidget()), fn(reply Option<sinty.Variant>) void capture(eidRow) {
+            match reply {
+                Some(found): eidRow.SetSubtitle(found.At(0).Text())
+                None: {}
+            }
+        })
+    })
+    const notifyRow = sub.actionRow(chip, gio.Gettext("Send Pending Notices"), gio.Gettext("Tells the carrier about added or deleted eSIMs"), "send-to-symbolic")
+    notifyRow.OnActivated(fn() void capture(sub, notifyRow) {
+        sub.apply(.SendNotifications, .None, gio.Gettext("Notices sent"), .Some(notifyRow.Row.AsWidget()), fn(reply Option<sinty.Variant>) void { discard reply })
+    })
+    const reloadRow = sub.actionRow(chip, gio.Gettext("Read the Chip Again"), "", "view-refresh-symbolic")
+    const reloadPage = page.share()
+    reloadRow.OnActivated(fn() void capture($reloadPage) { reloadPage.reload() })
+    sub.Page.AddGroup(chip.AsWidget())
+
+    page.reload()
+    sub
+}
+
+fn modemHexValue(byte u64) u64 {
+    if byte >= 48 && byte <= 57 return byte - 48
+    if byte >= 97 && byte <= 102 return byte - 87
+    if byte >= 65 && byte <= 70 return byte - 55
+    16
+}
+
+fn modemParseHex(source String) Option<col.Vec<u64>> {
+    var digits = col.NewVec<u64>()
+    const length = text.ByteLen(source)
+    var index u64 = 0
+    while index < length {
+        const byte = text.ByteAt(source, index) else { break }
+        index += 1
+        if byte == 58 || byte == 32 || (byte >= 9 && byte <= 13) continue
+        const value = modemHexValue(byte)
+        if value > 15 return .None
+        digits.Push(value)
+    }
+    if digits.Len() % 2 != 0 return .None
+    var found = col.NewVec<u64>()
+    var at = 0
+    while at < digits.Len() {
+        found.Push(modemAt(digits, at) * 16 + modemAt(digits, at + 1))
+        at += 2
+    }
+    .Some(found)
+}
+
+fn modemAt(values col.Vec<u64>, index i32) u64 {
+    var found u64 = 0
+    discard values.Visit(index, fn(value u64) void capture(&found) { found = value })
+    found
+}
+
+fn modemByte(value u64) sinty.Variant {
+    const byte = u8.From(value) else { return sinty.VariantByte(0) }
+    sinty.VariantByte(byte)
+}
+
+fn modemHex(value sinty.Variant) String {
+    var out = ""
+    var index = 0
+    while index < value.Len() {
+        if index > 0 { out = out + " " }
+        out = out + gio.StrdupPrintf("%02x", [gio.PrintfU(u64.From(value.At(index).Byte()))])
+        index += 1
+    }
+    out
+}
+
+fn mobileReply(reply Option<sinty.Variant>) Option<sinty.Variant> {
+    match reply {
+        Some(found): .Some(found.Copy())
+        None: .None
+    }
+}
+
+fn modemSendRequest(sub MobileSubpage, lineRow sinty.EntryRow, codeRow sinty.EntryRow, dataRow sinty.EntryRow, busy sit.WidgetRef) void {
+    const typed = gio.StrStrip(lineRow.Text())
+    var line = 0
+    if typed == "" || typed == "1" { line = 1 }
+    if typed == "2" { line = 2 }
+    if typed == "3" { line = 3 }
+    if typed == "4" { line = 4 }
+    if line == 0 {
+        sub.report(gio.Gettext("Not a modem line"), gio.Gettext("Lines are numbered from 1"))
+        return
+    }
+    const code = modemParseHex(codeRow.Text()) else {
+        sub.report(gio.Gettext("Not a message code"), gio.Gettext("Four hexadecimal digits, such as 093f"))
+        return
+    }
+    if code.Len() != 2 {
+        sub.report(gio.Gettext("Not a message code"), gio.Gettext("Four hexadecimal digits, such as 093f"))
+        return
+    }
+    const data = modemParseHex(dataRow.Text()) else {
+        sub.report(gio.Gettext("Not hexadecimal data"), gio.Gettext("Bytes in pairs of hexadecimal digits, such as 01 ff"))
+        return
+    }
+    var payload = sinty.NewVariantBuilder("ay")
+    var index = 0
+    while index < data.Len() {
+        payload.Add(modemByte(modemAt(data, index)))
+        index += 1
+    }
+    const lineIndex = u32.From(line - 1) else { return }
+    const message = u32.From(modemAt(code, 0) * 256 + modemAt(code, 1)) else { return }
+    const args = sinty.VariantTuple3(sinty.VariantUint32(lineIndex), sinty.VariantUint16(message), payload.End())
+    const answered = sub.share()
+    sub.apply(.ModemRequest, .Some(args), gio.Gettext("The modem answered"), .Some(busy), fn(reply Option<sinty.Variant>) void capture($answered) {
+        const found = mobileReply(reply) else { return }
+        const problem = found.At(0).Byte()
+        const answer = modemHex(found.At(1))
+        if problem != 0 {
+            answered.report(gio.StrdupPrintf(gio.Gettext("The modem refused it with error %u"), [gio.PrintfU(u64.From(problem))]), answer)
+            return
+        }
+        answered.report(gio.Gettext("The modem answered"), if answer != "" { answer } else { gio.Gettext("No data") })
+    })
+}
+
+fn modemSaveLogs(sub MobileSubpage, contents String) void {
+    const dir = gio.GetUserSpecialDir(.Documents) else { xdg.Home() }
+    var stamp = ""
+    match gio.NewDateTimeNowLocal() {
+        Some(now): {
+            match now.Format("%Y%m%d-%H%M%S") {
+                Some(formatted): { stamp = formatted }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const target = path.Join(dir, "modem-" + stamp + ".txt")
+    discard gio.MkdirWithParents(dir, 448)
+    match gio.FileSetContents(target, bytes.FromText(contents)) {
+        Ok: { sub.report(gio.Gettext("Logs saved"), target) }
+        Err(problem): { sub.report(gio.Gettext("The logs could not be saved"), problem.Message) }
+    }
+}
+
+fn modemCommandRow(sub MobileSubpage, group sinty.PreferencesGroup, title String, subtitle String, command services.MobileCommand, args Option<sinty.Variant>, doneText String) void {
+    const row = sub.actionRow(group, title, subtitle, "view-refresh-symbolic")
+    const page = sub.share()
+    const finished = text.Copy(doneText)
+    const body = mobileReply(args)
+    row.OnActivated(fn() void capture($page, row, command, $body, $finished) {
+        page.apply(command, mobileReply(body), finished, .Some(row.Row.AsWidget()), fn(reply Option<sinty.Variant>) void { discard reply })
+    })
+}
+
+/// new ModemPage(view).
+fn NewModemPage(sv SettingsView) MobileSubpage {
+    const sub = newMobileSubpage(sv, gio.Gettext("Modem"), "developer")
+    const status = sinty.NewPreferencesGroup(gio.Gettext("Status"))
+    const stateRow = sinty.NewActionRow(gio.Gettext("Service"), "")
+    stateRow.SetIconName("network-cellular-symbolic")
+    status.AddRow(stateRow.Row)
+    const fwRow = sinty.NewActionRow(gio.Gettext("Firmware"), "")
+    status.AddRow(fwRow.Row)
+    sub.Page.AddGroup(status.AsWidget())
+
+    const on = sinty.VariantTuple1(sinty.VariantBool(true))
+    const off = sinty.VariantTuple1(sinty.VariantBool(false))
+    const restart = sinty.NewPreferencesGroup(gio.Gettext("Restart"))
+    modemCommandRow(sub, restart, gio.Gettext("Restart Modem"), gio.Gettext("Powers the modem off and on and clears the failed start lock"),
+        .RestartModem, .None, gio.Gettext("Modem restarted"))
+    modemCommandRow(sub, restart, gio.Gettext("Restart Modem Service"), gio.Gettext("Reads the SIM and registers again"),
+        .RestartService, .None, gio.Gettext("Service restarting"))
+    modemCommandRow(sub, restart, gio.Gettext("Radio Off"), "", .SetRadio, .Some(off.Copy()), gio.Gettext("Radio is off"))
+    modemCommandRow(sub, restart, gio.Gettext("Radio On"), "", .SetRadio, .Some(on.Copy()), gio.Gettext("Radio is on"))
+    sub.Page.AddGroup(restart.AsWidget())
+
+    const slots = sinty.NewPreferencesGroup(gio.Gettext("SIM Line"))
+    modemCommandRow(sub, slots, gio.Gettext("Map the Line to the eSIM"), "",
+        .SelectSlot, .Some(sinty.VariantTuple1(sinty.VariantUint32(services.MobileNetworkEsimSlot()))), gio.Gettext("Switching to the eSIM, the modem is restarting"))
+    modemCommandRow(sub, slots, gio.Gettext("Map the Line to the Card Tray"), "",
+        .SelectSlot, .Some(sinty.VariantTuple1(sinty.VariantUint32(services.MobileNetworkSimSlot()))), gio.Gettext("Switching to the SIM card, the modem is restarting"))
+    modemCommandRow(sub, slots, gio.Gettext("Send eSIM Notices"), "", .SendNotifications, .None, gio.Gettext("Notices sent"))
+    modemCommandRow(sub, slots, gio.Gettext("Both Lines on Standby"), "", .SetStandby, .Some(on.Copy()), gio.Gettext("Both lines on standby"))
+    modemCommandRow(sub, slots, gio.Gettext("One Line on Standby"), "", .SetStandby, .Some(off.Copy()), gio.Gettext("One line on standby"))
+    modemCommandRow(sub, slots, gio.Gettext("Mobile Data on Line 1"), "",
+        .SetDataLine, .Some(sinty.VariantTuple1(sinty.VariantUint32(0))), gio.Gettext("Mobile data on line 1"))
+    modemCommandRow(sub, slots, gio.Gettext("Mobile Data on Line 2"), "",
+        .SetDataLine, .Some(sinty.VariantTuple1(sinty.VariantUint32(1))), gio.Gettext("Mobile data on line 2"))
+    sub.Page.AddGroup(slots.AsWidget())
+
+    const request = sinty.NewDescribedPreferencesGroup(gio.Gettext("Modem Request"),
+        gio.Gettext("Sends one message to the modem as it is written and shows the raw answer."))
+    const lineRow = sinty.NewEntryRow(gio.Gettext("Line"), "")
+    lineRow.Entry.SetPlaceholderText("1")
+    lineRow.Entry.SetInputPurpose(.Digits)
+    request.AddRow(lineRow.Row)
+    const codeRow = sinty.NewEntryRow(gio.Gettext("Message Code"), "")
+    codeRow.Entry.SetPlaceholderText("093f")
+    request.AddRow(codeRow.Row)
+    const dataRow = sinty.NewEntryRow(gio.Gettext("Data"), "")
+    dataRow.Entry.SetPlaceholderText("01")
+    request.AddRow(dataRow.Row)
+    const sendRow = sub.actionRow(request, gio.Gettext("Send to the Modem"), "", "mail-send-symbolic")
+    sendRow.OnActivated(fn() void capture(sub, lineRow, codeRow, dataRow, sendRow) {
+        modemSendRequest(sub, lineRow, codeRow, dataRow, sendRow.Row.AsWidget())
+    })
+    sub.Page.AddGroup(request.AsWidget())
+
+    const logs = sinty.NewDescribedPreferencesGroup(gio.Gettext("Diagnostics"), gio.Gettext("Numbers, addresses and identifiers are hidden."))
+    const copyRow = sub.actionRow(logs, gio.Gettext("Copy Logs"), "", "edit-copy-symbolic")
+    copyRow.OnActivated(fn() void capture(sub, copyRow) {
+        sub.apply(.Diagnostics, .None, gio.Gettext("Logs copied"), .Some(copyRow.Row.AsWidget()), fn(reply Option<sinty.Variant>) void {
+            const found = mobileReply(reply) else { return }
+            const display = sit.DisplayGetDefault() else { return }
+            display.GetClipboard().SetText(found.At(0).Text())
+        })
+    })
+    const saveRow = sub.actionRow(logs, gio.Gettext("Save Logs to Documents"), "", "document-save-symbolic")
+    saveRow.OnActivated(fn() void capture(sub, saveRow) {
+        const page = sub.share()
+        sub.apply(.Diagnostics, .None, gio.Gettext("Logs ready"), .Some(saveRow.Row.AsWidget()), fn(reply Option<sinty.Variant>) void capture($page) {
+            const found = mobileReply(reply) else { return }
+            modemSaveLogs(page, found.At(0).Text())
+        })
+    })
+    sub.Page.AddGroup(logs.AsWidget())
+
+    const mobile = services.MobileNetworkDefault()
+    const cid = mobile.OnChanged(fn() void capture(mobile, stateRow, fwRow) {
+        mobileSyncSummary(mobile, stateRow, fwRow)
+    })
+    const gone = sub.key()
+    discard sub.Page.Root.OnDestroy(fn() void capture(mobile, cid, $gone) {
+        mobile.DisconnectChanged(cid)
+        const subKey = text.Copy(gone)
+        mobileSubpages.Edit(fn(&t col.Map<mobileSubpageState>) void capture($subKey) { discard t.Remove(subKey) })
+    })
+    mobileSyncSummary(mobile, stateRow, fwRow)
+    mobile.Refresh(fn() void {})
+    sub
+}

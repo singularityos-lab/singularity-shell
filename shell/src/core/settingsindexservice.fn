@@ -1,0 +1,273 @@
+package shell
+
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.json as json
+import std.text as text
+import sinty
+
+/// SettingsIndexService exposes settings search, inspection, and control mutation over D-Bus.
+struct SettingsIndexService {
+    fn Entries(self, $done fn(String) void) void {
+        settingsIndexWithEntries(fn(entries col.Vec<SettingsEntry>) void capture($done) {
+            var arr = json.NewArray()
+            entries.Each(fn(index i32, e SettingsEntry) void capture(&arr) {
+                discard index
+                var obj = json.NewObject()
+                discard obj.Set("page", json.Value.Text(text.Copy(e.PageName)))
+                discard obj.Set("page_title", json.Value.Text(text.Copy(e.PageTitle)))
+                discard obj.Set("title", json.Value.Text(text.Copy(e.Title)))
+                discard obj.Set("subtitle", json.Value.Text(text.Copy(e.Subtitle)))
+                discard obj.Set("group", json.Value.Text(text.Copy(e.Group)))
+                discard obj.Set("kind", json.Value.Text(settingsIndexKindString(e.Kind)))
+                var stateStr = ""
+                match settingsEntryToggle(e) {
+                    Some(sw): {
+                        if sw.GetActive() {
+                            stateStr = "on"
+                        } else {
+                            stateStr = "off"
+                        }
+                    }
+                    None: {}
+                }
+                discard obj.Set("state", json.Value.Text(stateStr))
+                arr.Add(json.Value.Object($obj))
+            })
+            done(settingsIndexJson(json.Value.Array($arr)))
+        })
+    }
+
+    fn SetSwitch(self, page String, title String, on bool, $done fn(bool, String) void) void {
+        const pageCb = text.Copy(page)
+        const titleCb = text.Copy(title)
+        settingsIndexWithEntries(fn(entries col.Vec<SettingsEntry>) void capture($pageCb, $titleCb, on, $done) {
+            var i i32 = 0
+            while i < entries.Len() {
+                var current Option<SettingsEntry> = .None
+                entries.Visit(i, fn(e SettingsEntry) void capture(&current) { current = .Some(e.Clone()) })
+                const found = current else { i += 1 continue }
+                if text.Equal(found.PageName, pageCb) && text.Equal(found.Title, titleCb) {
+                    match settingsEntryToggle(found) {
+                        Some(sw): {
+                            if !sw.GetSensitive() {
+                                done(false, "this switch cannot be changed right now")
+                                return
+                            }
+                            const was = sw.GetActive()
+                            sw.SetActive(on)
+                            const now = sw.GetActive()
+                            var wasStr = "false"
+                            if was { wasStr = "true" }
+                            var nowStr = "false"
+                            if now { nowStr = "true" }
+                            done(true, "{\"was\":" + wasStr + ",\"now\":" + nowStr + "}")
+                            return
+                        }
+                        None: {
+                            done(false, "this row is not a switch; open it with its page instead")
+                            return
+                        }
+                    }
+                }
+                i += 1
+            }
+            done(false, "no row with that title on that page")
+        })
+    }
+
+    fn Describe(self, page String, title String, $done fn(bool, String) void) void {
+        const pageCb = text.Copy(page)
+        const titleCb = text.Copy(title)
+        settingsIndexWithEntries(fn(entries col.Vec<SettingsEntry>) void capture($pageCb, $titleCb, $done) {
+            var found Option<SettingsEntry> = .None
+            var i i32 = 0
+            while i < entries.Len() {
+                entries.Visit(i, fn(e SettingsEntry) void capture(pageCb, titleCb, &found) {
+                    if found.IsNone() && text.Equal(e.PageName, pageCb) && text.Equal(e.Title, titleCb) {
+                        found = .Some(e.Clone())
+                    }
+                })
+                if found.IsSome() { break }
+                i += 1
+            }
+            match found {
+                Some(e): {
+                    var obj = json.NewObject()
+                    discard obj.Set("page", json.Value.Text(text.Copy(pageCb)))
+                    discard obj.Set("title", json.Value.Text(text.Copy(titleCb)))
+                    if settingsIndexHasWidget(e.Widget) {
+                        discard obj.Set("enabled", json.Value.Bool(settingsIndexWidgetSensitive(e.Widget)))
+                        if settingsIndexIsSecretTitle(titleCb) {
+                            discard obj.Set("control", json.Value.Text("password"))
+                        } else {
+                            discard obj.Set("control", json.Value.Text("widget"))
+                        }
+                    } else {
+                        discard obj.Set("control", json.Value.Text(settingsIndexFallbackControl(e.Kind)))
+                    }
+                    done(true, settingsIndexJson(json.Value.Object($obj)))
+                }
+                None: {
+                    done(false, "no row with that title on that page")
+                }
+            }
+        })
+    }
+
+    fn Open(self, page String, row String) bool {
+        if shellStrLen(page) == 0 || shellStrContains(page, "#") { return false }
+        var target = text.Copy(page)
+        if shellStrLen(row) > 0 { target = text.Copy(page) + "#" + text.Copy(row) }
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($target) {
+            OpenSettingsPageGlobal(target)
+            false
+        })
+        true
+    }
+}
+
+/// NewSettingsIndexService returns a SettingsIndexService handle.
+fn NewSettingsIndexService() SettingsIndexService {
+    SettingsIndexService {}
+}
+
+fn settingsIndexWithEntries($done fn(col.Vec<SettingsEntry>) void) void {
+    WarmSettingsIndexAsync(fn() void capture($done) {
+        const entries = CollectSettingsEntries()
+        done(entries)
+    })
+}
+
+fn settingsIndexJson($value json.Value) String {
+    match json.Stringify($value) {
+        Ok(encoded): encoded
+        Err(err): {
+            discard err
+            "{}"
+        }
+    }
+}
+
+fn settingsIndexKindString(kind SettingsEntryKind) String {
+    match kind {
+        Toggle: "toggle"
+        Launch: "launch"
+        Reveal: "reveal"
+    }
+}
+
+fn settingsIndexFallbackControl(kind SettingsEntryKind) String {
+    match kind {
+        Launch: "page"
+        Toggle: "none"
+        Reveal: "none"
+    }
+}
+
+fn settingsIndexHasWidget(widget Option<sit.WidgetRef>) bool {
+    match widget {
+        Some(_): true
+        None: false
+    }
+}
+
+fn settingsIndexWidgetSensitive(widget Option<sit.WidgetRef>) bool {
+    match widget {
+        Some(root): root.GetSensitive()
+        None: false
+    }
+}
+
+fn settingsIndexRowSwitch(widget Option<sit.WidgetRef>) Option<sit.Switch> {
+    match widget {
+        Some(root): sinty.RowSwitch(root)
+        None: .None
+    }
+}
+
+fn settingsEntryToggle(entry SettingsEntry) Option<sit.Switch> {
+    settingsIndexRowSwitch(entry.Widget)
+}
+
+fn settingsIndexIsSecretTitle(title String) bool {
+    const t = shellStrLower(title)
+    const words = ["password", "passphrase", "passcode", "secret", "token", "private key"]
+    for word in words {
+        if shellStrContains(t, word) { return true }
+    }
+    const tokens = gio.StrSplit(t, " ")
+    var secret = false
+    tokens.Each(fn(index i32, token String) void capture(&secret) {
+        discard index
+        if text.Equal(token, "pin") { secret = true }
+    })
+    secret
+}
+
+fn settingsIndexInterface() String { "dev.sinty.Shell.SettingsIndex" }
+
+/// SettingsIndexService introspection, as the Vala D-Bus export generates it.
+fn settingsIndexXml() String {
+    "<interface name=\"dev.sinty.Shell.SettingsIndex\">" +
+        "<method name=\"Entries\"><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"SetSwitch\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"b\" name=\"on\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Describe\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Open\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"row\" direction=\"in\"/></method>" +
+        "</interface>"
+}
+
+@threadlocal
+var settingsIndexExport Option<own sinty.Export> = .None
+
+fn settingsIndexOutcome(ok bool, result String) Result<sinty.Variant, String> {
+    if ok return .Ok(sinty.VariantTuple1(sinty.VariantText(result)))
+    .Err(text.Copy(result))
+}
+
+fn settingsIndexAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    const index = NewSettingsIndexService()
+    if call.Method == "Entries" {
+        const reply = call.DeferReply()
+        index.Entries(fn(result String) void capture($reply) { reply(settingsIndexOutcome(true, result)) })
+        return
+    }
+    if call.Method == "SetSwitch" {
+        const reply = call.DeferReply()
+        index.SetSwitch(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Bool(), fn(ok bool, result String) void capture($reply) {
+            reply(settingsIndexOutcome(ok, result))
+        })
+        return
+    }
+    if call.Method == "Describe" {
+        const reply = call.DeferReply()
+        index.Describe(parameters.At(0).Text(), parameters.At(1).Text(), fn(ok bool, result String) void capture($reply) {
+            reply(settingsIndexOutcome(ok, result))
+        })
+        return
+    }
+    if call.Method == "Open" {
+        if index.Open(parameters.At(0).Text(), parameters.At(1).Text()) {
+            call.ReturnEmpty()
+            return
+        }
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "no such page")
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+/// Serves the settings index on the shell connection.
+fn SettingsIndexServiceExport() void {
+    const bus = sinty.SessionBus() else { return }
+    match bus.Export("/dev/sinty/Shell/SettingsIndex", settingsIndexXml(), settingsIndexInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        settingsIndexAnswer(call, parameters)
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            settingsIndexExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+        }
+        Err(problem): sit.Warning("", "settings index: " + problem)
+    }
+}

@@ -1,0 +1,155 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+@threadlocal
+var pluginTileHandlers col.Map<i32> = col.NewMap<i32>()
+
+fn pluginTileKey(owner String, tile QuickTile) String { owner + ":" + format.U64(tile.id) }
+
+methods SystemView {
+    /// Shows what plugins add to the quick settings, from now on.
+    fn connectPluginTiles(self) void {
+        const context = PluginManagerDefault().GetContext()
+        const sidebar = self.share()
+        context.SidebarWidgets().Each(fn(index i32, widget sit.WidgetRef) void capture(sidebar) {
+            discard index
+            if widget.GetParent().IsNone() { sidebar.addPluginWidget(widget) }
+        })
+        context.QuickTiles().Each(fn(index i32, tile QuickTile) void capture(sidebar) {
+            discard index
+            sidebar.addPluginTile(tile)
+        })
+        const listener = self.share()
+        const handler = context.OnEvent(fn(event PluginEvent) void capture($listener) {
+            match event {
+                SidebarWidgetAdded(widget): listener.addPluginWidget(widget)
+                SidebarWidgetRemoved(widget): listener.removePluginWidget(widget)
+                QuickTileAdded(tile): {
+                    listener.addPluginTile(tile)
+                    listener.rebuildQuickTiles()
+                }
+                QuickTileRemoved(tile): listener.removePluginTile(tile)
+                _: {}
+            }
+        })
+        discard self.Box.OnDestroy(fn() void capture(context, handler) { context.Disconnect(handler) })
+    }
+
+    fn addPluginWidget(self, widget sit.WidgetRef) void {
+        const current = self.state() else { return }
+        current.content.Prepend(widget)
+        if !current.editingTiles return
+        const key = sinty.WidgetKey(widget)
+        const visible = widget.GetVisible()
+        self.change(fn(&state systemViewState) void capture(key, visible) { state.wasVisible.Set(key, visible) })
+        widget.SetVisible(false)
+    }
+
+    fn removePluginWidget(self, widget sit.WidgetRef) void {
+        const current = self.state() else { return }
+        const parent = widget.GetParent() else { return }
+        if sinty.WidgetKey(parent) == sinty.WidgetKey(current.content) { current.content.Remove(widget) }
+    }
+
+    fn addPluginTile(self, source QuickTile) void {
+        const id = source.Id()
+        if self.findQuickTile(id).IsSome() return
+        const tile = sinty.NewQuickSettingTile(source.Title(), source.IconName(), source.Active())
+        tile.SetAutoToggle(false)
+        tile.SetSubtitle(source.Subtitle())
+        const handler = source.OnEvent(fn(event QuickTileEvent) void capture(tile, source) {
+            match event {
+                Changed: {
+                    tile.SetTitle(source.Title())
+                    tile.SetIconName(source.IconName())
+                    tile.SetSubtitle(source.Subtitle())
+                    tile.SetActive(source.Active())
+                }
+                _: {}
+            }
+        })
+        const key = pluginTileKey(self.key(), source)
+        pluginTileHandlers.Edit(fn(&table col.Map<i32>) void capture(key, handler) { table.Set(key, handler) })
+        discard tile.Button.OnClicked(fn() void capture(source) { source.Click() })
+        self.rememberPluginTile(id)
+        self.addQuickTile(id, self.pluginTileWrapper(tile, source), tile, .None)
+    }
+
+    fn rememberPluginTile(self, id String) void {
+        const current = self.state() else { return }
+        var order = current.settings.GetStrv("quick-settings-tile-order")
+        if systemViewListContains(order, id) return
+        order.Append(text.Copy(id))
+        discard current.settings.SetStrv("quick-settings-tile-order", order)
+        var active = current.settings.GetStrv("quick-settings-active-tiles")
+        if systemViewListContains(active, id) return
+        active.Append(text.Copy(id))
+        discard current.settings.SetStrv("quick-settings-active-tiles", active)
+    }
+
+    fn removePluginTile(self, source QuickTile) void {
+        const key = pluginTileKey(self.key(), source)
+        var handler Option<i32> = .None
+        pluginTileHandlers.Edit(fn(&table col.Map<i32>) void capture(key, &handler) { handler = table.Remove(key) })
+        match handler {
+            Some(found): source.Disconnect(found)
+            None: {}
+        }
+        const id = source.Id()
+        const item = self.findQuickTile(id) else { return }
+        self.detachEditor(item)
+        self.change(fn(&state systemViewState) void capture(id) {
+            var at = -1
+            state.quickTiles.Each(fn(index i32, candidate QuickTileItem) void capture(id, &at) {
+                if text.Equal(candidate.Id, id) { at = index }
+            })
+            if at >= 0 { discard state.quickTiles.RemoveAt(at) }
+        })
+        self.rebuildQuickTiles()
+    }
+
+    fn pluginTileWrapper(self, tile sinty.QuickSettingTile, source QuickTile) sit.WidgetRef {
+        const wrapper = sit.NewBox(.Horizontal, 0)
+        wrapper.AddCssClass("quick-setting-group")
+        tile.Button.SetHexpand(true)
+        wrapper.Append(tile.Button)
+        if !source.HasDetailPage() return wrapper.AsWidget()
+        const open = sit.NewButton()
+        open.SetHasFrame(false)
+        open.AddCssClass("quick-setting-nav-btn")
+        const chevron = sit.NewImageFromIconName("go-next-symbolic")
+        chevron.SetPixelSize(12)
+        open.SetChild(chevron.AsWidget())
+        open.SetValign(.Fill)
+        open.SetTooltipText(gio.Gettext("Show details"))
+        const clicked = self.share()
+        discard open.OnClicked(fn() void capture($clicked, source) { clicked.showPluginTile(source) })
+        wrapper.Append(open)
+        const press = sit.NewGestureLongPress()
+        press.SetPropagationPhase(.None)
+        const pressed = self.share()
+        discard press.OnPressed(fn(x f64, y f64) void capture($pressed, press, source) {
+            discard x
+            discard y
+            const current = pressed.state() else { return }
+            if current.editingTiles return
+            discard press.SetState(.Claimed)
+            pressed.showPluginTile(source)
+        })
+        tile.Button.AddController(press)
+        const key = sinty.WidgetKey(tile.Button)
+        systemViewLongPresses.Edit(fn(&table col.Map<sit.GestureLongPress>) void capture(key, press) { table.Set(key, press) })
+        wrapper.AsWidget()
+    }
+
+    fn showPluginTile(self, source QuickTile) void {
+        const page = source.CreateDetailPage() else { return }
+        self.emitOpenDetailPage(source.DetailTitle(), page)
+    }
+}

@@ -1,0 +1,206 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import texts
+import std.text
+
+/// PrivacyLogPage.PAGE.
+fn PrivacyLogPageId() String { "privacy-log" }
+
+fn privacyLogDays() i32 { 30 }
+
+fn privacyLogSecondUsec() i64 { 1000000 }
+
+fn privacyLogMinuteUsec() i64 { 60000000 }
+
+fn privacyLogDayUsec() i64 { 86400000000 }
+
+struct privacyLogPageState {
+    sv SettingsView
+    dayGroups col.Vec<sit.WidgetRef>
+    emptyGroup Option<sinty.PreferencesGroup>
+}
+
+@threadlocal
+var privacyLogPages col.Map<privacyLogPageState> = col.NewMap<privacyLogPageState>()
+
+/// PrivacyLogPage.
+struct PrivacyLogPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn rebuild(self) void {
+        const key = self.key()
+        privacyLogPages.Edit(fn(&t col.Map<privacyLogPageState>) void capture(self, key) {
+            discard t.Edit(key, fn(&s privacyLogPageState) void capture(self) {
+                    var i = 0
+                    while i < s.dayGroups.Len() {
+                        s.dayGroups.Visit(i, fn(g sit.WidgetRef) void capture(self) { self.Page.RemoveGroup(g) })
+                        i += 1
+                    }
+                    s.dayGroups = col.NewVec<sit.WidgetRef>()
+                    match s.emptyGroup {
+                        Some(eg): { self.Page.RemoveGroup(eg.Root.AsWidget()) }
+                        None: {}
+                    }
+                    s.emptyGroup = .None
+                })
+        })
+        const guard = GuardDefault()
+        const since = gio.GetRealTime() - i64.From(privacyLogDays()) * privacyLogDayUsec()
+        const entries = guard.Timeline(since)
+        if entries.Len() == 0 {
+            const eg = sinty.NewPreferencesGroup("")
+            const emptyRow = sinty.NewActionRow(gio.Gettext("Nothing Yet"), gio.Gettext("Apps that use the camera, the microphone or your location show up here."))
+            emptyRow.SetIconName("preferences-system-privacy-symbolic")
+            eg.AddRow(emptyRow.Row)
+            self.Page.AddGroup(eg.Root.AsWidget())
+            privacyLogPages.Edit(fn(&t col.Map<privacyLogPageState>) void capture(key, eg) {
+                discard t.Edit(key, fn(&s privacyLogPageState) void capture(eg) { s.emptyGroup = .Some(eg) })
+            })
+            return
+        }
+        var current = ""
+        var groupOpt Option<sinty.PreferencesGroup> = .None
+        var e = 0
+        while e < entries.Len() {
+            entries.Visit(e, fn(entry TimelineEntry) void capture(self, key, &current, &groupOpt) {
+                const when = gio.NewDateTimeFromUnixLocal(entry.Started / privacyLogSecondUsec()) else { return }
+                const day = privacyLogDayTitle(when)
+                var needNew = false
+                match groupOpt {
+                    None: { needNew = true }
+                    Some(_): { if day != current { needNew = true } }
+                }
+                if needNew {
+                    current = text.Copy(day)
+                    const grp = sinty.NewPreferencesGroup(day)
+                    self.Page.AddGroup(grp.Root.AsWidget())
+                    privacyLogPages.Edit(fn(&t col.Map<privacyLogPageState>) void capture(key, grp) {
+                            discard t.Edit(key, fn(&s privacyLogPageState) void capture(grp) { s.dayGroups.Push(grp.Root.AsWidget()) })
+                        })
+                    groupOpt = .Some(grp)
+                }
+                match groupOpt {
+                    Some(grp): { grp.AddRow(self.entryRow(entry, when).Row) }
+                    None: {}
+                }
+            })
+            e += 1
+        }
+    }
+
+    fn entryRow(self, e TimelineEntry, when gio.DateTime) sinty.ActionRow {
+        const what = PermissionRowsCategoryTitle(e.Category)
+        const timeStr = privacyFmtDate(when, "%H:%M")
+        var subtitle = ""
+        if e.Kind == "unused" {
+            subtitle = what + gio.Gettext(" revoked at ") + timeStr + gio.Gettext(", unused for 30 days")
+        } else {
+            if e.Kind == "expired" {
+                subtitle = gio.StrdupPrintf(gio.Gettext("%s permission ended at %s"), [gio.PrintfS(what), gio.PrintfS(timeStr)])
+            } else {
+                if e.Live() {
+                    subtitle = gio.StrdupPrintf(gio.Gettext("%s since %s, in use now"), [gio.PrintfS(what), gio.PrintfS(timeStr)])
+                } else {
+                    if e.Ended - e.Started < privacyLogMinuteUsec() {
+                        subtitle = what + gio.Gettext(" at ") + timeStr
+                    } else {
+                        const endDt = gio.NewDateTimeFromUnixLocal(e.Ended / privacyLogSecondUsec())
+                        var endStr = ""
+                        match endDt {
+                            Some(dt): { endStr = privacyFmtDate(dt, "%H:%M") }
+                            None: {}
+                        }
+                        subtitle = gio.StrdupPrintf(gio.Gettext("%s from %s to %s"), [gio.PrintfS(what), gio.PrintfS(timeStr), gio.PrintfS(endStr)])
+                    }
+                }
+            }
+        }
+        const row = sinty.NewActionRow(GuardDefault().Label(e.AppId), subtitle)
+        row.AddPrefix(PermissionRowsAppIcon(e.AppId))
+        const icon = sit.NewImageFromIconName(PermissionRowsCategoryIcon(e.Category))
+        if e.Live() {
+            icon.AddCssClass("accent")
+        } else {
+            icon.AddCssClass("dim-label")
+        }
+        row.AddSuffix(icon)
+        match PermissionRowsAppInfoFor(e.AppId) {
+            Some(_): {
+                row.Row.SetActivatable(true)
+                const key = self.key()
+                const target = text.Copy(e.AppId)
+                discard row.OnActivated(fn() void capture($key, $target) {
+                    var svOpt Option<SettingsView> = .None
+                    privacyLogPages.Edit(fn(&t col.Map<privacyLogPageState>) void capture(key, &svOpt) {
+                            discard t.Visit(key, fn(s privacyLogPageState) void capture(&svOpt) { svOpt = .Some(s.sv) })
+                        })
+                    const sv = svOpt else { return }
+                    discard PermissionRowsOpenApp(sv, target, PrivacyLogPageId())
+                })
+            }
+            None: {}
+        }
+        row
+    }
+}
+
+fn privacyFmtDate(dt gio.DateTime, pattern String) String {
+    match dt.Format(pattern) {
+        Some(v): v
+        None: ""
+    }
+}
+
+fn privacyLogDayTitle(when gio.DateTime) String {
+    const today = gio.NewDateTimeNowLocal() else { return "" }
+    if when.GetYear() == today.GetYear() && when.GetDayOfYear() == today.GetDayOfYear() return gio.Gettext("Today")
+    match today.AddDays(-1) {
+        Some(yesterday): {
+            if when.GetYear() == yesterday.GetYear() && when.GetDayOfYear() == yesterday.GetDayOfYear() return gio.Gettext("Yesterday")
+        }
+        None: {}
+    }
+    const formatted = privacyFmtDate(when, "%A %e %B")
+    texts.Replace(formatted, "  ", " ")
+}
+
+/// new PrivacyLogPage(view).
+fn NewPrivacyLogPage(sv SettingsView) PrivacyLogPage {
+    const page = NewSettingsPage(gio.Gettext("Access Log"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("privacy") })
+    const guard = GuardDefault()
+    guard.Start()
+
+    const desc = gio.StrdupPrintf(gio.Gettext("When apps used the camera, the microphone or your location, kept for %d days on this device only."), [gio.PrintfD(i64.From(privacyLogDays()))])
+    const options = sinty.NewDescribedPreferencesGroup("", desc)
+    const revoke = sinty.NewSwitchRow(gio.Gettext("Remove Unused Permissions"),
+        gio.Gettext("Take back camera, microphone and location from apps not used for 30 days"),
+        guard.AutoRevoke())
+    discard revoke.Switch.OnActive(fn() void capture(guard, revoke) { guard.ChooseAutoRevoke(revoke.Active()) })
+    options.AddRow(revoke.Action.Row)
+
+    const clear = sinty.NewActionRow(gio.Gettext("Clear the Log"), "")
+    clear.SetIconName("edit-clear-all-symbolic")
+    clear.Row.SetActivatable(true)
+    discard clear.OnActivated(fn() void capture(guard) { guard.ClearTimeline() })
+    options.AddRow(clear.Row)
+    page.AddGroup(options.Root.AsWidget())
+
+    const pl = PrivacyLogPage { Page = page }
+    const key = pl.key()
+    privacyLogPages.Edit(fn(&t col.Map<privacyLogPageState>) void capture(key, sv) {
+        t.Set(key, privacyLogPageState { sv = sv dayGroups = col.NewVec<sit.WidgetRef>() emptyGroup = .None })
+    })
+    const hid = guard.OnTimelineChanged(fn() void capture(pl) { pl.rebuild() })
+    discard page.Root.OnDestroy(fn() void capture(guard, hid) { guard.DisconnectTimelineChanged(hid) })
+    pl.rebuild()
+    pl
+}

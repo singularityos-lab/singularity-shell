@@ -1,0 +1,551 @@
+package shell
+
+import std.text as stdtext
+import std.format as format
+import sinty
+import sit
+import sinty.collections as col
+
+struct devtoolsOverlayState {
+    win sit.ApplicationWindow
+    app sit.Application
+    canvas sit.Fixed
+    sidebar sit.Box
+    panels col.Map<DevPanel>
+    buttons col.Map<sit.Button>
+    recomputePending bool
+    spawnSeq i32
+    eventsList Option<sit.ListBox>
+    eventsFilter String
+    eventsSig i32
+    eventsCount i32
+}
+
+@threadlocal
+var devtoolsOverlayOpt col.Map<devtoolsOverlayState> = col.NewMap<devtoolsOverlayState>()
+
+fn devtoolsOverlayOptHas() bool {
+    devtoolsOverlayOpt.With(fn(table col.Map<devtoolsOverlayState>) bool {
+        table.Has("s")
+    })
+}
+
+fn devtoolsOverlayOptSet($st devtoolsOverlayState) void {
+    var held Option<devtoolsOverlayState> = .Some(st)
+    devtoolsOverlayOpt.Edit(fn(&table col.Map<devtoolsOverlayState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn devtoolsOverlayOptClear() void {
+    devtoolsOverlayOpt.Edit(fn(&table col.Map<devtoolsOverlayState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn devtoolsOverlayOptDo(apply fn(&devtoolsOverlayState) void) void {
+    devtoolsOverlayOpt.Edit(fn(&table col.Map<devtoolsOverlayState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn devtoolsOverlayOptGet<R>($fallback R, apply fn(&devtoolsOverlayState) R) R {
+    var res = $fallback
+    devtoolsOverlayOpt.Edit(fn(&table col.Map<devtoolsOverlayState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st devtoolsOverlayState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// DevtoolsOverlay: layer-shell developer overlay with floating inspection panels.
+struct DevtoolsOverlay {
+    fn ShowOverlay(self) void {
+        devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
+            st.win.Present()
+        })
+    }
+
+    fn HideOverlay(self) void {
+        devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
+            st.win.SetVisible(false)
+        })
+    }
+}
+
+/// NewDevtoolsOverlay constructs the DevtoolsOverlay window and sidebar.
+fn NewDevtoolsOverlay(app sit.Application) DevtoolsOverlay {
+    if devtoolsOverlayOptHas() { return DevtoolsOverlay {} }
+
+    const win = sit.NewApplicationWindow(app)
+    win.SetTitle("Singularity Devtools")
+    sit.LayerInitForWindow(win)
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetNamespace(win, "singularity-devtools")
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("devtools-overlay")
+
+    const canvas = sit.NewFixed()
+    canvas.SetHexpand(true)
+    canvas.SetVexpand(true)
+    win.SetChild(canvas)
+
+    const sidebar = sit.NewBox(.Vertical, 4)
+    sidebar.AddCssClass("devtools-sidebar")
+    sidebar.SetSizeRequest(168, -1)
+    sidebar.SetVexpand(true)
+
+    const title = sit.NewLabel("SINGULARITY DEV")
+    title.AddCssClass("devtools-sidebar-title")
+    title.SetHalign(.Start)
+    sidebar.Append(title)
+
+    devtoolsOverlayOptSet(devtoolsOverlayState {
+        win = win
+        app = app
+        canvas = canvas
+        sidebar = sidebar
+        panels = col.NewMap<DevPanel>()
+        buttons = col.NewMap<sit.Button>()
+        recomputePending = false
+        spawnSeq = 0
+        eventsList = .None
+        eventsFilter = ""
+        eventsSig = 0
+        eventsCount = 0
+    })
+
+    devtoolsAddSection(sidebar, "INSPECT")
+    devtoolsAddButton(sidebar, "dockvars", "Dock State")
+    devtoolsAddButton(sidebar, "tree", "Widget Tree")
+    devtoolsAddButton(sidebar, "events", "Events")
+    devtoolsAddSection(sidebar, "ANALYSIS")
+    devtoolsAddButton(sidebar, "background", "Background")
+
+    canvas.Put(sidebar, 0.0, 0.0)
+
+    win.OnMap(fn() void {
+        devtoolsScheduleInputRecompute()
+    })
+
+    DevtoolsOverlay {}
+}
+
+fn devtoolsAddSection(sidebar sit.Box, text String) void {
+    const lbl = sit.NewLabel(text)
+    lbl.AddCssClass("devtools-sidebar-section")
+    lbl.SetHalign(.Start)
+    lbl.SetMarginTop(8)
+    sidebar.Append(lbl)
+}
+
+fn devtoolsAddButton(sidebar sit.Box, id String, label String) void {
+    const btn = sit.NewButtonWithLabel(label)
+    btn.AddCssClass("devtools-sidebar-btn")
+    btn.SetHasFrame(false)
+    btn.SetHalign(.Fill)
+    const idCb = stdtext.Copy(id)
+    const labelCb = stdtext.Copy(label)
+    btn.OnClicked(fn() void capture($idCb, $labelCb) {
+        devtoolsTogglePanel(idCb, labelCb)
+    })
+    sidebar.Append(btn)
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(id, btn) {
+        st.buttons.Set(stdtext.Copy(id), btn)
+    })
+}
+
+fn devtoolsTogglePanel(id String, label String) void {
+    const exists = devtoolsOverlayOptGet<bool>(false, fn(&st devtoolsOverlayState) bool capture(id) {
+        return st.panels.Has(id)
+    })
+    if exists {
+        devtoolsClosePanel(id)
+        return
+    }
+    const panel = NewDevPanel(label)
+    var pw i32 = 300
+    if id == "tree" || id == "events" { pw = 340 }
+    devtoolsPopulatePanel(id, panel)
+
+    const seq = devtoolsOverlayOptGet<i32>(0, fn(&st devtoolsOverlayState) i32 {
+        const cur = st.spawnSeq
+        st.spawnSeq = st.spawnSeq + 1
+        return cur
+    })
+    const x = 176 + (seq % 4) * 28
+    const y = 16 + (seq % 4) * 28
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(id, panel, x, y, pw) {
+        panel.PlaceAt(st.canvas, x, y, pw, 360)
+        st.panels.Set(stdtext.Copy(id), panel)
+        var foundBtn Option<sit.Button> = .None
+        discard st.buttons.Visit(id, fn(btn sit.Button) void capture(&foundBtn) { foundBtn = .Some(btn) })
+        match foundBtn {
+            Some(btn): {
+                btn.AddCssClass("devtools-active")
+            }
+            None: {}
+        }
+    })
+    const closeId = stdtext.Copy(id)
+    panel.SetOnClosed(fn() void capture($closeId) {
+        devtoolsClosePanel(closeId)
+    })
+    panel.SetOnMoved(fn(nx i32, ny i32, nw i32, nh i32) void {
+        discard nx
+        discard ny
+        discard nw
+        discard nh
+        devtoolsScheduleInputRecompute()
+    })
+    devtoolsScheduleInputRecompute()
+}
+
+fn devtoolsClosePanel(id String) void {
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(id) {
+        var foundPanel Option<DevPanel> = .None
+        discard st.panels.Visit(id, fn(panel DevPanel) void capture(&foundPanel) { foundPanel = .Some(panel) })
+        match foundPanel {
+            Some(panel): {
+                if stdtext.Equal(id, "events") {
+                    if st.eventsSig != 0 {
+                        DebugManagerDefault().DisconnectEventLogged(st.eventsSig)
+                        st.eventsSig = 0
+                    }
+                    st.eventsList = .None
+                }
+                st.canvas.Remove(panel.Widget())
+                st.panels.Remove(id)
+                var btnOpt Option<sit.Button> = .None
+                discard st.buttons.Visit(id, fn(btn sit.Button) void capture(&btnOpt) { btnOpt = .Some(btn) })
+                match btnOpt {
+                    Some(btn): {
+                        btn.RemoveCssClass("devtools-active")
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    })
+    devtoolsScheduleInputRecompute()
+}
+
+fn devtoolsPopulatePanel(id String, panel DevPanel) void {
+    const content = panel.Content()
+    if id == "tree" {
+        const refresh = sit.NewButtonWithLabel("refresh tree")
+        refresh.AddCssClass("devtools-sidebar-btn")
+        refresh.SetHasFrame(false)
+        refresh.SetHalign(.Start)
+        const holder = sit.NewBox(.Vertical, 2)
+        refresh.OnClicked(fn() void capture(holder) {
+            devtoolsClearBox(holder)
+            devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(holder) {
+                    DevtoolsInspectorBuildWidgetTree(holder, st.app)
+                })
+        })
+        content.Append(refresh)
+        content.Append(holder)
+        devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(holder) {
+            DevtoolsInspectorBuildWidgetTree(holder, st.app)
+        })
+        return
+    }
+    if id == "dockvars" {
+        devtoolsBuildDockVars(content)
+        return
+    }
+    if id == "events" {
+        devtoolsBuildEvents(content)
+        return
+    }
+    if id == "background" {
+        devtoolsBuildBackground(content)
+    }
+}
+
+fn devtoolsBuildBackground(content sit.Box) void {
+    const holder = sit.NewBox(.Vertical, 4)
+    const refresh = sit.NewButtonWithLabel("refresh")
+    refresh.AddCssClass("devtools-sidebar-btn")
+    refresh.SetHasFrame(false)
+    refresh.SetHalign(.Start)
+    refresh.OnClicked(fn() void capture(holder) {
+        devtoolsClearBox(holder)
+        devtoolsFillBackground(holder)
+    })
+    content.Append(refresh)
+    content.Append(holder)
+    devtoolsFillBackground(holder)
+}
+
+fn devtoolsFillBackground(dest sit.Box) void {
+    const wm = WallpaperManagerDefault()
+    const dimsOpt = wm.DisplayDimensions()
+    const dims = dimsOpt else {
+        const note = sit.NewLabel("no wallpaper pixbuf loaded")
+        note.AddCssClass("devtools-note")
+        note.SetHalign(.Start)
+        dest.Append(note)
+        return
+    }
+    devtoolsDevRow(dest, "display pixbuf", format.I32(dims[0]) + "x" + format.I32(dims[1]))
+}
+
+fn devtoolsDevRow(dest sit.Box, key String, val String) void {
+    const l = sit.NewLabel(key + ": " + val)
+    l.AddCssClass("devtools-note")
+    l.SetHalign(.Start)
+    l.SetXalign(0.0)
+    l.SetSelectable(true)
+    dest.Append(l)
+}
+
+fn devtoolsBuildDockVars(content sit.Box) void {
+    const holder = sit.NewBox(.Vertical, 4)
+    const rebuild = sit.NewButtonWithLabel("refresh values")
+    rebuild.AddCssClass("devtools-sidebar-btn")
+    rebuild.SetHasFrame(false)
+    rebuild.SetHalign(.Start)
+    rebuild.OnClicked(fn() void capture(holder) {
+        devtoolsClearBox(holder)
+        devtoolsFillDockVars(holder)
+    })
+    content.Append(rebuild)
+    content.Append(holder)
+    devtoolsFillDockVars(holder)
+}
+
+fn devtoolsFillDockVars(dest sit.Box) void {
+    const dockOpt = DebugManagerDefault().DockInspect()
+    match dockOpt {
+        Some(dock): {
+            const vars = dock.DebugListVars()
+            var i i32 = 0
+            while i < vars.Len() {
+                const entry = col.TextAt(vars, i)
+                const colon = shellStrIndexOf(entry, ":")
+                const eq = shellStrIndexOf(entry, "=")
+                if colon >= 0 && eq > colon {
+                    const kind = shellStrSub(entry, 0, colon)
+                    const name = shellStrSub(entry, colon + 1, eq - colon - 1)
+                    const val = shellStrSub(entry, eq + 1, shellStrLen(entry) - (eq + 1))
+                    const row = sit.NewBox(.Horizontal, 8)
+                    row.AddCssClass("devtools-row")
+                    const lbl = sit.NewLabel(name)
+                    lbl.AddCssClass("devtools-row-key")
+                    lbl.SetHalign(.Start)
+                    lbl.SetXalign(0.0)
+                    lbl.SetHexpand(true)
+                    row.Append(lbl)
+                    if kind == "bool" {
+                        const sw = sit.NewSwitch()
+                        sw.SetValign(.Center)
+                        sw.SetActive(val == "true")
+                        const nameSwitch = stdtext.Copy(name)
+                        discard sw.OnActive(fn() void capture(dock, $nameSwitch, sw) {
+                            var s = "false"
+                            if sw.GetActive() { s = "true" }
+                            dock.DebugSetVar(nameSwitch, s)
+                        })
+                        row.Append(sw)
+                    } else {
+                        const en = sit.NewEntry()
+                        en.SetSizeRequest(90, -1)
+                        en.SetText(val)
+                        const nameEntry = stdtext.Copy(name)
+                        en.OnActivate(fn() void capture(dock, $nameEntry, en) {
+                            dock.DebugSetVar(nameEntry, en.GetText())
+                        })
+                        row.Append(en)
+                    }
+                    dest.Append(row)
+                }
+                i = i + 1
+            }
+        }
+        None: {
+            const note = sit.NewLabel("no dock registered")
+            note.AddCssClass("devtools-note")
+            note.SetHalign(.Start)
+            dest.Append(note)
+        }
+    }
+}
+
+fn devtoolsBuildEvents(content sit.Box) void {
+    const filter = sit.NewEntry()
+    filter.SetPlaceholderText("filter (e.g. DOCKDBG)")
+    filter.OnChanged(fn() void capture(filter) {
+        const text = filter.GetText()
+        devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(text) {
+                st.eventsFilter = stdtext.Copy(text)
+            })
+        devtoolsRebuildEventsVisibility()
+    })
+    content.Append(filter)
+
+    const list = sit.NewListBox()
+    list.AddCssClass("devtools-events")
+    list.SetSelectionMode(.None)
+    content.Append(list)
+
+    const oldSig = devtoolsOverlayOptGet<i32>(0, fn(&st devtoolsOverlayState) i32 capture(list) {
+        const prev = st.eventsSig
+        st.eventsList = .Some(list)
+        st.eventsCount = 0
+        return prev
+    })
+    if oldSig != 0 {
+        const oldId = oldSig
+        DebugManagerDefault().DisconnectEventLogged(oldId)
+    }
+    const newSig = DebugManagerDefault().OnEventLogged(fn(entry DebugLogEntry) void {
+        devtoolsAppendEvent(entry.Message)
+    })
+    const newSigId = newSig
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(newSigId) {
+        st.eventsSig = newSigId
+    })
+}
+
+fn devtoolsAppendEvent(msg String) void {
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void capture(msg) {
+        match st.eventsList {
+            Some(list): {
+                const row = sit.NewLabel(msg)
+                row.AddCssClass("devtools-event-row")
+                row.SetHalign(.Start)
+                row.SetXalign(0.0)
+                row.SetWrap(false)
+                row.SetEllipsize(.End)
+                const visible = shellStrLen(st.eventsFilter) == 0 || shellStrContains(shellStrLower(msg), shellStrLower(st.eventsFilter))
+                row.SetVisible(visible)
+                list.Append(row)
+                st.eventsCount = st.eventsCount + 1
+                if st.eventsCount > 300 {
+                    match list.GetRowAtIndex(0) {
+                        Some(first): {
+                            list.Remove(first)
+                            st.eventsCount = st.eventsCount - 1
+                        }
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+    })
+}
+
+fn devtoolsRebuildEventsVisibility() void {
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
+        match st.eventsList {
+            Some(list): {
+                var childOpt = list.GetFirstChild()
+                while true {
+                    match childOpt {
+                        Some(child): {
+                            child.SetVisible(shellStrLen(st.eventsFilter) == 0)
+                            childOpt = child.GetNextSibling()
+                        }
+                        None: {
+                            break
+                        }
+                    }
+                }
+            }
+            None: {}
+        }
+    })
+}
+
+fn devtoolsClearBox(b sit.Box) void {
+    while true {
+        match b.GetFirstChild() {
+            Some(c): {
+                b.Remove(c)
+            }
+            None: {
+                break
+            }
+        }
+    }
+}
+
+fn devtoolsScheduleInputRecompute() void {
+    const already = devtoolsOverlayOptGet<bool>(true, fn(&st devtoolsOverlayState) bool {
+        if st.recomputePending { return true }
+        st.recomputePending = true
+        return false
+    })
+    if already { return }
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
+                st.recomputePending = false
+            })
+        devtoolsRecomputeInputRegion()
+        false
+    })
+}
+
+fn devtoolsRecomputeInputRegion() void {
+    devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
+        const native = st.win.GetNative() else { return }
+        match native.GetSurface() {
+            Some(surf): {
+                var region = sit.NewRegion()
+                var any = devtoolsAddWidgetRect(&region, st.win, st.sidebar)
+                var i i32 = 0
+                while i < st.panels.Len() {
+                    var foundPanel Option<DevPanel> = .None
+                    const panelKey = st.panels.KeyAt(i)
+                    discard st.panels.Visit(panelKey, fn(panel DevPanel) void capture(&foundPanel) { foundPanel = .Some(panel) })
+                    match foundPanel {
+                        Some(panel): {
+                            if devtoolsAddWidgetRect(&region, st.win, panel.Widget()) {
+                                any = true
+                            }
+                        }
+                        None: {}
+                    }
+                    i = i + 1
+                }
+                if !any {
+                    discard sit.AddTimeout(sit.PriorityDefault(), 50, fn() bool {
+                            devtoolsRecomputeInputRegion()
+                            false
+                        })
+                    return
+                }
+                surf.SetInputRegion(&region)
+            }
+            None: {}
+        }
+    })
+}
+
+fn devtoolsAddWidgetRect(&region sit.Region, win sit.Widget, w sit.Widget) bool {
+    const boundsOpt = w.ComputeBounds(win)
+    match boundsOpt {
+        Some(bounds): {
+            if bounds.Width < 1.0 || bounds.Height < 1.0 { return false }
+            const rx = match i32.From(bounds.X) { Ok(val): val Err(_): 0 }
+            const ry = match i32.From(bounds.Y) { Ok(val): val Err(_): 0 }
+            const rw = match i32.From(bounds.Width) { Ok(val): val Err(_): 0 } + 1
+            const rh = match i32.From(bounds.Height) { Ok(val): val Err(_): 0 } + 1
+            discard sit.RegionUnionRectangle(&region, sit.RectangleInt { X = rx Y = ry Width = rw Height = rh })
+            return true
+        }
+        None: {
+            return false
+        }
+    }
+}

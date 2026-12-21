@@ -1,0 +1,286 @@
+package shell
+
+import std.text
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import sinty.numeric as numeric
+import std.format
+import std.fs as fs
+import std.path as stdpath
+
+fn eventRemindersGraceSec() i64 { 600 }
+fn eventRemindersPollSec() u32 { 30 }
+fn eventRemindersStartupDelaySec() u32 { 5 }
+
+struct eventRemindersState {
+    calendar sinty.CalendarManager
+    fired col.Map<i64>
+    snoozed col.Map<i64>
+    notifToEvent col.Map<String>
+    statePath String
+    loaded bool
+    dirty bool
+    timerId u32
+}
+
+@threadlocal
+var eventRemindersOpt col.Map<eventRemindersState> = col.NewMap<eventRemindersState>()
+
+fn eventRemindersOptHas() bool {
+    eventRemindersOpt.With(fn(table col.Map<eventRemindersState>) bool {
+        table.Has("s")
+    })
+}
+
+fn eventRemindersOptSet($st eventRemindersState) void {
+    var held Option<eventRemindersState> = .Some(st)
+    eventRemindersOpt.Edit(fn(&table col.Map<eventRemindersState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn eventRemindersOptClear() void {
+    eventRemindersOpt.Edit(fn(&table col.Map<eventRemindersState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn eventRemindersOptDo(apply fn(&eventRemindersState) void) void {
+    eventRemindersOpt.Edit(fn(&table col.Map<eventRemindersState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn eventRemindersOptGet<R>($fallback R, apply fn(&eventRemindersState) R) R {
+    var res = $fallback
+    eventRemindersOpt.Edit(fn(&table col.Map<eventRemindersState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st eventRemindersState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// EventReminders: fires shell notifications for upcoming calendar events.
+struct EventReminders {
+    fn Start(self) void {
+        if eventRemindersOptHas() { return }
+        const home = gio.XdgUserDataDir()
+        const statePath = home + "/singularity/calendar-reminders"
+        var st = eventRemindersState {
+            calendar = sinty.CalendarManagerDefault()
+            fired = col.NewMap<i64>()
+            snoozed = col.NewMap<i64>()
+            notifToEvent = col.NewMap<String>()
+            statePath = statePath
+            loaded = false
+            dirty = false
+            timerId = 0
+        }
+        eventRemindersLoadState(&st)
+        discard st.calendar.OnEventsChanged(fn() void {
+            eventRemindersCheck()
+        })
+        eventRemindersOptSet($st)
+
+        const notifs = SystemMonitorDefault().Notifications()
+        discard notifs.OnActionInvoked(fn(answer NotificationAnswer) void {
+            eventRemindersOnAction(answer.Id, answer.Value)
+        })
+
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), eventRemindersStartupDelaySec(), fn() bool {
+            eventRemindersCheck()
+            false
+        })
+        const timerId = sit.AddTimeoutSeconds(sit.PriorityDefault(), eventRemindersPollSec(), fn() bool {
+            eventRemindersCheck()
+            true
+        })
+        eventRemindersOptDo(fn(&state eventRemindersState) void capture(timerId) {
+            state.timerId = timerId
+        })
+    }
+
+    fn Stop(self) void {
+        const timerId = eventRemindersOptGet<u32>(0, fn(&state eventRemindersState) u32 {
+            const tid = state.timerId
+            state.timerId = 0
+            return tid
+        })
+        if timerId > 0 { sit.RemoveSource(timerId) }
+        eventRemindersOptClear()
+    }
+}
+
+/// NewEventReminders returns the EventReminders service handle.
+fn NewEventReminders() EventReminders {
+    EventReminders {}
+}
+
+fn eventRemindersLoadState(&state eventRemindersState) void {
+    state.loaded = true
+    const readPath = text.Copy(state.statePath)
+    const readRes = shellReadTextSync(readPath)
+    match readRes {
+        Ok(content): {
+            const lines = gio.StrSplit(content, "\n")
+            var i i32 = 0
+            while i < lines.Len() {
+                const line = shellStrTrim(col.TextAt(lines, i))
+                if shellStrLen(line) > 0 {
+                    const parts = gio.StrSplit(line, "\t")
+                    if parts.Len() >= 3 {
+                        const kind = col.TextAt(parts, 0)
+                        const key = col.TextAt(parts, 1)
+                        const ts = numeric.ParseInt64(col.TextAt(parts, 2))
+                        if kind == "F" {
+                            state.fired.Set(key, ts)
+                        } else {
+                            if kind == "S" {
+                                state.snoozed.Set(key, ts)
+                            }
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+        Err(err): {
+            discard err
+        }
+    }
+}
+
+fn eventRemindersSaveState(&state eventRemindersState) void {
+    if !state.dirty { return }
+    state.dirty = false
+    const now = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 })
+    const cutoff = now - (86400 * 7)
+    var out = ""
+    state.fired.Each(fn(k String, v i64) void capture(&out, cutoff) {
+        if v >= cutoff {
+            out = out + "F\t" + text.Copy(k) + "\t" + format.I64(v) + "\n"
+        }
+    })
+    state.snoozed.Each(fn(k String, v i64) void capture(&out, now) {
+        if v >= now {
+            out = out + "S\t" + text.Copy(k) + "\t" + format.I64(v) + "\n"
+        }
+    })
+    const dir = gio.PathDirname(state.statePath)
+    discard gio.MkdirWithParents(dir, 448)
+    discard fs.WriteTextAtomic(state.statePath, out, 67108864)
+}
+
+fn eventRemindersCheck() void {
+    const calOpt = eventRemindersOptGet<Option<sinty.CalendarManager>>(.None, fn(&state eventRemindersState) Option<sinty.CalendarManager> {
+        return .Some(state.calendar)
+    })
+    match calOpt {
+        Some(cal): {
+            const now = gio.NewDateTimeNowLocal() else { return }
+            const grace = f64.From(eventRemindersGraceSec()) else { 0.0 }
+            const start = now.AddSeconds(-grace) else { return }
+            const end = now.AddHours(24) else { return }
+            cal.GetEvents(start, end, fn($events col.Vec<sinty.CalendarEvent>) void {
+                eventRemindersProcessEvents(events)
+            })
+        }
+        None: {}
+    }
+}
+
+fn eventRemindersProcessEvents(events col.Vec<sinty.CalendarEvent>) void {
+    const nowUnix = (match gio.NewDateTimeNowLocal() { Some(_dt): _dt.ToUnix() None: 0 })
+    var i i32 = 0
+    while i < events.Len() {
+        var evOpt Option<sinty.CalendarEvent> = .None
+        events.Visit(i, fn(item sinty.CalendarEvent) void capture(&evOpt) { evOpt = .Some(item.Clone()) })
+        const ev = evOpt else { continue }
+        const startUnix = ev.StartTime.ToUnix()
+        ev.Alarms.Each(fn(index i32, minutes i32) void capture(ev, startUnix, nowUnix) {
+            discard index
+            const triggerAt = startUnix - (i64.From(minutes) * 60)
+            const key = text.Copy(ev.Id) + "@" + format.I64(startUnix)
+            const shouldFire = eventRemindersOptGet<bool>(false, fn(&state eventRemindersState) bool capture(key, nowUnix, triggerAt, startUnix) {
+                    var snoozeUntil i64 = 0
+                    discard state.snoozed.Visit(key, fn(v i64) void capture(&snoozeUntil) { snoozeUntil = v })
+                    if snoozeUntil > 0 && nowUnix >= snoozeUntil {
+                        discard state.snoozed.Remove(key)
+                        state.dirty = true
+                        return true
+                    }
+                    if state.fired.Has(key) {
+                        return false
+                    }
+                    if nowUnix >= triggerAt && nowUnix <= startUnix + eventRemindersGraceSec() {
+                        state.fired.Set(key, nowUnix)
+                        state.dirty = true
+                        return true
+                    }
+                    return false
+                })
+            if shouldFire {
+                eventRemindersNotify(ev, key)
+            }
+        })
+        i = i + 1
+    }
+    eventRemindersOptDo(fn(&state eventRemindersState) void {
+        eventRemindersSaveState(&state)
+    })
+}
+
+fn eventRemindersNotify(ev sinty.CalendarEvent, key String) void {
+    const summary = text.Copy(ev.Title)
+    const timeText = ev.StartTime.Format("%H:%M") else { "" }
+    var body = timeText
+    if text.ByteLen(ev.Location) > 0 {
+        body = body + " - " + text.Copy(ev.Location)
+    }
+    var actions = col.NewVec<String>()
+    actions.Push("default")
+    actions.Push("Open Calendar")
+    actions.Push("snooze")
+    actions.Push("Snooze 10m")
+
+    const emptyHints = shellVariantEmptyDict()
+    const notifs = SystemMonitorDefault().Notifications()
+    const nid = notifs.Notify(gio.Gettext("Calendar"), 0, "dev.sinty.calendar", summary, body, actions, emptyHints, 0)
+    eventRemindersOptDo(fn(&state eventRemindersState) void capture(nid, key) {
+        state.notifToEvent.Set(format.U32(nid), text.Copy(key))
+    })
+}
+
+fn eventRemindersOnAction(nid u32, act String) void {
+    const keyOpt = eventRemindersOptGet<Option<String>>(.None, fn(&state eventRemindersState) Option<String> capture(nid) {
+        return state.notifToEvent.Remove(format.U32(nid))
+    })
+    if act == "snooze" {
+        match keyOpt {
+            Some(key): {
+                const until = (match gio.NewDateTimeNowLocal() { Some(_dt): _dt.ToUnix() None: 0 }) + 600
+                eventRemindersOptDo(fn(&state eventRemindersState) void capture(key, until) {
+                    state.snoozed.Set(key, until)
+                    state.dirty = true
+                    eventRemindersSaveState(&state)
+                })
+            }
+            None: {}
+        }
+        return
+    }
+    if act == "default" {
+        const info = gio.NewDesktopAppInfo("dev.sinty.calendar.desktop")
+        match info {
+            Some(app): {
+                discard app.Launch(col.NewVec<String>())
+            }
+            None: {}
+        }
+    }
+}

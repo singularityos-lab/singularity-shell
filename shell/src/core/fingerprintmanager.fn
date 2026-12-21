@@ -1,0 +1,655 @@
+package shell
+
+import std.text as text
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.fs as fs
+import std.env as env
+import std.format as format
+
+fn fprintBusName() String { "net.reactivated.Fprint" }
+fn fprintManagerPath() String { "/net/reactivated/Fprint/Manager" }
+fn fprintManagerIface() String { "net.reactivated.Fprint.Manager" }
+fn fprintDeviceIface() String { "net.reactivated.Fprint.Device" }
+
+fn fprintFingers() col.Vec<String> {
+    var v = col.NewVec<String>()
+    v.Push("right-index-finger")
+    v.Push("left-index-finger")
+    v.Push("right-thumb")
+    v.Push("left-thumb")
+    v.Push("right-middle-finger")
+    v.Push("left-middle-finger")
+    v.Push("right-ring-finger")
+    v.Push("left-ring-finger")
+    v.Push("right-little-finger")
+    v.Push("left-little-finger")
+    v
+}
+
+struct fingerprintManagerState {
+    bus Option<sinty.Bus>
+    devicePath Option<String>
+    subId u32
+    user String
+    stage i32
+    stages i32
+    busy bool
+    claimed bool
+    enrolling bool
+    cancelled bool
+    onStarted sinty.HandlersOf<i32>
+    onScanning sinty.Handlers
+    onStagePassed sinty.HandlersOf<fingerprintStageEvent>
+    onRetry sinty.HandlersOf<String>
+    onFinished sinty.HandlersOf<fingerprintResultEvent>
+}
+
+struct fingerprintStageEvent {
+    stage i32
+    total i32
+}
+
+struct fingerprintResultEvent {
+    success bool
+    message String
+}
+
+fn fingerprintKey(id i32) String { format.I32(id) }
+
+fn fingerprintEnv(name String) String {
+    match env.Get(name) {
+        Ok(found): {
+            match found {
+                Some(value): text.Copy(value)
+                None: ""
+            }
+        }
+        Err(_): ""
+    }
+}
+
+fn fingerprintOptionalText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn fingerprintDevicePath(st fingerprintManagerState) Option<String> {
+    fingerprintOptionalText(st.devicePath)
+}
+
+fn fingerprintCopyState(st fingerprintManagerState) fingerprintManagerState {
+    fingerprintManagerState {
+        bus = st.bus
+        devicePath = fingerprintDevicePath(st)
+        subId = st.subId
+        user = text.Copy(st.user)
+        stage = st.stage
+        stages = st.stages
+        busy = st.busy
+        claimed = st.claimed
+        enrolling = st.enrolling
+        cancelled = st.cancelled
+        onStarted = sinty.NewHandlersOf<i32>()
+        onScanning = sinty.NewHandlers()
+        onStagePassed = sinty.NewHandlersOf<fingerprintStageEvent>()
+        onRetry = sinty.NewHandlersOf<String>()
+        onFinished = sinty.NewHandlersOf<fingerprintResultEvent>()
+    }
+}
+
+fn fingerprintStrings(value sinty.Variant) col.Vec<String> {
+    var list = col.NewVec<String>()
+    const strings = value.Strings()
+    var i i32 = 0
+    while i < strings.Len() {
+        list.Push(text.Copy(strings.At(i)))
+        i += 1
+    }
+    list
+}
+
+@threadlocal
+var fingerprintStates col.Map<fingerprintManagerState> = col.NewMap<fingerprintManagerState>()
+@threadlocal
+var fingerprintNextId i32 = 1
+
+fn fingerprintStateGet(id i32) Option<fingerprintManagerState> {
+    var found Option<fingerprintManagerState> = .None
+    fingerprintStates.Edit(fn(&table col.Map<fingerprintManagerState>) void capture(id, &found) {
+        discard table.Visit(fingerprintKey(id), fn(st fingerprintManagerState) void capture(&found) {
+                found = .Some(fingerprintCopyState(st))
+            })
+    })
+    found
+}
+
+fn fingerprintStateInsert(id i32, st fingerprintManagerState) void {
+    fingerprintStates.Edit(fn(&table col.Map<fingerprintManagerState>) void capture(id, st) {
+        table.Set(fingerprintKey(id), fingerprintCopyState(st))
+    })
+}
+
+fn fingerprintStateEdit(id i32, apply fn(&fingerprintManagerState) void) void {
+    fingerprintStates.Edit(fn(&table col.Map<fingerprintManagerState>) void capture(id, apply) {
+        discard table.Edit(fingerprintKey(id), apply)
+    })
+}
+
+fn fingerprintStateEditBool(id i32, apply fn(&fingerprintManagerState) bool) bool {
+    var result = false
+    fingerprintStates.Edit(fn(&table col.Map<fingerprintManagerState>) void capture(id, apply, &result) {
+        discard table.Edit(fingerprintKey(id), fn(&st fingerprintManagerState) void capture(apply, &result) {
+            result = apply(&st)
+        })
+    })
+    result
+}
+
+/// FingerprintManager: manages fprintd enrollment, listing and removal over D-Bus.
+struct FingerprintManager {
+    id i32
+
+    fn SetOnStarted(self, $cb fn(i32) void) void {
+        var pending Option<fn(i32) void> = .Some($cb)
+        fingerprintStateEdit(self.id, fn(&st fingerprintManagerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            discard st.onStarted.Add($stored)
+        })
+    }
+
+    fn SetOnScanning(self, $cb fn() void) void {
+        var pending Option<fn() void> = .Some($cb)
+        fingerprintStateEdit(self.id, fn(&st fingerprintManagerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            discard st.onScanning.Add($stored)
+        })
+    }
+
+    fn SetOnStagePassed(self, $cb fn(i32, i32) void) void {
+        var pending Option<fn(i32, i32) void> = .Some($cb)
+        fingerprintStateEdit(self.id, fn(&st fingerprintManagerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            discard st.onStagePassed.Add(fn(event fingerprintStageEvent) void capture($stored) {
+                stored(event.stage, event.total)
+            })
+        })
+    }
+
+    fn SetOnRetry(self, $cb fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($cb)
+        fingerprintStateEdit(self.id, fn(&st fingerprintManagerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            discard st.onRetry.Add($stored)
+        })
+    }
+
+    fn SetOnFinished(self, $cb fn(bool, String) void) void {
+        var pending Option<fn(bool, String) void> = .Some($cb)
+        fingerprintStateEdit(self.id, fn(&st fingerprintManagerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            discard st.onFinished.Add(fn(event fingerprintResultEvent) void capture($stored) {
+                stored(event.success, event.message)
+            })
+        })
+    }
+
+    fn Probe(self, $done fn(bool) void) void {
+        const id = self.id
+        const bus = sinty.SystemBus() else {
+            done(false)
+            return
+        }
+        bus.Call(fprintBusName(), fprintManagerPath(), fprintManagerIface(), "GetDefaultDevice", sinty.VariantTuple0(), 5000, fn(res Option<sinty.Variant>, err String) void capture(id, bus, $done) {
+            discard err
+            match res {
+                Some(v): {
+                    const devPath = v.At(0).Text()
+                    if shellStrLen(devPath) == 0 {
+                        done(false)
+                        return
+                    }
+                    const subId = bus.Subscribe(fprintBusName(), fprintDeviceIface(), "EnrollStatus", devPath, "", fn(sig String, params sinty.Variant) void capture(id) {
+                            discard sig
+                            const status = params.At(0).Text()
+                            const isDone = params.At(1).Bool()
+                            fingerprintOnEnrollStatus(id, status, isDone)
+                        })
+                    fingerprintStateEdit(id, fn(&st fingerprintManagerState) void capture(bus, devPath, subId) {
+                            st.bus = .Some(bus)
+                            st.devicePath = .Some(text.Copy(devPath))
+                            st.subId = subId
+                        })
+                    done(true)
+                }
+                None: {
+                    fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+                            st.devicePath = .None
+                        })
+                    done(false)
+                }
+            }
+        })
+    }
+
+    fn Enrolled(self, $done fn(col.Vec<String>) void) void {
+        const entry = fingerprintStateGet(self.id)
+        const st = entry else {
+            done(col.NewVec<String>())
+            return
+        }
+        const bus = st.bus else {
+            done(col.NewVec<String>())
+            return
+        }
+        const devPathOpt = fingerprintDevicePath(st)
+    const devPath = devPathOpt else {
+            done(col.NewVec<String>())
+            return
+        }
+        const user = text.Copy(st.user)
+        bus.Call(fprintBusName(), devPath, fprintDeviceIface(), "ListEnrolledFingers", shellVariantTuple([sinty.VariantText(user)]), 5000, fn(res Option<sinty.Variant>, err String) void capture($done) {
+            discard err
+            var list = col.NewVec<String>()
+            match res {
+                Some(v): {
+                    list = fingerprintStrings(v.At(0))
+                }
+                None: {}
+            }
+            done(list)
+        })
+    }
+
+    fn Enroll(self) void {
+        const id = self.id
+        const canStart = fingerprintStateEditBool(id, fn(&st fingerprintManagerState) bool {
+            if st.devicePath.IsNone() || st.busy { return false }
+            st.busy = true
+            st.cancelled = false
+            return true
+        })
+        if !canStart { return }
+
+        self.Enrolled(fn(taken col.Vec<String>) void capture(id) {
+            const fingers = fprintFingers()
+            var chosen = ""
+            var i i32 = 0
+            while i < fingers.Len() {
+                const f = col.TextAt(fingers, i)
+                if !col.HasText(taken, f) {
+                    chosen = f
+                    break
+                }
+                i = i + 1
+            }
+            if shellStrLen(chosen) == 0 {
+                fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+                        st.busy = false
+                    })
+                fingerprintEmitFinished(id, false, gio.Gettext("All fingers are already enrolled"))
+                return
+            }
+            const chosenCb = text.Copy(chosen)
+            fingerprintClaim(id, fn(ok bool, err String) void capture(id, $chosenCb) {
+                    if !ok {
+                        fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+                                st.enrolling = false
+                            })
+                        fingerprintRelease(id, fn() void {})
+                        fingerprintEmitFinished(id, false, fingerprintDescribeError(err))
+                        return
+                    }
+                    const wasCancelled = match fingerprintStateGet(id) { Some(st): st.cancelled None: true }
+                    if wasCancelled {
+                        fingerprintRelease(id, fn() void {})
+                        return
+                    }
+                    fingerprintReadStages(id, fn(stages i32) void capture(id, $chosenCb) {
+                            fingerprintStateEdit(id, fn(&st fingerprintManagerState) void capture(stages) {
+                                    st.stages = stages
+                                    st.stage = 0
+                                    st.enrolling = true
+                                    const batch = st.onStarted.Take()
+                                    batch.Call(stages)
+                                    st.onStarted.Restore($batch)
+                                })
+                            fingerprintStartDevice(id, chosenCb)
+                        })
+                })
+        })
+    }
+
+    fn Cancel(self) void {
+        const id = self.id
+        const stateSnap = fingerprintStateEditBool(id, fn(&st fingerprintManagerState) bool {
+            if !st.busy || st.cancelled { return false }
+            st.cancelled = true
+            return true
+        })
+        if !stateSnap { return }
+        const wasEnrolling = fingerprintStateEditBool(id, fn(&st fingerprintManagerState) bool {
+            const e = st.enrolling
+            st.enrolling = false
+            return e
+        })
+        if wasEnrolling {
+            fingerprintCallVoid(id, "EnrollStop", sinty.VariantTuple0(), fn(ok bool, err String) void capture(id) {
+                discard ok
+                discard err
+                fingerprintRelease(id, fn() void {})
+            })
+            return
+        }
+        fingerprintRelease(id, fn() void {})
+    }
+
+    fn RemoveAll(self, $done fn(bool) void) void {
+        const id = self.id
+        const canRun = fingerprintStateEditBool(id, fn(&st fingerprintManagerState) bool {
+            if st.devicePath.IsNone() || st.busy { return false }
+            st.busy = true
+            return true
+        })
+        if !canRun {
+            done(false)
+            return
+        }
+        fingerprintClaim(id, fn(ok bool, err String) void capture(id, $done) {
+            discard err
+            if !ok {
+                fingerprintRelease(id, fn() void capture($done) {
+                        done(false)
+                    })
+                return
+            }
+            fingerprintCallVoid(id, "DeleteEnrolledFingers2", sinty.VariantTuple0(), fn(delOk bool, delErr String) void capture(id, $done) {
+                    discard delErr
+                    fingerprintRelease(id, fn() void capture(delOk, $done) {
+                            done(delOk)
+                        })
+                })
+        })
+    }
+}
+
+/// NewFingerprintManager constructs a FingerprintManager handle.
+fn NewFingerprintManager() FingerprintManager {
+    const id = fingerprintNextId.Edit(fn(&next i32) i32 {
+        next = next + 1
+        next - 1
+    })
+    fingerprintStateInsert(id, fingerprintManagerState {
+        bus = .None
+        devicePath = .None
+        subId = 0
+        user = fingerprintEnv("USER")
+        stage = 0
+        stages = 0
+        busy = false
+        claimed = false
+        enrolling = false
+        cancelled = false
+        onStarted = sinty.NewHandlersOf<i32>()
+        onScanning = sinty.NewHandlers()
+        onStagePassed = sinty.NewHandlersOf<fingerprintStageEvent>()
+        onRetry = sinty.NewHandlersOf<String>()
+        onFinished = sinty.NewHandlersOf<fingerprintResultEvent>()
+    })
+    FingerprintManager { id = id }
+}
+
+/// FingerprintUnsupportedSensor scans /sys/bus/usb/devices for known unsupported sensors.
+fn FingerprintUnsupportedSensor() Option<String> {
+    const vendors = ["10a5", "27c6", "06cb", "138a", "04f3", "1c7a", "2808", "298d", "147e", "08ff"]
+    const entries = shellReadDirResult("/sys/bus/usb/devices")
+    match entries {
+        Ok(list): {
+            var i i32 = 0
+            while i < list.Len() {
+                const entry = col.TextAt(list, i)
+                const base = "/sys/bus/usb/devices/" + text.Copy(entry)
+                const vRes = shellReadTextSync(base + "/idVendor")
+                match vRes {
+                    Ok(vRaw): {
+                        const pRes = shellReadTextSync(base + "/idProduct")
+                        match pRes {
+                            Ok(pRaw): {
+                                const vendor = shellStrTrim(vRaw)
+                                var matchedVendor = false
+                                var vi i32 = 0
+                                while vi < match i32.From(len(vendors)) { Ok(_l): _l Err(_): 0 } {
+                                    if text.Equal(vendors[match usize.From(vi) { Ok(_u): _u Err(_): 0 }], vendor) {
+                                        matchedVendor = true
+                                        break
+                                    }
+                                    vi = vi + 1
+                                }
+                                if matchedVendor {
+                                    const nameRaw = match shellReadTextSync(base + "/product") { Ok(_s): _s Err(_): "" }
+                                    const label = shellStrLower(shellStrTrim(nameRaw))
+                                    if shellStrContains(label, "finger") || shellStrContains(label, "fpc") || shellStrContains(label, "sensor") || shellStrContains(label, "match") {
+                                        return .Some(text.Copy(vendor) + ":" + shellStrTrim(pRaw))
+                                    }
+                                }
+                            }
+                            Err(err): {
+                                discard err
+                            }
+                        }
+                    }
+                    Err(err): {
+                        discard err
+                    }
+                }
+                i = i + 1
+            }
+            return .None
+        }
+        Err(err): {
+            discard err
+            return .None
+        }
+    }
+}
+
+fn fingerprintCallVoid(id i32, method String, args sinty.Variant, $done fn(bool, String) void) void {
+    const entry = fingerprintStateGet(id)
+    const st = entry else {
+        done(false, "Missing state")
+        return
+    }
+    const bus = st.bus else {
+        done(false, "No device")
+        return
+    }
+    const devPathOpt = fingerprintDevicePath(st)
+    const devPath = devPathOpt else {
+        done(false, "No device")
+        return
+    }
+    const methodCb = text.Copy(method)
+    const argsCb = args.Copy()
+    bus.Call(fprintBusName(), devPath, fprintDeviceIface(), methodCb, argsCb, -1, fn(res Option<sinty.Variant>, err String) void capture($done) {
+        discard res
+        if shellStrLen(err) > 0 {
+            done(false, err)
+            return
+        }
+        done(true, "")
+    })
+}
+
+fn fingerprintClaim(id i32, $done fn(bool, String) void) void {
+    const user = match fingerprintStateGet(id) { Some(st): text.Copy(st.user) None: "" }
+    fingerprintCallVoid(id, "Claim", shellVariantTuple([sinty.VariantText(user)]), fn(ok bool, err String) void capture(id, $done) {
+        if ok {
+            fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+                    st.claimed = true
+                })
+        }
+        done(ok, err)
+    })
+}
+
+fn fingerprintRelease(id i32, $done fn() void) void {
+    const wasClaimed = fingerprintStateEditBool(id, fn(&st fingerprintManagerState) bool {
+        st.enrolling = false
+        st.busy = false
+        if !st.claimed { return false }
+        st.claimed = false
+        return true
+    })
+    if !wasClaimed {
+        done()
+        return
+    }
+    fingerprintCallVoid(id, "Release", sinty.VariantTuple0(), fn(ok bool, err String) void capture($done) {
+        discard ok
+        discard err
+        done()
+    })
+}
+
+fn fingerprintReadStages(id i32, $done fn(i32) void) void {
+    const entry = fingerprintStateGet(id)
+    const st = entry else {
+        done(0)
+        return
+    }
+    const bus = st.bus else {
+        done(0)
+        return
+    }
+    const devPathOpt = fingerprintDevicePath(st)
+    const devPath = devPathOpt else {
+        done(0)
+        return
+    }
+    const args = shellVariantTuple([sinty.VariantText(fprintDeviceIface()), sinty.VariantText("num-enroll-stages")])
+    bus.Call(fprintBusName(), devPath, "org.freedesktop.DBus.Properties", "Get", args, 5000, fn(res Option<sinty.Variant>, err String) void capture($done) {
+        discard err
+        match res {
+            Some(v): {
+                done(v.At(0).Unboxed().Int32())
+            }
+            None: {
+                done(0)
+            }
+        }
+    })
+}
+
+fn fingerprintStartDevice(id i32, finger String) void {
+    fingerprintCallVoid(id, "EnrollStart", shellVariantTuple([sinty.VariantText(finger)]), fn(ok bool, err String) void capture(id) {
+        if !ok {
+            const wasCancelled = match fingerprintStateGet(id) { Some(st): st.cancelled None: false }
+            if wasCancelled { return }
+            fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+                    st.enrolling = false
+                })
+            fingerprintRelease(id, fn() void {})
+            fingerprintEmitFinished(id, false, fingerprintDescribeError(err))
+            return
+        }
+        fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+            if st.enrolling {
+                const batch = st.onScanning.Take()
+                batch.Call()
+                st.onScanning.Restore($batch)
+            }
+        })
+    })
+}
+
+fn fingerprintDescribeError(err String) String {
+    if shellStrContains(err, "PermissionDenied") {
+        return gio.Gettext("Authentication is required to add a fingerprint")
+    }
+    if shellStrContains(err, "NoSuchDevice") {
+        return gio.Gettext("The fingerprint reader was disconnected")
+    }
+    if shellStrContains(err, "AlreadyInUse") {
+        return gio.Gettext("The fingerprint reader is in use by another application")
+    }
+    text.Copy(err)
+}
+
+fn fingerprintEmitFinished(id i32, success bool, msg String) void {
+    fingerprintStateEdit(id, fn(&st fingerprintManagerState) void capture(success, msg) {
+        const batch = st.onFinished.Take()
+        batch.Call(fingerprintResultEvent { success = success message = text.Copy(msg) })
+        st.onFinished.Restore($batch)
+    })
+}
+
+fn fingerprintFinish(id i32, success bool, msg String) void {
+    fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+        st.enrolling = false
+    })
+    fingerprintRelease(id, fn() void {})
+    fingerprintEmitFinished(id, success, msg)
+}
+
+fn fingerprintOnEnrollStatus(id i32, result String, isDone bool) void {
+    const enrolling = match fingerprintStateGet(id) { Some(st): st.enrolling None: false }
+    if !enrolling { return }
+    if result == "enroll-stage-passed" {
+        fingerprintStateEdit(id, fn(&st fingerprintManagerState) void {
+            st.stage = st.stage + 1
+            const s = st.stage
+            const total = st.stages
+            const batch = st.onStagePassed.Take()
+            batch.Call(fingerprintStageEvent { stage = s total = total })
+            st.onStagePassed.Restore($batch)
+        })
+        return
+    }
+    if result == "enroll-retry-scan" {
+        fingerprintEmitRetry(id, gio.Gettext("The scan was not clear. Touch the sensor again."))
+        return
+    }
+    if result == "enroll-swipe-too-short" {
+        fingerprintEmitRetry(id, gio.Gettext("The swipe was too short. Swipe your finger again."))
+        return
+    }
+    if result == "enroll-finger-not-centered" {
+        fingerprintEmitRetry(id, gio.Gettext("Your finger was not centered. Touch the sensor again."))
+        return
+    }
+    if result == "enroll-remove-and-retry" {
+        fingerprintEmitRetry(id, gio.Gettext("Lift your finger, then touch the sensor again."))
+        return
+    }
+    if result == "enroll-completed" {
+        fingerprintFinish(id, true, gio.Gettext("Fingerprint added"))
+        return
+    }
+    if result == "enroll-data-full" {
+        fingerprintFinish(id, false, gio.Gettext("The sensor has no room for more fingerprints"))
+        return
+    }
+    if result == "enroll-duplicate" {
+        fingerprintFinish(id, false, gio.Gettext("This finger is already enrolled"))
+        return
+    }
+    if result == "enroll-disconnected" {
+        fingerprintFinish(id, false, gio.Gettext("The fingerprint reader was disconnected"))
+        return
+    }
+    if isDone {
+        fingerprintFinish(id, false, gio.Gettext("The fingerprint could not be added"))
+    }
+}
+
+fn fingerprintEmitRetry(id i32, msg String) void {
+    fingerprintStateEdit(id, fn(&st fingerprintManagerState) void capture(msg) {
+        const batch = st.onRetry.Take()
+        batch.Call(text.Copy(msg))
+        st.onRetry.Restore($batch)
+    })
+}

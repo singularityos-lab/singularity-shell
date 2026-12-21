@@ -1,0 +1,309 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+
+struct bluetoothPageState {
+    manager services.BluetoothManager
+    powerRow Option<sinty.SwitchRow>
+    devicesGroup Option<sinty.PreferencesGroup>
+    syncing bool
+    refreshId u32
+    devicesId u32
+    devicesDirty bool
+    query String
+    stateChangedId i32
+    deviceAddedId i32
+    deviceRemovedId i32
+    deviceChangedId i32
+}
+
+@threadlocal
+var bluetoothPageStates col.Map<bluetoothPageState> = col.NewMap<bluetoothPageState>()
+
+fn bluetoothPageStateCopy(s bluetoothPageState) bluetoothPageState {
+    bluetoothPageState {
+        manager = s.manager
+        powerRow = s.powerRow
+        devicesGroup = s.devicesGroup
+        syncing = s.syncing
+        refreshId = s.refreshId
+        devicesId = s.devicesId
+        devicesDirty = s.devicesDirty
+        query = text.Copy(s.query)
+        stateChangedId = s.stateChangedId
+        deviceAddedId = s.deviceAddedId
+        deviceRemovedId = s.deviceRemovedId
+        deviceChangedId = s.deviceChangedId
+    }
+}
+
+/// SidebarPages.BluetoothPage.
+struct BluetoothPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<bluetoothPageState> {
+        const k = self.key()
+        var found Option<bluetoothPageState> = .None
+        bluetoothPageStates.Edit(fn(&t col.Map<bluetoothPageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s bluetoothPageState) void capture(&found) { found = .Some(bluetoothPageStateCopy(s)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&bluetoothPageState) void) void {
+        const k = self.key()
+        bluetoothPageStates.Edit(fn(&t col.Map<bluetoothPageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s bluetoothPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn queueDevices(self) void {
+        self.change(fn(&s bluetoothPageState) void { s.devicesDirty = true })
+        if !self.Page.Root.GetMapped() return
+        var devicesId u32 = 0
+        self.change(fn(&s bluetoothPageState) void capture(&devicesId) { devicesId = s.devicesId })
+        if devicesId != 0 return
+        const btPage = self.share()
+        const id = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(btPage) {
+            btPage.change(fn(&s bluetoothPageState) void { s.devicesId = 0 })
+            const mapped = btPage.Page.Root.GetMapped()
+            var dirty = false
+            btPage.change(fn(&s bluetoothPageState) void capture(&dirty) { dirty = s.devicesDirty })
+            if mapped && dirty { btPage.updateDevices() }
+            false
+        })
+        self.change(fn(&s bluetoothPageState) void capture(id) { s.devicesId = id })
+    }
+
+    fn buildUi(self) void {
+        const st = self.state() else { return }
+        const manager = st.manager
+        const group = sinty.NewPreferencesGroup(gio.Gettext("General"))
+        const powerRow = sinty.NewSwitchRow(gio.Gettext("Bluetooth"), gio.Gettext("Turn Bluetooth on or off"), false)
+        const btPage = self.share()
+        discard powerRow.Switch.OnNotify("active", fn() void capture(btPage, powerRow, manager) {
+            var syncing = false
+            btPage.change(fn(&s bluetoothPageState) void capture(&syncing) { syncing = s.syncing })
+            if syncing return
+            manager.SetPower(powerRow.Active())
+        })
+        group.AddRow(powerRow.Action.Row)
+        self.Page.AddGroup(group.Root)
+        const devicesGroup = sinty.NewPreferencesGroup(gio.Gettext("Devices"))
+        const search = sinty.NewSearchEntry(gio.Gettext("Search devices..."))
+        search.Root.SetMarginTop(4)
+        search.Root.SetMarginBottom(4)
+        search.Root.SetMarginStart(8)
+        search.Root.SetMarginEnd(8)
+        discard search.Entry.OnSearchChanged(fn() void capture(btPage, search) {
+            const typed = search.Entry.GetText()
+            const query = gio.Utf8Strdown(gio.StrStrip(typed))
+            btPage.change(fn(&s bluetoothPageState) void capture(query) { s.query = text.Copy(query) })
+            btPage.queueDevices()
+        })
+        devicesGroup.AddHeaderSuffix(search.Root)
+        self.Page.AddGroup(devicesGroup.Root)
+        const nearby = NewNearbyBluetoothGroup()
+        self.Page.AddGroup(nearby.Group.Root)
+        self.change(fn(&s bluetoothPageState) void capture(powerRow, devicesGroup) {
+            s.powerRow = .Some(powerRow)
+            s.devicesGroup = .Some(devicesGroup)
+        })
+    }
+
+    fn updateState(self) void {
+        const st = self.state() else { return }
+        const powerRow = st.powerRow else { return }
+        const devicesGroup = st.devicesGroup else { return }
+        const manager = st.manager
+        if powerRow.Active() != manager.IsPowered() {
+            self.change(fn(&s bluetoothPageState) void { s.syncing = true })
+            powerRow.SetActive(manager.IsPowered())
+            self.change(fn(&s bluetoothPageState) void { s.syncing = false })
+        }
+        devicesGroup.Root.SetVisible(manager.IsPowered())
+        if !self.Page.Root.GetMapped() return
+        if manager.IsPowered() && !manager.IsDiscovering() {
+            manager.StartDiscovery()
+        } else {
+            if !manager.IsPowered() && manager.IsDiscovering() { manager.StopDiscovery() }
+        }
+        if manager.IsPowered() {
+            if st.refreshId == 0 {
+                const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), 3, fn() bool capture(manager) {
+                    manager.Refresh()
+                    true
+                })
+                self.change(fn(&s bluetoothPageState) void capture(id) { s.refreshId = id })
+            }
+        } else {
+            self.stopRefresh()
+        }
+    }
+
+    fn stopRefresh(self) void {
+        var id u32 = 0
+        self.change(fn(&s bluetoothPageState) void capture(&id) {
+            id = s.refreshId
+            s.refreshId = 0
+        })
+        if id == 0 return
+        discard sit.RemoveSource(id)
+    }
+
+    fn updateDevices(self) void {
+        self.change(fn(&s bluetoothPageState) void { s.devicesDirty = false })
+        const st = self.state() else { return }
+        const devicesGroup = st.devicesGroup else { return }
+        const manager = st.manager
+        devicesGroup.Clear()
+        const devices = manager.Devices()
+        if devices.Len() == 0 {
+            const empty = sinty.NewActionRow(gio.Gettext("No devices found"), "")
+            empty.Row.SetSensitive(false)
+            devicesGroup.AddRow(empty.Row)
+            return
+        }
+        var shown = false
+        const btPage = self.share()
+        devices.Each(fn(index i32, device services.BluetoothDeviceInfo) void capture(btPage, devicesGroup, manager, &shown) {
+            discard index
+            if !btPage.matches(device) return
+            shown = true
+            const devPath = text.Copy(device.Path)
+            var status = ""
+            if device.Connected {
+                status = gio.Gettext("Connected")
+            } else {
+                if device.Paired { status = gio.Gettext("Paired") }
+            }
+            if device.Connected && device.Battery >= 0 {
+                status = gio.StrdupPrintf(gio.Gettext("%s · %d%%"), [gio.PrintfS(status), gio.PrintfD(i64.From(device.Battery))])
+            }
+            const row = sinty.NewActionRow(device.Name, status)
+            row.SetIconName(services.BluetoothIconFor(device.Icon))
+            const rowRef = row
+            row.Row.SetActivatable(false)
+            if manager.ConnectingPath() == devPath {
+                const spinner = sit.NewSpinner()
+                spinner.SetSpinning(true)
+                spinner.SetTooltipText(gio.Gettext("Connecting..."))
+                row.AddSuffix(spinner)
+            } else {
+                const btn = sit.NewButton()
+                btn.AddCssClass("flat")
+                if device.Connected {
+                    btn.SetIconName("network-offline-symbolic")
+                    btn.SetTooltipText(gio.Gettext("Disconnect"))
+                    const target = text.Copy(devPath)
+                    discard btn.OnClicked(fn() void capture(manager, $target) { manager.DisconnectDevice(target) })
+                } else {
+                    btn.SetIconName("network-transmit-receive-symbolic")
+                    btn.SetTooltipText(gio.Gettext("Connect"))
+                    const target = text.Copy(devPath)
+                    discard btn.OnClicked(fn() void capture(manager, $target) { manager.ConnectDevice(target) })
+                }
+                row.AddSuffix(btn)
+            }
+            if device.Paired {
+                const forgetBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+                forgetBtn.AddCssClass("flat")
+                forgetBtn.SetTooltipText(gio.Gettext("Forget Device"))
+                discard forgetBtn.OnClicked(fn() void capture(rowRef) {
+                        sinty.PreferencesRowOf(rowRef.Row).RequestConfirmation(gio.Gettext("Forget"), gio.Gettext("Cancel"), .Cancel)
+                    })
+                const target = text.Copy(devPath)
+                sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture(manager, $target) { manager.RemoveDevice(target) })
+                row.AddSuffix(forgetBtn)
+            }
+            devicesGroup.AddRow(row.Row)
+        })
+        if !shown {
+            const none = sinty.NewActionRow(gio.Gettext("No Matching Devices"), gio.Gettext("Search by name or address"))
+            none.Row.SetSensitive(false)
+            devicesGroup.AddRow(none.Row)
+        }
+    }
+
+    fn matches(self, device services.BluetoothDeviceInfo) bool {
+        const st = self.state() else { return false }
+        if st.query == "" return true
+        return text.Contains(gio.Utf8Strdown(device.Name), st.query) || text.Contains(gio.Utf8Strdown(device.Address), st.query)
+    }
+
+    fn dispose(self) void {
+        self.stopRefresh()
+        var devicesId u32 = 0
+        self.change(fn(&s bluetoothPageState) void capture(&devicesId) {
+            devicesId = s.devicesId
+            s.devicesId = 0
+        })
+        if devicesId != 0 { discard sit.RemoveSource(devicesId) }
+        const st = self.state() else { return }
+        const manager = st.manager
+        if manager.IsDiscovering() { manager.StopDiscovery() }
+        if st.stateChangedId >= 0 { manager.DisconnectStateChanged(st.stateChangedId) }
+        if st.deviceAddedId >= 0 { manager.DisconnectDeviceAdded(st.deviceAddedId) }
+        if st.deviceRemovedId >= 0 { manager.DisconnectDeviceRemoved(st.deviceRemovedId) }
+        if st.deviceChangedId >= 0 { manager.DisconnectDeviceChanged(st.deviceChangedId) }
+    }
+    fn share(self) BluetoothPage { BluetoothPage { Page = self.Page } }
+}
+
+/// new SidebarPages.BluetoothPage(view).
+fn NewBluetoothPage(sv SettingsView) BluetoothPage {
+    const page = NewSettingsPage(gio.Gettext("Bluetooth"))
+    discard page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+    const manager = SystemMonitorDefault().Bluetooth()
+    const btPage = BluetoothPage { Page = page }
+    const k = btPage.key()
+    bluetoothPageStates.Edit(fn(&t col.Map<bluetoothPageState>) void capture(k, manager) {
+        t.Set(text.Copy(k), bluetoothPageState {
+            manager = manager powerRow = .None devicesGroup = .None syncing = false refreshId = 0 devicesId = 0
+            devicesDirty = true query = "" stateChangedId = -1 deviceAddedId = -1 deviceRemovedId = -1 deviceChangedId = -1
+        })
+    })
+    btPage.buildUi()
+    const stateChangedId = manager.ConnectStateChanged(fn() void capture(btPage) { btPage.updateState() })
+    const deviceAddedId = manager.ConnectDeviceAdded(fn(path String) void capture(btPage) {
+        discard path
+        btPage.queueDevices()
+    })
+    const deviceRemovedId = manager.ConnectDeviceRemoved(fn(path String) void capture(btPage) {
+        discard path
+        btPage.queueDevices()
+    })
+    const deviceChangedId = manager.ConnectDeviceChanged(fn(path String) void capture(btPage) {
+        discard path
+        btPage.queueDevices()
+    })
+    btPage.change(fn(&s bluetoothPageState) void capture(stateChangedId, deviceAddedId, deviceRemovedId, deviceChangedId) {
+        s.stateChangedId = stateChangedId
+        s.deviceAddedId = deviceAddedId
+        s.deviceRemovedId = deviceRemovedId
+        s.deviceChangedId = deviceChangedId
+    })
+    discard page.Root.OnMap(fn() void capture(btPage) {
+        btPage.updateState()
+        btPage.queueDevices()
+    })
+    discard page.Root.OnUnmap(fn() void capture(btPage) {
+        btPage.stopRefresh()
+        const st = btPage.state() else { return }
+        if st.manager.IsDiscovering() { st.manager.StopDiscovery() }
+    })
+    const forget = text.Copy(k)
+    discard page.Root.OnDestroy(fn() void capture(btPage, $forget) {
+        btPage.dispose()
+        bluetoothPageStates.Edit(fn(&t col.Map<bluetoothPageState>) void capture(forget) { discard t.Remove(forget) })
+    })
+    btPage.updateState()
+    btPage
+}

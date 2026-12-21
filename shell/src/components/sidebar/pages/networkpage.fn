@@ -1,5 +1,14 @@
 package shell
 
+import sinty
+import sinty.collections as col
+import sinty.network as network
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
 /// NetworkPage.WIFI.
 fn NetworkPageWifi() String { "network-wifi" }
 
@@ -16,4 +25,1308 @@ fn NetworkPageHotspot() String { "network-hotspot" }
 fn NetworkPageDynamic() String { "network-dynamic" }
 
 /// NetworkPage.sections.
-fn NetworkPageSections() [String] { [NetworkPageWifi(), NetworkPageWired(), NetworkPageVpn(), NetworkPageDynamic(), NetworkPageHotspot()] }
+fn NetworkPageSections() [5]String { [NetworkPageWifi(), NetworkPageWired(), NetworkPageVpn(), NetworkPageDynamic(), NetworkPageHotspot()] }
+
+/// NetworkPage.section_title.
+fn NetworkPageSectionTitle(section String) String {
+    if section == NetworkPageWifi() return gio.Gettext("Wi-Fi")
+    if section == NetworkPageWired() return gio.Gettext("Wired")
+    if section == NetworkPageVpn() return gio.Gettext("VPN")
+    if section == NetworkPageHotspot() return gio.Gettext("Hotspot & Sharing")
+    if section == NetworkPageDynamic() return gio.Gettext("Dynamic Internet")
+    gio.Gettext("Network")
+}
+
+/// NetworkPage.section_icon.
+fn NetworkPageSectionIcon(section String) String {
+    if section == NetworkPageWifi() return "network-wireless-symbolic"
+    if section == NetworkPageWired() return "network-wired-symbolic"
+    if section == NetworkPageVpn() return "network-vpn-symbolic"
+    if section == NetworkPageHotspot() return "network-wireless-hotspot-symbolic"
+    if section == NetworkPageDynamic() return "network-transmit-receive-symbolic"
+    "network-wireless-symbolic"
+}
+
+/// Result of NetworkPage.ensure_hotspot_credentials.
+struct HotspotCredentials {
+    Ssid String
+    Password String
+    Wpa3 bool
+}
+
+/// NetworkPage.ensure_hotspot_credentials.
+fn NetworkPageEnsureHotspotCredentials(s gio.Settings) HotspotCredentials {
+    var ssid = s.GetString("hotspot-ssid")
+    if ssid == "" {
+        ssid = gio.GetHostName()
+        discard s.SetString("hotspot-ssid", ssid)
+    }
+    var password = s.GetString("hotspot-password")
+    if shellStrLen(password) < 8 {
+        password = network.GenerateHotspotPassword()
+        discard s.SetString("hotspot-password", password)
+    }
+    const wpa3 = s.GetBoolean("hotspot-wpa3")
+    HotspotCredentials { Ssid = ssid Password = password Wpa3 = wpa3 }
+}
+
+fn networkPageHotspotAdaptersSync(
+    net network.NetworkManagerWrapper,
+    hotspotRow sinty.SwitchRow,
+    ssidRow sinty.EntryRow,
+    pwRow sinty.EntryRow,
+    wpa3Row sinty.SwitchRow,
+    ethRow sinty.SwitchRow,
+    noneRow sinty.PreferencesRow
+) void {
+    const hasWifi = net.HasWifi()
+    const hasEth = net.HasEthernet()
+    hotspotRow.Action.Row.SetVisible(hasWifi)
+    ssidRow.Row.SetVisible(hasWifi)
+    pwRow.Row.SetVisible(hasWifi)
+    wpa3Row.Action.Row.SetVisible(hasWifi)
+    ethRow.Action.Row.SetVisible(hasEth)
+    noneRow.Row.SetVisible(!hasWifi && !hasEth)
+}
+
+fn networkPageOverviewSync(
+    net network.NetworkManagerWrapper,
+    wifiRow sinty.ActionRow,
+    wiredRow sinty.ActionRow,
+    vpnRow sinty.ActionRow,
+    dynamicRow sinty.ActionRow,
+    hotspotRow sinty.ActionRow
+) void {
+    const dyn = net.DynamicInternet
+    wifiRow.SetSubtitle(networkPageWifiSummary(net))
+    wiredRow.SetSubtitle(networkPageWiredSummary(net))
+    vpnRow.SetSubtitle(networkPageVpnSummary(net))
+    var dynText = gio.Gettext("Off")
+    if dyn.Enabled() { dynText = gio.Gettext("On") }
+    dynamicRow.SetSubtitle(dynText)
+    hotspotRow.SetSubtitle(networkPageHotspotSummary(net))
+}
+
+struct networkPageState {
+    vpnErrorGroup Option<sinty.PreferencesGroup>
+    vpnErrorRow Option<sinty.ActionRow>
+    sv SettingsView
+    net network.NetworkManagerWrapper
+    pendingHotspotSsid String
+    pendingHotspotPassword String
+    pendingHotspotWpa3 bool
+}
+
+@threadlocal
+var networkPages col.Map<networkPageState> = col.NewMap<networkPageState>()
+
+struct NetworkPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn change(self, apply fn(&networkPageState) void) void {
+        const key = self.key()
+        networkPages.Edit(fn(&table col.Map<networkPageState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&s networkPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn buildWired(self, net network.NetworkManagerWrapper) void {
+        const wiredGroup = sinty.NewPreferencesGroup("")
+        self.updateWiredList(wiredGroup, net)
+        const selfRef31 = self.share()
+        discard net.ConnectEthernetPortsChanged(fn() void capture($selfRef31, wiredGroup, net) {
+            selfRef31.updateWiredList(wiredGroup, net)
+        })
+        self.Page.AddGroup(wiredGroup.AsWidget())
+    }
+
+    fn buildDynamic(self, net network.NetworkManagerWrapper) void {
+        const dynamicGroup = sinty.NewDescribedPreferencesGroup("", gio.Gettext("Keeps available connections ready and switches when another link is healthier."))
+        const dyn = net.DynamicInternet
+        const dynamicToggle = sinty.NewSwitchRow(gio.Gettext("Dynamic Internet"), dyn.Status(), dyn.Enabled())
+        dynamicGroup.AddRow(dynamicToggle.Action.Row)
+        networkPageUpdateDynamicList(dynamicGroup, dyn)
+        discard dynamicToggle.Switch.OnActive(fn() void capture(net, dynamicToggle, dyn) {
+            if dynamicToggle.Active() != dyn.Enabled() {
+                net.SetDynamicInternetEnabled(dynamicToggle.Active())
+            }
+        })
+        discard dyn.ConnectChanged(fn() void capture(dynamicGroup, dynamicToggle, dyn) {
+            if dynamicToggle.Active() != dyn.Enabled() {
+                dynamicToggle.SetActive(dyn.Enabled())
+            }
+            dynamicToggle.Action.SetSubtitle(dyn.Status())
+            networkPageUpdateDynamicList(dynamicGroup, dyn)
+        })
+        self.Page.AddGroup(dynamicGroup.AsWidget())
+    }
+
+    fn buildHotspot(self, net network.NetworkManagerWrapper) void {
+        const hsSettings = gio.NewSettings("dev.sinty.desktop")
+        const creds = NetworkPageEnsureHotspotCredentials(hsSettings)
+        const hsGroup = sinty.NewPreferencesGroup("")
+        const hotspotRow = sinty.NewSwitchRow(gio.Gettext("Wi-Fi Hotspot"), gio.Gettext("Share your connection over Wi-Fi"), net.WifiHotspotActive())
+        const ssidRow = sinty.NewEntryRow(gio.Gettext("Hotspot Name"), creds.Ssid)
+        const pwRow = sinty.NewEntryRow(gio.Gettext("Hotspot Password"), creds.Password)
+        const wpa3Row = sinty.NewSwitchRow(gio.Gettext("WPA3"), gio.Gettext("More secure, but newer devices only"), creds.Wpa3)
+        const ethRow = sinty.NewSwitchRow(gio.Gettext("Share to Wired Device"), gio.Gettext("Give internet to a device connected by cable"), net.EthernetSharingActive())
+
+        const noneRow = sinty.NewPreferencesRow()
+        const noneLabel = sit.NewLabel(gio.Gettext("No Wi-Fi or wired adapter to share from"))
+        noneLabel.AddCssClass("dim-label")
+        noneLabel.SetMarginTop(12)
+        noneLabel.SetMarginBottom(12)
+        noneRow.Row.SetChild(noneLabel.AsWidget())
+
+        const syncAdapters = fn() void capture(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow) {
+            networkPageHotspotAdaptersSync(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow)
+        }
+        syncAdapters()
+        discard net.ConnectStateChanged(fn() void capture(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow) {
+            networkPageHotspotAdaptersSync(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow)
+        })
+        discard net.ConnectEthernetPortsChanged(fn() void capture(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow) {
+            networkPageHotspotAdaptersSync(net, hotspotRow, ssidRow, pwRow, wpa3Row, ethRow, noneRow)
+        })
+
+        hsGroup.AddRow(hotspotRow.Action.Row)
+        hsGroup.AddRow(ssidRow.Row)
+        hsGroup.AddRow(pwRow.Row)
+        hsGroup.AddRow(wpa3Row.Action.Row)
+        hsGroup.AddRow(ethRow.Action.Row)
+        hsGroup.AddRow(noneRow.Row)
+        self.Page.AddGroup(hsGroup.AsWidget())
+
+        const page = self.share()
+        sinty.PreferencesRowOf(hotspotRow.Action.Row).OnConfirmed(fn() void capture($page, net) {
+            const key = page.key()
+            var ssid = ""
+            var pw = ""
+            var wpa3 = false
+            networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, &ssid, &pw, &wpa3) {
+                    discard t.Visit(key, fn(s networkPageState) void capture(&ssid, &pw, &wpa3) {
+                            ssid = text.Copy(s.pendingHotspotSsid)
+                            pw = text.Copy(s.pendingHotspotPassword)
+                            wpa3 = s.pendingHotspotWpa3
+                        })
+                })
+            net.StartWifiHotspot(ssid, pw, wpa3)
+        })
+        sinty.PreferencesRowOf(hotspotRow.Action.Row).OnConfirmationCancelled(fn() void capture(hotspotRow) {
+            hotspotRow.SetActive(false)
+        })
+        discard hotspotRow.Switch.OnActive(fn() void capture(page, net, hotspotRow, ssidRow, pwRow, wpa3Row, hsSettings) {
+            const on = hotspotRow.Active()
+            if on == net.WifiHotspotActive() return
+            if !on {
+                net.StopWifiHotspot()
+                return
+            }
+            var ssid = gio.StrStrip(ssidRow.Text())
+            if ssid == "" { ssid = gio.GetHostName() }
+            var pw = pwRow.Text()
+            if shellStrLen(pw) < 8 {
+                pw = network.GenerateHotspotPassword()
+                pwRow.SetText(pw)
+            }
+            const wpa3 = wpa3Row.Active()
+            discard hsSettings.SetString("hotspot-ssid", ssid)
+            discard hsSettings.SetString("hotspot-password", pw)
+            discard hsSettings.SetBoolean("hotspot-wpa3", wpa3)
+            if net.HotspotNeedsDisconnect() {
+                page.change(fn(&s networkPageState) void capture(ssid, pw, wpa3) {
+                        s.pendingHotspotSsid = text.Copy(ssid)
+                        s.pendingHotspotPassword = text.Copy(pw)
+                        s.pendingHotspotWpa3 = wpa3
+                    })
+                sinty.PreferencesRowOf(hotspotRow.Action.Row).RequestConfirmation(gio.Gettext("Start Hotspot"), gio.Gettext("Cancel"), .Confirm)
+            } else {
+                net.StartWifiHotspot(ssid, pw, wpa3)
+            }
+        })
+        discard ethRow.Switch.OnActive(fn() void capture(net, ethRow) {
+            const on = ethRow.Active()
+            if on == net.EthernetSharingActive() return
+            if on {
+                net.StartEthernetSharing()
+            } else {
+                net.StopEthernetSharing()
+            }
+        })
+        discard net.ConnectHotspotStateChanged(fn() void capture(net, hotspotRow, ethRow) {
+            if hotspotRow.Active() != net.WifiHotspotActive() { hotspotRow.SetActive(net.WifiHotspotActive()) }
+            if ethRow.Active() != net.EthernetSharingActive() { ethRow.SetActive(net.EthernetSharingActive()) }
+        })
+    }
+
+    fn updateWiredList(self, group sinty.PreferencesGroup, net network.NetworkManagerWrapper) void {
+        discard self
+        listedRowsClear(group)
+        const ports = net.EthernetPorts()
+        if ports.Len() == 0 {
+            const lblRow = sinty.NewPreferencesRow()
+            const lbl = sit.NewLabel(gio.Gettext("No wired ports found"))
+            lbl.AddCssClass("dim-label")
+            lbl.SetMarginTop(12)
+            lbl.SetMarginBottom(12)
+            lblRow.Row.SetChild(lbl.AsWidget())
+            listedRowsAdd(group, lblRow.Row)
+            return
+        }
+        var p = 0
+        while p < ports.Len() {
+            ports.Visit(p, fn(port network.EthernetPortInfo) void capture(group) {
+                var iconName = "network-wired-disconnected-symbolic"
+                if port.Connected { iconName = "network-wired-symbolic" }
+                const row = sinty.NewActionRow(port.Iface, "")
+                row.SetIconName(iconName)
+                var chipset = gio.Gettext("Detecting…")
+                if port.Chipset != "" { chipset = text.Copy(port.Chipset) }
+                var sub = text.Copy(chipset)
+                if port.Capability != "" { sub = text.Copy(chipset) + " · " + text.Copy(port.Capability) }
+                row.SetSubtitle(sub)
+                if port.Connected {
+                    row.AddSuffix(sit.NewLabel(gio.Gettext("Connected")))
+                    row.Row.AddCssClass("selected")
+                } else {
+                    const lbl = sit.NewLabel(gio.Gettext("Not Connected"))
+                    lbl.AddCssClass("dim-label")
+                    row.AddSuffix(lbl)
+                }
+                listedRowsAdd(group, row.Row)
+            })
+            p += 1
+        }
+    }
+
+    fn onVpnActionResult(self, success bool, message String) void {
+        const key = self.key()
+        var errGroup Option<sinty.PreferencesGroup> = .None
+        var errRow Option<sinty.ActionRow> = .None
+        networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, &errGroup, &errRow) {
+            discard t.Visit(key, fn(s networkPageState) void capture(&errGroup, &errRow) {
+                    errGroup = s.vpnErrorGroup
+                    errRow = s.vpnErrorRow
+                })
+        })
+        const grp = errGroup else { return }
+        if success {
+            grp.Root.SetVisible(false)
+            return
+        }
+        match errRow {
+            Some(row): row.SetSubtitle(message)
+            None: {}
+        }
+        grp.Root.SetVisible(true)
+    }
+
+    fn sectionRow(self, group sinty.PreferencesGroup, section String) sinty.ActionRow {
+        const row = sinty.NewActionRow(NetworkPageSectionTitle(section), "")
+        row.SetIconName(NetworkPageSectionIcon(section))
+        row.Row.SetActivatable(true)
+        row.AddSuffix(PermissionRowsChevron())
+        const key = self.key()
+        const keySection = text.Copy(key)
+        const sectionCopy = text.Copy(section)
+        discard row.OnActivated(fn() void capture($keySection, $sectionCopy) {
+            var svOpt Option<SettingsView> = .None
+            networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(keySection, &svOpt) {
+                    discard t.Visit(keySection, fn(s networkPageState) void capture(&svOpt) { svOpt = .Some(s.sv) })
+                })
+            const sv = svOpt else { return }
+            sv.NavigateTo(sectionCopy)
+        })
+        group.AddRow(row.Row)
+        row
+    }
+
+    fn addMobileRow(self, group sinty.PreferencesGroup) void {
+        const mobile = services.MobileNetworkDefault()
+        const row = sinty.NewActionRow(gio.Gettext("Mobile Network"), "")
+        row.SetIconName("network-cellular-symbolic")
+        row.Row.SetActivatable(true)
+        row.AddSuffix(PermissionRowsChevron())
+        const key = self.key()
+        const keyMobile = text.Copy(key)
+        discard row.OnActivated(fn() void capture($keyMobile) {
+            var svOpt Option<SettingsView> = .None
+            networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(keyMobile, &svOpt) {
+                    discard t.Visit(keyMobile, fn(s networkPageState) void capture(&svOpt) { svOpt = .Some(s.sv) })
+                })
+            const sv = svOpt else { return }
+            sv.NavigateTo(MobilePageId())
+        })
+        group.AddRow(row.Row)
+        const sync = fn() void capture(row, mobile) {
+            row.Row.SetVisible(mobile.Supported())
+            row.SetSubtitle(MobilePageSummary(mobile))
+        }
+        sync()
+        const changedId = mobile.OnChanged($sync)
+        discard row.Row.OnDestroy(fn() void capture(mobile, changedId) {
+            if changedId == 0 return
+            mobile.DisconnectChanged(changedId)
+        })
+    }
+
+    fn openDetail(self, conn network.NmConnection, title String, wiredIface Option<String>) ConnectionDetailPage {
+        const key = self.key()
+        var svOpt Option<SettingsView> = .None
+        var netOpt Option<network.NetworkManagerWrapper> = .None
+        networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, &svOpt, &netOpt) {
+            discard t.Visit(key, fn(s networkPageState) void capture(&svOpt, &netOpt) {
+                    svOpt = .Some(s.sv)
+                    netOpt = .Some(s.net)
+                })
+        })
+        const sv = svOpt else { return NewConnectionDetailPage(self.getSettingsView(), self.getNet(), conn, title, wiredIface) }
+        const net = netOpt else { return NewConnectionDetailPage(sv, self.getNet(), conn, title, wiredIface) }
+        const page = NewConnectionDetailPage(sv, net, conn, title, wiredIface)
+        sv.OpenSubpage(page.Page.Root, "connection-detail")
+        page
+    }
+
+    fn getSettingsView(self) SettingsView {
+        const key = self.key()
+        var found Option<SettingsView> = .None
+        networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, &found) {
+            discard t.Visit(key, fn(s networkPageState) void capture(&found) { found = .Some(s.sv) })
+        })
+        const sv = found else { return NewSettingsView(.None, false) }
+        sv
+    }
+
+    fn getNet(self) network.NetworkManagerWrapper {
+        const key = self.key()
+        var found Option<network.NetworkManagerWrapper> = .None
+        networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, &found) {
+            discard t.Visit(key, fn(s networkPageState) void capture(&found) { found = .Some(s.net) })
+        })
+        const net = found else { return SystemMonitorDefault().Network() }
+        net
+    }
+
+    fn revealNetworkKind(self, page ConnectionDetailPage) void {
+        const sv = self.getSettingsView()
+        match page.NetworkKindRow() {
+            Some(row): sv.RevealWidget(page.Page, row.AsWidget())
+            None: {}
+        }
+    }
+
+    fn openCurrentConnection(self, sv SettingsView) void {
+        const net = self.getNet()
+        match net.ActiveWifiSsid() {
+            Some(ssid): {
+                match net.SavedWifiConnection(ssid) {
+                    Some(conn): {
+                        self.revealNetworkKind(self.openDetail(conn, ssid, .None))
+                        return
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const ports = net.EthernetPorts()
+        var i = 0
+        while i < ports.Len() {
+            var handled = false
+            const selfRef30 = self.share()
+            ports.Visit(i, fn(port network.EthernetPortInfo) void capture($selfRef30, net, &handled) {
+                if handled return
+                if !port.Connected return
+                const ifacePort = text.Copy(port.Iface)
+                match net.WiredConnection(ifacePort) {
+                    Some(conn): {
+                        selfRef30.revealNetworkKind(selfRef30.openDetail(conn, ifacePort, .Some(text.Copy(ifacePort))))
+                        handled = true
+                    }
+                    None: {}
+                }
+            })
+            if handled return
+            i += 1
+        }
+        sv.NavigateTo("network")
+    }
+
+    fn buildOverview(self, sv SettingsView, net network.NetworkManagerWrapper) void {
+        const connections = sinty.NewPreferencesGroup(gio.Gettext("Connections"))
+        const wifiRow = self.sectionRow(connections, NetworkPageWifi())
+        self.addMobileRow(connections)
+        const wiredRow = self.sectionRow(connections, NetworkPageWired())
+        const vpnRow = self.sectionRow(connections, NetworkPageVpn())
+        self.Page.AddGroup(connections.AsWidget())
+
+        const internet = sinty.NewPreferencesGroup(gio.Gettext("Internet"))
+        const dynamicRow = self.sectionRow(internet, NetworkPageDynamic())
+        const hotspotRow = self.sectionRow(internet, NetworkPageHotspot())
+        self.Page.AddGroup(internet.AsWidget())
+
+        const dyn = net.DynamicInternet
+        networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        discard net.ConnectStateChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+        discard net.ConnectEthernetPortsChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+        discard net.ConnectVpnStateChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+        discard net.ConnectHotspotStateChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+        discard dyn.ConnectChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+        const vpnRegistry = sinty.VpnProviderRegistryDefault()
+        const providers = vpnRegistry.List()
+        var p = 0
+        while p < providers.Len() {
+            providers.Visit(p, fn(prov sinty.VpnProvider) void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+                discard prov.OnChanged(fn() void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+                    networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+                })
+            })
+            p += 1
+        }
+        discard vpnRegistry.OnAdded(fn(providerId String) void capture(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow) {
+            discard providerId
+            networkPageOverviewSync(net, wifiRow, wiredRow, vpnRow, dynamicRow, hotspotRow)
+        })
+
+        const securityGroup = sinty.NewPreferencesGroup(gio.Gettext("Security"))
+        const firewallRow = sinty.NewActionRow(gio.Gettext("Firewall"), gio.Gettext("Profiles and allowed apps"))
+        firewallRow.SetIconName("security-high-symbolic")
+        firewallRow.Row.SetActivatable(true)
+        const firewallChevron = sit.NewImageFromIconName("go-next-symbolic")
+        firewallChevron.SetPixelSize(12)
+        firewallChevron.AddCssClass("dim-label")
+        firewallChevron.SetValign(.Center)
+        firewallRow.AddSuffix(firewallChevron)
+        discard firewallRow.OnActivated(fn() void capture(sv) { sv.NavigateTo("firewall") })
+        securityGroup.AddRow(firewallRow.Row)
+        self.Page.AddGroup(securityGroup.AsWidget())
+
+        self.Page.AddSearchAction(gio.Gettext("Firewall"), gio.Gettext("Home and Public profiles, allowed apps and ports"), fn() void capture(sv) {
+            sv.NavigateTo("firewall")
+        })
+        const selfRef29 = self.share()
+        self.Page.AddSearchAction(gio.Gettext("Network Type"), gio.Gettext("Home or Public for the network you are on"), fn() void capture($selfRef29, sv) {
+            selfRef29.openCurrentConnection(sv)
+        })
+        const firewall = services.FirewallManagerDefault()
+        discard firewall.OnChanged(fn() void capture(firewall, firewallRow) {
+            match firewall.Backend() {
+                Missing: {
+                    firewallRow.SetSubtitle(gio.Gettext("Not available on this system"))
+                    return
+                }
+                _: {}
+            }
+            const st = firewall.Current() else {
+                firewallRow.SetSubtitle(gio.Gettext("Off"))
+                return
+            }
+            if !st.Enabled {
+                firewallRow.SetSubtitle(gio.Gettext("Off"))
+                return
+            }
+            match st.Profile {
+                Public: firewallRow.SetSubtitle(gio.Gettext("On, Public network"))
+                _: firewallRow.SetSubtitle(gio.Gettext("On, Home network"))
+            }
+        })
+        discard firewall.Refresh()
+    }
+
+    fn buildWifi(self, sv SettingsView, net network.NetworkManagerWrapper) void {
+        const wifiGroup = sinty.NewPreferencesGroup("")
+        const toggleRow = sinty.NewSwitchRow(gio.Gettext("Wi-Fi"), "", net.WifiEnabled())
+        discard toggleRow.Switch.OnActive(fn() void capture(toggleRow, net) {
+            if toggleRow.Active() != net.WifiEnabled() {
+                net.ToggleWifi()
+            }
+        })
+        wifiGroup.AddRow(toggleRow.Action.Row)
+        const selfRef28 = self.share()
+        discard net.ConnectAccessPointsChanged(fn() void capture($selfRef28, wifiGroup, net) {
+            selfRef28.updateNetworksList(wifiGroup, net)
+        })
+        const selfRef27 = self.share()
+        discard net.ConnectStateChanged(fn() void capture($selfRef27, toggleRow, wifiGroup, net) {
+            if toggleRow.Active() != net.WifiEnabled() {
+                toggleRow.SetActive(net.WifiEnabled())
+            }
+            selfRef27.updateNetworksList(wifiGroup, net)
+        })
+        self.updateNetworksList(wifiGroup, net)
+        const selfRef26 = self.share()
+        discard net.ConnectWifiConnectionsChanged(fn() void capture($selfRef26, wifiGroup, net) {
+            selfRef26.updateNetworksList(wifiGroup, net)
+        })
+        const context = PluginManagerDefault().GetContext()
+        const selfRef29 = self.share()
+        const actionHandler = context.OnEvent(fn(event PluginEvent) void capture($selfRef29, wifiGroup, net) {
+            const changed = match event {
+                SettingsPageActionAdded(entry): entry.Page() == SettingsPageActionWifiNetwork()
+                SettingsPageActionRemoved(entry): entry.Page() == SettingsPageActionWifiNetwork()
+                _: false
+            }
+            if changed { selfRef29.updateNetworksList(wifiGroup, net) }
+        })
+        discard wifiGroup.Root.OnDestroy(fn() void capture(context, actionHandler) { context.Disconnect(actionHandler) })
+        net.RequestScan()
+        const scanBtn = sit.NewButtonFromIconName("view-refresh-symbolic")
+        scanBtn.AddCssClass("navigation-button")
+        discard scanBtn.OnClicked(fn() void capture(net) { net.RequestScan() })
+        self.Page.Header.Append(scanBtn)
+        self.Page.AddGroup(wifiGroup.AsWidget())
+        self.Page.AddWidget(newWifiActionsBox(net))
+
+        const savedGroup = sinty.NewPreferencesGroup("")
+        const savedRow = sinty.NewActionRow(gio.Gettext("Saved Networks"), gio.Gettext("Details and forgetting networks out of range"))
+        savedRow.SetIconName("network-wireless-symbolic")
+        savedRow.Row.SetActivatable(true)
+        savedRow.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+        const savedClick = sit.NewGestureClick()
+        discard savedClick.OnReleased(fn(n i32, x f64, y f64) void capture(sv, net) {
+            discard n
+            discard x
+            discard y
+            sv.OpenSubpage(NewSavedNetworksPage(sv, net).Page.Root, "saved-networks")
+        })
+        savedRow.Row.AddController(savedClick)
+        savedGroup.AddRow(savedRow.Row)
+        self.Page.AddGroup(savedGroup.AsWidget())
+    }
+
+    fn updateNetworksList(self, group sinty.PreferencesGroup, net network.NetworkManagerWrapper) void {
+        listedRowsClear(group)
+        if !net.WifiEnabled() {
+            const lblRow = sinty.NewPreferencesRow()
+            const lbl = sit.NewLabel(gio.Gettext("Wi-Fi is disabled"))
+            lbl.AddCssClass("dim-label")
+            lbl.SetMarginTop(12)
+            lbl.SetMarginBottom(12)
+            lblRow.Row.SetChild(lbl.AsWidget())
+            listedRowsAdd(group, lblRow.Row)
+            return
+        }
+        const aps = net.AccessPoints()
+        if aps.Len() == 0 {
+            const lblRow = sinty.NewPreferencesRow()
+            const lbl = sit.NewLabel(gio.Gettext("No networks found"))
+            lbl.AddCssClass("dim-label")
+            lbl.SetMarginTop(12)
+            lbl.SetMarginBottom(12)
+            lblRow.Row.SetChild(lbl.AsWidget())
+            listedRowsAdd(group, lblRow.Row)
+            return
+        }
+        var entries = col.NewVec<wifiEntry>()
+        var bySsid = col.NewMap<i32>()
+        var a = 0
+        while a < aps.Len() {
+            aps.Visit(a, fn(ap network.NmAccessPoint) void capture(net, &entries, &bySsid) {
+                if ap.Ssid == "" return
+                var existingIdx = -1
+                discard bySsid.Visit(ap.Ssid, fn(idx i32) void capture(&existingIdx) { existingIdx = idx })
+                if existingIdx >= 0 {
+                    discard entries.Edit(existingIdx, fn(&e wifiEntry) void capture(ap) {
+                            if ap.Strength > e.ap.Strength { e.ap = ap.Clone() }
+                        })
+                    return
+                }
+                const entry = wifiEntry {
+                    ap = ap.Clone()
+                    ssid = text.Copy(ap.Ssid)
+                    connected = net.IsWifiConnected(ap.Ssid)
+                    saved = net.HasSavedWifi(ap.Ssid)
+                }
+                bySsid.Set(ap.Ssid, entries.Len())
+                entries.Push($entry)
+            })
+            a += 1
+        }
+        networkPageSortWifiEntries(&entries)
+        const actions = PluginManagerDefault().GetContext().SettingsPageActions(SettingsPageActionWifiNetwork())
+        var e = 0
+        while e < entries.Len() {
+            const selfRef25 = self.share()
+            entries.Visit(e, fn(entry wifiEntry) void capture($selfRef25, group, net, actions) {
+                const ap = entry.ap.Clone()
+                const ssid = text.Copy(entry.ssid)
+                const isConnected = entry.connected
+                const row = sinty.NewActionRow(ssid, "")
+                row.SetIconName(networkPageSignalIconName(ap.Strength))
+                row.Row.SetActivatable(true)
+                if isConnected {
+                    row.SetSubtitle(gio.Gettext("Connected"))
+                    row.Row.AddCssClass("selected")
+                } else {
+                    if entry.saved { row.SetSubtitle(gio.Gettext("Saved")) }
+                }
+                if entry.saved { networkPageAddActions(row, ssid, actions) }
+                if ap.Secured {
+                    const lockIcon = sit.NewImageFromIconName("channel-secure-symbolic")
+                    lockIcon.AddCssClass("dim-label")
+                    lockIcon.SetTooltipText(gio.Gettext("Secured"))
+                    sit.UpdateAccessibleText(lockIcon, sit.AccessibleProperty.Label, gio.Gettext("Secured"))
+                    row.AddSuffix(lockIcon)
+                } else {
+                    const lockSlot = sit.NewBox(.Horizontal, 0)
+                    lockSlot.SetSizeRequest(16, -1)
+                    row.AddSuffix(lockSlot)
+                }
+                var savedConn Option<network.NmConnection> = .None
+                if entry.saved { savedConn = net.SavedWifiConnection(ssid) }
+                const savedDetails = networkOptionConnectionCopy(savedConn)
+                match savedDetails {
+                    Some(conn): {
+                        const details = networkPageDetailButton(ssid)
+                        const selfRef24 = selfRef25.share()
+                        const connDetails = conn.Clone()
+                        const ssidDetails = text.Copy(ssid)
+                        discard details.OnClicked(fn() void capture($selfRef24, $connDetails, $ssidDetails) {
+                                discard selfRef24.openDetail(connDetails, ssidDetails, .None)
+                            })
+                        row.AddSuffix(details)
+                    }
+                    None: {}
+                }
+                const gesture = sit.NewGestureClick()
+                const selfRef23 = selfRef25.share()
+                const apGesture = ap.Clone()
+                const ssidGesture = text.Copy(ssid)
+                const entryGesture = wifiEntryCopy(entry)
+                const savedGesture = networkOptionConnectionCopy(savedConn)
+                discard gesture.OnReleased(fn(n i32, x f64, y f64) void capture($selfRef23, net, $apGesture, $ssidGesture, isConnected, $entryGesture, $savedGesture) {
+                        discard n
+                        discard x
+                        discard y
+                        if isConnected {
+                            match networkOptionConnectionCopy(savedGesture) {
+                                Some(conn): { discard selfRef23.openDetail(conn, ssidGesture, .None) }
+                                None: {}
+                            }
+                            return
+                        }
+                        if entryGesture.saved && net.ActivateSavedWifi(ssidGesture, .Some(apGesture.Clone())) return
+                        if apGesture.Secured {
+                            const dialog = NewWifiPasswordDialog(ssidGesture)
+                            const apDialog = apGesture.Clone()
+                            dialog.Dialog.OnResponse(fn(r sinty.ConfirmResponse) void capture(net, $apDialog, dialog) {
+                                    match r {
+                                        Primary: {
+                                            const pw = dialog.Password() else { return }
+                                            net.ConnectToAp(apDialog, pw)
+                                        }
+                                        _: {}
+                                    }
+                                })
+                            dialog.Dialog.Present()
+                        } else {
+                            net.ConnectToAp(apGesture, "")
+                        }
+                    })
+                row.Row.AddController(gesture)
+                listedRowsAdd(group, row.Row)
+            })
+            e += 1
+        }
+    }
+
+    fn buildVpn(self, sv SettingsView, net network.NetworkManagerWrapper) void {
+        const vpnGroup = sinty.NewPreferencesGroup("")
+        self.updateVpnList(vpnGroup, net)
+
+        const vpnErrorGroup = sinty.NewPreferencesGroup("")
+        const vpnErrorRow = sinty.NewActionRow(gio.Gettext("VPN action failed"), "")
+        vpnErrorRow.SetIconName("dialog-error-symbolic")
+        const dismissError = sit.NewButtonFromIconName("window-close-symbolic")
+        dismissError.AddCssClass("flat")
+        dismissError.SetTooltipText(gio.Gettext("Dismiss"))
+        discard dismissError.OnClicked(fn() void capture(vpnErrorGroup) { vpnErrorGroup.Root.SetVisible(false) })
+        vpnErrorRow.AddSuffix(dismissError)
+        vpnErrorGroup.AddRow(vpnErrorRow.Row)
+        vpnErrorGroup.Root.SetVisible(false)
+        self.change(fn(&s networkPageState) void capture(vpnErrorGroup, vpnErrorRow) {
+            s.vpnErrorGroup = .Some(vpnErrorGroup)
+            s.vpnErrorRow = .Some(vpnErrorRow)
+        })
+
+        const selfRef22 = self.share()
+        discard net.ConnectVpnStateChanged(fn() void capture($selfRef22, vpnGroup, net) {
+            selfRef22.updateVpnList(vpnGroup, net)
+        })
+        const selfRef21 = self.share()
+        discard net.ConnectVpnConnectionsChanged(fn() void capture($selfRef21, vpnGroup, net) {
+            selfRef21.updateVpnList(vpnGroup, net)
+        })
+        const selfRef20 = self.share()
+        discard net.ConnectVpnActionResult(fn(ok bool, msg String) void capture($selfRef20) {
+            selfRef20.onVpnActionResult(ok, msg)
+        })
+
+        const vpnRegistry = sinty.VpnProviderRegistryDefault()
+        const providers = vpnRegistry.List()
+        var p = 0
+        while p < providers.Len() {
+            const selfRef19 = self.share()
+            providers.Visit(p, fn(prov sinty.VpnProvider) void capture($selfRef19, vpnGroup, net) {
+                const selfRef18 = selfRef19.share()
+                discard prov.OnChanged(fn() void capture($selfRef18, vpnGroup, net) {
+                        selfRef18.updateVpnList(vpnGroup, net)
+                    })
+                const selfRef17 = selfRef19.share()
+                discard prov.OnActionResult(fn(ok bool, msg String) void capture($selfRef17) {
+                        selfRef17.onVpnActionResult(ok, msg)
+                    })
+            })
+            p += 1
+        }
+        const selfRef16 = self.share()
+        const registryRef = vpnRegistry
+        discard vpnRegistry.OnAdded(fn(providerId String) void capture($selfRef16, vpnGroup, net, registryRef) {
+            const providersNow = registryRef.List()
+            var pi = 0
+            while pi < providersNow.Len() {
+                const selfRef15 = selfRef16.share()
+                providersNow.Visit(pi, fn(prov sinty.VpnProvider) void capture($selfRef15, vpnGroup, net, providerId) {
+                    if !text.Equal(prov.Id(), providerId) return
+                    const selfRefSub = selfRef15.share()
+                    discard prov.OnChanged(fn() void capture($selfRefSub, vpnGroup, net) {
+                            selfRefSub.updateVpnList(vpnGroup, net)
+                        })
+                    const selfRefAct = selfRef15.share()
+                    discard prov.OnActionResult(fn(ok bool, msg String) void capture($selfRefAct) {
+                            selfRefAct.onVpnActionResult(ok, msg)
+                        })
+                })
+                pi += 1
+            }
+            selfRef16.updateVpnList(vpnGroup, net)
+        })
+        const selfRef13 = self.share()
+        discard vpnRegistry.OnRemoved(fn(providerId String) void capture($selfRef13, vpnGroup, net) {
+            discard providerId
+            selfRef13.updateVpnList(vpnGroup, net)
+        })
+
+        self.Page.AddGroup(vpnGroup.AsWidget())
+        self.Page.AddGroup(vpnErrorGroup.AsWidget())
+
+        const vpnSetupGroup = sinty.NewPreferencesGroup(gio.Gettext("New Profile"))
+        const addRow = sinty.NewActionRow(gio.Gettext("Add VPN"), gio.Gettext("Enter WireGuard or OpenVPN details"))
+        addRow.SetIconName("list-add-symbolic")
+        discard addRow.OnActivated(fn() void capture(sv, net) {
+            sv.OpenSubpage(NewVpnConfigPage(sv, net).Page.Root, "vpn-config")
+        })
+        vpnSetupGroup.AddRow(addRow.Row)
+
+        const importRow = sinty.NewActionRow(gio.Gettext("Import VPN Configuration"), gio.Gettext("OpenVPN .ovpn, WireGuard .conf, or .nmconnection"))
+        importRow.SetIconName("document-open-symbolic")
+        const selfRef12 = self.share()
+        discard importRow.OnActivated(fn() void capture($selfRef12, net) {
+            const chooser = sit.NewFileDialog()
+            chooser.SetTitle(gio.Gettext("Import VPN Configuration"))
+            const vpnFilter = sit.NewFileFilter()
+            vpnFilter.SetName("VPN Config Files")
+            vpnFilter.AddPattern("*.ovpn")
+            vpnFilter.AddPattern("*.conf")
+            vpnFilter.AddPattern("*.nmconnection")
+            const allFilter = sit.NewFileFilter()
+            allFilter.SetName("All Files")
+            allFilter.AddPattern("*")
+            chooser.SetFilters([vpnFilter, allFilter])
+            const openTask = chooser.Open(.None, .None)
+            const selfRef11 = selfRef12.share()
+            SidebarDialogStart($openTask, fn(res Result<String, sit.DialogError>) void capture($selfRef11, net) {
+                    match res {
+                        Ok(path): net.ImportVpn(path, fn(ok bool) void { discard ok })
+                        Err(e): selfRef11.onVpnActionResult(false, sit.DialogErrorMessage(e))
+                    }
+                })
+
+        })
+        vpnSetupGroup.AddRow(importRow.Row)
+        self.Page.AddGroup(vpnSetupGroup.AsWidget())
+    }
+
+    fn updateVpnList(self, group sinty.PreferencesGroup, net network.NetworkManagerWrapper) void {
+        listedRowsClear(group)
+        var total = 0
+        const conns = net.VpnConnections()
+        var c = 0
+        while c < conns.Len() {
+            const selfRef10 = self.share()
+            conns.Visit(c, fn(conn network.NmConnection) void capture($selfRef10, group, net, &total) {
+                const row = selfRef10.buildNmVpnRow(conn, net)
+                listedRowsAdd(group, row)
+                total += 1
+            })
+            c += 1
+        }
+        const providers = sinty.VpnProviderRegistryDefault().List()
+        var p = 0
+        while p < providers.Len() {
+            const selfRef9 = self.share()
+            providers.Visit(p, fn(prov sinty.VpnProvider) void capture($selfRef9, group, &total) {
+                const pConns = prov.Connections()
+                var k = 0
+                while k < pConns.Len() {
+                    const selfRef8 = selfRef9.share()
+                    pConns.Visit(k, fn(conn sinty.VpnConnection) void capture($selfRef8, group, &total, prov) {
+                            const row = selfRef8.buildProviderVpnRow(prov, conn)
+                            listedRowsAdd(group, row)
+                            total += 1
+                        })
+                    k += 1
+                }
+            })
+            p += 1
+        }
+        if total == 0 {
+            const lblRow = sinty.NewPreferencesRow()
+            const lbl = sit.NewLabel(gio.Gettext("No VPN connections configured"))
+            lbl.AddCssClass("dim-label")
+            lbl.SetMarginTop(12)
+            lbl.SetMarginBottom(12)
+            lblRow.Row.SetChild(lbl.AsWidget())
+            listedRowsAdd(group, lblRow.Row)
+        }
+    }
+
+    fn buildNmVpnRow(self, vpnConn network.NmConnection, net network.NetworkManagerWrapper) sit.WidgetRef {
+        discard self
+        const name = vpnConn.Id()
+        const linkState = net.VpnLinkStateOf(vpnConn)
+        var stateStr = gio.Gettext("Disconnected")
+        match linkState {
+            Connected: { stateStr = gio.Gettext("Connected") }
+            Connecting: { stateStr = gio.Gettext("Connecting...") }
+            Disconnected: { stateStr = gio.Gettext("Disconnected") }
+        }
+        const isWireguard = vpnConn.ConnectionType() == "wireguard"
+        var iconName = "network-vpn-symbolic"
+        if isWireguard { iconName = "network-wireless-symbolic" }
+        const removeBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+        removeBtn.AddCssClass("flat")
+        removeBtn.AddCssClass("destructive-action")
+        removeBtn.SetTooltipText(gio.Gettext("Remove VPN"))
+        match linkState {
+            Connecting: {
+                const row = sinty.NewActionRow(name, stateStr)
+                row.SetIconName(iconName)
+                const spinner = sit.NewSpinner()
+                spinner.Start()
+                row.AddSuffix(spinner)
+                discard removeBtn.OnClicked(fn() void capture(row) {
+                    sinty.PreferencesRowOf(row.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+                })
+                const vpnConnDelete = vpnConn.Clone()
+                discard sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture(net, $vpnConnDelete) {
+                    net.DeleteVpn(vpnConnDelete, fn() void {})
+                })
+                row.AddSuffix(removeBtn)
+                return row.Row.AsWidget()
+            }
+            _: {}
+        }
+        var active = false
+        match linkState {
+            Connected: { active = true }
+            _: {}
+        }
+        const switchRow = sinty.NewSwitchRow(name, stateStr, active)
+        switchRow.Action.SetIconName(iconName)
+        const vpnConnToggle = vpnConn.Clone()
+        discard switchRow.Switch.OnActive(fn() void capture(switchRow, net, $vpnConnToggle) {
+            if switchRow.Active() {
+                net.ActivateVpn(vpnConnToggle, fn() void {})
+            } else {
+                net.DeactivateConnection(vpnConnToggle, fn() void {})
+            }
+        })
+        discard removeBtn.OnClicked(fn() void capture(switchRow) {
+            sinty.PreferencesRowOf(switchRow.Action.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+        })
+        const vpnConnDelete = vpnConn.Clone()
+        discard sinty.PreferencesRowOf(switchRow.Action.Row).OnConfirmed(fn() void capture(net, $vpnConnDelete) {
+            net.DeleteVpn(vpnConnDelete, fn() void {})
+        })
+        switchRow.Action.AddSuffix(removeBtn)
+        switchRow.Action.Row.AsWidget()
+    }
+
+    fn buildProviderVpnRow(self, prov sinty.VpnProvider, conn sinty.VpnConnection) sit.WidgetRef {
+        var stateStr = gio.Gettext("Disconnected")
+        match conn.State() {
+            Connected: { stateStr = gio.Gettext("Connected") }
+            Connecting: { stateStr = gio.Gettext("Connecting...") }
+            Disconnected: { stateStr = gio.Gettext("Disconnected") }
+        }
+        match conn.State() {
+            Connecting: {
+                const row = sinty.NewActionRow(conn.DisplayName(), stateStr)
+                row.SetIconName(conn.IconName())
+                const spinner = sit.NewSpinner()
+                spinner.Start()
+                row.AddSuffix(spinner)
+                if conn.CanRemove() {
+                    const removeBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+                    removeBtn.AddCssClass("flat")
+                    removeBtn.AddCssClass("destructive-action")
+                    removeBtn.SetTooltipText(gio.Gettext("Remove VPN"))
+                    discard removeBtn.OnClicked(fn() void capture(row) {
+                        sinty.PreferencesRowOf(row.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+                    })
+                    const selfRef7 = self.share()
+                    const provRemove = prov.Clone()
+                    const connIdRemove = conn.Id()
+                    discard sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture($selfRef7, $provRemove, $connIdRemove) {
+                        const selfRef6 = selfRef7.share()
+                        networkProviderConnectionAction(provRemove, connIdRemove, 2, fn(ok bool, msg String) void capture($selfRef6) {
+                                var outMsg = text.Copy(msg)
+                                if !ok && outMsg == "" { outMsg = gio.Gettext("The VPN provider could not remove this profile") }
+                                selfRef6.onVpnActionResult(ok, outMsg)
+                            })
+                    })
+                    row.AddSuffix(removeBtn)
+                }
+                return row.Row.AsWidget()
+            }
+            _: {}
+        }
+        var active = false
+        match conn.State() {
+            Connected: { active = true }
+            _: {}
+        }
+        const switchRow = sinty.NewSwitchRow(conn.DisplayName(), stateStr, active)
+        switchRow.Action.SetIconName(conn.IconName())
+        const selfRef5 = self.share()
+        const provToggle = prov.Clone()
+        const connIdToggle = conn.Id()
+        discard switchRow.Switch.OnActive(fn() void capture($selfRef5, switchRow, $provToggle, $connIdToggle) {
+            if switchRow.Active() {
+                const selfRef4 = selfRef5.share()
+                const provAct = provToggle.Clone()
+                networkProviderConnectionAction(provAct, connIdToggle, 0, fn(ok bool, msg String) void capture($selfRef4) {
+                        var outMsg = text.Copy(msg)
+                        if !ok && outMsg == "" { outMsg = gio.Gettext("The VPN provider rejected the request") }
+                        selfRef4.onVpnActionResult(ok, outMsg)
+                    })
+            } else {
+                const selfRef3 = selfRef5.share()
+                const provDeact = provToggle.Clone()
+                networkProviderConnectionAction(provDeact, connIdToggle, 1, fn(ok bool, msg String) void capture($selfRef3) {
+                        var outMsg = text.Copy(msg)
+                        if !ok && outMsg == "" { outMsg = gio.Gettext("The VPN provider rejected the request") }
+                        selfRef3.onVpnActionResult(ok, outMsg)
+                    })
+            }
+        })
+        if conn.CanRemove() {
+            const removeBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+            removeBtn.AddCssClass("flat")
+            removeBtn.AddCssClass("destructive-action")
+            removeBtn.SetTooltipText(gio.Gettext("Remove VPN"))
+            discard removeBtn.OnClicked(fn() void capture(switchRow) {
+                sinty.PreferencesRowOf(switchRow.Action.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+            })
+            const selfRef2 = self.share()
+            const provSwitchRemove = prov.Clone()
+            const connIdSwitchRemove = conn.Id()
+            discard sinty.PreferencesRowOf(switchRow.Action.Row).OnConfirmed(fn() void capture($selfRef2, $provSwitchRemove, $connIdSwitchRemove) {
+                const selfRef1 = selfRef2.share()
+                networkProviderConnectionAction(provSwitchRemove, connIdSwitchRemove, 2, fn(ok bool, msg String) void capture($selfRef1) {
+                        var outMsg = text.Copy(msg)
+                        if !ok && outMsg == "" { outMsg = gio.Gettext("The VPN provider could not remove this profile") }
+                        selfRef1.onVpnActionResult(ok, outMsg)
+                    })
+            })
+            switchRow.Action.AddSuffix(removeBtn)
+        }
+        switchRow.Action.Row.AsWidget()
+    }
+
+    fn share(self) NetworkPage { NetworkPage { Page = self.Page } }
+}
+
+fn networkProviderConnectionAction(
+    prov sinty.VpnProvider,
+    id String,
+    kind i32,
+    $done fn(bool, String) void
+) void {
+    const conns = prov.Connections()
+    var pending Option<fn(bool, String) void> = .Some($done)
+    var handled = false
+    var i = 0
+    while i < conns.Len() {
+        conns.Visit(i, fn(c sinty.VpnConnection) void capture(id, kind, &pending, &handled) {
+            if handled || !text.Equal(c.Id(), id) return
+            const moved = replace pending with .None
+            match moved {
+                Some(callback): {
+                    handled = true
+                    if kind == 0 {
+                        c.Activate($callback)
+                    } else {
+                        if kind == 1 {
+                            c.Deactivate($callback)
+                        } else {
+                            c.Remove($callback)
+                        }
+                    }
+                }
+                None: {}
+            }
+        })
+        i += 1
+    }
+    if !handled {
+        const moved = replace pending with .None
+        match moved {
+            Some(callback): { callback(false, gio.Gettext("The VPN connection is no longer available")) }
+            None: {}
+        }
+    }
+}
+
+fn wifiEntryCopy(source wifiEntry) wifiEntry {
+    wifiEntry {
+        ap = source.ap.Clone()
+        ssid = text.Copy(source.ssid)
+        connected = source.connected
+        saved = source.saved
+    }
+}
+
+fn networkOptionConnectionCopy(value Option<network.NmConnection>) Option<network.NmConnection> {
+    match value {
+        Some(conn): .Some(conn.Clone())
+        None: .None
+    }
+}
+
+struct wifiEntry {
+    ap network.NmAccessPoint
+    ssid String
+    connected bool
+    saved bool
+}
+
+fn networkPageSortWifiEntries(&entries col.Vec<wifiEntry>) void {
+    const n = entries.Len()
+    var i = 0
+    while i < n {
+        var j = i + 1
+        while j < n {
+            var swap = false
+            entries.Visit(i, fn(a wifiEntry) void capture(&entries, j, &swap) {
+                entries.Visit(j, fn(b wifiEntry) void capture(a, &swap) {
+                        if a.connected != b.connected {
+                            if b.connected { swap = true }
+                            return
+                        }
+                        if a.saved != b.saved {
+                            if b.saved { swap = true }
+                            return
+                        }
+                        if b.ap.Strength > a.ap.Strength { swap = true }
+                    })
+            })
+            if swap {
+                var aOpt Option<wifiEntry> = .None
+                var bOpt Option<wifiEntry> = .None
+                entries.Visit(i, fn(a wifiEntry) void capture(&aOpt) { aOpt = .Some(wifiEntryCopy(a)) })
+                entries.Visit(j, fn(b wifiEntry) void capture(&bOpt) { bOpt = .Some(wifiEntryCopy(b)) })
+                match aOpt {
+                    Some(av): {
+                        match bOpt {
+                            Some(bv): {
+                                const avValue = wifiEntryCopy(av)
+                                const bvValue = wifiEntryCopy(bv)
+                                discard entries.Edit(i, fn(&slot wifiEntry) void capture(bvValue) { slot = wifiEntryCopy(bvValue) })
+                                discard entries.Edit(j, fn(&slot wifiEntry) void capture(avValue) { slot = wifiEntryCopy(avValue) })
+                            }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn networkPageDetailButton(name String) sit.Button {
+    discard name
+    const button = sit.NewButtonFromIconName("emblem-system-symbolic")
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.SetValign(.Center)
+    button.SetTooltipText(gio.Gettext("Connection Details"))
+    button
+}
+
+fn networkPageVpnSummary(net network.NetworkManagerWrapper) String {
+    if net.VpnActive() && net.VpnName() != "" return net.VpnName()
+    const providers = sinty.VpnProviderRegistryDefault().List()
+    var found = ""
+    var p = 0
+    while p < providers.Len() {
+        providers.Visit(p, fn(prov sinty.VpnProvider) void capture(&found) {
+            if found != "" return
+            const conns = prov.Connections()
+            var c = 0
+            while c < conns.Len() {
+                conns.Visit(c, fn(conn sinty.VpnConnection) void capture(&found) {
+                        if found != "" return
+                        match conn.State() {
+                            Connected: { found = conn.DisplayName() }
+                            _: {}
+                        }
+                    })
+                c += 1
+            }
+        })
+        p += 1
+    }
+    if found != "" return found
+    gio.Gettext("Not connected")
+}
+
+/// new NetworkPage(view, section).
+fn NewNetworkPage(sv SettingsView, section String) NetworkPage {
+    const page = NewSettingsPage(NetworkPageSectionTitle(section))
+    const sectionBack = text.Copy(section)
+    discard page.OnBackClicked(fn() void capture(sv, $sectionBack) {
+        if text.Equal(sectionBack, "") {
+            sv.GoHome()
+        } else {
+            sv.NavigateTo("network")
+        }
+    })
+    const net = SystemMonitorDefault().Network()
+    const np = NetworkPage { Page = page }
+    const key = np.key()
+    networkPages.Edit(fn(&t col.Map<networkPageState>) void capture(key, sv, net) {
+        t.Set(key, networkPageState {
+            vpnErrorGroup = .None
+            vpnErrorRow = .None
+            sv = sv
+            net = net
+            pendingHotspotSsid = ""
+            pendingHotspotPassword = ""
+            pendingHotspotWpa3 = false
+        })
+    })
+    if section == NetworkPageWifi() {
+        np.buildWifi(sv, net)
+    } else {
+        if section == NetworkPageWired() {
+            np.buildWired(net)
+        } else {
+            if section == NetworkPageVpn() {
+                np.buildVpn(sv, net)
+            } else {
+                if section == NetworkPageHotspot() {
+                    np.buildHotspot(net)
+                } else {
+                    if section == NetworkPageDynamic() {
+                        np.buildDynamic(net)
+                    } else {
+                        np.buildOverview(sv, net)
+                    }
+                }
+            }
+        }
+    }
+    np
+}
+
+fn networkPageWifiSummary(net network.NetworkManagerWrapper) String {
+    if !net.HasWifi() return gio.Gettext("No Wi-Fi adapter")
+    if !net.WifiEnabled() return gio.Gettext("Off")
+    const ssid = net.ActiveWifiSsid() else { return gio.Gettext("Not connected") }
+    ssid
+}
+
+fn networkPageWiredSummary(net network.NetworkManagerWrapper) String {
+    if !net.HasEthernet() return gio.Gettext("No wired adapter")
+    if net.IsWiredConnected() return gio.Gettext("Connected")
+    gio.Gettext("Not connected")
+}
+
+fn networkPageHotspotSummary(net network.NetworkManagerWrapper) String {
+    if net.WifiHotspotActive() return gio.Gettext("Hotspot on")
+    if net.EthernetSharingActive() return gio.Gettext("Sharing to wired device")
+    gio.Gettext("Off")
+}
+
+fn networkPageSignalIconName(strength u8) String {
+    if strength < 25 return "network-wireless-signal-weak-symbolic"
+    if strength < 50 return "network-wireless-signal-ok-symbolic"
+    if strength < 75 return "network-wireless-signal-good-symbolic"
+    "network-wireless-signal-excellent-symbolic"
+}
+
+fn networkPageUpdateDynamicList(group sinty.PreferencesGroup, manager network.DynamicInternetManager) void {
+    listedRowsClear(group)
+    if !manager.Enabled() return
+    const uplinks = manager.Uplinks()
+    var u = 0
+    while u < uplinks.Len() {
+        uplinks.Visit(u, fn(uplink network.InternetUplink) void capture(group, manager) {
+            const icon = match uplink.Kind {
+                Ethernet: "network-wired-symbolic"
+                Wifi: "network-wireless-symbolic"
+                Mobile: "network-cellular-symbolic"
+                _: "network-transmit-receive-symbolic"
+            }
+            var st = gio.Gettext("Internet available")
+            if uplink.Captive {
+                st = gio.Gettext("Sign-in required")
+            } else {
+                if !uplink.Reachable {
+                    st = gio.Gettext("No internet access")
+                } else {
+                    if uplink.LatencyMs >= 0 {
+                        st = gio.StrdupPrintf(gio.Gettext("%d ms · %d%% loss"), [gio.PrintfD(i64.From(uplink.LatencyMs)), gio.PrintfD(i64.From(uplink.LossPercent))])
+                    }
+                }
+            }
+            const row = sinty.NewActionRow(uplink.DisplayName, st)
+            row.SetIconName(icon)
+            const prefId = manager.PreferredId()
+            var preferred = uplink.Primary
+            if prefId != "" { preferred = uplink.Id == prefId }
+            if preferred {
+                row.Row.AddCssClass("selected")
+                row.AddSuffix(sit.NewLabel(gio.Gettext("Preferred")))
+            } else {
+                const standby = sit.NewLabel(gio.Gettext("Standby"))
+                standby.AddCssClass("dim-label")
+                row.AddSuffix(standby)
+            }
+            listedRowsAdd(group, row.Row)
+        })
+        u += 1
+    }
+    if manager.LastError() != "" {
+        const errRow = sinty.NewActionRow(gio.Gettext("Dynamic Internet error"), manager.LastError())
+        errRow.SetIconName("dialog-error-symbolic")
+        listedRowsAdd(group, errRow.Row)
+    }
+}

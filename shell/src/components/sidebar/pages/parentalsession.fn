@@ -1,0 +1,281 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.parental as parental
+import sit
+import sit.gio as gio
+import std.format
+import std.text as text
+import texts
+
+@threadlocal
+var parentalSessionSeq u64 = 0
+
+@threadlocal
+var parentalSessionStates col.Map<parentalSessionState> = col.NewMap<parentalSessionState>()
+
+struct parentalSessionState {
+    Policy parental.Policy
+    Store parental.PolicyStore
+    DisplayName String
+    Home String
+    SaveId u32
+    Saved sinty.Handlers
+    Failed sinty.HandlersOf<String>
+    Changed sinty.Handlers
+}
+
+fn parentalSessionCopyStore(store parental.PolicyStore) parental.PolicyStore {
+    parental.PolicyStore {
+        Files = parental.FilePolicyStore {
+            Directory = text.Copy(store.Files.Directory)
+            Command = text.Copy(store.Files.Command)
+        }
+        Mirror = store.Mirror
+    }
+}
+
+fn parentalSessionEdit<R>(id u64, $fallback R, apply fn(&parentalSessionState) R) R {
+    const key = format.U64(id)
+    var result = $fallback
+    parentalSessionStates.Edit(fn(&table col.Map<parentalSessionState>) void capture(key, apply, &result) {
+        discard table.Edit(key, fn(&st parentalSessionState) void capture(apply, &result) {
+                result = apply(&st)
+            })
+    })
+    result
+}
+
+fn parentalSessionStoreGet(id u64) parental.PolicyStore {
+    parentalSessionEdit<parental.PolicyStore>(id, parental.PolicyStoreDefault(), fn(&st parentalSessionState) parental.PolicyStore {
+        parentalSessionCopyStore(st.Store)
+    })
+}
+
+fn parentalSessionStoreLoad(id u64, userName String) parental.Policy {
+    const store = parentalSessionStoreGet(id)
+    store.Files.Load(userName)
+}
+
+fn parentalSessionEmitSaved(id u64) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&batch) {
+        batch = .Some(st.Saved.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.Saved.Restore($restored)
+        true
+    })
+}
+
+fn parentalSessionEmitChanged(id u64) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&batch) {
+        batch = .Some(st.Changed.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.Changed.Restore($restored)
+        true
+    })
+}
+
+fn parentalSessionEmitFailed(id u64, message String) void {
+    var batch Option<sinty.HandlerBatchOf<String>> = .None
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&batch) {
+        batch = .Some(st.Failed.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call(text.Copy(message))
+    var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.Failed.Restore($restored)
+        true
+    })
+}
+
+/// Singularity.SidebarPages.ParentalSession.
+struct ParentalSession {
+    Id u64
+
+    fn Policy(self) parental.Policy {
+        parentalSessionEdit<parental.Policy>(self.Id, parental.NewPolicy(""), fn(&st parentalSessionState) parental.Policy {
+            st.Policy.Copy()
+        })
+    }
+
+    fn SetPolicy(self, policy parental.Policy) void {
+        discard parentalSessionEdit<bool>(self.Id, false, fn(&st parentalSessionState) bool capture(policy) {
+            st.Policy = policy.Copy()
+            true
+        })
+    }
+
+    fn DisplayName(self) String {
+        parentalSessionEdit<String>(self.Id, "", fn(&st parentalSessionState) String { text.Copy(st.DisplayName) })
+    }
+
+    fn Home(self) String {
+        parentalSessionEdit<String>(self.Id, "", fn(&st parentalSessionState) String { text.Copy(st.Home) })
+    }
+
+    fn OnSaved(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        discard parentalSessionEdit<bool>(self.Id, false, fn(&st parentalSessionState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.Saved.Add($callback)
+            true
+        })
+    }
+
+    fn OnFailed(self, $handler fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($handler)
+        discard parentalSessionEdit<bool>(self.Id, false, fn(&st parentalSessionState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.Failed.Add($callback)
+            true
+        })
+    }
+
+    fn OnChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        discard parentalSessionEdit<bool>(self.Id, false, fn(&st parentalSessionState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.Changed.Add($callback)
+            true
+        })
+    }
+
+    fn QueueSave(self) void {
+        parentalSessionEmitChanged(self.Id)
+        const oldId = parentalSessionEdit<u32>(self.Id, 0, fn(&st parentalSessionState) u32 {
+            const saved = st.SaveId
+            st.SaveId = 0
+            saved
+        })
+        if oldId != 0 { sit.RemoveSource(oldId) }
+        const id = self.Id
+        const newId = sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture(id) {
+            const policy = parentalSessionEdit<Option<parental.Policy>>(id, .None, fn(&st parentalSessionState) Option<parental.Policy> {
+                    st.SaveId = 0
+                    .Some(st.Policy.Copy())
+                })
+            const snapshot = policy else { return false }
+            const store = parentalSessionStoreGet(id)
+            const userName = text.Copy(snapshot.UserName)
+            store.Save(snapshot, fn(problem String) void capture(id, $userName) {
+                    if problem == "" {
+                        parentalSessionEmitSaved(id)
+                        return
+                    }
+                    const loaded = parentalSessionStoreLoad(id, userName)
+                    discard parentalSessionEdit<bool>(id, false, fn(&st parentalSessionState) bool capture(loaded) {
+                            st.Policy = loaded.Copy()
+                            true
+                        })
+                    parentalSessionEmitFailed(id, problem)
+                    parentalSessionEmitChanged(id)
+                })
+            false
+        })
+        discard parentalSessionEdit<bool>(self.Id, false, fn(&st parentalSessionState) bool capture(newId) {
+            st.SaveId = newId
+            true
+        })
+    }
+
+    fn Summary(self) String {
+        const policy = self.Policy()
+        var parts = texts.NewList()
+        if policy.BlockedApps.Len() > 0 {
+            const count = u64.From(policy.BlockedApps.Len()) else { 0 }
+            const singular = gio.Gettext("%d app blocked")
+            const plural = gio.Gettext("%d apps blocked")
+            parts.Append(gio.StrdupPrintf(gio.Ngettext(singular, plural, count), [gio.PrintfD(i64.From(policy.BlockedApps.Len()))]))
+        }
+        if policy.DailyLimitMinutes > 0 {
+            parts.Append(gio.StrdupPrintf(gio.Gettext("%s a day"), [gio.PrintfS(parental.FormatDuration(i64.From(policy.DailyLimitMinutes) * 60))]))
+        }
+        if policy.BedtimeEnabled {
+            parts.Append(gio.StrdupPrintf(gio.Gettext("bedtime at %s"), [gio.PrintfS(parental.FormatMinutes(policy.BedtimeStart))]))
+        }
+        if policy.WebFilterEnabled { parts.Append(gio.Gettext("websites filtered")) }
+        if parts.Len() == 0 { return gio.Gettext("No restrictions") }
+        var joined = ""
+        var index = 0
+        while index < parts.Len() {
+            if index > 0 { joined += ", " }
+            joined += parts.At(index)
+            index = index + 1
+        }
+        const first = text.Slice(joined, 0, 1) else { return joined }
+        const rest = text.Slice(joined, 1, text.ByteLen(joined)) else { return joined }
+        gio.Utf8Strup(first) + rest
+    }
+}
+
+/// new SidebarPages.ParentalSession(user_name, display_name, home).
+fn NewParentalSession(userName String, displayName String, home String) ParentalSession {
+    const id = parentalSessionSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const store = parental.PolicyStoreDefault()
+    const policy = store.Load(userName)
+    const idKey = format.U64(id)
+    const displayCopy = text.Copy(displayName)
+    const homeCopy = text.Copy(home)
+    const storeCopy = parentalSessionCopyStore(store)
+    parentalSessionStates.Edit(fn(&table col.Map<parentalSessionState>) void capture(idKey, policy, storeCopy, displayCopy, homeCopy) {
+        table.Set(text.Copy(idKey), parentalSessionState {
+            Policy = policy.Copy()
+            Store = parentalSessionCopyStore(storeCopy)
+            DisplayName = text.Copy(displayCopy)
+            Home = text.Copy(homeCopy)
+            SaveId = 0
+            Saved = sinty.NewHandlers()
+            Failed = sinty.NewHandlersOf<String>()
+            Changed = sinty.NewHandlers()
+        })
+    })
+    ParentalSession { Id = id }
+}
+
+/// Singularity.SidebarPages.ParentalSubpage.
+struct ParentalSubpage {
+    Page SettingsPage
+    View SettingsView
+    Session ParentalSession
+    Banner sinty.Banner
+}
+
+/// new SidebarPages.ParentalSubpage(view, title, back_name, session).
+fn NewParentalSubpage(sv SettingsView, title String, backName String, session ParentalSession) ParentalSubpage {
+    const page = NewSettingsPage(title)
+    page.SetBackVisible(true)
+    const svBack = sv.share()
+    const backCopy = text.Copy(backName)
+    discard page.OnBackClicked(fn() void capture($svBack, $backCopy) { svBack.NavigateTo(backCopy) })
+    const banner = sinty.NewBanner("", .Error)
+    banner.AsWidget().SetVisible(false)
+    banner.SetIconName("dialog-warning-symbolic")
+    page.ContentBox.Prepend(banner.Root)
+    session.OnFailed(fn(message String) void capture(banner) {
+        banner.SetTitle(gio.StrdupPrintf(gio.Gettext("Not saved: %s"), [gio.PrintfS(message)]))
+        banner.AsWidget().SetVisible(true)
+    })
+    session.OnSaved(fn() void capture(banner) { banner.AsWidget().SetVisible(false) })
+    ParentalSubpage { Page = page View = sv Session = session Banner = banner }
+}

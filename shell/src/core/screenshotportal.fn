@@ -1,0 +1,207 @@
+package shell
+
+import std.format
+
+import sinty
+import sit
+import sit.gio as gio
+import std.fs
+import std.path
+import std.text
+import texts
+import xdg
+
+struct screenshotPortalState {
+    constructed bool
+    bus Option<sinty.Bus>
+    screenshotTaken sinty.HandlersOf<String>
+    screenshotFailed sinty.HandlersOf<String>
+    signalSubId u32
+}
+
+@threadlocal
+var screenshotPortal screenshotPortalState = screenshotPortalState {
+    constructed = false bus = .None
+    screenshotTaken = sinty.NewHandlersOf<String>()
+    screenshotFailed = sinty.NewHandlersOf<String>()
+    signalSubId = 0
+}
+
+/// ScreenshotPortal.
+struct ScreenshotPortal {
+    fn share(self) ScreenshotPortal {
+        discard self
+        ScreenshotPortal {}
+    }
+}
+
+/// ScreenshotPortal.get_default.
+fn ScreenshotPortalDefault() ScreenshotPortal {
+    const constructed = screenshotPortal.Edit(fn(&s screenshotPortalState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed {
+        match sinty.SessionBus() {
+            Some(bus): {
+                screenshotPortal.Edit(fn(&s screenshotPortalState) void capture(bus) { s.bus = .Some(bus) })
+            }
+            None: {
+                sit.Warning("", "Failed to connect to session bus")
+            }
+        }
+    }
+    ScreenshotPortal {}
+}
+
+methods ScreenshotPortal {
+    /// ScreenshotPortal.screenshot_taken.
+    fn OnScreenshotTaken(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some(handler)
+        screenshotPortal.Edit(fn(&s screenshotPortalState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.screenshotTaken.Add($callback)
+        })
+    }
+
+    /// ScreenshotPortal.screenshot_failed.
+    fn OnScreenshotFailed(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some(handler)
+        screenshotPortal.Edit(fn(&s screenshotPortalState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.screenshotFailed.Add($callback)
+        })
+    }
+
+    fn DisconnectScreenshotTaken(self, id i32) void {
+        discard self
+        screenshotPortal.Edit(fn(&s screenshotPortalState) void capture(id) { s.screenshotTaken.Remove(id) })
+    }
+
+    fn emitTaken(self, uri String) void {
+        discard self
+        const handlers = screenshotPortal.Edit(fn(&s screenshotPortalState) sinty.HandlerBatchOf<String> { s.screenshotTaken.Take() })
+        handlers.Call(uri)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        screenshotPortal.Edit(fn(&s screenshotPortalState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.screenshotTaken.Restore($restored)
+        })
+    }
+
+    fn emitFailed(self, err String) void {
+        discard self
+        const handlers = screenshotPortal.Edit(fn(&s screenshotPortalState) sinty.HandlerBatchOf<String> { s.screenshotFailed.Take() })
+        handlers.Call(err)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        screenshotPortal.Edit(fn(&s screenshotPortalState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.screenshotFailed.Restore($restored)
+        })
+    }
+
+    /// ScreenshotPortal.is_available.
+    fn IsAvailable(self) bool {
+        discard self
+        const bus = screenshotPortal.Edit(fn(&s screenshotPortalState) Option<sinty.Bus> { s.bus }) else {
+            sit.Warning("", "[ScreenshotPortal] is_available: no session bus connection")
+            return false
+        }
+        bus.HasOwner("org.freedesktop.portal.Desktop")
+    }
+
+    /// ScreenshotPortal.take_screenshot.
+    fn TakeScreenshot(self, interactive bool) void {
+        const bus = screenshotPortal.Edit(fn(&s screenshotPortalState) Option<sinty.Bus> { s.bus }) else {
+            self.emitFailed("No D-Bus connection")
+            return
+        }
+        const token = "singularity_" + format.U64(sinty.NewStateId())
+        const unique = texts.Replace(texts.Replace(bus.UniqueName(), ":", ""), ".", "_")
+        const reqPath = "/org/freedesktop/portal/desktop/request/" + unique + "/" + token
+        const portal = self.share()
+        const subId = bus.SubscribeWith("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
+            reqPath, "", 0, fn(sender String, parameters sinty.Variant) void capture(portal, bus) {
+                discard sender
+                portal.handleResponse(parameters)
+                const sid = screenshotPortal.Edit(fn(&s screenshotPortalState) u32 {
+                        const id = s.signalSubId
+                        s.signalSubId = 0
+                        id
+                    })
+                if sid != 0 { bus.Unsubscribe(sid) }
+            })
+        screenshotPortal.Edit(fn(&s screenshotPortalState) void capture(subId) { s.signalSubId = subId })
+        var opts = sinty.NewVariantBuilder("a{sv}")
+        opts.AddEntry("handle_token", sinty.VariantText(token))
+        opts.AddEntry("modal", sinty.VariantBool(true))
+        opts.AddEntry("interactive", sinty.VariantBool(interactive))
+        bus.CallWith("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot", "Screenshot",
+            sinty.VariantTuple2(sinty.VariantText(""), opts.End()), 0, -1,
+            fn(reply Option<sinty.Variant>, failure String) void capture(portal) {
+                discard reply
+                if failure != "" { portal.emitFailed("Portal call failed: " + failure) }
+            })
+    }
+
+    fn handleResponse(self, parameters sinty.Variant) void {
+        const response = parameters.At(0).Uint32()
+        if response == 0 {
+            const results = parameters.At(1)
+            match results.Lookup("uri") {
+                Some(v): {
+                    self.emitTaken(v.Text())
+                    return
+                }
+                None: {}
+            }
+            self.emitFailed("No URI in response")
+            return
+        }
+        if response == 1 || response == 2 {
+            self.emitFailed("User cancelled")
+            return
+        }
+        self.emitFailed("Screenshot failed")
+    }
+
+    /// ScreenshotPortal.copy_to_clipboard.
+    fn CopyToClipboard(self, filePath String) void {
+        discard self
+        const tex = match sit.NewTextureFromFilename(filePath) {
+            Ok(t): t
+            Err(problem): {
+                sit.Warning("", "Failed to copy screenshot to clipboard: " + problem.Message)
+                return
+            }
+        }
+        const display = sit.DisplayGetDefault() else { return }
+        display.GetClipboard().SetTexture(tex)
+    }
+
+    /// ScreenshotPortal.save_to_pictures.
+    fn SaveToPictures(self, sourceUri String) Option<String> {
+        discard self
+        var srcPath = text.Copy(sourceUri)
+        if text.StartsWith(srcPath, "file://") {
+            srcPath = shellStrSlice(srcPath, 7, shellStrLen(srcPath))
+        }
+        const now = gio.NewDateTimeNowLocal() else { return .None }
+        const stamp = now.Format("%Y-%m-%d %H-%M-%S") else { return .None }
+        const filename = "Screenshot from " + stamp + ".png"
+        const dir = path.Join(path.Join(xdg.Home(), "Pictures"), "Screenshots")
+        discard gio.MkdirWithParents(dir, 493)
+        const destPath = path.Join(dir, filename)
+        match fs.CopyFile(srcPath, destPath) {
+            Ok: .Some(destPath)
+            Err(problem): {
+                sit.Warning("", "Failed to save screenshot: " + shellHostErrorText(problem))
+                .None
+            }
+        }
+    }
+}

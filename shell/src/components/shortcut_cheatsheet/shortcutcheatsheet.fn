@@ -1,0 +1,989 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import sinty.wayland as wayland
+import std.text as text
+import std.format as format
+
+fn cheatsheetColumnWidth() i32 { 300 }
+fn cheatsheetCardMaxWidth() i32 { 1120 }
+fn cheatsheetMargin() i32 { 40 }
+
+@threadlocal
+var shortcutCheatsheetInstance Option<ShortcutCheatsheet> = .None
+
+@threadlocal
+var shortcutCheatsheetSettings Option<gio.Settings> = .None
+
+@threadlocal
+var shortcutCheatsheetStates col.Map<ShortcutCheatsheetState> = col.NewMap<ShortcutCheatsheetState>()
+
+@threadlocal
+var shortcutCheatsheetModels col.Map<CheatsheetModel> = col.NewMap<CheatsheetModel>()
+
+@threadlocal
+var shortcutCheatsheetSeq u64 = 0
+
+struct ShortcutCheatsheetState {
+    Closing bool
+    Holding bool
+    AppName String
+    HasAppName bool
+    Watched col.Vec<sit.MenuModel>
+    RefreshId u32
+    AccelCache col.Map<col.Vec<AppAccel>>
+    AccelPending col.Map<bool>
+}
+
+/// ShortcutCheatsheetSetup initializes key-hold and shortcut triggers for ShortcutCheatsheet.
+fn ShortcutCheatsheetSetup(app sit.Application) void {
+    discard getCheatsheetFor(app)
+    match gio.SettingsSchemaLookup("dev.sinty.desktop") {
+        Some(schema): {
+            if schema.HasKey("shortcut-cheatsheet-hold") {
+                const s = gio.NewSettings("dev.sinty.desktop")
+                shortcutCheatsheetSettings.Edit(fn(&v Option<gio.Settings>) void capture(s) {
+                    v = .Some(s)
+                })
+                discard s.OnChanged("shortcut-cheatsheet-hold", fn(k String) void {
+                    discard k
+                    cheatsheetApplyDelay()
+                })
+                discard s.OnChanged("shortcut-cheatsheet-delay", fn(k String) void {
+                    discard k
+                    cheatsheetApplyDelay()
+                })
+            }
+        }
+        None: {}
+    }
+    discard SystemMonitorDefault().Shortcuts().OnShortcutCheatsheetTriggered(fn() void capture(app) {
+        getCheatsheetFor(app).Toggle()
+    })
+    const holdSession = wayland.NewSession()
+    if !wayland.WatchKeyHold(holdSession, fn(started bool, cancelled bool) void capture(app) {
+        cheatsheetOnHold(app, started, cancelled)
+    }) {
+        return
+    }
+    cheatsheetApplyDelay()
+}
+
+fn cheatsheetApplyDelay() void {
+    var delay u32 = 800
+    var enabled = true
+    shortcutCheatsheetSettings.Edit(fn(&v Option<gio.Settings>) void capture(&delay, &enabled) {
+        match v {
+            Some(s): {
+                enabled = s.GetBoolean("shortcut-cheatsheet-hold")
+                delay = s.GetUint("shortcut-cheatsheet-delay")
+            }
+            None: {}
+        }
+    })
+    if enabled {
+        wayland.SetKeyHoldDelay(delay)
+    } else {
+        wayland.SetKeyHoldDelay(0)
+    }
+}
+
+fn getCheatsheetFor(app sit.Application) ShortcutCheatsheet {
+    var found Option<ShortcutCheatsheet> = .None
+    shortcutCheatsheetInstance.Edit(fn(&v Option<ShortcutCheatsheet>) void capture(&found) {
+        match v {
+            Some(inst): { found = .Some(inst) }
+            None: {}
+        }
+    })
+    match found {
+        Some(inst): inst
+        None: {
+            const inst = NewShortcutCheatsheet(app)
+            shortcutCheatsheetInstance.Edit(fn(&v Option<ShortcutCheatsheet>) void capture(inst) {
+                v = .Some(inst)
+            })
+            inst
+        }
+    }
+}
+
+fn nextShortcutCheatsheetId() u64 {
+    shortcutCheatsheetSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn cheatsheetMenuKey(menu sit.MenuModel) String {
+    const handle = menu.MenuModelHandle()
+    format.U32(handle.Slot) + ":" + format.U32(handle.Generation)
+}
+
+fn cheatsheetKeyList(word String) col.Vec<String> {
+    var list = col.NewVec<String>()
+    list.Push(text.Copy(word))
+    list
+}
+
+fn cheatsheetWalkMenu(&model CheatsheetModel, appName String, title String, menu sit.MenuModel, depth i32) void {
+    if depth > cheatsheetMenuDepth() { return }
+    var i = 0
+    while i < menu.GetNItems() {
+        var linkOpt = menu.GetItemLink(i, sit.MenuLinkSection())
+        if linkOpt.IsNone() { linkOpt = menu.GetItemLink(i, sit.MenuLinkSubmenu()) }
+        match linkOpt {
+            Some(link): { cheatsheetWalkMenu(&model, appName, title, link, depth + 1) }
+            None: {
+                var labelOpt = menu.GetItemAttribute(i, "label")
+                var accelOpt = menu.GetItemAttribute(i, "accel")
+                match labelOpt {
+                    Some(label): {
+                        match accelOpt {
+                            Some(accel): { discard model.Add(title, label, accel, .Some(text.Copy(appName))) }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn cheatsheetAddMenu(&model CheatsheetModel, appName String, menu sit.MenuModel) void {
+    var i = 0
+    while i < menu.GetNItems() {
+        var title = text.Copy(appName)
+        match menu.GetItemAttribute(i, "label") {
+            Some(label): {
+                const clean = shellStrTrim(shellStrReplace(label, "_", ""))
+                if shellStrLen(clean) > 0 { title = text.Copy(clean) }
+            }
+            None: {}
+        }
+        var subOpt = menu.GetItemLink(i, sit.MenuLinkSubmenu())
+        if subOpt.IsNone() { subOpt = menu.GetItemLink(i, sit.MenuLinkSection()) }
+        match subOpt {
+            Some(sub): { cheatsheetWalkMenu(&model, appName, title, sub, 1) }
+            None: {
+                var accel = ""
+                match menu.GetItemAttribute(i, "accel") {
+                    Some(found): { accel = text.Copy(found) }
+                    None: {}
+                }
+                if accel != "" { discard model.Add(appName, title, accel, .Some(text.Copy(appName))) }
+            }
+        }
+        i += 1
+    }
+    model.OrderSections()
+}
+
+fn cheatsheetCopyAccels(list col.Vec<AppAccel>) col.Vec<AppAccel> {
+    var out = col.NewVec<AppAccel>()
+    list.Each(fn(index i32, a AppAccel) void capture(&out) {
+        discard index
+        out.Push(AppAccel { Action = text.Copy(a.Action) Label = text.Copy(a.Label) Group = text.Copy(a.Group) Accels = a.Accels.Copy() })
+    })
+    out
+}
+
+fn shortcutCheatsheetStateCopy(st ShortcutCheatsheetState) ShortcutCheatsheetState {
+    var watched = col.NewVec<sit.MenuModel>()
+    st.Watched.Each(fn(index i32, menu sit.MenuModel) void capture(&watched) {
+        discard index
+        watched.Push(menu)
+    })
+    var cache = col.NewMap<col.Vec<AppAccel>>()
+    st.AccelCache.Each(fn(key String, list col.Vec<AppAccel>) void capture(&cache) {
+        cache.Set(text.Copy(key), cheatsheetCopyAccels(list))
+    })
+    var pending = col.NewMap<bool>()
+    st.AccelPending.Each(fn(key String, value bool) void capture(&pending) {
+        pending.Set(text.Copy(key), value)
+    })
+    ShortcutCheatsheetState {
+        Closing = st.Closing
+        Holding = st.Holding
+        AppName = text.Copy(st.AppName)
+        HasAppName = st.HasAppName
+        Watched = watched
+        RefreshId = st.RefreshId
+        AccelCache = cache
+        AccelPending = pending
+    }
+}
+
+fn shortcutCheatsheetStateOf(id u64) Option<ShortcutCheatsheetState> {
+    var out Option<ShortcutCheatsheetState> = .None
+    shortcutCheatsheetStates.Edit(fn(&table col.Map<ShortcutCheatsheetState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st ShortcutCheatsheetState) void capture(&out) {
+                out = .Some(shortcutCheatsheetStateCopy(st))
+            })
+    })
+    out
+}
+
+fn shortcutCheatsheetModelSet(id u64, $model CheatsheetModel) void {
+    var pending Option<CheatsheetModel> = .Some(model)
+    shortcutCheatsheetModels.Edit(fn(&table col.Map<CheatsheetModel>) void capture(id, &pending) {
+        const taken = replace pending with .None else { return }
+        table.Set(format.U64(id), $taken)
+    })
+}
+
+fn shortcutCheatsheetModelFilter(id u64, query String) col.Vec<CheatsheetSection> {
+    var result = col.NewVec<CheatsheetSection>()
+    shortcutCheatsheetModels.Edit(fn(&table col.Map<CheatsheetModel>) void capture(id, query, &result) {
+        discard table.Visit(format.U64(id), fn(model CheatsheetModel) void capture(query, &result) {
+                result = model.Filter(query)
+            })
+    })
+    result
+}
+
+fn shortcutCheatsheetChange(id u64, apply fn(&ShortcutCheatsheetState) void) void {
+    shortcutCheatsheetStates.Edit(fn(&table col.Map<ShortcutCheatsheetState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn cheatsheetOnHold(app sit.Application, started bool, cancelled bool) void {
+    const sheet = getCheatsheetFor(app)
+    if started {
+        shortcutCheatsheetChange(sheet.Id, fn(&st ShortcutCheatsheetState) void {
+            st.Holding = true
+        })
+        sheet.Open()
+        return
+    }
+    shortcutCheatsheetChange(sheet.Id, fn(&st ShortcutCheatsheetState) void {
+        st.Holding = false
+    })
+    sheet.updateHint()
+    if cancelled || shellStrLen(sheet.Search.Entry.GetText()) == 0 {
+        sheet.CloseSheet()
+    }
+}
+
+fn cheatsheetReadableAppId(appId String) String {
+    var idStr = text.Copy(appId)
+    if shellStrEndsWith(appId, ".desktop") {
+        idStr = shellStrSub(appId, 0, shellStrLen(appId) - 8)
+    }
+    const dot = shellStrLastIndexOf(idStr, ".")
+    var tail = text.Copy(idStr)
+    if dot >= 0 {
+        tail = shellStrSub(idStr, dot + 1, shellStrLen(idStr) - dot - 1)
+    }
+    tail = shellStrReplace(shellStrReplace(tail, "-", " "), "_", " ")
+    if shellStrLen(tail) == 0 {
+        return text.Copy(appId)
+    }
+    const first = shellStrSub(tail, 0, 1)
+    const rest = shellStrSub(tail, 1, shellStrLen(tail) - 1)
+    first + rest
+}
+
+fn cheatsheetHasInputMethods() bool {
+    var has = false
+    shortcutCheatsheetSettings.Edit(fn(&v Option<gio.Settings>) void capture(&has) {
+        match v {
+            Some(s): { has = s.GetStrv("input-method-engines").Len() > 0 }
+            None: {}
+        }
+    })
+    has
+}
+
+/// NewShortcutCheatsheet creates the ShortcutCheatsheet overlay window.
+fn NewShortcutCheatsheet(app sit.Application) ShortcutCheatsheet {
+    const id = nextShortcutCheatsheetId()
+    shortcutCheatsheetStates.Edit(fn(&table col.Map<ShortcutCheatsheetState>) void capture(id) {
+        shortcutCheatsheetModelSet(id, NewCheatsheetModel())
+        table.Set(format.U64(id), ShortcutCheatsheetState {
+            Closing = false
+            Holding = false
+            AppName = ""
+            HasAppName = false
+            Watched = col.NewVec<sit.MenuModel>()
+            RefreshId = 0
+            AccelCache = col.NewMap<col.Vec<AppAccel>>()
+            AccelPending = col.NewMap<bool>()
+        })
+    })
+
+    const win = sit.NewWindow()
+    win.SetApplication(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-shortcuts")
+    sit.LayerSetLayer(win, sit.LayerShellLayer.Overlay)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Top, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Bottom, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Left, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, sit.LayerShellKeyboardMode.Exclusive)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("shortcut-cheatsheet-window")
+
+    const stage = sit.NewBox(sit.Orientation.Vertical, 0)
+    stage.SetHexpand(true)
+    stage.SetVexpand(true)
+    stage.AddCssClass("shortcut-cheatsheet-scrim")
+    win.SetChild(stage)
+
+    const card = sit.NewBox(sit.Orientation.Vertical, 12)
+    card.AddCssClass("shortcut-cheatsheet")
+    sinty.TrackBackgroundEffect(win, fn() col.Vec<sit.WidgetRef> capture(card) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(card.AsWidget())
+        shapes
+    })
+    card.SetHalign(sit.Align.Center)
+    card.SetValign(sit.Align.Center)
+    card.SetVexpand(true)
+
+    const header = sit.NewBox(sit.Orientation.Horizontal, 12)
+    const title = sit.NewLabel(gio.Gettext("Keyboard Shortcuts"))
+    title.AddCssClass("shortcut-cheatsheet-title")
+    title.SetHalign(sit.Align.Start)
+    title.SetHexpand(true)
+    header.Append(title)
+
+    const search = sinty.NewSearchEntry(gio.Gettext("Search Shortcuts"))
+    search.Root.SetSizeRequest(280, -1)
+    header.Append(search.Root)
+    card.Append(header)
+
+    const content = sit.NewBox(sit.Orientation.Vertical, 20)
+    const scroller = sit.NewScrolledWindow()
+    scroller.SetPolicy(sit.PolicyType.Never, sit.PolicyType.Automatic)
+    scroller.SetPropagateNaturalHeight(true)
+    scroller.SetChild(content)
+
+    const empty = sinty.NewStatusPage("system-search", gio.Gettext("No Matching Shortcuts"), gio.Gettext("Try another word, or the name of a key such as Ctrl."))
+    empty.SetCompact(true)
+
+    const body = sit.NewStack()
+    body.SetVhomogeneous(false)
+    body.AddNamed(scroller, "list")
+    body.AddNamed(empty.Root, "empty")
+    card.Append(body)
+
+    const hint = sit.NewLabel("")
+    hint.AddCssClass("dim-label")
+    hint.AddCssClass("caption")
+    hint.SetHalign(sit.Align.Start)
+    card.Append(hint)
+
+    const bin = sinty.NewMotionBin(card)
+    bin.Widget.AsWidget().SetHalign(.Center)
+    bin.Widget.AsWidget().SetValign(.Center)
+    bin.Widget.SetVexpand(true)
+    stage.Append(bin.Widget)
+
+    const sheet = ShortcutCheatsheet {
+        Window = win
+        Stage = stage
+        Card = card
+        Search = search
+        Content = content
+        Scroller = scroller
+        Empty = empty
+        Body = body
+        Hint = hint
+        Id = id
+    }
+    sheet.connectSignals()
+    win.SetVisible(false)
+    sheet
+}
+
+/// ShortcutCheatsheet displays searchable desktop and focused-application shortcuts.
+struct ShortcutCheatsheet {
+    Window sit.Window
+    Stage sit.Box
+    Card sit.Box
+    Search sinty.SearchEntry
+    Content sit.Box
+    Scroller sit.ScrolledWindow
+    Empty sinty.StatusPage
+    Body sit.Stack
+    Hint sit.Label
+    Id u64
+
+    fn connectSignals(self) void {
+        const s = self.share()
+        const sShare6 = s.share()
+        discard self.Search.Entry.OnSearchChanged(fn() void capture($sShare6) {
+            sShare6.rebuild()
+        })
+
+        const outside = sit.NewGestureClick()
+        const sOut = self.share()
+        discard outside.OnReleased(fn(n i32, x f64, y f64) void capture($sOut) {
+            discard n
+            match sOut.Stage.Pick(x, y, 0) {
+                Some(target): {
+                    if !shellSameWidgetId(target.Id(), sOut.Stage.Id()) {
+                        return
+                    }
+                }
+                None: {}
+            }
+            sOut.CloseSheet()
+        })
+        self.Stage.AddController(outside)
+
+        const keys = sit.NewEventControllerKey()
+        keys.SetPropagationPhase(sit.PropagationPhase.Capture)
+        const sKeys = self.share()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture($sKeys) {
+            sKeys.onKey(keyval, code, state)
+        })
+        self.Window.AddController(keys)
+
+        const sMenu = self.share()
+        discard AppSystemDefault().OnMenuModelChanged(fn(menuOpt Option<sit.MenuModel>) void capture($sMenu) {
+            shortcutCheatsheetChange(sMenu.Id, fn(&st ShortcutCheatsheetState) void {
+                    st.Watched = col.NewVec<sit.MenuModel>()
+                })
+            match menuOpt {
+                Some(menu): sMenu.watchMenu(menu, 0)
+                None: {}
+            }
+            const focused = shellUnwrapText(AppSystemDefault().GetFocusedAppId(), "")
+            if shellStrLen(focused) > 0 {
+                const bus = shellUnwrapText(AppSystemDefault().BusNameForApp(focused), "")
+                if shellStrLen(bus) > 0 {
+                    sMenu.requestAccels(bus)
+                }
+            }
+        })
+    }
+
+    fn watchMenu(self, menu sit.MenuModel, depth i32) void {
+        if depth > cheatsheetMenuDepth() {
+            return
+        }
+        if self.isWatched(menu) {
+            return
+        }
+        shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void capture(menu) {
+            st.Watched.Push(menu)
+        })
+        const s = self.share()
+        const sShare5 = s.share()
+        discard menu.OnItemsChanged(fn(pos i32, rem i32, add i32) void capture($sShare5, menu, depth) {
+            discard pos
+            discard rem
+            discard add
+            const cur = shortcutCheatsheetStateOf(sShare5.Id) else { return }
+            if cur.Watched.Len() == 0 || !sShare5.isWatched(menu) {
+                return
+            }
+            sShare5.watchChildren(menu, depth)
+            sShare5.scheduleRefresh()
+        })
+        self.watchChildren(menu, depth)
+    }
+
+    fn isWatched(self, menu sit.MenuModel) bool {
+        const st = shortcutCheatsheetStateOf(self.Id) else { return false }
+        const wanted = cheatsheetMenuKey(menu)
+        var found = false
+        var i i32 = 0
+        while i < st.Watched.Len() {
+            st.Watched.Visit(i, fn(stored sit.MenuModel) void capture(wanted, &found) {
+                if cheatsheetMenuKey(stored) == wanted { found = true }
+            })
+            i = i + 1
+        }
+        found
+    }
+
+    fn watchChildren(self, menu sit.MenuModel, depth i32) void {
+        var i i32 = 0
+        const n = menu.GetNItems()
+        while i < n {
+            match menu.GetItemLink(i, sit.MenuLinkSubmenu()) {
+                Some(sub): self.watchMenu(sub, depth + 1)
+                None: {}
+            }
+            match menu.GetItemLink(i, sit.MenuLinkSection()) {
+                Some(sec): self.watchMenu(sec, depth + 1)
+                None: {}
+            }
+            i = i + 1
+        }
+    }
+
+    fn requestAccels(self, bus String) void {
+        var alreadyPending = false
+        shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void capture(bus, &alreadyPending) {
+            if st.AccelPending.Has(bus) {
+                alreadyPending = true
+                return
+            }
+            st.AccelPending.Set(bus, true)
+        })
+        if alreadyPending {
+            return
+        }
+
+        const s = self.share()
+        const sShare4 = s.share()
+        const busCopy = text.Copy(bus)
+        const busClosure = text.Copy(busCopy)
+        const session = sinty.SessionBus() else {
+            shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void capture(busCopy) {
+                st.AccelPending.Remove(busCopy)
+            })
+            return
+        }
+        AppAccelsReaderFetch(session, busCopy, fn(listOpt Option<col.Vec<AppAccel>>) void capture($sShare4, $busClosure) {
+            var list = col.NewVec<AppAccel>()
+            var ok = false
+            match listOpt {
+                Some(found): {
+                    list = cheatsheetCopyAccels(found)
+                    ok = true
+                }
+                None: {}
+            }
+            if ok {
+                var i i32 = 0
+                while i < list.Len() {
+                    list.Edit(i, fn(&a AppAccel) void {
+                        if shellStrLen(a.Label) == 0 {
+                            match GtkActionsMenuKnownLabel(a.Action) {
+                                Some(known): { a.Label = text.Copy(known) }
+                                None: {}
+                            }
+                        }
+                    })
+                    i = i + 1
+                }
+            }
+            var same = false
+            var closing = false
+            var pendingList Option<col.Vec<AppAccel>> = .Some(list)
+            shortcutCheatsheetChange(sShare4.Id, fn(&cur ShortcutCheatsheetState) void capture(busClosure, ok, &pendingList, &same, &closing) {
+                    discard cur.AccelPending.Remove(busClosure)
+                    var prevSig = ""
+                    var hasPrev = false
+                    discard cur.AccelCache.Visit(busClosure, fn(prev col.Vec<AppAccel>) void capture(&prevSig, &hasPrev) {
+                        prevSig = text.Copy(AppAccelsReaderSignature(.Some(cheatsheetCopyAccels(prev))))
+                        hasPrev = true
+                    })
+                    const currentList = replace pendingList with .None else { return }
+                    if hasPrev && prevSig == AppAccelsReaderSignature(.Some(cheatsheetCopyAccels(currentList))) {
+                        same = true
+                        return
+                    }
+                    if ok {
+                        cur.AccelCache.Set(busClosure, $currentList)
+                    } else {
+                        discard cur.AccelCache.Remove(busClosure)
+                    }
+                    closing = cur.Closing
+                })
+            if same {
+                return
+            }
+            if sShare4.Window.GetVisible() && !closing {
+                sShare4.collect()
+                sShare4.rebuild()
+            }
+        })
+    }
+
+    fn scheduleRefresh(self) void {
+        const st = shortcutCheatsheetStateOf(self.Id) else { return }
+        if !self.Window.GetVisible() || st.Closing || st.RefreshId != 0 {
+            return
+        }
+        const s = self.share()
+        const sShare3 = s.share()
+        const tid = sit.AddTimeout(sit.PriorityDefault(), 60, fn() bool capture($sShare3) {
+            var closing = false
+            shortcutCheatsheetChange(sShare3.Id, fn(&cur ShortcutCheatsheetState) void capture(&closing) {
+                    cur.RefreshId = 0
+                    closing = cur.Closing
+                })
+            if sShare3.Window.GetVisible() && !closing {
+                sShare3.collect()
+                sShare3.rebuild()
+            }
+            false
+        })
+        shortcutCheatsheetChange(self.Id, fn(&s ShortcutCheatsheetState) void capture(tid) {
+            s.RefreshId = tid
+        })
+    }
+
+    fn onKey(self, keyval u32, code u32, state u32) bool {
+        discard code
+        const st = shortcutCheatsheetStateOf(self.Id) else { return false }
+        if keyval == sit.KeyEscape() {
+            if shellStrLen(self.Search.Entry.GetText()) > 0 && st.Holding {
+                self.Search.Entry.SetText("")
+                return true
+            }
+            self.CloseSheet()
+            return true
+        }
+        if keyval == sit.KeySuper_L() || keyval == sit.KeySuper_R() {
+            return true
+        }
+        if !((state & sit.ModifierTypeSuperMask()) != 0) {
+            return false
+        }
+        if keyval == sit.KeyBackSpace() {
+            const t = self.Search.Entry.GetText()
+            if shellStrLen(t) > 0 {
+                self.Search.Entry.SetText(shellStrSlice(t, 0, shellStrLen(t) - 1))
+            }
+            return true
+        }
+        const ch = shellKeyvalToUnicodeString(keyval)
+        if shellStrLen(ch) > 0 {
+            self.Search.Entry.SetText(self.Search.Entry.GetText() + ch)
+            self.Search.Entry.SetPosition(-1)
+            return true
+        }
+        true
+    }
+
+    fn collect(self) void {
+        var model = NewCheatsheetModel()
+        const appSys = AppSystemDefault()
+        const appId = shellUnwrapText(appSys.GetFocusedAppId(), "")
+        shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void {
+            st.AppName = ""
+            st.HasAppName = false
+        })
+        if shellStrLen(appId) > 0 {
+            var resolved = cheatsheetReadableAppId(appId)
+            match appSys.ResolveAppForId(appId) {
+                Some(info): { resolved = info.GetName() }
+                None: {}
+            }
+            const appLabel = text.Copy(resolved)
+            shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void capture($appLabel) {
+                st.AppName = text.Copy(appLabel)
+                st.HasAppName = true
+            })
+            match appSys.CurrentMenuModel() {
+                Some(menu): {
+                    self.watchMenu(menu, 0)
+                    cheatsheetAddMenu(&model, resolved, menu)
+                }
+                None: {}
+            }
+            const bus = shellUnwrapText(appSys.BusNameForApp(appId), "")
+            if shellStrLen(bus) > 0 {
+                const cur = shortcutCheatsheetStateOf(self.Id) else { return }
+                var cached = col.NewVec<AppAccel>()
+                discard cur.AccelCache.Visit(bus, fn(list col.Vec<AppAccel>) void capture(&cached) {
+                    cached = cheatsheetCopyAccels(list)
+                })
+                if cached.Len() > 0 {
+                    model.AddAccels(resolved, cached)
+                }
+                self.requestAccels(bus)
+            }
+        }
+
+        const manager = SystemMonitorDefault().Shortcuts()
+        discard model.AddKeys(gio.Gettext("Launch and Find"), gio.Gettext("Open the launcher"), cheatsheetKeyList(gio.Gettext("Super")), .None)
+        discard model.AddKeys(gio.Gettext("Launch and Find"), gio.Gettext("Show keyboard shortcuts"), cheatsheetKeyList(gio.Gettext("Hold Super")), .None)
+
+        const shortcuts = manager.Shortcuts()
+        var i i32 = 0
+        while i < shortcuts.Len() {
+            const sc = col.At(shortcuts, i)
+            if !(sc.ActionName == "switch_input_method" && !cheatsheetHasInputMethods()) {
+                model.AddDesktop(sc.ActionName, sc.Description, sc.Accelerator)
+            }
+            i = i + 1
+        }
+        model.AddDesktop("switch_windows_next", gio.Gettext("Switch between windows"), "<Alt>Tab")
+        model.AddDesktop("close_window", gio.Gettext("Close the window"), "<Alt>F4")
+        var ws i32 = 1
+        while ws <= 4 {
+            model.AddDesktop("go_to_workspace", gio.StrdupPrintf(gio.Gettext("Go to workspace %d"), [gio.PrintfD(i64.From(ws))]), "<Control><Alt>" + format.I32(ws))
+            ws = ws + 1
+        }
+        const custom = manager.CustomKeybindings()
+        var k i32 = 0
+        while k < custom.Len() {
+            const kb = col.At(custom, k)
+            model.AddDesktop("custom:" + text.Copy(kb.Id), kb.Name, kb.Accelerator)
+            k = k + 1
+        }
+        model.OrderSections()
+        shortcutCheatsheetModelSet(self.Id, $model)
+    }
+
+    fn columnCount(self) i32 {
+        var width = self.Window.GetWidth()
+        if width <= 0 {
+            match sit.DisplayGetDefault() {
+                Some(display): {
+                    var monitors = display.GetMonitors()
+                    match monitors.At(0, fn(m sit.Monitor) sit.Monitor { m }) {
+                        Some(_m): { width = _m.GetGeometry().Width }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        if width <= 0 {
+            width = 1280
+        }
+        var capped = width - 2 * cheatsheetMargin()
+        if capped > cheatsheetCardMaxWidth() {
+            capped = cheatsheetCardMaxWidth()
+        }
+        const usable = capped - 48
+        var cols = usable / (cheatsheetColumnWidth() + 24)
+        if cols < 1 {
+            cols = 1
+        }
+        cols
+    }
+
+    fn rebuild(self) void {
+        var child = self.Content.GetFirstChild()
+        while true {
+            const c = child else { break }
+            const nxt = c.GetNextSibling()
+            self.Content.Remove(c)
+            child = nxt
+        }
+        const st = shortcutCheatsheetStateOf(self.Id) else { return }
+        const sections = shortcutCheatsheetModelFilter(self.Id, self.Search.Entry.GetText())
+        const columns = self.columnCount()
+        self.Card.SetSizeRequest(columns * (cheatsheetColumnWidth() + 24) + 24, -1)
+        var h = self.Window.GetHeight()
+        if h <= 0 {
+            h = 720
+        }
+        var maxH = h - 2 * cheatsheetMargin() - 140
+        if maxH < 200 {
+            maxH = 200
+        }
+        self.Scroller.SetMaxContentHeight(maxH)
+
+        var appSections = col.NewVec<CheatsheetSection>()
+        var desktopSections = col.NewVec<CheatsheetSection>()
+        var i i32 = 0
+        while i < sections.Len() {
+            const sec = col.At(sections, i)
+            if sec.IsApp() {
+                appSections.Push($sec)
+            } else {
+                desktopSections.Push($sec)
+            }
+            i = i + 1
+        }
+        if appSections.Len() > 0 {
+            var heading = gio.Gettext("App")
+            if st.HasAppName {
+                heading = text.Copy(st.AppName)
+            }
+            self.Content.Append(self.buildArea(heading, appSections, columns))
+        }
+        if desktopSections.Len() > 0 {
+            self.Content.Append(self.buildArea(gio.Gettext("Desktop"), desktopSections, columns))
+        }
+        if sections.Len() > 0 {
+            self.Body.SetVisibleChildName("list")
+        } else {
+            self.Body.SetVisibleChildName("empty")
+        }
+        self.updateHint()
+    }
+
+    fn buildArea(self, heading String, sections col.Vec<CheatsheetSection>, columns i32) sit.WidgetRef {
+        const area = sit.NewBox(sit.Orientation.Vertical, 8)
+        const lbl = sit.NewLabel(heading)
+        lbl.AddCssClass("shortcut-cheatsheet-area")
+        lbl.SetHalign(sit.Align.Start)
+        area.Append(lbl)
+
+        const row = sit.NewBox(sit.Orientation.Horizontal, 24)
+        row.SetHomogeneous(true)
+        var cols = col.NewVec<sit.Box>()
+        var weights = col.NewVec<i32>()
+        var c i32 = 0
+        while c < columns {
+            const colBox = sit.NewBox(sit.Orientation.Vertical, 16)
+            colBox.SetSizeRequest(cheatsheetColumnWidth(), -1)
+            row.Append(colBox)
+            cols.Push(colBox)
+            weights.Push(0)
+            c = c + 1
+        }
+
+        var i i32 = 0
+        while i < sections.Len() {
+            var best i32 = 0
+            var idx i32 = 1
+            while idx < columns {
+                if col.IntAt(weights, idx) < col.IntAt(weights, best) {
+                    best = idx
+                }
+                idx = idx + 1
+            }
+            const sec = col.At(sections, i)
+            cols.Visit(best, fn(colBox sit.Box) void capture(self, sec) {
+                colBox.Append(self.buildSection(sec))
+            })
+            weights.Put(best, col.IntAt(weights, best) + sec.entries.Len() + 2)
+            i = i + 1
+        }
+        area.Append(row)
+        area.AsWidget()
+    }
+
+    fn buildSection(self, section CheatsheetSection) sit.WidgetRef {
+        discard self
+        const box = sit.NewBox(sit.Orientation.Vertical, 4)
+        const title = sit.NewLabel(section.title)
+        title.AddCssClass("shortcut-cheatsheet-section")
+        title.SetHalign(sit.Align.Start)
+        box.Append(title)
+
+        var i i32 = 0
+        while i < section.entries.Len() {
+            const e = col.At(section.entries, i)
+            const line = sit.NewBox(sit.Orientation.Horizontal, 8)
+            line.AddCssClass("shortcut-cheatsheet-row")
+            const nameLbl = sit.NewLabel(e.label)
+            nameLbl.SetHalign(sit.Align.Start)
+            nameLbl.SetHexpand(true)
+            nameLbl.SetXalign(0.0)
+            nameLbl.SetWrap(true)
+            nameLbl.SetWrapMode(sit.WrapMode.WordChar)
+            nameLbl.SetMaxWidthChars(20)
+            line.Append(nameLbl)
+
+            const caps = sit.NewBox(sit.Orientation.Horizontal, 3)
+            caps.SetValign(sit.Align.Center)
+            var j i32 = 0
+            while j < e.keys.Len() {
+                const cap = sit.NewLabel(col.TextAt(e.keys, j))
+                cap.AddCssClass("shortcut-cheatsheet-key")
+                caps.Append(cap)
+                j = j + 1
+            }
+            line.Append(caps)
+            box.Append(line)
+            i = i + 1
+        }
+        box.AsWidget()
+    }
+
+    fn updateHint(self) void {
+        const st = shortcutCheatsheetStateOf(self.Id) else { return }
+        if shellStrLen(self.Search.Entry.GetText()) > 0 {
+            if st.Holding {
+                self.Hint.SetText(gio.Gettext("Esc clears the search, release Super to keep the results open"))
+            } else {
+                self.Hint.SetText(gio.Gettext("Esc closes"))
+            }
+            return
+        }
+        if st.Holding {
+            self.Hint.SetText(gio.Gettext("Type to search, release Super to close"))
+        } else {
+            self.Hint.SetText(gio.Gettext("Type to search, Esc closes"))
+        }
+    }
+
+    /// Toggle opens or closes the ShortcutCheatsheet.
+    fn Toggle(self) void {
+        const st = shortcutCheatsheetStateOf(self.Id) else { return }
+        if self.Window.GetVisible() && !st.Closing {
+            self.CloseSheet()
+            return
+        }
+        self.Open()
+    }
+
+    /// Open collects shortcuts and animates the sheet in.
+    fn Open(self) void {
+        shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void {
+            st.Closing = false
+        })
+
+        self.collect()
+        self.Search.Entry.SetText("")
+        self.rebuild()
+        self.Window.Present()
+        discard self.Search.Entry.GrabFocus()
+        self.Stage.SetOpacity(0.0)
+        discard sinty.Tween(sinty.WidgetProperties(self.Stage), "opacity", 1.0, sinty.DurationMs(.Medium), .Enter)
+        discard sinty.Reveal(self.Card, .ScaleFade, 0)
+        const s = self.share()
+        const sShare2 = s.share()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($sShare2) {
+            const cur = shortcutCheatsheetStateOf(sShare2.Id) else { return false }
+            if sShare2.Window.GetVisible() && !cur.Closing {
+                sShare2.rebuild()
+            }
+            false
+        })
+    }
+
+    /// CloseSheet animates the sheet out and hides the layer-shell window.
+    fn CloseSheet(self) void {
+        var wasHolding = false
+        shortcutCheatsheetChange(self.Id, fn(&st ShortcutCheatsheetState) void capture(&wasHolding) {
+            if st.Holding {
+                wasHolding = true
+                st.Holding = false
+            }
+        })
+        if wasHolding {
+            wayland.FinishKeyHold()
+        }
+        const st = shortcutCheatsheetStateOf(self.Id) else { return }
+        if !self.Window.GetVisible() || st.Closing {
+            return
+        }
+        shortcutCheatsheetChange(self.Id, fn(&s ShortcutCheatsheetState) void {
+            s.Closing = true
+        })
+        discard sinty.Tween(sinty.WidgetProperties(self.Stage), "opacity", 0.0, sinty.DurationExitMs(.Medium), .Exit)
+        const anim = sinty.Conceal(self.Card, .ScaleFade, 0)
+        const s = self.share()
+        const sShare1 = s.share()
+        anim.OnDone(fn() void capture($sShare1) {
+            var shouldClose = false
+            shortcutCheatsheetChange(sShare1.Id, fn(&cur ShortcutCheatsheetState) void capture(&shouldClose) {
+                    if !cur.Closing {
+                        return
+                    }
+                    cur.Closing = false
+                    shouldClose = true
+                })
+            if !shouldClose {
+                return
+            }
+            CloseLayerWindow(sShare1.Window)
+        })
+    }
+
+    fn share(self) ShortcutCheatsheet { ShortcutCheatsheet { Window = self.Window Stage = self.Stage Card = self.Card Search = self.Search Content = self.Content Scroller = self.Scroller Empty = self.Empty Body = self.Body Hint = self.Hint Id = self.Id } }
+}

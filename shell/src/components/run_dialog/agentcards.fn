@@ -1,0 +1,266 @@
+package shell
+
+import sit
+import sit.gio as gio
+import keyfile
+import sinty.collections as col
+import std.fs as fs
+import std.path as stdpath
+import texts
+import std.text as text
+import sinty
+
+struct AgentCardSource {
+    App String
+    Intents col.Vec<String>
+    ModulePath String
+    Symbol String
+    Loaded bool
+    Failed bool
+
+    fn Serves(self, intent String) bool {
+        var i i32 = 0
+        while i < self.Intents.Len() {
+            if col.TextAt(self.Intents, i) == intent {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+}
+
+@threadlocal
+var agentCardsInstance Option<AgentCards> = .None
+
+@threadlocal
+var agentCardsSources col.Vec<AgentCardSource> = col.NewVec<AgentCardSource>()
+
+@threadlocal
+var agentCardsScannedUs i64 = 0
+
+/// AgentCardsDefault returns the shared AgentCards registry.
+fn AgentCardsDefault() AgentCards {
+    var found Option<AgentCards> = .None
+    agentCardsInstance.Edit(fn(&v Option<AgentCards>) void capture(&found) {
+        match v {
+            Some(inst): { found = .Some(inst) }
+            None: {}
+        }
+    })
+    const existing = found else {
+        const inst = AgentCards {}
+        agentCardsInstance.Edit(fn(&v Option<AgentCards>) void capture(inst) { v = .Some(inst) })
+        return inst
+    }
+    existing
+}
+
+fn agentCardPathExists(path String) bool {
+    match fs.Exists(path) {
+        Ok(found): found
+        Err(_): false
+    }
+}
+
+fn agentCardDataDirs() col.Vec<String> {
+    var dirs = col.NewVec<String>()
+    dirs.Push(shellPathBuild3(gio.XdgUserDataDir(), "singularity", "cards"))
+    const sysDirs = gio.XdgSystemDataDirs()
+    var i i32 = 0
+    while i < sysDirs.Len() {
+        dirs.Push(shellPathBuild3(col.TextAt(sysDirs, i), "singularity", "cards"))
+        i = i + 1
+    }
+    dirs.Push("/opt/local/share/singularity/cards")
+    dirs
+}
+
+fn agentCardIndex(i i32) usize {
+    match usize.From(i) {
+        Ok(value): value
+        Err(_): 0
+    }
+}
+
+fn AgentCardInvoke(modulePath String, symbol String, intent String, args String, result String) Option<sit.WidgetRef> {
+    discard modulePath
+    discard symbol
+    discard intent
+    discard args
+    discard result
+    .None
+}
+
+fn agentCardModuleDirs() col.Vec<String> {
+    var dirs = col.NewVec<String>()
+    const roots = ["/opt/local", "/usr/local", "/usr"]
+    const libs = ["lib", "lib64", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu"]
+    const kinds = ["cards", "widgets"]
+    var r i32 = 0
+    while r < match i32.From(len(roots)) { Ok(_l): _l Err(_): 0 } {
+        var l i32 = 0
+        while l < match i32.From(len(libs)) { Ok(_l): _l Err(_): 0 } {
+            var k i32 = 0
+            while k < match i32.From(len(kinds)) { Ok(_l): _l Err(_): 0 } {
+                dirs.Push(shellPathBuild2(shellPathBuild3(roots[agentCardIndex(r)], libs[agentCardIndex(l)], "singularity"), kinds[agentCardIndex(k)]))
+                k = k + 1
+            }
+            l = l + 1
+        }
+        r = r + 1
+    }
+    dirs
+}
+
+fn agentCardLocate(manifest String, modPath String) String {
+    if shellStrStartsWith(modPath, "/") {
+        if agentCardPathExists(modPath) {
+            return text.Copy(modPath)
+        }
+        return ""
+    }
+    const here = gio.PathDirname(manifest)
+    const parentWidgets = shellPathBuild2(gio.PathDirname(here), "widgets")
+    const nearDirs = [here, parentWidgets]
+    var i i32 = 0
+    while i < match i32.From(len(nearDirs)) { Ok(_l): _l Err(_): 0 } {
+        const cand = shellPathBuild2(nearDirs[agentCardIndex(i)], modPath)
+        if agentCardPathExists(cand) {
+            return cand
+        }
+        i = i + 1
+    }
+    const modDirs = agentCardModuleDirs()
+    var j i32 = 0
+    while j < modDirs.Len() {
+        const cand = shellPathBuild2(col.TextAt(modDirs, j), modPath)
+        if agentCardPathExists(cand) {
+            return cand
+        }
+        j = j + 1
+    }
+    ""
+}
+
+/// AgentCards loads .card manifests and frames rich app-provided response cards.
+struct AgentCards {
+    fn rescan(self) void {
+        discard self
+        const now = gio.GetMonotonicTime()
+        const shouldScan = agentCardsScannedUs.Edit(fn(&v i64) bool capture(now) {
+            if v != 0 && now - v < 10000000 {
+                return false
+            }
+            v = now
+            true
+        })
+        if !shouldScan {
+            return
+        }
+        var seen = col.NewMap<bool>()
+        var fresh = col.NewVec<AgentCardSource>()
+        const dirs = agentCardDataDirs()
+        var i i32 = 0
+        while i < dirs.Len() {
+            const dir = col.TextAt(dirs, i)
+            const entries = shellDirList(dir)
+            var j i32 = 0
+            while j < entries.Len() {
+                const name = col.TextAt(entries, j)
+                if shellStrEndsWith(name, ".card") && !seen.Has(name) {
+                    seen.Set(name, true)
+                    const path = shellPathBuild2(dir, name)
+                    const rawKf = shellFileGetContents(path)
+                    match keyfile.Parse(rawKf, keyfile.NoFlags()) {
+                        Ok(kf): {
+                            const modRaw = match kf.String("Card", "Module") { Ok(_v): _v Err(_): "" }
+                            const modPath = agentCardLocate(path, modRaw)
+                            if shellStrLen(modPath) > 0 {
+                                const intents = match kf.StringList("Card", "Intents") { Ok(_l): _l Err(_): texts.NewList() }
+                                var intentVec = col.NewVec<String>()
+                                var ii = 0
+                                while ii < intents.Len() {
+                                    intentVec.Push(text.Copy(intents.At(ii)))
+                                    ii += 1
+                                }
+                                fresh.Push(AgentCardSource {
+                                    App = match kf.String("Card", "App") { Ok(_v): _v Err(_): "" }
+                                    Intents = intentVec
+                                    ModulePath = modPath
+                                    Symbol = match kf.String("Card", "Symbol") { Ok(_v): _v Err(_): "" }
+                                    Loaded = false
+                                    Failed = false
+                                })
+                            }
+                        }
+                        Err(e): { discard e }
+                    }
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        agentCardsSources.Edit(fn(&sources col.Vec<AgentCardSource>) void capture(&fresh) {
+            sources = replace fresh with col.NewVec<AgentCardSource>()
+        })
+    }
+
+    /// Build instantiates a framed card widget for the given app/intent/result if available.
+    fn Build(self, app String, intent String, args String, result String) Option<sit.WidgetRef> {
+        self.rescan()
+        var modPath = ""
+        var symbol = ""
+        agentCardsSources.Edit(fn(&sources col.Vec<AgentCardSource>) void capture(app, intent, &modPath, &symbol) {
+            var i i32 = 0
+            while i < sources.Len() {
+                sources.Visit(i, fn(s AgentCardSource) void capture(app, intent, &modPath, &symbol) {
+                        if text.Equal(modPath, "") && text.Equal(s.App, app) && s.Serves(intent) && !s.Failed {
+                            modPath = text.Copy(s.ModulePath)
+                            symbol = text.Copy(s.Symbol)
+                        }
+                    })
+                i = i + 1
+            }
+        })
+        if text.Equal(modPath, "") {
+            return .None
+        }
+        const body = AgentCardInvoke(modPath, symbol, intent, args, result) else {
+            return .None
+        }
+        .Some(self.frame(app, body))
+    }
+
+    fn frame(self, app String, body sit.WidgetRef) sit.WidgetRef {
+        discard self
+        const card = sit.NewBox(sit.Orientation.Vertical, 8)
+        card.AddCssClass("agent-card")
+        const head = sit.NewBox(sit.Orientation.Horizontal, 8)
+        const info = gio.NewDesktopAppInfo(gio.StrdupPrintf("%s.desktop", [gio.PrintfS(app)]))
+        const icon = sit.NewImage()
+        var displayName = text.Copy(app)
+        match info {
+            Some(dai): {
+                displayName = dai.GetDisplayName()
+                match dai.GetIcon() {
+                    Some(ic): icon.SetFromGicon($ic)
+                    None: icon.SetFromIconName("application-x-executable")
+                }
+            }
+            None: icon.SetFromIconName("application-x-executable")
+        }
+        icon.SetPixelSize(24)
+        head.Append(icon)
+
+        const nameLbl = sit.NewLabel(displayName)
+        nameLbl.AddCssClass("heading")
+        nameLbl.SetXalign(0.0)
+        nameLbl.SetHexpand(true)
+        nameLbl.SetEllipsize(sit.EllipsizeMode.End)
+        head.Append(nameLbl)
+        card.Append(head)
+        card.Append(body)
+        card.AsWidget()
+    }
+}

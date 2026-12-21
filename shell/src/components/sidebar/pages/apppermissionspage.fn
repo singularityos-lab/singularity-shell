@@ -1,0 +1,457 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import texts
+import std.text
+import std.format as format
+
+struct AppPermissions {
+    Sandboxed Option<sinty.SandboxApp>
+    Backend String
+    AppIds col.Vec<String>
+}
+
+/// AppPermissions.resolve.
+fn AppPermissionsResolve(info gio.AppInfo, $done fn(AppPermissions) void) void {
+    const desktopId = match info.GetId() {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+    const sandboxed = sinty.SandboxAppForDesktop(desktopId)
+    var backend = ""
+    var ids = col.NewVec<String>()
+    var sandboxedOut Option<sinty.SandboxApp> = .None
+    match sandboxed {
+        Some(found): {
+            backend = text.Copy(found.BackendLabel())
+            if found.PortalId != "" { ids.Push(text.Copy(found.PortalId)) }
+            var hasId = false
+            var i = 0
+            while i < ids.Len() { if col.TextAt(ids, i) == found.Id { hasId = true } i += 1 }
+            if !hasId { ids.Push(text.Copy(found.Id)) }
+            sandboxedOut = .Some(found.Clone())
+        }
+        None: {}
+    }
+    var bare = desktopId
+    if text.EndsWith(bare, ".desktop") {
+        const limit = text.ByteLen(bare) - 8
+        const cut = text.Slice(bare, 0, limit)
+        match cut {
+            Ok(value): { bare = value }
+            Err(_): {}
+        }
+    }
+    if bare != "" {
+        var present = false
+        var i = 0
+        while i < ids.Len() { if col.TextAt(ids, i) == bare { present = true } i += 1 }
+        if !present { ids.Push(text.Copy(bare)) }
+    }
+    done(AppPermissions { Sandboxed = sandboxedOut Backend = backend AppIds = ids })
+}
+
+fn appPermissionsGroupTitle(group String) String {
+    if group == "files" { return gio.Gettext("Files") }
+    if group == "network" { return gio.Gettext("Network") }
+    if group == "devices" { return gio.Gettext("Devices") }
+    if group == "sockets" { return gio.Gettext("Sockets") }
+    if group == "features" { return gio.Gettext("Features") }
+    if group == "session_bus" { return gio.Gettext("Session Bus") }
+    if group == "system_bus" { return gio.Gettext("System Bus") }
+    if group == "environment" { return gio.Gettext("Environment") }
+    text.Copy(group)
+}
+
+fn appPermissionsFileLabel(permission sinty.SandboxPermission) String {
+    if permission.Label != "" { return text.Copy(permission.Label) }
+    text.Copy(permission.Key)
+}
+
+/// AppPermissions.summary.
+fn AppPermissionsSummary(permissions col.Vec<sinty.SandboxPermission>, group String) String {
+    var on = 0
+    var total = 0
+    var names = col.NewVec<String>()
+    permissions.Each(fn(index i32, permission sinty.SandboxPermission) void capture(group, &on, &total, &names) {
+        discard index
+        if !text.Equal(permission.Group, group) { return }
+        total += 1
+        if !permission.Enabled { return }
+        on += 1
+        if names.Len() < 2 {
+            if text.Equal(permission.Group, "files") && !permission.Revocable {
+                names.Push(appPermissionsFileLabel(permission))
+            } else {
+                names.Push(text.Copy(permission.Label))
+            }
+        }
+    })
+    if group == "environment" {
+        const count64 = match u64.From(total) {
+            Ok(n): n
+            Err(_): 0
+        }
+        return gio.StrdupPrintf(gio.Ngettext("%d variable", "%d variables", count64), [gio.PrintfD(i64.From(total))])
+    }
+    if on == 0 { return gio.Gettext("Nothing allowed") }
+    if group == "files" || group == "session_bus" || group == "system_bus" {
+        var joined = ""
+        var i = 0
+        while i < names.Len() {
+            if i > 0 { joined += ", " }
+            joined = joined + col.TextAt(names, i)
+            i += 1
+        }
+        if on > names.Len() {
+            const extra = on - names.Len()
+            const extra64 = match u64.From(extra) {
+                Ok(n): n
+                Err(_): 0
+            }
+            return gio.StrdupPrintf(gio.Ngettext("%s and %d more", "%s and %d more", extra64), [gio.PrintfS(joined), gio.PrintfD(i64.From(extra))])
+        }
+        return joined
+    }
+    const total64 = match u64.From(total) {
+        Ok(n): n
+        Err(_): 0
+    }
+    return gio.StrdupPrintf(gio.Ngettext("%d of %d allowed", "%d of %d allowed", total64), [gio.PrintfD(i64.From(on)), gio.PrintfD(i64.From(total))])
+}
+
+@threadlocal
+var appSandboxOverviewPages col.Map<AppSandboxOverviewPageState> = col.NewMap<AppSandboxOverviewPageState>()
+@threadlocal
+var appSandboxPages col.Map<AppSandboxPageState> = col.NewMap<AppSandboxPageState>()
+@threadlocal
+var appSandboxSeq u64 = 0
+
+struct AppSandboxOverviewPageState {
+    Page SettingsPage
+    View SettingsView
+    App sinty.SandboxApp
+    Groups sinty.PreferencesGroup
+    Handlers col.Vec<fn() void>
+}
+
+/// SidebarPages.AppSandboxOverviewPage.
+struct AppSandboxOverviewPage {
+    Id u64
+    fn Page(self) SettingsPage { appSandboxOverviewGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { appSandboxOverviewGet(self.Id).Page.AsWidget() }
+    fn OnPermissionsChanged(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        appSandboxOverviewPages.Edit(fn(&t col.Map<AppSandboxOverviewPageState>) void capture(id, &pending) {
+            discard t.Edit(format.U64(id), fn(&s AppSandboxOverviewPageState) void capture(&pending) {
+                    const moved = replace pending with .None else { return }
+                    s.Handlers.Push($moved)
+                })
+        })
+    }
+    fn emitPermissionsChanged(self) void {
+        var handlers = col.NewVec<fn() void>()
+        const id = self.Id
+        appSandboxOverviewPages.Edit(fn(&t col.Map<AppSandboxOverviewPageState>) void capture(id, &handlers) {
+            discard t.Edit(format.U64(id), fn(&s AppSandboxOverviewPageState) void capture(&handlers) {
+                    while s.Handlers.Len() > 0 { handlers.Push(s.Handlers.Take(0)) }
+                })
+        })
+        handlers.Each(fn(i i32, h fn() void) void { discard i h() })
+    }
+}
+
+fn appSandboxOverviewGet(id u64) AppSandboxOverviewPageState {
+    var found Option<AppSandboxOverviewPageState> = .None
+    appSandboxOverviewPages.Edit(fn(&t col.Map<AppSandboxOverviewPageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s AppSandboxOverviewPageState) void capture(&found) {
+                found = .Some(AppSandboxOverviewPageState { Page = s.Page View = s.View App = s.App.Clone() Groups = s.Groups Handlers = col.NewVec<fn() void>() })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing app sandbox overview")
+    }
+}
+
+fn appSandboxOverviewReload(id u64) void {
+    const state = appSandboxOverviewGet(id)
+    state.Groups.Clear()
+    const permissions = sinty.SandboxPermissions(state.App)
+    var groupsList = texts.NewList()
+    groupsList.Append("files")
+    groupsList.Append("network")
+    groupsList.Append("devices")
+    groupsList.Append("sockets")
+    groupsList.Append("features")
+    groupsList.Append("session_bus")
+    groupsList.Append("system_bus")
+    groupsList.Append("environment")
+    var gi = 0
+    while gi < groupsList.Len() {
+        const group = text.Copy(groupsList.At(gi))
+        gi += 1
+        if text.Equal(group, "files") || text.Equal(group, "network") { continue }
+        var present = false
+        permissions.Each(fn(index i32, p sinty.SandboxPermission) void capture(group, &present) {
+            discard index
+            if text.Equal(p.Group, group) { present = true }
+        })
+        if !present { continue }
+        const groupCopy = text.Copy(group)
+        const row = appSandboxGroupRow(permissions, group, fn() void capture(id, $groupCopy) {
+            const cur = appSandboxOverviewGet(id)
+            const page = NewAppSandboxPage(cur.App.Clone(), groupCopy)
+            page.OnPermissionsChanged(fn() void capture(id, page) {
+                    const ov = AppSandboxOverviewPage { Id = id }
+                    ov.emitPermissionsChanged()
+                    const settingsView = appSandboxOverviewGet(id).View
+                    const pg = page.Page()
+                    pg.OnBackClicked(fn() void capture(settingsView) { settingsView.ShowPageName("app-details-sandbox-all") })
+                    appSandboxOverviewReload(id)
+                })
+            const settingsView = appSandboxOverviewGet(id).View
+            const pg = page.Page()
+            pg.OnBackClicked(fn() void capture(settingsView) { settingsView.ShowPageName("app-details-sandbox-all") })
+            settingsView.OpenSubpage(page.Widget(), "app-details-sandbox")
+        })
+        state.Groups.AddRow(row.Row)
+    }
+}
+
+struct AppSandboxPageState {
+    Page SettingsPage
+    App sinty.SandboxApp
+    Group String
+    RowsGroup sinty.PreferencesGroup
+    DomainsGroup Option<sinty.PreferencesGroup>
+    Loading bool
+    Handlers col.Vec<fn() void>
+}
+
+/// SidebarPages.AppSandboxPage.
+struct AppSandboxPage {
+    Id u64
+    fn Page(self) SettingsPage { appSandboxPageGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { appSandboxPageGet(self.Id).Page.AsWidget() }
+    fn OnPermissionsChanged(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        appSandboxPages.Edit(fn(&t col.Map<AppSandboxPageState>) void capture(id, &pending) {
+            discard t.Edit(format.U64(id), fn(&s AppSandboxPageState) void capture(&pending) {
+                    const moved = replace pending with .None else { return }
+                    s.Handlers.Push($moved)
+                })
+        })
+    }
+    fn emitPermissionsChanged(self) void {
+        var handlers = col.NewVec<fn() void>()
+        const id = self.Id
+        appSandboxPages.Edit(fn(&t col.Map<AppSandboxPageState>) void capture(id, &handlers) {
+            discard t.Edit(format.U64(id), fn(&s AppSandboxPageState) void capture(&handlers) {
+                    while s.Handlers.Len() > 0 { handlers.Push(s.Handlers.Take(0)) }
+                })
+        })
+        handlers.Each(fn(i i32, h fn() void) void { discard i h() })
+    }
+}
+
+fn appSandboxPageGet(id u64) AppSandboxPageState {
+    var found Option<AppSandboxPageState> = .None
+    appSandboxPages.Edit(fn(&t col.Map<AppSandboxPageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s AppSandboxPageState) void capture(&found) {
+                found = .Some(AppSandboxPageState { Page = s.Page App = s.App.Clone() Group = text.Copy(s.Group) RowsGroup = s.RowsGroup DomainsGroup = s.DomainsGroup Loading = s.Loading Handlers = col.NewVec<fn() void>() })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing app sandbox page")
+    }
+}
+
+fn appSandboxPageStateEdit(id u64, apply fn(&AppSandboxPageState) void) void {
+    appSandboxPages.Edit(fn(&t col.Map<AppSandboxPageState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s AppSandboxPageState) void capture(apply) { apply(&s) })
+    })
+}
+
+/// AppSandboxPage.group_icon.
+fn AppSandboxGroupIcon(group String) String {
+    if group == "files" { return "folder-symbolic" }
+    if group == "network" { return "network-wired-symbolic" }
+    if group == "devices" { return "drive-harddisk-usb-symbolic" }
+    if group == "sockets" { return "video-display-symbolic" }
+    if group == "features" { return "applications-engineering-symbolic" }
+    if group == "session_bus" { return "system-run-symbolic" }
+    if group == "system_bus" { return "computer-symbolic" }
+    "utilities-terminal-symbolic"
+}
+
+fn appSandboxGroupRow(permissions col.Vec<sinty.SandboxPermission>, group String, $activated fn() void) sinty.ActionRow {
+    const row = shellActionRow(appPermissionsGroupTitle(group), AppPermissionsSummary(permissions, group), AppSandboxGroupIcon(group))
+    row.Row.SetActivatable(true)
+    row.AddSuffix(PermissionRowsChevron())
+    discard row.OnActivated(fn() void capture($activated) { activated() })
+    row
+}
+
+fn appSandboxDescription(group String) String {
+    if group == "files" { return gio.Gettext("Folders the app can open without asking. Files you pick in the file chooser are always allowed.") }
+    if group == "session_bus" || group == "system_bus" { return gio.Gettext("Services the app can reach directly. Turning one off can break features that use it.") }
+    if group == "environment" { return "" }
+    gio.Gettext("Turn off what the app should not reach. A reset returns to what the app asked for.")
+}
+
+fn appSandboxDomainsReload(id u64) void {
+    const state = appSandboxPageGet(id)
+    const domainsGroup = state.DomainsGroup else { return }
+    domainsGroup.Clear()
+    const domains = sinty.SandboxNetworkDomains(state.App)
+    var di i32 = 0
+    while di < domains.Len() {
+        const domain = text.Copy(domains.At(di))
+        di = di + 1
+        const row = shellActionRow(domain, "", "network-server-symbolic")
+        const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+        remove.SetHasFrame(false)
+        remove.SetValign(.Center)
+        remove.SetTooltipText(gio.Gettext("Remove"))
+        const domainCopy = text.Copy(domain)
+        discard remove.OnClicked(fn() void capture(id, $domainCopy) {
+                const curDomains = sinty.SandboxNetworkDomains(appSandboxPageGet(id).App)
+                var next = texts.NewList()
+                var i i32 = 0
+                while i < curDomains.Len() {
+                    const d = curDomains.At(i)
+                    if !text.Equal(d, domainCopy) { next.Append(text.Copy(d)) }
+                    i = i + 1
+                }
+                appSandboxSaveDomains(id, next)
+            })
+        row.AddSuffix(remove)
+        domainsGroup.AddRow(row.Row)
+    }
+    const entry = sinty.NewEntryRow(gio.Gettext("Add a Server"), "")
+    entry.Entry.SetPlaceholderText(gio.Gettext("example.com"))
+    discard entry.OnEntryActivated(fn() void capture(id, entry) {
+        const clean = gio.Utf8Strdown(gio.StrStrip(entry.Text()))
+        if !AppSandboxValidDomain(clean) { return }
+        const curDomains = sinty.SandboxNetworkDomains(appSandboxPageGet(id).App)
+        var duplicate = false
+        var i i32 = 0
+        while i < curDomains.Len() {
+            if text.Equal(curDomains.At(i), clean) { duplicate = true }
+            i = i + 1
+        }
+        if duplicate { return }
+        var next = texts.NewList()
+        var j i32 = 0
+        while j < curDomains.Len() {
+            next.Append(text.Copy(curDomains.At(j)))
+            j = j + 1
+        }
+        next.Append(text.Copy(clean))
+        appSandboxSaveDomains(id, next)
+    })
+    domainsGroup.AddRow(entry.Row)
+}
+
+fn appSandboxSaveDomains(id u64, domains texts.List) void {
+    const state = appSandboxPageGet(id)
+    sinty.SandboxSetNetworkDomains(state.App, domains)
+}
+
+/// AppSandboxPage.valid_domain.
+fn AppSandboxValidDomain(value String) bool {
+    if value == "" || text.ByteLen(value) > 253 || !text.Contains(value, ".") { return false }
+    const parts = gio.StrSplit(value, ".")
+    var i = 0
+    while i < parts.Len() {
+        const label = col.TextAt(parts, i)
+        i += 1
+        if label == "" || text.ByteLen(label) > 63 || text.StartsWith(label, "-") || text.EndsWith(label, "-") { return false }
+        var j u64 = 0
+        while j < text.ByteLen(label) {
+            const ch = text.ByteAt(label, j) else { return false }
+            const alpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+            const digit = ch >= 48 && ch <= 57
+            if !(alpha || digit || ch == 45) { return false }
+            j += 1
+        }
+    }
+    true
+}
+
+/// AppSandboxPage.reload.
+fn appSandboxPageReload(id u64) void {
+    const snapshot = appSandboxPageGet(id)
+    if snapshot.Loading { return }
+    appSandboxPageStateEdit(id, fn(&s AppSandboxPageState) void { s.Loading = true })
+    snapshot.RowsGroup.Clear()
+    var count = 0
+    const permissions = sinty.SandboxPermissions(snapshot.App)
+    const groupName = text.Copy(snapshot.Group)
+    permissions.Each(fn(index i32, permission sinty.SandboxPermission) void capture(id, snapshot, groupName, &count) {
+        discard index
+        if !text.Equal(permission.Group, groupName) { return }
+        const row = NewSandboxRow(snapshot.App, permission, false)
+        row.OnUpdated(fn() void capture(id) {
+                const p = AppSandboxPage { Id = id }
+                p.emitPermissionsChanged()
+                appSandboxPageReload(id)
+            })
+        snapshot.RowsGroup.AddRow(row.Widget())
+        count += 1
+    })
+    if count == 0 {
+        snapshot.RowsGroup.AddRow(PermissionRowsEmptyRow("dialog-information", gio.Gettext("Nothing Here"), gio.Gettext("The sandbox does not use this kind of permission.")))
+    }
+    appSandboxPageStateEdit(id, fn(&s AppSandboxPageState) void { s.Loading = false })
+}
+
+/// new SidebarPages.AppSandboxOverviewPage(view, backend, app).
+fn NewAppSandboxOverviewPage(settingsView SettingsView, app sinty.SandboxApp) AppSandboxOverviewPage {
+    const id = appSandboxSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(gio.Gettext("Other Permissions"))
+    page.BackBtn.SetVisible(true)
+    const groups = sinty.NewDescribedPreferencesGroup(app.Name,
+        gio.StrdupPrintf(gio.Gettext("The app runs in a %s sandbox. These are the rest of its limits."), [gio.PrintfS(app.BackendLabel())]))
+    page.AddGroup(groups.Root)
+    appSandboxOverviewPages.Edit(fn(&t col.Map<AppSandboxOverviewPageState>) void capture(id, page, settingsView, app, groups) {
+        t.Set(format.U64(id), AppSandboxOverviewPageState { Page = page View = settingsView App = app.Clone() Groups = groups Handlers = col.NewVec<fn() void>() })
+    })
+    appSandboxOverviewReload(id)
+    AppSandboxOverviewPage { Id = id }
+}
+
+/// new SidebarPages.AppSandboxPage(backend, app, group).
+fn NewAppSandboxPage(app sinty.SandboxApp, group String) AppSandboxPage {
+    const id = appSandboxSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(appPermissionsGroupTitle(group))
+    page.BackBtn.SetVisible(true)
+    const rowsGroup = sinty.NewDescribedPreferencesGroup(app.Name, appSandboxDescription(group))
+    page.AddGroup(rowsGroup.Root)
+    var domainsGroup Option<sinty.PreferencesGroup> = .None
+    if group == "network" {
+        const made = sinty.NewDescribedPreferencesGroup(gio.Gettext("Allowed Servers"),
+            gio.Gettext("Limit the app to these servers and their subdomains. With none listed, the app can reach any server. The change applies the next time the app starts."))
+        domainsGroup = .Some(made)
+        page.AddGroup(made.Root)
+    }
+    appSandboxPages.Edit(fn(&t col.Map<AppSandboxPageState>) void capture(id, page, app, group, rowsGroup, domainsGroup) {
+        t.Set(format.U64(id), AppSandboxPageState { Page = page App = app.Clone() Group = text.Copy(group) RowsGroup = rowsGroup DomainsGroup = domainsGroup Loading = false Handlers = col.NewVec<fn() void>() })
+    })
+    if domainsGroup.IsSome() { appSandboxDomainsReload(id) }
+    appSandboxPageReload(id)
+    AppSandboxPage { Id = id }
+}

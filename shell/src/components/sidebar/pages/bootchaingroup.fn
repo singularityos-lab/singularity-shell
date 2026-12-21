@@ -1,0 +1,346 @@
+package shell
+
+import sit
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import std.format
+import std.text
+
+fn BootChainSocket() String { "/run/updated.sock" }
+
+fn BootChainGroupAvailable() bool {
+    return shellFileTest(BootChainSocket(), 0)
+}
+
+@threadlocal
+var bootChainSeq u64 = 0
+
+@threadlocal
+var bootChainStates col.Map<BootChainState> = col.NewMap<BootChainState>()
+
+struct BootChainState {
+    Group sinty.PreferencesGroup
+    LoaderRow sinty.ActionRow
+    LoaderLabel sit.Label
+    UpdateBtn sit.Button
+    AutoRow sinty.SwitchRow
+    RunningRow sinty.ActionRow
+    RunningLabel sit.Label
+    PendingRow sinty.ActionRow
+    PendingLabel sit.Label
+    PreviousRow sinty.ActionRow
+    PreviousLabel sit.Label
+    RecoveryRow sinty.ActionRow
+    RecoveryLabel sit.Label
+    Syncing bool
+}
+
+fn nextBootChainId() u64 {
+    bootChainSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn bootChainStateOf(id u64) Option<BootChainState> {
+    var out Option<BootChainState> = .None
+    bootChainStates.Edit(fn(&table col.Map<BootChainState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st BootChainState) void capture(&out) {
+                out = .Some(st)
+            })
+    })
+    out
+}
+
+fn bootChainChange(id u64, apply fn(&BootChainState) void) void {
+    bootChainStates.Edit(fn(&table col.Map<BootChainState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), fn(&st BootChainState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+struct BootChainGroup {
+    id u64
+
+    fn Widget(self) sit.WidgetRef {
+        const st = bootChainStateOf(self.id) else { return sit.NewBox(.Vertical, 0).AsWidget() }
+        return st.Group.AsWidget()
+    }
+
+    fn showValue(self, row sinty.ActionRow, label sit.Label, value String) void {
+        row.AsWidget().SetVisible(value != "")
+        var textValue = text.Copy(value)
+        if value == "present" {
+            textValue = gio.Gettext("Installed")
+        }
+        label.SetLabel(textValue)
+    }
+
+    fn apply(self, status ShellJsonObject) void {
+        const st = bootChainStateOf(self.id) else { return }
+        const installed = status.GetIntMemberWithDefault("installed", 0)
+        const candidate = status.GetIntMemberWithDefault("candidate", 0)
+        const failed = status.GetIntMemberWithDefault("failed", 0)
+        const latest = status.GetIntMemberWithDefault("available", 0)
+        if installed > 0 {
+            st.LoaderLabel.SetLabel(shellFormatI64(gio.Gettext("Version %d"), installed))
+        } else {
+            st.LoaderLabel.SetLabel(gio.Gettext("Unknown"))
+        }
+        if candidate > 0 {
+            st.LoaderRow.SetSubtitle(shellFormatI64(gio.Gettext("Version %d is tried on the next restart."), candidate))
+        } else {
+            if failed > 0 && failed >= latest {
+                st.LoaderRow.SetSubtitle(shellFormatI64_2(gio.Gettext("Version %d did not start on this computer, version %d stays."), failed, installed))
+            } else {
+                if latest > installed {
+                    st.LoaderRow.SetSubtitle(shellFormatI64(gio.Gettext("Version %d is available."), latest))
+                } else {
+                    st.LoaderRow.SetSubtitle(gio.Gettext("Up to date."))
+                }
+            }
+        }
+        st.UpdateBtn.SetVisible(candidate == 0 && latest > installed)
+        if failed == latest {
+            st.UpdateBtn.SetLabel(gio.Gettext("Try Again"))
+        } else {
+            st.UpdateBtn.SetLabel(gio.Gettext("Update"))
+        }
+        bootChainChange(self.id, fn(&s BootChainState) void {
+            s.Syncing = true
+        })
+        st.AutoRow.SetActive(status.GetBooleanMemberWithDefault("auto", false))
+        bootChainChange(self.id, fn(&s BootChainState) void {
+            s.Syncing = false
+        })
+
+        const boot = bootChainJsonMember(status, "boot")
+        var trial = false
+        if boot.IsSome() {
+            trial = boot.GetBooleanMemberWithDefault("trial", false)
+        }
+        var running = bootChainRunningVersion()
+        if running == "" {
+            running = bootChainSlot(status, "active")
+        }
+        self.showValue(st.RunningRow, st.RunningLabel, running)
+        if trial && candidate == 0 {
+            st.RunningRow.SetSubtitle(gio.Gettext("On trial: kept after it starts correctly."))
+        } else {
+            st.RunningRow.SetSubtitle("")
+        }
+        const next = bootChainSlot(status, "next")
+        var pendingVal = text.Copy(next)
+        if shellStrStartsWith(next, "loader ") || next == running {
+            pendingVal = ""
+        }
+        self.showValue(st.PendingRow, st.PendingLabel, pendingVal)
+        self.showValue(st.PreviousRow, st.PreviousLabel, bootChainSlot(status, "prev"))
+        self.showValue(st.RecoveryRow, st.RecoveryLabel, bootChainSlot(status, "recovery"))
+        const errMsg = status.GetStringMemberWithDefault("error", "")
+        if errMsg != "" {
+            st.LoaderRow.SetSubtitle(errMsg)
+        }
+        st.Group.AsWidget().SetVisible(true)
+    }
+
+    fn refresh(self) void {
+        const me = self.id
+        BootChainRequest("GET", "/loader", 5, fn(status ShellJsonObject, errMsg String) void capture(me) {
+            if errMsg != "" {
+                sit.Debug("", "Startup versions: " + errMsg)
+                return
+            }
+            const g = BootChainGroup { id = me }
+            g.apply(status)
+        })
+    }
+
+    fn updateLoader(self) void {
+        const me = self.id
+        const st = bootChainStateOf(me) else { return }
+        st.UpdateBtn.SetSensitive(false)
+        st.LoaderRow.SetSubtitle(gio.Gettext("Downloading the boot loader"))
+        var retry = ""
+        if st.UpdateBtn.GetLabel() == gio.Gettext("Try Again") {
+            retry = "?retry=1"
+        }
+        BootChainRequest("POST", "/loader/update" + retry, 600, fn(status ShellJsonObject, errMsg String) void capture(me) {
+            const cur = bootChainStateOf(me) else { return }
+            if errMsg != "" {
+                cur.LoaderRow.SetSubtitle(errMsg)
+            } else {
+                const g = BootChainGroup { id = me }
+                g.apply(status)
+            }
+            cur.UpdateBtn.SetSensitive(true)
+        })
+    }
+
+    fn setAuto(self, enable bool) void {
+        const me = self.id
+        var flag = "0"
+        if enable {
+            flag = "1"
+        }
+        BootChainRequest("POST", "/loader/auto?enable=" + flag, 5, fn(status ShellJsonObject, errMsg String) void capture(me) {
+            const g = BootChainGroup { id = me }
+            if errMsg != "" {
+                const cur = bootChainStateOf(me) else { return }
+                cur.LoaderRow.SetSubtitle(errMsg)
+                g.refresh()
+                return
+            }
+            g.apply(status)
+        })
+    }
+}
+
+fn bootChainValueLabel(row sinty.ActionRow) sit.Label {
+    const label = sit.NewLabel("")
+    label.AddCssClass("dim-label")
+    label.SetSelectable(true)
+    row.AddSuffix(label.AsWidget())
+    return label
+}
+
+fn bootChainRunningVersion() String {
+    const cmdline = shellFileGetContents("/proc/cmdline")
+    if cmdline == "" {
+        return ""
+    }
+    const parts = gio.StrSplit(shellStrTrim(cmdline), " ")
+    var argIdx i32 = 0
+    while argIdx < parts.Len() {
+        const arg = col.TextAt(parts, argIdx)
+        argIdx = argIdx + 1
+        if shellStrStartsWith(arg, "atom.version=") {
+            match text.Slice(arg, 13, text.ByteLen(arg)) {
+                Ok(version): { return version }
+                Err(err): {
+                    discard err
+                    return ""
+                }
+            }
+        }
+    }
+    return ""
+}
+
+fn bootChainJsonMember(parent ShellJsonObject, name String) ShellJsonObject {
+    if parent.IsNone() || !parent.HasMember(name) {
+        return ShellJsonObject { Raw = "" Valid = false }
+    }
+    const node = parent.GetMember(name)
+    if node.IsNone() || !node.IsObject() {
+        return ShellJsonObject { Raw = "" Valid = false }
+    }
+    return node.GetObject()
+}
+
+fn bootChainSlot(status ShellJsonObject, name String) String {
+    const slots = bootChainJsonMember(bootChainJsonMember(status, "boot"), "slots")
+    if slots.IsNone() {
+        return ""
+    }
+    return slots.GetStringMemberWithDefault(name, "")
+}
+
+fn BootChainRequest(method String, path String, waitSec i32, done fn(ShellJsonObject, String) void) void {
+    var cancellable = NewShellCancellable()
+    const timeoutId = sit.AddTimeoutSeconds(sit.PriorityDefault(), match u32.From(waitSec) { Ok(_u): _u Err(_): 0 }, fn() bool capture(var $cancellable) {
+        cancellable.Cancel()
+        return false
+    })
+    sit.RemoveSource(timeoutId)
+    const res = devUnixSocketHttpRequest(BootChainSocket(), 8, method, path, "")
+    if !res.Ok {
+        done(NewShellJsonObject(), res.Error)
+        return
+    }
+    var parser = NewShellJsonParser()
+    if !parser.LoadFromData(res.Body) {
+        done(NewShellJsonObject(), gio.Gettext("The update service sent an invalid answer"))
+        return
+    }
+    const root = parser.GetRoot()
+    if !root.IsObject() {
+        done(NewShellJsonObject(), gio.Gettext("The update service sent an invalid answer"))
+        return
+    }
+    done(root.GetObject(), "")
+}
+
+fn NewBootChainGroup() BootChainGroup {
+    const group = shellPreferencesGroup(gio.Gettext("Startup"), gio.Gettext("The pieces that start this computer, and the version of each one."))
+    group.AsWidget().SetVisible(false)
+
+    const loaderRow = shellActionRow(gio.Gettext("Boot Loader"), "", "")
+    const updateBtn = sit.NewButtonWithLabel(gio.Gettext("Update"))
+    updateBtn.SetValign(sit.Align.Center)
+    updateBtn.AddCssClass("suggested-action")
+    updateBtn.SetVisible(false)
+    loaderRow.AddSuffix(updateBtn.AsWidget())
+    const loaderLabel = bootChainValueLabel(loaderRow)
+    group.AddRow(loaderRow.AsWidget())
+
+    const autoRow = sinty.NewSwitchRow(
+        gio.Gettext("Update Boot Loader Automatically"),
+        gio.Gettext("A new boot loader is tried once on the next restart and kept only if the computer starts with it."),
+        false
+    )
+    group.AddRow(autoRow.AsWidget())
+
+    const runningRow = shellActionRow(gio.Gettext("Running System"), "", "")
+    const runningLabel = bootChainValueLabel(runningRow)
+    group.AddRow(runningRow.AsWidget())
+
+    const pendingRow = shellActionRow(gio.Gettext("Update Waiting for Restart"), "", "")
+    const pendingLabel = bootChainValueLabel(pendingRow)
+    group.AddRow(pendingRow.AsWidget())
+
+    const previousRow = shellActionRow(gio.Gettext("Previous System"), gio.Gettext("Started automatically if the running system fails."), "")
+    const previousLabel = bootChainValueLabel(previousRow)
+    group.AddRow(previousRow.AsWidget())
+
+    const recoveryRow = shellActionRow(gio.Gettext("Recovery"), "", "")
+    const recoveryLabel = bootChainValueLabel(recoveryRow)
+    group.AddRow(recoveryRow.AsWidget())
+
+    const id = nextBootChainId()
+    bootChainStates.Edit(fn(&table col.Map<BootChainState>) void capture(id, group, loaderRow, loaderLabel, updateBtn, autoRow, runningRow, runningLabel, pendingRow, pendingLabel, previousRow, previousLabel, recoveryRow, recoveryLabel) {
+        table.Set(format.U64(id), BootChainState {
+            Group = group
+            LoaderRow = loaderRow
+            LoaderLabel = loaderLabel
+            UpdateBtn = updateBtn
+            AutoRow = autoRow
+            RunningRow = runningRow
+            RunningLabel = runningLabel
+            PendingRow = pendingRow
+            PendingLabel = pendingLabel
+            PreviousRow = previousRow
+            PreviousLabel = previousLabel
+            RecoveryRow = recoveryRow
+            RecoveryLabel = recoveryLabel
+            Syncing = false
+        })
+    })
+
+    const bc = BootChainGroup { id = id }
+    updateBtn.OnClicked(fn() void capture(id) {
+        const g = BootChainGroup { id = id }
+        g.updateLoader()
+    })
+    autoRow.OnActiveChanged(fn() void capture(id) {
+        const st = bootChainStateOf(id) else { return }
+        if !st.Syncing {
+            const g = BootChainGroup { id = id }
+            g.setAuto(st.AutoRow.GetActive())
+        }
+    })
+    bc.refresh()
+    return bc
+}

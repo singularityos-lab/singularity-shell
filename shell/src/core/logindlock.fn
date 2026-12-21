@@ -1,0 +1,555 @@
+package shell
+
+import std.text as text
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.env as env
+import std.process as process
+import std.format as format
+import linux
+
+fn logindBusName() String { "org.freedesktop.login1" }
+fn logindManagerPath() String { "/org/freedesktop/login1" }
+fn logindManagerIface() String { "org.freedesktop.login1.Manager" }
+fn logindSessionIface() String { "org.freedesktop.login1.Session" }
+
+struct logindLockState {
+    bus sinty.Bus
+    locker ShellSessionLocker
+    repeatGuardUs i64
+    pollMs u32
+    settleMs u32
+    sleepWaitMaxMs u32
+    sessionSub u32
+    managerSub u32
+    inhibitFd i32
+    sleeping bool
+    sleepWait u32
+    lastRequest i64
+    stopped bool
+    sessionPath Option<String>
+    lockRequests u32
+    locksSkipped u32
+}
+
+@threadlocal
+var logindLockStates col.Map<logindLockState> = col.NewMap<logindLockState>()
+@threadlocal
+var logindLockSuspendCbs col.Map<fn() bool> = col.NewMap<fn() bool>()
+@threadlocal
+var logindLockReleasedCbs col.Map<fn() void> = col.NewMap<fn() void>()
+@threadlocal
+var logindLockTakenCbs col.Map<fn() void> = col.NewMap<fn() void>()
+@threadlocal
+var logindLockNextId i32 = 1
+@threadlocal
+var logindResolveDone col.Map<fn(Option<String>) void> = col.NewMap<fn(Option<String>) void>()
+
+fn logindKey(id i32) String { format.I32(id) }
+
+fn logindCopyOptText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn logindEnv(name String) String {
+    match env.Get(name) {
+        Ok(found): {
+            match found {
+                Some(value): text.Copy(value)
+                None: ""
+            }
+        }
+        Err(_): ""
+    }
+}
+
+fn logindInvokeOptional(callback Option<fn() void>) void {
+    match callback {
+        Some(cb): cb()
+        None: {}
+    }
+}
+
+fn logindLockOnSuspend(id i32) bool {
+    var result = false
+    logindLockSuspendCbs.With(fn(table col.Map<fn() bool>) bool capture(id, &result) {
+        discard table.Visit(logindKey(id), fn(cb fn() bool) void capture(&result) { result = cb() })
+        result
+    })
+    result
+}
+
+fn logindInhibitorCallback(id i32, taken bool) void {
+    if taken {
+        logindLockTakenCbs.With(fn(table col.Map<fn() void>) void capture(id) {
+            discard table.Visit(logindKey(id), fn(cb fn() void) void { cb() })
+        })
+    } else {
+        logindLockReleasedCbs.With(fn(table col.Map<fn() void>) void capture(id) {
+            discard table.Visit(logindKey(id), fn(cb fn() void) void { cb() })
+        })
+    }
+}
+
+fn logindResolveStore(id i32, $callback fn(Option<String>) void) void {
+    var pending Option<fn(Option<String>) void> = .Some($callback)
+    logindResolveDone.Edit(fn(&table col.Map<fn(Option<String>) void>) void capture(id, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(logindKey(id), $stored)
+    })
+}
+
+fn logindResolveTake(id i32) Option<fn(Option<String>) void> {
+    var found Option<fn(Option<String>) void> = .None
+    logindResolveDone.Edit(fn(&table col.Map<fn(Option<String>) void>) void capture(id, &found) {
+        found = table.Remove(logindKey(id))
+    })
+    found
+}
+
+fn logindStateEditBool(id i32, apply fn(&logindLockState) bool) bool {
+    var result = false
+    logindLockStates.Edit(fn(&table col.Map<logindLockState>) void capture(id, apply, &result) {
+        discard table.Edit(logindKey(id), fn(&st logindLockState) void capture(apply, &result) {
+            result = apply(&st)
+        })
+    })
+    result
+}
+
+fn logindLockStateGet(id i32) Option<logindLockState> {
+    var found Option<logindLockState> = .None
+    logindLockStates.Edit(fn(&table col.Map<logindLockState>) void capture(id, &found) {
+        discard table.Visit(logindKey(id), fn(st logindLockState) void capture(&found) {
+                found = .Some(logindLockState {
+                    bus = st.bus
+                    locker = st.locker
+                    repeatGuardUs = st.repeatGuardUs
+                    pollMs = st.pollMs
+                    settleMs = st.settleMs
+                    sleepWaitMaxMs = st.sleepWaitMaxMs
+                    sessionSub = st.sessionSub
+                    managerSub = st.managerSub
+                    inhibitFd = st.inhibitFd
+                    sleeping = st.sleeping
+                    sleepWait = st.sleepWait
+                    lastRequest = st.lastRequest
+                    stopped = st.stopped
+                    sessionPath = logindCopyOptText(st.sessionPath)
+                    lockRequests = st.lockRequests
+                    locksSkipped = st.locksSkipped
+                })
+            })
+    })
+    found
+}
+
+fn logindLockStateInsert(id i32, st logindLockState) void {
+    logindLockStates.Edit(fn(&table col.Map<logindLockState>) void capture(id, st) {
+        table.Set(logindKey(id), logindLockState {
+            bus = st.bus
+            locker = st.locker
+            repeatGuardUs = st.repeatGuardUs
+            pollMs = st.pollMs
+            settleMs = st.settleMs
+            sleepWaitMaxMs = st.sleepWaitMaxMs
+            sessionSub = st.sessionSub
+            managerSub = st.managerSub
+            inhibitFd = st.inhibitFd
+            sleeping = st.sleeping
+            sleepWait = st.sleepWait
+            lastRequest = st.lastRequest
+            stopped = st.stopped
+            sessionPath = logindCopyOptText(st.sessionPath)
+            lockRequests = st.lockRequests
+            locksSkipped = st.locksSkipped
+        })
+    })
+}
+
+fn logindLockStateEdit(id i32, apply fn(&logindLockState) void) void {
+    logindLockStates.Edit(fn(&table col.Map<logindLockState>) void capture(id, apply) {
+        discard table.Edit(logindKey(id), apply)
+    })
+}
+
+/// LogindLockListener: listens to logind Lock/Unlock and PrepareForSleep signals.
+struct LogindLockListener {
+    id i32
+
+    fn SessionPath(self) Option<String> {
+        const entry = logindLockStateGet(self.id)
+        match entry {
+            Some(st): {
+                return logindCopyOptText(st.sessionPath)
+            }
+            None: {
+                return .None
+            }
+        }
+    }
+
+    fn InhibitorHeld(self) bool {
+        const entry = logindLockStateGet(self.id)
+        match entry {
+            Some(st): {
+                return st.inhibitFd >= 0
+            }
+            None: {
+                return false
+            }
+        }
+    }
+
+    fn LockRequests(self) u32 {
+        const entry = logindLockStateGet(self.id)
+        match entry {
+            Some(st): {
+                return st.lockRequests
+            }
+            None: {
+                return 0
+            }
+        }
+    }
+
+    fn LocksSkipped(self) u32 {
+        const entry = logindLockStateGet(self.id)
+        match entry {
+            Some(st): {
+                return st.locksSkipped
+            }
+            None: {
+                return 0
+            }
+        }
+    }
+
+    fn SetOnInhibitorReleased(self, $cb fn() void) void {
+        const id = self.id
+        var pending Option<fn() void> = .Some($cb)
+        logindLockReleasedCbs.Edit(fn(&table col.Map<fn() void>) void capture(id, &pending) {
+            const stored = replace pending with .None else { return }
+            table.Set(logindKey(id), $stored)
+        })
+    }
+
+    fn SetOnInhibitorTaken(self, $cb fn() void) void {
+        const id = self.id
+        var pending Option<fn() void> = .Some($cb)
+        logindLockTakenCbs.Edit(fn(&table col.Map<fn() void>) void capture(id, &pending) {
+            const stored = replace pending with .None else { return }
+            table.Set(logindKey(id), $stored)
+        })
+    }
+
+    fn Start(self, $done fn(bool) void) void {
+        const id = self.id
+        logindLockStateEdit(id, fn(&st logindLockState) void {
+            st.stopped = false
+        })
+        logindResolveSession(id, fn(pathOpt Option<String>) void capture(id, $done) {
+            const ownedPath = logindCopyOptText(pathOpt)
+            const stopped = match logindLockStateGet(id) { Some(st): st.stopped None: true }
+            if stopped {
+                done(false)
+                return
+            }
+            logindLockStateEdit(id, fn(&st logindLockState) void capture(ownedPath) {
+                    st.sessionPath = logindCopyOptText(ownedPath)
+                })
+            const busOpt Option<sinty.Bus> = match logindLockStateGet(id) { Some(st): .Some(st.bus) None: .None }
+            match busOpt {
+                Some(bus): {
+                    match logindCopyOptText(ownedPath) {
+                        Some(spath): {
+                            const ssub = bus.SubscribeSignal(logindBusName(), logindSessionIface(), "", spath, "", 0, fn(origin sinty.BusSignal, params sinty.Variant) void capture(id) {
+                                    discard params
+                                    if origin.Member == "Lock" {
+                                        discard (LogindLockListener { id = id }).RequestLock("logind Lock")
+                                    }
+                                })
+                            logindLockStateEdit(id, fn(&st logindLockState) void capture(ssub) {
+                                    st.sessionSub = ssub
+                                })
+                        }
+                        None: {}
+                    }
+                    const msub = bus.Subscribe(logindBusName(), logindManagerIface(), "PrepareForSleep", logindManagerPath(), "", fn(sig String, params sinty.Variant) void capture(id) {
+                            discard sig
+                            const start = params.At(0).Bool()
+                            if start {
+                                logindBeforeSleep(id)
+                            } else {
+                                logindAfterSleep(id)
+                            }
+                        })
+                    logindLockStateEdit(id, fn(&st logindLockState) void capture(msub) {
+                            st.managerSub = msub
+                        })
+                }
+                None: {}
+            }
+            logindTakeInhibitor(id, fn() void capture($ownedPath, $done) {
+                    done(ownedPath.IsSome())
+                })
+        })
+    }
+
+    fn Stop(self) void {
+        const id = self.id
+        logindLockStateEdit(id, fn(&st logindLockState) void {
+            st.stopped = true
+            if st.sessionSub != 0 {
+                st.bus.Unsubscribe(st.sessionSub)
+                st.sessionSub = 0
+            }
+            if st.managerSub != 0 {
+                st.bus.Unsubscribe(st.managerSub)
+                st.managerSub = 0
+            }
+            if st.sleepWait != 0 {
+                sit.RemoveSource(st.sleepWait)
+                st.sleepWait = 0
+            }
+        })
+        logindCloseInhibitor(id)
+    }
+
+    fn RequestLock(self, reason String) bool {
+        const id = self.id
+        discard reason
+        const entry = logindLockStateGet(id)
+        match entry {
+            Some(st): {
+                if st.locker.IsLocked() {
+                    logindLockStateEdit(id, fn(&s logindLockState) void {
+                        s.locksSkipped = s.locksSkipped + 1
+                    })
+                    return false
+                }
+                const nowUs = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 }) * 1000000
+                if st.lastRequest != 0 && (nowUs - st.lastRequest) < st.repeatGuardUs {
+                    logindLockStateEdit(id, fn(&s logindLockState) void {
+                        s.locksSkipped = s.locksSkipped + 1
+                    })
+                    return false
+                }
+                logindLockStateEdit(id, fn(&s logindLockState) void capture(nowUs) {
+                    s.lastRequest = nowUs
+                    s.lockRequests = s.lockRequests + 1
+                })
+                st.locker.LockSession()
+                return true
+            }
+            None: {
+                return false
+            }
+        }
+    }
+}
+
+/// NewLogindLockListener constructs a LogindLockListener.
+fn NewLogindLockListener(bus sinty.Bus, locker ShellSessionLocker, $lockOnSuspend fn() bool) LogindLockListener {
+    const id = logindLockNextId.Edit(fn(&next i32) i32 {
+        next = next + 1
+        next - 1
+    })
+    var pendingSuspend Option<fn() bool> = .Some($lockOnSuspend)
+    logindLockSuspendCbs.Edit(fn(&table col.Map<fn() bool>) void capture(id, &pendingSuspend) {
+        const stored = replace pendingSuspend with .None else { return }
+        table.Set(logindKey(id), $stored)
+    })
+    logindLockStateInsert(id, logindLockState {
+        bus = bus
+        locker = locker
+        repeatGuardUs = 2000000
+        pollMs = 100
+        settleMs = 500
+        sleepWaitMaxMs = 3000
+        sessionSub = 0
+        managerSub = 0
+        inhibitFd = -1
+        sleeping = false
+        sleepWait = 0
+        lastRequest = 0
+        stopped = false
+        sessionPath = .None
+        lockRequests = 0
+        locksSkipped = 0
+    })
+    LogindLockListener { id = id }
+}
+
+fn logindCallPath(bus sinty.Bus, method String, args sinty.Variant, $done fn(Option<String>) void) void {
+    bus.Call(logindBusName(), logindManagerPath(), logindManagerIface(), method, args, 5000, fn(res Option<sinty.Variant>, err String) void capture($done) {
+        discard err
+        match res {
+            Some(v): {
+                const p = v.At(0).Text()
+                if shellStrLen(p) > 0 {
+                    done(.Some(p))
+                    return
+                }
+                done(.None)
+            }
+            None: {
+                done(.None)
+            }
+        }
+    })
+}
+
+fn logindResolveSession(id i32, $done fn(Option<String>) void) void {
+    const entry = logindLockStateGet(id)
+    const st = entry else {
+        done(.None)
+        return
+    }
+    const bus = st.bus
+    const sid = logindEnv("XDG_SESSION_ID")
+    if shellStrLen(sid) > 0 {
+        logindResolveStore(id, $done)
+        logindCallPath(bus, "GetSession", shellVariantTuple([sinty.VariantText(sid)]), fn(p Option<String>) void capture(id, bus) {
+            const cbOpt = logindResolveTake(id)
+            const cb = cbOpt else { return }
+            if p.IsSome() {
+                cb(p)
+                return
+            }
+            logindResolveByPid(bus, $cb)
+        })
+        return
+    }
+    logindResolveByPid(bus, $done)
+}
+
+fn logindResolveByPid(bus sinty.Bus, $done fn(Option<String>) void) void {
+    const pid u32 = 0
+    logindCallPath(bus, "GetSessionByPID", shellVariantTuple([sinty.VariantUint32(pid)]), fn(p Option<String>) void capture($done) {
+        done(p)
+    })
+}
+
+fn logindBeforeSleep(id i32) void {
+    logindLockStateEdit(id, fn(&st logindLockState) void {
+        st.sleeping = true
+    })
+    const entry = logindLockStateGet(id)
+    match entry {
+        Some(st): {
+            if !logindLockOnSuspend(id) {
+                logindReleaseInhibitor(id)
+                return
+            }
+            if st.locker.IsLocked() {
+                logindLockStateEdit(id, fn(&s logindLockState) void {
+                    s.locksSkipped = s.locksSkipped + 1
+                })
+                logindReleaseInhibitor(id)
+                return
+            }
+            discard (LogindLockListener { id = id }).RequestLock("system is going to sleep")
+            if st.sleepWait != 0 { sit.RemoveSource(st.sleepWait) }
+            const startMs = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 }) * 1000
+            const deadlineMs = startMs + i64.From(st.sleepWaitMaxMs)
+            const tid = sit.AddTimeout(sit.PriorityDefault(), st.pollMs, fn() bool capture(id, deadlineMs) {
+                const nowMs = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 }) * 1000
+                const locked = match logindLockStateGet(id) { Some(s): s.locker.IsLocked() None: false }
+                if !locked && nowMs < deadlineMs {
+                    return true
+                }
+                logindLockStateEdit(id, fn(&s logindLockState) void {
+                        s.sleepWait = 0
+                    })
+                logindReleaseInhibitor(id)
+                false
+            })
+            logindLockStateEdit(id, fn(&s logindLockState) void capture(tid) {
+                s.sleepWait = tid
+            })
+        }
+        None: {}
+    }
+}
+
+fn logindAfterSleep(id i32) void {
+    const stopped = logindStateEditBool(id, fn(&st logindLockState) bool {
+            st.sleeping = false
+            if st.sleepWait != 0 {
+                sit.RemoveSource(st.sleepWait)
+                st.sleepWait = 0
+            }
+            return st.stopped
+        })
+    if stopped { return }
+    logindTakeInhibitor(id, fn() void {})
+}
+
+fn logindTakeInhibitor(id i32, $done fn() void) void {
+    const skip = match logindLockStateGet(id) {
+        Some(st): st.inhibitFd >= 0 || st.sleeping || st.stopped
+        None: true
+    }
+    if skip {
+        done()
+        return
+    }
+    const busOpt Option<sinty.Bus> = match logindLockStateGet(id) { Some(st): .Some(st.bus) None: .None }
+    match busOpt {
+        Some(bus): {
+            const args = shellVariantTuple([
+                    sinty.VariantText("sleep"),
+                    sinty.VariantText("Singularity"),
+                    sinty.VariantText("Lock the screen before the system sleeps"),
+                    sinty.VariantText("delay")
+                ])
+            bus.CallTakingFile(logindBusName(), logindManagerPath(), logindManagerIface(), "Inhibit", args, 5000, fn(reply Option<sinty.Variant>, fd i32, err String) void capture(id, $done) {
+                discard reply
+                discard err
+                if fd < 0 {
+                    done()
+                    return
+                }
+                const invalid = match logindLockStateGet(id) {
+                    Some(st): st.inhibitFd >= 0 || st.sleeping || st.stopped
+                    None: true
+                }
+                if invalid {
+                    linux.CloseDescriptor(fd)
+                    done()
+                    return
+                }
+                logindLockStateEdit(id, fn(&st logindLockState) void capture(fd) {
+                    st.inhibitFd = fd
+                })
+                logindInhibitorCallback(id, true)
+                done()
+            })
+        }
+        None: {
+            done()
+        }
+    }
+}
+
+fn logindCloseInhibitor(id i32) void {
+    logindLockStateEdit(id, fn(&st logindLockState) void {
+        if st.inhibitFd >= 0 {
+            linux.CloseDescriptor(st.inhibitFd)
+            st.inhibitFd = -1
+        }
+    })
+}
+
+fn logindReleaseInhibitor(id i32) void {
+    const held = match logindLockStateGet(id) { Some(st): st.inhibitFd >= 0 None: false }
+    if !held { return }
+    logindCloseInhibitor(id)
+    logindInhibitorCallback(id, false)
+}

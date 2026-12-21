@@ -1,0 +1,360 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// The objects the shell serves on the session bus, kept for as long as it runs.
+@threadlocal
+var shellBusExports col.Vec<own sinty.Export> = col.NewVec<own sinty.Export>()
+
+fn shellBusServe(bus sinty.Bus, path String, xml String, iface String, $answer fn(sinty.Invocation, sinty.Variant) void) void {
+    match bus.Export(path, xml, iface, $answer) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            shellBusExports.Edit(fn(&held col.Vec<own sinty.Export>) void capture(&pending) {
+                const kept = replace pending with .None else { return }
+                held.Push($kept)
+            })
+        }
+        Err(problem): sit.Warning("", "could not export " + path + ": " + problem)
+    }
+}
+
+/// Answers org.freedesktop.DBus.Properties for read-only properties; tells whether call was one.
+fn shellBusProperties(call sinty.Invocation, parameters sinty.Variant, names texts.List, value fn(String) sinty.Variant) bool {
+    if call.Interface != "org.freedesktop.DBus.Properties" return false
+    if call.Method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        var index = 0
+        while index < names.Len() {
+            all.AddEntry(names.At(index), value(names.At(index)))
+            index += 1
+        }
+        call.ReturnPropertiesAll(all.End())
+        return true
+    }
+    const name = parameters.At(1).Text()
+    if !names.Contains(name) {
+        call.FailNoSuchProperty(name)
+        return true
+    }
+    if call.Method == "Set" {
+        call.FailPropertyNotWritable(name)
+        return true
+    }
+    call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value(name))))
+    true
+}
+
+fn shellBusLater($run fn(SingularityApp) void) void {
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($run) {
+        const app = SingularityAppDefault() else { return false }
+        run(app)
+        false
+    })
+}
+
+/// ShellService introspection, as the Vala D-Bus export generates it.
+fn shellServiceXml() String {
+    "<interface name=\"dev.sinty.Shell\">" +
+        "<method name=\"OpenSettings\"><arg type=\"s\" name=\"page\" direction=\"in\"/></method>" +
+        "<method name=\"AddFavorite\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<method name=\"RemoveFavorite\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<method name=\"MoveFavorite\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"i\" name=\"position\" direction=\"in\"/></method>" +
+        "<method name=\"SwitchWindowsNext\"></method>" +
+        "<method name=\"SwitchWindowsPrev\"></method>" +
+        "<method name=\"OpenAppSettings\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
+        "<method name=\"ShowPermission\"><arg type=\"s\" name=\"category\" direction=\"in\"/><arg type=\"s\" name=\"resource\" direction=\"in\"/><arg type=\"s\" name=\"reason\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"ShowConfirm\"><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"body\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"SnapshotComponent\"><arg type=\"s\" name=\"name\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "</interface>"
+}
+
+fn shellServiceSnapshot(name String) String {
+    const app = SingularityAppDefault() else { return "" }
+    const st = app.state()
+    var window Option<sit.WidgetRef> = .None
+    if name == "panel" {
+        match st.Panel {
+            Some(panel): { window = .Some(panel.AsWidget()) }
+            None: {}
+        }
+    }
+    if name == "dock" {
+        match st.Dock {
+            Some(dock): { window = .Some(dock.Window.AsWidget()) }
+            None: {}
+        }
+    }
+    if name == "background" {
+        st.Backgrounds.Visit(0, fn(first Background) void capture(&window) { window = .Some(first.Window.AsWidget()) })
+    }
+    const widget = window else { return "" }
+    if !widget.GetMapped() || widget.GetWidth() <= 0 || widget.GetHeight() <= 0 return ""
+    const native = widget.GetNative() else { return "" }
+    const renderer = native.GetRenderer() else { return "" }
+    const scale = f64.From(widget.GetScaleFactor())
+    const width = f64.From(widget.GetWidth())
+    const height = f64.From(widget.GetHeight())
+    const snapshot = sit.NewSnapshot()
+    snapshot.Scale(scale, scale)
+    snapshot.AppendPaintable(sit.NewWidgetPaintable(widget).AsPaintable(), width, height)
+    const node = snapshot.ToNode() else { return "" }
+    const texture = renderer.RenderTexture(node, .Some(sit.RenderViewport { X = 0.0 Y = 0.0 Width = width * scale Height = height * scale })) else { return "" }
+    const path = gio.XdgUserRuntimeDir() + "/singularity-" + name + "-snapshot.png"
+    if !texture.SaveToPng(path) return ""
+    path
+}
+
+/// ShellService: answers the exported dev.sinty.Shell object.
+fn shellServiceAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "OpenSettings" {
+        const page = parameters.At(0).Text()
+        shellBusLater(fn(app SingularityApp) void capture($page) { app.OpenSettingsPage(page) })
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "AddFavorite" {
+        const id = parameters.At(0).Text()
+        shellBusLater(fn(app SingularityApp) void capture($id) { AppSystemDefault().PinApp(id) })
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "RemoveFavorite" {
+        const id = parameters.At(0).Text()
+        shellBusLater(fn(app SingularityApp) void capture($id) { AppSystemDefault().UnpinApp(id) })
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "MoveFavorite" {
+        const id = parameters.At(0).Text()
+        const position = parameters.At(1).Int32()
+        shellBusLater(fn(app SingularityApp) void capture($id, position) { AppSystemDefault().MovePinnedApp(id, position) })
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "SwitchWindowsNext" || call.Method == "SwitchWindowsPrev" {
+        const app = SingularityAppDefault() else { return }
+        if call.Method == "SwitchWindowsNext" { app.SwitchWindowsNext() } else { app.SwitchWindowsPrev() }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "OpenAppSettings" {
+        const id = parameters.At(0).Text()
+        shellBusLater(fn(app SingularityApp) void capture($id) {
+            match AppSystemDefault().ResolveAppForId(id) {
+                Some(info): app.OpenAppDetails(info)
+                None: app.OpenSettingsPage("apps")
+            }
+        })
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "ShowPermission" {
+        shellBusPermission(call, parameters)
+        return
+    }
+    if call.Method == "ShowConfirm" {
+        shellBusConfirm(call, parameters)
+        return
+    }
+    if call.Method == "SnapshotComponent" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(shellServiceSnapshot(parameters.At(0).Text()))))
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+fn shellBusPermission(call sinty.Invocation, parameters sinty.Variant) void {
+    const reply = call.DeferReply()
+    const app = SingularityAppDefault() else {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantText("deny"))))
+        return
+    }
+    app.ShowPermission(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Text(), fn(decision String) void capture($reply) {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantText(decision))))
+    })
+}
+
+fn shellBusConfirm(call sinty.Invocation, parameters sinty.Variant) void {
+    const reply = call.DeferReply()
+    const app = SingularityAppDefault() else {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantBool(false))))
+        return
+    }
+    app.ShowConfirm(parameters.At(0).Text(), parameters.At(1).Text(), fn(granted bool) void capture($reply) {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantBool(granted))))
+    })
+}
+
+fn shellBusChoice(call sinty.Invocation, parameters sinty.Variant) void {
+    const reply = call.DeferReply()
+    const app = SingularityAppDefault() else {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantBool(false))))
+        return
+    }
+    app.ShowChoice(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Text(), parameters.At(3).Text(), fn(allowed bool) void capture($reply) {
+        reply(.Ok(sinty.VariantTuple1(sinty.VariantBool(allowed))))
+    })
+}
+
+/// ShellChoiceService introspection, as the Vala D-Bus export generates it.
+fn shellChoiceXml() String {
+    "<interface name=\"dev.sinty.Shell.Choice\">" +
+        "<method name=\"ShowChoice\"><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"body\" direction=\"in\"/><arg type=\"s\" name=\"allow_label\" direction=\"in\"/><arg type=\"s\" name=\"block_label\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "</interface>"
+}
+
+/// UshPortalService introspection, as the Vala D-Bus export generates it.
+fn ushPortalXml() String {
+    "<interface name=\"dev.sinty.ush.Portal1\">" +
+        "<method name=\"ShowPermission\"><arg type=\"s\" name=\"category\" direction=\"in\"/><arg type=\"s\" name=\"resource\" direction=\"in\"/><arg type=\"s\" name=\"reason\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"ShowConfirm\"><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"body\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"ShowChoice\"><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"body\" direction=\"in\"/><arg type=\"s\" name=\"allow_label\" direction=\"in\"/><arg type=\"s\" name=\"block_label\" direction=\"in\"/><arg type=\"b\" name=\"result\" direction=\"out\"/></method>" +
+        "</interface>"
+}
+
+fn ushPortalAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "ShowPermission" {
+        shellBusPermission(call, parameters)
+        return
+    }
+    if call.Method == "ShowConfirm" {
+        shellBusConfirm(call, parameters)
+        return
+    }
+    if call.Method == "ShowChoice" {
+        shellBusChoice(call, parameters)
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+/// StageService introspection, as the Vala D-Bus export generates it.
+fn stageServiceXml() String {
+    "<interface name=\"dev.sinty.Shell.Stage\">" +
+        "<method name=\"SetEnabled\"><arg type=\"b\" name=\"on\" direction=\"in\"/></method>" +
+        "<method name=\"ListSets\"><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"Activate\"><arg type=\"u\" name=\"id\" direction=\"in\"/></method>" +
+        "<method name=\"MoveWindow\"><arg type=\"s\" name=\"key\" direction=\"in\"/><arg type=\"u\" name=\"target_set\" direction=\"in\"/></method>" +
+        "<property type=\"b\" name=\"Enabled\" access=\"read\"/>" +
+        "<property type=\"d\" name=\"LastSwitchMs\" access=\"read\"/>" +
+        "</interface>"
+}
+
+fn stageServiceAnswer(call sinty.Invocation, parameters sinty.Variant) void {
+    const stage = StageService {}
+    var names = texts.NewList()
+    names.Append("Enabled")
+    names.Append("LastSwitchMs")
+    if shellBusProperties(call, parameters, names, fn(name String) sinty.Variant capture(stage) {
+        if name == "Enabled" return sinty.VariantBool(stage.Enabled())
+        sinty.VariantDouble(stage.LastSwitchMs())
+    }) return
+    if call.Method == "SetEnabled" {
+        stage.SetEnabled(parameters.At(0).Bool())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "ListSets" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(stage.ListSets())))
+        return
+    }
+    if call.Method == "Activate" {
+        stage.Activate(parameters.At(0).Uint32())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "MoveWindow" {
+        stage.MoveWindow(parameters.At(0).Text(), parameters.At(1).Uint32())
+        call.ReturnEmpty()
+        return
+    }
+    call.FailUnknownMethod()
+}
+
+/// AgentClipboardService introspection, as the Vala D-Bus export generates it.
+fn agentClipboardXml() String {
+    "<interface name=\"dev.sinty.AgentClipboard1\">" +
+        "<method name=\"Copy\"><arg type=\"s\" name=\"text\" direction=\"in\"/><arg type=\"b\" name=\"sensitive\" direction=\"in\"/><arg type=\"u\" name=\"clear_after\" direction=\"in\"/></method>" +
+        "</interface>"
+}
+
+/// PreviewManager introspection, as the Vala D-Bus export generates it.
+fn previewXml() String {
+    "<interface name=\"dev.sinty.shell.Preview\">" +
+        "<method name=\"ShowPreview\"><arg type=\"s\" name=\"uri\" direction=\"in\"/></method>" +
+        "<method name=\"ShowPreviews\"><arg type=\"as\" name=\"uris\" direction=\"in\"/><arg type=\"i\" name=\"index\" direction=\"in\"/><arg type=\"s\" name=\"origin\" direction=\"in\"/></method>" +
+        "<method name=\"ClosePreview\"></method>" +
+        "</interface>"
+}
+
+fn previewAnswer(manager PreviewManager, call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "ClosePreview" {
+        manager.ClosePreview()
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method != "ShowPreview" && call.Method != "ShowPreviews" {
+        call.FailUnknownMethod()
+        return
+    }
+    const shown = if call.Method == "ShowPreview" {
+        manager.ShowPreview(parameters.At(0).Text())
+    } else {
+        manager.ShowPreviews(parameters.At(0).Strings(), parameters.At(1).Int32(), parameters.At(2).Text())
+    }
+    match shown {
+        Ok: call.ReturnEmpty()
+        Err(problem): call.Fail("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code13", problem)
+    }
+}
+
+/// Exports PreviewManager, as its constructor does in Vala.
+fn PreviewManagerExport(manager PreviewManager) void {
+    const bus = sinty.SessionBus() else { return }
+    const key = text.Copy(manager.id)
+    shellBusServe(bus, "/dev/sinty/shell/Preview", previewXml(), "dev.sinty.shell.Preview", fn(call sinty.Invocation, parameters sinty.Variant) void capture($key) {
+        previewAnswer(PreviewManager { id = text.Copy(key) }, call, parameters)
+    })
+}
+
+/// The objects SingularityApp registers on its connection when it is activated.
+fn ShellBusExport() void {
+    const bus = sinty.SessionBus() else { return }
+    shellBusServe(bus, "/dev/sinty/Shell", shellServiceXml(), "dev.sinty.Shell", fn(call sinty.Invocation, parameters sinty.Variant) void {
+        shellServiceAnswer(call, parameters)
+    })
+    shellBusServe(bus, "/dev/sinty/Shell/Stage", stageServiceXml(), "dev.sinty.Shell.Stage", fn(call sinty.Invocation, parameters sinty.Variant) void {
+        stageServiceAnswer(call, parameters)
+    })
+    shellBusServe(bus, "/dev/sinty/Shell/Choice", shellChoiceXml(), "dev.sinty.Shell.Choice", fn(call sinty.Invocation, parameters sinty.Variant) void {
+        if call.Method == "ShowChoice" { shellBusChoice(call, parameters) } else { call.FailUnknownMethod() }
+    })
+    const clipboardBus = bus.Share()
+    shellBusServe(bus, "/dev/sinty/Shell/AgentClipboard", agentClipboardXml(), "dev.sinty.AgentClipboard1", fn(call sinty.Invocation, parameters sinty.Variant) void capture($clipboardBus) {
+        if call.Method != "Copy" {
+            call.FailUnknownMethod()
+            return
+        }
+        match NewAgentClipboardService(clipboardBus.Share()).Copy(parameters.At(0).Text(), parameters.At(1).Bool(), parameters.At(2).Uint32(), call.Sender) {
+            Ok: call.ReturnEmpty()
+            Err(problem): call.Fail("org.freedesktop.DBus.Error.AccessDenied", problem)
+        }
+    })
+    shellBusServe(bus, "/dev/sinty/Shell/AppPause", AppPauseServiceXml(), appPauseServiceInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        AppPauseServiceAnswer(call, parameters)
+    })
+    const pauseBus = bus.Share()
+    discard AppPauseDefault().OnChanged(fn(change AppPauseChange) void capture($pauseBus) {
+        AppPauseServiceEmitChanged(pauseBus, change.AppId, change.Paused)
+    })
+    shellBusServe(bus, "/dev/sinty/ush/Portal", ushPortalXml(), "dev.sinty.ush.Portal1", fn(call sinty.Invocation, parameters sinty.Variant) void {
+        ushPortalAnswer(call, parameters)
+    })
+    discard bus.OwnNameWith("dev.sinty.ush.Portal", 0, fn() void { sit.Warning("", "Lost name dev.sinty.ush.Portal") })
+}

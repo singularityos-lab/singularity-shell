@@ -1,0 +1,2210 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text as text
+import texts
+import std.format
+
+/// SidebarPages.ProgressFunc.
+/// SidebarPages.key_row.
+fn KeyRow(title String, subtitle String, icon String) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, subtitle)
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(32)
+    row.AddPrefix(image.AsWidget())
+    row
+}
+
+/// SidebarPages.status_label.
+fn StatusLabel() sit.Label {
+    const status = sit.NewLabel("")
+    status.AddCssClass("dim-label")
+    status.SetWrap(true)
+    status.SetXalign(0.0)
+    status.SetMarginStart(12)
+    status.SetMarginTop(6)
+    status.SetVisible(false)
+    status
+}
+
+/// SidebarPages.follow_drive_check.
+fn FollowDriveCheck(device String, $report fn(u32) void) u32 {
+    const bus = sinty.SystemBus() else { return 0 }
+    const target = text.Copy(device)
+    bus.Subscribe(services.DriveHealthBusName(), services.DriveHealthInterface(), "Progress", services.DriveHealthObjectPath(), "",
+        fn(sender String, args sinty.Variant) void capture($target, $report) {
+            discard sender
+            if !args.Is("(su)") return
+            if args.At(0).Text() == target {
+                report(args.At(1).Uint32())
+            }
+        })
+}
+
+/// SidebarPages.stop_drive_check.
+fn StopDriveCheck(id u32) void {
+    if id == 0 { return }
+    const bus = sinty.SystemBus() else { return }
+    bus.Unsubscribe(id)
+}
+
+/// SidebarPages.row_button.
+fn RowButton(label String, suggested bool) sit.Button {
+    const b = sit.NewButtonWithLabel(label)
+    b.SetValign(.Center)
+    if suggested { b.AddCssClass("suggested-action") }
+    b
+}
+
+struct sintyKeyPageState {
+    runningVisible bool
+    badgeReverting bool
+    drives col.Vec<KeyDrive>
+}
+
+@threadlocal
+var sintyKeyPageSeq u64 = 0
+
+@threadlocal
+var sintyKeyPageStates col.Map<sintyKeyPageState> = col.NewMap<sintyKeyPageState>()
+
+fn sintyKeyStatesEdit(id u64, apply fn(&sintyKeyPageState) void) void {
+    sintyKeyPageStates.Edit(fn(&table col.Map<sintyKeyPageState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn sintyKeyStatesGet(id u64) sintyKeyPageState {
+    var found Option<sintyKeyPageState> = .None
+    sintyKeyPageStates.Edit(fn(&table col.Map<sintyKeyPageState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyPageState) void capture(&found) {
+                found = .Some(sintyKeyPageState {
+                    runningVisible = st.runningVisible
+                    badgeReverting = st.badgeReverting
+                    drives = col.CloneVec(st.drives)
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: sintyKeyPageState { runningVisible = false badgeReverting = false drives = col.NewVec<KeyDrive>() }
+    }
+}
+
+fn sintyKeyDriveAt(id u64, index i32) KeyDrive {
+    var out Option<KeyDrive> = .None
+    sintyKeyPageStates.Edit(fn(&table col.Map<sintyKeyPageState>) void capture(id, index, &out) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyPageState) void capture(index, &out) {
+                if index >= 0 && index < st.drives.Len() {
+                    out = .Some(col.At(st.drives, index))
+                }
+            })
+    })
+    match out {
+        Some(d): d
+        None: KeyDrive { Device = "" Name = "" Size = 0 Root = "" Key = false Startup = false }
+    }
+}
+
+/// SidebarPages.SintyKeyPage.
+struct SintyKeyPage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    Empty sinty.StatusPage
+    RunningGroup sinty.PreferencesGroup
+    DrivesGroup sinty.PreferencesGroup
+    TrustedGroup sinty.PreferencesGroup
+    BadgeGroup sinty.PreferencesGroup
+    RescueGroup sinty.PreferencesGroup
+
+    fn share(self) SintyKeyPage {
+        SintyKeyPage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            Empty = self.Empty
+            RunningGroup = self.RunningGroup
+            DrivesGroup = self.DrivesGroup
+            TrustedGroup = self.TrustedGroup
+            BadgeGroup = self.BadgeGroup
+            RescueGroup = self.RescueGroup
+        }
+    }
+
+    fn state(self) sintyKeyPageState {
+        sintyKeyStatesGet(self.Id)
+    }
+
+    fn refresh(self) void {
+        const page = self.share()
+        KeyClientDefault().Drives(fn(result Result<col.Vec<KeyDrive>, KeyError>) void capture(page) {
+            var drives = col.NewVec<KeyDrive>()
+            match result {
+                Ok(list): { drives = col.CloneVec(list) }
+                Err(err): {
+                    discard err
+                }
+            }
+            const st = page.state()
+            page.DrivesGroup.Clear()
+            const running = st.runningVisible
+            page.Empty.Root.SetVisible(drives.Len() == 0 && !running)
+            page.DrivesGroup.Root.SetVisible(drives.Len() > 0)
+            const count = drives.Len()
+            var index = 0
+            while index < count {
+                sintyKeyStatesEdit(page.Id, fn(&s sintyKeyPageState) void capture(&drives, index) {
+                        if index < drives.Len() {
+                            s.drives.Push(col.At(drives, index))
+                        }
+                    })
+                index = index + 1
+            }
+            page.fillDrivesFrom(0)
+        })
+    }
+
+    fn fillDrivesFrom(self, index i32) void {
+        const selfRef = self.share()
+        const st = self.state()
+        if index >= st.drives.Len() {
+            return
+        }
+        const d = sintyKeyDriveAt(self.Id, index)
+        const next = index + 1
+        const size = shellFormatSize(d.Size)
+        if d.Key && d.Root != "" {
+            self.inspectKeyDrive(d, index)
+            return
+        }
+        if d.Key {
+            const row = KeyRow(d.Name, gio.StrdupPrintf(gio.Gettext("%s, %s"), [gio.PrintfS(gio.Gettext("Locked")), gio.PrintfS(size)]), "sinty-key-locked")
+            const unlock = RowButton(gio.Gettext("Open…"), true)
+            const drive = d.Clone()
+            discard unlock.OnClicked(fn() void capture(selfRef, $drive) {
+                selfRef.openUnlock(drive)
+            })
+            row.AddSuffix(unlock)
+            self.DrivesGroup.AddRow(row.Row)
+            self.fillDrivesFrom(next)
+            return
+        }
+        if d.Startup {
+            const startup = KeyRow(d.Name, gio.StrdupPrintf(gio.Gettext("%s, %s"), [gio.PrintfS(gio.Gettext("Startup Key")), gio.PrintfS(size)]), "sinty-key-startup")
+            self.DrivesGroup.AddRow(startup.Row)
+            const device = text.Copy(d.Device)
+            const rowCopy = startup
+            self.offerSync(device, rowCopy)
+            self.fillDrivesFrom(next)
+            return
+        }
+        const row = KeyRow(d.Name, gio.StrdupPrintf(gio.Gettext("%s, %s"), [gio.PrintfS(gio.Gettext("Not a Sinty Key")), gio.PrintfS(size)]), "drive-removable-media")
+        const make = RowButton(gio.Gettext("Make a Key…"), false)
+        const drive = d.Clone()
+        discard make.OnClicked(fn() void capture(selfRef, $drive) {
+            selfRef.openCreate(drive)
+        })
+        row.AddSuffix(make)
+        self.DrivesGroup.AddRow(row.Row)
+        self.fillDrivesFrom(next)
+    }
+
+    fn inspectKeyDrive(self, d KeyDrive, index i32) void {
+        const selfRef = self.share()
+        const root = text.Copy(d.Root)
+        const name = text.Copy(d.Name)
+        const size = shellFormatSize(d.Size)
+        const next = index + 1
+        const drive = d.Clone()
+        KeyClientDefault().Inspect(text.Copy(root), fn(result Result<KeyInfo, KeyError>) void capture(selfRef, $name, $size, $root, next, $drive, index) {
+            match result {
+                Ok(info): {
+                    const row = KeyRow(name, gio.StrdupPrintf("%s, %s", [gio.PrintfS(SintyKeyPageStateText(info)), gio.PrintfS(size)]), SintyKeyPageStateIcon(info))
+                    row.Row.SetActivatable(true)
+                    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+                    row.AddSuffix(chevron.AsWidget())
+                    const pageKey = selfRef.share()
+                    discard row.OnActivated(fn() void capture($pageKey, $root) {
+                            pageKey.openKey(root)
+                        })
+                    selfRef.DrivesGroup.AddRow(row.Row)
+                    selfRef.fillDrivesFrom(next)
+                }
+                Err(err): {
+                    discard err
+                    selfRef.addLockedDrive(drive, index, name, size)
+                }
+            }
+        })
+    }
+
+    fn addLockedDrive(self, d KeyDrive, index i32, name String, size String) void {
+        const selfRef = self.share()
+        const next = index + 1
+        const row = KeyRow(name, gio.StrdupPrintf("%s, %s", [gio.PrintfS(gio.Gettext("Locked")), gio.PrintfS(size)]), "sinty-key-locked")
+        const unlock = RowButton(gio.Gettext("Open…"), true)
+        const drive = d.Clone()
+        discard unlock.OnClicked(fn() void capture(selfRef, $drive) {
+            selfRef.openUnlock(drive)
+        })
+        row.AddSuffix(unlock)
+        self.DrivesGroup.AddRow(row.Row)
+        self.fillDrivesFrom(next)
+    }
+
+    fn offerSync(self, device String, row sinty.ActionRow) void {
+        const selfRef = self.share()
+        const targetArg = text.Copy(device)
+        const target = text.Copy(device)
+        const rowCopy = row
+        KeyClientDefault().StartupSync(targetArg, fn(result Result<texts.List, KeyError>) void capture(selfRef, $target, rowCopy) {
+            var st = texts.NewList()
+            match result {
+                Ok(values): { st = values.Copy() }
+                Err(err): {
+                    rowCopy.SetSubtitle(err.Message)
+                    return
+                }
+            }
+            if st.Len() == 0 { return }
+            const first = st.At(0)
+            if first == "" { return }
+            const key = first == "key"
+            const second = st.At(1)
+            const third = st.At(2)
+            var subtitle = ""
+            if key {
+                subtitle = gio.StrdupPrintf(gio.Gettext("Runs %s, this computer runs %s"), [gio.PrintfS(second), gio.PrintfS(third)])
+            } else {
+                subtitle = gio.StrdupPrintf(gio.Gettext("Runs %s, newer than %s on this computer"), [gio.PrintfS(second), gio.PrintfS(third)])
+            }
+            rowCopy.SetSubtitle(subtitle)
+            var label = gio.Gettext("Update This Computer")
+            if key { label = gio.Gettext("Update Key") }
+            const update = RowButton(label, true)
+            const selfUpdate = selfRef.share()
+            discard update.OnClicked(fn() void capture($selfUpdate, $target, rowCopy, update, key) {
+                    selfUpdate.runSync(target, key, rowCopy, update)
+                })
+            rowCopy.AddSuffix(update)
+        })
+    }
+
+    fn runSync(self, device String, key bool, row sinty.ActionRow, update sit.Button) void {
+        const targetArg = text.Copy(device)
+        const targetProgress = text.Copy(device)
+        const rowCopy = row
+        update.SetSensitive(false)
+        if key {
+            rowCopy.SetSubtitle(gio.Gettext("Updating the Key…"))
+        } else {
+            rowCopy.SetSubtitle(gio.Gettext("Updating this computer from the Key…"))
+        }
+        const client = KeyClientDefault()
+        const handler = client.OnProgress(fn(progress KeyProgress) void capture($targetProgress, rowCopy) {
+            if progress.Device == targetProgress {
+                rowCopy.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Updating… %u%%"), [gio.PrintfU(u64.From(progress.Percent))]))
+            }
+        })
+        const updateCopy = update
+        const selfRef = self.share()
+        if key {
+            const selfDone = selfRef.share()
+            const targetDone = text.Copy(device)
+            client.UpdateStartupKey(targetArg, fn(problem Option<KeyError>) void capture($selfDone, $targetDone, rowCopy, updateCopy, handler, key) {
+                SintyKeyPageSyncDone(selfDone, targetDone, key, rowCopy, updateCopy, handler, problem)
+            })
+            return
+        }
+        const selfDone = selfRef.share()
+        const targetDone = text.Copy(device)
+        const targetArg2 = text.Copy(device)
+        client.UpdateFromStartupKey(targetArg2, fn(problem Option<KeyError>) void capture($selfDone, $targetDone, rowCopy, updateCopy, handler, key) {
+            SintyKeyPageSyncDone(selfDone, targetDone, key, rowCopy, updateCopy, handler, problem)
+        })
+    }
+
+    fn syncDone(self, device String, key bool, row sinty.ActionRow, update sit.Button, handler i32, problem Option<KeyError>) void {
+        match problem {
+            Some(err): {
+                row.SetSubtitle(err.Message)
+                update.SetSensitive(true)
+            }
+            None: {
+                if key {
+                    row.SetSubtitle(gio.Gettext("Updated. The Key starts the new version the next time it starts a computer."))
+                } else {
+                    row.SetSubtitle(gio.Gettext("Updated. Restart this computer to start the new version."))
+                }
+                update.SetVisible(false)
+            }
+        }
+        KeyClientDefault().DisconnectProgress(handler)
+    }
+
+    fn refreshRescue(self) void {
+        const page = self.share()
+        KeyClientDefault().RescueTargets(fn(result Result<col.Vec<KeyDrive>, KeyError>) void capture(page) {
+            var targets = col.NewVec<KeyDrive>()
+            match result {
+                Ok(list): { targets = col.CloneVec(list) }
+                Err(err): {
+                    discard err
+                    return
+                }
+            }
+            var index = 0
+            while index < targets.Len() {
+                const d = col.At(targets, index)
+                index = index + 1
+                const row = KeyRow(d.Name, shellFormatSize(d.Size), "drive-harddisk")
+                const open = RowButton(gio.Gettext("Rescue…"), false)
+                const drive = d.Clone()
+                discard open.OnClicked(fn() void capture(page, $drive) {
+                        const rescuePage = NewSintyRescuePage(page.View, drive)
+                        rescuePage.SetBackVisible(true)
+                        page.View.OpenSubpage(rescuePage.AsWidget(), "sinty-rescue")
+                    })
+                row.AddSuffix(open)
+                page.RescueGroup.AddRow(row.Row)
+            }
+            page.RescueGroup.Root.SetVisible(targets.Len() > 0)
+        })
+    }
+
+    fn refreshBadge(self) void {
+        const page = self.share()
+        KeyClientDefault().BadgeAllowed(fn(result Result<bool, KeyError>) void capture(page) {
+            var on = false
+            match result {
+                Ok(value): { on = value }
+                Err(err): {
+                    discard err
+                    return
+                }
+            }
+            const row = sinty.NewSwitchRow(gio.Gettext("Open Sessions From Other Keys"), "", on)
+            row.OnActiveChanged(fn() void capture(page, row) {
+                    page.setBadge(row)
+                })
+            page.BadgeGroup.AddRow(row.Action.Row)
+            page.BadgeGroup.Root.SetVisible(true)
+        })
+    }
+
+    fn setBadge(self, row sinty.SwitchRow) void {
+        const selfRef = self.share()
+        if self.state().badgeReverting { return }
+        const want = row.Active()
+        const rowCopy = row
+        KeyClientDefault().SetBadgeAllowed(want, fn(problem Option<KeyError>) void capture(selfRef, rowCopy, want) {
+            match problem {
+                Some(err): {
+                    rowCopy.Action.SetSubtitle(err.Message)
+                    sintyKeyStatesEdit(selfRef.Id, fn(&s sintyKeyPageState) void { s.badgeReverting = true })
+                    rowCopy.SetActive(!want)
+                    sintyKeyStatesEdit(selfRef.Id, fn(&s sintyKeyPageState) void { s.badgeReverting = false })
+                }
+                None: {
+                    rowCopy.Action.SetSubtitle("")
+                }
+            }
+        })
+    }
+
+    fn refreshTrusted(self) void {
+        const page = self.share()
+        page.TrustedGroup.Clear()
+        KeyClientDefault().Devices(fn(result Result<col.Vec<TrustedDevice>, KeyError>) void capture(page) {
+            var list = col.NewVec<TrustedDevice>()
+            match result {
+                Ok(values): { list = col.CloneVec(values) }
+                Err(err): {
+                    discard err
+                    page.TrustedGroup.Root.SetVisible(false)
+                    return
+                }
+            }
+            var index = 0
+            while index < list.Len() {
+                const d = col.At(list, index)
+                index = index + 1
+                var when = ""
+                if d.LastUsed > 0 {
+                    when = SintyKeyFormatWhen(gio.Gettext("Last used %s"), d.LastUsed)
+                }
+                const row = sinty.NewActionRow(d.Name, when)
+                row.SetIconName(page.deviceIcon(d.Kind))
+                const revoke = RowButton(gio.Gettext("Revoke"), false)
+                revoke.AddCssClass("destructive-action")
+                const kind = text.Copy(d.Kind)
+                const id = text.Copy(d.Id)
+                discard revoke.OnClicked(fn() void capture(page, $kind, $id) {
+                        page.revokeDevice(kind, id)
+                    })
+                row.AddSuffix(revoke)
+                page.TrustedGroup.AddRow(row.Row)
+            }
+            page.TrustedGroup.Root.SetVisible(list.Len() > 0)
+        })
+    }
+
+    fn deviceIcon(self, kind String) String {
+        discard self
+        if kind == "screen" { return "video-display-symbolic" }
+        if kind == "phone" { return "phone-symbolic" }
+        "drive-removable-media-symbolic"
+    }
+
+    fn revokeDevice(self, kind String, id String) void {
+        const page = self.share()
+        const kindCopy = text.Copy(kind)
+        const idCopy = text.Copy(id)
+        KeyClientDefault().Revoke(kindCopy, idCopy, fn(problem Option<KeyError>) void capture(page) {
+            match problem {
+                Some(err): {
+                    page.TrustedGroup.AddRow(sinty.NewActionRow(err.Message, "").Row)
+                    return
+                }
+                None: {}
+            }
+            page.refreshTrusted()
+        })
+    }
+
+    fn openKey(self, root String) void {
+        const detail = NewSintyKeyDetailPage(self.View, text.Copy(root))
+        detail.SetBackVisible(true)
+        const viewRef = self.View
+        discard detail.Page.OnBackClicked(fn() void capture(viewRef) {
+            SintyKeyPageOpen(viewRef)
+        })
+        self.View.OpenSubpage(detail.AsWidget(), "sinty-key-detail")
+    }
+
+    fn openUnlock(self, drive KeyDrive) void {
+        const openPage = NewSintyKeyOpenPage(self.View, drive)
+        openPage.SetBackVisible(true)
+        const viewRef = self.View
+        discard openPage.Page.OnBackClicked(fn() void capture(viewRef) {
+            SintyKeyPageOpen(viewRef)
+        })
+        self.View.OpenSubpage(openPage.AsWidget(), "sinty-key-open")
+    }
+
+    fn openCreate(self, drive KeyDrive) void {
+        const makePage = NewSintyKeyMakePage(self.View, drive)
+        makePage.SetBackVisible(true)
+        const viewRef = self.View
+        discard makePage.Page.OnBackClicked(fn() void capture(viewRef) {
+            SintyKeyPageOpen(viewRef)
+        })
+        self.View.OpenSubpage(makePage.AsWidget(), "sinty-key-make")
+    }
+}
+
+fn SintyKeyPageSyncDone(self SintyKeyPage, device String, key bool, row sinty.ActionRow, update sit.Button, handler i32, problem Option<KeyError>) void {
+    self.syncDone(device, key, row, update, handler, problem)
+}
+
+fn SintyKeyFormatWhen(template String, unixTime i64) String {
+    const whenOpt = gio.NewDateTimeFromUnixLocal(unixTime)
+    const when = whenOpt else { return "" }
+    match when.Format(gio.Gettext("%e %B %Y")) {
+        Some(formatted): {
+            return gio.StrdupPrintf(template, [gio.PrintfS(shellStrTrim(formatted))])
+        }
+        None: { return "" }
+    }
+}
+
+/// SidebarPages.SintyKeyPage.state_icon.
+fn SintyKeyPageStateIcon(info KeyInfo) String {
+    if info.Mode == "trusted" { return "sinty-key-open" }
+    if info.Mode == "guest" { return "sinty-key-guest" }
+    "sinty-key-locked"
+}
+
+/// SidebarPages.SintyKeyPage.state_text.
+fn SintyKeyPageStateText(info KeyInfo) String {
+    if info.Mode == "trusted" { return gio.Gettext("Open, this computer is remembered") }
+    if info.Mode == "guest" { return gio.Gettext("Open as a guest") }
+    gio.Gettext("Locked")
+}
+
+/// SidebarPages.SintyKeyPage.open.
+fn SintyKeyPageOpen(viewArg SettingsView) void {
+    const page = NewSintyKeyPage(viewArg)
+    page.SetBackVisible(true)
+    discard page.Page.OnBackClicked(fn() void capture(viewArg) {
+        viewArg.NavigateTo("system")
+    })
+    viewArg.OpenSubpage(page.AsWidget(), "sinty-key")
+}
+
+/// new SidebarPages.SintyKeyPage(view).
+fn NewSintyKeyPage(viewArg SettingsView) SintyKeyPage {
+    const page = NewSettingsPage(gio.Gettext("Sinty Key"))
+    const id = sintyKeyPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+
+    const empty = sinty.NewStatusPage("sinty-key", gio.Gettext("Insert a Drive"), gio.Gettext("A Sinty Key keeps your files encrypted on a USB drive and opens them with your PIN on any Sinty OS computer."))
+    page.AddWidget(empty.Root.AsWidget())
+
+    const runningGroup = sinty.NewPreferencesGroup(gio.Gettext("This Computer"))
+    const guest = gio.FileTest("/run/sinty-key/guest", gio.FileTestExists())
+    var guestSubtitle = gio.Gettext("Open, this computer is remembered")
+    var guestIcon = "sinty-key-open"
+    if guest {
+        guestSubtitle = gio.Gettext("Open as a guest, nothing is kept on this computer")
+        guestIcon = "sinty-key-guest"
+    }
+    runningGroup.AddRow(KeyRow(gio.Gettext("Running from your Sinty Key"), guestSubtitle, guestIcon).Row)
+    const runningVisible = guest || gio.FileTest("/run/sinty-key/portable", gio.FileTestExists())
+    runningGroup.Root.SetVisible(runningVisible)
+    page.AddGroup(runningGroup.Root)
+
+    const rescueGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Rescue This Computer"),
+        gio.Gettext("When this computer does not start, its files can be copied, its logs read and Sinty OS reinstalled from your Key."))
+    rescueGroup.Root.SetVisible(false)
+    page.AddGroup(rescueGroup.Root)
+
+    const drivesGroup = sinty.NewPreferencesGroup(gio.Gettext("Drives"))
+    page.AddGroup(drivesGroup.Root)
+    const trustedGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Trusted Devices"),
+        gio.Gettext("Keys, screens and phones this computer trusts. A revoked Key opens here only with its recovery code."))
+    trustedGroup.Root.SetVisible(false)
+    page.AddGroup(trustedGroup.Root)
+    const badgeGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Other Keys"),
+        gio.Gettext("A Sinty Key without an account here can open its own session on this computer. Its files stay on the Key, and nothing is left here when it is removed."))
+    badgeGroup.Root.SetVisible(false)
+    page.AddGroup(badgeGroup.Root)
+
+    sintyKeyStatesEdit(id, fn(&s sintyKeyPageState) void capture(runningVisible) {
+        s.runningVisible = runningVisible
+        s.badgeReverting = false
+    })
+
+    const result = SintyKeyPage {
+        Page = page
+        View = viewArg
+        Id = id
+        Empty = empty
+        RunningGroup = runningGroup
+        DrivesGroup = drivesGroup
+        TrustedGroup = trustedGroup
+        BadgeGroup = badgeGroup
+        RescueGroup = rescueGroup
+    }
+
+    const media = services.RemovableMonitorDefault()
+    const mediaHandler = media.OnChanged(fn() void capture(result) { result.refresh() })
+    discard page.Root.OnDestroy(fn() void capture(media, mediaHandler) { media.Disconnect(mediaHandler) })
+
+    if runningVisible { result.refreshRescue() }
+    result.refreshTrusted()
+    result.refreshBadge()
+    result.refresh()
+    result
+}
+
+/// SidebarPages.SintyKeyMakePage.
+struct SintyKeyMakePage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyMakePage {
+        SintyKeyMakePage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            Drive = self.Drive.Clone()
+        }
+    }
+
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    Drive KeyDrive
+
+    fn choice(self, viewArg SettingsView, drive KeyDrive, title String, subtitle String, icon String, kind i32) sinty.ActionRow {
+        const row = KeyRow(title, subtitle, icon)
+        row.Row.SetActivatable(true)
+        const chevron = sit.NewImageFromIconName("go-next-symbolic")
+        row.AddSuffix(chevron.AsWidget())
+        const device = text.Copy(drive.Device)
+        const driveName = text.Copy(drive.Name)
+        const viewCb = viewArg.share()
+        const driveCb = drive.Clone()
+        discard row.OnActivated(fn() void capture($viewCb, $driveCb, kind, $device, $driveName) {
+            const viewHealth = viewCb.share()
+            const driveHealth = driveCb.Clone()
+            services.DriveHealthLookup(device, fn(healthOpt Option<services.DriveHealth>) void capture($viewHealth, $driveHealth, kind, $driveName) {
+                    match healthOpt {
+                        Some(health): {
+                            if !health.Troubled() {
+                                openKind(viewHealth, driveHealth, kind)
+                                return
+                            }
+                            const app = sit.ApplicationGetDefault()
+                            const titleText = gio.StrdupPrintf(gio.Gettext("Use %s Anyway?"), [gio.PrintfS(driveName)])
+                            const message = gio.StrdupPrintf("%s\n\n%s", [gio.PrintfS(health.Explain()), gio.PrintfS(gio.Gettext("A Key on this drive may stop working and take your files with it."))])
+                            const dlg = sinty.NewShellConfirmDialog(app, titleText, text.Copy(health.IconName()), message, gio.Gettext("Use Anyway"), .Destructive)
+                            const dialogDrive = driveHealth.Clone()
+                            const viewDlg = viewHealth.share()
+                            discard dlg.OnResponse(fn(response sinty.ConfirmResponse) void capture($viewDlg, $dialogDrive, kind) {
+                                    if response == .Primary { openKind(viewDlg, dialogDrive, kind) }
+                                })
+                            dlg.Present()
+                        }
+                        None: {
+                            openKind(viewHealth, driveHealth, kind)
+                        }
+                    }
+                })
+        })
+        row
+    }
+}
+
+/// new SidebarPages.SintyKeyMakePage(view, drive).
+fn NewSintyKeyMakePage(viewArg SettingsView, drive KeyDrive) SintyKeyMakePage {
+    const page = NewSettingsPage(gio.Gettext("Make a Sinty Key"))
+    const id = sintyKeyPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Choose a Kind of Key"),
+        gio.StrdupPrintf(gio.Gettext("Everything on %s is erased."), [gio.PrintfS(drive.Name)]))
+    const result = SintyKeyMakePage { Page = page View = viewArg Id = id Drive = drive.Clone() }
+    group.AddRow(result.choice(viewArg, drive, gio.Gettext("Key for Your Files"),
+            gio.Gettext("Your files encrypted with a PIN, opened on any Sinty OS computer"), "sinty-key-new", 0).Row)
+    group.AddRow(result.choice(viewArg, drive, gio.Gettext("Startup Key"),
+            gio.Gettext("Sinty OS from this computer, started on any computer from the drive"), "sinty-key-startup", 1).Row)
+    group.AddRow(result.choice(viewArg, drive, gio.Gettext("Restore a Key"),
+            "", "sinty-key-restore", 2).Row)
+    page.AddGroup(group.Root)
+    result
+}
+
+fn openKind(viewArg SettingsView, drive KeyDrive, kind i32) void {
+    if kind == 0 {
+        const created = NewSintyKeyCreatePage(viewArg, drive)
+        created.SetBackVisible(true)
+        const viewBack = viewArg.share()
+        const driveBack = drive.Clone()
+        discard created.Page.OnBackClicked(fn() void capture($viewBack, $driveBack) {
+            const back = NewSintyKeyMakePage(viewBack, driveBack)
+            back.SetBackVisible(true)
+            const viewBack2 = viewBack.share()
+            discard back.Page.OnBackClicked(fn() void capture($viewBack2) {
+                    SintyKeyPageOpen(viewBack2)
+                })
+            viewBack.OpenSubpage(back.AsWidget(), "sinty-key-make")
+        })
+        viewArg.OpenSubpage(created.AsWidget(), "sinty-key-make-0")
+        return
+    }
+    if kind == 1 {
+        const boot = NewSintyKeyBootPage(viewArg, drive)
+        boot.SetBackVisible(true)
+        const viewBack = viewArg.share()
+        const driveBack = drive.Clone()
+        discard boot.Page.OnBackClicked(fn() void capture($viewBack, $driveBack) {
+            const back = NewSintyKeyMakePage(viewBack, driveBack)
+            back.SetBackVisible(true)
+            const viewBack2 = viewBack.share()
+            discard back.Page.OnBackClicked(fn() void capture($viewBack2) {
+                    SintyKeyPageOpen(viewBack2)
+                })
+            viewBack.OpenSubpage(back.AsWidget(), "sinty-key-make")
+        })
+        viewArg.OpenSubpage(boot.AsWidget(), "sinty-key-make-1")
+        return
+    }
+    const restore = NewSintyKeyRestorePage(viewArg, drive)
+    restore.SetBackVisible(true)
+    const viewBack = viewArg.share()
+    const driveBack = drive.Clone()
+    discard restore.Page.OnBackClicked(fn() void capture($viewBack, $driveBack) {
+        const back = NewSintyKeyMakePage(viewBack, driveBack)
+        back.SetBackVisible(true)
+        const viewBack2 = viewBack.share()
+        discard back.Page.OnBackClicked(fn() void capture($viewBack2) {
+                SintyKeyPageOpen(viewBack2)
+            })
+        viewBack.OpenSubpage(back.AsWidget(), "sinty-key-make")
+    })
+    viewArg.OpenSubpage(restore.AsWidget(), "sinty-key-make-2")
+}
+
+struct sintyKeyBootState {
+    drive KeyDrive
+    archs col.Vec<String>
+    arch String
+    hasArchRow bool
+    archRow sinty.SelectionRow
+}
+
+@threadlocal
+var sintyKeyBootSeq u64 = 0
+
+@threadlocal
+var sintyKeyBootStates col.Map<sintyKeyBootState> = col.NewMap<sintyKeyBootState>()
+
+fn sintyKeyBootStatesEdit(id u64, apply fn(&sintyKeyBootState) void) void {
+    sintyKeyBootStates.Edit(fn(&table col.Map<sintyKeyBootState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn sintyKeyBootStateGet(id u64) sintyKeyBootState {
+    var found Option<sintyKeyBootState> = .None
+    sintyKeyBootStates.Edit(fn(&table col.Map<sintyKeyBootState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyBootState) void capture(&found) {
+                found = .Some(sintyKeyBootState {
+                    drive = st.drive.Clone()
+                    archs = col.CloneTexts(st.archs)
+                    arch = text.Copy(st.arch)
+                    hasArchRow = st.hasArchRow
+                    archRow = st.archRow
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: sintyKeyBootState { drive = KeyDrive { Device = "" Name = "" Size = 0 Root = "" Key = false Startup = false } archs = col.NewVec<String>() arch = "" hasArchRow = false archRow = SelectionRowDefault() }
+    }
+}
+
+fn sintyKeyBootArchLabel(a String) String {
+    if a == "aarch64" { return gio.Gettext("ARM Computers") }
+    if a == "x86_64" { return gio.Gettext("Intel and AMD Computers") }
+    text.Copy(a)
+}
+
+fn SelectionRowDefault() sinty.SelectionRow {
+    sinty.NewSelectionRow("", texts.NewList(), "")
+}
+
+/// SidebarPages.SintyKeyBootPage.
+struct SintyKeyBootPage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyBootPage {
+        SintyKeyBootPage {
+            Page = self.Page
+            Id = self.Id
+            Go = self.Go
+            Status = self.Status
+            ProgressRow = self.ProgressRow
+            ProgressBar = self.ProgressBar
+            Group = self.Group
+            ArchGroup = self.ArchGroup
+        }
+    }
+
+    Page SettingsPage
+    Id u64
+    Go sit.Button
+    Status sit.Label
+    ProgressRow sinty.ActionRow
+    ProgressBar sit.ProgressBar
+    Group sinty.PreferencesGroup
+    ArchGroup sinty.PreferencesGroup
+
+    fn foreign(self) bool {
+        const st = sintyKeyBootStateGet(self.Id)
+        if st.archs.Len() == 0 { return false }
+        if st.arch == "" { return false }
+        const first = col.TextAt(st.archs, 0)
+        st.arch != first
+    }
+
+    fn describe(self) void {
+        const st = sintyKeyBootStateGet(self.Id)
+        if self.foreign() {
+            self.Group.SetDescription(gio.StrdupPrintf(gio.Gettext("Sinty OS for %s is downloaded and copied to %s, which then starts those computers from USB. Everything on the drive is erased."),
+                    [gio.PrintfS(sintyKeyBootArchLabel(st.arch)), gio.PrintfS(st.drive.Name)]))
+            return
+        }
+        self.Group.SetDescription(gio.StrdupPrintf(gio.Gettext("Sinty OS from this computer is copied to %s, which then starts any computer that boots from USB. Everything on the drive is erased."),
+                [gio.PrintfS(st.drive.Name)]))
+    }
+
+    fn loadArchs(self) void {
+        const page = self.share()
+        KeyClientDefault().Architectures(fn(result Result<texts.List, KeyError>) void capture(page) {
+            var archs = texts.NewList()
+            match result {
+                Ok(values): { archs = values.Copy() }
+                Err(err): {
+                    discard err
+                    return
+                }
+            }
+            var archVec = col.NewVec<String>()
+            var ai = 0
+            while ai < archs.Len() {
+                const a = archs.At(ai)
+                ai = ai + 1
+                archVec.Push(text.Copy(a))
+            }
+            if archVec.Len() < 2 { return }
+            var labels = texts.NewList()
+            var li = 0
+            while li < archVec.Len() {
+                labels.Append(sintyKeyBootArchLabel(col.TextAt(archVec, li)))
+                li = li + 1
+            }
+            const first = col.TextAt(archVec, 0)
+            const firstCopy = text.Copy(first)
+            sintyKeyBootStatesEdit(page.Id, fn(&s sintyKeyBootState) void capture(archVec, firstCopy) {
+                    var freshArchs = col.NewVec<String>()
+                    archVec.Each(fn(index i32, item String) void capture(&freshArchs) {
+                        discard index
+                        freshArchs.Push(text.Copy(item))
+                    })
+                    s.archs = freshArchs
+                    s.arch = text.Copy(firstCopy)
+                })
+            const archRow = sinty.NewSelectionRow(gio.Gettext("Starts"), labels, labels.At(0))
+            sintyKeyBootStatesEdit(page.Id, fn(&s sintyKeyBootState) void capture(archRow) {
+                    s.hasArchRow = true
+                    s.archRow = archRow
+                })
+            const pageRow = page.share()
+            archRow.OnSelected(fn(item String) void capture($pageRow, $labels) {
+                    const cur = sintyKeyBootStateGet(pageRow.Id)
+                    var i = 0
+                    while i < labels.Len() {
+                        if labels.At(i) == item {
+                            if i < cur.archs.Len() {
+                                const picked = col.TextAt(cur.archs, i)
+                                sintyKeyBootStatesEdit(pageRow.Id, fn(&s sintyKeyBootState) void capture(picked) {
+                                        s.arch = text.Copy(picked)
+                                    })
+                            }
+                        }
+                        i = i + 1
+                    }
+                    pageRow.describe()
+                })
+            page.ArchGroup.AddRow(archRow.Row())
+            page.ArchGroup.Root.SetVisible(true)
+        })
+    }
+
+    fn make(self) void {
+        const selfRef = self.share()
+        const st = sintyKeyBootStateGet(self.Id)
+        const device = text.Copy(st.drive.Device)
+        const arch = text.Copy(st.arch)
+        const isForeign = self.foreign()
+        self.Go.SetSensitive(false)
+        if st.hasArchRow {
+            st.archRow.Expander.Action.Row.SetSensitive(false)
+        }
+        self.Status.SetVisible(true)
+        if isForeign {
+            self.Status.SetLabel(gio.StrdupPrintf(gio.Gettext("Downloading Sinty OS for %s. This takes a while, keep the drive connected…"), [gio.PrintfS(sintyKeyBootArchLabel(arch))]))
+        } else {
+            self.Status.SetLabel(gio.Gettext("Copying Sinty OS. This takes a few minutes, keep the drive connected…"))
+        }
+        const ticket = SidebarWaitDefault().Begin(self.Page.AsWidget(), gio.Gettext("Making a Startup Key"), "drive-removable-media-symbolic", fn() void {}, false, false)
+        self.ProgressBar.SetFraction(0.0)
+        self.ProgressRow.SetSubtitle("")
+        const check = FollowDriveCheck(device, fn(p u32) void capture(selfRef) {
+            selfRef.ProgressRow.Row.SetVisible(p < 100)
+            selfRef.ProgressRow.SetTitle(gio.Gettext("Checking the Drive"))
+            selfRef.ProgressBar.SetFraction(f64.From(p) / 100.0)
+            selfRef.ProgressRow.SetSubtitle(gio.StrdupPrintf("%u%%", [gio.PrintfU(u64.From(p))]))
+        })
+        const page = self.share()
+        if isForeign {
+            KeyClientDefault().MakeBootableFor(device, arch, fn(problem Option<KeyError>) void capture($page, $ticket, check, isForeign) {
+                page.makeDone(isForeign, ticket, check, problem)
+            })
+            return
+        }
+        KeyClientDefault().MakeBootable(device, fn(problem Option<KeyError>) void capture($page, $ticket, check, isForeign) {
+            page.makeDone(isForeign, ticket, check, problem)
+        })
+    }
+
+    fn makeDone(self, isForeign bool, ticket SidebarWaitTicket, check u32, problem Option<KeyError>) void {
+        match problem {
+            Some(err): {
+                self.Status.SetLabel(err.Message)
+                self.Go.SetSensitive(true)
+            }
+            None: {
+                self.Status.SetLabel(gio.Gettext("The Startup Key is ready. Start a computer from it to use Sinty OS."))
+            }
+        }
+        StopDriveCheck(check)
+        const st = sintyKeyBootStateGet(self.Id)
+        if st.hasArchRow {
+            st.archRow.Expander.Action.Row.SetSensitive(true)
+        }
+        self.ProgressRow.Row.SetVisible(false)
+        discard isForeign
+        ticket.End("")
+    }
+}
+
+/// new SidebarPages.SintyKeyBootPage(view, drive).
+fn NewSintyKeyBootPage(viewArg SettingsView, drive KeyDrive) SintyKeyBootPage {
+    discard viewArg
+    const page = NewSettingsPage(gio.Gettext("Startup Key"))
+    const id = sintyKeyBootSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    sintyKeyBootStatesEdit(id, fn(&s sintyKeyBootState) void capture(drive) {
+        s.drive = drive.Clone()
+        s.archs = col.NewVec<String>()
+        s.arch = ""
+        s.hasArchRow = false
+    })
+    const archGroup = sinty.NewPreferencesGroup(gio.Gettext("Computer"))
+    archGroup.Root.SetVisible(false)
+    page.AddGroup(archGroup.Root)
+    const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Copy Sinty OS"), "")
+    const row = KeyRow(drive.Name, shellFormatSize(drive.Size), "sinty-key-startup")
+    const go = RowButton(gio.Gettext("Erase and Copy"), true)
+    go.AddCssClass("destructive-action")
+    row.AddSuffix(go)
+    group.AddRow(row.Row)
+    const progressRow = sinty.NewActionRow(gio.Gettext("Copying"), "")
+    const progressBar = sit.NewProgressBar()
+    progressBar.SetValign(.Center)
+    progressBar.SetSizeRequest(120, -1)
+    progressRow.AddSuffix(progressBar.AsWidget())
+    progressRow.Row.SetVisible(false)
+    group.AddRow(progressRow.Row)
+    const status = StatusLabel()
+    group.AddRow(status.AsWidget())
+    page.AddGroup(group.Root)
+    const result = SintyKeyBootPage {
+        Page = page
+        Id = id
+        Go = go
+        Status = status
+        ProgressRow = progressRow
+        ProgressBar = progressBar
+        Group = group
+        ArchGroup = archGroup
+    }
+    result.describe()
+    discard go.OnClicked(fn() void capture(result) { result.make() })
+    const device = text.Copy(drive.Device)
+    const handler = KeyClientDefault().OnProgress(fn(progress KeyProgress) void capture(result, $device) {
+        if progress.Device != device { return }
+        result.ProgressRow.Row.SetVisible(true)
+        result.ProgressRow.SetTitle(gio.Gettext("Copying"))
+        var percent = progress.Percent
+        if percent > 100 { percent = 100 }
+        result.ProgressBar.SetFraction(f64.From(percent) / 100.0)
+        result.ProgressRow.SetSubtitle(gio.StrdupPrintf("%u%%", [gio.PrintfU(u64.From(percent))]))
+    })
+    discard page.Root.OnDestroy(fn() void capture(handler) {
+        KeyClientDefault().DisconnectProgress(handler)
+    })
+    result.loadArchs()
+    result
+}
+
+struct sintyKeyOpenState {
+    drive KeyDrive
+}
+
+@threadlocal
+var sintyKeyOpenSeq u64 = 0
+
+@threadlocal
+var sintyKeyOpenStates col.Map<sintyKeyOpenState> = col.NewMap<sintyKeyOpenState>()
+
+fn sintyKeyOpenStateGet(id u64) KeyDrive {
+    var out Option<KeyDrive> = .None
+    sintyKeyOpenStates.Edit(fn(&table col.Map<sintyKeyOpenState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyOpenState) void capture(&out) { out = .Some(st.drive.Clone()) })
+    })
+    match out {
+        Some(d): d
+        None: KeyDrive { Device = "" Name = "" Size = 0 Root = "" Key = false Startup = false }
+    }
+}
+
+/// SidebarPages.SintyKeyOpenPage.
+struct SintyKeyOpenPage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyOpenPage {
+        SintyKeyOpenPage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            Pin = self.Pin
+            Status = self.Status
+            Go = self.Go
+        }
+    }
+
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    Pin sinty.EntryRow
+    Status sit.Label
+    Go sit.Button
+
+    fn unlock(self) void {
+        const selfRef = self.share()
+        const drive = sintyKeyOpenStateGet(self.Id)
+        const device = text.Copy(drive.Device)
+        const pinText = text.Copy(self.Pin.Text())
+        self.Go.SetSensitive(false)
+        self.Status.SetVisible(true)
+        self.Status.SetLabel(gio.Gettext("Opening…"))
+        KeyClientDefault().Open(device, pinText, fn(result Result<String, KeyError>) void capture(selfRef) {
+            match result {
+                Ok(root): {
+                    selfRef.Pin.SetText("")
+                    const detail = NewSintyKeyDetailPage(selfRef.View, root)
+                    detail.SetBackVisible(true)
+                    const viewRef = selfRef.View
+                    discard detail.Page.OnBackClicked(fn() void capture(viewRef) {
+                            SintyKeyPageOpen(viewRef)
+                        })
+                    selfRef.View.OpenSubpage(detail.AsWidget(), "sinty-key-detail")
+                }
+                Err(err): {
+                    selfRef.Status.SetLabel(err.Message)
+                    selfRef.Go.SetSensitive(true)
+                }
+            }
+        })
+    }
+}
+
+/// new SidebarPages.SintyKeyOpenPage(view, drive).
+fn NewSintyKeyOpenPage(viewArg SettingsView, drive KeyDrive) SintyKeyOpenPage {
+    const page = NewSettingsPage(gio.Gettext("Open the Sinty Key"))
+    const id = sintyKeyOpenSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    sintyKeyOpenStates.Edit(fn(&table col.Map<sintyKeyOpenState>) void capture(id, drive) {
+        table.Set(format.U64(id), sintyKeyOpenState { drive = drive.Clone() })
+    })
+    const group = sinty.NewPreferencesGroup(drive.Name)
+    const pin = sinty.NewPasswordRow(gio.Gettext("PIN"), "")
+    const go = RowButton(gio.Gettext("Open"), true)
+    pin.AddSuffix(go)
+    const status = StatusLabel()
+    group.AddRow(pin.Row)
+    group.AddRow(status.AsWidget())
+    page.AddGroup(group.Root)
+    const result = SintyKeyOpenPage { Page = page View = viewArg Id = id Pin = pin Status = status Go = go }
+    discard go.OnClicked(fn() void capture(result) { result.unlock() })
+    pin.OnEntryActivated(fn() void capture(result) { result.unlock() })
+    result
+}
+
+struct sintyKeyCreateState {
+    drive KeyDrive
+}
+
+@threadlocal
+var sintyKeyCreateSeq u64 = 0
+
+@threadlocal
+var sintyKeyCreateStates col.Map<sintyKeyCreateState> = col.NewMap<sintyKeyCreateState>()
+
+fn sintyKeyCreateStateGet(id u64) KeyDrive {
+    var out Option<KeyDrive> = .None
+    sintyKeyCreateStates.Edit(fn(&table col.Map<sintyKeyCreateState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyCreateState) void capture(&out) { out = .Some(st.drive.Clone()) })
+    })
+    match out {
+        Some(d): d
+        None: KeyDrive { Device = "" Name = "" Size = 0 Root = "" Key = false Startup = false }
+    }
+}
+
+/// SidebarPages.SintyKeyCreatePage.
+struct SintyKeyCreatePage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyCreatePage {
+        SintyKeyCreatePage {
+            Page = self.Page
+            Id = self.Id
+            Pin = self.Pin
+            Again = self.Again
+            Make = self.Make
+            Status = self.Status
+            Form = self.Form
+        }
+    }
+
+    Page SettingsPage
+    Id u64
+    Pin sinty.EntryRow
+    Again sinty.EntryRow
+    Make sit.Button
+    Status sit.Label
+    Form sinty.PreferencesGroup
+
+    fn create(self) void {
+        const selfRef = self.share()
+        const st = sintyKeyCreateStateGet(self.Id)
+        const device = text.Copy(st.Device)
+        const pinText = text.Copy(self.Pin.Text())
+        self.Status.SetVisible(true)
+        if shellStrLen(pinText) < 4 {
+            self.Status.SetLabel(gio.Gettext("The PIN needs at least 4 characters."))
+            return
+        }
+        if pinText != self.Again.Text() {
+            self.Status.SetLabel(gio.Gettext("The two PINs are different."))
+            return
+        }
+        self.Make.SetSensitive(false)
+        self.Status.SetLabel(gio.Gettext("Making the Key…"))
+        const check = FollowDriveCheck(device, fn(p u32) void capture(selfRef) {
+            if p < 100 {
+                selfRef.Status.SetLabel(gio.StrdupPrintf(gio.Gettext("Checking the drive, %u%%…"), [gio.PrintfU(u64.From(p))]))
+                return
+            }
+            selfRef.Status.SetLabel(gio.Gettext("Making the Key…"))
+        })
+        KeyClientDefault().Prepare(device, fn(prepared Result<String, KeyError>) void capture(selfRef, $pinText, check) {
+            match prepared {
+                Ok(root): {
+                    KeyClientDefault().Create(root, pinText, fn(created Result<String, KeyError>) void capture(selfRef, check) {
+                            match created {
+                                Ok(code): {
+                                    selfRef.Pin.SetText("")
+                                    selfRef.Again.SetText("")
+                                    selfRef.Form.Root.SetVisible(false)
+                                    selfRef.showCode(code)
+                                }
+                                Err(err): {
+                                    selfRef.Status.SetLabel(err.Message)
+                                    selfRef.Make.SetSensitive(true)
+                                }
+                            }
+                            StopDriveCheck(check)
+                        })
+                }
+                Err(err): {
+                    selfRef.Status.SetLabel(err.Message)
+                    selfRef.Make.SetSensitive(true)
+                    StopDriveCheck(check)
+                }
+            }
+        })
+    }
+
+    fn showCode(self, code String) void {
+        self.Page.AddGroup(CodeGroup(code, self.Page.AsWidget()).Root)
+    }
+}
+
+/// new SidebarPages.SintyKeyCreatePage(view, drive).
+fn NewSintyKeyCreatePage(viewArg SettingsView, drive KeyDrive) SintyKeyCreatePage {
+    discard viewArg
+    const page = NewSettingsPage(gio.Gettext("Key for Your Files"))
+    const id = sintyKeyCreateSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    sintyKeyCreateStates.Edit(fn(&table col.Map<sintyKeyCreateState>) void capture(id, drive) {
+        table.Set(format.U64(id), sintyKeyCreateState { drive = drive.Clone() })
+    })
+    const form = sinty.NewDescribedPreferencesGroup(gio.Gettext("Choose a PIN"),
+        gio.StrdupPrintf(gio.Gettext("Everything on %s is erased. Files you put in its Data folder are encrypted."), [gio.PrintfS(drive.Name)]))
+    const pin = sinty.NewPasswordRow(gio.Gettext("PIN"), "")
+    const again = sinty.NewPasswordRow(gio.Gettext("Repeat PIN"), "")
+    const make = RowButton(gio.Gettext("Make Key"), true)
+    again.AddSuffix(make)
+    const status = StatusLabel()
+    form.AddRow(pin.Row)
+    form.AddRow(again.Row)
+    form.AddRow(status.AsWidget())
+    page.AddGroup(form.Root)
+    const result = SintyKeyCreatePage { Page = page Id = id Pin = pin Again = again Make = make Status = status Form = form }
+    discard make.OnClicked(fn() void capture(result) { result.create() })
+    again.OnEntryActivated(fn() void capture(result) { result.create() })
+    result
+}
+
+/// SidebarPages.code_group.
+fn CodeGroup(code String, owner sit.WidgetRef) sinty.PreferencesGroup {
+    const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Recovery Code"),
+        gio.Gettext("Write it down and keep it apart from the Key. It is the only way back in if you forget the PIN or lose the Key."))
+    const row = sinty.NewActionRow(code, "")
+    row.SetIconName("dialog-password-symbolic")
+    const copy = sit.NewButtonFromIconName("edit-copy-symbolic")
+    copy.AddCssClass("flat")
+    copy.SetValign(.Center)
+    copy.SetTooltipText(gio.Gettext("Copy"))
+    const codeCopy = text.Copy(code)
+    discard copy.OnClicked(fn() void capture(owner, $codeCopy) {
+        owner.GetClipboard().SetText(codeCopy)
+    })
+    row.AddSuffix(copy)
+    group.AddRow(row.Row)
+    group
+}
+
+struct sintyKeyRestoreState {
+    drive KeyDrive
+    hasSource bool
+    source String
+}
+
+@threadlocal
+var sintyKeyRestoreSeq u64 = 0
+
+@threadlocal
+var sintyKeyRestoreStates col.Map<sintyKeyRestoreState> = col.NewMap<sintyKeyRestoreState>()
+
+fn sintyKeyRestoreStateGet(id u64) sintyKeyRestoreState {
+    var found Option<sintyKeyRestoreState> = .None
+    sintyKeyRestoreStates.Edit(fn(&table col.Map<sintyKeyRestoreState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyRestoreState) void capture(&found) {
+                found = .Some(sintyKeyRestoreState { drive = st.drive.Clone() hasSource = st.hasSource source = text.Copy(st.source) })
+            })
+    })
+    match found {
+        Some(v): v
+        None: sintyKeyRestoreState { drive = KeyDrive { Device = "" Name = "" Size = 0 Root = "" Key = false Startup = false } hasSource = false source = "" }
+    }
+}
+
+/// SidebarPages.SintyKeyRestorePage.
+struct SintyKeyRestorePage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyRestorePage {
+        SintyKeyRestorePage {
+            Page = self.Page
+            Id = self.Id
+            FileRow = self.FileRow
+            Code = self.Code
+            Pin = self.Pin
+            Again = self.Again
+            Go = self.Go
+            Status = self.Status
+            Form = self.Form
+        }
+    }
+
+    Page SettingsPage
+    Id u64
+    FileRow sinty.ActionRow
+    Code sinty.EntryRow
+    Pin sinty.EntryRow
+    Again sinty.EntryRow
+    Go sit.Button
+    Status sit.Label
+    Form sinty.PreferencesGroup
+
+    fn chooseFile(self) void {
+        const selfRef = self.share()
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(gio.Gettext("Choose a Backup"))
+        SidebarWaitChooseFile(self.Page.Root.AsWidget(), dialog, .None, fn(file Option<String>, problem String) void capture(selfRef) {
+            discard problem
+            var chosen = ""
+            match file {
+                Some(value): { chosen = text.Copy(value) }
+                None: { return }
+            }
+            if chosen == "" { return }
+            const path = text.Copy(chosen)
+            sintyKeyRestoreStatesEditSource(selfRef.Id, path)
+            selfRef.FileRow.SetSubtitle(gio.PathBasename(path))
+        })
+    }
+
+    fn restore(self) void {
+        const selfRef = self.share()
+        const st = sintyKeyRestoreStateGet(self.Id)
+        const device = text.Copy(st.drive.Device)
+        const source = text.Copy(st.source)
+        const codeText = text.Copy(self.Code.Text())
+        const pinText = text.Copy(self.Pin.Text())
+        self.Status.SetVisible(true)
+        if !st.hasSource {
+            self.Status.SetLabel(gio.Gettext("Choose the backup file first."))
+            return
+        }
+        if shellStrLen(pinText) < 4 {
+            self.Status.SetLabel(gio.Gettext("The PIN needs at least 4 characters."))
+            return
+        }
+        if pinText != self.Again.Text() {
+            self.Status.SetLabel(gio.Gettext("The two PINs are different."))
+            return
+        }
+        self.Go.SetSensitive(false)
+        self.Status.SetLabel(gio.Gettext("Restoring…"))
+        KeyClientDefault().Prepare(device, fn(prepared Result<String, KeyError>) void capture(selfRef, $source, $codeText, $pinText) {
+            match prepared {
+                Ok(root): {
+                    KeyClientDefault().Restore(source, codeText, root, pinText, fn(restored Result<String, KeyError>) void capture(selfRef) {
+                            match restored {
+                                Ok(fresh): {
+                                    selfRef.Pin.SetText("")
+                                    selfRef.Again.SetText("")
+                                    selfRef.Code.SetText("")
+                                    selfRef.Form.Root.SetVisible(false)
+                                    selfRef.Page.AddGroup(CodeGroup(fresh, selfRef.Page.AsWidget()).Root)
+                                }
+                                Err(err): {
+                                    selfRef.Status.SetLabel(err.Message)
+                                    selfRef.Go.SetSensitive(true)
+                                }
+                            }
+                        })
+                }
+                Err(err): {
+                    selfRef.Status.SetLabel(err.Message)
+                    selfRef.Go.SetSensitive(true)
+                }
+            }
+        })
+    }
+}
+
+fn sintyKeyRestoreStatesEditSource(id u64, path String) void {
+    sintyKeyRestoreStates.Edit(fn(&table col.Map<sintyKeyRestoreState>) void capture(id, path) {
+        discard table.Edit(format.U64(id), fn(&s sintyKeyRestoreState) void capture(path) {
+                s.hasSource = true
+                s.source = text.Copy(path)
+            })
+    })
+}
+
+/// new SidebarPages.SintyKeyRestorePage(view, drive).
+fn NewSintyKeyRestorePage(viewArg SettingsView, drive KeyDrive) SintyKeyRestorePage {
+    discard viewArg
+    const page = NewSettingsPage(gio.Gettext("Restore a Sinty Key"))
+    const id = sintyKeyRestoreSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    sintyKeyRestoreStates.Edit(fn(&table col.Map<sintyKeyRestoreState>) void capture(id, drive) {
+        table.Set(format.U64(id), sintyKeyRestoreState { drive = drive.Clone() hasSource = false source = "" })
+    })
+    const form = sinty.NewDescribedPreferencesGroup(gio.Gettext("Restore from a Backup"),
+        gio.StrdupPrintf(gio.Gettext("Everything on %s is erased, then the files of the backup go into its Data folder. It becomes a new Key with a new PIN and a new recovery code."), [gio.PrintfS(drive.Name)]))
+    const fileRow = sinty.NewActionRow(gio.Gettext("Backup File"), gio.Gettext("None chosen"))
+    fileRow.SetIconName("document-open-symbolic")
+    const choose = RowButton(gio.Gettext("Choose…"), false)
+    const code = sinty.NewEntryRow(gio.Gettext("Recovery Code"), "")
+    code.Entry.SetPlaceholderText("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX")
+    const pin = sinty.NewPasswordRow(gio.Gettext("New PIN"), "")
+    const again = sinty.NewPasswordRow(gio.Gettext("Repeat New PIN"), "")
+    const go = RowButton(gio.Gettext("Restore"), true)
+    again.AddSuffix(go)
+    const status = StatusLabel()
+    fileRow.AddSuffix(choose)
+    form.AddRow(fileRow.Row)
+    form.AddRow(code.Row)
+    form.AddRow(pin.Row)
+    form.AddRow(again.Row)
+    form.AddRow(status.AsWidget())
+    page.AddGroup(form.Root)
+    const result = SintyKeyRestorePage { Page = page Id = id FileRow = fileRow Code = code Pin = pin Again = again Go = go Status = status Form = form }
+    discard choose.OnClicked(fn() void capture(result) { result.chooseFile() })
+    discard go.OnClicked(fn() void capture(result) { result.restore() })
+    again.OnEntryActivated(fn() void capture(result) { result.restore() })
+    result
+}
+
+struct sintyKeyDetailState {
+    drive String
+    pinCache String
+    moving bool
+    confirmDelete String
+    strong bool
+    hasDrop bool
+    dropButton sit.Button
+    dropRow sinty.ActionRow
+}
+
+@threadlocal
+var sintyKeyDetailSeq u64 = 0
+
+@threadlocal
+var sintyKeyDetailStates col.Map<sintyKeyDetailState> = col.NewMap<sintyKeyDetailState>()
+
+fn sintyKeyDetailStatesEdit(id u64, apply fn(&sintyKeyDetailState) void) void {
+    sintyKeyDetailStates.Edit(fn(&table col.Map<sintyKeyDetailState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn sintyKeyDetailStateGet(id u64) sintyKeyDetailState {
+    var found Option<sintyKeyDetailState> = .None
+    sintyKeyDetailStates.Edit(fn(&table col.Map<sintyKeyDetailState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st sintyKeyDetailState) void capture(&found) {
+                found = .Some(sintyKeyDetailState {
+                    drive = text.Copy(st.drive)
+                    pinCache = text.Copy(st.pinCache)
+                    moving = st.moving
+                    confirmDelete = text.Copy(st.confirmDelete)
+                    strong = st.strong
+                    hasDrop = st.hasDrop
+                    dropButton = st.dropButton
+                    dropRow = st.dropRow
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: sintyKeyDetailState {
+            drive = ""
+            pinCache = ""
+            moving = false
+            confirmDelete = ""
+            strong = false
+            hasDrop = false
+            dropButton = sit.NewButton()
+            dropRow = sinty.NewActionRow("", "")
+        }
+    }
+}
+
+/// SidebarPages.SintyKeyDetailPage.
+struct SintyKeyDetailPage {
+    fn AsWidget(self) sit.WidgetRef { self.Page.AsWidget() }
+    fn SetBackVisible(self, visible bool) void { self.Page.SetBackVisible(visible) }
+
+    fn share(self) SintyKeyDetailPage {
+        SintyKeyDetailPage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            StateGroup = self.StateGroup
+            HomeGroup = self.HomeGroup
+            HomeStatus = self.HomeStatus
+            ComputersGroup = self.ComputersGroup
+            SecurityGroup = self.SecurityGroup
+            PinGroup = self.PinGroup
+            RecoveryGroup = self.RecoveryGroup
+            BackupGroup = self.BackupGroup
+        }
+    }
+
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    StateGroup sinty.PreferencesGroup
+    HomeGroup sinty.PreferencesGroup
+    HomeStatus sit.Label
+    ComputersGroup sinty.PreferencesGroup
+    SecurityGroup sinty.PreferencesGroup
+    PinGroup sinty.PreferencesGroup
+    RecoveryGroup sinty.PreferencesGroup
+    BackupGroup sinty.PreferencesGroup
+
+    fn refresh(self) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        self.StateGroup.Clear()
+        self.ComputersGroup.Clear()
+        self.refreshSecurity()
+        KeyClientDefault().Inspect(drive, fn(result Result<KeyInfo, KeyError>) void capture(selfRef) {
+            match result {
+                Ok(info): {
+                    selfRef.fillRefresh(info)
+                }
+                Err(err): {
+                    const row = sinty.NewActionRow(err.Message, "")
+                    row.SetIconName("dialog-warning-symbolic")
+                    selfRef.StateGroup.AddRow(row.Row)
+                    selfRef.ComputersGroup.Root.SetVisible(false)
+                    selfRef.SecurityGroup.Root.SetVisible(false)
+                }
+            }
+        })
+    }
+
+    fn fillRefresh(self, info KeyInfo) void {
+        const selfRef = self.share()
+        if info.Unlocked() {
+            var sub = gio.Gettext("Your files in the Data folder are available.")
+            var icon = "sinty-key-open"
+            if info.Mode == "guest" {
+                sub = gio.Gettext("Your files in the Data folder are available. This computer is not remembered, so the PIN is the only protection here.")
+                icon = "sinty-key-guest"
+            }
+            const row = KeyRow(SintyKeyPageStateText(info), sub, icon)
+            const lockBtn = RowButton(gio.Gettext("Lock"), false)
+            discard lockBtn.OnClicked(fn() void capture(selfRef) {
+                selfRef.lockKey()
+            })
+            row.AddSuffix(lockBtn)
+            self.StateGroup.AddRow(row.Row)
+            self.refreshHome()
+        } else {
+            self.HomeGroup.Root.SetVisible(false)
+            const pin = sinty.NewPasswordRow(gio.Gettext("PIN"), "")
+            const open = RowButton(gio.Gettext("Unlock"), true)
+            pin.AddSuffix(open)
+            const status = StatusLabel()
+            self.StateGroup.AddRow(pin.Row)
+            self.StateGroup.AddRow(status.AsWidget())
+            discard open.OnClicked(fn() void capture(selfRef, pin, status, open) {
+                selfRef.unlock(pin, status, open)
+            })
+            pin.OnEntryActivated(fn() void capture(selfRef, pin, status, open) {
+                selfRef.unlock(pin, status, open)
+            })
+        }
+        var here = false
+        var index = 0
+        while index < info.Slots.Len() {
+            const slot = col.At(info.Slots, index)
+            index = index + 1
+            if slot.Here { here = true }
+            var when = ""
+            if slot.LastUsed > 0 {
+                when = SintyKeyFormatWhen(gio.Gettext("Last opened %s"), slot.LastUsed)
+            }
+            var title = text.Copy(slot.Name)
+            if slot.Here {
+                title = gio.StrdupPrintf(gio.Gettext("%s (this computer)"), [gio.PrintfS(slot.Name)])
+            }
+            const row = sinty.NewActionRow(title, when)
+            row.SetIconName("computer-symbolic")
+            const forget = RowButton(gio.Gettext("Forget"), false)
+            forget.AddCssClass("destructive-action")
+            const fp = text.Copy(slot.Fingerprint)
+            discard forget.OnClicked(fn() void capture(selfRef, $fp) {
+                selfRef.forgetComputer(fp)
+            })
+            row.AddSuffix(forget)
+            self.ComputersGroup.AddRow(row.Row)
+        }
+        if !here && info.Unlocked() {
+            const row = sinty.NewActionRow(gio.Gettext("Remember This Computer"), gio.Gettext("Unlock here with the PIN alone, protected by this computer's security chip."))
+            row.SetIconName("computer-symbolic")
+            const remember = RowButton(gio.Gettext("Remember"), false)
+            discard remember.OnClicked(fn() void capture(selfRef) {
+                selfRef.rememberComputer()
+            })
+            row.AddSuffix(remember)
+            self.ComputersGroup.AddRow(row.Row)
+        }
+        self.ComputersGroup.Root.SetVisible(self.ComputersGroup.RowCount() > 0)
+    }
+
+    fn homeSay(self, message String) void {
+        self.HomeStatus.SetLabel(message)
+        self.HomeStatus.SetVisible(message != "")
+    }
+
+    fn refreshHome(self) void {
+        const selfRef = self.share()
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        self.HomeGroup.Clear()
+        KeyClientDefault().MoveHomeState(text.Copy(drive), "to-key", fn(toRes Result<String, KeyError>) void capture(selfRef, $drive) {
+            match toRes {
+                Err(err): {
+                    discard err
+                    selfRef.HomeGroup.Root.SetVisible(false)
+                }
+                Ok(toKey): {
+                    const toKeyInner = text.Copy(toKey)
+                    KeyClientDefault().MoveHomeState(text.Copy(drive), "from-key", fn(fromRes Result<String, KeyError>) void capture(selfRef, $toKeyInner) {
+                            match fromRes {
+                                Err(err): {
+                                    discard err
+                                    selfRef.HomeGroup.Root.SetVisible(false)
+                                }
+                                Ok(fromKey): {
+                                    if text.Equal(toKeyInner, "verified") {
+                                        selfRef.addDoneRow(gio.Gettext("Your Home Is on the Key"), "to-key", gio.Gettext("Delete from This Computer"))
+                                        selfRef.HomeGroup.Root.SetVisible(true)
+                                        return
+                                    }
+                                    if text.Equal(fromKey, "verified") {
+                                        selfRef.addDoneRow(gio.Gettext("Your Home Is on This Computer"), "from-key", gio.Gettext("Delete from the Key"))
+                                        selfRef.HomeGroup.Root.SetVisible(true)
+                                        return
+                                    }
+                                    selfRef.addMoveRow(gio.Gettext("Move Your Home to the Key"), "to-key", text.Equal(toKeyInner, "copying"), "", gio.Gettext("Move"))
+                                    selfRef.addMoveRow(gio.Gettext("Bring Your Home from the Key"), "from-key", text.Equal(fromKey, "copying"), "", gio.Gettext("Bring"))
+                                    selfRef.HomeGroup.Root.SetVisible(true)
+                                }
+                            }
+                        })
+                }
+            }
+        })
+    }
+
+    fn addMoveRow(self, title String, direction String, stopped bool, subtitle String, label String) void {
+        const selfRef = self.share()
+        var sub = text.Copy(subtitle)
+        if stopped { sub = gio.Gettext("Interrupted. It continues where it stopped.") }
+        const row = sinty.NewActionRow(title, sub)
+        row.SetIconName("user-home-symbolic")
+        var goLabel = text.Copy(label)
+        if stopped { goLabel = gio.Gettext("Continue") }
+        const go = RowButton(goLabel, false)
+        const dir = text.Copy(direction)
+        discard go.OnClicked(fn() void capture(selfRef, $dir, row, go) {
+            selfRef.moveHome(dir, row, go)
+        })
+        row.AddSuffix(go)
+        self.HomeGroup.AddRow(row.Row)
+    }
+
+    fn addDoneRow(self, title String, direction String, deleteLabel String) void {
+        const selfRef = self.share()
+        const row = sinty.NewActionRow(title, gio.Gettext("Every file was copied and checked."))
+        row.SetIconName("user-home-symbolic")
+        const keep = RowButton(gio.Gettext("Keep Both"), false)
+        const del = RowButton(deleteLabel, false)
+        del.AddCssClass("destructive-action")
+        const dirKeep = text.Copy(direction)
+        discard keep.OnClicked(fn() void capture(selfRef, $dirKeep) {
+            selfRef.finishMove(dirKeep, false)
+        })
+        const dirDel = text.Copy(direction)
+        discard del.OnClicked(fn() void capture(selfRef, $dirDel, del) {
+            const cur = selfRef.stateConfirm()
+            if cur != dirDel {
+                sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void capture(dirDel) {
+                        s.confirmDelete = text.Copy(dirDel)
+                    })
+                del.SetLabel(gio.Gettext("Delete Now"))
+                if dirDel == "to-key" {
+                    selfRef.homeSay(gio.Gettext("The files are checked once more, then deleted from this computer. Sign out right after."))
+                } else {
+                    selfRef.homeSay(gio.Gettext("The files are checked once more, then deleted from the Key."))
+                }
+                return
+            }
+            sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void {
+                    s.confirmDelete = ""
+                })
+            selfRef.finishMove(dirDel, true)
+        })
+        row.AddSuffix(keep)
+        row.AddSuffix(del)
+        self.HomeGroup.AddRow(row.Row)
+    }
+
+    fn stateConfirm(self) String {
+        text.Copy(sintyKeyDetailStateGet(self.Id).confirmDelete)
+    }
+
+    fn moveHome(self, direction String, row sinty.ActionRow, go sit.Button) void {
+        const selfRef = self.share()
+        if sintyKeyDetailStateGet(self.Id).moving { return }
+        sintyKeyDetailStatesEdit(self.Id, fn(&s sintyKeyDetailState) void { s.moving = true })
+        go.SetSensitive(false)
+        self.homeSay("")
+        row.SetSubtitle(gio.Gettext("Copying…"))
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        const dir = text.Copy(direction)
+        const driveProgress = text.Copy(drive)
+        const handler = KeyClientDefault().OnProgress(fn(progress KeyProgress) void capture(row, $driveProgress) {
+            if !text.Equal(progress.Device, driveProgress) { return }
+            if progress.Percent < 70 {
+                row.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Copying… %u%%"), [gio.PrintfU(u64.From(progress.Percent * 100 / 70))]))
+                return
+            }
+            row.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Checking every file… %u%%"), [gio.PrintfU(u64.From((progress.Percent - 70) * 100 / 30))]))
+        })
+        KeyClientDefault().MoveHome(drive, text.Copy(dir), fn(problem Option<KeyError>) void capture(selfRef, $dir, handler) {
+            match problem {
+                Some(err): { selfRef.homeSay(err.Message) }
+                None: {}
+            }
+            KeyClientDefault().DisconnectProgress(handler)
+            sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void { s.moving = false })
+            selfRef.refreshHome()
+        })
+    }
+
+    fn finishMove(self, direction String, remove bool) void {
+        const selfRef = self.share()
+        if sintyKeyDetailStateGet(self.Id).moving { return }
+        sintyKeyDetailStatesEdit(self.Id, fn(&s sintyKeyDetailState) void { s.moving = true })
+        if remove {
+            self.homeSay(gio.Gettext("Checking and deleting…"))
+        } else {
+            self.homeSay("")
+        }
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        const dir = text.Copy(direction)
+        KeyClientDefault().FinishMove(drive, text.Copy(dir), remove, fn(problem Option<KeyError>) void capture(selfRef, $dir, remove) {
+            match problem {
+                Some(err): { selfRef.homeSay(err.Message) }
+                None: {
+                    if remove && text.Equal(dir, "to-key") {
+                        selfRef.homeSay(gio.Gettext("Your home now lives on the Key. Sign out of this computer."))
+                    }
+                }
+            }
+            sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void { s.moving = false })
+            selfRef.refreshHome()
+        })
+    }
+
+    fn unlock(self, pin sinty.EntryRow, status sit.Label, open sit.Button) void {
+        const selfRef = self.share()
+        const pinText = text.Copy(pin.Text())
+        if pinText == "" { return }
+        open.SetSensitive(false)
+        status.SetVisible(true)
+        if sintyKeyDetailStateGet(self.Id).strong {
+            status.SetLabel(gio.Gettext("Touch the security key when it blinks…"))
+        } else {
+            status.SetLabel(gio.Gettext("Unlocking…"))
+        }
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        KeyClientDefault().Unlock(drive, text.Copy(pinText), fn(result Result<String, KeyError>) void capture(selfRef, pin, status, open, $pinText) {
+            match result {
+                Ok(unlocked): {
+                    discard unlocked
+                    sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void capture(pinText) {
+                            s.pinCache = text.Copy(pinText)
+                        })
+                    selfRef.refresh()
+                }
+                Err(err): {
+                    status.SetLabel(err.Message)
+                    open.SetSensitive(true)
+                }
+            }
+        })
+    }
+
+    fn lockKey(self) void {
+        const selfRef = self.share()
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        KeyClientDefault().Lock(text.Copy(drive), fn(problem Option<KeyError>) void capture(selfRef, $drive) {
+            match problem {
+                Some(err): {
+                    sit.Warning("", gio.StrdupPrintf("lock %s: %s", [gio.PrintfS(drive), gio.PrintfS(err.Message)]))
+                }
+                None: {}
+            }
+            sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void { s.pinCache = "" })
+            selfRef.refresh()
+        })
+    }
+
+    fn rememberComputer(self) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        const pinCache = text.Copy(st.pinCache)
+        KeyClientDefault().Remember(drive, pinCache, "", fn(problem Option<KeyError>) void capture(selfRef) {
+            match problem {
+                Some(err): {
+                    const row = sinty.NewActionRow(err.Message, "")
+                    row.SetIconName("dialog-warning-symbolic")
+                    selfRef.ComputersGroup.AddRow(row.Row)
+                    return
+                }
+                None: {}
+            }
+            selfRef.refresh()
+        })
+    }
+
+    fn forgetComputer(self, fingerprint String) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        const pinCache = text.Copy(st.pinCache)
+        const fp = text.Copy(fingerprint)
+        KeyClientDefault().Forget(drive, pinCache, fp, fn(problem Option<KeyError>) void capture(selfRef) {
+            match problem {
+                Some(err): {
+                    const row = sinty.NewActionRow(err.Message, "")
+                    row.SetIconName("dialog-warning-symbolic")
+                    selfRef.ComputersGroup.AddRow(row.Row)
+                    return
+                }
+                None: {}
+            }
+            selfRef.refresh()
+        })
+    }
+
+    fn refreshSecurity(self) void {
+        const selfRef = self.share()
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        self.SecurityGroup.Clear()
+        KeyClientDefault().SecurityKeys(drive, fn(result Result<col.Vec<SecurityKey>, KeyError>) void capture(selfRef) {
+            var keys = col.NewVec<SecurityKey>()
+            match result {
+                Ok(values): { keys = col.CloneVec(values) }
+                Err(err): {
+                    discard err
+                    selfRef.SecurityGroup.Root.SetVisible(false)
+                    return
+                }
+            }
+            selfRef.SecurityGroup.Root.SetVisible(true)
+            const strong = keys.Len() > 0
+            sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void capture(strong) { s.strong = strong })
+            const dropped = sintyKeyDetailStateGet(selfRef.Id)
+            if dropped.hasDrop {
+                dropped.dropButton.SetVisible(strong)
+                dropped.dropRow.Row.SetVisible(strong)
+            }
+            var index = 0
+            while index < keys.Len() {
+                const k = col.At(keys, index)
+                index = index + 1
+                const when = SintyKeyFormatWhen(gio.Gettext("Added %s"), k.Added)
+                const row = sinty.NewActionRow(k.Name, when)
+                row.SetIconName("security-high-symbolic")
+                const remove = RowButton(gio.Gettext("Remove"), false)
+                remove.AddCssClass("destructive-action")
+                const keyId = text.Copy(k.Id)
+                discard remove.OnClicked(fn() void capture(selfRef, $keyId) {
+                        selfRef.removeSecurityKey(keyId)
+                    })
+                row.AddSuffix(remove)
+                selfRef.SecurityGroup.AddRow(row.Row)
+            }
+            const name = sinty.NewEntryRow(gio.Gettext("Name"), "")
+            var nameText = gio.Gettext("Security Key")
+            if strong { nameText = gio.Gettext("Spare") }
+            name.SetText(nameText)
+            const keyPin = sinty.NewPasswordRow(gio.Gettext("Security Key PIN, if It Has One"), "")
+            var addLabel = gio.Gettext("Add")
+            if strong { addLabel = gio.Gettext("Add Spare") }
+            const add = RowButton(addLabel, false)
+            keyPin.AddSuffix(add)
+            const status = StatusLabel()
+            selfRef.SecurityGroup.AddRow(name.Row)
+            selfRef.SecurityGroup.AddRow(keyPin.Row)
+            selfRef.SecurityGroup.AddRow(status.AsWidget())
+            discard add.OnClicked(fn() void capture(selfRef, name, keyPin, status, add) {
+                    selfRef.addSecurityKey(name, keyPin, status, add)
+                })
+        })
+    }
+
+    fn addSecurityKey(self, name sinty.EntryRow, keyPin sinty.EntryRow, status sit.Label, add sit.Button) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        const pinCache = text.Copy(st.pinCache)
+        const nameText = text.Copy(shellStrTrim(name.Text()))
+        const keyPinText = text.Copy(keyPin.Text())
+        status.SetVisible(true)
+        if pinCache == "" {
+            status.SetLabel(gio.Gettext("Unlock the Key with its PIN first."))
+            return
+        }
+        if nameText == "" {
+            status.SetLabel(gio.Gettext("Give the security key a name."))
+            return
+        }
+        add.SetSensitive(false)
+        if st.strong {
+            status.SetLabel(gio.Gettext("Touch a security key of this Key, then touch the new one…"))
+        } else {
+            status.SetLabel(gio.Gettext("Plug in the security key and touch it when it blinks, up to two times…"))
+        }
+        KeyClientDefault().AddSecurityKey(drive, pinCache, nameText, keyPinText, fn(result Result<String, KeyError>) void capture(selfRef, status, add) {
+            match result {
+                Ok(added): {
+                    discard added
+                    selfRef.refresh()
+                }
+                Err(err): {
+                    status.SetLabel(err.Message)
+                    add.SetSensitive(true)
+                }
+            }
+        })
+    }
+
+    fn removeSecurityKey(self, keyId String) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        const pinCache = text.Copy(st.pinCache)
+        if pinCache == "" {
+            const row = sinty.NewActionRow(gio.Gettext("Unlock the Key with its PIN first."), "")
+            row.SetIconName("dialog-warning-symbolic")
+            self.SecurityGroup.AddRow(row.Row)
+            return
+        }
+        const idCopy = text.Copy(keyId)
+        KeyClientDefault().RemoveSecurityKey(drive, pinCache, idCopy, fn(problem Option<KeyError>) void capture(selfRef) {
+            match problem {
+                Some(err): {
+                    const row = sinty.NewActionRow(err.Message, "")
+                    row.SetIconName("dialog-warning-symbolic")
+                    selfRef.SecurityGroup.AddRow(row.Row)
+                    return
+                }
+                None: {}
+            }
+            selfRef.refresh()
+        })
+    }
+
+    fn buildBackup(self) void {
+        const selfRef = self.share()
+        const pin = sinty.NewPasswordRow(gio.Gettext("PIN"), "")
+        const save = RowButton(gio.Gettext("Back Up…"), false)
+        pin.AddSuffix(save)
+        const status = StatusLabel()
+        self.BackupGroup.AddRow(pin.Row)
+        self.BackupGroup.AddRow(status.AsWidget())
+        discard save.OnClicked(fn() void capture(selfRef, pin, status, save) {
+            selfRef.backUp(pin, status, save)
+        })
+    }
+
+    fn backUp(self, pin sinty.EntryRow, status sit.Label, save sit.Button) void {
+        const selfRef = self.share()
+        const st = sintyKeyDetailStateGet(self.Id)
+        const drive = text.Copy(st.drive)
+        const pinCache = text.Copy(st.pinCache)
+        var secret = text.Copy(pinCache)
+        if pin.Text() != "" { secret = text.Copy(pin.Text()) }
+        status.SetVisible(true)
+        if secret == "" {
+            status.SetLabel(gio.Gettext("Enter the PIN of the Key."))
+            return
+        }
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(gio.Gettext("Save Backup"))
+        dialog.SetInitialName(gio.StrdupPrintf("%s.sintykey", [gio.PrintfS(gio.PathBasename(drive))]))
+        SidebarWaitSaveFile(self.Page.Root.AsWidget(), dialog, .None, fn(file Option<String>, problem String) void capture(selfRef, pin, status, save, $secret, $drive) {
+            if problem != "" {
+                status.SetVisible(false)
+                return
+            }
+            var chosen = ""
+            match file {
+                Some(value): { chosen = text.Copy(value) }
+                None: { return }
+            }
+            if chosen == "" { return }
+            const path = text.Copy(chosen)
+            save.SetSensitive(false)
+            status.SetLabel(gio.Gettext("Backing up…"))
+            KeyClientDefault().Backup(drive, secret, text.Copy(path), fn(problem Option<KeyError>) void capture(pin, status, save, $path) {
+                    match problem {
+                        Some(err): {
+                            status.SetLabel(err.Message)
+                        }
+                        None: {
+                            pin.SetText("")
+                            status.SetLabel(gio.StrdupPrintf(gio.Gettext("Backup saved as %s."), [gio.PrintfS(gio.PathBasename(path))]))
+                        }
+                    }
+                    save.SetSensitive(true)
+                })
+        })
+    }
+
+    fn buildPin(self) void {
+        const selfRef = self.share()
+        const current = sinty.NewPasswordRow(gio.Gettext("Current PIN"), "")
+        const fresh = sinty.NewPasswordRow(gio.Gettext("New PIN"), "")
+        const again = sinty.NewPasswordRow(gio.Gettext("Repeat New PIN"), "")
+        const change = RowButton(gio.Gettext("Change"), false)
+        again.AddSuffix(change)
+        const status = StatusLabel()
+        self.PinGroup.AddRow(current.Row)
+        self.PinGroup.AddRow(fresh.Row)
+        self.PinGroup.AddRow(again.Row)
+        self.PinGroup.AddRow(status.AsWidget())
+        discard change.OnClicked(fn() void capture(selfRef, current, fresh, again, status) {
+            selfRef.changePin(current, fresh, again, status)
+        })
+    }
+
+    fn changePin(self, current sinty.EntryRow, fresh sinty.EntryRow, again sinty.EntryRow, status sit.Label) void {
+        const selfRef = self.share()
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        const freshText = text.Copy(fresh.Text())
+        const currentText = text.Copy(current.Text())
+        status.SetVisible(true)
+        if freshText != again.Text() {
+            status.SetLabel(gio.Gettext("The two PINs are different."))
+            return
+        }
+        KeyClientDefault().ChangePin(drive, currentText, text.Copy(freshText), fn(problem Option<KeyError>) void capture(selfRef, current, fresh, again, status, $freshText) {
+            match problem {
+                Some(err): {
+                    status.SetLabel(err.Message)
+                }
+                None: {
+                    if sintyKeyDetailStateGet(selfRef.Id).pinCache != "" {
+                        sintyKeyDetailStatesEdit(selfRef.Id, fn(&s sintyKeyDetailState) void capture(freshText) {
+                                s.pinCache = text.Copy(freshText)
+                            })
+                    }
+                    current.SetText("")
+                    fresh.SetText("")
+                    again.SetText("")
+                    status.SetLabel(gio.Gettext("PIN changed."))
+                    selfRef.refresh()
+                }
+            }
+        })
+    }
+
+    fn buildRecovery(self) void {
+        const selfRef = self.share()
+        const code = sinty.NewEntryRow(gio.Gettext("Recovery Code"), "")
+        code.Entry.SetPlaceholderText("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX")
+        const fresh = sinty.NewPasswordRow(gio.Gettext("New PIN"), "")
+        const reset = RowButton(gio.Gettext("Set PIN"), false)
+        fresh.AddSuffix(reset)
+        const status = StatusLabel()
+        const dropButton = RowButton(gio.Gettext("Set PIN and Remove Security Keys"), false)
+        dropButton.AddCssClass("destructive-action")
+        const strong = sintyKeyDetailStateGet(self.Id).strong
+        dropButton.SetVisible(strong)
+        const dropRow = sinty.NewActionRow(gio.Gettext("Lost the Security Keys Too?"), gio.Gettext("The Key goes back to PIN and computer only."))
+        dropRow.SetIconName("security-high-symbolic")
+        dropRow.AddSuffix(dropButton)
+        dropRow.Row.SetVisible(strong)
+        sintyKeyDetailStatesEdit(self.Id, fn(&s sintyKeyDetailState) void capture(dropButton, dropRow) {
+            s.hasDrop = true
+            s.dropButton = dropButton
+            s.dropRow = dropRow
+        })
+        self.RecoveryGroup.AddRow(code.Row)
+        self.RecoveryGroup.AddRow(fresh.Row)
+        self.RecoveryGroup.AddRow(dropRow.Row)
+        self.RecoveryGroup.AddRow(status.AsWidget())
+        discard reset.OnClicked(fn() void capture(selfRef, code, fresh, status) {
+            selfRef.recover(code, fresh, status, false)
+        })
+        discard dropButton.OnClicked(fn() void capture(selfRef, code, fresh, status) {
+            selfRef.recover(code, fresh, status, true)
+        })
+    }
+
+    fn recover(self, code sinty.EntryRow, fresh sinty.EntryRow, status sit.Label, drop bool) void {
+        const selfRef = self.share()
+        const drive = text.Copy(sintyKeyDetailStateGet(self.Id).drive)
+        const codeText = text.Copy(code.Text())
+        const freshText = text.Copy(fresh.Text())
+        status.SetVisible(true)
+        if drop {
+            KeyClientDefault().RecoverWithoutSecurityKeys(drive, codeText, freshText, fn(problem Option<KeyError>) void capture(selfRef, code, fresh, status) {
+                selfRef.recoverDone(code, fresh, status, problem)
+            })
+            return
+        }
+        KeyClientDefault().Recover(drive, codeText, freshText, fn(problem Option<KeyError>) void capture(selfRef, code, fresh, status) {
+            selfRef.recoverDone(code, fresh, status, problem)
+        })
+    }
+
+    fn recoverDone(self, code sinty.EntryRow, fresh sinty.EntryRow, status sit.Label, problem Option<KeyError>) void {
+        match problem {
+            Some(err): {
+                status.SetLabel(err.Message)
+            }
+            None: {
+                code.SetText("")
+                fresh.SetText("")
+                status.SetLabel(gio.Gettext("New PIN set. Unlock the Key with it."))
+                self.refresh()
+            }
+        }
+    }
+}
+
+/// new SidebarPages.SintyKeyDetailPage(view, drive).
+fn NewSintyKeyDetailPage(viewArg SettingsView, drive String) SintyKeyDetailPage {
+    const page = NewSettingsPage(gio.PathBasename(drive))
+    const id = sintyKeyDetailSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    sintyKeyDetailStates.Edit(fn(&table col.Map<sintyKeyDetailState>) void capture(id, drive) {
+        table.Set(format.U64(id), sintyKeyDetailState {
+            drive = text.Copy(drive)
+            pinCache = ""
+            moving = false
+            confirmDelete = ""
+            strong = false
+            hasDrop = false
+            dropButton = sit.NewButton()
+            dropRow = sinty.NewActionRow("", "")
+        })
+    })
+    const stateGroup = sinty.NewPreferencesGroup("")
+    const computersGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Remembered Computers"),
+        gio.Gettext("On these computers the Key is also sealed in the security chip, which blocks guessing the PIN and refuses older copies of the Key."))
+    const securityGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Security Keys"),
+        gio.Gettext("With a FIDO2 security key the Key opens only when one of its security keys is plugged in and touched, together with the PIN. Register a spare and keep it apart. The recovery code still opens the Key without them."))
+    const pinGroup = sinty.NewPreferencesGroup(gio.Gettext("Change PIN"))
+    const backupGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Backup"),
+        gio.Gettext("The backup is one encrypted file that opens only with the recovery code. Keep it on another drive or online."))
+    const recoveryGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Forgot the PIN?"),
+        gio.Gettext("Enter the recovery code you wrote down when the Key was made, then choose a new PIN."))
+    const homeGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Your Home"),
+        gio.Gettext("Move your files and settings between this computer and the Key. They are encrypted again with the keys of the side they land on, and every file is checked before the original can be deleted."))
+    homeGroup.Root.SetVisible(false)
+    const homeStatus = StatusLabel()
+    page.AddGroup(stateGroup.Root)
+    page.AddGroup(homeGroup.Root)
+    page.AddWidget(homeStatus.AsWidget())
+    page.AddGroup(computersGroup.Root)
+    page.AddGroup(securityGroup.Root)
+    page.AddGroup(backupGroup.Root)
+    page.AddGroup(pinGroup.Root)
+    page.AddGroup(recoveryGroup.Root)
+    const result = SintyKeyDetailPage {
+        Page = page
+        View = viewArg
+        Id = id
+        StateGroup = stateGroup
+        HomeGroup = homeGroup
+        HomeStatus = homeStatus
+        ComputersGroup = computersGroup
+        SecurityGroup = securityGroup
+        PinGroup = pinGroup
+        RecoveryGroup = recoveryGroup
+        BackupGroup = backupGroup
+    }
+    result.buildBackup()
+    result.buildPin()
+    result.buildRecovery()
+    result.refresh()
+    result
+}

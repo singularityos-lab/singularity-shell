@@ -1,0 +1,881 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn powerCounted(one String, many String, count i32) String {
+    const amount = u64.From(count) else { return "" }
+    gio.StrdupPrintf(gio.Ngettext(one, many, amount), [gio.PrintfD(i64.From(count))])
+}
+
+/// PowerOptions.duration_label.
+fn PowerOptionsDurationLabel(seconds i32) String {
+    if seconds <= 0 return gio.Gettext("Never")
+    if seconds % 3600 == 0 {
+        const hours = seconds / 3600
+        return powerCounted("%d hour", "%d hours", hours)
+    }
+    if seconds % 60 == 0 {
+        const minutes = seconds / 60
+        return powerCounted("%d minute", "%d minutes", minutes)
+    }
+    powerCounted("%d second", "%d seconds", seconds)
+}
+
+/// PowerOptions.durations.
+fn PowerOptionsDurations(presets [i32], current i32) col.Vec<sinty.SelectionItem> {
+    var options = col.NewVec<sinty.SelectionItem>()
+    var known = false
+    var i = 0
+    while i < match i32.From(len(presets)) { Ok(_l): _l Err(_): 0 } {
+        if presets[match usize.From(i) { Ok(_u): _u Err(_): 0 }] == current { known = true }
+        i += 1
+    }
+    i = 0
+    while i < match i32.From(len(presets)) { Ok(_l): _l Err(_): 0 } {
+        const seconds = presets[match usize.From(i) { Ok(_u): _u Err(_): 0 }]
+        if !known && (seconds == 0 || seconds > current) {
+            options.Push(powerDurationItem(current))
+            known = true
+        }
+        options.Push(powerDurationItem(seconds))
+        i += 1
+    }
+    options
+}
+
+fn powerDurationItem(seconds i32) sinty.SelectionItem {
+    var item = sinty.NewSelectionItem(PowerOptionsDurationLabel(seconds))
+    item.Id = format.I32(seconds)
+    item
+}
+
+/// PowerOptions.duration_row.
+fn powerIdleRowUpdate(row sinty.ActionRow, settings gio.Settings, blankKey String, suspendKey String) void {
+    row.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Screen off: %s. Suspend: %s"), [gio.PrintfS(PowerOptionsDurationLabel(settings.GetInt(blankKey))), gio.PrintfS(PowerOptionsDurationLabel(settings.GetInt(suspendKey)))]))
+}
+
+fn PowerOptionsDurationRow(title String, settings gio.Settings, key String, presets [i32]) sinty.SelectionRow {
+    const current = settings.GetInt(key)
+    const row = sinty.NewDetailedSelectionRow(title, PowerOptionsDurations(presets, current), format.I32(current))
+    const selectedKey = text.Copy(key)
+    discard row.OnSelected(fn(id String) void capture(settings, $selectedKey) {
+        const v = parse.I32(id) else { return }
+        discard settings.SetInt(selectedKey, v)
+    })
+    discard settings.OnChanged(key, fn(k String) void capture(settings, row) {
+        row.SetCurrentValue(format.I32(settings.GetInt(k)))
+    })
+    row
+}
+
+fn powerBlankPresets() [9]i32 { [60, 120, 180, 300, 600, 900, 1800, 3600, 0] }
+
+fn powerSuspendPresets() [9]i32 { [300, 600, 900, 1200, 1800, 2700, 3600, 7200, 0] }
+
+fn powerLockPresets() [8]i32 { [60, 120, 300, 600, 900, 1800, 3600, 0] }
+
+struct powerPageState {
+    sv SettingsView
+    settings gio.Settings
+    inhibitGroup sinty.PreferencesGroup
+    batteryGroup sinty.PreferencesGroup
+    batteryRow sinty.ActionRow
+    inhibitRows col.Vec<sit.WidgetRef>
+    reasonGroup Option<sinty.PreferencesGroup>
+    reasonRows col.Vec<sit.WidgetRef>
+}
+
+@threadlocal
+var powerPages col.Map<powerPageState> = col.NewMap<powerPageState>()
+
+/// PowerPage.
+struct PowerPage {
+    fn share(self) PowerPage {
+        PowerPage {
+            Page = self.Page
+        }
+    }
+
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn updateInhibitors(self) void {
+        const key = self.key()
+        var grpOpt Option<sinty.PreferencesGroup> = .None
+        powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, &grpOpt) {
+            discard t.Edit(key, fn(&s powerPageState) void capture(&grpOpt) {
+                    grpOpt = .Some(s.inhibitGroup)
+                    const grpInh = s.inhibitGroup
+                    var i = 0
+                    while i < s.inhibitRows.Len() {
+                        s.inhibitRows.Visit(i, fn(r sit.WidgetRef) void capture(grpInh) { grpInh.RemoveRow(r) })
+                        i += 1
+                    }
+                    s.inhibitRows = col.NewVec<sit.WidgetRef>()
+                })
+        })
+        const grp = grpOpt else { return }
+        const inhibitors = IdleInhibitorsDefault()
+        const list = inhibitors.Inhibitors()
+        var count = 0
+        var i = 0
+        while i < list.Len() {
+            list.Visit(i, fn(inh IdleInhibitor) void capture(key, grp, &count) {
+                if (inh.Flags & (IdleInhibitorsIdle() | IdleInhibitorsSuspend())) == 0 return
+                var title = gio.StrdupPrintf(gio.Gettext("Suspend blocked by %s"), [gio.PrintfS(inh.DisplayName())])
+                if (inh.Flags & IdleInhibitorsIdle()) != 0 {
+                    title = gio.StrdupPrintf(gio.Gettext("Screen kept on by %s"), [gio.PrintfS(inh.DisplayName())])
+                }
+                const row = sinty.NewActionRow(title, inh.Reason)
+                row.Row.SetActivatable(false)
+                var image = sit.NewImageFromIconName("application-x-executable-symbolic")
+                match inh.Icon() {
+                    Some(found): { image = sit.NewImageFromGicon($found) }
+                    None: {}
+                }
+                image.SetPixelSize(24)
+                image.SetMarginEnd(12)
+                row.AddPrefix(image)
+                grp.AddRow(row.Row)
+                count += 1
+                powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, row) {
+                        discard t.Edit(key, fn(&s powerPageState) void capture(row) { s.inhibitRows.Push(row.Row.AsWidget()) })
+                    })
+            })
+            i += 1
+        }
+        if inhibitors.WindowInhibit() {
+            const row = sinty.NewActionRow(gio.Gettext("Screen kept on by an open window"),
+                gio.Gettext("A window asked the compositor to stay awake, for example a video playing full screen"))
+            row.SetIconName("video-display-symbolic")
+            row.Row.SetActivatable(false)
+            grp.AddRow(row.Row)
+            count += 1
+            powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, row) {
+                discard t.Edit(key, fn(&s powerPageState) void capture(row) { s.inhibitRows.Push(row.Row.AsWidget()) })
+            })
+        }
+        grp.Root.SetVisible(count > 0)
+    }
+
+    fn updateBattery(self) void {
+        const key = self.key()
+        var grpOpt Option<sinty.PreferencesGroup> = .None
+        var rowOpt Option<sinty.ActionRow> = .None
+        powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, &grpOpt, &rowOpt) {
+            discard t.Visit(key, fn(s powerPageState) void capture(&grpOpt, &rowOpt) {
+                    grpOpt = .Some(s.batteryGroup)
+                    rowOpt = .Some(s.batteryRow)
+                })
+        })
+        const grp = grpOpt else { return }
+        const row = rowOpt else { return }
+        const batOpt = services.BatteryManagerDefault().Primary()
+        const bat = batOpt else {
+            grp.Root.SetVisible(false)
+            return
+        }
+        grp.Root.SetVisible(true)
+        var lvl = ""
+        if bat.Level >= 0 { lvl = gio.StrdupPrintf(gio.Gettext("%d%% charged"), [gio.PrintfD(i64.From(bat.Level))]) }
+        var hlth = ""
+        if bat.Health() >= 0 { hlth = gio.StrdupPrintf(gio.Gettext("%d%% of original capacity"), [gio.PrintfD(i64.From(bat.Health()))]) }
+        if lvl != "" && hlth != "" {
+            row.SetSubtitle(lvl + ", " + hlth)
+        } else {
+            row.SetSubtitle(lvl + hlth)
+        }
+    }
+
+    fn hasBattery(self) bool {
+        discard self
+        match services.BatteryManagerDefault().Primary() {
+            Some(_): { return true }
+            None: { return IdleManagerDefault().OnBattery() }
+        }
+    }
+
+    fn idleLink(self, sv SettingsView, settings gio.Settings, title String, icon String, battery bool) sinty.ActionRow {
+        discard self
+        const row = sinty.NewActionRow(title, "")
+        row.SetIconName(icon)
+        row.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+        var blankKey = "screen-blank-ac"
+        var suspendKey = "suspend-idle-ac"
+        var targetPage = "power-ac-idle"
+        if battery {
+            blankKey = "screen-blank-battery"
+            suspendKey = "suspend-idle-battery"
+            targetPage = "power-battery-idle"
+        }
+        powerIdleRowUpdate(row, settings, blankKey, suspendKey)
+        const blankWatch = text.Copy(blankKey)
+        const suspendWatchBl = text.Copy(suspendKey)
+        const settingsBl = settings
+        const rowBl = row
+        discard settings.OnChanged(blankKey, fn(k String) void capture($settingsBl, $rowBl, $blankWatch, $suspendWatchBl) {
+            discard k
+            powerIdleRowUpdate(rowBl, settingsBl, blankWatch, suspendWatchBl)
+        })
+        const suspendWatch = text.Copy(suspendKey)
+        const blankWatchSus = text.Copy(blankKey)
+        const settingsSus = settings
+        const rowSus = row
+        discard settings.OnChanged(suspendKey, fn(k String) void capture($settingsSus, $rowSus, $blankWatchSus, $suspendWatch) {
+            discard k
+            powerIdleRowUpdate(rowSus, settingsSus, blankWatchSus, suspendWatch)
+        })
+        const viewIdle = sv.share()
+        const targetPageCopy = text.Copy(targetPage)
+        discard row.OnActivated(fn() void capture($viewIdle, battery, $targetPageCopy) {
+            viewIdle.OpenSubpage(NewPowerIdlePage(viewIdle, battery).Page.Root, targetPageCopy)
+        })
+        row
+    }
+
+    fn connectReasons(self) void {
+        const key = self.key()
+        const bus = sinty.SystemBus() else { return }
+        discard key
+        const selfRef = self.share()
+        const remote = services.NewRemote("dev.sinty.Power1", "/dev/sinty/Power1", "dev.sinty.Power1")
+        discard services.WatchProperties(bus, remote, fn(changed sinty.Variant, invalidated texts.List) void capture(selfRef, bus) {
+            discard changed
+            discard invalidated
+            selfRef.refreshReasons(bus)
+        })
+        self.refreshReasons(bus)
+    }
+
+    fn refreshReasons(self, bus sinty.Bus) void {
+        const key = self.key()
+        bus.Call("dev.sinty.Power1", "/dev/sinty/Power1", "org.freedesktop.DBus.Properties", "Get",
+            sinty.VariantTuple2(sinty.VariantText("dev.sinty.Power1"), sinty.VariantText("Reasons")),
+            5000,
+            fn(replyOpt Option<sinty.Variant>, failure String) void capture($key) {
+                discard failure
+                const reply = match replyOpt {
+                    Some(found): found.Copy()
+                    None: { return }
+                }
+                if reply.Len() == 0 { return }
+                const v = reply.At(0).Unboxed()
+                powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, v) {
+                        discard t.Edit(key, fn(&s powerPageState) void capture(v) {
+                                const grp = match powerGroupOpt(s.reasonGroup) {
+                                    Some(found): found
+                                    None: { return }
+                                }
+                                var i = 0
+                                while i < s.reasonRows.Len() {
+                                    s.reasonRows.Visit(i, fn(w sit.WidgetRef) void capture(grp) { grp.RemoveRow(w) })
+                                    i += 1
+                                }
+                                s.reasonRows = col.NewVec<sit.WidgetRef>()
+                                const n = v.Len()
+                                var k i32 = 0
+                                while k < n {
+                                    const item = v.At(k)
+                                    if item.Len() >= 3 {
+                                        const idText = text.Copy(item.At(0).Text())
+                                        const aText = text.Copy(item.At(1).Text())
+                                        const bText = text.Copy(item.At(2).Text())
+                                        const desc = PowerPageDescribeReason(idText, aText, bText)
+                                        const row = sinty.NewActionRow(desc.Title, desc.Subtitle)
+                                        row.SetIconName("dialog-information-symbolic")
+                                        row.Row.SetActivatable(false)
+                                        grp.AddRow(row.Row)
+                                        s.reasonRows.Push(row.Row.AsWidget())
+                                    }
+                                    k += 1
+                                }
+                            })
+                    })
+            })
+    }
+}
+
+fn powerGroupOpt(value Option<sinty.PreferencesGroup>) Option<sinty.PreferencesGroup> {
+    match value {
+        Some(found): .Some(found)
+        None: .None
+    }
+}
+
+struct PowerReasonDesc {
+    Title String
+    Subtitle String
+}
+
+/// PowerPage.describe_reason.
+fn PowerPageDescribeReason(id String, a String, b String) PowerReasonDesc {
+    if id == "thermal" {
+        return PowerReasonDesc {
+            Title = gio.Gettext("Limited by Temperature")
+            Subtitle = gio.StrdupPrintf(gio.Gettext("The processor is at %s °C and gets %s%% of its power until it cools down"), [gio.PrintfS(a), gio.PrintfS(b)])
+        }
+    }
+    if id == "battery" {
+        return PowerReasonDesc {
+            Title = gio.Gettext("Saving Energy on Battery")
+            Subtitle = gio.Gettext("Balanced prefers efficiency while the computer runs on battery")
+        }
+    }
+    if id == "hold-power-saver" {
+        if a == "sinty-powerd" {
+            return PowerReasonDesc {
+                Title = gio.Gettext("Saving Battery")
+                Subtitle = gio.Gettext("The battery is low, so Power Saver stays on until you plug in")
+            }
+        }
+        var sub = text.Copy(a)
+        if b != "" { sub = a + ": " + b }
+        return PowerReasonDesc { Title = gio.Gettext("Power Saver Requested") Subtitle = text.Copy(sub) }
+    }
+    if id == "hold-performance" {
+        var sub = text.Copy(a)
+        if b != "" { sub = a + ": " + b }
+        return PowerReasonDesc { Title = gio.Gettext("Performance Requested") Subtitle = text.Copy(sub) }
+    }
+    PowerReasonDesc { Title = text.Copy(id) Subtitle = text.Copy(a) }
+}
+
+/// PowerPage.suspend_row.
+fn PowerPageSuspendRow(settings gio.Settings, key String) sinty.SelectionRow {
+    const row = PowerOptionsDurationRow(gio.Gettext("Suspend"), settings, key, powerSuspendPresets())
+    const actions = services.PowerActionsDefault()
+    const update = fn() void capture(row, actions) {
+        const can = actions.CanSuspend()
+        row.Expander.Action.Row.SetSensitive(can)
+        if can {
+            row.Expander.Action.SetSubtitle("")
+        } else {
+            row.Expander.Action.SetSubtitle(gio.Gettext("Suspend is not available on this system"))
+        }
+    }
+    update()
+    discard actions.ConnectCanSuspendChanged($update)
+    row
+}
+
+/// PowerPage.blank_row.
+fn PowerPageBlankRow(settings gio.Settings, key String) sinty.SelectionRow {
+    PowerOptionsDurationRow(gio.Gettext("Turn Off the Screen"), settings, key, powerBlankPresets())
+}
+
+fn powerShowLockLimit(row sinty.SelectionRow, policy services.ManagedPolicy) void {
+    const limit = policy.Int("screen-lock-after", 0)
+    if limit <= 0 {
+        row.Expander.Action.SetSubtitle("")
+        return
+    }
+    const minutes = (limit + 59) / 60
+    row.Expander.Action.SetSubtitle(powerCounted("Your organization locks the screen after %d minute at most", "Your organization locks the screen after %d minutes at most", minutes))
+}
+
+/// new PowerPage(view).
+fn NewPowerPage(sv SettingsView) PowerPage {
+    const page = NewSettingsPage(gio.Gettext("Power"))
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    discard page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+
+    const inhibitGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Kept Awake"),
+        gio.Gettext("While these apps need it, the screen stays on and the computer does not suspend"))
+    page.AddGroup(inhibitGroup.Root.AsWidget())
+
+    const batteryGroup = sinty.NewPreferencesGroup(gio.Gettext("Battery"))
+    const batteryRow = sinty.NewActionRow(gio.Gettext("Health and Charging"), "")
+    batteryRow.SetIconName("battery-full-charged-symbolic")
+    batteryRow.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+    discard batteryRow.OnActivated(fn() void capture(sv) {
+        sv.OpenSubpage(NewBatteryPage(sv).Page.Root, "power-battery")
+    })
+    batteryGroup.AddRow(batteryRow.Row)
+    page.AddGroup(batteryGroup.Root.AsWidget())
+
+    const pp = PowerPage { Page = page }
+    const key = pp.key()
+    powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, sv, settings, inhibitGroup, batteryGroup, batteryRow) {
+        t.Set(key, powerPageState {
+            sv = sv
+            settings = settings
+            inhibitGroup = inhibitGroup
+            batteryGroup = batteryGroup
+            batteryRow = batteryRow
+            inhibitRows = col.NewVec<sit.WidgetRef>()
+            reasonGroup = .None
+            reasonRows = col.NewVec<sit.WidgetRef>()
+        })
+    })
+
+    const idleGroup = sinty.NewPreferencesGroup(gio.Gettext("When Inactive"))
+    const dimRow = sinty.NewSwitchRow(gio.Gettext("Dim the Screen"), gio.Gettext("Dim the screens shortly before they turn off"), settings.GetBoolean("idle-dim-screen"))
+    discard settings.OnChanged("idle-dim-screen", fn(k String) void capture(settings, dimRow) {
+        const val = settings.GetBoolean(k)
+        if dimRow.Active() != val { dimRow.SetActive(val) }
+    })
+    discard dimRow.Switch.OnActive(fn() void capture(settings, dimRow) {
+        if settings.GetBoolean("idle-dim-screen") != dimRow.Active() {
+            discard settings.SetBoolean("idle-dim-screen", dimRow.Active())
+        }
+    })
+    idleGroup.AddRow(dimRow.Action.Row)
+
+    if shellHasSchema("dev.sinty.lockscreen") {
+        const lockSettings = gio.NewSettings("dev.sinty.lockscreen")
+        var current = 0
+        if lockSettings.GetBoolean("lock-enabled") { current = lockSettings.GetInt("idle-delay") }
+        const lockRow = sinty.NewDetailedSelectionRow(gio.Gettext("Lock the Screen"),
+            PowerOptionsDurations(powerLockPresets(), current), format.I32(current))
+        discard lockRow.OnSelected(fn(id String) void capture(lockSettings) {
+            const secs = parse.I32(id) else { return }
+            if secs > 0 { discard lockSettings.SetInt("idle-delay", secs) }
+            discard lockSettings.SetBoolean("lock-enabled", secs > 0)
+        })
+        discard lockSettings.OnChanged("idle-delay", fn(k String) void capture(lockSettings, lockRow) {
+            discard k
+            var secs = 0
+            if lockSettings.GetBoolean("lock-enabled") { secs = lockSettings.GetInt("idle-delay") }
+            lockRow.SetCurrentValue(format.I32(secs))
+        })
+        discard lockSettings.OnChanged("lock-enabled", fn(k String) void capture(lockSettings, lockRow) {
+            discard k
+            var secs = 0
+            if lockSettings.GetBoolean("lock-enabled") { secs = lockSettings.GetInt("idle-delay") }
+            lockRow.SetCurrentValue(format.I32(secs))
+        })
+        const policy = services.ManagedPolicyDefault()
+        discard policy.OnChanged(fn() void capture(lockRow, policy) { powerShowLockLimit(lockRow, policy) })
+        powerShowLockLimit(lockRow, policy)
+        idleGroup.AddRow(lockRow.Expander.Action.Row)
+    }
+
+    if pp.hasBattery() {
+        idleGroup.AddRow(pp.idleLink(sv, settings, gio.Gettext("Plugged In"), "ac-adapter-symbolic", false).Row)
+        idleGroup.AddRow(pp.idleLink(sv, settings, gio.Gettext("On Battery"), "battery-level-50-symbolic", true).Row)
+    } else {
+        idleGroup.AddRow(PowerOptionsDurationRow(gio.Gettext("Turn Off the Screen"), settings, "screen-blank-ac", powerBlankPresets()).Expander.Action.Row)
+        idleGroup.AddRow(PowerPageSuspendRow(settings, "suspend-idle-ac").Expander.Action.Row)
+    }
+    page.AddGroup(idleGroup.Root.AsWidget())
+
+    const ppm = SystemMonitorDefault().PowerProfiles()
+    const profileGroup = sinty.NewPreferencesGroup(gio.Gettext("Power Mode"))
+    const extreme = ExtremeModeManagerDefault()
+    var modes = texts.NewList()
+    modes.Append("Extreme Save")
+    modes.Append("Power Saver")
+    modes.Append("Balanced")
+    modes.Append("Performance")
+    const modeRow = sinty.NewSelectionRow(gio.Gettext("Mode"), modes, PerformancePageCurrentProfileLabel(ppm, extreme))
+    discard modeRow.OnSelected(fn(item String) void capture(ppm, extreme) { PerformancePageApplyProfileLabel(ppm, extreme, item) })
+    ppm.OnProfileChanged(fn() void capture(modeRow, ppm, extreme) { modeRow.SetCurrentValue(PerformancePageCurrentProfileLabel(ppm, extreme)) })
+    profileGroup.AddRow(modeRow.Expander.Action.Row)
+    profileGroup.Root.SetVisible(ppm.Available())
+    ppm.OnProfileChanged(fn() void capture(profileGroup, ppm) { profileGroup.Root.SetVisible(ppm.Available()) })
+    if settings.GetSettingsSchema().HasKey("battery-refresh-rate") {
+        const refreshRow = sinty.NewSwitchRow(gio.Gettext("Lower Refresh Rate on Battery"),
+            gio.Gettext("Built-in screens run at 60 Hz until the computer is plugged in"),
+            settings.GetBoolean("battery-refresh-rate"))
+        discard settings.OnChanged("battery-refresh-rate", fn(k String) void capture(settings, refreshRow) {
+            const val = settings.GetBoolean(k)
+            if refreshRow.Active() != val { refreshRow.SetActive(val) }
+        })
+        discard refreshRow.Switch.OnActive(fn() void capture(settings, refreshRow) {
+            if settings.GetBoolean("battery-refresh-rate") != refreshRow.Active() {
+                discard settings.SetBoolean("battery-refresh-rate", refreshRow.Active())
+            }
+        })
+        profileGroup.AddRow(refreshRow.Action.Row)
+    }
+    page.AddGroup(profileGroup.Root.AsWidget())
+    powerPages.Edit(fn(&t col.Map<powerPageState>) void capture(key, profileGroup) {
+        discard t.Edit(key, fn(&s powerPageState) void capture(profileGroup) { s.reasonGroup = .Some(profileGroup) })
+    })
+    pp.connectReasons()
+
+    const btnGroup = sinty.NewPreferencesGroup(gio.Gettext("Buttons and Lid"))
+    const pwrIds = ["auto", "ask", "screen-off", "suspend", "power-off", "lock", "nothing"]
+    const pwrNames = [gio.Gettext("Automatic"), gio.Gettext("Ask What to Do"), gio.Gettext("Turn Off the Screen"),
+        gio.Gettext("Suspend"), gio.Gettext("Power Off"), gio.Gettext("Lock the Screen"), gio.Gettext("Do Nothing")]
+    var pwrOpts = col.NewVec<sinty.SelectionItem>()
+    var pi = 0
+    while pi < match i32.From(len(pwrIds)) { Ok(_l): _l Err(_): 0 } {
+        var item = sinty.NewSelectionItem(pwrNames[match usize.From(pi) { Ok(_u): _u Err(_): 0 }])
+        item.Id = text.Copy(pwrIds[match usize.From(pi) { Ok(_u): _u Err(_): 0 }])
+        pwrOpts.Push($item)
+        pi += 1
+    }
+    const pwrRow = sinty.NewDetailedSelectionRow(gio.Gettext("Power Button"), pwrOpts, settings.GetString("power-button-action"))
+    discard pwrRow.OnSelected(fn(id String) void capture(settings) {
+        discard settings.SetString("power-button-action", id)
+    })
+    btnGroup.AddRow(pwrRow.Expander.Action.Row)
+
+    const lidIds = ["suspend", "lock", "nothing"]
+    const lidNames = [gio.Gettext("Suspend"), gio.Gettext("Lock the Screen"), gio.Gettext("Do Nothing")]
+    var lidOpts = col.NewVec<sinty.SelectionItem>()
+    var li = 0
+    while li < match i32.From(len(lidIds)) { Ok(_l): _l Err(_): 0 } {
+        var item = sinty.NewSelectionItem(lidNames[match usize.From(li) { Ok(_u): _u Err(_): 0 }])
+        item.Id = text.Copy(lidIds[match usize.From(li) { Ok(_u): _u Err(_): 0 }])
+        lidOpts.Push($item)
+        li += 1
+    }
+    const lidRow = sinty.NewDetailedSelectionRow(gio.Gettext("When the Lid Is Closed"), lidOpts, settings.GetString("lid-close-action"))
+    discard lidRow.OnSelected(fn(id String) void capture(settings) {
+        discard settings.SetString("lid-close-action", id)
+    })
+    btnGroup.AddRow(lidRow.Expander.Action.Row)
+
+    var dockedOpts = col.NewVec<sinty.SelectionItem>()
+    var dKeep = sinty.NewSelectionItem(gio.Gettext("Keep Working"))
+    dKeep.Id = "keep-working"
+    var dSusp = sinty.NewSelectionItem(gio.Gettext("Suspend"))
+    dSusp.Id = "suspend"
+    dockedOpts.Push($dKeep)
+    dockedOpts.Push($dSusp)
+    const dockedRow = sinty.NewDetailedSelectionRow(gio.Gettext("With an External Display"), dockedOpts, settings.GetString("lid-close-docked-action"))
+    discard dockedRow.OnSelected(fn(id String) void capture(settings) {
+        discard settings.SetString("lid-close-docked-action", id)
+    })
+    btnGroup.AddRow(dockedRow.Expander.Action.Row)
+
+    const fold = FoldManagerDefault()
+    const foldsScreens = fold.Foldable() && !sinty.FoldDefault().Convertible()
+    if foldsScreens && fold.HasCloseAction() {
+        const foldIds = ["continue", "lock", "suspend"]
+        const foldNames = [gio.Gettext("Keep Apps on the Outer Screen"), gio.Gettext("Lock the Screen"), gio.Gettext("Suspend")]
+        var foldOpts = col.NewVec<sinty.SelectionItem>()
+        var fi = 0
+        while fi < match i32.From(len(foldIds)) { Ok(_l): _l Err(_): 0 } {
+            var item = sinty.NewSelectionItem(foldNames[match usize.From(fi) { Ok(_u): _u Err(_): 0 }])
+            item.Id = text.Copy(foldIds[match usize.From(fi) { Ok(_u): _u Err(_): 0 }])
+            foldOpts.Push($item)
+            fi += 1
+        }
+        const foldRow = sinty.NewDetailedSelectionRow(gio.Gettext("When Folded"), foldOpts, fold.CloseAction())
+        discard foldRow.OnSelected(fn(id String) void capture(fold) { fold.SetCloseAction(id) })
+        btnGroup.AddRow(foldRow.Expander.Action.Row)
+    }
+
+    const lid = LidManagerDefault()
+    const syncLidVis = fn() void capture(lid, lidRow, dockedRow, foldsScreens) {
+        const show = lid.LidPresent() && !foldsScreens
+        lidRow.Expander.Action.Row.SetVisible(show)
+        dockedRow.Expander.Action.Row.SetVisible(show)
+    }
+    syncLidVis()
+    discard lid.OnNotifyLidPresent($syncLidVis)
+    page.AddGroup(btnGroup.Root.AsWidget())
+
+    const inhibitors = IdleInhibitorsDefault()
+    discard inhibitors.OnChanged(fn() void capture(pp) { pp.updateInhibitors() })
+    pp.updateInhibitors()
+    pp.updateBattery()
+    discard services.BatteryManagerDefault().ConnectChanged(fn() void capture(pp) { pp.updateBattery() })
+    discard page.Root.OnMap(fn() void { services.BatteryManagerDefault().Refresh() })
+    pp
+}
+
+/// PowerIdlePage.
+struct PowerIdlePage {
+    Page SettingsPage
+}
+
+/// new PowerIdlePage(view, battery).
+fn NewPowerIdlePage(sv SettingsView, battery bool) PowerIdlePage {
+    var title = gio.Gettext("Plugged In")
+    var blankKey = "screen-blank-ac"
+    var suspendKey = "suspend-idle-ac"
+    if battery {
+        title = gio.Gettext("On Battery")
+        blankKey = "screen-blank-battery"
+        suspendKey = "suspend-idle-battery"
+    }
+    const page = NewSettingsPage(title)
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("power") })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const group = sinty.NewPreferencesGroup(gio.Gettext("After Inactivity"))
+    group.AddRow(PowerPageBlankRow(settings, blankKey).Expander.Action.Row)
+    group.AddRow(PowerPageSuspendRow(settings, suspendKey).Expander.Action.Row)
+    page.AddGroup(group.Root.AsWidget())
+    PowerIdlePage { Page = page }
+}
+
+struct batteryPageState {
+    groupsBox sit.Box
+    chargingGroup sinty.PreferencesGroup
+    limitRow sinty.SwitchRow
+    syncing bool
+}
+
+@threadlocal
+var batteryPages col.Map<batteryPageState> = col.NewMap<batteryPageState>()
+
+/// BatteryPage.
+struct BatteryPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn rebuild(self) void {
+        const key = self.key()
+        var boxOpt Option<sit.Box> = .None
+        batteryPages.Edit(fn(&t col.Map<batteryPageState>) void capture(key, &boxOpt) {
+            discard t.Visit(key, fn(s batteryPageState) void capture(&boxOpt) { boxOpt = .Some(s.groupsBox) })
+        })
+        const box = boxOpt else { return }
+        var child = box.GetFirstChild()
+        while true {
+            const cur = child else { break }
+            const nxt = cur.GetNextSibling()
+            box.Remove(cur)
+            child = nxt
+        }
+        const manager = services.BatteryManagerDefault()
+        const n = manager.BatteryCount()
+        var i = 0
+        while i < n {
+            var idx = 0
+            if n > 1 { idx = i + 1 }
+            box.Append(batteryHealthGroup(manager.Battery(i), idx).Root.AsWidget())
+            i += 1
+        }
+        if n == 0 {
+            const empty = sinty.NewStatusPage("battery-missing", gio.Gettext("No Battery"), gio.Gettext("This computer runs on external power only."))
+            empty.SetCompact(true)
+            box.Append(empty.Root)
+        }
+        self.syncLimit()
+    }
+
+    fn syncLimit(self) void {
+        const key = self.key()
+        const manager = services.BatteryManagerDefault()
+        batteryPages.Edit(fn(&t col.Map<batteryPageState>) void capture(key, manager) {
+            discard t.Edit(key, fn(&s batteryPageState) void capture(manager) {
+                    s.syncing = true
+                    s.limitRow.SetActive(manager.ChargeLimitActive())
+                    s.syncing = false
+                    var hasBat = false
+                    match manager.Primary() {
+                        Some(_): { hasBat = true }
+                        None: {}
+                    }
+                    s.chargingGroup.Root.SetVisible(hasBat)
+                    const avail = manager.ChargeLimitAvailable()
+                    s.limitRow.Action.Row.SetSensitive(avail)
+                    if avail {
+                        if manager.ChargeLimitActive() {
+                            s.limitRow.Action.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Charging stops at %d%% to keep the battery healthier"), [gio.PrintfD(i64.From(services.BatteryManagerLimitPercent()))]))
+                        } else {
+                            s.limitRow.Action.SetSubtitle(gio.Gettext("Keeps the battery healthier when the computer stays plugged in most of the time"))
+                        }
+                    } else {
+                        if manager.ChargeLimitBackend() == "" {
+                            s.limitRow.Action.SetSubtitle(gio.Gettext("Charge limits are turned off on this system"))
+                        } else {
+                            s.limitRow.Action.SetSubtitle(gio.Gettext("This battery does not support a charge limit"))
+                        }
+                    }
+                })
+        })
+    }
+}
+
+fn batteryHealthGroup(bat system.BatteryHealth, index i32) sinty.PreferencesGroup {
+    var title = gio.Gettext("Health")
+    if index > 0 { title = gio.Gettext("Battery ") + format.I32(index) }
+    const grp = sinty.NewDescribedPreferencesGroup(title, bat.Model)
+
+    var healthSub = gio.Gettext("This battery does not report its capacity")
+    if bat.Health() >= 0 { healthSub = gio.Gettext("Compared with the capacity when new") }
+    const health = sinty.NewActionRow(gio.Gettext("Maximum Capacity"), healthSub)
+    health.Row.SetActivatable(false)
+    if bat.Health() >= 0 { health.AddSuffix(batteryValueLabel(format.I32(bat.Health()) + "%")) }
+    grp.AddRow(health.Row)
+
+    var cycleSub = gio.Gettext("This battery does not count its cycles")
+    if bat.Cycles >= 0 { cycleSub = "" }
+    const cycles = sinty.NewActionRow(gio.Gettext("Charge Cycles"), cycleSub)
+    cycles.Row.SetActivatable(false)
+    if bat.Cycles >= 0 { cycles.AddSuffix(batteryValueLabel(format.I32(bat.Cycles))) }
+    grp.AddRow(cycles.Row)
+
+    const level = sinty.NewActionRow(gio.Gettext("Charge"), batteryStatusText(bat.Status))
+    level.Row.SetActivatable(false)
+    if bat.Level >= 0 { level.AddSuffix(batteryValueLabel(format.I32(bat.Level) + "%")) }
+    grp.AddRow(level.Row)
+
+    const graph = NewBatteryHistoryGraph()
+    const graphRow = sinty.NewPreferencesRow()
+    graphRow.Row.SetActivatable(false)
+    graphRow.Row.SetChild(graph.Area.AsWidget())
+    graphRow.Row.SetVisible(false)
+    grp.AddRow(graphRow.Row)
+    services.BatteryManagerDefault().History(bat.Name, 86400, 96, fn(points col.Vec<services.HistoryPoint>) void capture(graph, graphRow) {
+        graph.SetPoints(points)
+        graphRow.Row.SetVisible(points.Len() >= 2)
+    })
+    grp
+}
+
+fn batteryValueLabel(txt String) sit.Label {
+    const label = sit.NewLabel(txt)
+    label.AddCssClass("dim-label")
+    label
+}
+
+fn batteryStatusText(status String) String {
+    if status == "Charging" return gio.Gettext("Charging")
+    if status == "Discharging" return gio.Gettext("On battery power")
+    if status == "Full" return gio.Gettext("Fully charged")
+    if status == "Not charging" return gio.Gettext("Plugged in, not charging")
+    ""
+}
+
+/// new BatteryPage(view).
+fn NewBatteryPage(sv SettingsView) BatteryPage {
+    const page = NewSettingsPage(gio.Gettext("Battery"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("power") })
+
+    const groupsBox = sit.NewBox(.Vertical, 18)
+    page.AddWidget(groupsBox)
+
+    const chargingGroup = sinty.NewPreferencesGroup(gio.Gettext("Charging"))
+    const limitRow = sinty.NewSwitchRow(gio.StrdupPrintf(gio.Gettext("Limit Charge to %d%%"), [gio.PrintfD(i64.From(services.BatteryManagerLimitPercent()))]),
+        gio.Gettext("Keeps the battery healthier when the computer stays plugged in most of the time"), false)
+    chargingGroup.AddRow(limitRow.Action.Row)
+    page.AddGroup(chargingGroup.Root.AsWidget())
+
+    const bp = BatteryPage { Page = page }
+    const key = bp.key()
+    const stateKey = text.Copy(key)
+    batteryPages.Edit(fn(&t col.Map<batteryPageState>) void capture($stateKey, groupsBox, chargingGroup, limitRow) {
+        t.Set(stateKey, batteryPageState {
+            groupsBox = groupsBox
+            chargingGroup = chargingGroup
+            limitRow = limitRow
+            syncing = false
+        })
+    })
+    const limitKey = text.Copy(key)
+    discard limitRow.Switch.OnActive(fn() void capture(bp, $limitKey, limitRow) {
+        var isSyncing = false
+        batteryPages.Edit(fn(&t col.Map<batteryPageState>) void capture(limitKey, &isSyncing) {
+                discard t.Visit(limitKey, fn(s batteryPageState) void capture(&isSyncing) { isSyncing = s.syncing })
+            })
+        if isSyncing return
+        const wanted = limitRow.Active()
+        limitRow.Action.Row.SetSensitive(false)
+        services.BatteryManagerDefault().SetChargeLimited(wanted, fn(err String) void capture(bp, limitRow) {
+                bp.syncLimit()
+                if err != "" { limitRow.Action.SetSubtitle(gio.StrdupPrintf(gio.Gettext("Could not change the charge limit: %s"), [gio.PrintfS(err)])) }
+            })
+    })
+    const mgr = services.BatteryManagerDefault()
+    const hid = mgr.ConnectChanged(fn() void capture(bp) { bp.rebuild() })
+    discard page.Root.OnDestroy(fn() void capture(mgr, hid) { mgr.DisconnectChanged(hid) })
+    bp.rebuild()
+    bp
+}
+
+@threadlocal
+var batteryGraphs col.Map<col.Vec<services.HistoryPoint>> = col.NewMap<col.Vec<services.HistoryPoint>>()
+
+/// BatteryHistoryGraph.
+struct BatteryHistoryGraph {
+    Area sit.DrawingArea
+
+    fn key(self) String { sinty.WidgetKey(self.Area.AsWidget()) }
+
+    fn SetPoints(self, points col.Vec<services.HistoryPoint>) void {
+        const key = self.key()
+        const copied = col.CloneVec(points)
+        batteryGraphs.Edit(fn(&t col.Map<col.Vec<services.HistoryPoint>>) void capture(key, copied) {
+            var fresh = col.NewVec<services.HistoryPoint>()
+            copied.Each(fn(index i32, point services.HistoryPoint) void capture(&fresh) {
+                discard index
+                fresh.Push(point.Clone())
+            })
+            t.Set(text.Copy(key), $fresh)
+        })
+        self.Area.QueueDraw()
+    }
+}
+
+/// new BatteryHistoryGraph().
+fn NewBatteryHistoryGraph() BatteryHistoryGraph {
+    const area = sit.NewDrawingArea()
+    area.SetContentHeight(96)
+    area.SetHexpand(true)
+    area.SetMarginStart(12)
+    area.SetMarginEnd(12)
+    area.SetMarginTop(8)
+    area.SetMarginBottom(10)
+    area.SetTooltipText(gio.Gettext("Charge over the last 24 hours"))
+    const g = BatteryHistoryGraph { Area = area }
+    const key = g.key()
+    batteryGraphs.Edit(fn(&t col.Map<col.Vec<services.HistoryPoint>>) void capture(key) {
+        t.Set(key, col.NewVec<services.HistoryPoint>())
+    })
+    const drawKey = text.Copy(key)
+    area.SetDrawFunc(fn(da sit.DrawingArea, cr sit.Canvas, w i32, h i32) void capture($drawKey) {
+        discard da
+        cr.SetSourceRgba(0.5, 0.5, 0.5, 0.12)
+        cr.SetLineWidth(1.0)
+        var i = 0
+        while i <= 4 {
+            const y = math.Floor(f64.From(i) * f64.From(h - 1) / 4.0) + 0.5
+            cr.MoveTo(0.0, y)
+            cr.LineTo(f64.From(w), y)
+            i += 1
+        }
+        cr.Stroke()
+        var pts = col.NewVec<services.HistoryPoint>()
+        batteryGraphs.Edit(fn(&t col.Map<col.Vec<services.HistoryPoint>>) void capture(drawKey, &pts) {
+                discard t.Visit(drawKey, fn(p col.Vec<services.HistoryPoint>) void capture(&pts) { pts = col.CloneVec(p) })
+            })
+        if pts.Len() < 2 return
+        var start u32 = 0
+        var end u32 = 0
+        pts.Visit(0, fn(p services.HistoryPoint) void capture(&start) { start = p.Time })
+        pts.Visit(pts.Len() - 1, fn(p services.HistoryPoint) void capture(&end) { end = p.Time })
+        var span u32 = 1
+        if end > start && end - start > 1 { span = end - start }
+        cr.SetSourceRgba(0.35, 0.65, 0.95, 0.85)
+        cr.SetLineWidth(2.0)
+        var k = 0
+        while k < pts.Len() {
+            pts.Visit(k, fn(pt services.HistoryPoint) void capture(cr, k, start, span, w, h) {
+                    const x = f64.From(pt.Time - start) * (f64.From(w) - 2.0) / f64.From(span) + 1.0
+                    var val = pt.Value
+                    if val < 0.0 { val = 0.0 }
+                    if val > 100.0 { val = 100.0 }
+                    const y = f64.From(h - 2) - val * f64.From(h - 4) / 100.0 + 1.0
+                    if k == 0 {
+                        cr.MoveTo(x, y)
+                    } else {
+                        cr.LineTo(x, y)
+                    }
+                })
+            k += 1
+        }
+        cr.Stroke()
+    })
+    g
+}

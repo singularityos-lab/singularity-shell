@@ -1,0 +1,416 @@
+package shell
+
+import std.text as stdtext
+import sit
+import sit.gio as gio
+import sinty
+import sinty.system as system
+import sinty.collections as col
+import std.format as format
+
+fn GraphicsDriverBundle() String { "nvidia" }
+fn FirstGspDevice() i32 { 0x1e00 }
+
+struct GraphicsCard {
+    Address String
+    Device i32
+    Driver String
+}
+
+fn GraphicsDriverGroupAvailable() bool {
+    return system.IsSintyOs() && BootChainGroupAvailable() && graphicsReadCards().Len() > 0
+}
+
+@threadlocal
+var graphicsDriverSeq u64 = 0
+
+@threadlocal
+var graphicsDriverStates col.Map<GraphicsDriverState> = col.NewMap<GraphicsDriverState>()
+
+fn graphicsDriverStatesEdit(id u64, apply fn(&GraphicsDriverState) void) void {
+    graphicsDriverStates.Edit(fn(&table col.Map<GraphicsDriverState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn graphicsDriverStateGet(id u64) GraphicsDriverState {
+    var found Option<GraphicsDriverState> = .None
+    graphicsDriverStates.Edit(fn(&table col.Map<GraphicsDriverState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st GraphicsDriverState) void capture(&found) {
+                var copy_Cards = col.NewVec<GraphicsCard>()
+                st.Cards.Each(fn(idx i32, item GraphicsCard) void capture(&copy_Cards) { discard idx
+                        copy_Cards.Push(GraphicsCard { Address = stdtext.Copy(item.Address) Device = item.Device Driver = stdtext.Copy(item.Driver) }) })
+                found = .Some(GraphicsDriverState {
+                    Group = st.Group
+                    Cards = copy_Cards
+                    DriverRow = st.DriverRow
+                    Spinner = st.Spinner
+                    ActionBtn = st.ActionBtn
+                    Chosen = st.Chosen
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing state")
+    }
+}
+
+fn graphicsDriverStateSet(id u64, $st GraphicsDriverState) void {
+    var pending Option<GraphicsDriverState> = .Some($st)
+    graphicsDriverStates.Edit(fn(&table col.Map<GraphicsDriverState>) void capture(id, &pending) {
+        const moved = replace pending with .None
+        const value = moved else { return }
+        table.Set(format.U64(id), $value)
+    })
+}
+
+struct GraphicsDriverState {
+    Group sinty.PreferencesGroup
+    Cards col.Vec<GraphicsCard>
+    DriverRow sinty.ActionRow
+    Spinner sit.Spinner
+    ActionBtn sit.Button
+    Chosen bool
+}
+
+struct GraphicsDriverGroup {
+    id u64
+
+    fn Widget(self) sit.WidgetRef {
+        return graphicsDriverStateGet(self.id).Group.AsWidget()
+    }
+
+    fn cardRow(self, card GraphicsCard) sit.WidgetRef {
+        var driver = stdtext.Copy(card.Driver)
+        if card.Driver == "nouveau" {
+            driver = gio.Gettext("Open driver")
+        } else {
+            if card.Driver == "nvidia" {
+                driver = gio.Gettext("NVIDIA driver")
+            } else {
+                if card.Driver == "nova_core" {
+                    driver = gio.Gettext("Nova, experimental")
+                } else {
+                    if card.Driver == "" {
+                        driver = gio.Gettext("Not started")
+                    }
+                }
+            }
+        }
+        var subtitle = gio.Gettext("This card predates the GeForce 16 and RTX series. It keeps the open driver at its current speed, and the NVIDIA driver is not offered for it.")
+        if card.Device >= FirstGspDevice() {
+            subtitle = shellFormatHexStr(gio.Gettext("Device %04x at %s"), card.Device, card.Address)
+        }
+        const row = shellActionRow(gio.Gettext("Graphics Card"), subtitle, "video-display-symbolic")
+        const label = sit.NewLabel(driver)
+        label.AddCssClass("dim-label")
+        row.AddSuffix(label.AsWidget())
+        if card.Driver == "" {
+            row.SetSubtitle(gio.Gettext("It did not start. Details are in Logs."))
+        }
+        return row.AsWidget()
+    }
+
+    fn findBundle(self, status ShellJsonObject) ShellJsonObject {
+        if !status.HasMember("bundles") {
+            return ShellJsonObject { Raw = "" Valid = false }
+        }
+        const arr = status.GetMember("bundles").GetArray()
+        const n = arr.GetLength()
+        var idx i32 = 0
+        while idx < n {
+            const bundle = arr.GetElement(idx).GetObject()
+            if bundle.GetStringMemberWithDefault("name", "") == GraphicsDriverBundle() {
+                return bundle
+            }
+            idx = idx + 1
+        }
+        return ShellJsonObject { Raw = "" Valid = false }
+    }
+
+    fn applyError(self, message String) void {
+        const st = graphicsDriverStateGet(self.id)
+        st.Spinner.SetSpinning(false)
+        st.Spinner.SetVisible(false)
+        st.ActionBtn.SetSensitive(true)
+        st.ActionBtn.SetVisible(false)
+        if message != "" {
+            st.DriverRow.SetSubtitle(shellFormatStr(gio.Gettext("Cannot reach the update service: %s"), message))
+        } else {
+            st.DriverRow.SetSubtitle(gio.Gettext("Not offered for this version of Sinty OS yet."))
+        }
+    }
+
+    fn apply(self, status ShellJsonObject) void {
+        const st = graphicsDriverStateGet(self.id)
+        st.Spinner.SetSpinning(false)
+        st.Spinner.SetVisible(false)
+        st.ActionBtn.SetSensitive(true)
+        const bundle = self.findBundle(status)
+        const errMsg = status.GetStringMemberWithDefault("error", "")
+        if bundle.IsNone() {
+            st.ActionBtn.SetVisible(false)
+            if errMsg != "" {
+                st.DriverRow.SetSubtitle(shellFormatStr(gio.Gettext("Cannot reach the update service: %s"), errMsg))
+            } else {
+                st.DriverRow.SetSubtitle(gio.Gettext("Not offered for this version of Sinty OS yet."))
+            }
+            return
+        }
+        const chosen = bundle.GetBooleanMemberWithDefault("chosen", false)
+        graphicsDriverStatesEdit(self.id, fn(&s GraphicsDriverState) void capture(chosen) {
+            s.Chosen = chosen
+        })
+        const fits = bundle.GetBooleanMemberWithDefault("fits_kernel", false)
+        const pending = bundle.GetBooleanMemberWithDefault("pending", false)
+        const installed = bundle.GetIntMemberWithDefault("installed_version", 0)
+        const version = bundle.GetIntMemberWithDefault("version", 0)
+        var active = false
+        var ci i32 = 0
+        while ci < st.Cards.Len() {
+            discard st.Cards.Visit(ci, fn(c GraphicsCard) void capture(&active) {
+                if c.Driver == "nvidia" {
+                    active = true
+                }
+            })
+            if active { break }
+            ci = ci + 1
+        }
+
+        st.ActionBtn.SetVisible(true)
+        st.ActionBtn.RemoveCssClass("suggested-action")
+        st.ActionBtn.RemoveCssClass("destructive-action")
+        if chosen {
+            st.ActionBtn.SetLabel(gio.Gettext("Remove"))
+            st.ActionBtn.AddCssClass("destructive-action")
+            if pending {
+                st.DriverRow.SetSubtitle(gio.Gettext("Installed. Restart to start using it."))
+            } else {
+                if active {
+                    st.DriverRow.SetSubtitle(shellFormatI64(gio.Gettext("In use, version %d."), installed))
+                } else {
+                    st.DriverRow.SetSubtitle(gio.Gettext("Installed, but it did not start, so the open driver is in use. Details are in Logs."))
+                }
+            }
+        } else {
+            if !fits {
+                st.ActionBtn.SetVisible(false)
+                st.DriverRow.SetSubtitle(gio.Gettext("Update Sinty OS first: the NVIDIA driver on offer is built for a newer system."))
+            } else {
+                st.ActionBtn.SetLabel(gio.Gettext("Install"))
+                st.ActionBtn.AddCssClass("suggested-action")
+                st.DriverRow.SetSubtitle(shellFormatI64(gio.Gettext("Version %d is available."), version))
+            }
+        }
+        if errMsg != "" {
+            st.DriverRow.SetSubtitle(errMsg)
+        }
+    }
+
+    fn refresh(self) void {
+        const me = self.id
+        BootChainRequest("GET", "/firmware/optional", 60, fn(status ShellJsonObject, errMsg String) void capture(me) {
+            const g = GraphicsDriverGroup { id = me }
+            if errMsg != "" {
+                g.applyError(errMsg)
+                return
+            }
+            g.apply(status)
+        })
+    }
+
+    fn confirm(self) void {
+        const me = self.id
+        const st = graphicsDriverStateGet(me)
+        const app = sit.ApplicationGetDefault()
+        var dialogOption Option<sinty.ShellConfirmDialog> = .None
+        if st.Chosen {
+            dialogOption = .Some(sinty.NewShellConfirmDialog(
+                    app,
+                    gio.Gettext("Remove the NVIDIA Driver?"),
+                    "user-trash",
+                    gio.Gettext("After a restart the open driver takes over. Games run slower and CUDA stops working."),
+                    gio.Gettext("Remove"),
+                    sinty.ConfirmActionStyle.Destructive
+                ))
+        }
+        if !st.Chosen {
+            const installDialog = sinty.NewShellConfirmDialog(
+                app,
+                gio.Gettext("Install the NVIDIA Driver?"),
+                "dialog-warning",
+                gio.Gettext("The NVIDIA driver is proprietary software from NVIDIA. Its source code is not available, and only NVIDIA can fix it."),
+                gio.Gettext("Install"),
+                sinty.ConfirmActionStyle.Suggested
+            )
+            var details = col.NewVec<String>()
+            details.Push(gio.Gettext("It comes from the Sinty OS update service, signed and checked before it is used."))
+            details.Push(gio.Gettext("It is built for the system version you are running, and is updated together with it."))
+            details.Push(gio.Gettext("If it does not start, the open driver takes over on its own."))
+            var di i32 = 0
+            while di < details.Len() {
+                const lineText = col.TextAt(details, di)
+                const label = sit.NewLabel(lineText)
+                label.SetWrap(true)
+                label.SetMaxWidthChars(42)
+                label.SetXalign(0.0)
+                label.AddCssClass("dim-label")
+                installDialog.CustomArea().Append(label.AsWidget())
+                di = di + 1
+            }
+            dialogOption = .Some(installDialog)
+        }
+        const dialog = dialogOption else { return }
+        dialog.OnResponse(fn(r sinty.ConfirmResponse) void capture(me) {
+            if r == sinty.ConfirmResponse.Primary {
+                const g = GraphicsDriverGroup { id = me }
+                g.run()
+            }
+        })
+        dialog.Present()
+    }
+
+    fn run(self) void {
+        const me = self.id
+        const st = graphicsDriverStateGet(me)
+        var op = "enable"
+        var msg = gio.Gettext("Downloading the driver")
+        if st.Chosen {
+            op = "disable"
+            msg = gio.Gettext("Removing the driver")
+        }
+        const path = "/firmware/optional/" + op + "?name=" + GraphicsDriverBundle()
+        st.DriverRow.SetSubtitle(msg)
+        st.ActionBtn.SetSensitive(false)
+        st.Spinner.SetVisible(true)
+        st.Spinner.SetSpinning(true)
+        BootChainRequest("POST", path, 1800, fn(reply ShellJsonObject, errMsg String) void capture(me) {
+            var message = stdtext.Copy(errMsg)
+            if stdtext.Equal(message, "") && reply.IsSome() {
+                message = reply.GetStringMemberWithDefault("error", "")
+            }
+            BootChainRequest("GET", "/firmware/optional", 60, fn(status ShellJsonObject, refreshErr String) void capture(me, message) {
+                    const g = GraphicsDriverGroup { id = me }
+                    if refreshErr != "" {
+                        g.applyError(refreshErr)
+                    } else {
+                        g.apply(status)
+                    }
+                    if !stdtext.Equal(message, "") {
+                        graphicsDriverStateGet(me).DriverRow.SetSubtitle(message)
+                    }
+                })
+        })
+    }
+}
+
+fn graphicsReadLine(path String) String {
+    const contents = shellFileGetContents(path)
+    return shellStrTrim(contents)
+}
+
+fn graphicsReadCards() col.Vec<GraphicsCard> {
+    var list = col.NewVec<GraphicsCard>()
+    const root = "/sys/bus/pci/devices"
+    const names = shellDirList(root)
+    var ni i32 = 0
+    while ni < names.Len() {
+        const name = col.TextAt(names, ni)
+        ni = ni + 1
+        const path = shellPathBuild2(root, name)
+        if graphicsReadLine(shellPathBuild2(path, "vendor")) != "0x10de" {
+            continue
+        }
+        if !shellStrStartsWith(graphicsReadLine(shellPathBuild2(path, "class")), "0x03") {
+            continue
+        }
+        const devId = shellParseHexInt(graphicsReadLine(shellPathBuild2(path, "device")))
+        var driver = ""
+        const link = shellFileReadLink(shellPathBuild2(path, "driver"))
+        if link != "" {
+            driver = shellPathBasename(link)
+        }
+        list.Push(GraphicsCard {
+            Address = name
+            Device = devId
+            Driver = driver
+        })
+    }
+    return list
+}
+
+fn NewGraphicsDriverGroup() GraphicsDriverGroup {
+    const group = shellPreferencesGroup(
+        gio.Gettext("NVIDIA Graphics"),
+        gio.Gettext("The open driver works from the first start. The NVIDIA driver is installed only when you ask for it here.")
+    )
+    const cards = graphicsReadCards()
+    var anyModern = false
+    const driverRow = shellActionRow(gio.Gettext("NVIDIA Driver"), gio.Gettext("Checking what this system offers"), "")
+    const spinner = sit.NewSpinner()
+    const actionBtn = sit.NewButtonWithLabel(gio.Gettext("Install"))
+
+    const id = graphicsDriverSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    var cardsCopy = col.NewVec<GraphicsCard>()
+    var cci i32 = 0
+    while cci < cards.Len() {
+        discard cards.Visit(cci, fn(card GraphicsCard) void capture(&cardsCopy) {
+            cardsCopy.Push(GraphicsCard {
+                Address = stdtext.Copy(card.Address)
+                Device = card.Device
+                Driver = stdtext.Copy(card.Driver)
+            })
+        })
+        cci = cci + 1
+    }
+    graphicsDriverStateSet(id, GraphicsDriverState {
+        Group = group
+        Cards = cardsCopy
+        DriverRow = driverRow
+        Spinner = spinner
+        ActionBtn = actionBtn
+        Chosen = false
+    })
+
+    const gd = GraphicsDriverGroup { id = id }
+    var gi i32 = 0
+    while gi < cards.Len() {
+        discard cards.Visit(gi, fn(card GraphicsCard) void capture(gd, group, &anyModern) {
+            group.AddRow(gd.cardRow(card))
+            if card.Device >= FirstGspDevice() {
+                anyModern = true
+            }
+        })
+        gi = gi + 1
+    }
+    if !anyModern {
+        return gd
+    }
+
+    spinner.SetValign(sit.Align.Center)
+    spinner.SetVisible(true)
+    spinner.SetSpinning(true)
+    driverRow.AddSuffix(spinner.AsWidget())
+
+    actionBtn.SetValign(sit.Align.Center)
+    actionBtn.SetVisible(false)
+    actionBtn.OnClicked(fn() void capture(id) {
+        const g = GraphicsDriverGroup { id = id }
+        g.confirm()
+    })
+    driverRow.AddSuffix(actionBtn.AsWidget())
+    group.AddRow(driverRow.AsWidget())
+
+    group.AddRow(shellActionRow(
+            gio.Gettext("Speed"),
+            gio.Gettext("In games the open driver reaches between about 40% and 70% of the NVIDIA driver. CUDA and some professional apps need the NVIDIA driver."),
+            ""
+        ).AsWidget())
+
+    gd.refresh()
+    return gd
+}

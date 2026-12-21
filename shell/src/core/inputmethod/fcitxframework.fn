@@ -5,6 +5,7 @@ import sinty
 import sinty.collections as col
 import sit
 import sit.gio as gio
+import std.format
 import std.text
 import texts
 
@@ -53,7 +54,7 @@ fn FcitxFrameworkEngines() col.Vec<InputEngineInfo> {
             const contents = data.Text() else { continue }
             const info = InputSerialParseFcitxConf(id, contents) else { continue }
             seen.Append(text.Copy(id))
-            result.Push(info)
+            result.Push($info)
         }
         discard reader.Close()
     })
@@ -75,10 +76,10 @@ fn fcitxLaunch() Result<void, String> {
     if running return .Ok
     const binary = FcitxDaemonBinary() else { return .Err("fcitx5 is not installed") }
     var argv = col.NewVec<String>()
-    argv.Push(binary)
+    argv.Push($binary)
     argv.Push("--disable=wayland,waylandim")
     const process = sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) else error { return .Err(error) }
-    fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess> ) void capture(process) { daemon = .Some(process.Clone()) })
+    fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) void capture(process) { daemon = .Some(process.Clone()) })
     process.WaitStatus(fn(code i32, reason String) void {
         discard code
         discard reason
@@ -87,18 +88,73 @@ fn fcitxLaunch() Result<void, String> {
     .Ok
 }
 
-fn fcitxWaitUp(bus sinty.Bus, attempt i32, $done fn(bool) void) void {
+@threadlocal
+var fcitxWaitCallback col.Map<fn(bool) void> = col.NewMap<fn(bool) void>()
+@threadlocal
+var fcitxPendingConnect col.Map<fn(Result<InputEngine, String>) void> = col.NewMap<fn(Result<InputEngine, String>) void>()
+@threadlocal
+var fcitxConnectCallbacks col.Map<fn(Result<InputEngine, String>) void> = col.NewMap<fn(Result<InputEngine, String>) void>()
+@threadlocal
+var fcitxSelectCallbacks col.Map<fn(Result<void, String>) void> = col.NewMap<fn(Result<void, String>) void>()
+@threadlocal
+var fcitxCallbackSeq u32 = 1
+
+fn fcitxNextCallbackKey() String {
+    return fcitxCallbackSeq.Edit(fn(&seq u32) String {
+        seq += 1
+        format.U32(seq)
+    })
+}
+
+fn fcitxTakeConnect(key String) Option<fn(Result<InputEngine, String>) void> {
+    var found Option<fn(Result<InputEngine, String>) void> = .None
+    fcitxConnectCallbacks.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    found
+}
+
+fn fcitxTakeSelect(key String) fn(Result<void, String>) void {
+    var found Option<fn(Result<void, String>) void> = .None
+    fcitxSelectCallbacks.Edit(fn(&table col.Map<fn(Result<void, String>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    const callback = found else {
+        return fn(ignored Result<void, String>) void { discard ignored }
+    }
+    callback
+}
+
+fn fcitxTakePending() Option<fn(Result<InputEngine, String>) void> {
+    var found Option<fn(Result<InputEngine, String>) void> = .None
+    fcitxPendingConnect.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(&found) {
+        found = table.Remove("connect")
+    })
+    found
+}
+
+fn fcitxWaitAttempt(bus sinty.Bus, attempt i32) void {
     if attempt >= 80 {
-        done(false)
+        var cbOpt Option<fn(bool) void> = .None
+        fcitxWaitCallback.Edit(fn(&table col.Map<fn(bool) void>) void capture(&cbOpt) { cbOpt = table.Remove("wait") })
+        match cbOpt {
+            Some(cb): { cb(false) }
+            None: {}
+        }
         return
     }
-    InputFrameworkWaitMs(100, fn() void capture(bus, attempt, $done) {
-        fcitxRunning(bus, fn(up bool) void capture(bus, attempt, $done) {
+    InputFrameworkWaitMs(100, fn() void capture(bus, attempt) {
+        fcitxRunning(bus, fn(up bool) void capture(bus, attempt) {
             if up {
-                done(true)
+                var cbOpt Option<fn(bool) void> = .None
+                fcitxWaitCallback.Edit(fn(&table col.Map<fn(bool) void>) void capture(&cbOpt) { cbOpt = table.Remove("wait") })
+                match cbOpt {
+                    Some(cb): { cb(true) }
+                    None: {}
+                }
                 return
             }
-            fcitxWaitUp(bus, attempt + 1, $done)
+            fcitxWaitAttempt(bus, attempt + 1)
         })
     })
 }
@@ -108,69 +164,115 @@ fn FcitxFrameworkConnectEngine($done fn(Result<InputEngine, String>) void) void 
     const bus = match sinty.SessionBusResult() {
         Ok(found): found
         Err(problem): {
-            done(.Err(problem))
+            done(.Err(text.Copy(problem)))
             return
         }
     }
-    fcitxRunning(bus, fn(up bool) void capture(bus, $done) {
+    var pendingConnect Option<fn(Result<InputEngine, String>) void> = .Some($done)
+    fcitxPendingConnect.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(&pendingConnect) {
+        const stored = replace pendingConnect with .None else { return }
+        table.Set("connect", $stored)
+    })
+    fcitxRunning(bus, fn(up bool) void capture(bus) {
         if up {
-            fcitxCreateContext(bus, $done)
+            const cbOpt = fcitxTakePending()
+            match cbOpt {
+                Some(cb): { fcitxCreateContext(bus, $cb) }
+                None: {}
+            }
             return
         }
         match fcitxLaunch() {
             Ok: {}
             Err(problem): {
-                done(.Err(problem))
+                const cbOpt = fcitxTakePending()
+                match cbOpt {
+                    Some(cb): { cb(.Err(text.Copy(problem))) }
+                    None: {}
+                }
                 return
             }
         }
-        fcitxWaitUp(bus, 0, fn(started bool) void capture(bus, $done) {
-            if !started {
-                done(.Err("Fcitx did not start"))
-                return
-            }
-            fcitxCreateContext(bus, $done)
+        var waitPending Option<fn(bool) void> = .None
+        const busWait = bus.Share()
+        fcitxWaitCallback.Edit(fn(&table col.Map<fn(bool) void>) void capture($busWait, &waitPending) {
+            waitPending = .Some(fn(started bool) void capture($busWait) {
+                const cbOpt = fcitxTakePending()
+                match cbOpt {
+                    Some(cb): {
+                        if !started { cb(.Err("Fcitx did not start")) }
+                        else { fcitxCreateContext(busWait, $cb) }
+                    }
+                    None: {}
+                }
+            })
         })
+        fcitxWaitAttempt(bus, 0)
     })
 }
 
 fn fcitxCreateContext(bus sinty.Bus, $done fn(Result<InputEngine, String>) void) void {
+    const callbackKey = fcitxNextCallbackKey()
+    const busCopy = bus.Share()
+    const callbackKeyCopy = text.Copy(callbackKey)
+    var pending Option<fn(Result<InputEngine, String>) void> = .Some($done)
+    fcitxConnectCallbacks.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(callbackKey, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(text.Copy(callbackKey), $stored)
+    })
     var pairs = sinty.NewVariantBuilder("a(ss)")
     pairs.Add(sinty.VariantTuple2(sinty.VariantText("program"), sinty.VariantText("singularity-desktop")))
     pairs.Add(sinty.VariantTuple2(sinty.VariantText("display"), sinty.VariantText("wayland:")))
-    bus.Call(fcitxBusName(), "/org/freedesktop/portal/inputmethod", "org.fcitx.Fcitx.InputMethod1", "CreateInputContext", sinty.VariantTuple1(pairs.End()), 3000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, $done) {
-        const found = reply else {
-            done(.Err(problem))
-            return
+    busCopy.Call(fcitxBusName(), "/org/freedesktop/portal/inputmethod", "org.fcitx.Fcitx.InputMethod1", "CreateInputContext", sinty.VariantTuple1(pairs.End()), 3000, fn(reply Option<sinty.Variant>, problem String) void capture($busCopy, $callbackKeyCopy) {
+        match reply {
+            None: {
+                const cbOpt = fcitxTakeConnect(callbackKeyCopy)
+                match cbOpt {
+                    Some(cb): { cb(.Err(text.Copy(problem))) }
+                    None: {}
+                }
+            }
+            Some(found): {
+                const path = found.At(0).Text()
+                const engine = NewInputEngine(.Fcitx)
+                const key = text.Copy(engine.key)
+                fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, busCopy, path) {
+                        table.Set(text.Copy(key), fcitxEngineState { bus = busCopy.Share() path = text.Copy(path) subscription = 0 })
+                    })
+                fcitxSetup(engine, busCopy, path, callbackKeyCopy)
+            }
         }
-        const path = found.At(0).Text()
-        const engine = NewInputEngine(.Fcitx)
-        const key = text.Copy(engine.key)
-        fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, bus, path) {
-            table.Set(text.Copy(key), fcitxEngineState { bus = bus.Share() path = text.Copy(path) subscription = 0 })
-        })
-        fcitxSetup(engine, bus, path, $done)
     })
 }
 
-fn fcitxSetup(engine InputEngine, bus sinty.Bus, path String, $done fn(Result<InputEngine, String>) void) void {
-    const subscription = bus.SubscribeSignal(fcitxBusName(), fcitxContextIface(), "", path, "", 0, fn(origin sinty.BusSignal, parameters sinty.Variant) void capture(engine) {
-        fcitxOnSignal(engine, origin.Member, parameters)
+fn fcitxSetup(engine InputEngine, bus sinty.Bus, path String, callbackKey String) void {
+    const engineCb = engine.Copy()
+    const subscription = bus.SubscribeSignal(fcitxBusName(), fcitxContextIface(), "", path, "", 0, fn(origin sinty.BusSignal, parameters sinty.Variant) void capture($engineCb) {
+        fcitxOnSignal(engineCb, origin.Member, parameters)
     })
     const key = text.Copy(engine.key)
     fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, subscription) {
         discard table.Edit(key, fn(&state fcitxEngineState) void capture(subscription) { state.subscription = subscription })
     })
-    discard bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", fcitxBusName(), fn(sender String, parameters sinty.Variant) void capture(engine) {
+    const engineOwner = engine.Copy()
+    discard bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", fcitxBusName(), fn(sender String, parameters sinty.Variant) void capture($engineOwner) {
         discard sender
-        if parameters.At(2).Text() == "" { engine.EmitLost() }
+        if parameters.At(2).Text() == "" { engineOwner.EmitLost() }
     })
-    bus.Call(fcitxBusName(), path, fcitxContextIface(), "SetCapability", sinty.VariantTuple1(sinty.VariantUint64(fcitxCaps())), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(engine, $done) {
-        if reply.IsNone() {
-            done(.Err(problem))
-            return
+    const engineReady = engine.Copy()
+    const callbackKeyCopy = text.Copy(callbackKey)
+    bus.Call(fcitxBusName(), path, fcitxContextIface(), "SetCapability", sinty.VariantTuple1(sinty.VariantUint64(fcitxCaps())), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($engineReady, $callbackKeyCopy) {
+        const cbOpt = fcitxTakeConnect(callbackKeyCopy)
+        match cbOpt {
+            Some(cb): {
+                if reply.IsNone() {
+                    cb(.Err(text.Copy(problem)))
+                    return
+                }
+                cb(.Ok(engineReady.Copy()))
+            }
+            None: {}
         }
-        done(.Ok(engine))
     })
 }
 
@@ -206,8 +308,8 @@ fn fcitxEngineTarget(key String) Option<fcitxEngineState> {
     var found Option<fcitxEngineState> = .None
     fcitxEngines.Edit(fn(&table col.Map<fcitxEngineState>) void capture(key, &found) {
         discard table.Visit(key, fn(state fcitxEngineState) void capture(&found) {
-            found = .Some(fcitxEngineState { bus = state.bus.Share() path = text.Copy(state.path) subscription = state.subscription })
-        })
+                found = .Some(fcitxEngineState { bus = state.bus.Share() path = text.Copy(state.path) subscription = state.subscription })
+            })
     })
     found
 }
@@ -249,64 +351,90 @@ fn FcitxEngineSelectEngine(key String, name String, $done fn(Result<void, String
         return
     }
     const bus = target.bus.Share()
+    const busCb = bus.Share()
     const im = text.Copy(name)
-    bus.Call(fcitxBusName(), target.path, fcitxContextIface(), "FocusIn", sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, im, $done) {
+    const slotKey = fcitxNextCallbackKey()
+    var pendingSelect Option<fn(Result<void, String>) void> = .Some($done)
+    fcitxSelectCallbacks.Edit(fn(&table col.Map<fn(Result<void, String>) void>) void capture(slotKey, &pendingSelect) {
+        const stored = replace pendingSelect with .None else { return }
+        table.Set(text.Copy(slotKey), $stored)
+    })
+    busCb.Call(fcitxBusName(), target.path, fcitxContextIface(), "FocusIn", sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($busCb, $im, $slotKey) {
         if reply.IsNone() {
-            done(.Err(problem))
+            const cb = fcitxTakeSelect(slotKey)
+            cb(.Err(text.Copy(problem)))
             return
         }
-        bus.Call(fcitxBusName(), "/controller", fcitxController(), "CurrentInputMethodGroup", sinty.VariantTuple0(), 2000, fn(group Option<sinty.Variant>, groupProblem String) void capture(bus, im, $done) {
-            const current = group else {
-                done(.Err(groupProblem))
-                return
-            }
-            const groupName = current.At(0).Text()
-            fcitxEnsureInGroup(bus, groupName, im, $done)
-        })
+        const busInner = busCb.Share()
+        busCb.Call(fcitxBusName(), "/controller", fcitxController(), "CurrentInputMethodGroup", sinty.VariantTuple0(), 2000, fn(group Option<sinty.Variant>, groupProblem String) void capture($busInner, $im, $slotKey) {
+                match group {
+                    None: {
+                        const cb = fcitxTakeSelect(slotKey)
+                        cb(.Err(text.Copy(groupProblem)))
+                    }
+                    Some(current): {
+                        const groupName = current.At(0).Text()
+                        fcitxEnsureInGroup(busInner, groupName, im, slotKey)
+                    }
+                }
+            })
     })
 }
 
-fn fcitxEnsureInGroup(bus sinty.Bus, groupName String, im String, $done fn(Result<void, String>) void) void {
-    bus.Call(fcitxBusName(), "/controller", fcitxController(), "InputMethodGroupInfo", sinty.VariantTuple1(sinty.VariantText(groupName)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, groupName, im, $done) {
-        const info = reply else {
-            done(.Err(problem))
-            return
-        }
-        const layout = info.At(0).Text()
-        const items = info.At(1)
-        var present = false
-        var builder = sinty.NewVariantBuilder("a(ss)")
-        var i = 0
-        while i < items.Len() {
-            const item = items.At(i)
-            const entry = item.At(0).Text()
-            if entry == im { present = true }
-            builder.Add(sinty.VariantTuple2(sinty.VariantText(entry), sinty.VariantText(item.At(1).Text())))
-            i += 1
-        }
-        if present {
-            fcitxSetCurrent(bus, im, $done)
-            return
-        }
-        builder.Add(sinty.VariantTuple2(sinty.VariantText(im), sinty.VariantText("")))
-        const args = sinty.VariantTuple3(sinty.VariantText(groupName), sinty.VariantText(layout), builder.End())
-        bus.Call(fcitxBusName(), "/controller", fcitxController(), "SetInputMethodGroupInfo", args, 2000, fn(set Option<sinty.Variant>, setProblem String) void capture(bus, im, $done) {
-            if set.IsNone() {
-                done(.Err(setProblem))
-                return
+fn fcitxEnsureInGroup(bus sinty.Bus, groupName String, im String, callbackKey String) void {
+    const groupCb = text.Copy(groupName)
+    const imCb = text.Copy(im)
+    const busCb = bus.Share()
+    const callbackKeyCopy = text.Copy(callbackKey)
+    busCb.Call(fcitxBusName(), "/controller", fcitxController(), "InputMethodGroupInfo", sinty.VariantTuple1(sinty.VariantText(groupCb)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($busCb, $groupCb, $imCb, $callbackKeyCopy) {
+        match reply {
+            None: {
+                const cb = fcitxTakeSelect(callbackKeyCopy)
+                cb(.Err(text.Copy(problem)))
             }
-            fcitxSetCurrent(bus, im, $done)
-        })
+            Some(info): {
+                const layout = info.At(0).Text()
+                const items = info.At(1)
+                var present = false
+                var builder = sinty.NewVariantBuilder("a(ss)")
+                var i = 0
+                while i < items.Len() {
+                    const item = items.At(i)
+                    const entry = item.At(0).Text()
+                    if text.Equal(entry, imCb) { present = true }
+                    builder.Add(sinty.VariantTuple2(sinty.VariantText(entry), sinty.VariantText(item.At(1).Text())))
+                    i += 1
+                }
+                if present {
+                    fcitxSetCurrent(busCb, imCb, callbackKeyCopy)
+                    return
+                }
+                builder.Add(sinty.VariantTuple2(sinty.VariantText(imCb), sinty.VariantText("")))
+                const args = sinty.VariantTuple3(sinty.VariantText(groupCb), sinty.VariantText(layout), builder.End())
+                const busSet = busCb.Share()
+                const cbKeySet = text.Copy(callbackKeyCopy)
+                busCb.Call(fcitxBusName(), "/controller", fcitxController(), "SetInputMethodGroupInfo", args, 2000, fn(setOption Option<sinty.Variant>, setProblem String) void capture($busSet, $imCb, $cbKeySet) {
+                        if setOption.IsNone() {
+                            const cb = fcitxTakeSelect(cbKeySet)
+                            cb(.Err(text.Copy(setProblem)))
+                            return
+                        }
+                        fcitxSetCurrent(busSet, imCb, cbKeySet)
+                    })
+            }
+        }
     })
 }
 
-fn fcitxSetCurrent(bus sinty.Bus, im String, $done fn(Result<void, String>) void) void {
-    bus.Call(fcitxBusName(), "/controller", fcitxController(), "SetCurrentIM", sinty.VariantTuple1(sinty.VariantText(im)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+fn fcitxSetCurrent(bus sinty.Bus, im String, callbackKey String) void {
+    const cbKey = text.Copy(callbackKey)
+    bus.Call(fcitxBusName(), "/controller", fcitxController(), "SetCurrentIM", sinty.VariantTuple1(sinty.VariantText(im)), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($cbKey) {
+        const cb = fcitxTakeSelect(cbKey)
         if reply.IsNone() {
-            done(.Err(problem))
+            cb(.Err(text.Copy(problem)))
             return
         }
-        done(.Ok)
+        cb(.Ok)
     })
 }
 
@@ -330,10 +458,13 @@ fn FcitxEngineChangePage(key String, next bool) void {
 
 /// FcitxFramework.shutdown: terminates the fcitx5 this shell started.
 fn FcitxFrameworkShutdown() void {
-    const daemon = fcitxDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) Option<sinty.CommandProcess> {
-        const found = daemon
-        daemon = .None
-        found
+    var daemon Option<sinty.CommandProcess> = .None
+    fcitxDaemon.Edit(fn(&slot Option<sinty.CommandProcess>) void capture(&daemon) {
+        match slot {
+            Some(process): { daemon = .Some(process.Clone()) }
+            None: {}
+        }
+        slot = .None
     })
     match daemon {
         Some(process): process.Terminate()

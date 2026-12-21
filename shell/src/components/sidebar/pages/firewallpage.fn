@@ -1,0 +1,417 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.collections
+import std.text
+import texts
+
+enum firewallChangeKind {
+    Enabled
+    Profile
+    Revoke
+}
+
+struct firewallPageState {
+    sv SettingsView
+    firewall services.FirewallManager
+    unavailable sinty.StatusPage
+    stateGroup sinty.PreferencesGroup
+    enabledRow sinty.SwitchRow
+    profileGroup sinty.PreferencesGroup
+    homeRow sinty.ActionRow
+    publicRow sinty.ActionRow
+    otherRow sinty.ActionRow
+    homeCheck sit.Image
+    publicCheck sit.Image
+    rulesGroup sinty.PreferencesGroup
+    errorLabel sit.Label
+    syncing bool
+    busy bool
+}
+
+@threadlocal
+var firewallPages col.Map<firewallPageState> = col.NewMap<firewallPageState>()
+
+/// FirewallPage.
+struct FirewallPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn change(self, what firewallChangeKind, on bool, profile system.FirewallProfile, id String) void {
+        const key = self.key()
+        var canRun = false
+        var fwOpt Option<services.FirewallManager> = .None
+        var errLblOpt Option<sit.Label> = .None
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(key, &canRun, &fwOpt, &errLblOpt) {
+            discard t.Edit(key, fn(&s firewallPageState) void capture(&canRun, &fwOpt, &errLblOpt) {
+                    if s.busy return
+                    s.busy = true
+                    canRun = true
+                    fwOpt = .Some(s.firewall)
+                    errLblOpt = .Some(s.errorLabel)
+                    s.errorLabel.SetVisible(false)
+                })
+        })
+        if !canRun return
+        const fw = fwOpt else { return }
+        const res = match what {
+            Enabled: fw.SetEnabled(on)
+            Profile: fw.SetProfile(profile)
+            Revoke: fw.RevokeApp(id)
+        }
+        match res {
+            Ok: {}
+            Err(msg): {
+                match errLblOpt {
+                    Some(lbl): {
+                        lbl.SetLabel(msg)
+                        lbl.SetVisible(true)
+                    }
+                    None: {}
+                }
+                discard fw.Refresh()
+            }
+        }
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(key) {
+            discard t.Edit(key, fn(&s firewallPageState) void { s.busy = false })
+        })
+    }
+
+    fn sync(self) void {
+        const key = self.key()
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(key) {
+            discard t.Edit(key, fn(&s firewallPageState) void {
+                    const stOpt = s.firewall.Current()
+                    var backendAvail = true
+                    match s.firewall.Backend() {
+                        Missing: { backendAvail = false }
+                        _: {}
+                    }
+                    const hasStatus = stOpt.IsSome()
+                    const available = s.firewall.Ready() && backendAvail && hasStatus
+                    s.unavailable.Root.SetVisible(s.firewall.Ready() && !available)
+                    s.stateGroup.Root.SetVisible(available)
+                    s.profileGroup.Root.SetVisible(available)
+                    s.rulesGroup.Root.SetVisible(available)
+                    if !available return
+                    const stMoved = stOpt else { return }
+                    var st = stMoved
+                    s.syncing = true
+                    s.enabledRow.SetActive(st.Enabled)
+                    s.enabledRow.Action.Row.SetSensitive(st.CanToggle)
+                    if st.CanToggle {
+                        s.enabledRow.Action.SetSubtitle(gio.Gettext("Only apps and ports you allow can be reached"))
+                    } else {
+                        var bname = "firewalld"
+                        match s.firewall.Backend() {
+                            Sinty: { bname = "sinty-firewall" }
+                            _: {}
+                        }
+                        s.enabledRow.Action.SetSubtitle(gio.Gettext("Managed by ") + bname)
+                    }
+                    s.profileGroup.Root.SetSensitive(st.Enabled)
+                    var isHome = false
+                    var isPublic = false
+                    var isOther = false
+                    match st.Profile {
+                        Home: { isHome = true }
+                        Public: { isPublic = true }
+                        Other: { isOther = true }
+                    }
+                    s.homeCheck.SetVisible(isHome)
+                    s.publicCheck.SetVisible(isPublic)
+                    s.otherRow.Row.SetVisible(isOther)
+                    s.otherRow.SetSubtitle(st.Zone)
+                    s.rulesGroup.Clear()
+                    var count = 0
+                    var i = 0
+                    while i < st.Rules.Len() {
+                        const ruleOpt = st.Rules.Dequeue()
+                        match ruleOpt {
+                            Some(rule): {
+                                count += 1
+                                var where = gio.Gettext("Home only")
+                                if rule.PublicToo { where = gio.Gettext("Every network") }
+                                const ports = rule.PortsText()
+                                var sub = where
+                                if ports != "" { sub = ports + " · " + sub }
+                                const row = sinty.NewActionRow(rule.Label, sub)
+                                row.SetIconName("network-server-symbolic")
+                                row.Row.SetActivatable(false)
+                                if rule.Removable {
+                                    const remove = sit.NewButtonFromIconName("list-remove-symbolic")
+                                    remove.SetValign(.Center)
+                                    remove.AddCssClass("flat")
+                                    remove.SetTooltipText(gio.Gettext("Remove"))
+                                    const rid = text.Copy(rule.Id)
+                                    const fw = s.firewall
+                                    discard remove.OnClicked(fn() void capture(fw, $rid) {
+                                            discard fw.RevokeApp(rid)
+                                        })
+                                    row.AddSuffix(remove)
+                                }
+                                s.rulesGroup.AddRow(row.Row)
+                            }
+                            None: {}
+                        }
+                        i += 1
+                    }
+                    if count == 0 {
+                        const none = sinty.NewActionRow(gio.Gettext("Nothing Allowed"), gio.Gettext("Apps that you share on the network appear here"))
+                        none.Row.SetActivatable(false)
+                        s.rulesGroup.AddRow(none.Row)
+                    }
+                    s.syncing = false
+                })
+        })
+    }
+}
+
+/// new FirewallPage(view).
+fn NewFirewallPage(sv SettingsView) FirewallPage {
+    const page = NewSettingsPage(gio.Gettext("Firewall"))
+    const firewall = services.FirewallManagerDefault()
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("network") })
+
+    const unavailable = sinty.NewStatusPage("security-high", gio.Gettext("No Firewall Available"), gio.Gettext("Install firewalld or nftables to block connections you did not ask for."))
+    unavailable.SetCompact(true)
+    unavailable.Root.SetVisible(false)
+    page.AddWidget(unavailable.Root)
+
+    const fp = FirewallPage { Page = page }
+    const key = fp.key()
+
+    const stateGroup = sinty.NewPreferencesGroup(gio.Gettext("Protection"))
+    const enabledRow = sinty.NewSwitchRow(gio.Gettext("Block Incoming Connections"),
+        gio.Gettext("Only apps and ports you allow can be reached"), false)
+    const _kEn = text.Copy(key)
+    discard enabledRow.Switch.OnActive(fn() void capture(fp, $_kEn, enabledRow) {
+        var isSyncing = false
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(_kEn, &isSyncing) {
+                discard t.Visit(_kEn, fn(s firewallPageState) void capture(&isSyncing) { isSyncing = s.syncing })
+            })
+        if isSyncing return
+        fp.change(.Enabled, enabledRow.Active(), .Home, "")
+    })
+    stateGroup.AddRow(enabledRow.Action.Row)
+    page.AddGroup(stateGroup.Root.AsWidget())
+
+    const profileGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Network Profile"),
+        gio.Gettext("Use Public on networks you do not trust, such as in cafés and airports."))
+    const homeCheck = sit.NewImageFromIconName("object-select-symbolic")
+    homeCheck.SetValign(.Center)
+    homeCheck.AddCssClass("accent")
+    const homeRow = sinty.NewActionRow(gio.Gettext("Home"), gio.Gettext("Allowed apps and nearby discovery work"))
+    homeRow.Row.SetActivatable(true)
+    homeRow.AddSuffix(homeCheck)
+    const _kHome = text.Copy(key)
+    discard homeRow.OnActivated(fn() void capture(fp, $_kHome) {
+        var isSyncing = false
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(_kHome, &isSyncing) {
+                discard t.Visit(_kHome, fn(s firewallPageState) void capture(&isSyncing) { isSyncing = s.syncing })
+            })
+        if isSyncing return
+        fp.change(.Profile, false, .Home, "")
+    })
+
+    const publicCheck = sit.NewImageFromIconName("object-select-symbolic")
+    publicCheck.SetValign(.Center)
+    publicCheck.AddCssClass("accent")
+    const publicRow = sinty.NewActionRow(gio.Gettext("Public"), gio.Gettext("Only apps allowed on every network"))
+    publicRow.Row.SetActivatable(true)
+    publicRow.AddSuffix(publicCheck)
+    discard publicRow.OnActivated(fn() void capture(fp, $key) {
+        var isSyncing = false
+        firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(key, &isSyncing) {
+                discard t.Visit(key, fn(s firewallPageState) void capture(&isSyncing) { isSyncing = s.syncing })
+            })
+        if isSyncing return
+        fp.change(.Profile, false, .Public, "")
+    })
+
+    const otherRow = sinty.NewActionRow(gio.Gettext("Other Zone"), "")
+    otherRow.Row.SetActivatable(false)
+    otherRow.Row.SetVisible(false)
+    profileGroup.AddRow(homeRow.Row)
+    profileGroup.AddRow(publicRow.Row)
+    profileGroup.AddRow(otherRow.Row)
+    page.AddGroup(profileGroup.Root.AsWidget())
+
+    const rulesGroup = sinty.NewPreferencesGroup(gio.Gettext("Allowed Apps and Ports"))
+    const addBtn = sit.NewButtonWithLabel(gio.Gettext("Add Port"))
+    addBtn.AddCssClass("pill")
+    addBtn.SetValign(.Center)
+    discard addBtn.OnClicked(fn() void capture(sv) { sv.OpenSubpage(NewAddFirewallRulePage(sv).Page.Root, "firewall-add") })
+    rulesGroup.AddHeaderSuffix(addBtn)
+    page.AddGroup(rulesGroup.Root.AsWidget())
+
+    const errorLabel = sit.NewLabel("")
+    errorLabel.AddCssClass("caption")
+    errorLabel.AddCssClass("error")
+    errorLabel.SetWrap(true)
+    errorLabel.SetXalign(0.0)
+    errorLabel.SetMarginStart(12)
+    errorLabel.SetMarginTop(8)
+    errorLabel.SetVisible(false)
+    page.AddWidget(errorLabel)
+
+    firewallPages.Edit(fn(&t col.Map<firewallPageState>) void capture(key, sv, firewall, unavailable, stateGroup, enabledRow, profileGroup, homeRow, publicRow, otherRow, homeCheck, publicCheck, rulesGroup, errorLabel) {
+        t.Set(key, firewallPageState {
+            sv = sv
+            firewall = firewall
+            unavailable = unavailable
+            stateGroup = stateGroup
+            enabledRow = enabledRow
+            profileGroup = profileGroup
+            homeRow = homeRow
+            publicRow = publicRow
+            otherRow = otherRow
+            homeCheck = homeCheck
+            publicCheck = publicCheck
+            rulesGroup = rulesGroup
+            errorLabel = errorLabel
+            syncing = false
+            busy = false
+        })
+    })
+    discard firewall.OnChanged(fn() void capture(fp) { fp.sync() })
+    discard page.Root.OnMap(fn() void capture(firewall) { discard firewall.Refresh() })
+    discard firewall.Refresh()
+    fp
+}
+
+/// AddFirewallRulePage.
+struct AddFirewallRulePage {
+    Page SettingsPage
+}
+
+/// AddFirewallRulePage.rule_id.
+fn AddFirewallRulePageRuleId(name String) String {
+    var id = firewallSlug(name)
+    if shellStrLen(id) > 24 { id = shellStrSlice(id, 0, 24) }
+    "custom-" + id
+}
+
+/// AddFirewallRulePage.parse_ports.
+fn AddFirewallRulePageParsePorts(raw String) texts.List {
+    var ports = texts.NewList()
+    const normalized = texts.Replace(raw, ";", ",")
+    const parts = texts.Split(normalized, 44)
+    var i = 0
+    while i < parts.Len() {
+        const p = texts.Replace(gio.Utf8Strdown(texts.TrimSpace(parts.At(i))), " ", "")
+        if p != "" { ports.Append($p) }
+        i += 1
+    }
+    ports
+}
+
+/// new AddFirewallRulePage(view).
+fn NewAddFirewallRulePage(sv SettingsView) AddFirewallRulePage {
+    const page = NewSettingsPage(gio.Gettext("Add Port"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("firewall") })
+
+    const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Rule"),
+        gio.Gettext("Ports look like 8080/tcp or 6000-6010/udp. Separate several with commas."))
+    const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), "")
+    const portsRow = sinty.NewEntryRow(gio.Gettext("Ports"), "")
+    const publicRow = sinty.NewSwitchRow(gio.Gettext("Also on Public Networks"), "", false)
+    group.AddRow(nameRow.Row)
+    group.AddRow(portsRow.Row)
+    group.AddRow(publicRow.Action.Row)
+    page.AddGroup(group.Root.AsWidget())
+
+    const errorLabel = sit.NewLabel("")
+    errorLabel.AddCssClass("caption")
+    errorLabel.AddCssClass("error")
+    errorLabel.SetWrap(true)
+    errorLabel.SetXalign(0.0)
+    errorLabel.SetMarginStart(12)
+    errorLabel.SetMarginTop(8)
+    errorLabel.SetVisible(false)
+    page.AddWidget(errorLabel)
+
+    const addBtn = sit.NewButtonWithLabel(gio.Gettext("Add"))
+    addBtn.AddCssClass("pill")
+    addBtn.AddCssClass("suggested-action")
+    addBtn.SetHexpand(false)
+    addBtn.SetHalign(.Center)
+    addBtn.SetMarginTop(16)
+
+    discard addBtn.OnClicked(fn() void capture(sv, nameRow, portsRow, publicRow, errorLabel, addBtn) {
+        firewallSubmitAddRule(sv, nameRow, portsRow, publicRow, errorLabel, addBtn)
+    })
+    discard portsRow.OnEntryActivated(fn() void capture(sv, nameRow, portsRow, publicRow, errorLabel, addBtn) {
+        firewallSubmitAddRule(sv, nameRow, portsRow, publicRow, errorLabel, addBtn)
+    })
+    page.AddWidget(addBtn)
+    AddFirewallRulePage { Page = page }
+}
+
+fn firewallSlug(name String) String {
+    const low = gio.Utf8Strdown(texts.TrimSpace(name))
+    var out = ""
+    var prevDash = false
+    var i = 0
+    while i < shellStrLen(low) {
+        const ch = shellStrSlice(low, i, i + 1)
+        const isAlnum = (text.Compare(ch, "a") >= 0 && text.Compare(ch, "z") <= 0) || (text.Compare(ch, "0") >= 0 && text.Compare(ch, "9") <= 0)
+        if isAlnum {
+            out += ch
+            prevDash = false
+        } else {
+            if !prevDash && out != "" {
+                out += "-"
+                prevDash = true
+            }
+        }
+        i += 1
+    }
+    if shellStrEndsWith(out, "-") && shellStrLen(out) > 0 { out = shellStrSlice(out, 0, shellStrLen(out) - 1) }
+    if out == "" return "rule"
+    out
+}
+
+fn firewallValidPorts(ports texts.List) bool {
+    if ports.Len() == 0 return false
+    var i = 0
+    while i < ports.Len() {
+        const p = ports.At(i)
+        const parts = texts.Split(p, 47)
+        if parts.Len() != 2 return false
+        const proto = parts.At(1)
+        if proto != "tcp" && proto != "udp" return false
+        if parts.At(0) == "" return false
+        i += 1
+    }
+    true
+}
+
+fn firewallSubmitAddRule(sv SettingsView, nameRow sinty.EntryRow, portsRow sinty.EntryRow, publicRow sinty.SwitchRow, errorLabel sit.Label, addBtn sit.Button) void {
+    var name = texts.TrimSpace(nameRow.Text())
+    const ports = AddFirewallRulePageParsePorts(portsRow.Text())
+    if name == "" { name = texts.TrimSpace(portsRow.Text()) }
+    if !firewallValidPorts(ports) {
+        errorLabel.SetLabel(gio.Gettext("Enter ports like 8080/tcp or 6000-6010/udp."))
+        errorLabel.SetVisible(true)
+        return
+    }
+    addBtn.SetSensitive(false)
+    const fw = services.FirewallManagerDefault()
+    match fw.AllowApp(AddFirewallRulePageRuleId(name), name, ports, publicRow.Active()) {
+        Ok: { sv.NavigateTo("firewall") }
+        Err(msg): {
+            errorLabel.SetLabel(msg)
+            errorLabel.SetVisible(true)
+        }
+    }
+    addBtn.SetSensitive(true)
+}

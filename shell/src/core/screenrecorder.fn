@@ -1,0 +1,440 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+import xdg
+
+fn screenRecorderStopGraceSeconds() u32 { 20 }
+
+fn screenCopyOptText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn screenCopyProcOpt(value Option<sinty.CommandProcess>) Option<sinty.CommandProcess> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// ScreenRecordingRequest.
+struct ScreenRecordingRequest {
+    Output Option<String>
+    WindowAppId Option<String>
+    WindowTitle Option<String>
+    CropX i32
+    CropY i32
+    CropWidth i32
+    CropHeight i32
+    OutputWidth i32
+    OutputHeight i32
+    Cursor bool
+    Audio bool
+}
+
+fn NewScreenRecordingRequest() ScreenRecordingRequest {
+    ScreenRecordingRequest {
+        Output = .None WindowAppId = .None WindowTitle = .None
+        CropX = 0 CropY = 0 CropWidth = 0 CropHeight = 0
+        OutputWidth = 0 OutputHeight = 0 Cursor = true Audio = false
+    }
+}
+
+methods ScreenRecordingRequest {
+    /// ScreenRecordingRequest.to_args.
+    fn ToArgs(self, basename String) col.Vec<String> {
+        var args = col.NewVec<String>()
+        match screenCopyOptText(self.Output) {
+            Some(o): {
+                if o != "" { args.Push("--output=" + text.Copy(o)) }
+            }
+            None: {}
+        }
+        match screenCopyOptText(self.WindowAppId) {
+            Some(appId): {
+                if appId != "" {
+                    args.Push("--window-app-id=" + text.Copy(appId))
+                    match screenCopyOptText(self.WindowTitle) {
+                        Some(title): args.Push("--window-title=" + text.Copy(title))
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+        if self.CropWidth > 0 && self.CropHeight > 0 {
+            args.Push("--crop=" + format.I32(self.CropX) + "," + format.I32(self.CropY) + "," + format.I32(self.CropWidth) + "," + format.I32(self.CropHeight))
+        }
+        if self.OutputWidth > 0 && self.OutputHeight > 0 {
+            args.Push("--output-size=" + format.I32(self.OutputWidth) + "x" + format.I32(self.OutputHeight))
+        }
+        if self.Cursor { args.Push("--cursor") }
+        if self.Audio { args.Push("--audio") }
+        args.Push(text.Copy(basename))
+        args
+    }
+}
+
+struct ScreenRecorderFinished {
+    Path String
+    Warnings texts.List
+}
+
+struct screenRecorderState {
+    recording bool
+    proc Option<sinty.CommandProcess>
+    startedAt i64
+    tickId u32
+    killId u32
+    warnings texts.List
+    reported bool
+    outputPath Option<String>
+    tickHandlers sinty.HandlersOf<i64>
+    finishedHandlers sinty.HandlersOf<ScreenRecorderFinished>
+    failedHandlers sinty.HandlersOf<String>
+    recordingHandlers sinty.Handlers
+}
+
+@threadlocal
+var screenRecorder screenRecorderState = screenRecorderState {
+    recording = false proc = .None startedAt = 0 tickId = 0 killId = 0
+    warnings = texts.NewList() reported = false outputPath = .None
+    tickHandlers = sinty.NewHandlersOf<i64>()
+    finishedHandlers = sinty.NewHandlersOf<ScreenRecorderFinished>()
+    failedHandlers = sinty.NewHandlersOf<String>()
+    recordingHandlers = sinty.NewHandlers()
+}
+
+/// ScreenRecorder.
+struct ScreenRecorder {
+    fn share(self) ScreenRecorder {
+        discard self
+        ScreenRecorder {}
+    }
+}
+
+/// ScreenRecorder.get_default.
+fn ScreenRecorderDefault() ScreenRecorder {
+    ScreenRecorder {}
+}
+
+/// ScreenRecorder.videos_dir.
+fn ScreenRecorderVideosDir() String {
+    const configured = gio.HomeDirectory() + "/Videos"
+    if configured != "" && configured != xdg.Home() return configured
+    path.Join(xdg.Home(), "Videos")
+}
+
+/// ScreenRecorder.new_basename.
+fn ScreenRecorderNewBasename() Result<String, String> {
+    const dir = ScreenRecorderVideosDir()
+    discard gio.MkdirWithParents(dir, 493)
+    const now = gio.NewDateTimeNowLocal() else { return .Err(gio.StrdupPrintf(gio.Gettext("Could not create the folder %s"), [gio.PrintfS(dir)])) }
+    const stamp = now.Format("%Y-%m-%d %H-%M-%S") else { return .Err(gio.StrdupPrintf(gio.Gettext("Could not create the folder %s"), [gio.PrintfS(dir)])) }
+    .Ok(path.Join(dir, "Recording " + stamp))
+}
+
+methods ScreenRecorder {
+    fn Recording(self) bool {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) bool { s.recording })
+    }
+
+    fn Busy(self) bool {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) bool { s.proc.IsSome() })
+    }
+
+    fn ElapsedSeconds(self) i64 {
+        if !self.Recording() return 0
+        const started = screenRecorder.Edit(fn(&s screenRecorderState) i64 { s.startedAt })
+        (gio.GetMonotonicTime() - started) / 1000000
+    }
+
+    fn OnTick(self, $handler fn(i64) void) i32 {
+        discard self
+        var pending Option<fn(i64) void> = .Some(handler)
+        screenRecorder.Edit(fn(&s screenRecorderState) i32 capture(&pending) {
+            const cb = replace pending with .None else { return -1 }
+            s.tickHandlers.Add($cb)
+        })
+    }
+
+    fn OnFinished(self, $handler fn(ScreenRecorderFinished) void) i32 {
+        discard self
+        var pending Option<fn(ScreenRecorderFinished) void> = .Some(handler)
+        screenRecorder.Edit(fn(&s screenRecorderState) i32 capture(&pending) {
+            const cb = replace pending with .None else { return -1 }
+            s.finishedHandlers.Add($cb)
+        })
+    }
+
+    fn OnFailed(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some(handler)
+        screenRecorder.Edit(fn(&s screenRecorderState) i32 capture(&pending) {
+            const cb = replace pending with .None else { return -1 }
+            s.failedHandlers.Add($cb)
+        })
+    }
+
+    fn OnRecordingChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        screenRecorder.Edit(fn(&s screenRecorderState) i32 capture(&pending) {
+            const cb = replace pending with .None else { return -1 }
+            s.recordingHandlers.Add($cb)
+        })
+    }
+
+    fn DisconnectTick(self, id i32) void {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(id) { s.tickHandlers.Remove(id) })
+    }
+
+    fn DisconnectFinished(self, id i32) void {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(id) { s.finishedHandlers.Remove(id) })
+    }
+
+    fn DisconnectFailed(self, id i32) void {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(id) { s.failedHandlers.Remove(id) })
+    }
+
+    fn DisconnectRecordingChanged(self, id i32) void {
+        discard self
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(id) { s.recordingHandlers.Remove(id) })
+    }
+
+    fn emitRecordingChanged(self) void {
+        discard self
+        const h = screenRecorder.Edit(fn(&s screenRecorderState) sinty.HandlerBatch { s.recordingHandlers.Take() })
+        h.Call()
+        var back Option<sinty.HandlerBatch> = .Some(h)
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(&back) {
+            const r = replace back with .None else { return }
+            s.recordingHandlers.Restore($r)
+        })
+    }
+
+    fn emitTick(self, secs i64) void {
+        discard self
+        const h = screenRecorder.Edit(fn(&s screenRecorderState) sinty.HandlerBatchOf<i64> { s.tickHandlers.Take() })
+        h.Call(secs)
+        var back Option<sinty.HandlerBatchOf<i64>> = .Some(h)
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(&back) {
+            const r = replace back with .None else { return }
+            s.tickHandlers.Restore($r)
+        })
+    }
+
+    fn emitFinished(self, p String, w texts.List) void {
+        discard self
+        const h = screenRecorder.Edit(fn(&s screenRecorderState) sinty.HandlerBatchOf<ScreenRecorderFinished> { s.finishedHandlers.Take() })
+        h.Call(ScreenRecorderFinished { Path = text.Copy(p) Warnings = w.Copy() })
+        var back Option<sinty.HandlerBatchOf<ScreenRecorderFinished>> = .Some(h)
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(&back) {
+            const r = replace back with .None else { return }
+            s.finishedHandlers.Restore($r)
+        })
+    }
+
+    fn emitFailed(self, msg String) void {
+        discard self
+        const h = screenRecorder.Edit(fn(&s screenRecorderState) sinty.HandlerBatchOf<String> { s.failedHandlers.Take() })
+        h.Call(msg)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(h)
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(&back) {
+            const r = replace back with .None else { return }
+            s.failedHandlers.Restore($r)
+        })
+    }
+
+    /// ScreenRecorder.start.
+    fn Start(self, request ScreenRecordingRequest) void {
+        if self.Busy() return
+        screenRecorder.Edit(fn(&s screenRecorderState) void {
+            s.warnings = texts.NewList()
+            s.reported = false
+            s.outputPath = .None
+        })
+        const basename = match ScreenRecorderNewBasename() {
+            Ok(b): b
+            Err(err): {
+                self.reportFailure(err)
+                return
+            }
+        }
+        var argv = col.NewVec<String>()
+        argv.Push(ResolveCompanionBin("singularity-recorder"))
+        const extra = request.ToArgs(basename)
+        var i = 0
+        while i < extra.Len() {
+            extra.Visit(i, fn(a String) void capture(&argv) { argv.Push(text.Copy(a)) })
+            i += 1
+        }
+        const proc = sinty.LaunchSubprocess(argv, 0, gio.ProcessEnvironment()) else problem {
+            self.reportFailure(gio.StrdupPrintf(gio.Gettext("Could not start the screen recorder: %s"), [gio.PrintfS(problem)]))
+            return
+        }
+        screenRecorder.Edit(fn(&s screenRecorderState) void capture(proc) { s.proc = .Some(proc.Clone()) })
+        const rec = self.share()
+        proc.ReadOutput(fn(ok bool, success bool, output String) void capture(rec) {
+            discard ok
+            discard success
+            const lines = texts.Split(output, 10)
+            var li = 0
+            while li < lines.Len() {
+                rec.handleStatus(lines.At(li))
+                li += 1
+            }
+            rec.onExit()
+        })
+    }
+
+    /// ScreenRecorder.stop.
+    fn Stop(self) void {
+        const proc = screenRecorder.Edit(fn(&s screenRecorderState) Option<sinty.CommandProcess> { screenCopyProcOpt(s.proc) }) else { return }
+        self.updateRecording(false)
+        const alreadyKill = screenRecorder.Edit(fn(&s screenRecorderState) bool { s.killId != 0 })
+        if !alreadyKill {
+            const rec = self.share()
+            const procCb = proc.Clone()
+            const kid = sit.AddTimeoutSeconds(sit.PriorityDefault(), screenRecorderStopGraceSeconds(), fn() bool capture($rec, $procCb) {
+                screenRecorder.Edit(fn(&s screenRecorderState) void { s.killId = 0 })
+                if rec.Busy() {
+                    sit.Warning("", "[ScreenRecorder] recorder did not finish, stopping it")
+                    rec.reportFailure(gio.Gettext("The screen recorder did not finish saving the video."))
+                    procCb.ForceExit()
+                }
+                false
+            })
+            screenRecorder.Edit(fn(&s screenRecorderState) void capture(kid) { s.killId = kid })
+        }
+    }
+
+    fn handleStatus(self, line String) void {
+        var verb = text.Copy(line)
+        var rest = ""
+        const parts = texts.Split(line, 32)
+        if parts.Len() >= 2 {
+            verb = parts.At(0)
+            match text.Slice(line, text.ByteLen(verb) + 1, text.ByteLen(line)) {
+                Ok(r): { rest = r }
+                Err(e): { discard e }
+            }
+        }
+        if text.Equal(verb, "recording") {
+            const shouldStart = screenRecorder.Edit(fn(&s screenRecorderState) bool capture(rest) {
+                s.outputPath = .Some(text.Copy(rest))
+                if s.killId != 0 return false
+                s.startedAt = gio.GetMonotonicTime()
+                true
+            })
+            if shouldStart { self.updateRecording(true) }
+            return
+        }
+        if text.Equal(verb, "warning") {
+            screenRecorder.Edit(fn(&s screenRecorderState) void capture(rest) { s.warnings.Append(text.Copy(rest)) })
+            return
+        }
+        if text.Equal(verb, "saved") {
+            var warnings = texts.NewList()
+            const emit = screenRecorder.Edit(fn(&s screenRecorderState) bool capture(&warnings) {
+                if s.reported return false
+                s.reported = true
+                var wi = 0
+                while wi < s.warnings.Len() {
+                    warnings.Append(text.Copy(s.warnings.At(wi)))
+                    wi += 1
+                }
+                true
+            })
+            if emit { self.emitFinished(rest, warnings) }
+            return
+        }
+        if text.Equal(verb, "error") {
+            self.reportFailure(rest)
+            return
+        }
+        if text.Equal(verb, "cancelled") {
+            screenRecorder.Edit(fn(&s screenRecorderState) void { s.reported = true })
+        }
+    }
+
+    fn onExit(self) void {
+        const kid = screenRecorder.Edit(fn(&s screenRecorderState) u32 {
+            const k = s.killId
+            s.killId = 0
+            s.proc = .None
+            k
+        })
+        if kid != 0 { discard sit.RemoveSource(kid) }
+        self.updateRecording(false)
+        const reported = screenRecorder.Edit(fn(&s screenRecorderState) bool { s.reported })
+        if !reported {
+            self.discardPartialOutput()
+            self.reportFailure(gio.Gettext("The screen recorder stopped unexpectedly."))
+        }
+    }
+
+    fn discardPartialOutput(self) void {
+        discard self
+        const outPath = screenRecorder.Edit(fn(&s screenRecorderState) Option<String> { screenCopyOptText(s.outputPath) }) else { return }
+        const part = path.Join(gio.PathDirname(outPath), "." + gio.PathBasename(outPath) + ".part")
+        discard fs.RemoveFile(part)
+        match shellReadTextSync(outPath) {
+            Ok(data): {
+                if shellStrLen(data) == 0 { discard fs.RemoveFile(outPath) }
+            }
+            Err(_): {}
+        }
+    }
+
+    fn reportFailure(self, message String) void {
+        const already = screenRecorder.Edit(fn(&s screenRecorderState) bool {
+            if s.reported return true
+            s.reported = true
+            false
+        })
+        if already return
+        self.emitFailed(message)
+    }
+
+    fn updateRecording(self, value bool) void {
+        const changed = screenRecorder.Edit(fn(&s screenRecorderState) bool capture(value) {
+            if s.recording == value return false
+            s.recording = value
+            true
+        })
+        if !changed return
+        self.emitRecordingChanged()
+        if value {
+            self.emitTick(0)
+            const rec = self.share()
+            const tid = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(rec) {
+                rec.emitTick(rec.ElapsedSeconds())
+                true
+            })
+            screenRecorder.Edit(fn(&s screenRecorderState) void capture(tid) { s.tickId = tid })
+            return
+        }
+        const tid = screenRecorder.Edit(fn(&s screenRecorderState) u32 {
+            const t = s.tickId
+            s.tickId = 0
+            t
+        })
+        if tid != 0 { discard sit.RemoveSource(tid) }
+    }
+}

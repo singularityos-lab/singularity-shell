@@ -1,0 +1,611 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text as text
+
+fn CarPageId() String { "car" }
+
+@threadlocal
+var carPageSeq u64 = 0
+
+@threadlocal
+var carPageStates col.Map<CarPageState> = col.NewMap<CarPageState>()
+
+@threadlocal
+var carLinkCache col.Map<services.CarLinkState> = col.NewMap<services.CarLinkState>()
+
+@threadlocal
+var carLinkAvailable bool = false
+
+fn carLinkCurrent() services.CarLinkState {
+    var out Option<services.CarLinkState> = .None
+    carLinkCache.Edit(fn(&t col.Map<services.CarLinkState>) void capture(&out) {
+        discard t.Visit("default", fn(s services.CarLinkState) void capture(&out) {
+                out = .Some(services.CarLinkState {
+                    Connected = s.Connected
+                    HeadUnit = text.Copy(s.HeadUnit)
+                    Identity = text.Copy(s.Identity)
+                    IdentityName = text.Copy(s.IdentityName)
+                    IdentityEnds = text.Copy(s.IdentityEnds)
+                    TrustMode = text.Copy(s.TrustMode)
+                    LastRefusal = text.Copy(s.LastRefusal)
+                    PairingCode = text.Copy(s.PairingCode)
+                    PairingName = text.Copy(s.PairingName)
+                })
+            })
+    })
+    match out {
+        Some(s): s
+        None: services.NoCarLink()
+    }
+}
+
+fn carLinkCopy(state services.CarLinkState) services.CarLinkState {
+    services.CarLinkState {
+        Connected = state.Connected
+        HeadUnit = text.Copy(state.HeadUnit)
+        Identity = text.Copy(state.Identity)
+        IdentityName = text.Copy(state.IdentityName)
+        IdentityEnds = text.Copy(state.IdentityEnds)
+        TrustMode = text.Copy(state.TrustMode)
+        LastRefusal = text.Copy(state.LastRefusal)
+        PairingCode = text.Copy(state.PairingCode)
+        PairingName = text.Copy(state.PairingName)
+    }
+}
+
+fn carLinkSetState(available bool, state services.CarLinkState) void {
+    carLinkAvailable.Edit(fn(&v bool) void capture(available) { v = available })
+    const copy = carLinkCopy(state)
+    carLinkCache.Edit(fn(&t col.Map<services.CarLinkState>) void capture(copy) {
+        const owned = carLinkCopy(copy)
+        t.Set("default", $owned)
+    })
+}
+
+fn carLinkIsAvailable() bool {
+    carLinkAvailable.With(fn(v bool) bool { v })
+}
+
+struct CarPageState {
+    Page SettingsPage
+    Banner sinty.Banner
+    PairingGroup sinty.PreferencesGroup
+    RadiosGroup sinty.PreferencesGroup
+    TrustGroup sinty.PreferencesGroup
+    IdentityGroup sinty.PreferencesGroup
+    AccessGroup sinty.PreferencesGroup
+    OfficialRow sinty.SwitchRow
+    WatchId1 u32
+    WatchId2 u32
+    Loading bool
+    PickedCertificate String
+
+    fn copy(self) CarPageState {
+        CarPageState {
+            Page = self.Page
+            Banner = self.Banner
+            PairingGroup = self.PairingGroup
+            RadiosGroup = self.RadiosGroup
+            TrustGroup = self.TrustGroup
+            IdentityGroup = self.IdentityGroup
+            AccessGroup = self.AccessGroup
+            OfficialRow = self.OfficialRow
+            WatchId1 = self.WatchId1
+            WatchId2 = self.WatchId2
+            Loading = self.Loading
+            PickedCertificate = text.Copy(self.PickedCertificate)
+        }
+    }
+}
+
+fn nextCarPageId() u64 {
+    carPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn carPageKey(id u64) String {
+    format.U64(id)
+}
+
+fn carPageStateOf(id u64) Option<CarPageState> {
+    const key = carPageKey(id)
+    var out Option<CarPageState> = .None
+    carPageStates.Edit(fn(&table col.Map<CarPageState>) void capture(key, &out) {
+        discard table.Visit(key, fn(st CarPageState) void capture(&out) {
+                out = .Some(st.copy())
+            })
+    })
+    out
+}
+
+fn carPageChange(id u64, apply fn(&CarPageState) void) void {
+    const key = carPageKey(id)
+    carPageStates.Edit(fn(&table col.Map<CarPageState>) void capture(key, apply) {
+        discard table.Edit(key, fn(&st CarPageState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+struct CarPage {
+    id u64
+
+    fn Widget(self) sit.WidgetRef {
+        const st = carPageStateOf(self.id) else { return sit.NewBox(.Vertical, 0).AsWidget() }
+        return st.Page.Root.AsWidget()
+    }
+
+    fn fail(self, errMsg String) void {
+        const st = carPageStateOf(self.id) else { return }
+        st.Banner.SetTitle(ShellDBusStripRemoteError(errMsg))
+        st.Banner.Root.SetVisible(true)
+    }
+
+    fn suffixButton(self, label String, destructive bool) sit.Button {
+        discard self
+        const b = sit.NewButtonWithLabel(label)
+        b.SetValign(sit.Align.Center)
+        if destructive {
+            b.AddCssClass("destructive-action")
+        }
+        return b
+    }
+
+    fn identityLabel(self, link services.CarLinkState) String {
+        discard self
+        if link.Identity == "user" {
+            return gio.Gettext("Imported by you")
+        }
+        if link.Identity == "device" {
+            return gio.Gettext("Issued to this device by its maker")
+        }
+        if link.Identity == "generated" {
+            return gio.Gettext("Created on this phone")
+        }
+        return gio.Gettext("Not available")
+    }
+
+    fn refresh(self) void {
+        const me = self.id
+        carPageChange(me, fn(&s CarPageState) void {
+            s.Loading = true
+        })
+        match sinty.SessionBus() {
+            Some(bus): {
+                services.ReadCarLink(bus, fn(got Option<services.CarLinkState>) void capture(me) {
+                    match got {
+                        Some(state): {
+                            carLinkSetState(true, state)
+                        }
+                        None: {
+                            carLinkSetState(false, services.NoCarLink())
+                        }
+                    }
+                    const p = CarPage { id = me }
+                    p.render()
+                })
+            }
+            None: {
+                carLinkSetState(false, services.NoCarLink())
+                self.render()
+            }
+        }
+    }
+
+    fn render(self) void {
+        const me = self.id
+        const st = carPageStateOf(me) else { return }
+        const available = carLinkIsAvailable()
+        const link = carLinkCurrent()
+
+        if !available {
+            st.Banner.SetTitle(gio.Gettext("The car service is not running."))
+            st.Banner.Root.SetVisible(true)
+        } else {
+            if st.Banner.Title() == gio.Gettext("The car service is not running.") {
+                st.Banner.Root.SetVisible(false)
+            }
+        }
+        if available && link.LastRefusal != "" {
+            st.Banner.SetTitle(shellFormatStr(gio.Gettext("The last connection was refused: %s"), link.LastRefusal))
+            st.Banner.Root.SetVisible(true)
+        }
+
+        st.PairingGroup.Clear()
+        const code = text.Copy(link.PairingCode)
+        st.PairingGroup.Root.SetVisible(code != "")
+        if code != "" {
+            var formatted = text.Copy(code)
+            if shellStrLen(code) == 6 {
+                formatted = shellStrSlice(code, 0, 3) + " " + shellStrSlice(code, 3, 6)
+            }
+            const row = shellActionRow(formatted, link.PairingName, "sinty-car-symbolic")
+            row.Row.SetActivatable(false)
+            const refuse = self.suffixButton(gio.Gettext("Refuse"), false)
+            discard refuse.OnClicked(fn() void capture(me) {
+                match sinty.SessionBus() {
+                    Some(bus): {
+                        const errMsg = services.RejectCarPairing(bus)
+                        if errMsg != "" {
+                            const p = CarPage { id = me }
+                            p.fail(errMsg)
+                        }
+                    }
+                    None: {}
+                }
+            })
+            const pair = self.suffixButton(gio.Gettext("Pair"), false)
+            pair.AddCssClass("suggested-action")
+            const pairCode = text.Copy(code)
+            discard pair.OnClicked(fn() void capture(me, $pairCode) {
+                const p = CarPage { id = me }
+                p.confirm(pairCode)
+            })
+            row.AddSuffix(refuse.AsWidget())
+            row.AddSuffix(pair.AsWidget())
+            st.PairingGroup.AddRow(row.Row)
+        }
+
+        st.RadiosGroup.Clear()
+        var radioCount = 0
+        match sinty.SessionBus() {
+            Some(bus): {
+                if available {
+                    var radios = services.CarRadios(bus)
+                    while true {
+                        const r = radios.Dequeue() else { break }
+                        radioCount = radioCount + 1
+                        var sub = shellStrSlice(r.Fingerprint, 0, 16)
+                        if link.Connected && text.Contains(link.HeadUnit, r.Name) {
+                            sub = gio.Gettext("Connected")
+                        }
+                        const row = shellActionRow(r.Name, sub, "sinty-car-symbolic")
+                        row.Row.SetActivatable(false)
+                        const forget = self.suffixButton(gio.Gettext("Forget"), true)
+                        const fp = text.Copy(r.Fingerprint)
+                        discard forget.OnClicked(fn() void capture(me, $fp) {
+                            const cp = CarPage { id = me }
+                            cp.forgetRadio(fp)
+                        })
+                        row.AddSuffix(forget.AsWidget())
+                        st.RadiosGroup.AddRow(row.Row)
+                    }
+                }
+            }
+            None: {}
+        }
+        if radioCount == 0 {
+            const none = shellActionRow(gio.Gettext("No Radio Is Paired"), gio.Gettext("Connect the phone to a radio with Sinty Car to pair it"), "")
+            none.Row.SetActivatable(false)
+            st.RadiosGroup.AddRow(none.Row)
+        }
+
+        st.OfficialRow.SetActive(link.TrustMode == "official")
+        st.TrustGroup.Root.SetSensitive(available)
+
+        st.IdentityGroup.Clear()
+        var certTitle = text.Copy(link.IdentityName)
+        if certTitle == "" {
+            certTitle = gio.Gettext("No Certificate")
+        }
+        var certSub = self.identityLabel(link)
+        if link.IdentityEnds != "" {
+            certSub = shellFormatStr2(gio.Gettext("%s, valid until %s"), self.identityLabel(link), link.IdentityEnds)
+        }
+        const current = shellActionRow(certTitle, certSub, "application-certificate-symbolic")
+        current.Row.SetActivatable(false)
+        if link.Identity == "user" {
+            const remove = self.suffixButton(gio.Gettext("Remove"), true)
+            discard remove.OnClicked(fn() void capture(me) {
+                const p = CarPage { id = me }
+                p.removeCertificate()
+            })
+            current.AddSuffix(remove.AsWidget())
+        }
+        st.IdentityGroup.AddRow(current.Row)
+
+        const imp = shellActionRow(
+            gio.Gettext("Import A Certificate"),
+            gio.Gettext("Choose the certificate, then its private key"),
+            "document-open-symbolic"
+        )
+        imp.Row.SetActivatable(true)
+        imp.OnActivated(fn() void capture(me) {
+            const p = CarPage { id = me }
+            p.chooseCertificate()
+        })
+        st.IdentityGroup.AddRow(imp.Row)
+        st.IdentityGroup.Root.SetSensitive(available)
+
+        st.AccessGroup.Clear()
+        var carCount = 0
+        match sinty.SessionBus() {
+            Some(bus): {
+                if available {
+                    var cars = services.CarAccesses(bus)
+                    while true {
+                        const c = cars.Dequeue() else { break }
+                        carCount = carCount + 1
+                        const addr = text.Copy(c.Address)
+                        var name = text.Copy(c.Name)
+                        if name == "" {
+                            name = text.Copy(c.Address)
+                        }
+                        var contactsSub = ""
+                        if c.Contacts == "ask" {
+                            contactsSub = gio.Gettext("Asked, not answered yet")
+                        }
+                        const contacts = sinty.NewSwitchRow(shellFormatStr(gio.Gettext("%s: Contacts And Calls"), name), contactsSub, c.Contacts == "allow")
+                        const contactsAddr = text.Copy(addr)
+                        discard contacts.Switch.OnActive(fn() void capture(me, $contactsAddr, contacts) {
+                            const s = carPageStateOf(me) else { return }
+                            if !s.Loading {
+                                const p = CarPage { id = me }
+                                p.setAccess(contactsAddr, "contacts", contacts.Active())
+                            }
+                        })
+                        st.AccessGroup.AddRow(contacts.Action.Row)
+
+                        var msgSub = ""
+                        if c.Messages == "ask" {
+                            msgSub = gio.Gettext("Asked, not answered yet")
+                        }
+                        const messages = sinty.NewSwitchRow(shellFormatStr(gio.Gettext("%s: Messages"), name), msgSub, c.Messages == "allow")
+                        const msgAddr = text.Copy(addr)
+                        discard messages.Switch.OnActive(fn() void capture(me, $msgAddr, messages) {
+                            const s = carPageStateOf(me) else { return }
+                            if !s.Loading {
+                                const p = CarPage { id = me }
+                                p.setAccess(msgAddr, "messages", messages.Active())
+                            }
+                        })
+                        st.AccessGroup.AddRow(messages.Action.Row)
+                    }
+                }
+            }
+            None: {}
+        }
+        st.AccessGroup.Root.SetVisible(carCount > 0)
+        carPageChange(me, fn(&s CarPageState) void {
+            s.Loading = false
+        })
+    }
+
+    fn confirm(self, code String) void {
+        const me = self.id
+        match sinty.SessionBus() {
+            Some(bus): {
+                if !services.ConfirmCarPairing(bus, code) {
+                    const p = CarPage { id = me }
+                    p.fail(gio.Gettext("Failed to confirm pairing"))
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn forgetRadio(self, fingerprint String) void {
+        const me = self.id
+        match sinty.SessionBus() {
+            Some(bus): {
+                const errMsg = services.ForgetCarRadio(bus, fingerprint)
+                if errMsg != "" {
+                    const p = CarPage { id = me }
+                    p.fail(errMsg)
+                }
+            }
+            None: {}
+        }
+        self.refresh()
+    }
+
+    fn setMode(self, mode String) void {
+        const me = self.id
+        const st = carPageStateOf(me) else { return }
+        st.Banner.Root.SetVisible(false)
+        match sinty.SessionBus() {
+            Some(bus): {
+                const errMsg = services.SetCarTrustMode(bus, mode)
+                if errMsg != "" {
+                    const p = CarPage { id = me }
+                    p.fail(errMsg)
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn setAccess(self, address String, kind String, allow bool) void {
+        const me = self.id
+        var val = "deny"
+        if allow {
+            val = "allow"
+        }
+        match sinty.SessionBus() {
+            Some(bus): {
+                const errMsg = services.SetCarAccess(bus, address, kind, val)
+                if errMsg != "" {
+                    const p = CarPage { id = me }
+                    p.fail(errMsg)
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn removeCertificate(self) void {
+        const me = self.id
+        match sinty.SessionBus() {
+            Some(bus): {
+                const errMsg = services.RemoveCarCertificate(bus)
+                if errMsg != "" {
+                    const p = CarPage { id = me }
+                    p.fail(errMsg)
+                }
+            }
+            None: {}
+        }
+        self.refresh()
+    }
+
+    fn chooseCertificate(self) void {
+        const me = self.id
+        const st = carPageStateOf(me) else { return }
+        const dialog = sit.NewFileDialog()
+        if st.PickedCertificate == "" {
+            dialog.SetTitle(gio.Gettext("Certificate"))
+        } else {
+            dialog.SetTitle(gio.Gettext("Private Key"))
+        }
+        const choosing = dialog.Open(.None, .None)
+        SidebarDialogStart($choosing, fn(res Result<String, sit.DialogError>) void capture(me) {
+            const cur = carPageStateOf(me) else { return }
+            const p = CarPage { id = me }
+            const filePath = match res {
+                Ok(path): text.Copy(path)
+                Err(_): {
+                    carPageChange(me, fn(&s CarPageState) void { s.PickedCertificate = "" })
+                    return
+                }
+            }
+            if filePath == "" {
+                carPageChange(me, fn(&s CarPageState) void { s.PickedCertificate = "" })
+                return
+            }
+            if cur.PickedCertificate == "" {
+                carPageChange(me, fn(&s CarPageState) void capture(filePath) {
+                        s.PickedCertificate = text.Copy(filePath)
+                    })
+                p.chooseCertificate()
+                return
+            }
+            const certificate = text.Copy(cur.PickedCertificate)
+            carPageChange(me, fn(&s CarPageState) void {
+                    s.PickedCertificate = ""
+                })
+            p.importCertificate(certificate, filePath)
+        })
+    }
+
+    fn importCertificate(self, certificatePath String, keyPath String) void {
+        const me = self.id
+        const st = carPageStateOf(me) else { return }
+        st.Banner.Root.SetVisible(false)
+        const cert = shellFileGetContents(certificatePath)
+        const key = shellFileGetContents(keyPath)
+        if cert == "" || key == "" {
+            self.fail(gio.Gettext("Failed to read certificate or key"))
+            self.refresh()
+            return
+        }
+        match sinty.SessionBus() {
+            Some(bus): {
+                const errMsg = services.ImportCarCertificate(bus, cert, key)
+                if errMsg != "" {
+                    self.fail(errMsg)
+                }
+            }
+            None: {}
+        }
+        self.refresh()
+    }
+}
+
+fn NewCarPage(viewArg SettingsView) CarPage {
+    discard viewArg
+    const page = NewSettingsPage(gio.Gettext("Car"))
+
+    const banner = sinty.NewBanner("", sinty.BannerStyle.Error)
+    banner.SetIconName("dialog-warning-symbolic")
+    banner.Root.SetMarginTop(12)
+    banner.Root.SetVisible(false)
+    page.AddWidget(banner.Root.AsWidget())
+
+    const pairingGroup = shellPreferencesGroup(gio.Gettext("Pairing Request"), gio.Gettext("Check that the radio shows the same code, then confirm on both."))
+    page.AddGroup(pairingGroup.Root)
+
+    const radiosGroup = shellPreferencesGroup(gio.Gettext("Paired Radios"), gio.Gettext("Radios that project this phone without asking again."))
+    page.AddGroup(radiosGroup.Root)
+
+    const trustGroup = shellPreferencesGroup(gio.Gettext("Trust"), "")
+    page.AddGroup(trustGroup.Root)
+    const officialRow = sinty.NewSwitchRow(gio.Gettext("Sinty Certified Radios Only"), gio.Gettext("Refuse radios whose certificate was not issued by Sinty"), false)
+    trustGroup.AddRow(officialRow.Action.Row)
+
+    const identityGroup = shellPreferencesGroup(gio.Gettext("Certificate"), gio.Gettext("What this phone presents to a radio. Importing your own certificate is at your own responsibility: Sinty does not provide one and cannot check where it comes from."))
+    page.AddGroup(identityGroup.Root)
+
+    const accessGroup = shellPreferencesGroup(gio.Gettext("Bluetooth Cars"), gio.Gettext("Cars that asked for your contacts, call history or messages."))
+    page.AddGroup(accessGroup.Root)
+
+    const id = nextCarPageId()
+    const key = carPageKey(id)
+    carPageStates.Edit(fn(&table col.Map<CarPageState>) void capture(key, page, banner, pairingGroup, radiosGroup, trustGroup, identityGroup, accessGroup, officialRow) {
+        table.Set(text.Copy(key), CarPageState {
+            Page = page
+            Banner = banner
+            PairingGroup = pairingGroup
+            RadiosGroup = radiosGroup
+            TrustGroup = trustGroup
+            IdentityGroup = identityGroup
+            AccessGroup = accessGroup
+            OfficialRow = officialRow
+            WatchId1 = 0
+            WatchId2 = 0
+            Loading = false
+            PickedCertificate = ""
+        })
+    })
+
+    discard officialRow.Switch.OnActive(fn() void capture(id) {
+        const st = carPageStateOf(id) else { return }
+        if !st.Loading {
+            var mode = "open"
+            if st.OfficialRow.Active() {
+                mode = "official"
+            }
+            const p = CarPage { id = id }
+            p.setMode(mode)
+        }
+    })
+    match sinty.SessionBus() {
+        Some(bus): {
+            const watchIds = services.WatchCarLink(bus, fn(values Option<sinty.Variant>) void capture(id) {
+                discard values
+                const p = CarPage { id = id }
+                p.refresh()
+            })
+            carPageChange(id, fn(&s CarPageState) void capture(watchIds) {
+                s.WatchId1 = watchIds[0]
+                s.WatchId2 = watchIds[1]
+            })
+        }
+        None: {}
+    }
+    discard page.Root.OnDestroy(fn() void capture(id) {
+        const st = carPageStateOf(id) else { return }
+        match sinty.SessionBus() {
+            Some(bus): {
+                if st.WatchId1 != 0 { bus.Unsubscribe(st.WatchId1) }
+                if st.WatchId2 != 0 { bus.Unsubscribe(st.WatchId2) }
+            }
+            None: {}
+        }
+        carPageChange(id, fn(&s CarPageState) void {
+                s.WatchId1 = 0
+                s.WatchId2 = 0
+            })
+    })
+
+    const cp = CarPage { id = id }
+    cp.refresh()
+    return cp
+}

@@ -1,0 +1,1763 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as math
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format as format
+import std.text
+import texts
+
+fn workspaceGestureTravel() f64 { 72.0 }
+fn workspaceCardHoverScale() f64 { 1.02 }
+fn workspaceCardSelectedScale() f64 { 1.04 }
+fn workspaceCardHoverKey() String { "workspace-card-hovered" }
+
+struct glassStripState {
+    glass bool
+}
+
+@threadlocal
+var glassStrips col.Map<glassStripState> = col.NewMap<glassStripState>()
+
+fn glassStripSaturationMatrix(amount f64) [16]f64 {
+    const r = 0.2126 * (1.0 - amount)
+    const g = 0.7152 * (1.0 - amount)
+    const b = 0.0722 * (1.0 - amount)
+    [
+        r + amount,
+        r,
+        r,
+        0.0,
+        g,
+        g + amount,
+        g,
+        0.0,
+        b,
+        b,
+        b + amount,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+    ]
+}
+
+struct GlassStrip {
+    Widget sit.CustomWidget
+    backdrop sit.Picture
+
+    fn key(self) String { sinty.WidgetKey(self.Widget) }
+
+    fn state(self) Option<glassStripState> {
+        const key = self.key()
+        var found Option<glassStripState> = .None
+        glassStrips.Edit(fn(&table col.Map<glassStripState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state glassStripState) void capture(&found) { found = .Some(state) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&glassStripState) void) void {
+        const key = self.key()
+        glassStrips.Edit(fn(&table col.Map<glassStripState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state glassStripState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn Glass(self) bool {
+        const current = self.state() else { return false }
+        current.glass
+    }
+
+    fn SetGlass(self, glass bool) void {
+        self.change(fn(&state glassStripState) void capture(glass) { state.glass = glass })
+        if glass {
+            self.Widget.AddCssClass("glass")
+        }
+        if !glass {
+            self.Widget.RemoveCssClass("glass")
+        }
+        self.Widget.QueueDraw()
+    }
+
+    fn Append(self, child sit.Widget) void {
+        child.SetParent(self.Widget)
+    }
+}
+
+fn glassStripDraw(strip GlassStrip, snapshot sit.Snapshot, width i32, height i32) void {
+    if !strip.Glass() { return }
+    const backdrop = strip.backdrop
+    const paintable = backdrop.GetPaintable() else { return }
+    const pw = f64.From(paintable.GetIntrinsicWidth())
+    const ph = f64.From(paintable.GetIntrinsicHeight())
+    const bw = f64.From(backdrop.GetWidth())
+    const bh = f64.From(backdrop.GetHeight())
+    if pw <= 0.0 || ph <= 0.0 || bw <= 0.0 || bh <= 0.0 { return }
+    const origin = backdrop.ComputePoint(strip.Widget, 0.0, 0.0) else { return }
+    const scale = math.Max(bw / pw, bh / ph)
+    const dw = pw * scale
+    const dh = ph * scale
+    const boundsW = f64.From(width)
+    const boundsH = f64.From(height)
+    snapshot.PushClip(0.0, 0.0, boundsW, boundsH)
+    snapshot.PushColorMatrix(glassStripSaturationMatrix(1.7), [0.0, 0.0, 0.0, 0.0])
+    snapshot.PushBlur(28.0)
+    snapshot.Save()
+    snapshot.Translate(origin[0] + (bw - dw) / 2.0, origin[1] + (bh - dh) / 2.0)
+    snapshot.AppendPaintable(paintable, dw, dh)
+    snapshot.Restore()
+    snapshot.Pop()
+    snapshot.Pop()
+    snapshot.AppendColor(sit.Rgba { Red = 0.0 Green = 0.0 Blue = 0.0 Alpha = 0.22 }, 0.0, 0.0, boundsW, boundsH)
+    snapshot.Pop()
+}
+
+fn NewGlassStrip(backdrop sit.Picture) GlassStrip {
+    const custom = sit.NewCustomWidget("box")
+    const strip = GlassStrip { Widget = custom backdrop = backdrop }
+    const key = strip.key()
+    glassStrips.Edit(fn(&table col.Map<glassStripState>) void capture(key) {
+        table.Set(text.Copy(key), glassStripState { glass = false })
+    })
+    custom.SetLayoutManager(sit.NewBoxLayout(.Vertical))
+    custom.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(strip) {
+        glassStripDraw(strip, snapshot, width, height)
+        snapshot.AppendChildren()
+    })
+    const cleanupKey = text.Copy(key)
+    discard custom.OnDestroy(fn() void capture($cleanupKey) {
+        glassStrips.Edit(fn(&table col.Map<glassStripState>) void capture(cleanupKey) { discard table.Remove(cleanupKey) })
+    })
+    strip
+}
+
+struct workspaceScreen {
+    Width i32
+    Height i32
+}
+
+fn workspaceAt(spaces col.Vec<AppSystemWorkspace>, index i32) Option<AppSystemWorkspace> {
+    var found Option<AppSystemWorkspace> = .None
+    discard spaces.Visit(index, fn(ws AppSystemWorkspace) void capture(&found) { found = .Some(workspaceCopyValue(ws)) })
+    found
+}
+
+fn workspaceIndex(spaces col.Vec<AppSystemWorkspace>, ws AppSystemWorkspace) i32 {
+    var found = -1
+    spaces.Each(fn(index i32, item AppSystemWorkspace) void capture(ws, &found) {
+        if found >= 0 { return }
+        if item.Equal(ws) { found = index }
+    })
+    found
+}
+
+fn workspaceSameAs(left Option<AppSystemWorkspace>, right AppSystemWorkspace) bool {
+    match left {
+        Some(a): { return a.Equal(right) }
+        None: {}
+    }
+    false
+}
+
+fn workspaceId(ws AppSystemWorkspace) String {
+    text.Copy(ws.key)
+}
+
+fn workspaceAtI64(values col.Vec<i64>, index i32) i64 {
+    var found i64 = 0
+    discard values.Visit(index, fn(value i64) void capture(&found) { found = value })
+    found
+}
+
+fn windowPreviewSameWidget(item WindowPreview, key String) bool {
+    text.Equal(sinty.WidgetKey(item.Root), key)
+}
+
+fn workspacePreviewOf(widget sit.Widget) Option<WorkspaceOverview> {
+    const root = widget.GetRoot() else { return .None }
+    const window = root.AsWindow() else { return .None }
+    const key = sinty.WidgetKey(window)
+    var exists = false
+    workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, &exists) {
+        exists = table.Has(key)
+    })
+    if !exists { return .None }
+    .Some(WorkspaceOverview { Window = window })
+}
+
+fn WorkspaceOverviewOfRoot(widget sit.Widget) Option<WorkspaceOverview> {
+    workspacePreviewOf(widget)
+}
+
+fn workspaceCopyValue(ws AppSystemWorkspace) AppSystemWorkspace {
+    AppSystemWorkspace { key = text.Copy(ws.key) }
+}
+
+fn workspaceCopyOption(value Option<AppSystemWorkspace>) Option<AppSystemWorkspace> {
+    match value {
+        Some(found): .Some(workspaceCopyValue(found))
+        None: .None
+    }
+}
+
+fn workspaceCopyAnimationOption(value Option<sinty.Animation>) Option<sinty.Animation> {
+    match value {
+        Some(found): .Some(found.Share())
+        None: .None
+    }
+}
+
+fn workspaceCopyTimeVec(list col.Vec<i64>) col.Vec<i64> {
+    var copied = col.NewVec<i64>()
+    list.Each(fn(index i32, value i64) void capture(&copied) {
+        discard index
+        copied.Push(value)
+    })
+    copied
+}
+
+fn workspaceCopyRealVec(list col.Vec<f64>) col.Vec<f64> {
+    var copied = col.NewVec<f64>()
+    list.Each(fn(index i32, value f64) void capture(&copied) {
+        discard index
+        copied.Push(value)
+    })
+    copied
+}
+
+fn workspaceCopyPreviewVec(list col.Vec<WindowPreview>) col.Vec<WindowPreview> {
+    var copied = col.NewVec<WindowPreview>()
+    list.Each(fn(index i32, value WindowPreview) void capture(&copied) {
+        discard index
+        copied.Push(WindowPreview { Root = value.Root })
+    })
+    copied
+}
+
+fn workspaceOverviewStateCopy(s workspaceOverviewState) workspaceOverviewState {
+    workspaceOverviewState {
+        appSystem = s.appSystem
+        wsBox = s.wsBox
+        windowStack = s.windowStack
+        backgroundPicture = s.backgroundPicture
+        mainBox = s.mainBox
+        windowFade = s.windowFade
+        wsStripContainer = s.wsStripContainer
+        animBox = s.animBox
+        stage = s.stage
+        spreadBin = s.spreadBin
+        pageTransition = s.pageTransition
+        stageFade = workspaceCopyAnimationOption(s.stageFade)
+        stageFadeSerial = s.stageFadeSerial
+        gestureSpring = workspaceCopyAnimationOption(s.gestureSpring)
+        gestureActive = s.gestureActive
+        gestureOpening = s.gestureOpening
+        viewedWorkspace = workspaceCopyOption(s.viewedWorkspace)
+        gestureSettings = s.gestureSettings
+        gestureStartIndex = s.gestureStartIndex
+        gesturePeekMin = s.gesturePeekMin
+        gesturePeekMax = s.gesturePeekMax
+        gestureDx = s.gestureDx
+        gestureTimes = workspaceCopyTimeVec(s.gestureTimes)
+        gestureXs = workspaceCopyRealVec(s.gestureXs)
+        viewedIndex = s.viewedIndex
+        pinnedMonitor = s.pinnedMonitor
+        closing = s.closing
+        selectedPreviews = workspaceCopyPreviewVec(s.selectedPreviews)
+        targetMonitor = s.targetMonitor
+        refreshPending = s.refreshPending
+        spreadSeq = s.spreadSeq
+        scrollAccum = s.scrollAccum
+        workspacesSignalId = s.workspacesSignalId
+        wallpaperHandlerId = s.wallpaperHandlerId
+        windowFadeChangedId = s.windowFadeChangedId
+        backgroundSettingId = s.backgroundSettingId
+        themeSettingId = s.themeSettingId
+        shown = sinty.NewHandlers()
+        hidden = sinty.NewHandlers()
+        hiding = sinty.NewHandlers()
+    }
+}
+
+struct workspaceOverviewState {
+    appSystem AppSystem
+    wsBox sit.Box
+    windowStack sit.Stack
+    backgroundPicture sit.Picture
+    mainBox sit.Box
+    windowFade WindowFade
+    wsStripContainer GlassStrip
+    animBox sit.Overlay
+    stage sinty.MotionBin
+    spreadBin sinty.MotionBin
+    pageTransition sinty.PageTransition
+    stageFade Option<sinty.Animation>
+    stageFadeSerial u64
+    gestureSpring Option<sinty.Animation>
+    gestureActive bool
+    gestureOpening bool
+    viewedWorkspace Option<AppSystemWorkspace>
+    gestureSettings gio.Settings
+    gestureStartIndex i32
+    gesturePeekMin i32
+    gesturePeekMax i32
+    gestureDx f64
+    gestureTimes col.Vec<i64>
+    gestureXs col.Vec<f64>
+    viewedIndex i32
+    pinnedMonitor Option<sit.Monitor>
+    closing bool
+    selectedPreviews col.Vec<WindowPreview>
+    targetMonitor Option<sit.Monitor>
+    refreshPending bool
+    spreadSeq i32
+    scrollAccum f64
+    workspacesSignalId i32
+    wallpaperHandlerId i32
+    windowFadeChangedId i32
+    backgroundSettingId Option<u64>
+    themeSettingId Option<u64>
+    shown sinty.Handlers
+    hidden sinty.Handlers
+    hiding sinty.Handlers
+}
+
+@threadlocal
+var workspaceOverviews col.Map<workspaceOverviewState> = col.NewMap<workspaceOverviewState>()
+
+fn workspaceCardOfHolder(widget sit.Widget) Option<WorkspaceCard> {
+    WorkspaceCardOf(widget)
+}
+
+struct WorkspaceOverview {
+    Window sit.Window
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn state(self) Option<workspaceOverviewState> {
+        const key = self.key()
+        var found Option<workspaceOverviewState> = .None
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state workspaceOverviewState) void capture(&found) { found = .Some(workspaceOverviewStateCopy(state)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&workspaceOverviewState) void) void {
+        const key = self.key()
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state workspaceOverviewState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn Closing(self) bool {
+        const current = self.state() else { return false }
+        current.closing
+    }
+
+    fn OnShown(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state workspaceOverviewState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.shown.Add($callback)
+        })
+        id
+    }
+
+    fn OnHidden(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state workspaceOverviewState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.hidden.Add($callback)
+        })
+        id
+    }
+
+    fn OnHiding(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state workspaceOverviewState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.hiding.Add($callback)
+        })
+        id
+    }
+
+    fn emitShown(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state workspaceOverviewState) void capture(&batch) { batch = .Some(state.shown.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state workspaceOverviewState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.shown.Restore($found)
+                })
+        })
+    }
+
+    fn emitHidden(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state workspaceOverviewState) void capture(&batch) { batch = .Some(state.hidden.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state workspaceOverviewState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.hidden.Restore($found)
+                })
+        })
+    }
+
+    fn emitHiding(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state workspaceOverviewState) void capture(&batch) { batch = .Some(state.hiding.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state workspaceOverviewState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.hiding.Restore($found)
+                })
+        })
+    }
+
+    fn updateStripGlass(self) void {
+        const current = self.state() else { return }
+        const mode = sinty.ReadBackgroundEffect(.Some(current.gestureSettings))
+        var glass = true
+        if mode == .Disabled { glass = false }
+        current.wsStripContainer.SetGlass(glass)
+    }
+
+    fn updateWallpaper(self) void {
+        const current = self.state() else { return }
+        const manager = WallpaperManagerDefault()
+        const desktop = current.windowFade.ShowsDesktop()
+        current.backgroundPicture.SetVisible(!desktop)
+        if desktop {
+            current.backgroundPicture.UnsetPaintable()
+            current.mainBox.AddCssClass("overview-scrim")
+            return
+        }
+        match manager.DisplayTexture() {
+            Some(texture): current.backgroundPicture.SetPaintable(texture)
+            None: current.backgroundPicture.UnsetPaintable()
+        }
+        current.mainBox.RemoveCssClass("overview-scrim")
+    }
+
+    fn stackAddUnique(self, child sit.Widget, name String) void {
+        const current = self.state() else { return }
+        match current.windowStack.GetChildByName(name) {
+            Some(existing): current.windowStack.Remove(existing)
+            None: {}
+        }
+        discard current.windowStack.AddNamed(child, name)
+    }
+
+    fn cycleViewedWorkspace(self, direction i32) void {
+        const current = self.state() else { return }
+        const spaces = current.appSystem.GetWorkspacesForMonitor(current.targetMonitor)
+        if spaces.Len() == 0 { return }
+        var start = 0
+        const viewedOpt = workspaceCopyOption(current.viewedWorkspace)
+        match viewedOpt {
+            Some(viewed): { start = workspaceIndex(spaces, viewed) }
+            None: {}
+        }
+        const count = spaces.Len()
+        const next = ((start + direction) % count + count) % count
+        const chosen = workspaceAt(spaces, next) else { return }
+        self.SetViewedWorkspace(chosen)
+    }
+
+    fn activateViewedWorkspace(self) void {
+        const current = self.state() else { return }
+        const viewedOpt = workspaceCopyOption(current.viewedWorkspace)
+        match viewedOpt {
+            Some(viewed): current.appSystem.ActivateWorkspace(viewed)
+            None: {}
+        }
+        self.Toggle()
+    }
+
+    fn SetViewedWorkspace(self, ws AppSystemWorkspace) void {
+        const initial = self.state() else { return }
+        if workspaceSameAs(initial.viewedWorkspace, ws) { return }
+        const spaces = initial.appSystem.GetWorkspacesForMonitor(initial.targetMonitor)
+        const newIndex = workspaceIndex(spaces, ws)
+        if initial.viewedIndex != -1 {
+            if newIndex > initial.viewedIndex {
+                initial.pageTransition.Forward()
+            } else {
+                initial.pageTransition.Back()
+            }
+        }
+        var pendingWs Option<AppSystemWorkspace> = .Some(workspaceCopyValue(ws))
+        self.change(fn(&state workspaceOverviewState) void capture(&pendingWs, newIndex) {
+            state.viewedWorkspace = replace pendingWs with .None
+            state.viewedIndex = newIndex
+        })
+        const spread = self.createSpreadWidget(ws)
+        const wsId = "ws_" + workspaceId(ws)
+        self.stackAddUnique(spread, wsId)
+        initial.windowStack.SetVisibleChild(spread)
+        self.removeHiddenSpreads()
+        self.updateCardSelection(true)
+    }
+
+    fn removeHiddenSpreads(self) void {
+        const current = self.state() else { return }
+        const keep = current.windowStack.GetVisibleChild()
+        var child = current.windowStack.GetFirstChild()
+        while true {
+            const item = child else { break }
+            child = item.GetNextSibling()
+            var same = false
+            match keep {
+                Some(found): { same = text.Equal(sinty.WidgetKey(found), sinty.WidgetKey(item)) }
+                None: {}
+            }
+            if !same { current.windowStack.Remove(item) }
+        }
+    }
+
+    fn updateCardSelection(self, animate bool) void {
+        const current = self.state() else { return }
+        var holder = current.wsBox.GetFirstChild()
+        while true {
+            const item = holder else { break }
+            holder = item.GetNextSibling()
+            const foundBin = sinty.MotionBinFor(item) else { continue }
+            match foundBin.Child() {
+                Some(child): {
+                    const foundCard = workspaceCardOfHolder(child) else { continue }
+                    match foundCard.Workspace() {
+                        Some(ws): {
+                            if workspaceSameAs(current.viewedWorkspace, ws) {
+                                foundCard.Root.AddCssClass("selected")
+                            } else {
+                                foundCard.Root.RemoveCssClass("selected")
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            self.settleCard(foundBin, animate)
+        }
+    }
+
+    fn holdCard(self, card WorkspaceCard) sinty.MotionBin {
+        const bin = sinty.NewMotionBin(card.Root)
+        const hover = sit.NewEventControllerMotion()
+        const selfRef14 = self.share()
+        discard hover.OnEnter(fn(x f64, y f64) void capture($selfRef14, bin) {
+            discard x
+            discard y
+            sinty.SetWidgetData(bin.Widget, workspaceCardHoverKey(), "1")
+            selfRef14.settleCard(bin, true)
+        })
+        const selfRef13 = self.share()
+        discard hover.OnLeave(fn() void capture($selfRef13, bin) {
+            sinty.SetWidgetData(bin.Widget, workspaceCardHoverKey(), "0")
+            selfRef13.settleCard(bin, true)
+        })
+        bin.Widget.AddController(hover)
+        bin
+    }
+
+    fn settleCard(self, bin sinty.MotionBin, animate bool) void {
+        const child = bin.Child() else { return }
+        const card = workspaceCardOfHolder(child) else { return }
+        var target = 1.0
+        if !sinty.MotionReduced() {
+            if card.Root.HasCssClass("selected") {
+                target = workspaceCardSelectedScale()
+            }
+            if !card.Root.HasCssClass("selected") {
+                const hover = match sinty.WidgetData(bin.Widget, workspaceCardHoverKey()) {
+                    Some(value): { text.Equal(value, "1") }
+                    None: false
+                }
+                if hover { target = workspaceCardHoverScale() }
+            }
+        }
+        if animate && bin.Widget.GetMapped() {
+            discard sinty.SpringTo(bin, "scale", target, .Snappy, .None)
+            return
+        }
+        sinty.CancelMotion(bin, "scale")
+        bin.SetScale(target)
+    }
+
+    fn scheduleRefreshOverview(self) void {
+        if !self.Window.GetVisible() { return }
+        const initial = self.state() else { return }
+        if initial.refreshPending { return }
+        self.change(fn(&state workspaceOverviewState) void { state.refreshPending = true })
+        const selfRef12 = self.share()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($selfRef12) {
+            selfRef12.change(fn(&state workspaceOverviewState) void { state.refreshPending = false })
+            if selfRef12.Window.GetVisible() {
+                selfRef12.rebuildStrip()
+                selfRef12.refreshViewedSpread()
+            }
+            false
+        })
+    }
+
+    fn refreshViewedSpread(self) void {
+        const initial = self.state() else { return }
+        const viewedOpt = workspaceCopyOption(initial.viewedWorkspace)
+        const viewed = viewedOpt else { return }
+        const spread = self.createSpreadWidget(viewed)
+        var sequence = 0
+        self.change(fn(&state workspaceOverviewState) void capture(&sequence) {
+            sequence = state.spreadSeq
+            state.spreadSeq += 1
+        })
+        const wsId = "ws_refresh_" + format.I32(sequence)
+        discard initial.windowStack.AddNamed(spread, wsId)
+        initial.pageTransition.SetEnabled(false)
+        initial.windowStack.SetVisibleChild(spread)
+        initial.pageTransition.SetEnabled(true)
+        self.removeHiddenSpreads()
+        spread.SetOpacity(0.0)
+        discard sinty.Tween(sinty.WidgetProperties(spread.AsWidget()), "opacity", 1.0, sinty.DurationMs(.Medium), .Enter)
+    }
+
+    fn rebuildStrip(self) void {
+        const initial = self.state() else { return }
+        while true {
+            const child = initial.wsBox.GetFirstChild() else { break }
+            initial.wsBox.Remove(child)
+        }
+        const spaces = initial.appSystem.GetWorkspacesForMonitor(initial.targetMonitor)
+        const viewedBefore = workspaceCopyOption(initial.viewedWorkspace)
+        var index = 1
+        var active Option<AppSystemWorkspace> = .None
+        const selfRef11 = self.share()
+        const viewedBeforeEach = workspaceCopyOption(viewedBefore)
+        spaces.Each(fn(position i32, ws AppSystemWorkspace) void capture($selfRef11, initial, viewedBeforeEach, &index, &active) {
+            discard position
+            if ws.Active() { active = .Some(workspaceCopyValue(ws)) }
+            const card = NewWorkspaceCard(.Some(workspaceCopyValue(ws)), index, false)
+            card.Root.SetSizeRequest(160, 90)
+            if workspaceSameAs(viewedBeforeEach, ws) {
+                card.Root.AddCssClass("selected")
+            }
+            if viewedBeforeEach.IsNone() && ws.Active() {
+                card.Root.AddCssClass("selected")
+            }
+            const holder = selfRef11.holdCard(card)
+            initial.wsBox.Append(holder.Widget)
+            selfRef11.settleCard(holder, false)
+            index += 1
+        })
+        const ghost = NewWorkspaceCard(.None, index, true)
+        ghost.Root.SetSizeRequest(160, 90)
+        const ghostHolder = self.holdCard(ghost)
+        initial.wsBox.Append(ghostHolder.Widget)
+        if viewedBefore.IsNone() || active.IsSome() {
+            var adopt = viewedBefore.IsNone()
+            if !adopt {
+                const viewedCopy = workspaceCopyOption(viewedBefore)
+                match viewedCopy {
+                    Some(viewed): {
+                        const activeCopy = workspaceCopyOption(active)
+                        match activeCopy {
+                            Some(ws): {
+                                if viewed.Active() { adopt = true }
+                            }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            if adopt {
+                var activeIndex = -1
+                const activePick = workspaceCopyOption(active)
+                match activePick {
+                    Some(ws): { activeIndex = workspaceIndex(spaces, ws) }
+                    None: {}
+                }
+                var pendingActive Option<AppSystemWorkspace> = active
+                self.change(fn(&state workspaceOverviewState) void capture(&pendingActive, activeIndex) {
+                    state.viewedWorkspace = replace pendingActive with .None
+                    state.viewedIndex = activeIndex
+                })
+            }
+        }
+    }
+
+    fn refresh(self) void {
+        self.rebuildStrip()
+        self.refreshSpread()
+    }
+
+    fn refreshSpread(self) void {
+        const current = self.state() else { return }
+        const viewedOpt = workspaceCopyOption(current.viewedWorkspace)
+        const viewed = viewedOpt else { return }
+        match current.windowStack.GetVisibleChild() {
+            Some(visible): {
+                match visible.AsFixed() {
+                    Some(fixed): {
+                        self.populateSpreadGrid(fixed, viewed)
+                        return
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const spread = self.createSpreadWidget(viewed)
+        const wsId = "ws_" + workspaceId(viewed)
+        self.stackAddUnique(spread, wsId)
+        current.windowStack.SetVisibleChild(spread)
+    }
+
+    fn createSpreadWidget(self, ws AppSystemWorkspace) sit.Fixed {
+        const grid = sit.NewFixed()
+        grid.SetHalign(.Fill)
+        grid.SetValign(.Fill)
+        grid.SetHexpand(true)
+        grid.SetVexpand(true)
+        self.populateSpreadGrid(grid, ws)
+        grid
+    }
+
+    fn populateSpreadGrid(self, grid sit.Fixed, ws AppSystemWorkspace) void {
+        while true {
+            const child = grid.GetFirstChild() else { break }
+            grid.Remove(child)
+        }
+        const windows = ws.Windows()
+        const count = windows.Len()
+        if count == 0 { return }
+        const cols = math.CeilInt(math.Sqrt(math.Real(count)))
+        const rows = math.CeilInt(f64.From(count) / f64.From(cols))
+        const screen = self.screenSize()
+        const areaW = math.Int(f64.From(screen.Width) * 0.9)
+        const topReserved = 178 + 20
+        const bottomReserved = 100
+        const availableH = screen.Height - topReserved - bottomReserved
+        const areaH = math.Int(f64.From(availableH) * 0.9)
+        const cellW = areaW / cols
+        const cellH = areaH / rows
+        const selfRef10 = self.share()
+        windows.Each(fn(index i32, win AppSystemWindow) void capture($selfRef10, grid, screen, areaW, availableH, areaH, cellW, cellH, cols) {
+            const r = index / cols
+            const c = index % cols
+            const preview = NewWindowPreview(win)
+            preview.Root.SetSizeRequest(cellW - 40, cellH - 40)
+            const x = (screen.Width - areaW) / 2 + c * cellW + 20
+            const y = (availableH - areaH) / 2 + r * cellH + 20
+            grid.Put(preview.Root, f64.From(x), f64.From(y))
+        })
+    }
+
+    fn ToggleSelected(self, preview WindowPreview) void {
+        const key = sinty.WidgetKey(preview.Root)
+        var removed = false
+        self.change(fn(&state workspaceOverviewState) void capture(preview, key, &removed) {
+            var found = false
+            state.selectedPreviews.Each(fn(index i32, item WindowPreview) void capture(key, &found) {
+                    discard index
+                    if windowPreviewSameWidget(item, key) { found = true }
+                })
+            if found {
+                var next = col.NewVec<WindowPreview>()
+                state.selectedPreviews.Each(fn(index i32, item WindowPreview) void capture(key, &next) {
+                        discard index
+                        if !windowPreviewSameWidget(item, key) { next.Push(item) }
+                    })
+                state.selectedPreviews = next
+                removed = true
+                return
+            }
+            state.selectedPreviews.Push(preview)
+        })
+        if removed {
+            preview.Root.RemoveCssClass("selected")
+            return
+        }
+        preview.Root.AddCssClass("selected")
+    }
+
+    fn PreviewsFor(self, preview WindowPreview) col.Vec<WindowPreview> {
+        const key = sinty.WidgetKey(preview.Root)
+        const current = self.state() else {
+            var single = col.NewVec<WindowPreview>()
+            single.Push(preview)
+            return single
+        }
+        var selected = false
+        current.selectedPreviews.Each(fn(index i32, item WindowPreview) void capture(key, &selected) {
+            discard index
+            if windowPreviewSameWidget(item, key) { selected = true }
+        })
+        if !selected {
+            var single = col.NewVec<WindowPreview>()
+            single.Push(preview)
+            return single
+        }
+        var result = col.NewVec<WindowPreview>()
+        current.selectedPreviews.Each(fn(index i32, item WindowPreview) void capture(&result) {
+            discard index
+            result.Push(item)
+        })
+        result
+    }
+
+    fn ForgetPreview(self, preview WindowPreview) void {
+        const key = sinty.WidgetKey(preview.Root)
+        self.change(fn(&state workspaceOverviewState) void capture(key) {
+            var next = col.NewVec<WindowPreview>()
+            state.selectedPreviews.Each(fn(index i32, item WindowPreview) void capture(key, &next) {
+                    discard index
+                    if !windowPreviewSameWidget(item, key) { next.Push(item) }
+                })
+            state.selectedPreviews = next
+        })
+    }
+
+    fn screenSize(self) workspaceScreen {
+        const current = self.state() else {
+            return workspaceScreen { Width = 1920 Height = 1080 }
+        }
+        var monitor = current.targetMonitor
+        if monitor.IsNone() { monitor = sit.LayerGetMonitor(self.Window) }
+        if monitor.IsNone() {
+            match sit.DisplayGetDefault() {
+                Some(display): {
+                    match self.Window.GetNative() {
+                        Some(native): {
+                            match native.GetSurface() {
+                                Some(surface): {
+                                    match display.GetMonitorAtSurface(surface) {
+                                        Some(found): { monitor = .Some(found) }
+                                        None: {}
+                                    }
+                                }
+                                None: {}
+                            }
+                        }
+                        None: {}
+                    }
+                    if monitor.IsNone() {
+                        var monitors = display.GetMonitors()
+                        if monitors.Len() > 0 { monitor = monitors.At(0, fn(m sit.Monitor) sit.Monitor { m }) }
+                    }
+                }
+                None: {}
+            }
+        }
+        match monitor {
+            Some(found): {
+                const geometry = found.GetGeometry()
+                if geometry.Width > 100 && geometry.Height > 100 {
+                    return workspaceScreen { Width = geometry.Width Height = geometry.Height }
+                }
+            }
+            None: {}
+        }
+        var width = 1920
+        if self.Window.GetWidth() > 100 { width = self.Window.GetWidth() }
+        var height = 1080
+        if self.Window.GetHeight() > 100 { height = self.Window.GetHeight() }
+        workspaceScreen { Width = width Height = height }
+    }
+
+    fn pickMonitor(self) void {
+        const initial = self.state() else { return }
+        self.change(fn(&state workspaceOverviewState) void { state.closing = false })
+        var chosen = initial.pinnedMonitor
+        if chosen.IsNone() && initial.appSystem.WorkspacesPerMonitor() {
+            chosen = initial.appSystem.GetActiveMonitor()
+        }
+        self.change(fn(&state workspaceOverviewState) void capture(chosen) { state.targetMonitor = chosen })
+        match chosen {
+            Some(monitor): sit.LayerSetMonitor(self.Window, monitor)
+            None: sit.LayerUnsetMonitor(self.Window)
+        }
+    }
+
+    fn Toggle(self) void {
+        const initial = self.state() else { return }
+        if self.Window.GetVisible() && DebugManagerDefault().WorkspacesPinned() { return }
+        self.stopGestureSpring()
+        self.change(fn(&state workspaceOverviewState) void { state.gestureActive = false })
+        if self.Window.GetVisible() {
+            if initial.closing { return }
+            const viewedOpt = workspaceCopyOption(initial.viewedWorkspace)
+            match viewedOpt {
+                Some(viewed): initial.appSystem.ActivateWorkspace(viewed)
+                None: {}
+            }
+            self.change(fn(&state workspaceOverviewState) void { state.closing = true })
+            initial.windowFade.Apply(false, sinty.DurationExitMs(.Large))
+            self.emitHiding()
+            self.animateStage(false)
+            return
+        }
+        self.pickMonitor()
+        self.refresh()
+        self.resetSpreadMotion()
+        const current = self.state() else { return }
+        current.stage.WriteNumber("opacity", 0.0)
+        current.stage.SetScale(sinty.EnterScale())
+        self.Window.SetOpacity(1.0)
+        current.windowFade.Apply(true, sinty.DurationMs(.Large))
+        self.Window.Present()
+        self.updateCardSelection(false)
+        self.animateStage(true)
+        self.emitShown()
+    }
+
+    fn watchStageFade(self, fade sinty.Animation, closing bool) void {
+        var serial u64 = 0
+        var kept Option<sinty.Animation> = .Some(fade.Share())
+        self.change(fn(&state workspaceOverviewState) void capture(&serial, &kept) {
+            state.stageFadeSerial += 1
+            serial = state.stageFadeSerial
+            state.stageFade = replace kept with .None
+        })
+        const selfRef9 = self.share()
+        fade.OnDone(fn() void capture($selfRef9, serial, closing) {
+            const current = selfRef9.state() else { return }
+            if current.stageFadeSerial != serial { return }
+            selfRef9.change(fn(&state workspaceOverviewState) void capture(serial) {
+                    if state.stageFadeSerial != serial { return }
+                    state.stageFadeSerial += 1
+                    state.stageFade = .None
+                })
+            if closing { selfRef9.finishHide() }
+        })
+    }
+
+    fn animateStage(self, entering bool) void {
+        const current = self.state() else { return }
+        var ms = sinty.DurationExitMs(.Large)
+        if entering { ms = sinty.DurationMs(.Large) }
+        var curve sinty.Curve = .Exit
+        if entering { curve = .Enter }
+        if sinty.MotionReduced() {
+            sinty.CancelMotion(current.stage, "scale")
+            current.stage.SetScale(1.0)
+        } else {
+            var scale = sinty.ExitScale()
+            if entering { scale = 1.0 }
+            discard sinty.Tween(current.stage, "scale", scale, ms, curve)
+        }
+        var targetOpacity = 0.0
+        if entering { targetOpacity = 1.0 }
+        const fade = sinty.Tween(current.stage, "opacity", targetOpacity, ms, curve)
+        self.watchStageFade(fade, !entering)
+    }
+
+    fn finishHide(self) void {
+        const current = self.state() else { return }
+        if !current.closing || !self.Window.GetVisible() { return }
+        self.change(fn(&state workspaceOverviewState) void {
+            state.stageFadeSerial += 1
+            state.stageFade = .None
+        })
+        sinty.CancelMotion(current.stage, "opacity")
+        sinty.CancelMotion(current.stage, "scale")
+        current.stage.WriteNumber("opacity", 0.0)
+        current.stage.ResetTransform()
+        self.resetSpreadMotion()
+        current.windowFade.Apply(false, 0)
+        CloseLayerWindow(self.Window)
+        self.clearOverviewContent()
+        self.emitHidden()
+    }
+
+    fn stopGestureSpring(self) void {
+        var held Option<sinty.Animation> = .None
+        self.change(fn(&state workspaceOverviewState) void capture(&held) {
+            held = replace state.gestureSpring with .None
+        })
+        match held {
+            Some(spring): spring.Reset()
+            None: {}
+        }
+    }
+
+    fn resetSpreadMotion(self) void {
+        self.stopGestureSpring()
+        const current = self.state() else { return }
+        sinty.CancelMotion(current.spreadBin, "opacity")
+        current.spreadBin.WriteNumber("opacity", 1.0)
+        current.spreadBin.ResetTransform()
+    }
+
+    fn clearOverviewContent(self) void {
+        const current = self.state() else { return }
+        while true {
+            const child = current.windowStack.GetFirstChild() else { break }
+            current.windowStack.Remove(child)
+        }
+        PreviewCacheDefault().Clear()
+        self.change(fn(&state workspaceOverviewState) void {
+            state.selectedPreviews = col.NewVec<WindowPreview>()
+            state.viewedWorkspace = .None
+            state.viewedIndex = -1
+        })
+    }
+
+    fn BeginGesture(self, opening bool) void {
+        const initial = self.state() else { return }
+        if opening && self.Window.GetVisible() { return }
+        if !opening && !self.Window.GetVisible() { return }
+        self.change(fn(&state workspaceOverviewState) void {
+            state.closing = false
+            state.stageFadeSerial += 1
+            state.stageFade = .None
+        })
+        sinty.CancelMotion(initial.stage, "opacity")
+        sinty.CancelMotion(initial.stage, "scale")
+        initial.stage.WriteNumber("opacity", 1.0)
+        initial.stage.ResetTransform()
+        self.resetSpreadMotion()
+        var start = 1.0
+        if opening { start = 0.0 }
+        initial.spreadBin.WriteNumber("opacity", start)
+        initial.spreadBin.SetTranslateY((1.0 - start) * workspaceGestureTravel())
+        const spring = sinty.NewSpringAnimation(start, start, .Gentle)
+        spring.SetReducedMode(.Full)
+        const spreadBin = initial.spreadBin
+        spring.OnValue(fn(value f64) void capture(spreadBin) {
+            spreadBin.SetTranslateY((1.0 - value) * workspaceGestureTravel())
+        })
+        var kept Option<sinty.Animation> = .Some(spring.Share())
+        self.change(fn(&state workspaceOverviewState) void capture(opening, &kept) {
+            state.gestureActive = true
+            state.gestureOpening = opening
+            state.gestureSpring = replace kept with .None
+        })
+        self.Window.SetOpacity(1.0)
+        if opening {
+            self.pickMonitor()
+            self.refresh()
+            initial.windowFade.Apply(true, sinty.DurationMs(.Large))
+            self.Window.Present()
+            self.updateCardSelection(false)
+            self.emitShown()
+        }
+        const current = self.state() else { return }
+        const spaces = current.appSystem.GetWorkspacesForMonitor(current.targetMonitor)
+        var startIndex = -1
+        const viewedOpt = workspaceCopyOption(current.viewedWorkspace)
+        match viewedOpt {
+            Some(viewed): { startIndex = workspaceIndex(spaces, viewed) }
+            None: {}
+        }
+        if startIndex < 0 {
+            spaces.Each(fn(index i32, ws AppSystemWorkspace) void capture(&startIndex) {
+                if ws.Active() { startIndex = index }
+            })
+        }
+        const peek = math.MaxInt(0, startIndex)
+        self.change(fn(&state workspaceOverviewState) void capture(startIndex, peek) {
+            state.gestureStartIndex = startIndex
+            state.gesturePeekMin = peek
+            state.gesturePeekMax = peek
+            state.gestureDx = 0.0
+            state.gestureTimes = col.NewVec<i64>()
+            state.gestureXs = col.NewVec<f64>()
+        })
+    }
+
+    fn twoDimensional(self) bool {
+        const current = self.state() else { return false }
+        current.gestureSettings.GetBoolean("gesture-two-dimensional")
+    }
+
+    fn gesturePosition(self) f64 {
+        const current = self.state() else { return 0.0 }
+        f64.From(math.MaxInt(0, current.gestureStartIndex)) - current.gestureDx / 400.0
+    }
+
+    fn followHorizontal(self, dx f64) void {
+        if !self.twoDimensional() { return }
+        const initial = self.state() else { return }
+        if initial.gestureStartIndex < 0 { return }
+        self.change(fn(&state workspaceOverviewState) void capture(dx) {
+            state.gestureDx = dx
+            state.gestureTimes.Push(gio.GetMonotonicTime())
+            state.gestureXs.Push(dx)
+        })
+        const current = self.state() else { return }
+        const spaces = current.appSystem.GetWorkspacesForMonitor(current.targetMonitor)
+        const count = spaces.Len()
+        if count < 2 { return }
+        const index = math.ClampInt(math.RoundInt(self.gesturePosition()), 0, count - 1)
+        self.change(fn(&state workspaceOverviewState) void capture(index) {
+            if index < state.gesturePeekMin { state.gesturePeekMin = index }
+            if index > state.gesturePeekMax { state.gesturePeekMax = index }
+        })
+        const chosen = workspaceAt(spaces, index) else { return }
+        const latest = self.state() else { return }
+        if !workspaceSameAs(latest.viewedWorkspace, chosen) {
+            self.SetViewedWorkspace(chosen)
+        }
+    }
+
+    fn horizontalVelocity(self) f64 {
+        const current = self.state() else { return 0.0 }
+        const n = current.gestureTimes.Len()
+        if n < 2 { return 0.0 }
+        const now = workspaceAtI64(current.gestureTimes, n - 1)
+        var first = n - 1
+        while first > 0 && now - workspaceAtI64(current.gestureTimes, first - 1) <= 150000 {
+            first -= 1
+        }
+        if first == n - 1 { return 0.0 }
+        const ms = sinty.FloatOf(now - workspaceAtI64(current.gestureTimes, first)) / 1000.0
+        if ms <= 0.0 { return 0.0 }
+        const lastX = col.NumberAt(current.gestureXs, n - 1)
+        const firstX = col.NumberAt(current.gestureXs, first)
+        (lastX - firstX) / ms
+    }
+
+    fn gestureTarget(self) Option<AppSystemWorkspace> {
+        const initial = self.state() else { return .None }
+        if !self.twoDimensional() || initial.gestureStartIndex < 0 {
+            return workspaceCopyOption(initial.viewedWorkspace)
+        }
+        const spaces = initial.appSystem.GetWorkspacesForMonitor(initial.targetMonitor)
+        const count = spaces.Len()
+        if count < 2 { return workspaceCopyOption(initial.viewedWorkspace) }
+        const position = self.gesturePosition()
+        const velocity = self.horizontalVelocity()
+        var target = math.RoundInt(position)
+        if velocity <= -0.6 { target = math.FloorInt(position) + 1 }
+        if velocity >= 0.6 { target = math.CeilInt(position) - 1 }
+        const low = initial.gesturePeekMin - 1
+        const high = initial.gesturePeekMax + 1
+        target = math.ClampInt(math.ClampInt(target, low, high), 0, count - 1)
+        workspaceAt(spaces, target)
+    }
+
+    fn UpdateGesture(self, dy f64, dx f64) void {
+        const initial = self.state() else { return }
+        if !initial.gestureActive { return }
+        self.followHorizontal(dx)
+        const distance = math.Abs(dy)
+        const progress = math.Clamp(distance / 240.0, 0.0, 1.0)
+        var value = 1.0 - progress
+        if initial.gestureOpening { value = progress }
+        const springOpt = workspaceCopyAnimationOption(initial.gestureSpring)
+        match springOpt {
+            Some(spring): spring.Track(value)
+            None: {}
+        }
+        initial.spreadBin.SetTranslateY((1.0 - value) * workspaceGestureTravel())
+        initial.spreadBin.WriteNumber("opacity", value)
+    }
+
+    fn EndGesture(self, committed bool) void {
+        const initial = self.state() else { return }
+        if !initial.gestureActive { return }
+        const stayOpen = if initial.gestureOpening { committed } else { !committed }
+        self.change(fn(&state workspaceOverviewState) void { state.gestureActive = false })
+        var target = 0.0
+        if stayOpen { target = 1.0 }
+        const chosen = self.gestureTarget()
+        const chosenFirst = workspaceCopyOption(chosen)
+        match chosenFirst {
+            Some(ws): {
+                const current = self.state() else { return }
+                if !workspaceSameAs(current.viewedWorkspace, ws) && stayOpen {
+                    self.SetViewedWorkspace(ws)
+                }
+            }
+            None: {}
+        }
+        if !stayOpen {
+            const chosenSecond = workspaceCopyOption(chosen)
+            match chosenSecond {
+                Some(ws): {
+                    if !ws.Active() { initial.appSystem.ActivateWorkspace(ws) }
+                }
+                None: {}
+            }
+            self.change(fn(&state workspaceOverviewState) void { state.closing = true })
+            initial.windowFade.Apply(false, sinty.DurationExitMs(.Medium))
+            self.emitHiding()
+        }
+        const springOpt = workspaceCopyAnimationOption(initial.gestureSpring)
+        match springOpt {
+            Some(spring): {
+                if sinty.MotionReduced() {
+                    self.stopGestureSpring()
+                    initial.spreadBin.SetTranslateY((1.0 - target) * workspaceGestureTravel())
+                } else {
+                    spring.Release(target)
+                }
+            }
+            None: {}
+        }
+        var ms = sinty.DurationExitMs(.Medium)
+        if stayOpen { ms = sinty.DurationMs(.Medium) }
+        var curve sinty.Curve = .Exit
+        if stayOpen { curve = .Enter }
+        const fade = sinty.Tween(initial.spreadBin, "opacity", target, ms, curve)
+        self.watchStageFade(fade, !stayOpen)
+    }
+
+    fn keyPressed(self, keyval u32) bool {
+        if keyval == 65307 {
+            self.Toggle()
+            return true
+        }
+        if keyval == 65289 || keyval == 65363 || keyval == 65364 {
+            self.cycleViewedWorkspace(1)
+            return true
+        }
+        if keyval == 65056 || keyval == 65361 || keyval == 65362 {
+            self.cycleViewedWorkspace(-1)
+            return true
+        }
+        if keyval == 65293 || keyval == 65421 {
+            self.activateViewedWorkspace()
+            return true
+        }
+        false
+    }
+
+    fn scrolled(self, dy f64) void {
+        const current = self.state() else { return }
+        const accumulated = current.scrollAccum + dy
+        self.change(fn(&state workspaceOverviewState) void capture(accumulated) { state.scrollAccum = accumulated })
+        if accumulated <= -1.0 {
+            self.cycleViewedWorkspace(-1)
+            self.change(fn(&state workspaceOverviewState) void { state.scrollAccum = 0.0 })
+            return
+        }
+        if accumulated >= 1.0 {
+            self.cycleViewedWorkspace(1)
+            self.change(fn(&state workspaceOverviewState) void { state.scrollAccum = 0.0 })
+        }
+    }
+
+    fn dispose(self) void {
+        var workspacesId = 0
+        var wallpaperId = 0
+        var fadeId = 0
+        var backgroundId Option<u64> = .None
+        var themeId Option<u64> = .None
+        var settings Option<gio.Settings> = .None
+        self.change(fn(&state workspaceOverviewState) void capture(&workspacesId, &wallpaperId, &fadeId, &backgroundId, &themeId, &settings) {
+            workspacesId = state.workspacesSignalId
+            wallpaperId = state.wallpaperHandlerId
+            fadeId = state.windowFadeChangedId
+            backgroundId = replace state.backgroundSettingId with .None
+            themeId = replace state.themeSettingId with .None
+            settings = .Some(state.gestureSettings)
+        })
+        const current = self.state() else { return }
+        if workspacesId != 0 { current.appSystem.DisconnectWorkspacesChanged(workspacesId) }
+        if wallpaperId != 0 { WallpaperManagerDefault().DisconnectWallpaperChanged(wallpaperId) }
+        if fadeId != 0 { current.windowFade.DisconnectChanged(fadeId) }
+        match settings {
+            Some(source): {
+                match backgroundId {
+                    Some(id): source.Disconnect(id)
+                    None: {}
+                }
+                match themeId {
+                    Some(id): source.Disconnect(id)
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const key = self.key()
+        workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key) {
+            discard table.Remove(key)
+        })
+    }
+
+    fn share(self) WorkspaceOverview { WorkspaceOverview { Window = self.Window } }
+}
+
+fn NewWorkspaceOverview(app sit.Application, monitor Option<sit.Monitor>) WorkspaceOverview {
+    const window = sit.NewWindow()
+    window.SetApplication(app)
+    const overview = WorkspaceOverview { Window = window }
+    sit.LayerInitForWindow(window)
+    sit.LayerSetLayer(window, .Top)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .OnDemand)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("overview-window")
+    const animBox = sit.NewOverlay()
+    animBox.AddCssClass("workspace-overview-box")
+    const stage = sinty.NewMotionBin(animBox)
+    window.SetChild(stage.Widget)
+    const background = sit.NewPicture()
+    background.SetContentFit(.Cover)
+    background.AddCssClass("overview-background-wallpaper")
+    animBox.SetChild(background)
+    const mainBox = sit.NewBox(.Vertical, 0)
+    mainBox.AddCssClass("overview-content-box")
+    mainBox.SetVexpand(true)
+    mainBox.SetHexpand(true)
+    animBox.AddOverlay(mainBox)
+    const strip = NewGlassStrip(background)
+    strip.Widget.AddCssClass("workspace-strip-container")
+    strip.Widget.SetVexpand(false)
+    strip.Widget.SetSizeRequest(-1, 162)
+    mainBox.Append(strip.Widget)
+    const wsScroll = sit.NewScrolledWindow()
+    wsScroll.SetMarginTop(32)
+    wsScroll.SetPolicy(.Automatic, .Never)
+    wsScroll.SetHexpand(true)
+    wsScroll.SetVexpand(false)
+    strip.Append(wsScroll)
+    const wsBox = sit.NewBox(.Horizontal, 12)
+    wsBox.SetHalign(.Center)
+    wsBox.SetValign(.Center)
+    wsBox.SetHexpand(true)
+    wsBox.SetVexpand(false)
+    wsBox.SetMarginStart(48)
+    wsBox.SetMarginEnd(48)
+    wsScroll.SetChild(wsBox)
+    const windowStack = sit.NewStack()
+    windowStack.SetVexpand(true)
+    windowStack.SetHexpand(true)
+    const pageTransition = sinty.AttachPageTransition(windowStack)
+    const spreadBin = sinty.NewMotionBin(windowStack)
+    spreadBin.Widget.SetVexpand(true)
+    spreadBin.Widget.SetHexpand(true)
+    mainBox.Append(spreadBin.Widget)
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const windowFade = NewWindowFade(window, settings)
+    const appSystem = AppSystemDefault()
+    const key = overview.key()
+    workspaceOverviews.Edit(fn(&table col.Map<workspaceOverviewState>) void capture(key, appSystem, wsBox, windowStack, background, mainBox, windowFade, strip, animBox, stage, spreadBin, pageTransition, settings, monitor) {
+        table.Set(text.Copy(key), workspaceOverviewState {
+            appSystem = appSystem
+            wsBox = wsBox
+            windowStack = windowStack
+            backgroundPicture = background
+            mainBox = mainBox
+            windowFade = windowFade
+            wsStripContainer = strip
+            animBox = animBox
+            stage = stage
+            spreadBin = spreadBin
+            pageTransition = pageTransition
+            stageFade = .None
+            stageFadeSerial = 0
+            gestureSpring = .None
+            gestureActive = false
+            gestureOpening = false
+            viewedWorkspace = .None
+            gestureSettings = settings
+            gestureStartIndex = -1
+            gesturePeekMin = 0
+            gesturePeekMax = 0
+            gestureDx = 0.0
+            gestureTimes = col.NewVec<i64>()
+            gestureXs = col.NewVec<f64>()
+            viewedIndex = -1
+            pinnedMonitor = monitor
+            closing = false
+            selectedPreviews = col.NewVec<WindowPreview>()
+            targetMonitor = .None
+            refreshPending = false
+            spreadSeq = 0
+            scrollAccum = 0.0
+            workspacesSignalId = 0
+            wallpaperHandlerId = 0
+            windowFadeChangedId = 0
+            backgroundSettingId = .None
+            themeSettingId = .None
+            shown = sinty.NewHandlers()
+            hidden = sinty.NewHandlers()
+            hiding = sinty.NewHandlers()
+        })
+    })
+    overview.updateStripGlass()
+    const backgroundId = settings.OnChanged("background-effect", fn(changed String) void capture(overview) {
+        discard changed
+        overview.updateStripGlass()
+    })
+    overview.change(fn(&state workspaceOverviewState) void capture(backgroundId) { state.backgroundSettingId = .Some(backgroundId) })
+    const themeId = settings.OnChanged("theme-mode", fn(changed String) void capture(overview) {
+        discard changed
+        if !overview.Window.GetVisible() { return }
+        discard sit.AddTimeout(sit.PriorityDefault(), 450, fn() bool capture(overview) {
+                overview.scheduleRefreshOverview()
+                return false
+            })
+    })
+    overview.change(fn(&state workspaceOverviewState) void capture(themeId) { state.themeSettingId = .Some(themeId) })
+    const workspacesId = appSystem.OnWorkspacesChanged(fn() void capture(overview) { overview.scheduleRefreshOverview() })
+    overview.change(fn(&state workspaceOverviewState) void capture(workspacesId) { state.workspacesSignalId = workspacesId })
+    const fadeId = windowFade.ConnectChanged(fn() void capture(overview) { overview.updateWallpaper() })
+    overview.change(fn(&state workspaceOverviewState) void capture(fadeId) { state.windowFadeChangedId = fadeId })
+    const wallpaperId = WallpaperManagerDefault().OnWallpaperChanged(fn() void capture(overview) { overview.updateWallpaper() })
+    overview.change(fn(&state workspaceOverviewState) void capture(wallpaperId) { state.wallpaperHandlerId = wallpaperId })
+    overview.updateWallpaper()
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(overview) {
+        discard code
+        discard state
+        overview.keyPressed(keyval)
+    })
+    window.AddController(keys)
+    const scroll = sit.NewEventControllerScroll(sit.EventControllerScrollFlagsVertical() |
+        sit.EventControllerScrollFlagsDiscrete())
+    discard scroll.OnScroll(fn(dx f64, dy f64) bool capture(overview) {
+        discard dx
+        overview.scrolled(dy)
+        true
+    })
+    window.AddController(scroll)
+    discard window.OnDestroy(fn() void capture(overview) { overview.dispose() })
+    CloseLayerWindow(window)
+    overview
+}
+
+fn windowPreviewStateCopy(s windowPreviewState) windowPreviewState {
+    windowPreviewState {
+        win = AppSystemWindow { key = text.Copy(s.win.key) }
+        previewImage = s.previewImage
+        titleLabel = s.titleLabel
+        dragSource = s.dragSource
+        lift = s.lift
+        isDestroyed = s.isDestroyed
+        titleSignalId = s.titleSignalId
+        captureToken = .None
+    }
+}
+
+struct windowPreviewState {
+    win AppSystemWindow
+    previewImage sit.Picture
+    titleLabel sit.Label
+    dragSource sit.DragSource
+    lift sinty.MotionBin
+    isDestroyed bool
+    titleSignalId i32
+    captureToken Option<wayland.PreviewRequest>
+}
+
+@threadlocal
+var windowPreviews col.Map<windowPreviewState> = col.NewMap<windowPreviewState>()
+
+fn windowPreviewTitle(win AppSystemWindow) String {
+    const title = win.Title()
+    if !text.IsEmpty(title) { return title }
+    win.AppId()
+}
+
+struct WindowPreview {
+    Root sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    fn state(self) Option<windowPreviewState> {
+        const key = self.key()
+        var found Option<windowPreviewState> = .None
+        windowPreviews.Edit(fn(&table col.Map<windowPreviewState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state windowPreviewState) void capture(&found) { found = .Some(windowPreviewStateCopy(state)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&windowPreviewState) void) void {
+        const key = self.key()
+        windowPreviews.Edit(fn(&table col.Map<windowPreviewState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state windowPreviewState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn overview(self) Option<WorkspaceOverview> {
+        workspacePreviewOf(self.Root)
+    }
+
+    fn onDestroy(self) void {
+        const previewCopy = self.share()
+        self.change(fn(&state windowPreviewState) void { state.isDestroyed = true })
+        match self.overview() {
+            Some(root): root.ForgetPreview(previewCopy)
+            None: {}
+        }
+        var signalId = 0
+        var token Option<wayland.PreviewRequest> = .None
+        self.change(fn(&state windowPreviewState) void capture(&signalId, &token) {
+            signalId = state.titleSignalId
+            state.titleSignalId = 0
+            token = replace state.captureToken with .None
+        })
+        if signalId != 0 { AppSystemDefault().DisconnectAppTitleChanged(signalId) }
+        match token {
+            Some(held): { discard held }
+            None: {}
+        }
+        const key = self.key()
+        windowPreviews.Edit(fn(&table col.Map<windowPreviewState>) void capture(key) {
+            discard table.Remove(key)
+        })
+    }
+
+    fn showMenu(self, x f64, y f64) void {
+        var targets = col.NewVec<WindowPreview>()
+        const previewCopy = self.share()
+        match self.overview() {
+            Some(root): { targets = root.PreviewsFor(previewCopy) }
+            None: { targets.Push(previewCopy) }
+        }
+        var appIds = texts.NewList()
+        targets.Each(fn(index i32, target WindowPreview) void capture(&appIds) {
+            discard index
+            const info = target.state() else { return }
+            const appId = info.win.AppId()
+            if !text.IsEmpty(appId) { appIds.Append(text.Copy(appId)) }
+        })
+        const menu = sinty.NewContextMenu(self.Root)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const sent = services.AppendContinueMenu(menu, appIds)
+        if sent { menu.AddSeparator() }
+        var closeLabel = i18n.Tr(gio.Gettext("Close Window"))
+        if targets.Len() > 1 {
+            closeLabel = i18n.Fill1(i18n.Tr(gio.Gettext("Close %d Windows")), format.I32(targets.Len()))
+        }
+        menu.AddItem(closeLabel, "window-close-symbolic", fn() void capture($targets) {
+            targets.Each(fn(index i32, target WindowPreview) void {
+                    discard index
+                    target.closePreview()
+                })
+        })
+        menu.Popup()
+    }
+
+    fn settleHover(self, hovered bool) void {
+        const current = self.state() else { return }
+        if !self.Root.GetSensitive() { return }
+        var target = 1.0
+        if hovered && !sinty.MotionReduced() { target = 1.02 }
+        discard sinty.SpringTo(current.lift, "scale", target, .Snappy, .None)
+    }
+
+    fn closePreview(self) void {
+        const current = self.state() else { return }
+        const key = current.win.Handle()
+        if text.IsEmpty(key) { return }
+        self.Root.SetSensitive(false)
+        const duration = sinty.DurationMs(.Small)
+        if !sinty.MotionReduced() {
+            discard sinty.Tween(current.lift, "scale", 0.94, duration, .Exit)
+        }
+        discard sinty.Tween(current.lift, "opacity", 0.35, duration, .Exit)
+        wayland.CloseWindow(key)
+    }
+
+    fn onPreviewClicked(self, nPress i32, x f64, y f64) void {
+        discard nPress
+        discard x
+        discard y
+        match self.overview() {
+            Some(root): root.Toggle()
+            None: {}
+        }
+        const current = self.state() else { return }
+        wayland.ActivateWindow(current.win.Handle())
+    }
+
+    fn onTitleChanged(self) void {
+        const current = self.state() else { return }
+        if current.isDestroyed { return }
+        current.titleLabel.SetLabel(windowPreviewTitle(current.win))
+    }
+
+    fn onDragPrepare(self, x f64, y f64) Option<sit.ContentProvider> {
+        discard x
+        discard y
+        const current = self.state() else { return .None }
+        .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(current.win.Handle())))
+    }
+
+    fn onDragBegin(self, drag sit.Drag) void {
+        discard drag
+        const current = self.state() else { return }
+        const paintable = current.previewImage.GetPaintable() else { return }
+        const pw = paintable.GetIntrinsicWidth()
+        const ph = paintable.GetIntrinsicHeight()
+        if pw <= 0 || ph <= 0 {
+            current.dragSource.SetIcon(.Some(paintable), 0, 0)
+            return
+        }
+        const scale = math.Min(128.0 / f64.From(pw), 128.0 / f64.From(ph))
+        if scale >= 1.0 {
+            current.dragSource.SetIcon(.Some(paintable), pw / 2, ph / 2)
+            return
+        }
+        const sw = math.Int(f64.From(pw) * scale)
+        const sh = math.Int(f64.From(ph) * scale)
+        const native = self.Root.GetNative() else { return }
+        const renderer = native.GetRenderer() else { return }
+        discard renderer
+        const texture = self.Root.RenderPaintableTexture(paintable, sw, sh) else {
+            current.dragSource.SetIcon(.Some(paintable), pw / 2, ph / 2)
+            return
+        }
+        current.dragSource.SetIcon(.Some(texture.AsPaintable()), sw / 2, sh / 2)
+    }
+
+    fn setupUi(self, win AppSystemWindow) void {
+        const root = self.Root
+        root.AddCssClass("window-preview-item")
+        const overlay = sit.NewOverlay()
+        const lift = sinty.NewMotionBin(overlay)
+        root.Append(lift.Widget)
+        const previewImage = sit.NewPicture()
+        previewImage.SetContentFit(.Contain)
+        previewImage.AddCssClass("window-preview-thumbnail")
+        overlay.SetChild(previewImage)
+        const titleBar = sit.NewBox(.Horizontal, 6)
+        titleBar.AddCssClass("window-preview-titlebar")
+        titleBar.SetValign(.End)
+        titleBar.SetHalign(.Center)
+        titleBar.SetMarginBottom(12)
+        titleBar.SetMarginStart(12)
+        titleBar.SetMarginEnd(12)
+        overlay.AddOverlay(titleBar)
+        const iconImage = sit.NewImage()
+        match win.Gicon() {
+            Some(gicon): iconImage.SetFromGicon($gicon)
+            None: iconImage.SetFromIconName(win.IconName())
+        }
+        iconImage.SetPixelSize(24)
+        iconImage.AddCssClass("window-preview-icon")
+        titleBar.Append(iconImage)
+        const titleLabel = sit.NewLabel(windowPreviewTitle(win))
+        titleLabel.AddCssClass("window-preview-label")
+        titleLabel.SetEllipsize(.End)
+        titleLabel.SetHalign(.Start)
+        titleLabel.SetHexpand(true)
+        titleBar.Append(titleLabel)
+        const dragSource = sit.NewDragSource()
+        dragSource.SetActions(sit.DragActionMove())
+        const key = self.key()
+        const winCopy = AppSystemWindow { key = text.Copy(win.key) }
+        var pendingWin Option<AppSystemWindow> = .Some(winCopy)
+        windowPreviews.Edit(fn(&table col.Map<windowPreviewState>) void capture(key, &pendingWin, previewImage, titleLabel, dragSource, lift) {
+            const winValue = replace pendingWin with .None else { return }
+            table.Set(text.Copy(key), windowPreviewState {
+                win = winValue
+                previewImage = previewImage
+                titleLabel = titleLabel
+                dragSource = dragSource
+                lift = lift
+                isDestroyed = false
+                titleSignalId = 0
+                captureToken = .None
+            })
+        })
+        const selfRef8 = self.share()
+        discard root.OnDestroy(fn() void capture($selfRef8) { selfRef8.onDestroy() })
+        const appSystem = AppSystemDefault()
+        const selfRef7 = self.share()
+        const titleWin = AppSystemWindow { key = text.Copy(win.key) }
+        const signalId = appSystem.OnAppTitleChanged(fn(changed AppSystemWindow) void capture($selfRef7, $titleWin) {
+            if !changed.Equal(titleWin) { return }
+            selfRef7.onTitleChanged()
+        })
+        self.change(fn(&state windowPreviewState) void capture(signalId) { state.titleSignalId = signalId })
+        const handle = win.Handle()
+        if !text.IsEmpty(handle) {
+            const selfRef6 = self.share()
+            PreviewCacheDefault().Request(.Some(handle), 480, 320,
+                fn(texture Option<sit.Texture>) void capture($selfRef6) {
+                    const current = selfRef6.state() else { return }
+                    if current.isDestroyed { return }
+                    match texture {
+                        Some(found): current.previewImage.SetPaintable(found)
+                        None: {}
+                    }
+                })
+        }
+        const click = sit.NewGestureClick()
+        click.SetButton(0)
+        const selfRef5 = self.share()
+        discard click.OnReleased(fn(presses i32, x f64, y f64) void capture($selfRef5, click) {
+            const button = click.GetCurrentButton()
+            if button == 2 {
+                selfRef5.closePreview()
+                return
+            }
+            if button == 3 {
+                selfRef5.showMenu(x, y)
+                return
+            }
+            if button != 1 { return }
+            const mods = click.GetCurrentEventState()
+            if (mods & (sit.ModifierTypeControlMask() | sit.ModifierTypeShiftMask())) != 0 {
+                match selfRef5.overview() {
+                    Some(found): found.ToggleSelected(selfRef5)
+                    None: {}
+                }
+                return
+            }
+            selfRef5.onPreviewClicked(presses, x, y)
+        })
+        root.AddController(click)
+        const selfRef4 = self.share()
+        discard dragSource.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture($selfRef4) {
+            selfRef4.onDragPrepare(x, y)
+        })
+        const selfRef3 = self.share()
+        discard dragSource.OnDragBegin(fn(drag sit.Drag) void capture($selfRef3) { selfRef3.onDragBegin(drag) })
+        root.AddController(dragSource)
+        const hover = sit.NewEventControllerMotion()
+        const selfRef2 = self.share()
+        discard hover.OnEnter(fn(x f64, y f64) void capture($selfRef2) {
+            discard x
+            discard y
+            selfRef2.settleHover(true)
+        })
+        const selfRef1 = self.share()
+        discard hover.OnLeave(fn() void capture($selfRef1) { selfRef1.settleHover(false) })
+        root.AddController(hover)
+    }
+
+    fn share(self) WindowPreview { WindowPreview { Root = self.Root } }
+}
+
+fn NewWindowPreview(win AppSystemWindow) WindowPreview {
+    const root = sit.NewBox(.Vertical, 8)
+    const preview = WindowPreview { Root = root }
+    preview.setupUi(win)
+    preview
+}

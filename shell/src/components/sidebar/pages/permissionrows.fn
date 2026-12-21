@@ -1,0 +1,422 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.text
+import std.format as format
+
+/// PermissionRows.chevron.
+fn PermissionRowsChevron() sit.Image {
+    const image = sit.NewImageFromIconName("go-next-symbolic")
+    image.SetPixelSize(12)
+    image.AddCssClass("dim-label")
+    image.SetValign(.Center)
+    image
+}
+
+/// PermissionRows.app_icon.
+fn PermissionRowsAppIcon(appId String) sit.Image {
+    const icon = sit.NewImageFromIconName("application-x-executable-symbolic")
+    match PermissionRowsAppInfoFor(appId) {
+        Some(info): {
+            match info.GetIcon() {
+                Some(ic): icon.SetFromGicon($ic)
+                None: {}
+            }
+        }
+        None: {}
+    }
+    icon.SetPixelSize(24)
+    icon.SetMarginEnd(12)
+    icon
+}
+
+/// PermissionRows.category_title.
+fn PermissionRowsCategoryTitle(category String) String {
+    match PrivacyCategoryFind(category) {
+        Some(cat): { return text.Copy(cat.Title) }
+        None: {}
+    }
+    text.Copy(category)
+}
+
+/// PermissionRows.category_icon.
+fn PermissionRowsCategoryIcon(category String) String {
+    match PrivacyCategoryFind(category) {
+        Some(cat): { return text.Copy(cat.IconName) }
+        None: {}
+    }
+    "preferences-system-privacy-symbolic"
+}
+
+/// PermissionRows.app_info_for.
+fn PermissionRowsAppInfoFor(anyId String) Option<gio.AppInfo> {
+    if anyId == "" return .None
+    match sinty.SandboxAppForDesktop(anyId) {
+        Some(sandboxed): {
+            if sandboxed.DesktopId != "" {
+                match gio.NewDesktopAppInfo(sandboxed.DesktopId) {
+                    Some(info): { return .Some(info) }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    var desktopId = anyId + ".desktop"
+    if text.EndsWith(anyId, ".desktop") { desktopId = text.Copy(anyId) }
+    gio.NewDesktopAppInfo(desktopId)
+}
+
+/// PermissionRows.open_app.
+fn PermissionRowsOpenApp(sv SettingsView, anyId String, backPage String) bool {
+    const info = PermissionRowsAppInfoFor(anyId) else { return false }
+    sv.OpenAppDetails(info, backPage)
+    true
+}
+
+/// PermissionRows.empty_row.
+fn PermissionRowsEmptyRow(iconName String, title String, description String) sit.ListBoxRow {
+    const empty = sinty.NewStatusPage(iconName, title, description)
+    empty.SetCompact(true)
+    const row = sinty.NewPreferencesRow()
+    row.Row.SetActivatable(false)
+    row.Row.SetChild(empty.Root.AsWidget())
+    row.Row
+}
+
+/// PermissionRows.source_label.
+fn PermissionRowsSourceLabel(app sinty.SandboxApp) String {
+    text.Copy(app.Backend)
+}
+
+/// PermissionRows.badge.
+fn PermissionRowsBadge(labelText String) sit.Label {
+    const label = sit.NewLabel(labelText)
+    label.AddCssClass("caption")
+    label.AddCssClass("dim-label")
+    label.AddCssClass("sandbox-badge")
+    label.SetValign(.Center)
+    label
+}
+
+/// SandboxRow.bus_policy_label.
+fn SandboxRowBusPolicyLabel(policy String) String {
+    if policy == "own" return gio.Gettext("Can own this name")
+    if policy == "talk" return gio.Gettext("Can talk to this service")
+    if policy == "see" return gio.Gettext("Can see this service")
+    if policy == "none" return gio.Gettext("Blocked")
+    text.Copy(policy)
+}
+
+@threadlocal
+var grantRowSeq u64 = 0
+
+@threadlocal
+var sandboxRowSeq u64 = 0
+
+struct grantRowState {
+    Handler fn() void
+}
+
+@threadlocal
+var grantRows col.Map<grantRowState> = col.NewMap<grantRowState>()
+
+@threadlocal
+var sandboxRows col.Map<sandboxRowState> = col.NewMap<sandboxRowState>()
+
+struct sandboxRowState {
+    Handler fn() void
+}
+
+struct GrantRow {
+    Id u64
+    Action sinty.ActionRow
+    Grant services.Grant
+
+    fn Row(self) sit.ListBoxRow { self.Action.Row }
+    fn Widget(self) sit.WidgetRef { self.Action.Row.AsWidget() }
+
+    fn OnUpdated(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        grantRows.Edit(fn(&table col.Map<grantRowState>) void capture(id, &pending) {
+            discard table.Edit(format.U64(id), fn(&state grantRowState) void capture(&pending) {
+                    const moved = replace pending with .None else { return }
+                    state.Handler = moved
+                })
+        })
+    }
+
+    fn emitUpdated(self) void {
+        grantRowEmitById(self.Id)
+    }
+}
+
+fn grantRowEmitById(id u64) void {
+    var handler Option<fn() void> = .None
+    grantRows.Edit(fn(&table col.Map<grantRowState>) void capture(id, &handler) {
+        discard table.Edit(format.U64(id), fn(&state grantRowState) void capture(&handler) {
+            handler = .Some(replace state.Handler with fn() void {})
+        })
+    })
+    match handler {
+        Some(found): { found() }
+        None: {}
+    }
+}
+
+fn grantRowTitle(grant services.Grant, appView bool) String {
+    if appView { return PermissionRowsCategoryTitle(grant.Category) }
+    if grant.Category == "shortcuts" && grant.Description != "" { return text.Copy(grant.Description) }
+    services.AppsDisplayName(grant.AppId)
+}
+
+fn grantRowDetail(grant services.Grant, appView bool) String {
+    if appView {
+        if grant.Category == "shortcuts" && grant.Accelerator != "" { return gio.StrdupPrintf(gio.Gettext("Global shortcut, %s"), [gio.PrintfS(grant.Accelerator)]) }
+        return text.Copy(grant.Description)
+    }
+    text.Copy(grant.Accelerator)
+}
+
+/// GrantRow constructor.
+fn NewGrantRow(grant services.Grant, masterOff bool, appView bool, bus sinty.Bus, cat Option<services.PrivacyCategory>) GrantRow {
+    const id = grantRowSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const title = grantRowTitle(grant, appView)
+    const detail = grantRowDetail(grant, appView)
+    const row = sinty.NewActionRow(title, detail)
+    if appView {
+        row.SetIconName(PermissionRowsCategoryIcon(grant.Category))
+    } else {
+        row.AddPrefix(PermissionRowsAppIcon(grant.AppId))
+    }
+    row.Row.SetActivatable(false)
+    grantRows.Edit(fn(&table col.Map<grantRowState>) void capture(id) { table.Set(format.U64(id), grantRowState { Handler = fn() void {} }) })
+    const grantCopy = grant.Clone()
+    const result = GrantRow { Id = id Action = row Grant = grantCopy }
+    if grant.HasSwitch {
+        const toggle = sit.NewSwitch()
+        toggle.SetValign(.Center)
+        toggle.SetActive(grant.Active)
+        toggle.SetSensitive(!masterOff)
+        toggle.SetTooltipText(gio.Gettext("Allow"))
+        const grantToggle = grant.Clone()
+        const rowId = id
+        discard toggle.OnNotify("active", fn() void capture(bus, cat, $grantToggle, toggle, rowId) {
+            const category = cat else { return }
+            var current = grantToggle.Clone()
+            const wanted = toggle.GetActive()
+            if wanted == current.Active { return }
+            const originalActive = current.Active
+            current.Active = wanted
+            services.SetGrantAllowed(bus, category, current, wanted, fn(allowed bool) void capture(toggle, rowId, originalActive) {
+                    if !allowed {
+                        toggle.SetActive(originalActive)
+                    }
+                    grantRowEmitById(rowId)
+                })
+        })
+        row.AddSuffix(toggle)
+    }
+    if !appView {
+        row.Row.SetActivatable(true)
+        if grant.HasSwitch { row.AddSuffix(PermissionRowsChevron()) return result }
+    }
+    if grant.Key != "" {
+        const remove = sit.NewButtonFromIconName("user-trash-symbolic")
+        remove.SetHasFrame(false)
+        remove.SetValign(.Center)
+        remove.SetTooltipText(if grant.HasSwitch { gio.Gettext("Forget") } else { gio.Gettext("Remove") })
+        const pref = sinty.PreferencesRowOf(row.Row)
+        const grantRemove = grant.Clone()
+        const rowIdRemove = id
+        pref.OnConfirmed(fn() void capture(bus, cat, $grantRemove, rowIdRemove) {
+            const category = cat else { return }
+            discard services.RemoveGrant(bus, category, grantRemove)
+            grantRowEmitById(rowIdRemove)
+        })
+        var removeLabel = gio.Gettext("Remove")
+        if grant.HasSwitch { removeLabel = gio.Gettext("Forget") }
+        const removeLabelCopy = text.Copy(removeLabel)
+        discard remove.OnClicked(fn() void capture(pref, $removeLabelCopy) {
+            pref.RequestConfirmation(removeLabelCopy, gio.Gettext("Cancel"), .Cancel)
+        })
+        row.AddSuffix(remove)
+    }
+    if !appView { row.AddSuffix(PermissionRowsChevron()) }
+    result
+}
+
+struct SandboxRow {
+    Id u64
+    Action sinty.ActionRow
+    App sinty.SandboxApp
+    Permission sinty.SandboxPermission
+
+    fn Row(self) sit.ListBoxRow { self.Action.Row }
+    fn Widget(self) sit.WidgetRef { self.Action.Row.AsWidget() }
+
+    fn Activate(self) void {
+        self.Action.Row.SetActivatable(true)
+        self.Action.AddSuffix(PermissionRowsChevron())
+    }
+
+    fn OnUpdated(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        sandboxRows.Edit(fn(&table col.Map<sandboxRowState>) void capture(id, &pending) {
+            discard table.Edit(format.U64(id), fn(&state sandboxRowState) void capture(&pending) {
+                    const moved = replace pending with .None else { return }
+                    state.Handler = moved
+                })
+        })
+    }
+
+    fn emitUpdated(self) void {
+        sandboxRowEmitById(self.Id)
+    }
+}
+
+fn sandboxRowEmitById(id u64) void {
+    var handler Option<fn() void> = .None
+    sandboxRows.Edit(fn(&table col.Map<sandboxRowState>) void capture(id, &handler) {
+        discard table.Edit(format.U64(id), fn(&state sandboxRowState) void capture(&handler) {
+            handler = .Some(replace state.Handler with fn() void {})
+        })
+    })
+    match handler {
+        Some(found): { found() }
+        None: {}
+    }
+}
+
+/// SandboxRow constructor.
+fn NewSandboxRow(app sinty.SandboxApp, permission sinty.SandboxPermission, appTitle bool) SandboxRow {
+    const id = sandboxRowSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    var title = text.Copy(permission.Label)
+    var subtitle = ""
+    if appTitle {
+        title = text.Copy(app.Name)
+        subtitle = gio.StrdupPrintf(gio.Gettext("%s, %s sandbox"), [gio.PrintfS(permission.Label), gio.PrintfS(app.BackendLabel())])
+    } else {
+        var detail = text.Copy(permission.Detail)
+        if permission.Detail != permission.Key || permission.Group != "files" { detail = text.Copy(permission.Detail) } else { detail = "" }
+        if permission.Kind == "bus_policy" { detail = SandboxRowBusPolicyLabel(permission.Value) }
+        if permission.Overridden && !permission.Revocable {
+            if detail != "" { subtitle = gio.StrdupPrintf(gio.Gettext("%s, changed by you"), [gio.PrintfS(detail)]) } else { subtitle = gio.Gettext("Changed by you") }
+        } else {
+            subtitle = detail
+        }
+    }
+    const row = sinty.NewActionRow(title, subtitle)
+    row.Row.SetActivatable(false)
+    if appTitle {
+        var iconId = text.Copy(app.Id)
+        if app.PortalId != "" { iconId = text.Copy(app.PortalId) }
+        row.AddPrefix(PermissionRowsAppIcon(iconId))
+    }
+    sandboxRows.Edit(fn(&table col.Map<sandboxRowState>) void capture(id) { table.Set(format.U64(id), sandboxRowState { Handler = fn() void {} }) })
+    const appRow = app.Clone()
+    const permissionRow = permission.Clone()
+    const result = SandboxRow { Id = id Action = row App = appRow Permission = permissionRow }
+    if permission.Overridden && !permission.Revocable && permission.Kind != "value" {
+        const reset = sit.NewButtonFromIconName("edit-undo-symbolic")
+        reset.SetHasFrame(false)
+        reset.SetValign(.Center)
+        reset.SetTooltipText(gio.Gettext("Reset to Default"))
+        const appReset = app.Clone()
+        const permissionReset = permission.Clone()
+        const rowIdReset = id
+        discard reset.OnClicked(fn() void capture($appReset, $permissionReset, reset, rowIdReset) {
+            reset.SetSensitive(false)
+            discard sinty.ResetSandboxPermission(appReset, permissionReset)
+            sandboxRowEmitById(rowIdReset)
+        })
+        row.AddSuffix(reset)
+    }
+    if permission.Revocable {
+        const revoke = sit.NewButtonFromIconName("user-trash-symbolic")
+        revoke.SetHasFrame(false)
+        revoke.SetValign(.Center)
+        revoke.SetTooltipText(gio.Gettext("Revoke access"))
+        const pref = sinty.PreferencesRowOf(row.Row)
+        const appRevoke = app.Clone()
+        const permissionRevoke = permission.Clone()
+        const rowIdRevoke = id
+        pref.OnConfirmed(fn() void capture($appRevoke, $permissionRevoke, rowIdRevoke) {
+            discard sinty.ResetSandboxPermission(appRevoke, permissionRevoke)
+            sandboxRowEmitById(rowIdRevoke)
+        })
+        discard revoke.OnClicked(fn() void capture(pref) { pref.RequestConfirmation(gio.Gettext("Revoke"), gio.Gettext("Cancel"), .Cancel) })
+        row.AddSuffix(revoke)
+    } else {
+        if permission.Editable {
+            const toggle = sit.NewSwitch()
+            toggle.SetValign(.Center)
+            toggle.SetActive(permission.Enabled)
+            toggle.SetTooltipText(gio.Gettext("Allow"))
+            const appToggle = app.Clone()
+            const permissionToggle = permission.Clone()
+            const rowIdToggle = id
+            discard toggle.OnNotify("active", fn() void capture($appToggle, $permissionToggle, toggle, rowIdToggle) {
+                toggle.SetSensitive(false)
+                const wanted = toggle.GetActive()
+                const ok = sinty.SetSandboxPermission(appToggle, permissionToggle, wanted)
+                toggle.SetSensitive(true)
+                if !ok {
+                    toggle.SetActive(permissionToggle.Enabled)
+                }
+                sandboxRowEmitById(rowIdToggle)
+            })
+            row.AddSuffix(toggle)
+        }
+    }
+    result
+}
+
+struct PrivacyInUse {
+    AppId Option<String>
+    Name String
+    Category String
+}
+
+fn privacyInUseFromClients(clients col.Vec<system.CameraClient>, category String) col.Vec<PrivacyInUse> {
+    var result = col.NewVec<PrivacyInUse>()
+    clients.Each(fn(index i32, cl system.CameraClient) void capture(&result, category) {
+        discard index
+        var appId = text.Copy(cl.AppId)
+        if appId == "" && cl.Pid > 0 { appId = sinty.SandboxAppIdForPid(cl.Pid) }
+        if appId != "" { discard services.RecordPrivacyUsage(services.PrivacyUsagePath(), appId, category, gio.GetRealTime()) }
+        result.Push(PrivacyInUse { AppId = if appId == "" {.None } else {.Some(text.Copy(appId)) } Name = text.Copy(cl.Name) Category = text.Copy(category) })
+    })
+    result
+}
+
+/// PrivacyInUse.camera.
+fn PrivacyInUseCamera($done fn(col.Vec<PrivacyInUse>) void) void {
+    done(privacyInUseFromClients(system.CameraClientsNow(), "camera"))
+}
+
+/// PrivacyInUse.microphone.
+fn PrivacyInUseMicrophone($done fn(col.Vec<PrivacyInUse>) void) void {
+    done(privacyInUseFromClients(services.MicrophoneClientsQuery(), "microphone"))
+}
+
+fn PrivacyInUseCameraList() col.Vec<PrivacyInUse> {
+    privacyInUseFromClients(system.CameraClientsNow(), "camera")
+}
+
+fn PrivacyInUseMicrophoneList() col.Vec<PrivacyInUse> {
+    privacyInUseFromClients(services.MicrophoneClientsQuery(), "microphone")
+}

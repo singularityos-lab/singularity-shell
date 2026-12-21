@@ -1,0 +1,406 @@
+package shell
+
+import std.text as text
+import sinty
+import sit
+import sinty.wayland as wayland
+import sinty.collections as col
+
+fn splitDividerHandleWidth() i32 { 36 }
+fn splitDividerMinShare() f64 { 0.25 }
+fn splitDividerDismissShare() f64 { 0.14 }
+fn splitDividerCopyOptText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn splitDividerStops() col.Vec<f64> {
+    var stops = col.NewVec<f64>()
+    stops.Push(1.0 / 3.0)
+    stops.Push(0.5)
+    stops.Push(2.0 / 3.0)
+    stops
+}
+
+struct splitDividerState {
+    win sit.ApplicationWindow
+    monitor sit.Monitor
+    areaX i32
+    areaY i32
+    areaW i32
+    areaH i32
+    leftKey Option<String>
+    rightKey Option<String>
+    gap i32
+    split i32
+    dragOrigin f64
+    dragging bool
+    canvas sit.Fixed
+    handle sinty.MotionBin
+    guides col.Vec<sit.Box>
+    activeStop i32
+    onDismissedSide Option<fn(String, String) void>
+}
+
+@threadlocal
+var splitDividerOpt col.Map<splitDividerState> = col.NewMap<splitDividerState>()
+
+fn splitDividerOptHas() bool {
+    splitDividerOpt.With(fn(table col.Map<splitDividerState>) bool {
+        table.Has("s")
+    })
+}
+
+fn splitDividerOptSet($st splitDividerState) void {
+    var held Option<splitDividerState> = .Some(st)
+    splitDividerOpt.Edit(fn(&table col.Map<splitDividerState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn splitDividerOptClear() void {
+    splitDividerOpt.Edit(fn(&table col.Map<splitDividerState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn splitDividerOptDo(apply fn(&splitDividerState) void) void {
+    splitDividerOpt.Edit(fn(&table col.Map<splitDividerState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn splitDividerOptGet<R>($fallback R, apply fn(&splitDividerState) R) R {
+    var res = $fallback
+    splitDividerOpt.Edit(fn(&table col.Map<splitDividerState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st splitDividerState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// SplitDivider: interactive layer-shell split-screen divider with 1/3, 1/2, 2/3 snap guides.
+struct SplitDivider {
+    fn Destroy(self) void {
+        discard self
+        splitDividerOptDo(fn(&st splitDividerState) void {
+            st.win.Close()
+        })
+        splitDividerOptClear()
+    }
+
+    fn Present(self) void {
+        discard self
+        splitDividerOptDo(fn(&st splitDividerState) void {
+            st.win.Present()
+        })
+    }
+
+    fn SetOnDismissedSide(self, $cb fn(String, String) void) void {
+        var _pending Option<fn(String, String) void> = .Some(cb)
+        splitDividerOptDo(fn(&st splitDividerState) void capture(&_pending) {
+            st.onDismissedSide = replace _pending with .None
+        })
+    }
+
+    fn Dragging(self) bool {
+        splitDividerOptGet<bool>(false, fn(&st splitDividerState) bool {
+            return st.dragging
+        })
+    }
+
+    fn Monitor(self) Option<sit.Monitor> {
+        splitDividerOptGet<Option<sit.Monitor>>(.None, fn(&st splitDividerState) Option<sit.Monitor> {
+            return .Some(st.monitor)
+        })
+    }
+
+    fn Track(self, leftKey String, rightKey String, split i32, gap i32) void {
+        const localOpt = splitDividerOptGet<Option<f64>>(.None, fn(&st splitDividerState) Option<f64> capture(leftKey, rightKey, split, gap) {
+            if st.dragging { return .None }
+            st.leftKey = .Some(text.Copy(leftKey))
+            st.rightKey = .Some(text.Copy(rightKey))
+            st.gap = gap
+            st.split = split
+            return .Some(f64.From(split - st.areaX))
+        })
+        match localOpt {
+            Some(local): {
+                splitDividerPlaceHandle(local)
+            }
+            None: {}
+        }
+    }
+}
+
+/// NewSplitDivider constructs the SplitDivider window on monitor with top/bottom margins.
+fn NewSplitDivider(app sit.Application, monitor sit.Monitor, top i32, bottom i32) SplitDivider {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, "singularity-split-divider")
+    sit.LayerSetLayer(win, .Top)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetMargin(win, .Top, top)
+    sit.LayerSetMargin(win, .Bottom, bottom)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .None)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("split-divider")
+
+    const geo = monitor.GetGeometry()
+    const areaX = geo.X
+    const areaY = geo.Y + top
+    const areaW = geo.Width
+    const areaH = geo.Height - top - bottom
+
+    const canvas = sit.NewFixed()
+    canvas.SetCanTarget(true)
+
+    var guides = col.NewVec<sit.Box>()
+    const stops = splitDividerStops()
+    var i i32 = 0
+    while i < stops.Len() {
+        const stop = col.RealAt(stops, i)
+        const guide = sit.NewBox(.Vertical, 0)
+        guide.AddCssClass("split-guide")
+        guide.SetSizeRequest(2, areaH)
+        guide.SetOpacity(0.0)
+        guide.SetCanTarget(false)
+        canvas.Put(guide, f64.From(sinty.TruncateToInt(f64.From(areaW) * stop) - 1), 0.0)
+        guides.Push(guide)
+        i = i + 1
+    }
+
+    const strip = sit.NewBox(.Vertical, 0)
+    strip.SetSizeRequest(splitDividerHandleWidth(), areaH)
+    const pill = sit.NewBox(.Vertical, 0)
+    pill.AddCssClass("phone-nav-pill")
+    pill.AddCssClass("split-pill")
+    pill.SetHalign(.Center)
+    pill.SetValign(.Center)
+    pill.SetVexpand(true)
+    strip.Append(pill)
+
+    const handle = sinty.NewMotionBin(strip)
+    canvas.Put(handle.Widget, 0.0, 0.0)
+
+    const drag = sit.NewGestureDrag()
+    drag.OnDragBegin(fn(sx f64, sy f64) void {
+        discard sx
+        discard sy
+        splitDividerBeginDrag()
+    })
+    drag.OnDragUpdate(fn(dx f64, dy f64) void {
+        discard dy
+        splitDividerFollow(dx)
+    })
+    drag.OnDragEnd(fn(dx f64, dy f64) void {
+        discard dy
+        splitDividerRelease(dx)
+    })
+    handle.Widget.AddController(drag)
+
+    win.SetChild(canvas)
+    win.OnMap(fn() void {
+        splitDividerUpdateInputRegion()
+    })
+
+    splitDividerOptSet(splitDividerState {
+        win = win
+        monitor = monitor
+        areaX = areaX
+        areaY = areaY
+        areaW = areaW
+        areaH = areaH
+        leftKey = .None
+        rightKey = .None
+        gap = 0
+        split = 0
+        dragOrigin = 0.0
+        dragging = false
+        canvas = canvas
+        handle = handle
+        guides = guides
+        activeStop = -1
+        onDismissedSide = .None
+    })
+    SplitDivider {}
+}
+
+fn splitDividerPlaceHandle(local f64) void {
+    const handleWidth = splitDividerHandleWidth()
+    const localX = i32.From(local) else { 0 }
+    const target = f64.From(localX - handleWidth / 2)
+    splitDividerOptDo(fn(&st splitDividerState) void capture(target) {
+        st.canvas.Move(st.handle.Widget, target, 0.0)
+    })
+    splitDividerUpdateInputRegion()
+}
+
+fn splitDividerUpdateInputRegion() void {
+    splitDividerOptDo(fn(&st splitDividerState) void {
+        match shellWidgetSurface(st.win.AsWidget()) {
+            Some(surf): {
+                var region = sit.NewRegion()
+                const handleWidth = splitDividerHandleWidth()
+                if st.dragging {
+                    var rect = sit.RectangleInt { X = 0 Y = 0 Width = st.areaW Height = st.areaH }
+                    discard sit.RegionUnionRectangle(&region, rect)
+                } else {
+                    const local = st.split - st.areaX
+                    var rect = sit.RectangleInt { X = local - handleWidth / 2 Y = 0 Width = handleWidth Height = st.areaH }
+                    discard sit.RegionUnionRectangle(&region, rect)
+                }
+                surf.SetInputRegion(&region)
+            }
+            None: {}
+        }
+    })
+}
+
+fn splitDividerBeginDrag() void {
+    splitDividerOptDo(fn(&st splitDividerState) void {
+        st.dragging = true
+        st.dragOrigin = f64.From(st.split - st.areaX)
+        st.activeStop = -1
+        var i i32 = 0
+        while i < st.guides.Len() {
+            st.guides.Visit(i, fn(g sit.Box) void {
+                discard sinty.Tween(sinty.WidgetProperties(g), "opacity", 0.35, sinty.DurationMs(.Small), .Enter)
+            })
+            i = i + 1
+        }
+        discard sinty.SpringTo(st.handle, "scale", 1.15, .Snappy, .None)
+    })
+    splitDividerUpdateInputRegion()
+}
+
+fn splitDividerNearestStop(areaW i32, local f64) i32 {
+    const stops = splitDividerStops()
+    var best i32 = 0
+    var bestDist f64 = 1e12
+    var i i32 = 0
+    while i < stops.Len() {
+        var d = local - (f64.From(areaW) * col.RealAt(stops, i))
+        if d < 0.0 { d = -d }
+        if d < bestDist {
+            bestDist = d
+            best = i
+        }
+        i = i + 1
+    }
+    best
+}
+
+fn splitDividerFollow(dx f64) void {
+    const localOpt = splitDividerOptGet<Option<f64>>(.None, fn(&st splitDividerState) Option<f64> capture(dx) {
+        if !st.dragging { return .None }
+        var local = st.dragOrigin + dx
+        const minL = f64.From(st.areaW) * splitDividerDismissShare() * 0.5
+        const maxL = f64.From(st.areaW) * (1.0 - splitDividerDismissShare() * 0.5)
+        if local < minL { local = minL }
+        if local > maxL { local = maxL }
+        st.split = st.areaX + match i32.From(local) { Ok(val): val Err(_): 0 }
+        const share = local / f64.From(st.areaW)
+        if share >= splitDividerMinShare() && share <= 1.0 - splitDividerMinShare() {
+            splitDividerApplySplit(st, st.split, false)
+        }
+        const stop = splitDividerNearestStop(st.areaW, local)
+        if stop != st.activeStop {
+            st.activeStop = stop
+            var i i32 = 0
+            while i < st.guides.Len() {
+                const at = i
+                st.guides.Visit(i, fn(g sit.Box) void capture(stop, at) {
+                    if at == stop {
+                        g.AddCssClass("active")
+                    } else {
+                        g.RemoveCssClass("active")
+                    }
+                })
+                i = i + 1
+            }
+        }
+        return .Some(local)
+    })
+    match localOpt {
+        Some(local): {
+            splitDividerPlaceHandle(local)
+        }
+        None: {}
+    }
+}
+
+fn splitDividerRelease(dx f64) void {
+    splitDividerFollow(dx)
+    splitDividerOptDo(fn(&st splitDividerState) void {
+        if !st.dragging { return }
+        st.dragging = false
+        var i i32 = 0
+        while i < st.guides.Len() {
+            st.guides.Visit(i, fn(g sit.Box) void {
+                g.RemoveCssClass("active")
+                discard sinty.Tween(sinty.WidgetProperties(g), "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+            })
+            i = i + 1
+        }
+        discard sinty.SpringTo(st.handle, "scale", 1.0, .Bouncy, .None)
+        const local = f64.From(st.split - st.areaX)
+        const share = local / f64.From(st.areaW)
+        if share < splitDividerDismissShare() * 1.5 {
+            const heldCb = replace st.onDismissedSide with .None
+            match heldCb {
+                Some(cb): {
+                    const lk = match splitDividerCopyOptText(st.leftKey) { Some(found): found None: "" }
+                    const rk = match splitDividerCopyOptText(st.rightKey) { Some(found): found None: "" }
+                    cb(lk, rk)
+                    st.onDismissedSide = .Some(cb)
+                }
+                None: {}
+            }
+            return
+        }
+        if share > 1.0 - splitDividerDismissShare() * 1.5 {
+            const heldCb = replace st.onDismissedSide with .None
+            match heldCb {
+                Some(cb): {
+                    const rk = match splitDividerCopyOptText(st.rightKey) { Some(found): found None: "" }
+                    const lk = match splitDividerCopyOptText(st.leftKey) { Some(found): found None: "" }
+                    cb(rk, lk)
+                    st.onDismissedSide = .Some(cb)
+                }
+                None: {}
+            }
+            return
+        }
+        const stopIdx = splitDividerNearestStop(st.areaW, local)
+        const stops = splitDividerStops()
+        const target = st.areaX + match i32.From(f64.From(st.areaW) * col.RealAt(stops, stopIdx)) { Ok(val): val Err(_): 0 }
+        st.split = target
+        splitDividerApplySplit(st, target, true)
+        st.canvas.Move(st.handle.Widget, f64.From(target - st.areaX - splitDividerHandleWidth() / 2), 0.0)
+    })
+}
+
+fn splitDividerApplySplit(st splitDividerState, split i32, animated bool) void {
+    const lkOpt = splitDividerCopyOptText(st.leftKey)
+    const lk = lkOpt else { return }
+    const rkOpt = splitDividerCopyOptText(st.rightKey)
+    const rk = rkOpt else { return }
+    const half = st.gap / 2
+    const leftW = split - half - st.areaX
+    const rightX = split + (st.gap - half)
+    const rightW = st.areaX + st.areaW - rightX
+    if leftW <= 0 || rightW <= 0 { return }
+    wayland.PlaceWindow(lk, sit.Rectangle { X = st.areaX Y = st.areaY Width = leftW Height = st.areaH }, animated)
+    wayland.PlaceWindow(rk, sit.Rectangle { X = rightX Y = st.areaY Width = rightW Height = st.areaH }, animated)
+}

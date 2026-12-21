@@ -1,0 +1,1265 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.collections
+import std.fs
+import std.json as json
+import std.parse
+import std.path as stdpath
+import std.text
+import texts
+
+/// Singularity.Privacy.TimelineEntry: one camera, microphone or location use, or one permission taken back.
+struct TimelineEntry implements col.Cloner<TimelineEntry> {
+    AppId String
+    Category String
+    Kind String
+    Started i64
+    Ended i64
+
+    fn Live(self) bool { self.Kind == "use" && self.Ended == 0 }
+
+    fn Clone(self) TimelineEntry {
+        TimelineEntry {
+            AppId = text.Copy(self.AppId)
+            Category = text.Copy(self.Category)
+            Kind = text.Copy(self.Kind)
+            Started = self.Started
+            Ended = self.Ended
+        }
+    }
+}
+
+/// Guard.KEEP_USEC.
+fn GuardKeepUsec() i64 { 2592000000000 }
+
+/// Guard.UNUSED_USEC.
+fn GuardUnusedUsec() i64 { 2592000000000 }
+
+fn guardPollSeconds() u32 { 4 }
+
+fn guardDeviceCategories() texts.List { texts.Split("camera,microphone,location", 44) }
+
+fn guardSecondUsec() i64 { 1000000 }
+
+struct privacyGuardRevoked {
+    AppId String
+    Category String
+    Reason String
+}
+
+struct privacyLeasePoll {
+    Count i32
+    Checked i64
+}
+
+struct guardState {
+    autoRevoke bool
+    entries col.Vec<TimelineEntry>
+    openEntries col.Map<i32>
+    names col.Map<String>
+    firstSeen col.Map<i64>
+    locationStamps col.Map<i64>
+    leases col.Vec<services.PrivacyLease>
+    leaseMonitor Option<sinty.FileWatch>
+    started bool
+    polling bool
+    leasesChecked i64
+    pollId u32
+    dailyId u32
+    saveId u32
+    changed sinty.Handlers
+    timelineChanged sinty.Handlers
+    revoked sinty.HandlersOf<privacyGuardRevoked>
+}
+
+fn guardStateKey() String { "privacy-guard" }
+
+@threadlocal
+var guardStates col.Map<guardState> = col.NewMap<guardState>()
+
+fn privacyGuardInitial() guardState {
+    guardState {
+        autoRevoke = true
+        entries = col.NewVec<TimelineEntry>()
+        openEntries = col.NewMap<i32>()
+        names = col.NewMap<String>()
+        firstSeen = col.NewMap<i64>()
+        locationStamps = col.NewMap<i64>()
+        leases = col.NewVec<services.PrivacyLease>()
+        leaseMonitor = .None
+        started = false
+        polling = false
+        leasesChecked = 0
+        pollId = 0
+        dailyId = 0
+        saveId = 0
+        changed = sinty.NewHandlers()
+        timelineChanged = sinty.NewHandlers()
+        revoked = sinty.NewHandlersOf<privacyGuardRevoked>()
+    }
+}
+
+fn guardEdit<R>($fallback R, change fn(&guardState) R) R {
+    var pendingFallback Option<R> = .Some($fallback)
+    guardStates.Edit(fn(&table col.Map<guardState>) R capture(change, &pendingFallback) {
+        const key = guardStateKey()
+        if !table.Has(key) { table.Set(key, privacyGuardInitial()) }
+        var result Option<R> = .None
+        discard table.Edit(key, fn(&state guardState) void capture(change, &result) {
+                result = .Some(change(&state))
+            })
+        match result {
+            Some(found): found
+            None: {
+                const moved = replace pendingFallback with .None
+                match moved {
+                    Some(value): value
+                    None: panic("missing guard fallback")
+                }
+            }
+        }
+    })
+}
+
+fn guardRebuildOpen(&state guardState) void {
+    state.openEntries.Clear()
+    var index = 0
+    while index < state.entries.Len() {
+        const entry = col.At(state.entries, index)
+        if entry.Live() {
+            state.openEntries.Set(entry.Category + "\n" + entry.AppId, index)
+        }
+        index += 1
+    }
+}
+
+fn guardKeepEntries(keep fn(TimelineEntry) bool) void {
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(keep) {
+        var kept = col.NewVec<TimelineEntry>()
+        var index = 0
+        while index < s.entries.Len() {
+            const entry = col.At(s.entries, index)
+            index += 1
+            if keep(entry) { kept.Push($entry) }
+        }
+        s.entries = kept
+        guardRebuildOpen(&s)
+        true
+    })
+}
+
+fn guardAddEntry(entry TimelineEntry) i32 {
+    guardEdit<i32>(-1, fn(&s guardState) i32 capture(entry) {
+        s.entries.Push(entry.Clone())
+        const index = s.entries.Len() - 1
+        const stored = col.At(s.entries, index)
+        if stored.Live() { s.openEntries.Set(stored.Category + "\n" + stored.AppId, index) }
+        index
+    })
+}
+
+fn guardEntriesSnapshot() col.Vec<TimelineEntry> {
+    guardEdit<col.Vec<TimelineEntry>>(col.NewVec<TimelineEntry>(), fn(&s guardState) col.Vec<TimelineEntry> {
+        col.CloneVec(s.entries)
+    })
+}
+
+fn guardOpenSnapshot() col.Vec<TimelineEntry> {
+    guardEdit<col.Vec<TimelineEntry>>(col.NewVec<TimelineEntry>(), fn(&s guardState) col.Vec<TimelineEntry> {
+        var list = col.NewVec<TimelineEntry>()
+        var mapAt = 0
+        while mapAt < s.openEntries.Len() {
+            const key = s.openEntries.KeyAt(mapAt)
+            mapAt += 1
+            var at i32 = -1
+            s.openEntries.Visit(key, fn(index i32) void capture(&at) { at = index })
+            if at >= 0 && at < s.entries.Len() { list.Push(col.At(s.entries, at)) }
+        }
+        list
+    })
+}
+
+fn guardLeasesSnapshot() col.Vec<services.PrivacyLease> {
+    guardEdit<col.Vec<services.PrivacyLease>>(col.NewVec<services.PrivacyLease>(), fn(&s guardState) col.Vec<services.PrivacyLease> {
+        col.CloneVec(s.leases)
+    })
+}
+
+fn guardFirstSeenValue(key String) Option<i64> {
+    guardEdit<Option<i64>>(.None, fn(&s guardState) Option<i64> capture(key) {
+        var found Option<i64> = .None
+        s.firstSeen.Visit(key, fn(value i64) void capture(&found) { found = .Some(value) })
+        found
+    })
+}
+
+fn guardSetFirstSeen(key String, value i64) void {
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(key, value) {
+        s.firstSeen.Set(text.Copy(key), value)
+        true
+    })
+}
+
+fn guardUnsetFirstSeen(key String) void {
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(key) {
+        discard s.firstSeen.Remove(key)
+        true
+    })
+}
+
+fn guardEmitChanged() void {
+    var taken Option<sinty.HandlerBatch> = .None
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&taken) {
+        taken = .Some(s.changed.Take())
+        true
+    })
+    const batch = taken else { return }
+    batch.Call()
+    var back Option<sinty.HandlerBatch> = .Some(batch)
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        s.changed.Restore($restored)
+        true
+    })
+}
+
+fn guardEmitTimelineChanged() void {
+    var taken Option<sinty.HandlerBatch> = .None
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&taken) {
+        taken = .Some(s.timelineChanged.Take())
+        true
+    })
+    const batch = taken else { return }
+    batch.Call()
+    var back Option<sinty.HandlerBatch> = .Some(batch)
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        s.timelineChanged.Restore($restored)
+        true
+    })
+}
+
+fn guardEmitRevoked(appId String, category String, reason String) void {
+    const value = privacyGuardRevoked {
+        AppId = text.Copy(appId)
+        Category = text.Copy(category)
+        Reason = text.Copy(reason)
+    }
+    var taken Option<sinty.HandlerBatchOf<privacyGuardRevoked>> = .None
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&taken) {
+        taken = .Some(s.revoked.Take())
+        true
+    })
+    const batch = taken else { return }
+    batch.Call(value)
+    var back Option<sinty.HandlerBatchOf<privacyGuardRevoked>> = .Some(batch)
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        s.revoked.Restore($restored)
+        true
+    })
+}
+
+/// Privacy.Guard.timeline_path.
+fn GuardTimelinePath() String {
+    gio.BuildFilename3(gio.XdgUserStateDir(), "singularity", "privacy-timeline.json")
+}
+
+/// Privacy.Guard: watches camera, microphone and location use, keeps the timeline and takes back leases and unused permissions.
+struct Guard {
+    /// Privacy.Guard.get_default.
+    fn Default() Guard { Guard {} }
+
+    /// Guard.auto_revoke.
+    fn AutoRevoke(self) bool {
+        discard self
+        guardEdit<bool>(true, fn(&s guardState) bool { s.autoRevoke })
+    }
+
+    /// Guard.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some($handler)
+        guardEdit<i32>(-1, fn(&s guardState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    /// Guard.disconnect.
+    fn DisconnectChanged(self, id i32) void {
+        discard self
+        discard guardEdit<bool>(false, fn(&s guardState) bool capture(id) {
+            s.changed.Remove(id)
+            true
+        })
+    }
+
+    /// Guard.timeline_changed.
+    fn OnTimelineChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some($handler)
+        guardEdit<i32>(-1, fn(&s guardState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.timelineChanged.Add($callback)
+        })
+    }
+
+    /// Guard.disconnect.
+    fn DisconnectTimelineChanged(self, id i32) void {
+        discard self
+        discard guardEdit<bool>(false, fn(&s guardState) bool capture(id) {
+            s.timelineChanged.Remove(id)
+            true
+        })
+    }
+
+    /// Guard.revoked.
+    fn OnRevoked(self, $handler fn(String, String, String) void) i32 {
+        discard self
+        var pending Option<fn(String, String, String) void> = .Some($handler)
+        guardEdit<i32>(-1, fn(&s guardState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.revoked.Add(fn(value privacyGuardRevoked) void capture($callback) {
+                    callback(value.AppId, value.Category, value.Reason)
+                })
+        })
+    }
+
+    /// Guard.disconnect.
+    fn DisconnectRevoked(self, id i32) void {
+        discard self
+        discard guardEdit<bool>(false, fn(&s guardState) bool capture(id) {
+            s.revoked.Remove(id)
+            true
+        })
+    }
+
+    fn emitChanged(self) void {
+        discard self
+        guardEmitChanged()
+    }
+
+    fn emitTimelineChanged(self) void {
+        discard self
+        guardEmitTimelineChanged()
+    }
+
+    fn emitRevoked(self, appId String, category String, reason String) void {
+        discard self
+        guardEmitRevoked(appId, category, reason)
+    }
+
+    /// Guard.start.
+    fn Start(self) void {
+        discard self
+        const already = guardEdit<bool>(true, fn(&s guardState) bool {
+            if s.started { return true }
+            s.started = true
+            false
+        })
+        if already return
+        guardLoadTimeline()
+        guardEdit<bool>(false, fn(&s guardState) bool {
+            s.leases = services.PrivacyLeasesLoad()
+            true
+        })
+        self.watchLeases()
+        match sinty.SessionBus() {
+            Some(bus): {
+                discard services.WatchPermissions(bus, fn(table String, id String) void {
+                    discard id
+                    if table == "location" { guardCheckLocation() }
+                })
+            }
+            None: {}
+        }
+        guardCheckLocation()
+        const poll = sit.AddTimeoutSeconds(sit.PriorityDefault(), guardPollSeconds(), fn() bool {
+            guardPoll()
+            true
+        })
+        guardEdit<bool>(false, fn(&s guardState) bool capture(poll) {
+            s.pollId = poll
+            true
+        })
+        guardPoll()
+        const daily = sit.AddTimeoutSeconds(sit.PriorityDefault(), 3600, fn() bool {
+            guardSweep()
+            true
+        })
+        guardEdit<bool>(false, fn(&s guardState) bool capture(daily) {
+            s.dailyId = daily
+            true
+        })
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 30, fn() bool {
+            guardSweep()
+            false
+        })
+    }
+
+    /// Guard.live.
+    fn Live(self, category String) texts.List {
+        discard self
+        var result = texts.NewList()
+        const open = guardOpenSnapshot()
+        var index = 0
+        while index < open.Len() {
+            const entry = col.At(open, index)
+            index += 1
+            if entry.Category != category continue
+            result.Append(self.Label(entry.AppId))
+        }
+        result
+    }
+
+    /// Guard.any_live.
+    fn AnyLive(self) bool {
+        discard self
+        guardEdit<bool>(false, fn(&s guardState) bool { s.openEntries.Len() > 0 })
+    }
+
+    /// Guard.label.
+    fn Label(self, appId String) String {
+        discard self
+        const wanted = text.Copy(appId)
+        const known = guardEdit<Option<String>>(.None, fn(&s guardState) Option<String> capture(wanted) {
+            var found Option<String> = .None
+            s.names.Visit(wanted, fn(value String) void capture(&found) { found = .Some(text.Copy(value)) })
+            found
+        })
+        match known {
+            Some(value): value
+            None: services.AppsDisplayName(appId)
+        }
+    }
+
+    /// Guard.timeline.
+    fn Timeline(self, since i64) col.Vec<TimelineEntry> {
+        discard self
+        var list = col.NewVec<TimelineEntry>()
+        const all = guardEntriesSnapshot()
+        var index = 0
+        while index < all.Len() {
+            const entry = col.At(all, index)
+            index += 1
+            if entry.Started >= since || entry.Live() { list.Push($entry) }
+        }
+        list.Sort(fn(a TimelineEntry, b TimelineEntry) i32 {
+            if a.Started == b.Started { return 0 }
+            if a.Started > b.Started { return -1 }
+            1
+        })
+        list
+    }
+
+    /// Guard.lease_for.
+    fn LeaseFor(self, appId String, category String) Option<services.PrivacyLease> {
+        discard self
+        const leases = guardLeasesSnapshot()
+        var index = 0
+        while index < leases.Len() {
+            const lease = col.At(leases, index)
+            index += 1
+            if lease.AppId == appId && lease.Category == category { return .Some(lease) }
+        }
+        .None
+    }
+
+    /// Guard.choose_auto_revoke.
+    fn ChooseAutoRevoke(self, value bool) void {
+        discard self
+        const changed = guardEdit<bool>(false, fn(&s guardState) bool capture(value) {
+            if s.autoRevoke == value { return false }
+            s.autoRevoke = value
+            true
+        })
+        if !changed return
+        guardScheduleSave()
+        self.emitChanged()
+    }
+
+    /// Guard.clear_timeline.
+    fn ClearTimeline(self) void {
+        discard self
+        guardKeepEntries(fn(entry TimelineEntry) bool { entry.Live() })
+        guardScheduleSave()
+        self.emitTimelineChanged()
+    }
+
+    fn watchLeases(self) void {
+        discard self
+        const watched = sinty.WatchPath(services.PrivacyLeasesPath(), false,
+            fn(name String, other String, kind sinty.FileEvent) void {
+                discard name
+                discard other
+                var relevant = false
+                match kind {
+                    ChangesDone: { relevant = true }
+                    Created: { relevant = true }
+                    Changed: {}
+                    Deleted: {}
+                    AttributeChanged: {}
+                    PreUnmount: {}
+                    Unmounted: {}
+                    Moved: {}
+                    Renamed: {}
+                    MovedIn: {}
+                    MovedOut: {}
+                }
+                if !relevant return
+                discard guardEdit<bool>(false, fn(&s guardState) bool {
+                        s.leases = services.PrivacyLeasesLoad()
+                        true
+                    })
+                guardEmitChanged()
+            })
+        match watched {
+            Some(monitor): {
+                guardEdit<bool>(false, fn(&s guardState) bool capture(monitor) {
+                    s.leaseMonitor = .Some(monitor)
+                    true
+                })
+            }
+            None: {
+                guardEdit<bool>(false, fn(&s guardState) bool {
+                    s.leaseMonitor = .None
+                    true
+                })
+            }
+        }
+    }
+
+    fn poll(self) void {
+        discard self
+        guardPoll()
+    }
+
+    fn note(self, appId String, name String, category String, &seen texts.List) void {
+        discard self
+        if appId == "" return
+        if name != "" {
+            const wanted = text.Copy(appId)
+            discard guardEdit<bool>(false, fn(&s guardState) bool capture(wanted, name) {
+                if !s.names.Has(wanted) { s.names.Set(text.Copy(wanted), text.Copy(name)) }
+                true
+            })
+        }
+        const key = category + "\n" + appId
+        seen.Append(text.Copy(key))
+        guardOpen(key, appId, category)
+    }
+
+    fn open(self, key String, appId String, category String) void {
+        discard self
+        guardOpen(key, appId, category)
+    }
+
+    fn close(self, key String) void {
+        discard self
+        guardClose(key)
+    }
+
+    fn checkLocation(self) void {
+        discard self
+        guardCheckLocation()
+    }
+
+    fn appRunning(self, appId String, $done fn(bool) void) void {
+        discard self
+        guardAppRunning(appId, $done)
+    }
+
+    fn expireLeases(self) void {
+        discard self
+        guardExpireLeases()
+    }
+
+    fn expireOpenLease(self, lease services.PrivacyLease, now i64, reason String) void {
+        discard self
+        guardExpireOpenLease(lease, now, reason)
+    }
+
+    fn revokeLease(self, lease services.PrivacyLease, reason String) void {
+        discard self
+        guardLeaseRevoke(lease, reason)
+    }
+
+    fn withdraw(self, appId String, category String, kind String, $done fn() void) void {
+        discard self
+        guardWithdraw(appId, category, kind, $done)
+    }
+
+    fn sweep(self) void {
+        discard self
+        guardSweep()
+    }
+
+    fn loadTimeline(self) void {
+        discard self
+        guardLoadTimeline()
+    }
+
+    fn scheduleSave(self) void {
+        discard self
+        guardScheduleSave()
+    }
+
+    fn saveTimeline(self) void {
+        discard self
+        guardSaveTimeline()
+    }
+}
+
+/// Privacy.Guard.get_default.
+fn GuardDefault() Guard {
+    discard guardEdit<bool>(false, fn(&s guardState) bool {
+        discard s
+        false
+    })
+    Guard {}
+}
+
+fn guardMarkLeaseUsed(appId String, category String) void {
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(appId, category) {
+        var index = 0
+        while index < s.leases.Len() {
+            const lease = col.At(s.leases, index)
+            if text.Equal(lease.AppId, appId) && text.Equal(lease.Category, category) {
+                if !lease.Used {
+                    var updated = lease.Clone()
+                    updated.Used = true
+                    s.leases.Put(index, $updated)
+                    services.PrivacyLeasesSave(col.CloneVec(s.leases))
+                }
+                return true
+            }
+            index += 1
+        }
+        false
+    })
+}
+
+fn guardCollectClients() String {
+    var lines = texts.NewList()
+    guardNoteClients(&lines, system.CameraClientsNow(), "camera")
+    guardNoteClients(&lines, system.MicrophoneClientsFromGraph(), "microphone")
+    texts.Join(lines, "\n")
+}
+
+fn guardNoteClients(&lines texts.List, clients col.Vec<system.CameraClient>, category String) void {
+    var index = 0
+    while index < clients.Len() {
+        const client = col.At(clients, index)
+        index += 1
+        var appId = text.Copy(client.AppId)
+        if appId == "" && client.Pid > 0 { appId = sinty.SandboxAppIdForPid(client.Pid) }
+        if appId == "" {
+            if client.Binary != "" {
+                appId = text.Copy(client.Binary)
+            } else {
+                appId = text.Copy(client.Name)
+            }
+        }
+        if appId == "" { continue }
+        lines.Append(category + "\t" + appId + "\t" + client.Name)
+    }
+}
+
+fn guardFinishPoll(clients String) void {
+    var seen = texts.NewList()
+    const rows = texts.Lines(clients).Without("")
+    var index = 0
+    const guard = Guard {}
+    while index < rows.Len() {
+        const parts = texts.Split(rows.At(index), 9)
+        index += 1
+        if parts.Len() < 3 { continue }
+        guard.note(parts.At(1), parts.At(2), parts.At(0), &seen)
+    }
+    var closed = texts.NewList()
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(&seen, &closed) {
+        var mapAt = 0
+        while mapAt < s.openEntries.Len() {
+            const key = s.openEntries.KeyAt(mapAt)
+            mapAt += 1
+            var at i32 = -1
+            s.openEntries.Visit(key, fn(index i32) void capture(&at) { at = index })
+            if at < 0 || at >= s.entries.Len() { continue }
+            const entry = col.At(s.entries, at)
+            if entry.Category == "location" { continue }
+            if !seen.Contains(key) { closed.Append(text.Copy(key)) }
+        }
+        true
+    })
+    var at = 0
+    while at < closed.Len() {
+        guard.close(closed.At(at))
+        at += 1
+    }
+    const now = gio.GetMonotonicTime()
+    const poll = guardEdit<privacyLeasePoll>(privacyLeasePoll { Count = 0 Checked = 0 }, fn(&s guardState) privacyLeasePoll {
+        privacyLeasePoll { Count = s.leases.Len() Checked = s.leasesChecked }
+    })
+    if poll.Count > 0 && now - poll.Checked >= 30 * guardSecondUsec() {
+        discard guardEdit<bool>(false, fn(&s guardState) bool capture(now) {
+            s.leasesChecked = now
+            true
+        })
+        guardExpireLeases()
+    }
+    discard guardEdit<bool>(false, fn(&s guardState) bool {
+        s.polling = false
+        true
+    })
+}
+
+fn guardPoll() void {
+    const busy = guardEdit<bool>(true, fn(&s guardState) bool {
+        if s.polling { return true }
+        s.polling = true
+        false
+    })
+    if busy return
+    const started = sinty.RunWithResult<String>(fn() String { guardCollectClients() }, fn(clients String) void {
+        guardFinishPoll(clients)
+    })
+    if started return
+    discard guardEdit<bool>(false, fn(&s guardState) bool {
+        s.polling = false
+        true
+    })
+}
+
+fn guardClose(key String) void {
+    var closed Option<TimelineEntry> = .None
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(key, &closed) {
+        const removed = s.openEntries.Remove(key)
+        const index = match removed {
+            Some(found): found
+            None: { return false }
+        }
+        if index < 0 || index >= s.entries.Len() { return false }
+        var entry = col.At(s.entries, index)
+        if entry.AppId == "" { return false }
+        entry.Ended = gio.GetRealTime()
+        closed = .Some(entry.Clone())
+        s.entries.Put(index, $entry)
+        true
+    })
+    const entry = closed else { return }
+    discard services.RecordPrivacyUsage(services.PrivacyUsagePath(), entry.AppId, entry.Category, entry.Ended)
+    const guard = Guard {}
+    match guard.LeaseFor(entry.AppId, entry.Category) {
+        Some(lease): {
+            match lease.Kind {
+                Once: { guardLeaseRevoke(lease, "once") }
+                Hour: {}
+                WhileOpen: {}
+                Always: {}
+            }
+        }
+        None: {}
+    }
+    guardScheduleSave()
+    guardEmitChanged()
+    guardEmitTimelineChanged()
+}
+
+fn guardOpen(key String, appId String, category String) void {
+    const opened = guardEdit<bool>(false, fn(&s guardState) bool capture(key, appId, category) {
+        if s.openEntries.Has(key) { return false }
+        s.entries.Push(TimelineEntry {
+            AppId = text.Copy(appId)
+            Category = text.Copy(category)
+            Kind = "use"
+            Started = gio.GetRealTime()
+            Ended = 0
+        })
+        s.openEntries.Set(text.Copy(key), s.entries.Len() - 1)
+        true
+    })
+    if !opened return
+    discard services.RecordPrivacyUsage(services.PrivacyUsagePath(), appId, category, 0)
+    guardMarkLeaseUsed(appId, category)
+    guardScheduleSave()
+    guardEmitChanged()
+    guardEmitTimelineChanged()
+}
+
+fn guardCheckLocation() void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const guard = Guard {}
+    services.LookupPermissions(bus, "location", "location",
+        fn($found Option<own collections.Queue<services.PermissionEntry>>) void capture(guard) {
+            const mono = gio.GetMonotonicTime()
+            const real = gio.GetRealTime()
+            match $found {
+                Some(rows): {
+                    var permissions = rows
+                    while !permissions.IsEmpty() {
+                        const permission = match permissions.Dequeue() {
+                            Some(row): row
+                            None: { break }
+                        }
+                        var used i64 = 0
+                        if permission.Values.Len() > 1 {
+                            used = match parse.I64(permission.Values.At(1)) {
+                                Ok(value): value
+                                Err(error): { discard error 0 }
+                            }
+                        }
+                        if used <= 0 || used > mono { continue }
+                        const at = real - (mono - used)
+                        const appId = text.Copy(permission.AppId)
+                        const changedStamp = guardEdit<bool>(false, fn(&s guardState) bool capture(appId, used) {
+                                var before Option<i64> = .None
+                                s.locationStamps.Visit(appId, fn(value i64) void capture(&before) { before = .Some(value) })
+                                s.locationStamps.Set(text.Copy(appId), used)
+                                match before {
+                                    Some(value): value != used
+                                    None: false
+                                }
+                            })
+                        if !changedStamp { continue }
+                        discard guardAddEntry(TimelineEntry {
+                            AppId = text.Copy(appId)
+                            Category = "location"
+                            Kind = "use"
+                            Started = at
+                            Ended = at
+                        })
+                        match guard.LeaseFor(appId, "location") {
+                            Some(lease): {
+                                match lease.Kind {
+                                    Once: { guardLeaseRevoke(lease, "once") }
+                                    Hour: {}
+                                    WhileOpen: {}
+                                    Always: {}
+                                }
+                            }
+                            None: {}
+                        }
+                        guardScheduleSave()
+                        guardEmitTimelineChanged()
+                    }
+                }
+                None: {}
+            }
+        })
+}
+
+fn guardSandboxRunning(appId String) bool {
+    const running = sinty.RunningSandboxApps()
+    if running.Contains(appId) { return true }
+    const apps = sinty.SandboxApps()
+    var index = 0
+    while index < apps.Len() {
+        const app = col.At(apps, index)
+        index += 1
+        if running.Contains(app.Id) && app.Matches(appId) { return true }
+    }
+    false
+}
+
+fn guardNameHasOwner(appId String, $done fn(bool) void) void {
+    if !sit.ApplicationIdIsValid(appId) {
+        done(false)
+        return
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            done(false)
+            return
+        }
+    }
+    bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+        sinty.VariantTuple1(sinty.VariantText(appId)), 0, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            discard problem
+            match reply {
+                Some(found): { done(found.At(0).Bool()) }
+                None: { done(false) }
+            }
+        })
+}
+
+fn guardExpireLeases() void {
+    const now = gio.GetRealTime()
+    const leases = guardLeasesSnapshot()
+    var index = 0
+    while index < leases.Len() {
+        const lease = col.At(leases, index)
+        index += 1
+        match lease.Kind {
+            Hour: {
+                if now >= lease.Until { guardLeaseRevoke(lease, "hour") }
+            }
+            WhileOpen: { guardExpireOpenLease(lease, now, "open") }
+            Once: { guardExpireOpenLease(lease, now, "once") }
+            Always: {}
+        }
+    }
+}
+
+fn guardExpireOpenLease(lease services.PrivacyLease, now i64, reason String) void {
+    if now - lease.Granted <= 20 * guardSecondUsec() { return }
+    const why = text.Copy(reason)
+    const held = lease.Clone()
+    guardAppRunning(lease.AppId, fn(running bool) void capture($why, $held) {
+        if running { return }
+        guardLeaseRevoke(held, why)
+    })
+}
+
+@threadlocal
+var guardRunningCallbacks col.Map<fn(bool) void> = col.NewMap<fn(bool) void>()
+
+fn guardRunningTake(appId String) Option<fn(bool) void> {
+    var found Option<fn(bool) void> = .None
+    guardRunningCallbacks.Edit(fn(&table col.Map<fn(bool) void>) void capture(appId, &found) {
+        found = table.Remove(appId)
+    })
+    found
+}
+
+fn guardAppRunning(appId String, $done fn(bool) void) void {
+    const why = text.Copy(appId)
+    const who = text.Copy(appId)
+    var pending Option<fn(bool) void> = .Some($done)
+    guardRunningCallbacks.Edit(fn(&table col.Map<fn(bool) void>) void capture(who, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(text.Copy(who), $stored)
+    })
+    const whoAfter = text.Copy(who)
+    const started = sinty.RunWithResult<bool>(fn() bool capture($why) { guardSandboxRunning(why) },
+        fn(running bool) void capture($who) {
+            if running {
+                const cbOpt = guardRunningTake(who)
+                match cbOpt {
+                    Some(cb): { cb(true) }
+                    None: {}
+                }
+                return
+            }
+            guardNameHasOwnerStored(who)
+        })
+    if !started { guardNameHasOwnerStored(whoAfter) }
+}
+
+fn guardNameHasOwnerStored(appId String) void {
+    const appKey = text.Copy(appId)
+    guardNameHasOwner(appId, fn(running bool) void capture($appKey) {
+        const cbOpt = guardRunningTake(text.Copy(appKey))
+        match cbOpt {
+            Some(cb): { cb(running) }
+            None: {}
+        }
+    })
+}
+
+fn guardLeaseRevoke(lease services.PrivacyLease, reason String) void {
+    const appId = text.Copy(lease.AppId)
+    const category = text.Copy(lease.Category)
+    const why = text.Copy(reason)
+    const held = lease.Clone()
+    const removed = guardEdit<bool>(false, fn(&s guardState) bool capture(held) {
+        var index = 0
+        while index < s.leases.Len() {
+            const current = col.At(s.leases, index)
+            if current.AppId == held.AppId && current.Category == held.Category &&
+                services.LeaseKindToId(current.Kind) == services.LeaseKindToId(held.Kind) &&
+                current.Granted == held.Granted {
+                discard s.leases.RemoveAt(index)
+                services.PrivacyLeasesSave(col.CloneVec(s.leases))
+                return true
+            }
+            index += 1
+        }
+        false
+    })
+    if !removed return
+    const appCb = text.Copy(appId)
+    const categoryCb = text.Copy(category)
+    guardWithdraw(appId, category, "expired", fn() void capture($appCb, $categoryCb, $why) {
+        guardEmitRevoked(appCb, categoryCb, why)
+        guardEmitChanged()
+    })
+}
+
+fn guardWithdraw(appId String, category String, kind String, $done fn() void) void {
+    const table = match services.PrivacyLeasesTableFor(category) {
+        Some(found): found
+        None: {
+            done()
+            return
+        }
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            done()
+            return
+        }
+    }
+    const app = text.Copy(appId)
+    const wanted = text.Copy(category)
+    const what = text.Copy(kind)
+    services.DeletePermission(bus, table.Table, table.Id, appId,
+        fn(ok bool) void capture($app, $wanted, $what, $done) {
+            discard ok
+            const now = gio.GetRealTime()
+            discard guardAddEntry(TimelineEntry {
+                AppId = text.Copy(app)
+                Category = text.Copy(wanted)
+                Kind = text.Copy(what)
+                Started = now
+                Ended = now
+            })
+            guardScheduleSave()
+            guardEmitTimelineChanged()
+            done()
+        })
+}
+
+fn guardSweep() void {
+    const now = gio.GetRealTime()
+    guardKeepEntries(fn(entry TimelineEntry) bool capture(now) {
+        entry.Live() || now - entry.Started <= GuardKeepUsec()
+    })
+    const guard = Guard {}
+    if !guard.AutoRevoke() {
+        guardScheduleSave()
+        return
+    }
+    guardSweepCategory(0, now)
+}
+
+fn guardSweepCategory(index i32, now i64) void {
+    const categories = guardDeviceCategories()
+    if index >= categories.Len() {
+        guardScheduleSave()
+        return
+    }
+    const category = categories.At(index)
+    const table = match services.PrivacyLeasesTableFor(category) {
+        Some(found): found
+        None: {
+            guardSweepCategory(index + 1, now)
+            return
+        }
+    }
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: {
+            guardSweepCategory(index + 1, now)
+            return
+        }
+    }
+    services.LookupPermissions(bus, table.Table, table.Id,
+        fn($found Option<own collections.Queue<services.PermissionEntry>>) void capture($category, index, now) {
+            match $found {
+                Some(rows): {
+                    var permissions = rows
+                    while !permissions.IsEmpty() {
+                        const permission = match permissions.Dequeue() {
+                            Some(row): row
+                            None: { break }
+                        }
+                        if !permission.Allowed() { continue }
+                        const key = category + "\n" + permission.AppId
+                        match guardFirstSeenValue(key) {
+                            Some(value): { discard value }
+                            None: { guardSetFirstSeen(key, now) }
+                        }
+                        const last = services.LastPrivacyUsage(services.PrivacyUsagePath(), permission.AppId, category)
+                        var first = now
+                        match guardFirstSeenValue(key) {
+                            Some(value): { first = value }
+                            None: {}
+                        }
+                        const since = if last > first { last } else { first }
+                        if now - since < GuardUnusedUsec() { continue }
+                        const unusedApp = text.Copy(permission.AppId)
+                        const unusedKey = text.Copy(key)
+                        const unusedCategory = text.Copy(category)
+                        guardWithdraw(permission.AppId, category, "unused", fn() void capture($unusedApp, $unusedKey, $unusedCategory) {
+                                guardUnsetFirstSeen(unusedKey)
+                                guardEmitRevoked(unusedApp, unusedCategory, "unused")
+                            })
+                    }
+                }
+                None: {}
+            }
+            guardSweepCategory(index + 1, now)
+        })
+}
+
+fn guardLoadTimeline() void {
+    guardKeepEntries(fn(entry TimelineEntry) bool {
+        discard entry
+        false
+    })
+    const data = fs.ReadTextSync(GuardTimelinePath(), 67108864) else { return }
+    const root = json.Parse(data) else { return }
+    match root {
+        Object(fields): {
+            var object = fields
+            match object.Take("auto-revoke") {
+                Some(setting): {
+                    const value = sjson.BoolOf(setting)
+                    discard guardEdit<bool>(false, fn(&s guardState) bool capture(value) {
+                        s.autoRevoke = value
+                        true
+                    })
+                }
+                None: {}
+            }
+            match sjson.TakeObject(&object, "first-seen") {
+                Some(keys): {
+                    var seen = keys
+                    while true {
+                        const field = match seen.PopFront() {
+                            Some(value): value
+                            None: { break }
+                        }
+                        guardSetFirstSeen(field.Key, sjson.IntOf(field.Value))
+                    }
+                }
+                None: {}
+            }
+            match sjson.TakeArray(&object, "entries") {
+                Some(values): {
+                    var items = values
+                    while true {
+                        const item = match items.PopFront() {
+                            Some(value): value
+                            None: { break }
+                        }
+                        match item {
+                            Object(value): {
+                                var row = value
+                                const started = guardMemberInt(&row, "started")
+                                var ended = guardMemberInt(&row, "ended")
+                                if ended == 0 { ended = started }
+                                const entry = TimelineEntry {
+                                    AppId = guardMemberText(&row, "app", "")
+                                    Category = guardMemberText(&row, "category", "")
+                                    Kind = guardMemberText(&row, "kind", "use")
+                                    Started = started
+                                    Ended = ended
+                                }
+                                if entry.AppId != "" && entry.Category != "" { discard guardAddEntry(entry) }
+                            }
+                            _: {}
+                        }
+                    }
+                }
+                None: {}
+            }
+        }
+        _: {}
+    }
+}
+
+fn guardMemberInt(&object json.Object, key String) i64 {
+    const value = match object.Take(key) {
+        Some(found): found
+        None: { return 0 }
+    }
+    sjson.IntOf(value)
+}
+
+fn guardMemberText(&object json.Object, key String, fallback String) String {
+    const value = match object.Take(key) {
+        Some(found): found
+        None: { return text.Copy(fallback) }
+    }
+    match sjson.TextOf(value) {
+        Some(found): found
+        None: text.Copy(fallback)
+    }
+}
+
+fn guardScheduleSave() void {
+    const claimed = guardEdit<bool>(false, fn(&s guardState) bool {
+        if s.saveId != 0 { return false }
+        s.saveId = 1
+        true
+    })
+    if !claimed return
+    const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), 2, fn() bool {
+        discard guardEdit<bool>(false, fn(&s guardState) bool {
+                s.saveId = 0
+                true
+            })
+        guardSaveTimeline()
+        false
+    })
+    discard guardEdit<bool>(false, fn(&s guardState) bool capture(id) {
+        if s.saveId == 1 { s.saveId = id }
+        true
+    })
+}
+
+fn guardSaveTimeline() void {
+    var writer = sjson.NewWriter(true)
+    writer.BeginObject()
+    writer.SetMemberName("auto-revoke")
+    guardEdit<bool>(false, fn(&s guardState) bool capture(&writer) {
+        writer.AddBooleanValue(s.autoRevoke)
+        true
+    })
+    writer.SetMemberName("first-seen")
+    writer.BeginObject()
+    guardEdit<bool>(false, fn(&s guardState) bool capture(&writer) {
+        s.firstSeen.Each(fn(key String, value i64) void capture(&writer) {
+                writer.SetMemberName(key)
+                writer.AddIntValue(value)
+            })
+        true
+    })
+    writer.EndObject()
+    writer.SetMemberName("entries")
+    writer.BeginArray()
+    const all = guardEntriesSnapshot()
+    var index = 0
+    while index < all.Len() {
+        const entry = col.At(all, index)
+        index += 1
+        writer.BeginObject()
+        writer.SetMemberName("app")
+        writer.AddStringValue(entry.AppId)
+        writer.SetMemberName("category")
+        writer.AddStringValue(entry.Category)
+        writer.SetMemberName("kind")
+        writer.AddStringValue(entry.Kind)
+        writer.SetMemberName("started")
+        writer.AddIntValue(entry.Started)
+        writer.SetMemberName("ended")
+        if entry.Live() {
+            writer.AddIntValue(gio.GetRealTime())
+        } else {
+            writer.AddIntValue(entry.Ended)
+        }
+        writer.EndObject()
+    }
+    writer.EndArray()
+    writer.EndObject()
+    discard gio.MkdirWithParents(stdpath.Parent(GuardTimelinePath()), 448)
+    fs.WriteTextAtomic(GuardTimelinePath(), writer.Text(), 67108864) else {
+        sit.Warning("Singularity", "privacy timeline: cannot write " + GuardTimelinePath())
+        return
+    }
+}

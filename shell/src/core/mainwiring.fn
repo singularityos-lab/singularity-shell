@@ -1,0 +1,959 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// The parts of SingularityApp that live beside its panel and dock: what it starts when it is
+/// activated, the overviews of the other monitors and the touchpad gesture under way.
+struct mainWiringState {
+    display Option<NotificationDisplay>
+    mediaGuard Option<MediaPlaybackGuard>
+    accountAlerts Option<AccountAlerts>
+    keyAlerts Option<KeyAlerts>
+    driveAlerts Option<DriveHealthAlerts>
+    aegis Option<AegisDialog>
+    clipboard Option<ClipboardPopup>
+    keyboard Option<OnScreenKeyboard>
+    recovery Option<SessionRecovery>
+    registrar Option<AppMenuRegistrar>
+    feedbacks col.Map<WorkspaceSwitchFeedback>
+    monitorOverviews col.Map<WorkspaceOverview>
+    panelOverviews col.Map<Overview>
+    tilingHolds col.Map<bool>
+    closingWorkspaces bool
+    gestureMenu bool
+    gestureLauncher Option<Overview>
+    gestureWorkspaces col.Vec<WorkspaceOverview>
+}
+
+@threadlocal
+var mainWiring mainWiringState = mainWiringState {
+    display = .None
+    mediaGuard = .None
+    accountAlerts = .None
+    keyAlerts = .None
+    driveAlerts = .None
+    aegis = .None
+    clipboard = .None
+    keyboard = .None
+    recovery = .None
+    registrar = .None
+    feedbacks = col.NewMap<WorkspaceSwitchFeedback>()
+    monitorOverviews = col.NewMap<WorkspaceOverview>()
+    panelOverviews = col.NewMap<Overview>()
+    tilingHolds = col.NewMap<bool>()
+    closingWorkspaces = false
+    gestureMenu = false
+    gestureLauncher = .None
+    gestureWorkspaces = col.NewVec<WorkspaceOverview>()
+}
+
+extern c fn mainExitNative(status i32) void as exit
+
+fn mainMonitors() col.Vec<sit.Monitor> {
+    var found = col.NewVec<sit.Monitor>()
+    const display = sit.DisplayGetDefault() else { return found }
+    var monitors = display.GetMonitors()
+    var index = 0
+    while index < monitors.Len() {
+        const monitor = monitors.At(index, fn(m sit.Monitor) sit.Monitor { m })
+        index += 1
+        const present = monitor else { continue }
+        found.Push(present)
+    }
+    found
+}
+
+fn mainNoHints() sinty.Variant {
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    hints.End()
+}
+
+fn mainMonitorKey(monitor sit.Monitor) String {
+    const name = monitor.GetConnector() else { "" }
+    name
+}
+
+fn mainSameMonitor(first Option<sit.Monitor>, second Option<sit.Monitor>) bool {
+    const left = first else { return false }
+    const right = second else { return false }
+    left.Id() == right.Id()
+}
+
+fn mainKeyboardCopy(value Option<OnScreenKeyboard>) Option<OnScreenKeyboard> {
+    match value {
+        Some(found): .Some(found.share())
+        None: .None
+    }
+}
+
+fn mainKeyboard() Option<OnScreenKeyboard> {
+    var held Option<OnScreenKeyboard> = .None
+    mainWiring.With(fn(s mainWiringState) void capture(&held) {
+        held = mainKeyboardCopy(s.keyboard)
+    })
+    held
+}
+
+fn mainPanelOverviews() col.Vec<Overview> {
+    mainWiring.Edit(fn(&s mainWiringState) col.Vec<Overview> {
+        var found = col.NewVec<Overview>()
+        s.panelOverviews.Each(fn(key String, overview Overview) void capture(&found) {
+            discard key
+            found.Push(overview.share())
+        })
+        found
+    })
+}
+
+fn mainMonitorOverviews() col.Vec<WorkspaceOverview> {
+    mainWiring.Edit(fn(&s mainWiringState) col.Vec<WorkspaceOverview> {
+        var found = col.NewVec<WorkspaceOverview>()
+        s.monitorOverviews.Each(fn(key String, overview WorkspaceOverview) void capture(&found) {
+            discard key
+            found.Push(overview.share())
+        })
+        found
+    })
+}
+
+fn mainDesktopGesture(gesture wayland.DesktopGesture) void {
+    const app = SingularityAppDefault() else { return }
+    app.handleDesktopGesture(gesture)
+}
+
+methods SingularityApp {
+    /// The services activate() starts before any surface exists.
+    fn startServices(self) void {
+        const st = self.state()
+        discard sit.UnixSignalAdd(sit.PriorityDefault(), 10, fn() bool {
+            SystemMonitorDefault().Notifications().SaveNow()
+            // SAFETY: exit takes a plain status and does not return.
+            unsafe { mainExitNative(0) }
+            false
+        })
+        if gio.SettingsHasKey(st.Settings, appsPageFileHistoryKey()) {
+            const history = self.share()
+            discard st.Settings.OnChanged(appsPageFileHistoryKey(), fn(key String) void capture($history) {
+                discard key
+                history.syncFileHistory()
+            })
+            self.syncFileHistory()
+        }
+        discard LidManagerDefault()
+        discard FoldManagerDefault()
+        IdleInhibitorsDefault().Start()
+        IdleManagerDefault().Start()
+        ScreenTimeTrackerDefault().Start()
+        const monitor = SystemMonitorDefault()
+        monitor.NightLight().Refresh()
+        KioskModeDefault().Start()
+        discard PowerKeyManagerDefault()
+        discard AccessibilityFeedbackDefault()
+        const calls = monitor.CallMonitor()
+        services.AppAudioDefault().FollowCalls(calls.VoiceActive())
+        discard calls.ConnectChanged(fn() void capture(calls) { services.AppAudioDefault().FollowCalls(calls.VoiceActive()) })
+        discard GuardDefault().OnRevoked(fn(appId String, category String, reason String) void {
+            if reason != "unused" return
+            discard SystemMonitorDefault().Notifications().Notify(
+                gio.Gettext("Privacy"), 0, "preferences-system-privacy-symbolic",
+                gio.StrdupPrintf(gio.Gettext("Permission Removed from %s"), [gio.PrintfS(GuardDefault().Label(appId))]),
+                gio.StrdupPrintf(gio.Gettext("%s was not used for 30 days. The app will ask again next time."),
+                    [gio.PrintfS(PermissionRowsCategoryTitle(category))]),
+                col.NewVec<String>(), mainNoHints(), -1)
+        })
+        GuardDefault().Start()
+        discard NewEventReminders()
+        CrashReporterDefault().Start()
+        const later = self.share()
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 3, fn() bool capture($later) {
+            later.startAlerts()
+            false
+        })
+        OneTimeCodeServiceDefault().Export()
+        ProjectionServiceDefault().Export()
+        const notifications = monitor.Notifications()
+        self.ownNotifications(notifications)
+        NotificationLockServiceExport(notifications)
+        if st.Settings.GetBoolean("global-menu-enabled") {
+            const registrar = NewAppMenuRegistrar()
+            AppMenuRegistrarExport(registrar)
+            AppSystemDefault().SetRegistrar(registrar)
+            const kept = registrar.share()
+            mainWiring.Edit(fn(&s mainWiringState) void capture(kept) { s.registrar = .Some(kept.share()) })
+        }
+    }
+
+    fn ownNotifications(self, notifications NotificationManager) void {
+        discard self
+        const bus = sinty.SessionBus() else { return }
+        match notifications.RegisterObject(bus) {
+            Ok: {}
+            Err(problem): { sit.Warning("", "Failed to register Notification Service: " + problem) }
+        }
+        discard bus.OwnNameWith("org.freedesktop.Notifications", 0, fn() void {
+            sit.Warning("", "Lost name org.freedesktop.Notifications")
+        })
+    }
+
+    fn startAlerts(self) void {
+        const account = NewAccountAlerts()
+        const accountApp = self.share()
+        discard account.OnOpenRequested(fn(page String) void capture($accountApp) { accountApp.OpenSettingsPage(page) })
+        const keys = NewKeyAlerts()
+        const keysApp = self.share()
+        discard keys.OnOpenRequested(fn(page String) void capture($keysApp) { keysApp.OpenSettingsPage(page) })
+        const drives = NewDriveHealthAlerts()
+        const drivesApp = self.share()
+        discard drives.OnOpenRequested(fn(page String) void capture($drivesApp) { drivesApp.OpenSettingsPage(page) })
+        const updatesApp = self.share()
+        UpdatesSchedulerDefault().SetOnOpenRequested(fn(page String) void capture($updatesApp) { updatesApp.OpenSettingsPage(page) })
+        AppPauseDefault().Start()
+        AppLifecycleDefault().Start()
+        BatteryRefreshDefault().Start()
+        AppIoClassesDefault().Start()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(account, keys, drives) {
+            s.accountAlerts = .Some(account)
+            s.keyAlerts = .Some(keys)
+            s.driveAlerts = .Some(drives)
+        })
+    }
+
+    fn syncFileHistory(self) void {
+        const enabled = self.state().Settings.GetBoolean(appsPageFileHistoryKey())
+        if gio.SettingsSchemaLookup("org.gnome.desktop.privacy").IsNone() return
+        const privacy = gio.NewSettings("org.gnome.desktop.privacy")
+        if !gio.SettingsHasKey(privacy, "remember-recent-files") return
+        if privacy.GetBoolean("remember-recent-files") != enabled { discard privacy.SetBoolean("remember-recent-files", enabled) }
+    }
+
+    /// The parts activate() builds once the panel and the dock stand.
+    fn startSurfaces(self) void {
+        const st = self.state()
+        const display = NewNotificationDisplay(self.App)
+        mainWiring.Edit(fn(&s mainWiringState) void capture(display) { s.display = .Some(display) })
+        self.syncWorkspaceFeedbacks()
+        const keyboardSettings = self.share()
+        discard st.Settings.OnChanged("screen-keyboard-enabled", fn(key String) void capture($keyboardSettings) {
+            discard key
+            keyboardSettings.syncScreenKeyboard()
+        })
+        const keyboardForm = self.share()
+        discard sinty.FormFactorDefault().OnChanged(fn(kind sinty.FormFactorKind) void capture($keyboardForm) {
+            discard kind
+            keyboardForm.syncScreenKeyboard()
+        })
+        const audio = SystemMonitorDefault().Audio()
+        const settings = st.Settings
+        discard settings.OnChanged("mono-audio", fn(key String) void capture(settings, audio) {
+            discard key
+            audio.SetMono(settings.GetBoolean("mono-audio"))
+        })
+        audio.SetMono(settings.GetBoolean("mono-audio"))
+        NewShellMediaStreamControl(audio)
+        discard services.EqualizerManagerDefault()
+        const guard = NewMediaPlaybackGuard()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(guard) { s.mediaGuard = .Some(guard) })
+        self.syncScreenKeyboard()
+        const acquireApp = self.share()
+        const releaseApp = self.share()
+        NewScreenKeyboardService(fn() OnScreenKeyboard capture($acquireApp) {
+            const keyboard = acquireApp.ensureScreenKeyboard()
+            keyboard.Window.Present()
+            keyboard
+        }, fn() void capture($releaseApp) { releaseApp.syncScreenKeyboard() }).OwnBus()
+        DictationBusExport()
+        const monitorsApp = self.share()
+        discard DisplayManagerDefault().OnMonitorsChanged(fn() void capture($monitorsApp) {
+            const later = monitorsApp.share()
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($later) {
+                later.syncWorkspaceFeedbacks()
+                false
+            })
+        })
+        if SafeModeDefault().Allows(SafeFeature.SessionRestore) { self.offerSessionRestore() }
+    }
+
+    fn ensureScreenKeyboard(self) OnScreenKeyboard {
+        match mainKeyboard() {
+            Some(found): { return found }
+            None: {}
+        }
+        const made = NewOnScreenKeyboard(self.App)
+        mainWiring.Edit(fn(&s mainWiringState) void capture(made) { s.keyboard = .Some(made.share()) })
+        made
+    }
+
+    /// sync_screen_keyboard.
+    fn syncScreenKeyboard(self) void {
+        if self.state().Settings.GetBoolean("screen-keyboard-enabled") {
+            const keyboard = self.ensureScreenKeyboard()
+            keyboard.FollowInputFocus(false)
+            keyboard.Window.Present()
+            return
+        }
+        if sinty.FormFactorKindIsTouchFirst(sinty.FormFactorCurrent()) {
+            const keyboard = self.ensureScreenKeyboard()
+            if !keyboard.Remote() { keyboard.FollowInputFocus(true) }
+            return
+        }
+        const keyboard = mainKeyboard() else { return }
+        if keyboard.Remote() return
+        mainWiring.Edit(fn(&s mainWiringState) void { s.keyboard = .None })
+        keyboard.Window.Destroy()
+    }
+
+    /// maybe_offer_session_restore, and the capture when the session ends.
+    fn offerSessionRestore(self) void {
+        const recovery = NewSessionRecovery()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(recovery) { s.recovery = .Some(recovery) })
+        discard services.SessionManagerDefault().ConnectSessionEnding(fn() void capture(recovery) { recovery.Capture() })
+        if !recovery.HasSession() return
+        if recovery.Load().Len() == 0 {
+            recovery.Clear()
+            return
+        }
+        const app = self.share()
+        discard sit.AddTimeout(sit.PriorityDefault(), 700, fn() bool capture($app, recovery) {
+            const dialog = NewSessionRestoreDialog(app.App, recovery.Load(), fn(chosen col.Vec<SessionEntry>) void capture(recovery) {
+                recovery.Restore(chosen)
+            })
+            dialog.Dialog.OpenDialog()
+            false
+        })
+    }
+
+    /// What activate() starts in its first idle turn.
+    fn startIdleParts(self) void {
+        const resources = SystemMonitorDefault().Resources()
+        discard resources.ConnectAlert(fn(summary String, body String, icon String) void {
+            discard SystemMonitorDefault().Notifications().Notify("Singularity", 0, icon, summary, body,
+                col.NewVec<String>(), mainNoHints(), -1)
+        })
+        resources.Start()
+        if SafeModeDefault().Allows(SafeFeature.Autostart) { WallpaperManagerDefault().StartRotation() }
+    }
+
+    /// The desktop features activate() starts after the shortcuts are connected.
+    fn startFeatures(self) void {
+        AgentConfirmationsStart(self.App)
+        ClipboardHistoryDefault().Start()
+        StageManagerDefault().Start(self.App)
+        NearbyBridgeDefault().Start()
+        discard EdgeApproachDefault(self.App)
+        discard RemotePointerDefault(self.App)
+        EdgeChooserStart(self.App)
+        MoveCardStart(self.App)
+        SnapControllerDefault().Start(self.App)
+        const popupApp = self.share()
+        discard SystemMonitorDefault().Shortcuts().OnClipboardHistoryTriggered(fn() void capture($popupApp) {
+            const held = mainWiring.Edit(fn(&s mainWiringState) Option<ClipboardPopup> {
+                match s.clipboard {
+                    Some(found): .Some(found.share())
+                    None: .None
+                }
+            })
+            match held {
+                Some(found): {
+                    found.Toggle()
+                    return
+                }
+                None: {}
+            }
+            const made = NewClipboardPopup(popupApp.App)
+            mainWiring.Edit(fn(&s mainWiringState) void capture(made) { s.clipboard = .Some(made.share()) })
+            made.Toggle()
+        })
+        SignInConfirmSetup()
+        const raisedApp = self.share()
+        discard AegisClientDefault().OnRaised(fn(alert AegisAlert) void capture($raisedApp) {
+            if !alert.Danger return
+            discard AegisClientAlarm()
+            raisedApp.showAegis()
+        })
+        const openApp = self.share()
+        discard AegisClientDefault().OnOpenRequested(fn() void capture($openApp) { openApp.showAegis() })
+        const focusApp = self.share()
+        discard AppSystemDefault().OnAppFocused(fn(appId Option<String>) void capture($focusApp) {
+            if appId.IsNone() return
+            focusApp.hideOverview()
+        })
+        const debug = DebugManagerDefault()
+        const st = self.state()
+        match copyHotCornerManagerOption(st.HotCornerManager) {
+            Some(corners): debug.SetHotCornerManager(.Some(corners.share()))
+            None: {}
+        }
+        match st.TilingManager {
+            Some(tiling): debug.SetTilingManager(.Some(tiling))
+            None: {}
+        }
+    }
+
+    fn showAegis(self) void {
+        const held = mainWiring.Edit(fn(&s mainWiringState) Option<AegisDialog> {
+            match s.aegis {
+                Some(found): .Some(AegisDialog { Dialog = found.Dialog })
+                None: .None
+            }
+        })
+        match held {
+            Some(found): {
+                found.ShowAlert()
+                return
+            }
+            None: {}
+        }
+        const made = NewAegisDialog(self.App)
+        made.ShowAlert()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(made) { s.aegis = .Some(AegisDialog { Dialog = made.Dialog }) })
+    }
+
+    /// sync_workspace_switch_feedbacks.
+    fn syncWorkspaceFeedbacks(self) void {
+        const monitors = mainMonitors()
+        var live = texts.NewList()
+        monitors.Each(fn(index i32, monitor sit.Monitor) void capture(&live) {
+            discard index
+            live.Append(mainMonitorKey(monitor))
+        })
+        var stale = col.NewVec<sit.Window>()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(live, &stale) {
+            var gone = texts.NewList()
+            s.feedbacks.Each(fn(key String, feedback WorkspaceSwitchFeedback) void capture(live, &gone, &stale) {
+                if live.Contains(key) return
+                gone.Append(text.Copy(key))
+                stale.Push(feedback.Window)
+            })
+            var index = 0
+            while index < gone.Len() {
+                discard s.feedbacks.Remove(gone.At(index))
+                index += 1
+            }
+        })
+        stale.Each(fn(index i32, window sit.Window) void {
+            discard index
+            window.Destroy()
+        })
+        var at = 0
+        while at < monitors.Len() {
+            var picked Option<sit.Monitor> = .None
+            monitors.Visit(at, fn(m sit.Monitor) void capture(&picked) { picked = .Some(m) })
+            at += 1
+            const monitor = picked else { continue }
+            const key = mainMonitorKey(monitor)
+            if mainWiring.Edit(fn(&s mainWiringState) bool capture(key) { s.feedbacks.Has(key) }) continue
+            const made = NewWorkspaceSwitchFeedback(self.App, monitor)
+            mainWiring.Edit(fn(&s mainWiringState) void capture(key, made) { s.feedbacks.Set(text.Copy(key), made) })
+        }
+    }
+
+    /// set_tiling_layout_hold.
+    fn holdTiling(self, key String, active bool) void {
+        const held = mainWiring.Edit(fn(&s mainWiringState) bool capture(key, active) {
+            if active { s.tilingHolds.Set(text.Copy(key), true) } else { discard s.tilingHolds.Remove(key) }
+            s.tilingHolds.Len() > 0
+        })
+        match self.state().TilingManager {
+            Some(tiling): tiling.SetShellOverviewActive(held)
+            None: {}
+        }
+    }
+
+    fn setOverviewModes(self, active bool) void {
+        const st = self.state()
+        match st.Panel {
+            Some(panel): panel.SetOverviewMode(active, false)
+            None: {}
+        }
+        match st.Dock {
+            Some(dock): dock.SetOverviewMode(active)
+            None: {}
+        }
+    }
+
+    fn setWorkspaceModes(self, active bool, docks bool) void {
+        const st = self.state()
+        match st.Panel {
+            Some(panel): panel.SetWorkspaceOverviewActive(active)
+            None: {}
+        }
+        st.SecondaryPanels.Each(fn(index i32, panel Panel) void capture(active) {
+            discard index
+            panel.SetWorkspaceOverviewActive(active)
+        })
+        if !docks return
+        match st.Dock {
+            Some(dock): dock.SetOverviewMode(active)
+            None: {}
+        }
+        st.SecondaryDocks.Each(fn(index i32, dock Dock) void capture(active) {
+            discard index
+            dock.SetOverviewMode(active)
+        })
+    }
+
+    /// create_workspace_overview.
+    fn createWorkspaceOverview(self, monitor Option<sit.Monitor>) WorkspaceOverview {
+        const overview = NewWorkspaceOverview(self.App, monitor)
+        const key = overview.key()
+        const shownApp = self.share()
+        const shownKey = text.Copy(key)
+        discard overview.OnShown(fn() void capture($shownApp, $shownKey) {
+            shownApp.holdTiling(shownKey, true)
+            shownApp.setWorkspaceModes(true, true)
+        })
+        const hidingApp = self.share()
+        discard overview.OnHiding(fn() void capture($hidingApp) {
+            hidingApp.closeWorkspaceOverviews()
+            hidingApp.setWorkspaceModes(false, false)
+        })
+        const hiddenApp = self.share()
+        const hiddenKey = text.Copy(key)
+        discard overview.OnHidden(fn() void capture($hiddenApp, $hiddenKey) {
+            hiddenApp.holdTiling(hiddenKey, false)
+            if hiddenApp.visibleWorkspaceOverviews().Len() > 0 return
+            hiddenApp.setWorkspaceModes(false, true)
+        })
+        overview
+    }
+
+    fn ensureWorkspaceOverview(self) void {
+        var st = self.state()
+        if st.HasWorkspaceOverview || ShellSurfaceRegistryDefault().IsClaimed(.Workspaces) return
+        const made = self.createWorkspaceOverview(.None)
+        st.HasWorkspaceOverview = true
+        st.WorkspaceOverview = .Some(made)
+        self.saveState(st)
+    }
+
+    fn visibleWorkspaceOverviews(self) col.Vec<WorkspaceOverview> {
+        var found = col.NewVec<WorkspaceOverview>()
+        match self.state().WorkspaceOverview {
+            Some(overview): { if overview.Window.GetVisible() { found.Push(overview.share()) } }
+            None: {}
+        }
+        mainMonitorOverviews().Each(fn(index i32, overview WorkspaceOverview) void capture(&found) {
+            discard index
+            if overview.Window.GetVisible() { found.Push(overview.share()) }
+        })
+        found
+    }
+
+    /// workspace_overviews_to_open: one per monitor when workspaces are, the active monitor last.
+    fn workspaceOverviewsToOpen(self) col.Vec<WorkspaceOverview> {
+        var found = col.NewVec<WorkspaceOverview>()
+        const system = AppSystemDefault()
+        if !system.WorkspacesPerMonitor() {
+            match self.state().WorkspaceOverview {
+                Some(overview): found.Push(overview.share())
+                None: {}
+            }
+            return found
+        }
+        const monitors = mainMonitors()
+        var live = texts.NewList()
+        monitors.Each(fn(index i32, monitor sit.Monitor) void capture(&live) {
+            discard index
+            live.Append(mainMonitorKey(monitor))
+        })
+        var stale = col.NewVec<sit.Window>()
+        mainWiring.Edit(fn(&s mainWiringState) void capture(live, &stale) {
+            var gone = texts.NewList()
+            s.monitorOverviews.Each(fn(key String, overview WorkspaceOverview) void capture(live, &gone, &stale) {
+                if live.Contains(key) return
+                gone.Append(text.Copy(key))
+                stale.Push(overview.Window)
+            })
+            var index = 0
+            while index < gone.Len() {
+                discard s.monitorOverviews.Remove(gone.At(index))
+                index += 1
+            }
+        })
+        stale.Each(fn(index i32, window sit.Window) void {
+            discard index
+            window.Destroy()
+        })
+        const active = system.GetActiveMonitor()
+        var last Option<WorkspaceOverview> = .None
+        var at = 0
+        while at < monitors.Len() {
+            var picked Option<sit.Monitor> = .None
+            monitors.Visit(at, fn(m sit.Monitor) void capture(&picked) { picked = .Some(m) })
+            at += 1
+            const monitor = picked else { continue }
+            const key = mainMonitorKey(monitor)
+            if !mainWiring.Edit(fn(&s mainWiringState) bool capture(key) { s.monitorOverviews.Has(key) }) {
+                const made = self.createWorkspaceOverview(.Some(monitor))
+                mainWiring.Edit(fn(&s mainWiringState) void capture(key, made) { s.monitorOverviews.Set(text.Copy(key), made.share()) })
+            }
+            const held = mainWiring.Edit(fn(&s mainWiringState) Option<WorkspaceOverview> capture(key) {
+                var overview Option<WorkspaceOverview> = .None
+                discard s.monitorOverviews.Visit(key, fn(value WorkspaceOverview) void capture(&overview) { overview = .Some(value.share()) })
+                overview
+            })
+            const overview = held else { continue }
+            if mainSameMonitor(.Some(monitor), active) { last = .Some(overview) } else { found.Push(overview) }
+        }
+        match last {
+            Some(overview): found.Push(overview)
+            None: {}
+        }
+        found
+    }
+
+    /// toggle_overview_on_monitor.
+    fn toggleOverviewOnMonitor(self, monitor Option<sit.Monitor>) void {
+        if KioskModeDefault().Active() return
+        const target = monitor else {
+            self.toggleOverview()
+            return
+        }
+        if sinty.FormFactorIsMain(target) {
+            self.toggleOverview()
+            return
+        }
+        const found = self.panelOn(target) else {
+            self.toggleOverview()
+            return
+        }
+        self.toggleOverviewOnPanel(found)
+    }
+
+    fn panelOn(self, monitor sit.Monitor) Option<Panel> {
+        var found Option<Panel> = .None
+        self.state().SecondaryPanels.Each(fn(index i32, panel Panel) void capture(monitor, &found) {
+            discard index
+            if mainSameMonitor(panel.GetTargetMonitor(), .Some(monitor)) { found = .Some(Panel { Window = panel.Window }) }
+        })
+        found
+    }
+
+    fn hideAppMenu(self) void {
+        match self.state().AppMenu {
+            Some(menu): { if menu.Window.GetVisible() { menu.Toggle() } }
+            None: {}
+        }
+    }
+
+    fn hideMainOverview(self) void {
+        match self.state().Overview {
+            Some(overview): { if overview.Showing() { overview.Toggle() } }
+            None: {}
+        }
+    }
+
+    fn toggleAppMenu(self) void {
+        self.hideMainOverview()
+        self.ensureAppMenu()
+        match self.state().AppMenu {
+            Some(menu): menu.Toggle()
+            None: {}
+        }
+    }
+
+    /// toggle_overview_on_panel.
+    fn toggleOverviewOnPanel(self, panel Panel) void {
+        self.closeWorkspaceOverviews()
+        if self.state().Settings.GetString("app-launcher-mode") == "menu" {
+            self.toggleAppMenu()
+            return
+        }
+        self.hideAppMenu()
+        self.hideMainOverview()
+        const key = sinty.WidgetKey(panel.Window)
+        const held = mainWiring.Edit(fn(&s mainWiringState) Option<Overview> capture(key) {
+            var overview Option<Overview> = .None
+            discard s.panelOverviews.Visit(key, fn(value Overview) void capture(&overview) { overview = .Some(value.share()) })
+            overview
+        })
+        const heldKey = match held {
+            Some(overview): overview.key()
+            None: ""
+        }
+        mainPanelOverviews().Each(fn(index i32, overview Overview) void capture(heldKey) {
+            discard index
+            if overview.key() != heldKey && overview.Showing() { overview.Toggle() }
+        })
+        match held {
+            Some(overview): {
+                overview.Toggle()
+                return
+            }
+            None: {}
+        }
+        const made = NewOverview(self.App, .Some(panel.Window))
+        const window = panel.Window
+        const holdKey = made.key()
+        const shownApp = self.share()
+        const shownKey = text.Copy(holdKey)
+        discard made.OnShown(fn() void capture($shownApp, $shownKey, window) {
+            shownApp.holdTiling(shownKey, true)
+            Panel { Window = window }.SetOverviewMode(true, false)
+        })
+        discard made.OnHiding(fn() void capture(window) { Panel { Window = window }.SetOverviewMode(false, false) })
+        const hiddenApp = self.share()
+        const hiddenKey = text.Copy(holdKey)
+        discard made.OnHidden(fn() void capture($hiddenApp, $hiddenKey) { hiddenApp.holdTiling(hiddenKey, false) })
+        mainWiring.Edit(fn(&s mainWiringState) void capture(key, made) { s.panelOverviews.Set(text.Copy(key), made.share()) })
+        made.Toggle()
+    }
+
+    fn showingLauncherOverview(self) Option<Overview> {
+        match self.state().Overview {
+            Some(overview): { if overview.Showing() return .Some(overview.share()) }
+            None: {}
+        }
+        var found Option<Overview> = .None
+        mainPanelOverviews().Each(fn(index i32, overview Overview) void capture(&found) {
+            discard index
+            if found.IsNone() && overview.Showing() { found = .Some(overview.share()) }
+        })
+        found
+    }
+
+    fn appMenuVisible(self) bool {
+        match self.state().AppMenu {
+            Some(menu): menu.Window.GetVisible()
+            None: false
+        }
+    }
+
+    /// desktop_gesture_fingers.
+    fn desktopGestureFingers(self, fingers u32) bool {
+        const settings = self.state().Settings
+        if !settings.GetBoolean("gestures-enabled") return false
+        const mode = settings.GetString("gesture-fingers")
+        if mode == "both" return fingers == 3 || fingers == 4
+        (mode == "3" && fingers == 3) || (mode == "4" && fingers == 4)
+    }
+
+    /// handle_desktop_gesture.
+    fn handleDesktopGesture(self, gesture wayland.DesktopGesture) void {
+        const desktop = self.desktopGestureFingers(gesture.Fingers)
+        const sideways = gesture.Direction == 1 || gesture.Direction == 2
+        if gesture.Fingers == 3 && sideways {
+            match self.state().TilingManager {
+                Some(tiling): { discard tiling.HandleScrollingGesture(gesture.Phase, gesture.Dx, gesture.Cancelled) }
+                None: {}
+            }
+            return
+        }
+        if desktop && sideways {
+            const feedbacks = mainWiring.Edit(fn(&s mainWiringState) col.Vec<WorkspaceSwitchFeedback> {
+                var found = col.NewVec<WorkspaceSwitchFeedback>()
+                s.feedbacks.Each(fn(key String, feedback WorkspaceSwitchFeedback) void capture(&found) {
+                    discard key
+                    found.Push(feedback)
+                })
+                found
+            })
+            feedbacks.Each(fn(index i32, feedback WorkspaceSwitchFeedback) void capture(gesture) {
+                discard index
+                feedback.HandleGesture(gesture.Phase, gesture.Direction, gesture.Dx, gesture.Cancelled, gesture.Committed)
+            })
+            return
+        }
+        if gesture.Fingers == 3 && gesture.Direction == 4 && !desktop {
+            match self.state().TilingManager {
+                Some(tiling): { if tiling.HandleCloseGesture(gesture.Phase, gesture.Dy, gesture.Cancelled, gesture.Committed) return }
+                None: {}
+            }
+        }
+        if !desktop || (gesture.Direction != 3 && gesture.Direction != 4) return
+        if gesture.Phase == 0 {
+            if self.holdWorkspaceClaim() return
+            self.beginDesktopGesture(gesture.Direction)
+            return
+        }
+        const menu = mainWiring.Edit(fn(&s mainWiringState) bool { s.gestureMenu })
+        const launcher = mainWiring.Edit(fn(&s mainWiringState) Option<Overview> { copyOverviewOption(s.gestureLauncher) })
+        const workspaces = mainWiring.Edit(fn(&s mainWiringState) col.Vec<WorkspaceOverview> {
+            var found = col.NewVec<WorkspaceOverview>()
+            s.gestureWorkspaces.Each(fn(index i32, overview WorkspaceOverview) void capture(&found) {
+                discard index
+                found.Push(overview.share())
+            })
+            found
+        })
+        if gesture.Phase == 1 {
+            self.updateDesktopGesture(gesture, menu, launcher, workspaces)
+            return
+        }
+        if gesture.Phase != 2 return
+        if self.endWorkspaceClaim(!gesture.Cancelled && gesture.Committed) return
+        self.endDesktopGesture(!gesture.Cancelled && gesture.Committed, menu, launcher, workspaces)
+        mainWiring.Edit(fn(&s mainWiringState) void {
+            s.gestureWorkspaces = col.NewVec<WorkspaceOverview>()
+            s.gestureLauncher = .None
+            s.gestureMenu = false
+        })
+    }
+
+    fn beginDesktopGesture(self, direction u32) void {
+        mainWiring.Edit(fn(&s mainWiringState) void {
+            s.gestureMenu = false
+            s.gestureLauncher = .None
+            s.gestureWorkspaces = col.NewVec<WorkspaceOverview>()
+        })
+        const visible = self.visibleWorkspaceOverviews()
+        if visible.Len() > 0 {
+            self.gestureTakesWorkspaces(visible, false)
+            return
+        }
+        if self.appMenuVisible() || self.showingLauncherOverview().IsSome() {
+            if direction == 4 { self.gestureTakesLauncher(false) }
+            return
+        }
+        if direction == 4 {
+            self.ensureWorkspaceOverview()
+            const opening = self.workspaceOverviewsToOpen()
+            const app = self.share()
+            opening.Each(fn(index i32, overview WorkspaceOverview) void capture($app) {
+                discard index
+                app.holdTiling(overview.key(), true)
+            })
+            self.gestureTakesWorkspaces(opening, true)
+            return
+        }
+        self.toggleOverview()
+        match self.showingLauncherOverview() {
+            Some(overview): self.holdTiling(overview.key(), true)
+            None: {}
+        }
+        self.gestureTakesLauncher(true)
+    }
+
+    fn gestureTakesWorkspaces(self, overviews col.Vec<WorkspaceOverview>, opening bool) void {
+        discard self
+        overviews.Each(fn(index i32, overview WorkspaceOverview) void capture(opening) {
+            discard index
+            const kept = overview.share()
+            mainWiring.Edit(fn(&s mainWiringState) void capture(kept) { s.gestureWorkspaces.Push(kept.share()) })
+            overview.BeginGesture(opening)
+        })
+    }
+
+    fn gestureTakesLauncher(self, opening bool) void {
+        const menu = self.appMenuVisible()
+        const launcher = self.showingLauncherOverview()
+        const kept = copyOverviewOption(launcher)
+        mainWiring.Edit(fn(&s mainWiringState) void capture(menu, kept) {
+            s.gestureMenu = menu
+            s.gestureLauncher = copyOverviewOption(kept)
+        })
+        if menu {
+            match self.state().AppMenu {
+                Some(found): found.BeginGesture(opening)
+                None: {}
+            }
+            return
+        }
+        match launcher {
+            Some(found): found.BeginGesture(opening)
+            None: {}
+        }
+    }
+
+    fn updateDesktopGesture(self, gesture wayland.DesktopGesture, menu bool, launcher Option<Overview>, workspaces col.Vec<WorkspaceOverview>) void {
+        if menu {
+            match self.state().AppMenu {
+                Some(found): found.UpdateGesture(gesture.Dy)
+                None: {}
+            }
+            return
+        }
+        match launcher {
+            Some(found): {
+                found.UpdateGesture(gesture.Dy)
+                return
+            }
+            None: {}
+        }
+        workspaces.Each(fn(index i32, overview WorkspaceOverview) void capture(gesture) {
+            discard index
+            overview.UpdateGesture(gesture.Dy, gesture.Dx)
+        })
+    }
+
+    fn endDesktopGesture(self, commit bool, menu bool, launcher Option<Overview>, workspaces col.Vec<WorkspaceOverview>) void {
+        if menu {
+            match self.state().AppMenu {
+                Some(found): found.EndGesture(commit)
+                None: {}
+            }
+            return
+        }
+        match launcher {
+            Some(found): {
+                found.EndGesture(commit)
+                return
+            }
+            None: {}
+        }
+        mainWiring.Edit(fn(&s mainWiringState) void { s.closingWorkspaces = true })
+        workspaces.Each(fn(index i32, overview WorkspaceOverview) void capture(commit) {
+            discard index
+            overview.EndGesture(commit)
+        })
+        mainWiring.Edit(fn(&s mainWiringState) void { s.closingWorkspaces = false })
+    }
+}
+
+/// launcher_pull_begin and shade_pull_begin of the form shell.
+fn FormShellLauncherPullBegin(monitor sit.Monitor) bool {
+    if !sinty.FormFactorIsMain(monitor) return false
+    const app = SingularityAppDefault() else { return false }
+    const overview = app.state().Overview else { return false }
+    app.closeWorkspaceOverviews()
+    overview.PullOpenBegin()
+}
+
+fn FormShellShadePullBegin(monitor sit.Monitor) bool {
+    const app = SingularityAppDefault() else { return false }
+    app.sidebarOn(monitor)
+    match app.state().Sidebar {
+        Some(sb): sb.PullBegin()
+        None: false
+    }
+}
+
+@threadlocal
+var appMenuRegistrarExport Option<own sinty.Export> = .None
+
+/// com.canonical.AppMenu.Registrar on the session bus.
+fn AppMenuRegistrarExport(registrar AppMenuRegistrar) void {
+    const bus = sinty.SessionBus() else { return }
+    const xml = "<interface name=\"com.canonical.AppMenu.Registrar\">" +
+        "<method name=\"RegisterWindow\"><arg type=\"u\" name=\"window_id\" direction=\"in\"/><arg type=\"o\" name=\"object_path\" direction=\"in\"/></method>" +
+        "<method name=\"UnregisterWindow\"><arg type=\"u\" name=\"window_id\" direction=\"in\"/></method>" +
+        "</interface>"
+    const served = registrar.share()
+    match bus.Export("/com/canonical/AppMenu/Registrar", xml, "com.canonical.AppMenu.Registrar", fn(call sinty.Invocation, parameters sinty.Variant) void capture($served) {
+        if call.Method == "RegisterWindow" {
+            served.RegisterWindow(parameters.At(0).Uint32(), parameters.At(1).Text(), call.Sender)
+            call.ReturnEmpty()
+            return
+        }
+        if call.Method == "UnregisterWindow" {
+            served.UnregisterWindow(parameters.At(0).Uint32())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            appMenuRegistrarExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+        }
+        Err(problem): sit.Warning("", "Failed to register AppMenu Registrar: " + problem)
+    }
+    discard bus.OwnNameWith("com.canonical.AppMenu.Registrar", 0, fn() void { sit.Warning("", "Lost name com.canonical.AppMenu.Registrar") })
+}

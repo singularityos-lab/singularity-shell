@@ -1,0 +1,562 @@
+package shell
+
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text as text
+
+@threadlocal
+var sidebarWaitTicketSeq u64 = 0
+
+@threadlocal
+var sidebarWaitTicketStates col.Map<SidebarWaitTicketState> = col.NewMap<SidebarWaitTicketState>()
+
+@threadlocal
+var sidebarWaitTicketCancels col.Map<sinty.Handlers> = col.NewMap<sinty.Handlers>()
+
+@threadlocal
+var sidebarWaitTickets col.Vec<SidebarWaitTicket> = col.NewVec<SidebarWaitTicket>()
+
+@threadlocal
+var sidebarWaitChangedHandlers sinty.Handlers = sinty.NewHandlers()
+
+fn sidebarWaitTicketKey(id u64) String {
+    format.U64(id)
+}
+
+fn sidebarWaitTicketStateGet(id u64) SidebarWaitTicketState {
+    const key = sidebarWaitTicketKey(id)
+    var found Option<SidebarWaitTicketState> = .None
+    sidebarWaitTicketStates.Edit(fn(&table col.Map<SidebarWaitTicketState>) void capture(key, &found) {
+        discard table.Visit(key, fn(st SidebarWaitTicketState) void capture(&found) {
+                found = .Some(st.copy())
+            })
+    })
+    match found {
+        Some(v): v
+        None: SidebarWaitTicketState {
+            Active = false
+            MainPage = ""
+            SettingsPage = ""
+            Scroll = 0.0
+            HasAnchor = false
+            Anchor = .None
+            HasCancel = false
+        }
+    }
+}
+
+fn sidebarWaitTicketCopyOpt(value Option<SidebarWaitTicket>) Option<SidebarWaitTicket> {
+    match value {
+        Some(found): .Some(found.copy())
+        None: .None
+    }
+}
+
+fn sidebarWaitTicketStateSet(id u64, st SidebarWaitTicketState) void {
+    const key = sidebarWaitTicketKey(id)
+    sidebarWaitTicketStates.Edit(fn(&table col.Map<SidebarWaitTicketState>) void capture(key, st) {
+        table.Set(text.Copy(key), st.copy())
+    })
+}
+
+struct SidebarWaitTicketState {
+    Active bool
+    MainPage String
+    SettingsPage String
+    Scroll f64
+    HasAnchor bool
+    Anchor Option<sit.WidgetRef>
+    HasCancel bool
+
+    fn copy(self) SidebarWaitTicketState {
+        SidebarWaitTicketState {
+            Active = self.Active
+            MainPage = text.Copy(self.MainPage)
+            SettingsPage = text.Copy(self.SettingsPage)
+            Scroll = self.Scroll
+            HasAnchor = self.HasAnchor
+            Anchor = self.Anchor
+            HasCancel = self.HasCancel
+        }
+    }
+}
+
+/// SidebarWaitTicket tracks an asynchronous operation started from the sidebar.
+struct SidebarWaitTicket {
+    Label String
+    IconName String
+    ShowsOwnStatus bool
+    Id u64
+
+    fn copy(self) SidebarWaitTicket {
+        SidebarWaitTicket {
+            Label = text.Copy(self.Label)
+            IconName = text.Copy(self.IconName)
+            ShowsOwnStatus = self.ShowsOwnStatus
+            Id = self.Id
+        }
+    }
+
+    /// Active returns true while the ticket has not ended.
+    fn Active(self) bool {
+        sidebarWaitTicketStateGet(self.Id).Active
+    }
+
+    /// End finishes the ticket and optionally reveals a target settings page.
+    fn End(self, showSettingsPage String) void {
+        var st = sidebarWaitTicketStateGet(self.Id)
+        if !st.Active {
+            return
+        }
+        st.Active = false
+        if shellStrLen(showSettingsPage) > 0 {
+            st.SettingsPage = text.Copy(showSettingsPage)
+        }
+        sidebarWaitTicketStateSet(self.Id, st)
+        SidebarWaitDefault().finish(self, true)
+    }
+
+    /// EndQuietly finishes the ticket without revealing the originating view.
+    fn EndQuietly(self) void {
+        var st = sidebarWaitTicketStateGet(self.Id)
+        if !st.Active {
+            return
+        }
+        st.Active = false
+        sidebarWaitTicketStateSet(self.Id, st)
+        SidebarWaitDefault().finish(self, false)
+    }
+
+    fn runCancel(self) void {
+        const st = sidebarWaitTicketStateGet(self.Id)
+        if !st.HasCancel { return }
+        const key = sidebarWaitTicketKey(self.Id)
+        var taken Option<sinty.HandlerBatch> = .None
+        sidebarWaitTicketCancels.Edit(fn(&t col.Map<sinty.Handlers>) void capture(key, &taken) {
+            discard t.Edit(key, fn(&h sinty.Handlers) void capture(&taken) { taken = .Some(h.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        sidebarWaitTicketCancels.Edit(fn(&t col.Map<sinty.Handlers>) void capture(key, &back) {
+            discard t.Edit(key, fn(&h sinty.Handlers) void capture(&back) {
+                    const restored = replace back with .None else { return }
+                    h.Restore($restored)
+                })
+        })
+    }
+}
+
+@threadlocal
+var sidebarDialogTaskSeq u64 = 0
+
+@threadlocal
+var sidebarDialogTaskCallbacks col.Map<fn(Result<String, sit.DialogError>) void> = col.NewMap<fn(Result<String, sit.DialogError>) void>()
+
+fn sidebarDialogErrorCopy(problem sit.DialogError) sit.DialogError {
+    match problem {
+        Failed(message): sit.DialogError.Failed(text.Copy(message))
+        Cancelled: sit.DialogError.Cancelled
+        Dismissed: sit.DialogError.Dismissed
+    }
+}
+
+fn sidebarDialogPostOk(key String, $value String) void {
+    const dispatcher = sit.GetUiDispatcher()
+    const keyCopy = text.Copy(key)
+    dispatcher.Post(fn() void capture($keyCopy, $value) {
+            var found Option<fn(Result<String, sit.DialogError>) void> = .None
+            sidebarDialogTaskCallbacks.Edit(fn(&table col.Map<fn(Result<String, sit.DialogError>) void>) void capture(keyCopy, &found) {
+                    found = table.Remove(keyCopy)
+                })
+            match found {
+                Some(cb): cb(.Ok(text.Copy(value)))
+                None: {}
+            }
+        })
+}
+
+fn sidebarDialogPostErr(key String, $failure sit.DialogError) void {
+    const dispatcher = sit.GetUiDispatcher()
+    const keyCopy = text.Copy(key)
+    dispatcher.Post(fn() void capture($keyCopy, $failure) {
+            var found Option<fn(Result<String, sit.DialogError>) void> = .None
+            sidebarDialogTaskCallbacks.Edit(fn(&table col.Map<fn(Result<String, sit.DialogError>) void>) void capture(keyCopy, &found) {
+                    found = table.Remove(keyCopy)
+                })
+            match found {
+                Some(cb): cb(.Err(sidebarDialogErrorCopy(failure)))
+                None: {}
+            }
+        })
+}
+
+task sidebarDialogAwait($choosing Task<Result<String, sit.DialogError>>, $key String) void {
+    const selected = $choosing.wait()
+    match selected {
+        Ok(value): sidebarDialogPostOk(key, text.Copy(value))
+        Err(failure): sidebarDialogPostErr(key, sidebarDialogErrorCopy(failure))
+    }
+}
+
+fn SidebarDialogStart($choosing Task<Result<String, sit.DialogError>>, $done fn(Result<String, sit.DialogError>) void) void {
+    const seq = sidebarDialogTaskSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const key = format.U64(seq)
+    var pending Option<fn(Result<String, sit.DialogError>) void> = .Some($done)
+    sidebarDialogTaskCallbacks.Edit(fn(&table col.Map<fn(Result<String, sit.DialogError>) void>) void capture(key, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(text.Copy(key), $stored)
+    })
+    const running = spawn sidebarDialogAwait($choosing, text.Copy(key))
+    sit.DeferTask($running)
+}
+
+/// SidebarWaitDefault returns the shared SidebarWait coordinator.
+fn SidebarWaitDefault() SidebarWait {
+    SidebarWait {}
+}
+
+/// SidebarWaitChooseFile opens a file dialog while tracking a sidebar wait ticket.
+fn SidebarWaitChooseFile(anchor sit.Widget, dialog sit.FileDialog, parent Option<sit.Window>, $done fn(Option<String>, String) void) void {
+    const ticket = SidebarWaitDefault().Begin(anchor, gio.Gettext("Waiting for Files"), "folder-symbolic", fn() void {}, false, false)
+    const ticketCopy = ticket.copy()
+    const picking = dialog.Open(parent, .None)
+    SidebarDialogStart($picking, fn(res Result<String, sit.DialogError>) void capture($ticketCopy, $done) {
+            ticketCopy.End("")
+            match res {
+                Ok(path): { done(.Some(text.Copy(path)), "") }
+                Err(err): {
+                    var problem sit.DialogError = .Cancelled
+                    match err {
+                        Failed(msg): { problem = .Failed(text.Copy(msg)) }
+                        Cancelled: { problem = .Cancelled }
+                        Dismissed: { problem = .Dismissed }
+                    }
+                    done(.None, sit.DialogErrorMessage(problem))
+                }
+            }
+        })
+}
+
+/// SidebarWaitChooseFileAsync: the choose dialog reporting uri and whether one was picked.
+fn SidebarWaitChooseFileAsync(anchor sit.Widget, dialog sit.FileDialog, $done fn(String, bool) void) void {
+    SidebarWaitChooseFile(anchor, dialog, .None, fn(result Option<String>, errMsg String) void capture($done) {
+        discard errMsg
+        match result {
+            Some(uri): { done(uri, true) }
+            None: { done("", false) }
+        }
+    })
+}
+
+/// SidebarWaitSaveFile opens a save dialog while tracking a sidebar wait ticket.
+fn SidebarWaitSaveFile(anchor sit.Widget, dialog sit.FileDialog, parent Option<sit.Window>, $done fn(Option<String>, String) void) void {
+    const ticket = SidebarWaitDefault().Begin(anchor, gio.Gettext("Waiting for Files"), "folder-symbolic", fn() void {}, false, false)
+    const ticketCopy = ticket.copy()
+    const saving = dialog.Save(parent, .None)
+    SidebarDialogStart($saving, fn(res Result<String, sit.DialogError>) void capture($ticketCopy, $done) {
+            ticketCopy.End("")
+            match res {
+                Ok(path): { done(.Some(text.Copy(path)), "") }
+                Err(err): {
+                    var problem sit.DialogError = .Cancelled
+                    match err {
+                        Failed(msg): { problem = .Failed(text.Copy(msg)) }
+                        Cancelled: { problem = .Cancelled }
+                        Dismissed: { problem = .Dismissed }
+                    }
+                    done(.None, sit.DialogErrorMessage(problem))
+                }
+            }
+        })
+}
+
+/// SidebarWait manages active wait tickets for sidebar portals and dialogs.
+struct SidebarWait {
+    /// OnChanged registers a callback invoked when the ticket stack changes.
+    fn OnChanged(self, $cb fn() void) void {
+        discard self
+        var pending Option<fn() void> = .Some($cb)
+        sidebarWaitChangedHandlers.Edit(fn(&handlers sinty.Handlers) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            discard handlers.Add($found)
+        })
+    }
+
+    fn emitChanged(self) void {
+        discard self
+        var taken Option<sinty.HandlerBatch> = .None
+        sidebarWaitChangedHandlers.Edit(fn(&handlers sinty.Handlers) void capture(&taken) {
+            taken = .Some(handlers.Take())
+        })
+        const batch = taken else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        sidebarWaitChangedHandlers.Edit(fn(&handlers sinty.Handlers) void capture(&back) {
+            const restored = replace back with .None else { return }
+            handlers.Restore($restored)
+        })
+    }
+
+    /// Current returns the topmost active ticket or None.
+    fn Current(self) Option<SidebarWaitTicket> {
+        discard self
+        var found Option<SidebarWaitTicket> = .None
+        sidebarWaitTickets.Edit(fn(&tickets col.Vec<SidebarWaitTicket>) void capture(&found) {
+            const n = tickets.Len()
+            if n > 0 {
+                tickets.Visit(n - 1, fn(t SidebarWaitTicket) void capture(&found) {
+                        found = .Some(t.copy())
+                    })
+            }
+        })
+        found
+    }
+
+    /// Begin pushes a new wait ticket onto the stack.
+    fn Begin(self, anchor sit.Widget, label String, iconName String, $cancelFn fn() void, hasCancel bool, showsOwnStatus bool) SidebarWaitTicket {
+        const id = sidebarWaitTicketSeq.Edit(fn(&v u64) u64 {
+            v = v + 1
+            v + 0
+        })
+        const anchorRef = anchor.AsWidget()
+        sidebarWaitTicketStateSet(id, SidebarWaitTicketState {
+            Active = true
+            MainPage = ""
+            SettingsPage = ""
+            Scroll = 0.0
+            HasAnchor = true
+            Anchor = .Some(anchorRef)
+            HasCancel = hasCancel
+        })
+        if hasCancel {
+            const key = sidebarWaitTicketKey(id)
+            var pending Option<fn() void> = .Some($cancelFn)
+            sidebarWaitTicketCancels.Edit(fn(&t col.Map<sinty.Handlers>) void capture(key, &pending) {
+                var hs = sinty.NewHandlers()
+                const found = replace pending with .None else { return }
+                discard hs.Add($found)
+                t.Set(text.Copy(key), $hs)
+            })
+        }
+        const ticket = SidebarWaitTicket {
+            Label = text.Copy(label)
+            IconName = text.Copy(iconName)
+            ShowsOwnStatus = showsOwnStatus
+            Id = id
+        }
+        match anchorRef.GetRoot() {
+            Some(root): {
+                SidebarCaptureWaitStateForRoot(root.AsWidget(), ticket.copy())
+            }
+            None: {}
+        }
+        const pushed = ticket.copy()
+        sidebarWaitTickets.Edit(fn(&tickets col.Vec<SidebarWaitTicket>) void capture(pushed) {
+            tickets.Push(pushed.copy())
+        })
+        self.emitChanged()
+        ticket
+    }
+
+    fn finish(self, ticket SidebarWaitTicket, reveal bool) void {
+        const targetId = ticket.Id
+        sidebarWaitTickets.Edit(fn(&tickets col.Vec<SidebarWaitTicket>) void capture(targetId) {
+            var idx i32 = -1
+            var i i32 = 0
+            while i < tickets.Len() {
+                var matches = false
+                tickets.Visit(i, fn(t SidebarWaitTicket) void capture(targetId, &matches) {
+                        if t.Id == targetId { matches = true }
+                    })
+                if matches {
+                    idx = i
+                    break
+                }
+                i = i + 1
+            }
+            if idx >= 0 {
+                discard tickets.RemoveAt(idx)
+            }
+        })
+        const key = sidebarWaitTicketKey(targetId)
+        sidebarWaitTicketCancels.Edit(fn(&t col.Map<sinty.Handlers>) void capture(key) {
+            discard t.Remove(key)
+        })
+        self.emitChanged()
+        if reveal {
+            self.showTicket(ticket)
+        }
+    }
+
+    /// Cancel cancels the given or topmost wait ticket.
+    fn Cancel(self, ticket Option<SidebarWaitTicket>) void {
+        var target = sidebarWaitTicketCopyOpt(ticket)
+        if target.IsNone() { target = self.Current() }
+        match target {
+            Some(t): {
+                if !t.Active() { return }
+                t.runCancel()
+                t.End("")
+            }
+            None: {}
+        }
+    }
+
+    /// Reveal restores focus to the given or topmost wait ticket.
+    fn Reveal(self, ticket Option<SidebarWaitTicket>) void {
+        var target = sidebarWaitTicketCopyOpt(ticket)
+        if target.IsNone() { target = self.Current() }
+        match target {
+            Some(t): { self.showTicket(t) }
+            None: {}
+        }
+    }
+
+    fn showTicket(self, ticket SidebarWaitTicket) void {
+        discard self
+        const st = sidebarWaitTicketStateGet(ticket.Id)
+        if !st.HasAnchor { return }
+        const anchor = st.Anchor else { return }
+        const root = anchor.GetRoot() else { return }
+        if SidebarRestoreWaitStateForRoot(root.AsWidget(), ticket.copy()) {
+            return
+        }
+        match root.AsWindow() {
+            Some(win): { win.Present() }
+            None: {}
+        }
+    }
+}
+
+/// NewSidebarWaitBar creates the inline wait banner shown inside Sidebar.
+fn NewSidebarWaitBar() SidebarWaitBar {
+    const root = sit.NewBox(.Horizontal, 10)
+    root.AddCssClass("sidebar-wait-bar")
+    root.SetMarginStart(16)
+    root.SetMarginEnd(16)
+    root.SetMarginTop(12)
+
+    const spinner = sit.NewSpinner()
+    root.Append(spinner)
+
+    const label = sit.NewLabel("")
+    label.SetXalign(0.0)
+    label.SetHexpand(true)
+    label.SetEllipsize(sit.EllipsizeMode.End)
+    root.Append(label)
+
+    const cancelBtn = sit.NewButtonWithLabel(gio.Gettext("Cancel"))
+    cancelBtn.SetValign(sit.Align.Center)
+    discard cancelBtn.OnClicked(fn() void {
+        SidebarWaitDefault().Cancel(.None)
+    })
+    root.Append(cancelBtn)
+
+    const bar = SidebarWaitBar {
+        Root = root
+        Spinner = spinner
+        Label = label
+    }
+    SidebarWaitDefault().OnChanged(fn() void capture(bar) {
+        bar.sync()
+    })
+    bar.sync()
+    bar
+}
+
+/// SidebarWaitBar displays the current wait operation banner in the sidebar.
+struct SidebarWaitBar {
+    Root sit.Box
+    Spinner sit.Spinner
+    Label sit.Label
+
+    fn sync(self) void {
+        match SidebarWaitDefault().Current() {
+            Some(t): {
+                const vis = !t.ShowsOwnStatus
+                self.Root.SetVisible(vis)
+                self.Spinner.SetSpinning(vis)
+                self.Label.SetText(t.Label)
+            }
+            None: {
+                self.Root.SetVisible(false)
+                self.Spinner.SetSpinning(false)
+            }
+        }
+    }
+}
+
+/// NewSidebarWaitIndicator creates the top-bar pill indicator for pending sidebar waits.
+fn NewSidebarWaitIndicator() SidebarWaitIndicator {
+    const root = sit.NewBox(.Horizontal, 2)
+    root.SetValign(sit.Align.Center)
+    root.AddCssClass("sidebar-wait-indicator")
+
+    const revealBtn = sit.NewButton()
+    revealBtn.SetHasFrame(false)
+    revealBtn.AddCssClass("system-pill-button")
+
+    const box = sit.NewBox(.Horizontal, 6)
+    const spinner = sit.NewSpinner()
+    box.Append(spinner)
+    const label = sit.NewLabel("")
+    box.Append(label)
+    revealBtn.SetChild(box)
+    discard revealBtn.OnClicked(fn() void {
+        SidebarWaitDefault().Reveal(.None)
+    })
+    root.Append(revealBtn)
+
+    const cancelBtn = sit.NewButtonFromIconName("window-close-symbolic")
+    cancelBtn.SetHasFrame(false)
+    cancelBtn.AddCssClass("system-pill-button")
+    cancelBtn.SetTooltipText(gio.Gettext("Cancel"))
+    cancelBtn.UpdateProperty(.Label, sit.AccessibleString(gio.Gettext("Cancel")))
+    discard cancelBtn.OnClicked(fn() void {
+        SidebarWaitDefault().Cancel(.None)
+    })
+    root.Append(cancelBtn)
+
+    const ind = SidebarWaitIndicator {
+        Root = root
+        Spinner = spinner
+        Label = label
+        RevealBtn = revealBtn
+    }
+    SidebarWaitDefault().OnChanged(fn() void capture(ind) {
+        ind.sync()
+    })
+    ind.sync()
+    ind
+}
+
+/// SidebarWaitIndicator shows a compact spinner pill in the panel while a sidebar wait is active.
+struct SidebarWaitIndicator {
+    Root sit.Box
+    Spinner sit.Spinner
+    Label sit.Label
+    RevealBtn sit.Button
+
+    fn sync(self) void {
+        match SidebarWaitDefault().Current() {
+            Some(t): {
+                self.Root.SetVisible(true)
+                self.Spinner.SetSpinning(true)
+                self.Label.SetText(t.Label)
+                self.RevealBtn.SetTooltipText(gio.Gettext("Show where this is waiting"))
+                self.RevealBtn.UpdateProperty(.Label, sit.AccessibleString(t.Label))
+            }
+            None: {
+                self.Root.SetVisible(false)
+                self.Spinner.SetSpinning(false)
+            }
+        }
+    }
+}

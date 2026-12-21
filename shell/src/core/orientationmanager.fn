@@ -1,0 +1,408 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+
+fn orientationLockKey() String { "orientation-lock" }
+
+fn orientationPowerName() String { "dev.sinty.Power1" }
+
+fn orientationPowerPath() String { "/dev/sinty/Power1" }
+
+struct orientationManagerState {
+    constructed bool
+    settings Option<gio.Settings>
+    systemBus Option<sinty.Bus>
+    available bool
+    claimed bool
+    claiming bool
+    orientation String
+    baseTransforms col.Map<i32>
+    availableChanged sinty.Handlers
+    lockedChanged sinty.Handlers
+}
+
+@threadlocal
+var orientationManager orientationManagerState = orientationManagerState {
+    constructed = false settings = .None systemBus = .None available = false
+    claimed = false claiming = false orientation = "undefined"
+    baseTransforms = col.NewMap<i32>()
+    availableChanged = sinty.NewHandlers()
+    lockedChanged = sinty.NewHandlers()
+}
+
+fn orientationMonitorAt(list col.Vec<DisplayMonitor>, index i32) DisplayMonitor {
+    var found = DisplayMonitor { id = 0 }
+    list.Visit(index, fn(m DisplayMonitor) void capture(&found) { found = DisplayMonitor { id = m.id } })
+    found
+}
+
+/// OrientationManager.
+struct OrientationManager {
+    fn share(self) OrientationManager {
+        discard self
+        OrientationManager {}
+    }
+}
+
+/// OrientationManager.get_default.
+fn OrientationManagerDefault() OrientationManager {
+    const constructed = orientationManager.Edit(fn(&s orientationManagerState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    const mgr = OrientationManager {}
+    if constructed return mgr
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    orientationManager.Edit(fn(&s orientationManagerState) void capture(settings) {
+        s.settings = .Some(settings)
+    })
+    if gio.SchemaHasKey("dev.sinty.desktop", orientationLockKey()) {
+        discard settings.OnChanged(orientationLockKey(), fn(k String) void capture(mgr) {
+            discard k
+            mgr.emitLockedChanged()
+            mgr.sync()
+        })
+    }
+    discard sinty.FormFactorDefault().OnChanged(fn(kind sinty.FormFactorKind) void capture(mgr) {
+        discard kind
+        mgr.sync()
+    })
+    discard sinty.FoldDefault().OnChanged(fn(posture sinty.FoldPosture) void capture(mgr) {
+        discard posture
+        mgr.sync()
+    })
+    discard DisplayManagerDefault().OnMonitorsChanged(fn() void capture(mgr) {
+        const claimed = orientationManager.Edit(fn(&s orientationManagerState) bool { s.claimed })
+        if claimed { mgr.rotate() }
+    })
+    mgr.watch()
+    mgr
+}
+
+/// OrientationManager.transform_for.
+fn OrientationManagerTransformFor(orientation String) i32 {
+    if orientation == "left-up" return 1
+    if orientation == "bottom-up" return 2
+    if orientation == "right-up" return 3
+    0
+}
+
+/// OrientationManager.composed.
+fn OrientationManagerComposed(baseTransform i32, turn i32) i32 {
+    var flipped = 0
+    if baseTransform >= 4 { flipped = 4 }
+    flipped + (baseTransform - flipped + turn) % 4
+}
+
+methods OrientationManager {
+    /// OrientationManager.available.
+    fn Available(self) bool {
+        discard self
+        orientationManager.Edit(fn(&s orientationManagerState) bool { s.available })
+    }
+
+    /// OrientationManager.locked (get).
+    fn Locked(self) bool {
+        discard self
+        if !gio.SchemaHasKey("dev.sinty.desktop", orientationLockKey()) return false
+        const settings = orientationManager.Edit(fn(&s orientationManagerState) Option<gio.Settings> { s.settings }) else { return false }
+        settings.GetBoolean(orientationLockKey())
+    }
+
+    /// OrientationManager.locked (set).
+    fn SetLocked(self, value bool) void {
+        discard self
+        if !gio.SchemaHasKey("dev.sinty.desktop", orientationLockKey()) return
+        const settings = orientationManager.Edit(fn(&s orientationManagerState) Option<gio.Settings> { s.settings }) else { return }
+        discard settings.SetBoolean(orientationLockKey(), value)
+    }
+
+    /// OrientationManager.notify["available"].
+    fn OnAvailableChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        orientationManager.Edit(fn(&s orientationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.availableChanged.Add($callback)
+        })
+    }
+
+    /// OrientationManager.notify["locked"].
+    fn OnLockedChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        orientationManager.Edit(fn(&s orientationManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.lockedChanged.Add($callback)
+        })
+    }
+
+    fn emitAvailableChanged(self) void {
+        discard self
+        const handlers = orientationManager.Edit(fn(&s orientationManagerState) sinty.HandlerBatch { s.availableChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        orientationManager.Edit(fn(&s orientationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.availableChanged.Restore($restored)
+        })
+    }
+
+    fn emitLockedChanged(self) void {
+        discard self
+        const handlers = orientationManager.Edit(fn(&s orientationManagerState) sinty.HandlerBatch { s.lockedChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        orientationManager.Edit(fn(&s orientationManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.lockedChanged.Restore($restored)
+        })
+    }
+
+    fn setAvailable(self, value bool) void {
+        const changed = orientationManager.Edit(fn(&s orientationManagerState) bool capture(value) {
+            if s.available == value return false
+            s.available = value
+            true
+        })
+        if changed { self.emitAvailableChanged() }
+    }
+
+    fn wanted(self) bool {
+        if !self.Available() || self.Locked() return false
+        const kind = sinty.FormFactorCurrent()
+        match kind {
+            Tablet: true
+            Phone: true
+            _: false
+        }
+    }
+
+    fn watch(self) void {
+        const bus = sinty.SystemBus() else { return }
+        orientationManager.Edit(fn(&s orientationManagerState) void capture(bus) {
+            s.systemBus = .Some(bus)
+        })
+        const mgr = self.share()
+        discard bus.SubscribeWith(orientationPowerName(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            orientationPowerPath(), "", 0, fn(sender String, args sinty.Variant) void capture(mgr) {
+                discard sender
+                const changed = args.At(1)
+                match changed.Lookup("HasAccelerometer") {
+                    Some(has): {
+                        if has.Bool() != mgr.Available() {
+                            mgr.setAvailable(has.Bool())
+                            mgr.sync()
+                        }
+                    }
+                    None: {}
+                }
+                match changed.Lookup("Orientation") {
+                    Some(turned): { mgr.changedTo(turned.Text()) }
+                    None: {}
+                }
+            })
+        self.property("HasAccelerometer", fn(val Option<sinty.Variant>) void capture(mgr) {
+            var avail = false
+            match val {
+                Some(v): {
+                    if v.Is("b") { avail = v.Bool() }
+                }
+                None: {}
+            }
+            mgr.setAvailable(avail)
+            mgr.sync()
+        })
+    }
+
+    fn property(self, name String, $done fn(Option<sinty.Variant>) void) void {
+        discard self
+        const bus = orientationManager.Edit(fn(&s orientationManagerState) Option<sinty.Bus> { s.systemBus }) else {
+            done(.None)
+            return
+        }
+        bus.CallWith(orientationPowerName(), orientationPowerPath(), "org.freedesktop.DBus.Properties", "Get",
+            sinty.VariantTuple2(sinty.VariantText(orientationPowerName()), sinty.VariantText(name)),
+            0, 5000, fn(reply Option<sinty.Variant>, failure String) void capture($done) {
+                discard failure
+                match reply {
+                    Some(v): { done(.Some(v.At(0).Unboxed())) }
+                    None: { done(.None) }
+                }
+            })
+    }
+
+    fn sync(self) void {
+        const ready = orientationManager.Edit(fn(&s orientationManagerState) bool {
+            s.systemBus.IsSome() && !s.claiming
+        })
+        if !ready return
+        const want = self.wanted()
+        const claimed = orientationManager.Edit(fn(&s orientationManagerState) bool { s.claimed })
+        if want && !claimed {
+            self.claim()
+            return
+        }
+        if !want && claimed {
+            self.release()
+        }
+    }
+
+    fn claim(self) void {
+        const bus = orientationManager.Edit(fn(&s orientationManagerState) Option<sinty.Bus> { s.systemBus }) else { return }
+        orientationManager.Edit(fn(&s orientationManagerState) void { s.claiming = true })
+        const mgr = self.share()
+        bus.CallWith(orientationPowerName(), orientationPowerPath(), orientationPowerName(), "ClaimOrientation",
+            sinty.VariantTuple0(), 0, 5000, fn(reply Option<sinty.Variant>, failure String) void capture(mgr) {
+                match reply {
+                    Some(_): {
+                        orientationManager.Edit(fn(&s orientationManagerState) void { s.claimed = true })
+                        mgr.rememberBase()
+                        mgr.property("Orientation", fn(now Option<sinty.Variant>) void capture(mgr) {
+                                match now {
+                                    Some(v): {
+                                        if v.Is("s") { mgr.changedTo(v.Text()) }
+                                    }
+                                    None: {}
+                                }
+                                orientationManager.Edit(fn(&s orientationManagerState) void { s.claiming = false })
+                                const claimed = orientationManager.Edit(fn(&s orientationManagerState) bool { s.claimed })
+                                if claimed != mgr.wanted() { mgr.sync() }
+                            })
+                    }
+                    None: {
+                        sit.Warning("", "OrientationManager: " + failure)
+                        orientationManager.Edit(fn(&s orientationManagerState) void { s.claiming = false })
+                        const claimed = orientationManager.Edit(fn(&s orientationManagerState) bool { s.claimed })
+                        if claimed != mgr.wanted() { mgr.sync() }
+                    }
+                }
+            })
+    }
+
+    fn release(self) void {
+        orientationManager.Edit(fn(&s orientationManagerState) void {
+            s.claiming = true
+            s.claimed = false
+            s.orientation = "undefined"
+        })
+        self.restoreBase()
+        const bus = orientationManager.Edit(fn(&s orientationManagerState) Option<sinty.Bus> { s.systemBus }) else {
+            orientationManager.Edit(fn(&s orientationManagerState) void { s.claiming = false })
+            return
+        }
+        const mgr = self.share()
+        bus.CallWith(orientationPowerName(), orientationPowerPath(), orientationPowerName(), "ReleaseOrientation",
+            sinty.VariantTuple0(), 0, 5000, fn(reply Option<sinty.Variant>, failure String) void capture(mgr) {
+                discard reply
+                if failure != "" { sit.Warning("", "OrientationManager: " + failure) }
+                orientationManager.Edit(fn(&s orientationManagerState) void { s.claiming = false })
+                const claimed = orientationManager.Edit(fn(&s orientationManagerState) bool { s.claimed })
+                if claimed != mgr.wanted() { mgr.sync() }
+            })
+    }
+
+    fn changedTo(self, next String) void {
+        const shouldRotate = orientationManager.Edit(fn(&s orientationManagerState) bool capture(next) {
+            if !s.claimed || text.Equal(next, "undefined") || text.Equal(next, s.orientation) return false
+            s.orientation = text.Copy(next)
+            true
+        })
+        if shouldRotate { self.rotate() }
+    }
+
+    fn isPanel(self, m DisplayMonitor) bool {
+        discard self
+        const name = m.Name()
+        if sinty.FoldIsBuiltin(name) return true
+        const fold = sinty.FoldDefault()
+        if !fold.Foldable() return false
+        var w = 0
+        var h = 0
+        match m.CurrentMode() {
+            Some(mode): {
+                w = mode.Width
+                h = mode.Height
+            }
+            None: {}
+        }
+        fold.IsInnerOutput(name, w, h) || fold.IsCoverOutput(name, w, h)
+    }
+
+    fn rememberBase(self) void {
+        orientationManager.Edit(fn(&s orientationManagerState) void { s.baseTransforms = col.NewMap<i32>() })
+        const monitors = DisplayManagerDefault().GetMonitors()
+        var i = 0
+        while i < monitors.Len() {
+            const m = orientationMonitorAt(monitors, i)
+            i += 1
+            if self.isPanel(m) {
+                const name = m.Name()
+                const transform = m.Transform()
+                orientationManager.Edit(fn(&s orientationManagerState) void capture(name, transform) {
+                    s.baseTransforms.Set(name, transform)
+                })
+            }
+        }
+    }
+
+    fn rotate(self) void {
+        const orientation = orientationManager.Edit(fn(&s orientationManagerState) String { text.Copy(s.orientation) })
+        if orientation == "undefined" return
+        const dm = DisplayManagerDefault()
+        const monitors = dm.GetMonitors()
+        var changed = false
+        var i = 0
+        while i < monitors.Len() {
+            const m = orientationMonitorAt(monitors, i)
+            i += 1
+            if !self.isPanel(m) || !m.Enabled() continue
+            const name = m.Name()
+            const curTransform = m.Transform()
+            const baseTransform = orientationManager.Edit(fn(&s orientationManagerState) i32 capture(name, curTransform) {
+                if !s.baseTransforms.Has(name) { s.baseTransforms.Set(text.Copy(name), curTransform) }
+                var found = curTransform
+                discard s.baseTransforms.Visit(name, fn(v i32) void capture(&found) { found = v })
+                found
+            })
+            const wantedTransform = OrientationManagerComposed(baseTransform, OrientationManagerTransformFor(orientation))
+            if curTransform == wantedTransform continue
+            m.SetTransform(wantedTransform)
+            changed = true
+        }
+        if !changed return
+        dm.ApplyConfiguration()
+    }
+
+    fn restoreBase(self) void {
+        discard self
+        const dm = DisplayManagerDefault()
+        const monitors = dm.GetMonitors()
+        var changed = false
+        var i = 0
+        while i < monitors.Len() {
+            const m = orientationMonitorAt(monitors, i)
+            i += 1
+            const name = m.Name()
+            var has = false
+            var original = 0
+            orientationManager.Edit(fn(&s orientationManagerState) void capture(name, &has, &original) {
+                if s.baseTransforms.Has(name) {
+                    has = true
+                    discard s.baseTransforms.Visit(name, fn(v i32) void capture(&original) { original = v })
+                }
+            })
+            if !has continue
+            if m.Transform() == original continue
+            m.SetTransform(original)
+            changed = true
+        }
+        orientationManager.Edit(fn(&s orientationManagerState) void { s.baseTransforms = col.NewMap<i32>() })
+        if changed { dm.ApplyConfiguration() }
+    }
+}

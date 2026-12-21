@@ -1,0 +1,698 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.text
+import std.format as format
+
+@threadlocal
+var calendarViewSeq u64 = 0
+
+@threadlocal
+var calendarViewStates col.Map<CalendarViewState> = col.NewMap<CalendarViewState>()
+
+struct CalendarViewState {
+    CurrentDate gio.DateTime
+    SelectedDate gio.DateTime
+    HasSelected bool
+    CurrentEvents col.Vec<sinty.CalendarEvent>
+}
+
+fn nextCalendarViewId() u64 {
+    var out u64 = 0
+    calendarViewSeq.Edit(fn(&v u64) void capture(&out) {
+        v = v + 1
+        out = v + 0
+    })
+    out
+}
+
+fn cloneCalendarViewState(st CalendarViewState) CalendarViewState {
+    var copied = col.NewVec<sinty.CalendarEvent>()
+    st.CurrentEvents.Each(fn(idx i32, evt sinty.CalendarEvent) void capture(&copied) {
+        discard idx
+        copied.Push(evt.Clone())
+    })
+    CalendarViewState {
+        CurrentDate = st.CurrentDate.Clone()
+        SelectedDate = st.SelectedDate.Clone()
+        HasSelected = st.HasSelected
+        CurrentEvents = copied
+    }
+}
+
+fn calendarViewStateOf(id u64) Option<CalendarViewState> {
+    var out Option<CalendarViewState> = .None
+    calendarViewStates.Edit(fn(&table col.Map<CalendarViewState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st CalendarViewState) void capture(&out) {
+                out = .Some(cloneCalendarViewState(st))
+            })
+    })
+    out
+}
+
+fn calendarViewChange(id u64, apply fn(&CalendarViewState) void) void {
+    calendarViewStates.Edit(fn(&table col.Map<CalendarViewState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), fn(&st CalendarViewState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+/// NewCalendarView creates a CalendarView widget.
+fn NewCalendarView() CalendarView {
+    const id = nextCalendarViewId()
+    const now = gio.NewDateTimeNowLocal() else { panic("failed to get local time") }
+    calendarViewStates.Edit(fn(&table col.Map<CalendarViewState>) void capture(id, $now) {
+        table.Set(format.U64(id), CalendarViewState {
+            CurrentDate = now.Clone()
+            SelectedDate = now.Clone()
+            HasSelected = false
+            CurrentEvents = col.NewVec<sinty.CalendarEvent>()
+        })
+    })
+
+    const root = sit.NewBox(sit.Orientation.Vertical, 12)
+    root.AddCssClass("singularity-calendar")
+
+    const mgr = sinty.CalendarManagerDefault()
+    const monthLbl = sit.NewLabel("")
+    monthLbl.AddCssClass("title-4")
+    monthLbl.SetWidthChars(15)
+    monthLbl.SetJustify(sit.Justification.Center)
+
+    const grid = sit.NewGrid()
+    grid.SetColumnSpacing(4)
+    grid.SetRowSpacing(4)
+    grid.SetHalign(sit.Align.Center)
+
+    const eventsGroup = sinty.NewPreferencesGroup(gio.Gettext("Events"))
+    eventsGroup.Root.SetMarginTop(16)
+
+    const cv = CalendarView {
+        Root = root
+        MonthLabel = monthLbl
+        CalendarGrid = grid
+        Manager = mgr
+        EventsGroup = eventsGroup
+        Id = id
+    }
+    cv.buildHeader()
+    root.Append(grid)
+    root.Append(eventsGroup.Root)
+    const cvForEvents = cv.share()
+    discard mgr.OnEventsChanged(fn() void capture(cvForEvents) {
+        cvForEvents.refreshView()
+    })
+    cv.refreshView()
+    cv
+}
+
+/// CalendarView displays a monthly calendar grid and the selected day's events.
+struct CalendarView {
+    Root sit.Box
+    MonthLabel sit.Label
+    CalendarGrid sit.Grid
+    Manager sinty.CalendarManager
+    EventsGroup sinty.PreferencesGroup
+    Id u64
+
+    fn share(self) CalendarView {
+        CalendarView {
+            Root = self.Root
+            MonthLabel = self.MonthLabel
+            CalendarGrid = self.CalendarGrid
+            Manager = self.Manager
+            EventsGroup = self.EventsGroup
+            Id = self.Id
+        }
+    }
+
+    fn buildHeader(self) void {
+        const header = sit.NewBox(sit.Orientation.Horizontal, 12)
+        header.SetHalign(sit.Align.Center)
+        header.SetMarginBottom(8)
+
+        const prevBtn = sit.NewButtonFromIconName("go-previous-symbolic")
+        prevBtn.AddCssClass("flat")
+        prevBtn.AddCssClass("circular")
+        const cvPrev = self.share()
+        discard prevBtn.OnClicked(fn() void capture(cvPrev) {
+            calendarViewChange(cvPrev.Id, fn(&st CalendarViewState) void {
+                    match st.CurrentDate.AddMonths(-1) {
+                        Some(d): { st.CurrentDate = d }
+                        None: {}
+                    }
+                })
+            cvPrev.refreshView()
+        })
+
+        const nextBtn = sit.NewButtonFromIconName("go-next-symbolic")
+        nextBtn.AddCssClass("flat")
+        nextBtn.AddCssClass("circular")
+        const cvNext = self.share()
+        discard nextBtn.OnClicked(fn() void capture(cvNext) {
+            calendarViewChange(cvNext.Id, fn(&st CalendarViewState) void {
+                    match st.CurrentDate.AddMonths(1) {
+                        Some(d): { st.CurrentDate = d }
+                        None: {}
+                    }
+                })
+            cvNext.refreshView()
+        })
+
+        header.Append(prevBtn)
+        header.Append(self.MonthLabel)
+        header.Append(nextBtn)
+        self.Root.Append(header)
+    }
+
+    fn refreshView(self) void {
+        const st = calendarViewStateOf(self.Id) else { return }
+        const monthText = match st.CurrentDate.Format("%B %Y") {
+            Some(s): s
+            None: ""
+        }
+        self.MonthLabel.SetText(monthText)
+
+        var child = self.CalendarGrid.GetFirstChild()
+        while true {
+            const c = child else { break }
+            const nxt = c.GetNextSibling()
+            self.CalendarGrid.Remove(c)
+            child = nxt
+        }
+
+        const days = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+        var i usize = 0
+        var colIdx i32 = 0
+        while i < 7 {
+            const lbl = sit.NewLabel(days[i])
+            lbl.AddCssClass("dim-label")
+            self.CalendarGrid.Attach(lbl, colIdx, 0, 1, 1)
+            i = i + 1
+            colIdx = colIdx + 1
+        }
+
+        const firstDay = gio.NewDateTimeLocal(st.CurrentDate.GetYear(), st.CurrentDate.GetMonth(), 1, 0, 0, 0.0) else { return }
+        const startWeekday = firstDay.GetDayOfWeek() % 7
+        const daysInMonth = self.getDaysInMonth(st.CurrentDate.GetYear(), st.CurrentDate.GetMonth())
+        const endOfMonth = firstDay.AddDays(daysInMonth) else { return }
+
+        const cv = self.share()
+        self.Manager.GetEvents(firstDay, endOfMonth, fn($events col.Vec<sinty.CalendarEvent>) void capture(cv, startWeekday, daysInMonth) {
+            cv.drawMonth($events, startWeekday, daysInMonth)
+        })
+    }
+
+    fn drawMonth(self, $events col.Vec<sinty.CalendarEvent>, startOffset i32, daysCount i32) void {
+        const st = calendarViewStateOf(self.Id) else { return }
+
+        var row i32 = 1
+        var colIdx i32 = startOffset
+        const today = gio.NewDateTimeNowLocal() else { return }
+        const isCurrentMonth = today.GetYear() == st.CurrentDate.GetYear() && today.GetMonth() == st.CurrentDate.GetMonth()
+        const month = st.CurrentDate.GetMonth()
+        const year = st.CurrentDate.GetYear()
+
+        var day i32 = 1
+        while day <= daysCount {
+            const btn = sit.NewButton()
+            btn.AddCssClass("calendar-day-btn")
+            btn.AddCssClass("flat")
+            if isCurrentMonth && day == today.GetDayOfMonth() {
+                btn.AddCssClass("today")
+            }
+
+            var hasEvent = false
+            events.Each(fn(idx i32, evt sinty.CalendarEvent) void capture(year, month, day, &hasEvent) {
+                discard idx
+                if evt.StartTime.GetYear() == year && evt.StartTime.GetMonth() == month && evt.StartTime.GetDayOfMonth() == day {
+                    hasEvent = true
+                }
+            })
+
+            const overlay = sit.NewOverlay()
+            const lbl = sit.NewLabel(format.I32(day))
+            overlay.SetChild(lbl)
+            if hasEvent {
+                const dot = sit.NewBox(sit.Orientation.Horizontal, 0)
+                dot.SetSizeRequest(4, 4)
+                dot.AddCssClass("event-dot")
+                dot.SetHalign(sit.Align.Center)
+                dot.SetValign(sit.Align.End)
+                dot.SetMarginBottom(1)
+                overlay.AddOverlay(dot)
+            }
+            btn.SetChild(overlay)
+            const clickedDay = day
+            const cv = self.share()
+            discard btn.OnClicked(fn() void capture(cv, clickedDay) {
+                cv.selectDay(clickedDay)
+            })
+            self.CalendarGrid.Attach(btn, colIdx, row, 1, 1)
+            colIdx = colIdx + 1
+            if colIdx > 6 {
+                colIdx = 0
+                row = row + 1
+            }
+            day = day + 1
+        }
+
+        var pendingEvents Option<col.Vec<sinty.CalendarEvent>> = .Some($events)
+        calendarViewChange(self.Id, fn(&st CalendarViewState) void capture(&pendingEvents, isCurrentMonth, $today) {
+            const taken = replace pendingEvents with .None else { return }
+            st.CurrentEvents = taken
+            if !st.HasSelected && isCurrentMonth {
+                match gio.NewDateTimeLocal(today.GetYear(), today.GetMonth(), today.GetDayOfMonth(), 0, 0, 0.0) {
+                    Some(d): { st.SelectedDate = d }
+                    None: { st.SelectedDate = today.Clone() }
+                }
+                st.HasSelected = true
+            }
+        })
+        self.updateEventsDisplay()
+    }
+
+    fn getDaysInMonth(self, year i32, month i32) i32 {
+        discard self
+        if month == 12 {
+            return 31
+        }
+        const nextMonth = gio.NewDateTimeLocal(year, month + 1, 1, 0, 0, 0.0) else { return 30 }
+        const thisMonth = gio.NewDateTimeLocal(year, month, 1, 0, 0, 0.0) else { return 30 }
+        const usPerDay i64 = 86400000000
+        match i32.From(nextMonth.Difference(thisMonth) / usPerDay) {
+            Ok(days): days
+            Err(_): 30
+        }
+    }
+
+    fn selectDay(self, day i32) void {
+        calendarViewChange(self.Id, fn(&st CalendarViewState) void capture(day) {
+            match gio.NewDateTimeLocal(st.CurrentDate.GetYear(), st.CurrentDate.GetMonth(), day, 0, 0, 0.0) {
+                Some(d): {
+                    st.SelectedDate = d
+                    st.HasSelected = true
+                }
+                None: {}
+            }
+        })
+        self.updateEventsDisplay()
+    }
+
+    fn updateEventsDisplay(self) void {
+        self.EventsGroup.Clear()
+        const st = calendarViewStateOf(self.Id) else { return }
+        if !st.HasSelected {
+            self.EventsGroup.SetTitle(gio.Gettext("Events"))
+            return
+        }
+        const dateTitle = match st.SelectedDate.Format("%B %d, %Y") {
+            Some(s): s
+            None: ""
+        }
+        self.EventsGroup.SetTitle(gio.StrdupPrintf(gio.Gettext("Events - %s"), [gio.PrintfS(dateTitle)]))
+
+        const selYear = st.SelectedDate.GetYear()
+        const selMonth = st.SelectedDate.GetMonth()
+        const selDay = st.SelectedDate.GetDayOfMonth()
+        var dayEvents = col.NewVec<sinty.CalendarEvent>()
+        st.CurrentEvents.Each(fn(idx i32, evt sinty.CalendarEvent) void capture(selYear, selMonth, selDay, &dayEvents) {
+            discard idx
+            if evt.StartTime.GetYear() == selYear && evt.StartTime.GetMonth() == selMonth && evt.StartTime.GetDayOfMonth() == selDay {
+                dayEvents.Push(evt.Clone())
+            }
+        })
+
+        if dayEvents.Len() == 0 {
+            const noEventsRow = sinty.NewPreferencesRow()
+            noEventsRow.Row.SetActivatable(false)
+            const empty = sinty.NewStatusPage("x-office-calendar-symbolic", gio.Gettext("No Events"), gio.Gettext("Nothing is planned for this day."))
+            empty.SetCompact(true)
+            if gio.NewDesktopAppInfo("dev.sinty.calendar.desktop").IsSome() {
+                const open = sit.NewButtonWithLabel(gio.Gettext("Open Calendar"))
+                open.AddCssClass("pill")
+                const cvOpen = self.share()
+                discard open.OnClicked(fn() void capture(cvOpen) {
+                    cvOpen.openCalendarApp()
+                })
+                empty.SetChild(.Some(open.AsWidget()))
+            }
+            noEventsRow.Row.SetChild(empty.Root)
+            self.EventsGroup.AddRow(noEventsRow.Row)
+        } else {
+            const cv = self.share()
+            const group = self.EventsGroup
+            dayEvents.Each(fn(idx i32, evt sinty.CalendarEvent) void capture(cv, group) {
+                var timeStr = match evt.StartTime.Format("%H:%M") {
+                    Some(s): s
+                    None: ""
+                }
+                if evt.AllDay {
+                    timeStr = "All day"
+                }
+                const row = sinty.NewPreferencesRow()
+                const hbox = sit.NewBox(sit.Orientation.Horizontal, 8)
+                hbox.SetMarginTop(8)
+                hbox.SetMarginBottom(8)
+                hbox.SetMarginStart(12)
+                hbox.SetMarginEnd(12)
+
+                const colorBox = sit.NewBox(sit.Orientation.Horizontal, 0)
+                colorBox.SetSizeRequest(4, 24)
+                const colorClass = "event-color-indicator-" + format.I32(idx)
+                const provider = sit.NewCssProvider()
+                provider.LoadFromString("." + colorClass + " { background-color: " + evt.Color + "; border-radius: 2px; }")
+                colorBox.AddCssClass(colorClass)
+                sit.StyleContextAddProviderForDisplay(colorBox.GetDisplay(), provider, sit.StyleProviderPriorityApplication())
+                hbox.Append(colorBox)
+
+                const textBox = sit.NewBox(sit.Orientation.Vertical, 2)
+                textBox.SetHexpand(true)
+                const titleLbl = sit.NewLabel(evt.Title)
+                titleLbl.SetHalign(sit.Align.Start)
+                titleLbl.AddCssClass("title")
+                const timeLbl = sit.NewLabel(timeStr)
+                timeLbl.SetHalign(sit.Align.Start)
+                timeLbl.AddCssClass("dim-label")
+                timeLbl.AddCssClass("caption")
+                textBox.Append(titleLbl)
+                textBox.Append(timeLbl)
+                hbox.Append(textBox)
+
+                const canWrite = cv.writableFor(evt).IsSome()
+                const editBtn = sit.NewButtonFromIconName("edit-symbolic")
+                editBtn.AddCssClass("flat")
+                editBtn.SetTooltipText(gio.Gettext("Edit event"))
+                editBtn.SetSensitive(canWrite)
+                const evtForEdit = evt.Clone()
+                discard editBtn.OnClicked(fn() void capture(cv, $evtForEdit) {
+                        if cv.needsCalendarApp(evtForEdit) {
+                            cv.openCalendarApp()
+                        } else {
+                            cv.showEventDialog(evtForEdit.Clone(), true)
+                        }
+                    })
+                hbox.Append(editBtn)
+
+                const delBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+                delBtn.AddCssClass("flat")
+                delBtn.SetTooltipText(gio.Gettext("Delete event"))
+                delBtn.SetSensitive(canWrite)
+                const evtForDel = evt.Clone()
+                discard delBtn.OnClicked(fn() void capture(cv, $evtForDel) {
+                        cv.deleteEvent(evtForDel)
+                    })
+                hbox.Append(delBtn)
+
+                row.Row.SetChild(hbox)
+                group.AddRow(row.Row)
+            })
+        }
+
+        const addRow = sinty.NewPreferencesRow()
+        const addBtn = sit.NewButtonWithLabel(gio.Gettext("Add Event"))
+        addBtn.AddCssClass("flat")
+        addBtn.SetMarginTop(8)
+        addBtn.SetMarginBottom(8)
+        addBtn.SetMarginStart(12)
+        addBtn.SetMarginEnd(12)
+        const cvAdd = self.share()
+        discard addBtn.OnClicked(fn() void capture(cvAdd) {
+            const now = gio.NewDateTimeNowLocal()
+            match now {
+                Some(n): cvAdd.showEventDialog(sinty.NewCalendarEvent(n, n), false)
+                None: {}
+            }
+        })
+        addRow.Row.SetChild(addBtn)
+        self.EventsGroup.AddRow(addRow.Row)
+    }
+
+    fn writableFor(self, evt sinty.CalendarEvent) Option<sinty.WritableCalendarProvider> {
+        var id = "local-provider"
+        if evt.CalendarId != "" {
+            id = text.Copy(evt.CalendarId)
+        }
+        match self.Manager.GetProvider(id) {
+            Some(p): p.Writable()
+            None: .None
+        }
+    }
+
+    fn needsCalendarApp(self, evt sinty.CalendarEvent) bool {
+        discard self
+        evt.IsRecurring() || evt.Attendees.Len() > 0
+    }
+
+    fn openCalendarApp(self) void {
+        discard self
+        const info = gio.NewDesktopAppInfo("dev.sinty.calendar.desktop") else { return }
+        discard info.Launch(col.NewVec<String>())
+    }
+
+    fn deleteEvent(self, evt sinty.CalendarEvent) void {
+        const provider = self.writableFor(evt) else { return }
+        const master = provider.FindEvent(evt.Id) else { return }
+        if master.IsRecurring() {
+            const sinty.CalendarEvent {
+                Id as evId
+                Title as evTitle
+                Description as evDesc
+                StartTime as evStart
+                EndTime as evEnd
+                Color as evColor
+                AllDay as evAllDay
+                Location as evLoc
+                Recurrence as evRec
+                Exdates as evEx
+                Organizer as evOrg
+                OrganizerName as evOrgName
+                Attendees as evAtt
+                Alarms as evAlarms
+                CalendarId as evCalId
+                OccurrenceStart as occStart
+            } = evt.Clone()
+            discard evId
+            discard evTitle
+            discard evDesc
+            discard evStart
+            discard evEnd
+            discard evColor
+            discard evAllDay
+            discard evLoc
+            discard evRec
+            discard evEx
+            discard evOrg
+            discard evOrgName
+            discard evAtt
+            discard evAlarms
+            discard evCalId
+            match occStart {
+                Some(occ): {
+                    match occ.FormatIso8601() {
+                        Some(stamp): {
+                            var updated = master.Clone()
+                            var nextEx = sinty.CalendarCopyTexts(updated.Exdates)
+                            nextEx.Append($stamp)
+                            updated.Exdates = nextEx
+                            provider.UpdateEvent(updated)
+                        }
+                        None: {}
+                    }
+                }
+                None: {
+                    provider.DeleteEvent(evt.Id)
+                }
+            }
+        } else {
+            provider.DeleteEvent(evt.Id)
+        }
+    }
+
+    fn defaultCalendarId(self) String {
+        if gio.SettingsSchemaLookup("dev.sinty.calendar").IsSome() {
+            const s = gio.NewSettings("dev.sinty.calendar")
+            const id = s.GetString("default-calendar")
+            const writable = match self.Manager.GetProvider(id) {
+                Some(p): p.Writable().IsSome()
+                None: false
+            }
+            if writable {
+                return id
+            }
+        }
+        "local-provider"
+    }
+
+    fn showEventDialog(self, existing sinty.CalendarEvent, hasExisting bool) void {
+        const app = sit.ApplicationGetDefault() else { return }
+        const dlg = sinty.NewShellDialog(.Some(app))
+        dlg.Window.SetDefaultSize(360, -1)
+
+        const box = sit.NewBox(sit.Orientation.Vertical, 16)
+        box.SetMarginTop(24)
+        box.SetMarginBottom(24)
+        box.SetMarginStart(24)
+        box.SetMarginEnd(24)
+
+        const titleEntry = sit.NewEntry()
+        titleEntry.SetPlaceholderText(gio.Gettext("Event title"))
+        if hasExisting {
+            titleEntry.SetText(existing.Title)
+        }
+        box.Append(titleEntry)
+
+        const descEntry = sit.NewEntry()
+        descEntry.SetPlaceholderText(gio.Gettext("Description (optional)"))
+        if hasExisting {
+            descEntry.SetText(existing.Description)
+        }
+        box.Append(descEntry)
+
+        const allDayBox = sit.NewBox(sit.Orientation.Horizontal, 12)
+        const allDayLbl = sit.NewLabel(gio.Gettext("All Day"))
+        allDayLbl.SetHexpand(true)
+        allDayLbl.SetHalign(sit.Align.Start)
+        const allDaySw = sit.NewSwitch()
+        if hasExisting {
+            allDaySw.SetActive(existing.AllDay)
+        }
+        allDayBox.Append(allDayLbl)
+        allDayBox.Append(allDaySw)
+        box.Append(allDayBox)
+
+        const timeBox = sit.NewBox(sit.Orientation.Horizontal, 8)
+        var startH i32 = 9
+        var startM i32 = 0
+        var endH i32 = 10
+        var endM i32 = 0
+        if hasExisting {
+            startH = existing.StartTime.GetHour()
+            startM = existing.StartTime.GetMinute()
+            endH = existing.EndTime.GetHour()
+            endM = existing.EndTime.GetMinute()
+        }
+        const startSpin = self.buildTimePicker(startH, startM)
+        const endSpin = self.buildTimePicker(endH, endM)
+        timeBox.Append(sit.NewLabel(gio.Gettext("From")))
+        timeBox.Append(startSpin.Root)
+        timeBox.Append(sit.NewLabel(gio.Gettext("To")))
+        timeBox.Append(endSpin.Root)
+        timeBox.SetVisible(!allDaySw.GetActive())
+        discard allDaySw.OnActive(fn() void capture(timeBox, allDaySw) {
+            timeBox.SetVisible(!allDaySw.GetActive())
+        })
+        box.Append(timeBox)
+
+        const btnBox = sit.NewBox(sit.Orientation.Horizontal, 8)
+        btnBox.SetHalign(sit.Align.End)
+        const cancelBtn = sit.NewButtonWithLabel(gio.Gettext("Cancel"))
+        discard cancelBtn.OnClicked(fn() void capture(dlg) {
+            dlg.CloseDialog()
+        })
+        var saveLbl = gio.Gettext("Add")
+        if hasExisting {
+            saveLbl = gio.Gettext("Update")
+        }
+        const saveBtn = sit.NewButtonWithLabel(saveLbl)
+        saveBtn.AddCssClass("suggested-action")
+        const cv = self.share()
+        const existingCopy = existing.Clone()
+        discard saveBtn.OnClicked(fn() void capture(titleEntry, descEntry, allDaySw, startSpin, endSpin, cv, $existingCopy, hasExisting, dlg) {
+            const cleanTitle = gio.StrStrip(titleEntry.GetText())
+            if cleanTitle == "" {
+                return
+            }
+            const now = gio.NewDateTimeNowLocal() else { return }
+            var evt = sinty.NewCalendarEvent(now, now)
+            if hasExisting {
+                match cv.writableFor(existingCopy) {
+                    Some(prov): {
+                        match prov.FindEvent(existingCopy.Id) {
+                            Some(stored): { evt = stored }
+                            None: { evt = existingCopy.Clone() }
+                        }
+                    }
+                    None: { evt = existingCopy.Clone() }
+                }
+            } else {
+                evt.Id = gio.UuidStringRandom()
+                evt.CalendarId = cv.defaultCalendarId()
+            }
+            evt.Title = cleanTitle
+            evt.Description = gio.StrStrip(descEntry.GetText())
+            evt.AllDay = allDaySw.GetActive()
+
+            const st = calendarViewStateOf(cv.Id) else { return }
+            var baseDate = st.CurrentDate.Clone()
+            if hasExisting {
+                baseDate = existingCopy.StartTime.Clone()
+            } else {
+                if st.HasSelected {
+                    baseDate = st.SelectedDate.Clone()
+                } else {
+                    baseDate = now.Clone()
+                }
+            }
+
+            if evt.AllDay {
+                match gio.NewDateTimeLocal(baseDate.GetYear(), baseDate.GetMonth(), baseDate.GetDayOfMonth(), 0, 0, 0.0) {
+                    Some(d): {
+                        evt.StartTime = d.Clone()
+                        match d.AddHours(24) {
+                            Some(e): { evt.EndTime = e }
+                            None: { evt.EndTime = d }
+                        }
+                    }
+                    None: {}
+                }
+            } else {
+                match gio.NewDateTimeLocal(baseDate.GetYear(), baseDate.GetMonth(), baseDate.GetDayOfMonth(), startSpin.Hour(), startSpin.Minute(), 0.0) {
+                    Some(d): { evt.StartTime = d }
+                    None: {}
+                }
+                match gio.NewDateTimeLocal(baseDate.GetYear(), baseDate.GetMonth(), baseDate.GetDayOfMonth(), endSpin.Hour(), endSpin.Minute(), 0.0) {
+                    Some(d): { evt.EndTime = d }
+                    None: {}
+                }
+                if evt.EndTime.Compare(evt.StartTime) <= 0 {
+                    match evt.StartTime.AddHours(1) {
+                        Some(e): { evt.EndTime = e }
+                        None: {}
+                    }
+                }
+            }
+
+            match cv.writableFor(evt) {
+                Some(target): {
+                    if hasExisting {
+                        target.UpdateEvent(evt)
+                    } else {
+                        target.AddEvent(evt)
+                    }
+                }
+                None: {}
+            }
+            dlg.CloseDialog()
+        })
+        btnBox.Append(cancelBtn)
+        btnBox.Append(saveBtn)
+        box.Append(btnBox)
+
+        dlg.ContentBox().Append(box)
+        dlg.OpenDialog()
+        titleEntry.GrabFocus()
+    }
+
+    fn buildTimePicker(self, hour i32, minute i32) sinty.TimePicker {
+        discard self
+        const picker = sinty.NewTimePicker("00:00")
+        picker.SetHour(hour)
+        picker.SetMinute(minute)
+        picker
+    }
+}

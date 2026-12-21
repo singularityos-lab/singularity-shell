@@ -1,0 +1,313 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct lidManagerState {
+    started bool
+    upowerBus Option<sinty.Bus>
+    upowerRemote Option<services.Remote>
+    upowerWatch u32
+    inhibitor Option<i32>
+    settings Option<gio.Settings>
+    dimmed col.Map<bool>
+    closed bool
+    pending u32
+    lidPresent bool
+    lidPresentChanged sinty.Handlers
+}
+
+@threadlocal
+var lidManager lidManagerState = lidManagerState {
+    started = false
+    upowerBus = .None
+    upowerRemote = .None
+    upowerWatch = 0
+    inhibitor = .None
+    settings = .None
+    dimmed = col.NewMap<bool>()
+    closed = false
+    pending = 0
+    lidPresent = false
+    lidPresentChanged = sinty.NewHandlers()
+}
+
+fn lidManagerSettings() Option<gio.Settings> {
+    lidManager.Edit(fn(&state lidManagerState) Option<gio.Settings> { state.settings })
+}
+
+/// LidManager.get_default.
+fn LidManagerDefault() LidManager {
+    const fresh = lidManager.Edit(fn(&state lidManagerState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if fresh {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        lidManager.Edit(fn(&state lidManagerState) void capture(settings) { state.settings = .Some(settings) })
+        const manager = LidManager {}
+        manager.watchUpower()
+        discard DisplayManagerDefault().OnMonitorsChanged(fn() void capture(manager) {
+            var closed = false
+            lidManager.Edit(fn(&state lidManagerState) void capture(&closed) { closed = state.closed })
+            if closed { manager.schedule() }
+        })
+    }
+    LidManager {}
+}
+
+struct LidManager {
+    fn watchUpower(self) void {
+        const bus = sinty.SystemBus() else {
+            sit.Warning("", "LidManager: UPower unavailable: Cannot connect to the system bus")
+            return
+        }
+        const remote = services.NewRemote("org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower")
+        const remoteStored = services.NewRemote(remote.Name, remote.Path, remote.Interface)
+        const manager = self.share()
+        bus.Call(
+            remote.Name, remote.Path, "org.freedesktop.DBus.Properties", "GetAll",
+            sinty.VariantTuple1(sinty.VariantText(remote.Interface)), 5000,
+            fn(reply Option<sinty.Variant>, failure String) void capture($manager, bus, $remoteStored) {
+                const value = match reply {
+                    Some(found): found.Copy()
+                    None: {
+                        sit.Warning("", "LidManager: UPower unavailable: " + failure)
+                        return
+                    }
+                }
+                if !value.Is("(a{sv})") {
+                    sit.Warning("", "LidManager: UPower unavailable: unexpected reply type " + value.TypeString())
+                    return
+                }
+                const props = value.At(0)
+                lidManager.Edit(fn(&state lidManagerState) void capture(bus, remoteStored) {
+                        state.upowerBus = .Some(bus)
+                        state.upowerRemote = .Some(services.NewRemote(remoteStored.Name, remoteStored.Path, remoteStored.Interface))
+                    })
+                manager.setLidPresent(services.BoolOf(props, "LidIsPresent", false))
+                var present = false
+                lidManager.Edit(fn(&state lidManagerState) void capture(&present) { present = state.lidPresent })
+                if !present return
+                manager.takeInhibitor()
+                const watchId = services.WatchProperties(bus, remoteStored, fn(changed sinty.Variant, invalidated texts.List) void capture(manager) {
+                        discard invalidated
+                        match changed.Lookup("LidIsClosed") {
+                            Some(found): {
+                                if found.Is("b") { manager.setClosed(found.Bool()) }
+                            }
+                            None: {}
+                        }
+                    })
+                lidManager.Edit(fn(&state lidManagerState) void capture(watchId) { state.upowerWatch = watchId })
+                match props.Lookup("LidIsClosed") {
+                    Some(now): {
+                        if now.Is("b") && now.Bool() { manager.setClosed(true) }
+                    }
+                    None: {}
+                }
+            }
+        )
+    }
+
+    fn takeInhibitor(self) void {
+        discard self
+        const bus = sinty.SystemBus() else {
+            sit.Warning("", "LidManager: could not take over the lid switch: Cannot connect to the system bus")
+            return
+        }
+        var parameters = sinty.NewVariantBuilder("r")
+        parameters.Add(sinty.VariantText("handle-lid-switch"))
+        parameters.Add(sinty.VariantText("Singularity"))
+        parameters.Add(sinty.VariantText(gio.Gettext("The desktop decides what closing the lid does")))
+        parameters.Add(sinty.VariantText("block"))
+        const message = parameters.End()
+        bus.CallTakingFile(
+            "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", "Inhibit", message, -1,
+            fn(reply Option<sinty.Variant>, descriptor i32, failure String) void {
+                discard reply
+                if failure != "" {
+                    sit.Warning("", "LidManager: could not take over the lid switch: " + failure)
+                    return
+                }
+                if descriptor < 0 {
+                    sit.Warning("", "LidManager: could not take over the lid switch: no file descriptor")
+                    return
+                }
+                lidManager.Edit(fn(&state lidManagerState) void capture(descriptor) { state.inhibitor = .Some(descriptor) })
+            }
+        )
+    }
+
+    fn setLidPresent(self, value bool) void {
+        var changed = false
+        lidManager.Edit(fn(&state lidManagerState) void capture(value, &changed) {
+            if state.lidPresent == value return
+            state.lidPresent = value
+            changed = true
+        })
+        if changed { self.emitLidPresent() }
+    }
+
+    fn emitLidPresent(self) void {
+        discard self
+        const handlers = lidManager.Edit(fn(&state lidManagerState) sinty.HandlerBatch { state.lidPresentChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        lidManager.Edit(fn(&state lidManagerState) void capture(&back) {
+            const found = replace back with .None else { return }
+            state.lidPresentChanged.Restore($found)
+        })
+    }
+
+    fn LidPresent(self) bool {
+        discard self
+        lidManager.Edit(fn(&state lidManagerState) bool { state.lidPresent })
+    }
+
+    fn OnNotifyLidPresent(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        lidManager.Edit(fn(&state lidManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.lidPresentChanged.Add($callback)
+        })
+    }
+
+    fn DisconnectNotifyLidPresent(self, id i32) void {
+        discard self
+        lidManager.Edit(fn(&state lidManagerState) void capture(id) { state.lidPresentChanged.Remove(id) })
+    }
+
+    fn hasExternal(self) bool {
+        discard self
+        var found = false
+        DisplayManagerDefault().GetMonitors().Each(fn(index i32, m DisplayMonitor) void capture(&found) {
+            discard index
+            if found return
+            if !lidIsInternal(m.Name()) && m.Enabled() { found = true }
+        })
+        found
+    }
+
+    fn setClosed(self, value bool) void {
+        var changed = false
+        lidManager.Edit(fn(&state lidManagerState) void capture(value, &changed) {
+            if state.closed == value return
+            state.closed = value
+            changed = true
+        })
+        if !changed return
+        var closed = false
+        lidManager.Edit(fn(&state lidManagerState) void capture(&closed) { closed = state.closed })
+        if !closed {
+            sit.Debug("", "LidManager: lid opened")
+            self.restoreInternal()
+            return
+        }
+        self.schedule()
+    }
+
+    fn schedule(self) void {
+        var previous = 0
+        lidManager.Edit(fn(&state lidManagerState) void capture(&previous) {
+            const pending = i32.From(state.pending) else { 0 }
+            previous = pending
+            state.pending = 0
+        })
+        if previous != 0 { discard sit.RemoveSource(match u32.From(previous) { Ok(_u): _u Err(_): 0 }) }
+        const manager = self.share()
+        const id = sit.AddTimeout(sit.PriorityDefault(), 800, fn() bool capture(manager) {
+            lidManager.Edit(fn(&state lidManagerState) void { state.pending = 0 })
+            manager.act()
+            false
+        })
+        lidManager.Edit(fn(&state lidManagerState) void capture(id) { state.pending = id })
+    }
+
+    fn act(self) void {
+        var closed = false
+        var inhibited = false
+        lidManager.Edit(fn(&state lidManagerState) void capture(&closed, &inhibited) {
+            closed = state.closed
+            inhibited = state.inhibitor.IsSome()
+        })
+        if !closed || !inhibited return
+        if FoldManagerDefault().Foldable() && !sinty.FoldDefault().Convertible() return
+        const settings = lidManagerSettings() else { return }
+        if self.hasExternal() {
+            const docked = settings.GetString("lid-close-docked-action")
+            sit.Debug("", "LidManager: lid closed with an external display, action " + docked)
+            if docked == "suspend" {
+                self.restoreInternal()
+                self.suspend()
+                return
+            }
+            self.dimInternal()
+            return
+        }
+        self.restoreInternal()
+        const actionId = settings.GetString("lid-close-action")
+        sit.Debug("", "LidManager: lid closed, action " + actionId)
+        if actionId == "lock" {
+            services.SessionManagerDefault().LockScreen()
+            return
+        }
+        if actionId == "nothing" return
+        self.suspend()
+    }
+
+    fn dimInternal(self) void {
+        discard self
+        const dm = DisplayManagerDefault()
+        var changed = false
+        dm.GetMonitors().Each(fn(index i32, m DisplayMonitor) void capture(&changed) {
+            discard index
+            if !lidIsInternal(m.Name()) || !m.Enabled() return
+            m.SetEnabled(false)
+            lidDimmedAdd(m.Name())
+            changed = true
+        })
+        if changed { dm.ApplyConfiguration() }
+    }
+
+    fn restoreInternal(self) void {
+        var count = 0
+        lidManager.Edit(fn(&state lidManagerState) void capture(&count) { count = state.dimmed.Len() })
+        if count == 0 return
+        const dm = DisplayManagerDefault()
+        dm.GetMonitors().Each(fn(index i32, m DisplayMonitor) void {
+            discard index
+            var dimmed = false
+            const name = m.Name()
+            lidManager.Edit(fn(&state lidManagerState) void capture(name, &dimmed) { dimmed = state.dimmed.Has(name) })
+            if dimmed { m.SetEnabled(true) }
+        })
+        lidManager.Edit(fn(&state lidManagerState) void { state.dimmed.Clear() })
+        dm.ApplyConfiguration()
+    }
+
+    fn suspend(self) void {
+        discard self
+        services.SessionManagerDefault().Suspend()
+    }
+    fn share(self) LidManager {
+        discard self
+        LidManager {}
+    }
+}
+
+fn lidIsInternal(name String) bool {
+    text.StartsWith(name, "eDP") || text.StartsWith(name, "LVDS") || text.StartsWith(name, "DSI")
+}
+
+fn lidDimmedAdd(name String) void {
+    lidManager.Edit(fn(&state lidManagerState) void capture(name) { state.dimmed.Set(text.Copy(name), true) })
+}

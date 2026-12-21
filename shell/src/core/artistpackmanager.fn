@@ -1,0 +1,544 @@
+package shell
+
+import std.text as stdtext
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.fs as fs
+import std.format as format
+import texts
+
+fn pkName() String { "org.freedesktop.PackageKit" }
+fn pkPath() String { "/org/freedesktop/PackageKit" }
+fn pkTxIface() String { "org.freedesktop.PackageKit.Transaction" }
+fn pkServiceFile() String { "/usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service" }
+fn pkFilterNotInstalled() u64 { 8 }
+fn pkFlagOnlyTrusted() u64 { 2 }
+fn pkExitSuccess() u32 { 1 }
+
+/// ArtistPackInfo describes a packaged artist bundle from APT metadata.
+struct ArtistPackInfo implements col.Cloner<ArtistPackInfo> {
+    pkgName String
+    title String
+    summary String
+    version String
+    source String
+    installed bool
+
+    fn Clone(self) ArtistPackInfo {
+        ArtistPackInfo {
+            pkgName = stdtext.Copy(self.pkgName)
+            title = stdtext.Copy(self.title)
+            summary = stdtext.Copy(self.summary)
+            version = stdtext.Copy(self.version)
+            source = stdtext.Copy(self.source)
+            installed = self.installed
+        }
+    }
+}
+
+struct artistPackManagerState {
+    listsDir String
+    statusFile String
+    sources col.Vec<String>
+}
+
+@threadlocal
+var artistPackOpt Option<artistPackManagerState> = .None
+
+fn artistPackExists(path String) bool {
+    const found = fs.Exists(path) else { return false }
+    found
+}
+
+fn artistPackCopyState(st artistPackManagerState) artistPackManagerState {
+    artistPackManagerState {
+        listsDir = stdtext.Copy(st.listsDir)
+        statusFile = stdtext.Copy(st.statusFile)
+        sources = col.CloneTexts(st.sources)
+    }
+}
+
+fn artistPackCopyStrings(list col.Vec<String>) col.Vec<String> {
+    col.CloneTexts(list)
+}
+
+fn artistPackField(map col.Map<String>, key String) String {
+    var found = ""
+    discard map.Visit(key, fn(value String) void capture(&found) { found = stdtext.Copy(value) })
+    found
+}
+
+fn artistPackCopyMap(source col.Map<String>) col.Map<String> {
+    var result = col.NewMap<String>()
+    source.Each(fn(key String, value String) void capture(&result) {
+        result.Set(stdtext.Copy(key), stdtext.Copy(value))
+    })
+    result
+}
+
+fn artistPackStanzaAt(stanzas col.Vec<col.Map<String>>, index i32) col.Map<String> {
+    var result = col.NewMap<String>()
+    stanzas.Visit(index, fn(field col.Map<String>) void capture(&result) {
+        result = artistPackCopyMap(field)
+    })
+    result
+}
+
+fn artistPackTextsList(list texts.List) col.Vec<String> {
+    var result = col.NewVec<String>()
+    var i i32 = 0
+    while i < list.Len() {
+        result.Push(stdtext.Copy(list.At(i)))
+        i += 1
+    }
+    result
+}
+
+fn pkTxKey(id i32) String { format.I32(id) }
+
+fn artistPackPkArgs(kind String, first u64, second String) sinty.Variant {
+    discard kind
+    shellVariantTuple([sinty.VariantUint64(first), shellVariantStrv([stdtext.Copy(second)])])
+}
+
+/// ArtistPackManagerDefault returns the shared ArtistPackManager instance.
+fn ArtistPackManagerDefault() ArtistPackManager {
+    const needInit = artistPackOpt.With(fn(opt Option<artistPackManagerState>) bool {
+        opt.IsNone()
+    })
+    if needInit {
+        var configured = col.NewVec<String>()
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        configured = artistPackTextsList(settings.GetStrv("artist-pack-apt-sources"))
+        artistPackOpt.Edit(fn(&opt Option<artistPackManagerState>) void capture(configured) {
+            opt = .Some(artistPackManagerState {
+                listsDir = "/var/lib/apt/lists"
+                statusFile = "/var/lib/dpkg/status"
+                sources = artistPackCopyStrings(configured)
+            })
+        })
+    }
+    ArtistPackManager {}
+}
+
+/// ArtistPackManager: reads APT inventory and installs artist packs via PackageKit.
+struct ArtistPackManager {
+    fn IsAvailable(self) bool {
+        const snap = artistPackOpt.With(fn(opt Option<artistPackManagerState>) Option<artistPackManagerState> {
+            match opt {
+                Some(st): .Some(artistPackCopyState(st))
+                None: .None
+            }
+        })
+        match snap {
+            Some(st): {
+                return st.sources.Len() > 0 && shellIsDir(st.listsDir) && artistPackExists(st.statusFile) && artistPackExists(pkServiceFile())
+            }
+            None: {
+                return false
+            }
+        }
+    }
+
+    fn ReadInventory(self) col.Vec<ArtistPackInfo> {
+        var results = col.NewVec<ArtistPackInfo>()
+        const snap = artistPackOpt.With(fn(opt Option<artistPackManagerState>) Option<artistPackManagerState> {
+            match opt {
+                Some(found): .Some(artistPackCopyState(found))
+                None: .None
+            }
+        })
+        match snap {
+            Some(st): {
+                const installed = artistPackInstalledPackages(st.statusFile)
+                var seen = col.NewMap<bool>()
+                var si i32 = 0
+                while si < st.sources.Len() {
+                    const line = shellStrTrim(col.TextAt(st.sources, si))
+                    const parts = texts.Fields(line)
+                    if parts.Len() >= 3 && parts.At(0) == "deb" {
+                        var at i32 = 1
+                        if shellStrStartsWith(parts.At(at), "[") {
+                            while at < parts.Len() && !shellStrEndsWith(parts.At(at), "]") {
+                                at = at + 1
+                            }
+                            at = at + 1
+                        }
+                        if at + 1 < parts.Len() {
+                            const uri = parts.At(at)
+                            const suite = parts.At(at + 1)
+                            const files = artistPackIndexFiles(st.listsDir, uri, suite)
+                            var fi i32 = 0
+                            while fi < files.Len() {
+                                const file = col.TextAt(files, fi)
+                                const stanzas = artistPackParseStanzas(file)
+                                var zi i32 = 0
+                                while zi < stanzas.Len() {
+                                    const fields = artistPackStanzaAt(stanzas, zi)
+                                    const pkg = artistPackField(fields, "Package")
+                                    if shellStrLen(pkg) > 0 && !seen.Has(pkg) {
+                                        seen.Set(stdtext.Copy(pkg), true)
+                                        var summary = artistPackField(fields, "Description")
+                                        if shellStrLen(summary) == 0 {
+                                            summary = artistPackField(fields, "Description-en")
+                                        }
+                                        const ver = artistPackField(fields, "Version")
+                                        results.Push(ArtistPackInfo {
+                                            pkgName = stdtext.Copy(pkg)
+                                            title = stdtext.Copy(pkg)
+                                            summary = stdtext.Copy(summary)
+                                            version = stdtext.Copy(ver)
+                                            source = stdtext.Copy(uri)
+                                            installed = installed.Has(pkg)
+                                        })
+                                    }
+                                    zi = zi + 1
+                                }
+                                fi = fi + 1
+                            }
+                        }
+                    }
+                    si = si + 1
+                }
+            }
+            None: {}
+        }
+        results
+    }
+
+    fn FetchInventoryAsync(self, $done fn(col.Vec<ArtistPackInfo>, String) void) void {
+        done(self.ReadInventory(), "")
+    }
+
+    fn InstallAsync(self, pkg String, source String, $done fn(bool, String) void) void {
+        if !artistPackValidName(pkg) {
+            done(false, "Refusing to install " + pkg + ": not a valid package name")
+            return
+        }
+        const inv = self.ReadInventory()
+        var wantedVer = ""
+        var foundInInv = false
+        var i i32 = 0
+        while i < inv.Len() {
+            const info = col.At(inv, i)
+            if info.pkgName == pkg && info.source == source {
+                wantedVer = stdtext.Copy(info.version)
+                foundInInv = true
+                break
+            }
+            i = i + 1
+        }
+        if !foundInInv {
+            done(false, "Refusing to install " + pkg + ": it is not published by " + source)
+            return
+        }
+
+        const busOpt = sinty.SystemBus() else {
+            done(false, "Cannot connect to the system bus")
+            return
+        }
+        const pkgCb = stdtext.Copy(pkg)
+        const wantedVerCb = stdtext.Copy(wantedVer)
+        const sourceCb = stdtext.Copy(source)
+        const resolveArgs = shellVariantTuple([sinty.VariantUint64(pkFilterNotInstalled()), shellVariantStrv([stdtext.Copy(pkgCb)])])
+        artistPackTransaction(busOpt, "Resolve", resolveArgs, fn(ok bool, ids col.Vec<String>, err String) void capture(busOpt, $pkgCb, $wantedVerCb, $sourceCb, $done) {
+            if !ok {
+                done(false, err)
+                return
+            }
+            var chosenId = ""
+            var ci i32 = 0
+            while ci < ids.Len() {
+                const cand = col.TextAt(ids, ci)
+                const fields = gio.StrSplit(cand, ";")
+                if fields.Len() >= 2 && col.TextAt(fields, 0) == pkgCb && col.TextAt(fields, 1) == wantedVerCb {
+                    chosenId = cand
+                    break
+                }
+                ci = ci + 1
+            }
+            if shellStrLen(chosenId) == 0 {
+                done(false, pkgCb + " " + wantedVerCb + " from " + sourceCb + " is not the version the package manager offers")
+                return
+            }
+            const instArgs = shellVariantTuple([sinty.VariantUint64(pkFlagOnlyTrusted()), shellVariantStrv([chosenId])])
+            artistPackTransaction(busOpt, "InstallPackages", instArgs, fn(instOk bool, outIds col.Vec<String>, instErr String) void capture($done) {
+                    discard outIds
+                    done(instOk, instErr)
+                })
+        })
+    }
+}
+
+/// ArtistPackListPrefix encodes a repository URI into the /var/lib/apt/lists filename prefix.
+fn ArtistPackListPrefix(uri String) String {
+    var rest = stdtext.Copy(uri)
+    const schemeIdx = shellStrIndexOf(rest, "://")
+    if schemeIdx >= 0 {
+        rest = shellStrSub(rest, schemeIdx + 3, shellStrLen(rest) - (schemeIdx + 3))
+    }
+    const atIdx = shellStrIndexOf(rest, "@")
+    const slashIdx = shellStrIndexOf(rest, "/")
+    if atIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx) {
+        rest = shellStrSub(rest, atIdx + 1, shellStrLen(rest) - (atIdx + 1))
+    }
+    shellStrReplace(rest, "/", "_")
+}
+
+fn artistPackValidName(pkg String) bool {
+    if shellStrLen(pkg) == 0 { return false }
+    var i u64 = 0
+    const total = stdtext.ByteLen(pkg)
+    while i < total {
+        const ch = stdtext.ByteAt(pkg, i) else { return false }
+        const isLower = ch >= 97 && ch <= 122
+        const isDigit = ch >= 48 && ch <= 57
+        const isExtra = ch == 46 || ch == 43 || ch == 45
+        if i == 0 && !isLower && !isDigit { return false }
+        if !isLower && !isDigit && !isExtra { return false }
+        i += 1
+    }
+    true
+}
+
+fn artistPackParseStanzas(path String) col.Vec<col.Map<String>> {
+    var list = col.NewVec<col.Map<String>>()
+    const readPath = stdtext.Copy(path)
+    const text = shellReadTextSync(readPath)
+    match text {
+        Ok(content): {
+            const lines = gio.StrSplit(content, "\n")
+            var fields = col.NewMap<String>()
+            var i i32 = 0
+            while i < lines.Len() {
+                const line = col.TextAt(lines, i)
+                if shellStrLen(shellStrTrim(line)) == 0 {
+                    if fields.Len() > 0 {
+                        list.Push($fields)
+                        fields = col.NewMap<String>()
+                    }
+                } else {
+                    if !shellStrStartsWith(line, " ") && !shellStrStartsWith(line, "\t") {
+                        const colon = shellStrIndexOf(line, ":")
+                        if colon > 0 {
+                            const k = shellStrSub(line, 0, colon)
+                            const v = shellStrTrim(shellStrSub(line, colon + 1, shellStrLen(line) - (colon + 1)))
+                            fields.Set(stdtext.Copy(k), stdtext.Copy(v))
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            if fields.Len() > 0 {
+                list.Push($fields)
+            }
+        }
+        Err(err): {
+            discard err
+        }
+    }
+    list
+}
+
+fn artistPackInstalledPackages(statusFile String) col.Map<bool> {
+    var result = col.NewMap<bool>()
+    const stanzas = artistPackParseStanzas(statusFile)
+    var i i32 = 0
+    while i < stanzas.Len() {
+        const f = artistPackStanzaAt(stanzas, i)
+        const pkg = artistPackField(f, "Package")
+        const status = artistPackField(f, "Status")
+        if shellStrLen(pkg) > 0 && status == "install ok installed" {
+            result.Set(stdtext.Copy(pkg), true)
+        }
+        i = i + 1
+    }
+    result
+}
+
+fn artistPackIndexFiles(listsDir String, uri String, suite String) col.Vec<String> {
+    var files = col.NewVec<String>()
+    var baseUri = stdtext.Copy(uri)
+    if !shellStrEndsWith(baseUri, "/") { baseUri = baseUri + "/" }
+    var prefix = ""
+    if shellStrEndsWith(suite, "/") {
+        prefix = ArtistPackListPrefix(baseUri + suite)
+    } else {
+        prefix = ArtistPackListPrefix(baseUri + "dists/" + suite + "/")
+    }
+    const entries = shellReadDirResult(listsDir)
+    match entries {
+        Ok(list): {
+            var i i32 = 0
+            while i < list.Len() {
+                const name = col.TextAt(list, i)
+                if shellStrStartsWith(name, prefix) && shellStrEndsWith(name, "_Packages") {
+                    files.Push(stdtext.Copy(listsDir) + "/" + stdtext.Copy(name))
+                }
+                i = i + 1
+            }
+        }
+        Err(err): {
+            discard err
+        }
+    }
+    files.Sort(fn(a String, b String) i32 { stdtext.Compare(a, b) })
+    files
+}
+
+struct pkTxState {
+    ids col.Vec<String>
+    failure String
+    exitCode u32
+    subId u32
+}
+
+@threadlocal
+var pkTxStates col.Map<pkTxState> = col.NewMap<pkTxState>()
+@threadlocal
+var pkTxNextId i32 = 1
+
+fn pkTxStateGet(txId i32) Option<pkTxState> {
+    var found Option<pkTxState> = .None
+    pkTxStates.Edit(fn(&table col.Map<pkTxState>) void capture(txId, &found) {
+        discard table.Visit(pkTxKey(txId), fn(st pkTxState) void capture(&found) {
+                found = .Some(pkTxState {
+                    ids = col.CloneTexts(st.ids)
+                    failure = stdtext.Copy(st.failure)
+                    exitCode = st.exitCode
+                    subId = st.subId
+                })
+            })
+    })
+    found
+}
+
+fn pkTxStateInsert(txId i32, st pkTxState) void {
+    pkTxStates.Edit(fn(&table col.Map<pkTxState>) void capture(txId, st) {
+        table.Set(pkTxKey(txId), pkTxState {
+            ids = col.CloneTexts(st.ids)
+            failure = stdtext.Copy(st.failure)
+            exitCode = st.exitCode
+            subId = st.subId
+        })
+    })
+}
+
+fn pkTxStateEdit(txId i32, apply fn(&pkTxState) void) void {
+    pkTxStates.Edit(fn(&table col.Map<pkTxState>) void capture(txId, apply) {
+        table.Edit(pkTxKey(txId), apply)
+    })
+}
+
+fn pkTxStateRemove(txId i32) void {
+    pkTxStates.Edit(fn(&table col.Map<pkTxState>) void capture(txId) {
+        discard table.Remove(pkTxKey(txId))
+    })
+}
+
+@threadlocal
+var pkTxCallbacks col.Map<fn(bool, col.Vec<String>, String) void> = col.NewMap<fn(bool, col.Vec<String>, String) void>()
+
+fn pkTxCallbackStore(txId i32, $callback fn(bool, col.Vec<String>, String) void) void {
+    var pending Option<fn(bool, col.Vec<String>, String) void> = .Some($callback)
+    pkTxCallbacks.Edit(fn(&table col.Map<fn(bool, col.Vec<String>, String) void>) void capture(txId, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(pkTxKey(txId), $stored)
+    })
+}
+
+fn pkTxNotify(txId i32, ok bool, ids col.Vec<String>, err String) void {
+    var cbOpt Option<fn(bool, col.Vec<String>, String) void> = .None
+    pkTxCallbacks.Edit(fn(&table col.Map<fn(bool, col.Vec<String>, String) void>) void capture(txId, &cbOpt) {
+        cbOpt = table.Remove(pkTxKey(txId))
+    })
+    match cbOpt {
+        Some(cb): { cb(ok, ids, err) }
+        None: {}
+    }
+}
+
+fn artistPackTransaction(bus sinty.Bus, method String, args sinty.Variant, $done fn(bool, col.Vec<String>, String) void) void {
+    const txId = pkTxNextId.Edit(fn(&next i32) i32 {
+            next = next + 1
+            next - 1
+        })
+    pkTxCallbackStore(txId, $done)
+    const methodCb = stdtext.Copy(method)
+    const argsCb = args.Copy()
+    bus.Call(pkName(), pkPath(), pkName(), "CreateTransaction", sinty.VariantTuple0(), 10000, fn(res Option<sinty.Variant>, err String) void capture(bus, txId, $methodCb, $argsCb) {
+        match res {
+            Some(v): {
+                const txPath = v.At(0).Text()
+                pkTxStateInsert(txId, pkTxState {
+                    ids = col.NewVec<String>()
+                    failure = ""
+                    exitCode = 0
+                    subId = 0
+                })
+                const methodSub = stdtext.Copy(methodCb)
+                const subId = bus.SubscribeSignal(pkName(), pkTxIface(), "", txPath, "", 0, fn(origin sinty.BusSignal, params sinty.Variant) void capture(bus, txId, $methodSub) {
+                        const sig = stdtext.Copy(origin.Member)
+                        if sig == "Package" {
+                            const pkgId = params.At(1).Text()
+                            pkTxStateEdit(txId, fn(&st pkTxState) void capture(pkgId) {
+                                    st.ids.Push(stdtext.Copy(pkgId))
+                                })
+                            return
+                        }
+                        if sig == "ErrorCode" {
+                            const msg = params.At(1).Text()
+                            pkTxStateEdit(txId, fn(&st pkTxState) void capture(msg) {
+                                    st.failure = stdtext.Copy(msg)
+                                })
+                            return
+                        }
+                        if sig == "Finished" {
+                            const code = params.At(0).Uint32()
+                            const snap = pkTxStateGet(txId)
+                            match snap {
+                                Some(st): {
+                                    if st.subId != 0 { bus.Unsubscribe(st.subId) }
+                                    pkTxStateRemove(txId)
+                                    if code != pkExitSuccess() {
+                                        var errMsg = stdtext.Copy(st.failure)
+                                        if shellStrLen(errMsg) == 0 {
+                                            errMsg = "PackageKit could not finish " + methodSub
+                                        }
+                                        pkTxNotify(txId, false, col.NewVec<String>(), errMsg)
+                                        return
+                                    }
+                                    pkTxNotify(txId, true, col.CloneTexts(st.ids), "")
+                                }
+                                None: {
+                                    pkTxNotify(txId, false, col.NewVec<String>(), "Missing transaction state")
+                                }
+                            }
+                        }
+                    })
+                pkTxStateEdit(txId, fn(&st pkTxState) void capture(subId) {
+                        st.subId = subId
+                    })
+                bus.Call(pkName(), txPath, pkTxIface(), methodCb, argsCb, -1, fn(callRes Option<sinty.Variant>, callErr String) void capture(bus, txId) {
+                        discard callRes
+                        if shellStrLen(callErr) > 0 {
+                            const snap = pkTxStateGet(txId)
+                            match snap {
+                                Some(st): {
+                                    if st.subId != 0 { bus.Unsubscribe(st.subId) }
+                                }
+                                None: {}
+                            }
+                            pkTxStateRemove(txId)
+                            pkTxNotify(txId, false, col.NewVec<String>(), callErr)
+                        }
+                    })
+            }
+            None: {
+                pkTxNotify(txId, false, col.NewVec<String>(), err)
+            }
+        }
+    })
+}

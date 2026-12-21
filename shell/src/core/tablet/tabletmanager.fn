@@ -1,0 +1,781 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import gvariant
+import keyfile
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+/// Singularity.Tablet.Area.
+struct TabletArea {
+    X f64
+    Y f64
+    Width f64
+    Height f64
+
+    fn IsEmpty(self) bool { self.Width <= 0.0 || self.Height <= 0.0 }
+}
+
+/// Tablet.Geometry.clamp.
+fn TabletGeometryClamp(area TabletArea, tabletWidth f64, tabletHeight f64) TabletArea {
+    const x = tabletClamp(area.X, 0.0, tabletWidth)
+    const y = tabletClamp(area.Y, 0.0, tabletHeight)
+    const w = tabletClamp(area.Width, 0.0, tabletWidth - x)
+    const h = tabletClamp(area.Height, 0.0, tabletHeight - y)
+    TabletArea { X = x Y = y Width = w Height = h }
+}
+
+/// Tablet.Geometry.fit_aspect.
+fn TabletGeometryFitAspect(area TabletArea, targetWidth f64, targetHeight f64) TabletArea {
+    if area.IsEmpty() || targetWidth <= 0.0 || targetHeight <= 0.0 return area
+    const target = targetWidth / targetHeight
+    const current = area.Width / area.Height
+    if tabletAbs(current - target) < 0.000000001 return area
+    if current > target {
+        const w = area.Height * target
+        return TabletArea { X = area.X + (area.Width - w) / 2.0 Y = area.Y Width = w Height = area.Height }
+    }
+    const h = area.Width / target
+    TabletArea { X = area.X Y = area.Y + (area.Height - h) / 2.0 Width = area.Width Height = h }
+}
+
+/// Tablet.Geometry.active_area.
+fn TabletGeometryActiveArea(tabletWidth f64, tabletHeight f64, custom bool, customArea TabletArea, keepAspect bool, screenWidth f64, screenHeight f64) TabletArea {
+    var area = TabletArea { X = 0.0 Y = 0.0 Width = tabletWidth Height = tabletHeight }
+    if custom {
+        const clamped = TabletGeometryClamp(customArea, tabletWidth, tabletHeight)
+        if !clamped.IsEmpty() { area = clamped }
+    }
+    if keepAspect { area = TabletGeometryFitAspect(area, screenWidth, screenHeight) }
+    area
+}
+
+/// PressureCurve.PRESET_COUNT.
+/// Rc.PAD_BUTTONS: the pad button names the tablet rc files use, in order.
+fn TabletPadButtons() texts.List {
+    var buttons = texts.NewList()
+    buttons.Append("Pad")
+    buttons.Append("Pad2")
+    buttons.Append("Pad3")
+    buttons.Append("Pad4")
+    buttons.Append("Pad5")
+    buttons.Append("Pad6")
+    buttons.Append("Pad7")
+    buttons.Append("Pad8")
+    buttons.Append("Pad9")
+    buttons
+}
+
+fn TabletPressurePresetCount() i32 { 5 }
+
+/// PressureCurve.LINEAR.
+fn TabletPressureLinear() i32 { 2 }
+
+fn tabletPressurePresets() [20]f64 {
+    [
+        0.0, 0.6, 0.4, 1.0,
+        0.0, 0.3, 0.7, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+        0.3, 0.0, 1.0, 0.7,
+        0.6, 0.0, 1.0, 0.4]
+}
+
+/// PressureCurve.preset.
+fn TabletPressurePreset(index i32) [4]f64 {
+    var clamped = index
+    if clamped < 0 { clamped = 0 }
+    if clamped >= TabletPressurePresetCount() { clamped = TabletPressurePresetCount() - 1 }
+    const base = clamped * 4
+    const p = tabletPressurePresets()
+    [p[match usize.From(base) { Ok(_u): _u Err(_): 0 }], p[match usize.From(base + 1) { Ok(_u): _u Err(_): 0 }], p[match usize.From(base + 2) { Ok(_u): _u Err(_): 0 }], p[match usize.From(base + 3) { Ok(_u): _u Err(_): 0 }]]
+}
+
+fn tabletCopyDevice(d TabletDeviceInfo) TabletDeviceInfo {
+    TabletDeviceInfo {
+        Name = text.Copy(d.Name) VendorId = d.VendorId ProductId = d.ProductId
+        WidthMm = d.WidthMm HeightMm = d.HeightMm PadButtons = d.PadButtons
+        PadRings = d.PadRings PadStrips = d.PadStrips
+    }
+}
+
+fn tabletCopyTool(t TabletToolInfo) TabletToolInfo {
+    TabletToolInfo { ToolType = text.Copy(t.ToolType) Pressure = t.Pressure Buttons = t.Buttons.Copy() }
+}
+
+fn tabletCopyState(st TabletState) TabletState {
+    var devices = col.NewVec<TabletDeviceInfo>()
+    st.Devices.Each(fn(index i32, d TabletDeviceInfo) void capture(&devices) {
+        discard index
+        devices.Push(tabletCopyDevice(d))
+    })
+    var tools = col.NewVec<TabletToolInfo>()
+    st.Tools.Each(fn(index i32, t TabletToolInfo) void capture(&tools) {
+        discard index
+        tools.Push(tabletCopyTool(t))
+    })
+    TabletState { Devices = devices Tools = tools }
+}
+
+/// PressureCurve.preset_index.
+fn tabletPressureBezier(p1 f64, p2 f64, t f64) f64 {
+    const u = 1.0 - t
+    3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
+}
+
+/// PressureCurve.apply: the pressure the bezier curve gives for one input.
+fn TabletPressureCurveApply(curve [f64], pressure f64) f64 {
+    if pressure <= 0.0 { return 0.0 }
+    if pressure >= 1.0 { return 1.0 }
+    if len(curve) != 4 { return pressure }
+    const c0 = usize.From(0) else { 0 }
+    const c1 = usize.From(1) else { 0 }
+    const c2 = usize.From(2) else { 0 }
+    const c3 = usize.From(3) else { 0 }
+    var lo = 0.0
+    var hi = 1.0
+    var t = pressure
+    var i = 0
+    while i < 32 {
+        t = (lo + hi) / 2.0
+        if tabletPressureBezier(curve[c0], curve[c2], t) < pressure {
+            lo = t
+        } else {
+            hi = t
+        }
+        i += 1
+    }
+    const applied = tabletPressureBezier(curve[c1], curve[c3], t)
+    if applied < 0.0 { return 0.0 }
+    if applied > 1.0 { return 1.0 }
+    applied
+}
+
+fn TabletPressurePresetIndex(curve [f64]) i32 {
+    if len(curve) != 4 return -1
+    const presets = tabletPressurePresets()
+    var p = 0
+    while p < TabletPressurePresetCount() {
+        var same = true
+        var k = 0
+        while k < 4 {
+            if tabletAbs(presets[match usize.From(p * 4 + k) { Ok(_u): _u Err(_): 0 }] - curve[match usize.From(k) { Ok(_u): _u Err(_): 0 }]) > 0.001 { same = false }
+            k += 1
+        }
+        if same return p
+        p += 1
+    }
+    - 1
+}
+
+/// Singularity.Tablet.DeviceInfo.
+struct TabletDeviceInfo {
+    Name String
+    VendorId u32
+    ProductId u32
+    WidthMm f64
+    HeightMm f64
+    PadButtons i32
+    PadRings i32
+    PadStrips i32
+}
+
+/// Singularity.Tablet.ToolInfo.
+struct TabletToolInfo {
+    ToolType String
+    Pressure bool
+    Buttons texts.List
+}
+
+/// Singularity.Tablet.State.
+struct TabletState {
+    Devices col.Vec<TabletDeviceInfo>
+    Tools col.Vec<TabletToolInfo>
+
+    fn Primary(self) Option<TabletDeviceInfo> {
+        if self.Devices.Len() == 0 return .None
+        var out Option<TabletDeviceInfo> = .None
+        self.Devices.Visit(0, fn(d TabletDeviceInfo) void capture(&out) { out = .Some(tabletCopyDevice(d)) })
+        out
+    }
+
+    fn PadButtons(self) i32 {
+        var count = 0
+        var i = 0
+        while i < self.Devices.Len() {
+            self.Devices.Visit(i, fn(d TabletDeviceInfo) void capture(&count) {
+                if d.PadButtons > count { count = d.PadButtons }
+            })
+            i += 1
+        }
+        count
+    }
+
+    fn HasButton(self, name String) bool {
+        var found = false
+        var i = 0
+        while i < self.Tools.Len() {
+            self.Tools.Visit(i, fn(t TabletToolInfo) void capture(name, &found) {
+                if t.Buttons.Contains(name) { found = true }
+            })
+            if found return true
+            i += 1
+        }
+        false
+    }
+}
+
+/// TabletState.parse.
+fn TabletStateParse(data String) TabletState {
+    var devices = col.NewVec<TabletDeviceInfo>()
+    var tools = col.NewVec<TabletToolInfo>()
+    const file = match keyfile.Parse(data, keyfile.NoFlags()) {
+        Ok(parsed): parsed
+        Err(_): { return TabletState { Devices = devices Tools = tools } }
+    }
+    const groups = file.Groups()
+    var gi = 0
+    while gi < groups.Len() {
+        const grp = text.Copy(groups.At(gi))
+        gi += 1
+        if text.StartsWith(grp, "Tablet ") {
+            const dev = TabletDeviceInfo {
+                Name = tabletReadStr(file, grp, "Name")
+                VendorId = tabletReadU32(file, grp, "VendorId")
+                ProductId = tabletReadU32(file, grp, "ProductId")
+                WidthMm = tabletReadF64(file, grp, "WidthMm")
+                HeightMm = tabletReadF64(file, grp, "HeightMm")
+                PadButtons = tabletReadI32(file, grp, "PadButtons")
+                PadRings = tabletReadI32(file, grp, "PadRings")
+                PadStrips = tabletReadI32(file, grp, "PadStrips")
+            }
+            devices.Push($dev)
+        } else {
+            if text.StartsWith(grp, "Tool ") {
+                const rawBtns = tabletReadStr(file, grp, "Buttons")
+                const parts = texts.Split(rawBtns, 59)
+                var btns = texts.NewList()
+                var k = 0
+                while k < parts.Len() {
+                    const b = texts.TrimSpace(parts.At(k))
+                    if b != "" { btns.Append(text.Copy(b)) }
+                    k += 1
+                }
+                const tool = TabletToolInfo {
+                    ToolType = tabletReadStr(file, grp, "Type")
+                    Pressure = tabletReadStr(file, grp, "Pressure") == "true"
+                    Buttons = btns
+                }
+                tools.Push($tool)
+            }
+        }
+    }
+    TabletState { Devices = devices Tools = tools }
+}
+
+struct TabletShortcutParsed {
+    Ok bool
+    Modifiers u32
+    Key String
+}
+
+/// Tablet.Shortcut.parse.
+fn TabletShortcutParse(input String) TabletShortcutParsed {
+    var modifiers u32 = 0
+    var key = ""
+    const parts = texts.Split(texts.TrimSpace(input), 43)
+    var i = 0
+    while i < parts.Len() {
+        const raw = texts.TrimSpace(parts.At(i))
+        const part = gio.Utf8Strdown(raw)
+        const last = i == parts.Len() - 1
+        if !last && part == "ctrl" {
+            modifiers = modifiers | 2
+        } else {
+            if !last && part == "shift" {
+                modifiers = modifiers | 1
+            } else {
+                if !last && part == "alt" {
+                    modifiers = modifiers | 4
+                } else {
+                    if !last && part == "super" {
+                        modifiers = modifiers | 8
+                    } else {
+                        if last && part != "" {
+                            key = raw
+                        } else {
+                            return TabletShortcutParsed { Ok = false Modifiers = 0 Key = "" }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    TabletShortcutParsed { Ok = key != "" Modifiers = modifiers Key = key }
+}
+
+struct TabletRcInput {
+    Output String
+    Area Option<TabletArea>
+    LeftHanded bool
+    Curve [4]f64
+    MouseMode bool
+    Stylus col.Map<String>
+    Pad col.Map<String>
+    Command String
+}
+
+fn tabletMouseButton(value String) Option<String> {
+    if value == "left" return .Some("Left")
+    if value == "right" return .Some("Right")
+    if value == "middle" return .Some("Middle")
+    if value == "back" return .Some("Side")
+    if value == "forward" return .Some("Extra")
+    if value == "none" return .Some("None")
+    .None
+}
+
+/// Tablet.Rc.build.
+fn TabletRcBuild(input TabletRcInput) String {
+    var rot = "0"
+    if input.LeftHanded { rot = "180" }
+    var xml = "  <tablet rotate=\"" + rot + "\" mouseEmulation=\"no\">\n"
+    if input.Output != "" {
+        xml += "    <mapToOutput>" + gio.MarkupEscapeText(input.Output) + "</mapToOutput>\n"
+    }
+    match input.Area {
+        Some(a): {
+            if !a.IsEmpty() {
+                xml += "    <area top=\"" + tabletFmt3(a.Y) + "\" left=\"" + tabletFmt3(a.X) + "\" width=\"" + tabletFmt3(a.Width) + "\" height=\"" + tabletFmt3(a.Height) + "\" />\n"
+            }
+        }
+        None: {}
+    }
+    const stylusBtns = ["Stylus", "Stylus2", "Stylus3"]
+    var s = 0
+    while s < match i32.From(len(stylusBtns)) { Ok(_l): _l Err(_): 0 } {
+        const button = text.Copy(stylusBtns[match usize.From(s) { Ok(_u): _u Err(_): 0 }])
+        var valOpt Option<String> = .None
+        discard input.Stylus.Visit(button, fn(v String) void capture(&valOpt) { valOpt = .Some(text.Copy(v)) })
+        match valOpt {
+            Some(v): {
+                match tabletMouseButton(v) {
+                    Some(target): { xml += "    <map button=\"" + button + "\" to=\"" + target + "\" />\n" }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        s += 1
+    }
+    const padBtns = ["Pad", "Pad2", "Pad3", "Pad4", "Pad5", "Pad6", "Pad7", "Pad8", "Pad9"]
+    var p = 0
+    while p < match i32.From(len(padBtns)) { Ok(_l): _l Err(_): 0 } {
+        const button = text.Copy(padBtns[match usize.From(p) { Ok(_u): _u Err(_): 0 }])
+        var valOpt Option<String> = .None
+        discard input.Pad.Visit(button, fn(v String) void capture(&valOpt) { valOpt = .Some(text.Copy(v)) })
+        match valOpt {
+            Some(v): {
+                if v != "" && v != "default" {
+                    if v == "none" {
+                        xml += "    <padbind button=\"" + button + "\" />\n"
+                    } else {
+                        match tabletMouseButton(v) {
+                            Some(target): { xml += "    <padbind button=\"" + button + "\" to=\"" + target + "\" />\n" }
+                            None: {
+                                if text.StartsWith(v, "action:") || text.StartsWith(v, "key:") {
+                                    var act = "tablet-" + v
+                                    if text.StartsWith(v, "action:") { act = shellStrSlice(v, 7, shellStrLen(v)) }
+                                    xml += "    <padbind button=\"" + button + "\"><action name=\"Execute\"><command>" + gio.MarkupEscapeText(input.Command) + " " + gio.MarkupEscapeText(act) + "</command></action></padbind>\n"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None: {}
+        }
+        p += 1
+    }
+    xml += "  </tablet>\n"
+    var c = input.Curve
+    if len(c) != 4 { c = [0.0, 0.0, 1.0, 1.0] }
+    const linear = TabletPressurePresetIndex(c) == TabletPressureLinear()
+    var motion = "absolute"
+    if input.MouseMode { motion = "relative" }
+    xml += "  <tabletTool motion=\"" + motion + "\""
+    if !linear {
+        xml += " pressureCurve=\"" + tabletFmt3(c[0]) + "," + tabletFmt3(c[1]) + "," + tabletFmt3(c[2]) + "," + tabletFmt3(c[3]) + "\""
+    }
+    xml += " />\n"
+    xml
+}
+
+struct tabletManagerState {
+    initialized bool
+    state TabletState
+    statePath String
+    settings Option<gio.Settings>
+    watch Option<sinty.FileWatch>
+    reloadId u32
+    lastData String
+    stateLoaded bool
+    changed sinty.Handlers
+}
+
+@threadlocal
+var tabletManager tabletManagerState = tabletManagerState {
+    initialized = false
+    state = TabletState { Devices = col.NewVec<TabletDeviceInfo>() Tools = col.NewVec<TabletToolInfo>() }
+    statePath = ""
+    settings = .None
+    watch = .None
+    reloadId = 0
+    lastData = ""
+    stateLoaded = false
+    changed = sinty.NewHandlers()
+}
+
+struct TabletSize {
+    Width f64
+    Height f64
+}
+
+/// Singularity.Tablet.TabletManager.
+struct TabletManager {}
+
+/// TabletManager.get_default.
+fn TabletManagerDefault() TabletManager {
+    const needInit = tabletManager.Edit(fn(&s tabletManagerState) bool {
+        if s.initialized return false
+        s.initialized = true
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        var disp = gio.Getenv("WAYLAND_DISPLAY")
+        if disp == "" || text.Contains(disp, "/") { disp = "wayland-0" }
+        s.statePath = gio.BuildFilename3(shellUserRuntimeDir(), "labwc", "tablets-" + disp + ".ini")
+        s.settings = .Some(settings)
+        true
+    })
+    if needInit {
+        const mgr = TabletManager {}
+        const path = mgr.StatePath()
+        const watch = sinty.WatchPath(path, false, fn(p String, other String, ev sinty.FileEvent) void capture(mgr) {
+            discard p
+            discard other
+            discard ev
+            mgr.queueReload()
+        })
+        tabletManager.Edit(fn(&s tabletManagerState) void capture(watch) { s.watch = watch })
+        mgr.Reload()
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture(mgr) {
+            discard DisplayManagerDefault().OnMonitorsChanged(fn() void capture(mgr) {
+                    const keep = tabletManager.Edit(fn(&s tabletManagerState) bool {
+                            match s.settings {
+                                Some(st): { return st.GetBoolean("tablet-keep-aspect") }
+                                None: { return false }
+                            }
+                        })
+                    if mgr.Connected() && keep { mgr.emitChanged() }
+                })
+            false
+        })
+    }
+    TabletManager {}
+}
+
+struct tabletAreaFlags {
+    custom bool
+    keep bool
+}
+
+struct tabletAreaTuple {
+    x f64
+    y f64
+    w f64
+    h f64
+}
+
+methods TabletManager {
+    /// TabletManager::changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        tabletManager.Edit(fn(&s tabletManagerState) i32 capture(&pending) {
+            const cb = replace pending with .None else { return -1 }
+            s.changed.Add($cb)
+        })
+    }
+
+    fn DisconnectChanged(self, id i32) void {
+        discard self
+        tabletManager.Edit(fn(&s tabletManagerState) void capture(id) { discard s.changed.Remove(id) })
+    }
+
+    fn emitChanged(self) void {
+        discard self
+        const batch = tabletManager.Edit(fn(&s tabletManagerState) sinty.HandlerBatch { s.changed.Take() })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        tabletManager.Edit(fn(&s tabletManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+    }
+
+    fn StatePath(self) String {
+        discard self
+        tabletManager.Edit(fn(&s tabletManagerState) String { text.Copy(s.statePath) })
+    }
+
+    fn State(self) TabletState {
+        discard self
+        tabletManager.Edit(fn(&s tabletManagerState) TabletState { return tabletCopyState(s.state) })
+    }
+
+    fn Connected(self) bool { self.State().Devices.Len() > 0 }
+
+    fn queueReload(self) void {
+        const armed = tabletManager.Edit(fn(&s tabletManagerState) bool { s.reloadId != 0 })
+        if armed return
+        const owner = TabletManager {}
+        const id = sit.AddTimeout(sit.PriorityDefault(), 150, fn() bool capture(owner) {
+            tabletManager.Edit(fn(&s tabletManagerState) void { s.reloadId = 0 })
+            owner.Reload()
+            false
+        })
+        tabletManager.Edit(fn(&s tabletManagerState) void capture(id) { s.reloadId = id })
+    }
+
+    /// TabletManager.reload.
+    fn Reload(self) void {
+        const path = self.StatePath()
+        var data = ""
+        match fs.ReadTextSync(path, 1048576) {
+            Ok(txt): { data = txt }
+            Err(_): { data = "" }
+        }
+        const unchanged = tabletManager.Edit(fn(&s tabletManagerState) bool capture(data) {
+            if text.Equal(data, s.lastData) && s.stateLoaded return true
+            s.lastData = text.Copy(data)
+            s.stateLoaded = true
+            false
+        })
+        if unchanged return
+        const parsed = TabletStateParse(data)
+        tabletManager.Edit(fn(&s tabletManagerState) void capture(parsed) { s.state = tabletCopyState(parsed) })
+        self.emitChanged()
+    }
+
+    /// TabletManager.screen_size.
+    fn ScreenSize(self) TabletSize {
+        discard self
+        const output = tabletManager.Edit(fn(&s tabletManagerState) String {
+            match s.settings {
+                Some(st): { return st.GetString("tablet-output") }
+                None: { return "" }
+            }
+        })
+        const monitors = DisplayManagerDefault().GetMonitors()
+        var minX = 2147483647
+        var minY = 2147483647
+        var maxX = -2147483647
+        var maxY = -2147483647
+        var i = 0
+        while i < monitors.Len() {
+            monitors.Visit(i, fn(m DisplayMonitor) void capture(output, &minX, &minY, &maxX, &maxY) {
+                if !m.Enabled() return
+                const mode = m.CurrentMode() else { return }
+                if output != "" && m.Name() != output return
+                var scale = m.Scale()
+                if scale <= 0.0 { scale = 1.0 }
+                var w = sinty.RoundToInt(f64.From(mode.Width) / scale)
+                var h = sinty.RoundToInt(f64.From(mode.Height) / scale)
+                if m.Transform() % 2 == 1 {
+                    const swap = w
+                    w = h
+                    h = swap
+                }
+                if m.X() < minX { minX = m.X() }
+                if m.Y() < minY { minY = m.Y() }
+                if m.X() + w > maxX { maxX = m.X() + w }
+                if m.Y() + h > maxY { maxY = m.Y() + h }
+            })
+            i += 1
+        }
+        if minX == 2147483647 return TabletSize { Width = 0.0 Height = 0.0 }
+        TabletSize { Width = f64.From(maxX - minX) Height = f64.From(maxY - minY) }
+    }
+
+    /// TabletManager.active_area.
+    fn ActiveArea(self) Option<TabletArea> {
+        const dev = self.State().Primary() else { return .None }
+        if dev.WidthMm <= 0.0 || dev.HeightMm <= 0.0 return .None
+        const flags = tabletManager.Edit(fn(&s tabletManagerState) tabletAreaFlags {
+            match s.settings {
+                Some(st): {
+                    return tabletAreaFlags {
+                        custom = st.GetBoolean("tablet-area-custom")
+                        keep = st.GetBoolean("tablet-keep-aspect")
+                    }
+                }
+                None: { return tabletAreaFlags { custom = false keep = false } }
+            }
+        })
+        const custom = flags.custom
+        const keep = flags.keep
+        if !custom && !keep return .None
+        const areaTuple = tabletManager.Edit(fn(&s tabletManagerState) tabletAreaTuple {
+            match s.settings {
+                Some(st): {
+                    const v = st.GetValue("tablet-area")
+                    if v.Len() == 4 {
+                        return tabletAreaTuple {
+                            x = v.Child(0).Double()
+                            y = v.Child(1).Double()
+                            w = v.Child(2).Double()
+                            h = v.Child(3).Double()
+                        }
+                    }
+                    return tabletAreaTuple { x = 0.0 y = 0.0 w = 0.0 h = 0.0 }
+                }
+                None: { return tabletAreaTuple { x = 0.0 y = 0.0 w = 0.0 h = 0.0 } }
+            }
+        })
+        const sz = self.ScreenSize()
+        const customArea = TabletArea { X = areaTuple.x Y = areaTuple.y Width = areaTuple.w Height = areaTuple.h }
+        .Some(TabletGeometryActiveArea(dev.WidthMm, dev.HeightMm, custom, customArea, keep, sz.Width, sz.Height))
+    }
+
+    /// TabletManager.curve.
+    fn Curve(self) [4]f64 {
+        discard self
+        tabletManager.Edit(fn(&s tabletManagerState) [4]f64 {
+            match s.settings {
+                Some(st): {
+                    const v = st.GetValue("tablet-pressure-curve")
+                    if v.Len() == 4 {
+                        return [v.Child(0).Double(), v.Child(1).Double(), v.Child(2).Double(), v.Child(3).Double()]
+                    }
+                    return [0.0, 0.0, 1.0, 1.0]
+                }
+                None: { return [0.0, 0.0, 1.0, 1.0] }
+            }
+        })
+    }
+
+    /// TabletManager.rc_xml.
+    fn RcXml(self, command String) String {
+        const area = self.ActiveArea()
+        const curve = self.Curve()
+        const input = tabletManager.Edit(fn(&s tabletManagerState) Option<TabletRcInput> capture(command, area, curve) {
+            const st = s.settings else { return .None }
+            .Some(TabletRcInput {
+                Output = st.GetString("tablet-output")
+                Area = area
+                LeftHanded = st.GetBoolean("tablet-left-handed")
+                Curve = curve
+                MouseMode = st.GetBoolean("tablet-mouse-mode")
+                Stylus = TabletManagerReadMap(st, "tablet-stylus-buttons")
+                Pad = TabletManagerReadMap(st, "tablet-pad-buttons")
+                Command = text.Copy(command)
+            })
+        })
+        match input {
+            Some(rc): { return TabletRcBuild(rc) }
+            None: { return "" }
+        }
+    }
+}
+
+/// TabletManager.read_map.
+fn TabletManagerReadMap(settings gio.Settings, key String) col.Map<String> {
+    var table = col.NewMap<String>()
+    const v = settings.GetValue(key)
+    const count = v.Len()
+    var i u64 = 0
+    while i < count {
+        const entry = v.Child(i)
+        if entry.Len() >= 2 {
+            table.Set(entry.Child(0).Text(), entry.Child(1).Text())
+        }
+        i += 1
+    }
+    table
+}
+
+/// TabletManager.write_map.
+fn TabletManagerWriteMap(settings gio.Settings, key String, button String, value String) void {
+    var table = TabletManagerReadMap(settings, key)
+    table.Set(button, text.Copy(value))
+    var builder = gvariant.NewArray()
+    table.Each(fn(k String, v String) void capture(&builder) {
+        if !text.Equal(v, "default") { builder.Add(gvariant.Entry(gvariant.String(k), gvariant.String(v))) }
+    })
+    discard settings.SetValue(key, builder.Array(gvariant.ElementType("a{ss}")))
+}
+
+/// TabletManager.send_shortcut.
+fn TabletManagerSendShortcut(input String) void {
+    const parsed = TabletShortcutParse(input)
+    if !parsed.Ok {
+        sit.Warning("", "tablet: invalid shortcut " + input)
+        return
+    }
+    var keysym = sit.KeyvalFromName(parsed.Key)
+    if keysym == 0xffffff || keysym == 0 { keysym = sit.KeyvalFromName(gio.Utf8Strdown(parsed.Key)) }
+    if keysym == 0xffffff || keysym == 0 {
+        sit.Warning("", "tablet: unknown key " + parsed.Key)
+        return
+    }
+    /// ScreenKeymap.get_default().ensure() e Singularity.osk_press_keysym(keysym, modifiers) attendono osk.
+    discard keysym
+}
+
+fn tabletClamp(v f64, lo f64, hi f64) f64 {
+    if v < lo return lo
+    if v > hi return hi
+    v
+}
+
+fn tabletAbs(v f64) f64 {
+    if v < 0.0 return -v
+    v
+}
+
+fn tabletFmt3(v f64) String { format.F64(v) }
+
+fn tabletReadStr(file keyfile.KeyFile, grp String, key String) String {
+    match file.String(grp, key) {
+        Ok(s): s
+        Err(_): ""
+    }
+}
+
+fn tabletReadI32(file keyfile.KeyFile, grp String, key String) i32 {
+    match parse.I32(texts.TrimSpace(tabletReadStr(file, grp, key))) {
+        Ok(v): v
+        Err(_): 0
+    }
+}
+
+fn tabletReadU32(file keyfile.KeyFile, grp String, key String) u32 {
+    const n = tabletReadI32(file, grp, key)
+    if n < 0 return 0
+    math.UnsignedOf(i64.From(n))
+}
+
+fn tabletReadF64(file keyfile.KeyFile, grp String, key String) f64 {
+    match parse.F64(texts.TrimSpace(tabletReadStr(file, grp, key))) {
+        Ok(v): v
+        Err(_): 0.0
+    }
+}

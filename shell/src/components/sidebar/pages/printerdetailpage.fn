@@ -1,0 +1,1343 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.print as print
+import sit
+import sit.gio as gio
+import std.env as env
+import std.format
+import std.fs as fs
+import std.parse
+import std.text as text
+import texts
+
+@threadlocal
+var printerDetailPageSeq u64 = 0
+
+@threadlocal
+var printerDetailPages col.Map<printerDetailPageState> = col.NewMap<printerDetailPageState>()
+
+struct printerDetailPageState {
+    Loading bool
+    OptionsBuilt bool
+    Syncing bool
+    RefreshId u32
+    HasPrinter bool
+    Printer print.Printer
+    Name String
+    HasCaps bool
+    Caps print.Capabilities
+    QueueSignature String
+    HistorySignature String
+}
+
+fn printerDetailCopyOptPrinter(value Option<print.Printer>) Option<print.Printer> {
+    match value {
+        Some(printer): .Some(printer.Clone())
+        None: .None
+    }
+}
+
+fn printerDetailCopyInts(values col.Vec<i32>) col.Vec<i32> {
+    var out = col.NewVec<i32>()
+    values.Each(fn(index i32, value i32) void capture(&out) {
+        discard index
+        out.Push(value)
+    })
+    out
+}
+
+fn printerDetailCopyCapabilities(caps print.Capabilities) print.Capabilities {
+    print.Capabilities {
+        Media = col.CloneVec(caps.Media)
+        MediaDefault = text.Copy(caps.MediaDefault)
+        Sides = col.CloneTexts(caps.Sides)
+        SidesDefault = text.Copy(caps.SidesDefault)
+        ColorModes = col.CloneTexts(caps.ColorModes)
+        ColorDefault = text.Copy(caps.ColorDefault)
+        Qualities = printerDetailCopyInts(caps.Qualities)
+        QualityDefault = caps.QualityDefault
+        Sources = col.CloneTexts(caps.Sources)
+        SourceDefault = text.Copy(caps.SourceDefault)
+        MediaTypes = col.CloneTexts(caps.MediaTypes)
+        MediaTypeDefault = text.Copy(caps.MediaTypeDefault)
+        OutputBins = col.CloneTexts(caps.OutputBins)
+        Formats = col.CloneTexts(caps.Formats)
+        CopiesMax = caps.CopiesMax
+        Margins = printerDetailCopyInts(caps.Margins)
+        Extras = col.CloneVec(caps.Extras)
+    }
+}
+
+fn printerDetailStateEdit(id u64, apply fn(&printerDetailPageState) void) void {
+    const key = format.U64(id)
+    printerDetailPages.Edit(fn(&table col.Map<printerDetailPageState>) void capture(key, apply) {
+        discard table.Edit(key, apply)
+    })
+}
+
+fn printerDetailStateGet(id u64) printerDetailPageState {
+    const key = format.U64(id)
+    var found Option<printerDetailPageState> = .None
+    printerDetailPages.Edit(fn(&table col.Map<printerDetailPageState>) void capture(key, &found) {
+        discard table.Visit(key, fn(st printerDetailPageState) void capture(&found) {
+                var p = print.NewPrinter("")
+                if st.HasPrinter { p = st.Printer.Clone() }
+                var c = print.NewCapabilities()
+                if st.HasCaps { c = printerDetailCopyCapabilities(st.Caps) }
+                found = .Some(printerDetailPageState {
+                    Loading = st.Loading OptionsBuilt = st.OptionsBuilt Syncing = st.Syncing RefreshId = st.RefreshId
+                    HasPrinter = st.HasPrinter Printer = p Name = text.Copy(st.Name) HasCaps = st.HasCaps Caps = c
+                    QueueSignature = text.Copy(st.QueueSignature) HistorySignature = text.Copy(st.HistorySignature)
+                })
+            })
+    })
+    match found {
+        Some(st): { return st }
+        None: {}
+    }
+    printerDetailPageState {
+        Loading = false OptionsBuilt = false Syncing = false RefreshId = 0 HasPrinter = false
+        Printer = print.NewPrinter("") Name = "" HasCaps = false Caps = print.NewCapabilities() QueueSignature = "" HistorySignature = ""
+    }
+}
+
+fn printerJobStateCode(state print.JobState) i32 {
+    match state {
+        Held: { return 4 }
+        Processing: { return 5 }
+        Stopped: { return 6 }
+        Canceled: { return 7 }
+        Aborted: { return 8 }
+        Completed: { return 9 }
+        _: { return 3 }
+    }
+}
+
+fn printerTempDir() String {
+    const found = env.Get("TMPDIR") else { return "/tmp" }
+    match found {
+        Some(value): { return text.Copy(value) }
+        None: { return "/tmp" }
+    }
+}
+
+fn printerErrorFailed(message String) print.PrintError {
+    print.PrintError { Kind = .Failed Message = text.Copy(message) }
+}
+
+/// Singularity.SidebarPages.PrinterDetailPage.
+struct PrinterDetailPage {
+    Id u64
+    Page SettingsPage
+    View SettingsView
+    ErrorBanner sinty.Banner
+    StateBanner sinty.Banner
+    Body sit.Box
+    GroupsBox sit.Box
+    Spinner sit.Spinner
+    HeroIcon sit.Image
+    HeroName sit.Label
+    HeroDot sit.Box
+    HeroStatus sit.Label
+    HeroStar sit.Image
+    HeroMake sit.Label
+    HeroUri sit.Label
+    HeroLocation sit.Label
+    SuppliesGroup sinty.PreferencesGroup
+    Inks print.InkLevels
+    NoLevelsRow sinty.ActionRow
+    LowRow sinty.ActionRow
+    QueueGroup sinty.PreferencesGroup
+    HistoryGroup sinty.PreferencesGroup
+    HasHistory bool
+    HasDefault bool
+    DefaultRow sinty.ActionRow
+    HasDefaultBtn bool
+    DefaultBtn sit.Button
+    HasDefaultBadge bool
+    DefaultBadge sit.Box
+    HasPause bool
+    PauseRow sinty.ActionRow
+    HasPauseBtn bool
+    PauseBtn sit.Button
+    TestBtn sit.Button
+    HasTestBtn bool
+    NameRow sinty.EntryRow
+    LocationRow sinty.EntryRow
+    SaveBtn sit.Button
+    HasSave bool
+    ShareRow sinty.SwitchRow
+    HasShare bool
+    OptionsGroup sinty.PreferencesGroup
+    HasOptions bool
+
+    fn PrinterName(self) String {
+        text.Copy(printerDetailStateGet(self.Id).Name)
+    }
+
+    fn Backend(self) print.PrinterBackend {
+        discard self
+        print.DefaultPrinterBackend()
+    }
+
+    fn stopRefresh(self) void {
+        var refreshId u32 = 0
+        printerDetailStateEdit(self.Id, fn(&st printerDetailPageState) void capture(&refreshId) {
+            refreshId = st.RefreshId
+            st.RefreshId = 0
+        })
+        if refreshId != 0 { discard sit.RemoveSource(refreshId) }
+    }
+
+    fn addBody(self, widget sit.Widget) void {
+        widget.SetMarginTop(12)
+        self.GroupsBox.Append(widget)
+    }
+
+    fn showError(self, problem print.PrintError) void {
+        self.ErrorBanner.SetTitle(PrintersUiErrorTitle(problem) + ". " + PrintersUiErrorText(problem))
+        self.ErrorBanner.AsWidget().SetVisible(true)
+    }
+
+    fn setPageTitle(self, value String) void {
+        var child = self.Page.Header.GetFirstChild()
+        while true {
+            const maybe = child else { break }
+            match maybe.AsLabel() {
+                Some(label): {
+                    if label.HasCssClass("page-title") { label.SetLabel(value) }
+                }
+                None: {}
+            }
+            child = maybe.GetNextSibling()
+        }
+    }
+
+    fn buildHero(self) sit.WidgetRef {
+        const box = sit.NewBox(.Horizontal, 16)
+        box.SetMarginTop(12)
+        box.SetMarginStart(12)
+        box.SetMarginEnd(12)
+        self.HeroIcon.SetFromIconName("printer")
+        self.HeroIcon.SetPixelSize(sinty.PageHeroIconSize())
+        sinty.IconMotionPlayWhenShown(self.HeroIcon)
+        self.HeroIcon.SetValign(.Center)
+        box.Append(self.HeroIcon)
+        const textsBox = sit.NewBox(.Vertical, 3)
+        textsBox.SetValign(.Center)
+        textsBox.SetHexpand(true)
+        const nameLine = sit.NewBox(.Horizontal, 8)
+        self.HeroName.SetLabel(texts.Replace(self.PrinterName(), "_", " "))
+        self.HeroName.AddCssClass("title-2")
+        self.HeroName.SetXalign(0.0)
+        self.HeroName.SetEllipsize(.End)
+        nameLine.Append(self.HeroName)
+        self.HeroStar.SetFromIconName("starred-symbolic")
+        self.HeroStar.AddCssClass("print-default-star")
+        self.HeroStar.SetTooltipText(gio.Gettext("Default Printer"))
+        self.HeroStar.SetVisible(false)
+        nameLine.Append(self.HeroStar)
+        textsBox.Append(nameLine)
+        const statusLine = sit.NewBox(.Horizontal, 6)
+        self.HeroDot.AddCssClass("print-status-dot")
+        self.HeroDot.SetValign(.Center)
+        self.HeroDot.SetSizeRequest(8, 8)
+        statusLine.Append(self.HeroDot)
+        self.HeroStatus.SetLabel("")
+        self.HeroStatus.SetXalign(0.0)
+        self.HeroStatus.SetEllipsize(.End)
+        statusLine.Append(self.HeroStatus)
+        textsBox.Append(statusLine)
+        self.HeroMake.SetLabel("")
+        self.HeroMake.AddCssClass("dim-label")
+        self.HeroMake.SetXalign(0.0)
+        self.HeroMake.SetEllipsize(.End)
+        textsBox.Append(self.HeroMake)
+        self.HeroLocation.SetLabel("")
+        self.HeroLocation.AddCssClass("caption")
+        self.HeroLocation.AddCssClass("dim-label")
+        self.HeroLocation.SetXalign(0.0)
+        self.HeroLocation.SetEllipsize(.End)
+        textsBox.Append(self.HeroLocation)
+        self.HeroUri.SetLabel("")
+        self.HeroUri.AddCssClass("caption")
+        self.HeroUri.AddCssClass("dim-label")
+        self.HeroUri.SetXalign(0.0)
+        self.HeroUri.SetSelectable(true)
+        self.HeroUri.SetEllipsize(.Middle)
+        textsBox.Append(self.HeroUri)
+        box.Append(textsBox)
+        box.AsWidget()
+    }
+
+    fn buildSupplies(&self) void {
+        self.SuppliesGroup = shellPreferencesGroup(gio.Gettext("Supplies"), "")
+        const holder = sit.NewBox(.Vertical, 0)
+        holder.SetMarginTop(12)
+        holder.SetMarginBottom(12)
+        holder.SetMarginStart(14)
+        holder.SetMarginEnd(14)
+        self.Inks = print.NewInkLevels(true)
+        holder.Append(self.Inks.Root)
+        const row = sit.NewListBoxRow()
+        row.SetActivatable(false)
+        row.SetChild(holder)
+        self.SuppliesGroup.AddRow(row)
+        self.NoLevelsRow = shellActionRow(gio.Gettext("Levels Appear After the First Job"),
+            gio.Gettext("The printer reports its ink or toner once it has printed something."), "printer-symbolic")
+        self.NoLevelsRow.Row.SetActivatable(false)
+        self.NoLevelsRow.Row.SetVisible(false)
+        self.SuppliesGroup.AddRow(self.NoLevelsRow.Row)
+        self.LowRow = shellActionRow("", gio.Gettext("Replace it soon to keep printing."), "dialog-warning-symbolic")
+        self.LowRow.Row.SetActivatable(false)
+        self.LowRow.Row.SetVisible(false)
+        self.SuppliesGroup.AddRow(self.LowRow.Row)
+        self.addBody(self.SuppliesGroup.AsWidget())
+    }
+
+    fn buildQueue(&self) void {
+        self.QueueGroup = shellPreferencesGroup(gio.Gettext("Waiting to Print"), "")
+        const open = sit.NewButtonWithLabel(gio.Gettext("Open Queue"))
+        open.SetValign(.Center)
+        open.SetTooltipText(gio.Gettext("Open Queue"))
+        const printerName = text.Copy(self.PrinterName())
+        discard open.OnClicked(fn() void capture($printerName) { PrintersUiOpenQueue(printerName) })
+        self.QueueGroup.AddHeaderSuffix(open)
+        self.addBody(self.QueueGroup.AsWidget())
+    }
+
+    fn buildActions(&self) void {
+        const group = shellPreferencesGroup(gio.Gettext("Printing"), "")
+        if self.Backend().Can(.SetDefault) {
+            const defaultRow = shellActionRow(gio.Gettext("Default Printer"), "", "starred-symbolic")
+            defaultRow.Row.SetActivatable(false)
+            const defaultBtn = sit.NewButtonWithLabel(gio.Gettext("Make Default"))
+            defaultBtn.SetValign(.Center)
+            const page = self.share()
+            discard defaultBtn.OnClicked(fn() void capture(page) { page.makeDefault() })
+            defaultRow.AddSuffix(defaultBtn)
+            const defaultBadge = sit.NewBox(.Horizontal, 6)
+            defaultBadge.SetValign(.Center)
+            const star = sit.NewImageFromIconName("starred-symbolic")
+            star.AddCssClass("print-default-star")
+            defaultBadge.Append(star)
+            const label = sit.NewLabel(gio.Gettext("Default"))
+            label.AddCssClass("dim-label")
+            defaultBadge.Append(label)
+            defaultBadge.SetVisible(false)
+            defaultRow.AddSuffix(defaultBadge)
+            group.AddRow(defaultRow.Row)
+            self.DefaultRow = defaultRow
+            self.HasDefault = true
+            self.DefaultBtn = defaultBtn
+            self.HasDefaultBtn = true
+            self.DefaultBadge = defaultBadge
+            self.HasDefaultBadge = true
+        }
+        if self.Backend().Can(.Pause) {
+            const pauseRow = shellActionRow(gio.Gettext("Pause Printing"), "", "media-playback-pause-symbolic")
+            pauseRow.Row.SetActivatable(false)
+            const pauseBtn = sit.NewButtonWithLabel(gio.Gettext("Pause"))
+            pauseBtn.SetValign(.Center)
+            const page = self.share()
+            discard pauseBtn.OnClicked(fn() void capture(page) {
+                const st = printerDetailStateGet(page.Id)
+                if st.HasPrinter { page.setPaused(st.Printer.Status() != .Paused) }
+            })
+            pauseRow.AddSuffix(pauseBtn)
+            group.AddRow(pauseRow.Row)
+            self.PauseRow = pauseRow
+            self.HasPause = true
+            self.PauseBtn = pauseBtn
+            self.HasPauseBtn = true
+        }
+        const testRow = shellActionRow(gio.Gettext("Print a Test Page"), gio.Gettext("Checks colours, alignment and the connection"), "document-print-symbolic")
+        testRow.Row.SetActivatable(false)
+        const testBtn = sit.NewButtonWithLabel(gio.Gettext("Print"))
+        testBtn.SetValign(.Center)
+        const page = self.share()
+        discard testBtn.OnClicked(fn() void capture(page) { page.printTestPage() })
+        testRow.AddSuffix(testBtn)
+        group.AddRow(testRow.Row)
+        self.TestBtn = testBtn
+        self.HasTestBtn = true
+        self.addBody(group.AsWidget())
+    }
+
+    fn buildInfo(&self) void {
+        const group = shellPreferencesGroup(gio.Gettext("Name and Location"), "")
+        const saveBtn = sit.NewButtonWithLabel(gio.Gettext("Save"))
+        saveBtn.AddCssClass("suggested-action")
+        saveBtn.SetValign(.Center)
+        saveBtn.SetSensitive(false)
+        const page = self.share()
+        discard saveBtn.OnClicked(fn() void capture(page) { page.saveInfo() })
+        group.AddHeaderSuffix(saveBtn)
+        const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), "")
+        nameRow.OnChanged(fn() void capture(page) { page.infoChanged() })
+        nameRow.OnEntryActivated(fn() void capture(page) { page.saveInfo() })
+        group.AddRow(nameRow.Row)
+        const locationRow = sinty.NewEntryRow(gio.Gettext("Location"), "")
+        locationRow.OnChanged(fn() void capture(page) { page.infoChanged() })
+        locationRow.OnEntryActivated(fn() void capture(page) { page.saveInfo() })
+        group.AddRow(locationRow.Row)
+        self.NameRow = nameRow
+        self.LocationRow = locationRow
+        self.SaveBtn = saveBtn
+        self.HasSave = true
+        self.addBody(group.AsWidget())
+    }
+
+    fn infoChanged(self) void {
+        if !self.HasSave { return }
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter { return }
+        const nameText = gio.StrStrip(self.NameRow.Text())
+        const locationText = gio.StrStrip(self.LocationRow.Text())
+        var different = false
+        if !text.Equal(nameText, st.Printer.DisplayName()) || !text.Equal(locationText, st.Printer.Location) { different = true }
+        self.SaveBtn.SetSensitive(text.ByteLen(nameText) > 0 && different)
+    }
+
+    fn buildShare(&self) void {
+        const group = shellPreferencesGroup(gio.Gettext("Sharing"), "")
+        const shareRow = sinty.NewSwitchRow(gio.Gettext("Share on the Network"),
+            gio.Gettext("Other computers on your network can print to this printer"), false)
+        shareRow.Action.SetIconName("network-workgroup-symbolic")
+        const page = self.share()
+        shareRow.OnActiveChanged(fn() void capture(page, shareRow) {
+            const st = printerDetailStateGet(page.Id)
+            if st.Syncing || !st.HasPrinter { return }
+            if shareRow.Active() == st.Printer.Shared { return }
+            page.setShared(shareRow.Active())
+        })
+        group.AddRow(shareRow.Action.Row)
+        self.ShareRow = shareRow
+        self.HasShare = true
+        self.addBody(group.AsWidget())
+    }
+
+    fn buildRemove(self) void {
+        const group = shellPreferencesGroup(gio.Gettext("Remove Printer"), gio.Gettext("Removes the printer from this computer. Documents waiting for it are cancelled. You can add it again at any time."))
+        const row = shellActionRow(gio.Gettext("Remove from This Computer"), gio.Gettext("Apps no longer offer it for printing"), "user-trash-symbolic")
+        row.Row.SetActivatable(false)
+        const remove = sit.NewButtonWithLabel(gio.Gettext("Remove…"))
+        remove.AddCssClass("destructive-action")
+        remove.SetValign(.Center)
+        const page = self.share()
+        discard remove.OnClicked(fn() void capture(page) { page.confirmRemove() })
+        row.AddSuffix(remove)
+        group.AddRow(row.Row)
+        self.addBody(group.AsWidget())
+    }
+
+    fn confirmRemove(self) void {
+        const appOpt = sit.ApplicationGetDefault()
+        const st = printerDetailStateGet(self.Id)
+        var shown = text.Copy(self.PrinterName())
+        var iconName = "printer"
+        if st.HasPrinter {
+            shown = st.Printer.DisplayName()
+            iconName = st.Printer.Icon()
+        }
+        const dlg = sinty.NewShellConfirmDialog(appOpt, gio.StrdupPrintf(gio.Gettext("Remove “%s”?"), [gio.PrintfS(shown)]),
+            iconName, gio.Gettext("Documents waiting for this printer are cancelled. You can add the printer again later."), gio.Gettext("Remove"), .Destructive)
+        const page = self.share()
+        dlg.OnResponse(fn(response sinty.ConfirmResponse) void capture(page) {
+            match response {
+                Primary: { page.removePrinter() }
+                _: {}
+            }
+        })
+        dlg.Present()
+    }
+
+    fn removePrinter(self) void {
+        const ticket = SidebarWaitDefault().Begin(self.Page.Root, gio.Gettext("Removing the printer"), "printer-symbolic", fn() void {}, false, false)
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name) {
+                const argName = text.Copy(name)
+                const running = spawn print.RemovePrinter($argName)
+                $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page, $ticket) {
+                match outcome {
+                    Ok: {
+                        ticket.EndQuietly()
+                        page.stopRefresh()
+                        page.View.NavigateTo("printers")
+                    }
+                    Err(problem): {
+                        ticket.End("")
+                        page.showError(problem)
+                    }
+                }
+            }
+        )
+    }
+
+    fn makeDefault(self) void {
+        if self.HasDefaultBtn { self.DefaultBtn.SetSensitive(false) }
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name) {
+                const argName = text.Copy(name)
+                const running = spawn print.SetDefaultPrinter($argName)
+                $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page) {
+                match outcome {
+                    Err(problem): { page.showError(problem) }
+                    Ok: {}
+                }
+                if page.HasDefaultBtn { page.DefaultBtn.SetSensitive(true) }
+                page.refresh()
+            }
+        )
+    }
+
+    fn setPaused(self, paused bool) void {
+        if self.HasPauseBtn { self.PauseBtn.SetSensitive(false) }
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name, paused) {
+                const argName = text.Copy(name)
+                const running = spawn print.SetPaused($argName, paused)
+                $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page) {
+                match outcome {
+                    Err(problem): { page.showError(problem) }
+                    Ok: {}
+                }
+                if page.HasPauseBtn { page.PauseBtn.SetSensitive(true) }
+                page.refresh()
+            }
+        )
+    }
+
+    fn setShared(self, shared bool) void {
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name, shared) {
+                const backend = print.DefaultPrinterBackend()
+                const argName = text.Copy(name)
+                const running = spawn print.SetShared($backend, $argName, shared)
+                $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page, shared) {
+                match outcome {
+                    Err(problem): {
+                        page.showError(problem)
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.Syncing = true })
+                        if page.HasShare { page.ShareRow.SetActive(!shared) }
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.Syncing = false })
+                    }
+                    Ok: {}
+                }
+                page.refresh()
+            }
+        )
+    }
+
+    fn saveInfo(self) void {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter || !self.HasSave { return }
+        if !self.SaveBtn.GetSensitive() { return }
+        self.SaveBtn.SetSensitive(false)
+        const name = text.Copy(self.PrinterName())
+        const info = gio.StrStrip(self.NameRow.Text())
+        const location = gio.StrStrip(self.LocationRow.Text())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name, $info, $location) {
+                const argName = text.Copy(name)
+                const argInfo = text.Copy(info)
+                const argLocation = text.Copy(location)
+                const running = spawn print.SetInfo($argName, $argInfo, $argLocation)
+                $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page) {
+                match outcome {
+                    Err(problem): {
+                        page.showError(problem)
+                        if page.HasSave { page.SaveBtn.SetSensitive(true) }
+                    }
+                    Ok: {
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.HasPrinter = false })
+                        page.refresh()
+                    }
+                }
+            }
+        )
+    }
+
+    fn printTestPage(self) void {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter { return }
+        if self.HasTestBtn { self.TestBtn.SetSensitive(false) }
+        const ticket = SidebarWaitDefault().Begin(self.Page.Root, gio.Gettext("Sending a test page"), "document-print-symbolic", fn() void {}, false, false)
+        const name = text.Copy(self.PrinterName())
+        const printerCopy = st.Printer.Clone()
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name, $printerCopy) {
+                const path = gio.BuildFilename(printerTempDir(), "singularity-test-page-" + gio.UuidStringRandom() + ".pdf")
+                match print.WriteTestPage(printerCopy, path) {
+                    Ok(_): {}
+                    Err(_): { return .Err(printerErrorFailed("cannot write test page")) }
+                }
+                const content = match gio.FileGetContents(path) {
+                    Ok(found): found
+                    Err(_): {
+                        match fs.RemoveFile(path) {
+                            Ok: {}
+                            Err(_): {}
+                        }
+                        return .Err(printerErrorFailed("cannot read test page"))
+                    }
+                }
+                match fs.RemoveFile(path) {
+                    Ok: {}
+                    Err(_): {}
+                }
+                var options = print.NewJobOptions()
+                options.Printer = text.Copy(name)
+                const title = gio.Gettext("Test Page")
+                const noKnown Option<print.Capabilities> = .None
+                const docFormat = text.Copy("application/pdf")
+                const argName = text.Copy(name)
+                const sent = spawn print.Submit($argName, $title, $docFormat, $options, $noKnown, $content)
+                const outcome = $sent.wait()
+                match outcome {
+                    Ok(id): {
+                        print.WatchJob(printerCopy, id, gio.Gettext("Test Page"))
+                        .Ok
+                    }
+                    Err(problem): .Err(problem)
+                }
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page, $ticket) {
+                match outcome {
+                    Ok: { ticket.EndQuietly() }
+                    Err(problem): {
+                        ticket.End("")
+                        page.showError(problem)
+                    }
+                }
+                if page.HasTestBtn { page.TestBtn.SetSensitive(true) }
+                page.refresh()
+            }
+        )
+    }
+
+    fn refresh(self) void {
+        var already = false
+        printerDetailStateEdit(self.Id, fn(&st printerDetailPageState) void capture(&already) {
+            if st.Loading {
+                already = true
+                return
+            }
+            st.Loading = true
+        })
+        if already { return }
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<Option<print.Printer>, print.PrintError>>(
+            fn() Result<Option<print.Printer>, print.PrintError> capture($name) {
+                const argName = text.Copy(name)
+                const running = spawn print.GetPrinter($argName)
+                $running.wait()
+            },
+            fn(outcome Result<Option<print.Printer>, print.PrintError>) void capture(page) {
+                const found = match outcome {
+                    Ok(found): printerDetailCopyOptPrinter(found)
+                    Err(problem): {
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.Loading = false })
+                        if problem.Kind == .NotFound || text.Contains(problem.Message, "not-found") || text.Contains(problem.Message, "does not exist") {
+                            page.stopRefresh()
+                            page.View.NavigateTo("printers")
+                            return
+                        }
+                        page.StateBanner.SetStyle(.Error)
+                        page.StateBanner.SetIconName("dialog-warning-symbolic")
+                        page.StateBanner.SetTitle(PrintersUiErrorText(problem))
+                        page.StateBanner.SetButtonLabel(gio.Gettext("Try Again"))
+                        page.StateBanner.AsWidget().SetVisible(true)
+                        return
+                    }
+                }
+                const foundPrinter = found else {
+                    printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.Loading = false })
+                    page.stopRefresh()
+                    page.View.NavigateTo("printers")
+                    return
+                }
+                const first = !printerDetailStateGet(page.Id).HasPrinter
+                printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void capture(foundPrinter) {
+                        st.Printer = foundPrinter.Clone()
+                        st.HasPrinter = true
+                    })
+                PrintersUiFillMarkers(foundPrinter, fn(withMarker print.Printer) void capture(page, first) {
+                        var printerNow = withMarker.Clone()
+                        PrintersUiMarkReachability(&printerNow)
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void capture(printerNow) {
+                                st.Printer = printerNow.Clone()
+                                st.HasPrinter = true
+                            })
+                        page.updatePrinter(first)
+                        page.updateJobs()
+                        const optionsBuilt = printerDetailStateGet(page.Id).OptionsBuilt
+                        if !optionsBuilt && page.HasOptions {
+                            page.buildOptions()
+                            return
+                        }
+                        page.finishRefresh()
+                    })
+            }
+        )
+    }
+
+    fn finishRefresh(self) void {
+        self.Spinner.SetSpinning(false)
+        self.Spinner.SetVisible(false)
+        self.GroupsBox.SetVisible(true)
+        printerDetailStateEdit(self.Id, fn(&st printerDetailPageState) void { st.Loading = false })
+    }
+
+    fn updatePrinter(self, first bool) void {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter { return }
+        const p = st.Printer.Clone()
+        self.setPageTitle(p.DisplayName())
+        self.HeroIcon.SetFromIconName(p.Icon())
+        self.HeroName.SetLabel(p.DisplayName())
+        self.HeroStar.SetVisible(p.Default)
+        self.HeroStatus.SetLabel(p.StatusText())
+        var cssNames = ["ready", "printing", "paused", "offline", "attention", "low"]
+        var ci = 0
+        while ci < 6 {
+            const ciIndex = match usize.From(ci) {
+                Ok(value): value
+                Err(_): 0
+            }
+            self.HeroDot.RemoveCssClass(cssNames[ciIndex])
+            ci = ci + 1
+        }
+        if p.Status() == .Ready && p.LowSupplies() {
+            self.HeroDot.AddCssClass("low")
+        } else {
+            self.HeroDot.AddCssClass(print.StatusClass(p.Status()))
+        }
+        self.HeroMake.SetLabel(p.MakeModel)
+        self.HeroMake.SetVisible(text.ByteLen(p.MakeModel) > 0)
+        self.HeroLocation.SetLabel(p.Location)
+        self.HeroLocation.SetVisible(text.ByteLen(p.Location) > 0)
+        self.HeroUri.SetLabel(p.DeviceUri)
+        self.HeroUri.SetVisible(text.ByteLen(p.DeviceUri) > 0)
+        self.updateStateBanner()
+        var known = false
+        p.Markers.Each(fn(index i32, marker print.Marker) void capture(&known) {
+            discard index
+            if marker.Known() { known = true }
+        })
+        self.Inks.SetMarkers(p.Markers)
+        self.Inks.Root.SetVisible(p.Markers.Len() > 0)
+        self.NoLevelsRow.Row.SetVisible(!known)
+        var low = ""
+        if p.LowSupplies() { low = print.LowSupplyText(p) }
+        self.LowRow.SetTitle(low)
+        self.LowRow.Row.SetVisible(text.ByteLen(low) > 0)
+        if self.HasDefault {
+            self.DefaultRow.SetSubtitle("")
+            if self.HasDefaultBtn { self.DefaultBtn.SetVisible(!p.Default) }
+            if self.HasDefaultBadge { self.DefaultBadge.SetVisible(p.Default) }
+        }
+        if self.HasPause {
+            const paused = p.Status() == .Paused
+            var title = gio.Gettext("Pause Printing")
+            var subtitle = ""
+            var icon = "media-playback-pause-symbolic"
+            var label = gio.Gettext("Pause")
+            if paused {
+                title = gio.Gettext("Printing Is Paused")
+                subtitle = gio.Gettext("Documents wait in the queue until you resume")
+                icon = "media-playback-start-symbolic"
+                label = gio.Gettext("Resume")
+            }
+            self.PauseRow.SetTitle(title)
+            self.PauseRow.SetSubtitle(subtitle)
+            self.PauseRow.SetIconName(icon)
+            if self.HasPauseBtn {
+                self.PauseBtn.SetLabel(label)
+                if paused {
+                    self.PauseBtn.AddCssClass("suggested-action")
+                } else {
+                    self.PauseBtn.RemoveCssClass("suggested-action")
+                }
+            }
+        }
+        if self.HasShare {
+            printerDetailStateEdit(self.Id, fn(&state printerDetailPageState) void { state.Syncing = true })
+            self.ShareRow.SetActive(p.Shared)
+            printerDetailStateEdit(self.Id, fn(&state printerDetailPageState) void { state.Syncing = false })
+        }
+        if self.HasSave && (first || self.SaveBtn.GetSensitive() == false) {
+            if !self.NameRow.GrabFocus() {
+                if !text.Equal(self.NameRow.Text(), p.DisplayName()) { self.NameRow.SetText(p.DisplayName()) }
+            }
+            if !self.LocationRow.GrabFocus() {
+                if !text.Equal(self.LocationRow.Text(), p.Location) { self.LocationRow.SetText(p.Location) }
+            }
+            self.SaveBtn.SetSensitive(false)
+        }
+    }
+
+    fn updateStateBanner(self) void {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter { return }
+        const p = st.Printer.Clone()
+        self.StateBanner.SetButtonLabel("")
+        if p.Offline() {
+            self.StateBanner.SetStyle(.Warning)
+            self.StateBanner.SetIconName("network-offline-symbolic")
+            self.StateBanner.SetTitle(gio.StrdupPrintf(gio.Gettext("Printer offline. Nothing answers at %s. Check that it is turned on and connected; waiting documents print when it is back."), [gio.PrintfS(p.DeviceUri)]))
+            self.StateBanner.SetButtonLabel(gio.Gettext("Check Again"))
+            self.StateBanner.AsWidget().SetVisible(true)
+            return
+        }
+        if p.Status() == .Paused {
+            self.StateBanner.SetStyle(.Info)
+            self.StateBanner.SetIconName("media-playback-pause-symbolic")
+            self.StateBanner.SetTitle(gio.Gettext("Printing is paused. Documents wait in the queue until you resume."))
+            if self.Backend().Can(.Pause) { self.StateBanner.SetButtonLabel(gio.Gettext("Resume")) }
+            self.StateBanner.AsWidget().SetVisible(true)
+            return
+        }
+        const attention = p.AttentionReason()
+        if text.ByteLen(attention) > 0 {
+            self.StateBanner.SetStyle(.Error)
+            self.StateBanner.SetIconName("dialog-warning-symbolic")
+            self.StateBanner.SetTitle(gio.StrdupPrintf(gio.Gettext("%s. Fix it on the printer and printing continues by itself."), [gio.PrintfS(attention)]))
+            self.StateBanner.AsWidget().SetVisible(true)
+            return
+        }
+        if p.Status() == .Rejecting {
+            self.StateBanner.SetStyle(.Warning)
+            self.StateBanner.SetIconName("dialog-warning-symbolic")
+            self.StateBanner.SetTitle(gio.Gettext("The printer does not accept new documents right now."))
+            self.StateBanner.AsWidget().SetVisible(true)
+            return
+        }
+        self.StateBanner.AsWidget().SetVisible(false)
+    }
+
+    fn updateJobs(self) void {
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<col.Vec<print.JobInfo>, print.PrintError>>(
+            fn() Result<col.Vec<print.JobInfo>, print.PrintError> capture($name) {
+                const argName = text.Copy(name)
+                const running = spawn print.ListJobs($argName, false)
+                $running.wait()
+            },
+            fn(outcome Result<col.Vec<print.JobInfo>, print.PrintError>) void capture(page) {
+                var active = col.NewVec<print.JobInfo>()
+                match outcome {
+                    Ok(found): {
+                        found.Each(fn(index i32, job print.JobInfo) void capture(&active) {
+                                discard index
+                                if !print.JobFinished(job.State) { active.Push(job.Clone()) }
+                            })
+                    }
+                    Err(_): {}
+                }
+                const blocked = page.blockedReason()
+                var sig = "n" + format.I32(active.Len()) + ";" + blocked + ";"
+                active.Each(fn(index i32, job print.JobInfo) void capture(&sig) {
+                        discard index
+                        sig += format.I32(job.Id) + ":" + format.I32(printerJobStateCode(job.State)) + ":" + format.I32(job.PagesDone) + ":" + format.I32(job.PagesTotal) + ";"
+                    })
+                const st = printerDetailStateGet(page.Id)
+                if !text.Equal(sig, st.QueueSignature) || page.QueueGroup.RowCount() == 0 {
+                    printerDetailStateEdit(page.Id, fn(&state printerDetailPageState) void capture(sig) { state.QueueSignature = text.Copy(sig) })
+                    page.QueueGroup.Clear()
+                    if active.Len() == 0 {
+                        const empty = shellActionRow(gio.Gettext("Nothing Waiting"), gio.Gettext("Documents you print appear here until they are done"), "document-print-symbolic")
+                        empty.Row.SetActivatable(false)
+                        page.QueueGroup.AddRow(empty.Row)
+                    }
+                    active.Each(fn(index i32, job print.JobInfo) void capture(page) {
+                            discard index
+                            page.QueueGroup.AddRow(page.jobRow(job, true).Row)
+                        })
+                }
+                if page.HasHistory { page.updateHistory() }
+            }
+        )
+    }
+
+    fn updateHistory(self) void {
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<col.Vec<print.JobInfo>, print.PrintError>>(
+            fn() Result<col.Vec<print.JobInfo>, print.PrintError> capture($name) {
+                const argName = text.Copy(name)
+                const running = spawn print.ListJobs($argName, true)
+                $running.wait()
+            },
+            fn(outcome Result<col.Vec<print.JobInfo>, print.PrintError>) void capture(page) {
+                var done = col.NewVec<print.JobInfo>()
+                match outcome {
+                    Ok(found): {
+                        found.Each(fn(index i32, job print.JobInfo) void capture(&done) {
+                                discard index
+                                done.Push(job.Clone())
+                            })
+                    }
+                    Err(_): {}
+                }
+                var hsig = "n" + format.I32(done.Len()) + ";"
+                var n = 0
+                var index = 0
+                while index < done.Len() {
+                    if n >= 5 { break }
+                    n = n + 1
+                    const job = col.At(done, index)
+                    hsig += format.I32(job.Id) + ":" + format.I32(printerJobStateCode(job.State)) + ";"
+                    index = index + 1
+                }
+                const st = printerDetailStateGet(page.Id)
+                if text.Equal(hsig, st.HistorySignature) && page.HistoryGroup.RowCount() > 0 { return }
+                printerDetailStateEdit(page.Id, fn(&state printerDetailPageState) void capture(hsig) { state.HistorySignature = text.Copy(hsig) })
+                page.HistoryGroup.Clear()
+                if done.Len() == 0 {
+                    const empty = shellActionRow(gio.Gettext("Nothing Printed Yet"), gio.Gettext("Finished and cancelled documents are listed here"), "document-open-recent-symbolic")
+                    empty.Row.SetActivatable(false)
+                    page.HistoryGroup.AddRow(empty.Row)
+                    return
+                }
+                var count = 0
+                var hi = 0
+                while hi < done.Len() {
+                    if count >= 5 { break }
+                    count = count + 1
+                    const job = col.At(done, hi)
+                    hi = hi + 1
+                    page.HistoryGroup.AddRow(page.jobRow(job, false).Row)
+                }
+            }
+        )
+    }
+
+    fn blockedReason(self) String {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasPrinter { return "" }
+        const p = st.Printer.Clone()
+        if p.Offline() { return gio.Gettext("Printer offline") }
+        p.AttentionReason()
+    }
+
+    fn jobRow(self, job print.JobInfo, active bool) sinty.ActionRow {
+        var blocked = ""
+        if active { blocked = self.blockedReason() }
+        const row = shellActionRow(job.Title, PrintersUiJobSummary(job, blocked), PrintersUiJobIcon(job))
+        row.Row.SetActivatable(false)
+        if !active { return row }
+        const id = job.Id
+        if self.Backend().Can(.HoldJobs) {
+            const held = job.State == .Held
+            var tooltip = gio.Gettext("Hold Document")
+            if held { tooltip = gio.Gettext("Resume Document") }
+            var holdIcon = "media-playback-pause-symbolic"
+            if held { holdIcon = "media-playback-start-symbolic" }
+            const hold = PrintersUiRoundButton(holdIcon, tooltip)
+            const page = self.share()
+            discard hold.OnClicked(fn() void capture(page, id, held) {
+                if held {
+                    page.jobAction(id, 2)
+                    return
+                }
+                page.jobAction(id, 1)
+            })
+            row.AddSuffix(hold)
+        }
+        const cancel = PrintersUiRoundButton("process-stop-symbolic", gio.Gettext("Cancel Printing"))
+        const page = self.share()
+        discard cancel.OnClicked(fn() void capture(page, id) { page.jobAction(id, 0) })
+        row.AddSuffix(cancel)
+        row
+    }
+
+    fn jobAction(self, id i32, kind i32) void {
+        const page = self.share()
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture(id, kind) {
+                if kind == 0 {
+                    const running = spawn print.CancelJob(id)
+                    const outcome = $running.wait()
+                    match outcome {
+                        Ok: { return .Ok }
+                        Err(problem): { return .Err(problem) }
+                    }
+                }
+                if kind == 1 {
+                    const running = spawn print.HoldJob(id)
+                    const outcome = $running.wait()
+                    match outcome {
+                        Ok: { return .Ok }
+                        Err(problem): { return .Err(problem) }
+                    }
+                }
+                const running = spawn print.ReleaseJob(id)
+                const outcome = $running.wait()
+                match outcome {
+                    Ok: { return .Ok }
+                    Err(problem): { return .Err(problem) }
+                }
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page) {
+                match outcome {
+                    Err(problem): { page.showError(problem) }
+                    Ok: {}
+                }
+                printerDetailStateEdit(page.Id, fn(&state printerDetailPageState) void {
+                        state.QueueSignature = ""
+                        state.HistorySignature = ""
+                    })
+                page.refresh()
+            }
+        )
+    }
+
+    fn buildOptions(self) void {
+        printerDetailStateEdit(self.Id, fn(&st printerDetailPageState) void { st.OptionsBuilt = true })
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        discard sinty.RunWithResult<Result<print.Capabilities, print.PrintError>>(
+            fn() Result<print.Capabilities, print.PrintError> capture($name) {
+                const fallback = print.DefaultMediaKeyword()
+                const argName = text.Copy(name)
+                const running = spawn print.CapabilitiesOf($argName, $fallback)
+                return $running.wait()
+            },
+            fn(outcome Result<print.Capabilities, print.PrintError>) void capture(page) {
+                const caps = match outcome {
+                    Ok(found): printerDetailCopyCapabilities(found)
+                    Err(_): {
+                        printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void { st.OptionsBuilt = false })
+                        return
+                    }
+                }
+                printerDetailStateEdit(page.Id, fn(&st printerDetailPageState) void capture(caps) {
+                        st.Caps = printerDetailCopyCapabilities(caps)
+                        st.HasCaps = true
+                    })
+                page.OptionsGroup.Clear()
+                var media = col.NewVec<sinty.AppSettingOption>()
+                caps.Media.Each(fn(index i32, size print.MediaSize) void capture(&media) {
+                        discard index
+                        media.Push(sinty.AppSettingOption { Id = text.Copy(size.Keyword) Label = size.Label() Subtitle = "" })
+                    })
+                const paper = sinty.NewOptionsSelectionRow(gio.Gettext("Paper Size"), media, caps.MediaDefault)
+                paper.Expander.Action.SetIconName("x-office-document-symbolic")
+                discard paper.OnSelected(fn(id String) void capture(page) {
+                        discard id
+                        page.applyOptions()
+                    })
+                sinty.SetWidgetData(paper.Row().AsWidget(), "key", "media")
+                page.OptionsGroup.AddRow(paper.Row())
+                if caps.SupportsDuplex() {
+                    var sides = col.NewVec<sinty.AppSettingOption>()
+                    sides.Push(sinty.AppSettingOption { Id = "one-sided" Label = gio.Gettext("Off") Subtitle = "" })
+                    sides.Push(sinty.AppSettingOption { Id = "two-sided-long-edge" Label = gio.Gettext("Long Edge (Book)") Subtitle = "" })
+                    var hasShort = false
+                    caps.Sides.Each(fn(index i32, side String) void capture(&hasShort) {
+                            discard index
+                            if text.Equal(side, "two-sided-short-edge") { hasShort = true }
+                        })
+                    if hasShort {
+                        sides.Push(sinty.AppSettingOption { Id = "two-sided-short-edge" Label = gio.Gettext("Short Edge (Notepad)") Subtitle = "" })
+                    }
+                    const row = sinty.NewOptionsSelectionRow(gio.Gettext("Two-Sided"), sides, caps.SidesDefault)
+                    row.Expander.Action.SetIconName("view-dual-symbolic")
+                    sinty.SetWidgetData(row.Row().AsWidget(), "key", "sides")
+                    discard row.OnSelected(fn(id String) void capture(page) {
+                            discard id
+                            page.applyOptions()
+                        })
+                    page.OptionsGroup.AddRow(row.Row())
+                }
+                if caps.SupportsColor() {
+                    var colors = col.NewVec<sinty.AppSettingOption>()
+                    colors.Push(sinty.AppSettingOption { Id = "color" Label = gio.Gettext("Colour") Subtitle = "" })
+                    colors.Push(sinty.AppSettingOption { Id = "monochrome" Label = gio.Gettext("Black and White") Subtitle = "" })
+                    var current = "color"
+                    if text.Equal(caps.ColorDefault, "monochrome") { current = "monochrome" }
+                    const row = sinty.NewOptionsSelectionRow(gio.Gettext("Colour"), colors, current)
+                    row.Expander.Action.SetIconName("applications-graphics-symbolic")
+                    sinty.SetWidgetData(row.Row().AsWidget(), "key", "color")
+                    discard row.OnSelected(fn(id String) void capture(page) {
+                            discard id
+                            page.applyOptions()
+                        })
+                    page.OptionsGroup.AddRow(row.Row())
+                }
+                if caps.Qualities.Len() > 1 {
+                    var qualities = col.NewVec<sinty.AppSettingOption>()
+                    var qj = 0
+                    while qj < caps.Qualities.Len() {
+                        var foundQ = 0
+                        caps.Qualities.Visit(qj, fn(value i32) void capture(&foundQ) { foundQ = value })
+                        qj = qj + 1
+                        qualities.Push(sinty.AppSettingOption { Id = format.I32(foundQ) Label = print.QualityLabel(foundQ) Subtitle = "" })
+                    }
+                    const row = sinty.NewOptionsSelectionRow(gio.Gettext("Quality"), qualities, format.I32(caps.QualityDefault))
+                    row.Expander.Action.SetIconName("image-x-generic-symbolic")
+                    sinty.SetWidgetData(row.Row().AsWidget(), "key", "quality")
+                    discard row.OnSelected(fn(id String) void capture(page) {
+                            discard id
+                            page.applyOptions()
+                        })
+                    page.OptionsGroup.AddRow(row.Row())
+                }
+                page.OptionsGroup.AsWidget().SetVisible(true)
+            }
+        )
+    }
+
+    fn applyOptions(self) void {
+        const st = printerDetailStateGet(self.Id)
+        if !st.HasCaps { return }
+        const caps = printerDetailCopyCapabilities(st.Caps)
+        var options = print.NewJobOptions()
+        options.Media = text.Copy(caps.MediaDefault)
+        options.Duplex = print.DuplexFrom(caps.SidesDefault)
+        options.Grayscale = text.Equal(caps.ColorDefault, "monochrome") || !caps.SupportsColor()
+        options.Quality = caps.QualityDefault
+        const rows = self.OptionsGroup.Rows()
+        const qualityDefault = caps.QualityDefault
+        rows.Each(fn(index i32, widget sit.WidgetRef) void capture(&options, qualityDefault) {
+            discard index
+            const row = sinty.SelectionRowFrom(widget)
+            const key = sinty.WidgetData(widget, "key") else { "" }
+            const value = row.CurrentValue()
+            if text.Equal(key, "media") { options.Media = text.Copy(value) }
+            if text.Equal(key, "sides") { options.Duplex = print.DuplexFrom(value) }
+            if text.Equal(key, "color") { options.Grayscale = text.Equal(value, "monochrome") }
+            if text.Equal(key, "quality") {
+                const parsed = parse.I32(value) else { return }
+                options.Quality = parsed
+            }
+        })
+        const name = text.Copy(self.PrinterName())
+        const page = self.share()
+        const sidesKeyword = print.DuplexKeyword(options.Duplex)
+        const mediaKeyword = text.Copy(options.Media)
+        const colorKeyword = if options.Grayscale { "monochrome" } else { "color" }
+        const qualityValue = options.Quality
+        discard sinty.RunWithResult<Result<void, print.PrintError>>(
+            fn() Result<void, print.PrintError> capture($name, $options) {
+                const argName = text.Copy(name)
+                const optArg = options.Clone()
+                const running = spawn print.SetDefaultOptions($argName, $optArg)
+                return $running.wait()
+            },
+            fn(outcome Result<void, print.PrintError>) void capture(page, $mediaKeyword, $sidesKeyword, $colorKeyword, qualityValue) {
+                match outcome {
+                    Err(problem): { page.showError(problem) }
+                    Ok: {
+                        printerDetailStateEdit(page.Id, fn(&state printerDetailPageState) void capture(mediaKeyword, sidesKeyword, colorKeyword, qualityValue) {
+                                state.Caps.MediaDefault = text.Copy(mediaKeyword)
+                                state.Caps.SidesDefault = text.Copy(sidesKeyword)
+                                state.Caps.ColorDefault = text.Copy(colorKeyword)
+                                state.Caps.QualityDefault = qualityValue
+                            })
+                    }
+                }
+            }
+        )
+    }
+
+    fn share(self) PrinterDetailPage {
+        PrinterDetailPage {
+            Id = self.Id
+            Page = self.Page
+            View = self.View
+            ErrorBanner = self.ErrorBanner
+            StateBanner = self.StateBanner
+            Body = self.Body
+            GroupsBox = self.GroupsBox
+            Spinner = self.Spinner
+            HeroIcon = self.HeroIcon
+            HeroName = self.HeroName
+            HeroDot = self.HeroDot
+            HeroStatus = self.HeroStatus
+            HeroStar = self.HeroStar
+            HeroMake = self.HeroMake
+            HeroUri = self.HeroUri
+            HeroLocation = self.HeroLocation
+            SuppliesGroup = self.SuppliesGroup
+            Inks = self.Inks
+            NoLevelsRow = self.NoLevelsRow
+            LowRow = self.LowRow
+            QueueGroup = self.QueueGroup
+            HistoryGroup = self.HistoryGroup
+            HasHistory = self.HasHistory
+            HasDefault = self.HasDefault
+            DefaultRow = self.DefaultRow
+            HasDefaultBtn = self.HasDefaultBtn
+            DefaultBtn = self.DefaultBtn
+            HasDefaultBadge = self.HasDefaultBadge
+            DefaultBadge = self.DefaultBadge
+            HasPause = self.HasPause
+            PauseRow = self.PauseRow
+            HasPauseBtn = self.HasPauseBtn
+            PauseBtn = self.PauseBtn
+            TestBtn = self.TestBtn
+            HasTestBtn = self.HasTestBtn
+            NameRow = self.NameRow
+            LocationRow = self.LocationRow
+            SaveBtn = self.SaveBtn
+            HasSave = self.HasSave
+            ShareRow = self.ShareRow
+            HasShare = self.HasShare
+            OptionsGroup = self.OptionsGroup
+            HasOptions = self.HasOptions
+        }
+    }
+}
+
+/// new SidebarPages.PrinterDetailPage(view, printer_name).
+fn NewPrinterDetailPage(sv SettingsView, printerName String) PrinterDetailPage {
+    const id = printerDetailPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    printerDetailPages.Edit(fn(&table col.Map<printerDetailPageState>) void capture(id, printerName) {
+        table.Set(format.U64(id), printerDetailPageState {
+            Loading = false OptionsBuilt = false Syncing = false RefreshId = 0 HasPrinter = false
+            Printer = print.NewPrinter("") Name = text.Copy(printerName) HasCaps = false Caps = print.NewCapabilities() QueueSignature = "" HistorySignature = ""
+        })
+    })
+    const page = NewSettingsPage(texts.Replace(printerName, "_", " "))
+    page.SetBackVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("printers") })
+    const backend = print.DefaultPrinterBackend()
+    const errorBanner = sinty.NewBanner("", .Error)
+    errorBanner.SetIconName("dialog-warning-symbolic")
+    errorBanner.SetSecondaryLabel(gio.Gettext("Dismiss"))
+    errorBanner.OnSecondaryClicked(fn() void capture(errorBanner) { errorBanner.AsWidget().SetVisible(false) })
+    errorBanner.AsWidget().SetMarginTop(12)
+    errorBanner.AsWidget().SetVisible(false)
+    page.AddWidget(errorBanner.Root)
+    const body = sit.NewBox(.Vertical, 0)
+    page.AddWidget(body)
+    const stateBanner = sinty.NewBanner("", .Warning)
+    stateBanner.AsWidget().SetMarginTop(12)
+    stateBanner.AsWidget().SetVisible(false)
+    const spinner = sit.NewSpinner()
+    spinner.SetSpinning(true)
+    spinner.SetHalign(.Center)
+    spinner.SetMarginTop(48)
+    spinner.SetSizeRequest(32, 32)
+    const groupsBox = sit.NewBox(.Vertical, 0)
+    groupsBox.SetVisible(false)
+    var self = PrinterDetailPage {
+        Id = id
+        Page = page
+        View = sv
+        ErrorBanner = errorBanner
+        StateBanner = stateBanner
+        Body = body
+        GroupsBox = groupsBox
+        Spinner = spinner
+        HeroIcon = sit.NewImage()
+        HeroName = sit.NewLabel("")
+        HeroDot = sit.NewBox(.Horizontal, 0)
+        HeroStatus = sit.NewLabel("")
+        HeroStar = sit.NewImage()
+        HeroMake = sit.NewLabel("")
+        HeroUri = sit.NewLabel("")
+        HeroLocation = sit.NewLabel("")
+        SuppliesGroup = sinty.NewPreferencesGroup("")
+        Inks = print.NewInkLevels(true)
+        NoLevelsRow = sinty.NewActionRow("", "")
+        LowRow = sinty.NewActionRow("", "")
+        QueueGroup = sinty.NewPreferencesGroup("")
+        HistoryGroup = sinty.NewPreferencesGroup("")
+        HasHistory = false
+        HasDefault = false
+        DefaultRow = sinty.NewActionRow("", "")
+        HasDefaultBtn = false
+        DefaultBtn = sit.NewButtonWithLabel("")
+        HasDefaultBadge = false
+        DefaultBadge = sit.NewBox(.Horizontal, 0)
+        HasPause = false
+        PauseRow = sinty.NewActionRow("", "")
+        HasPauseBtn = false
+        PauseBtn = sit.NewButtonWithLabel("")
+        TestBtn = sit.NewButtonWithLabel("")
+        HasTestBtn = false
+        NameRow = sinty.NewEntryRow("", "")
+        LocationRow = sinty.NewEntryRow("", "")
+        SaveBtn = sit.NewButtonWithLabel("")
+        HasSave = false
+        ShareRow = sinty.NewSwitchRow("", "", false)
+        HasShare = false
+        OptionsGroup = sinty.NewPreferencesGroup("")
+        HasOptions = false
+    }
+    stateBanner.OnButtonClicked(fn() void capture(self) {
+        const st = printerDetailStateGet(self.Id)
+        if st.HasPrinter && st.Printer.Status() == .Paused {
+            self.setPaused(false)
+            return
+        }
+        self.refresh()
+    })
+    body.Append(self.buildHero())
+    body.Append(stateBanner.AsWidget())
+    body.Append(spinner)
+    body.Append(groupsBox)
+    self.buildActions()
+    self.buildSupplies()
+    self.buildQueue()
+    if backend.Can(.CompletedJobs) {
+        self.HistoryGroup = shellPreferencesGroup(gio.Gettext("Recently Printed"), "")
+        self.HasHistory = true
+        self.addBody(self.HistoryGroup.AsWidget())
+    }
+    if backend.Can(.EditInfo) { self.buildInfo() }
+    if backend.Can(.DefaultOptions) {
+        const optionsGroup = shellPreferencesGroup(gio.Gettext("Default Options"), gio.Gettext("Used when an app does not choose its own settings."))
+        optionsGroup.AsWidget().SetVisible(false)
+        self.OptionsGroup = optionsGroup
+        self.HasOptions = true
+        self.addBody(optionsGroup.AsWidget())
+    }
+    if backend.Can(.Share) { self.buildShare() }
+    if backend.Can(.Remove) { self.buildRemove() }
+    discard page.Root.OnDestroy(fn() void capture(self) { self.stopRefresh() })
+    discard page.Root.OnMap(fn() void capture(self) {
+        self.refresh()
+        const currentId = printerDetailStateGet(self.Id).RefreshId
+        if currentId != 0 { return }
+        const pageCopy = self
+        const pageId = self.Id
+        const timerId = sit.AddTimeoutSeconds(sit.PriorityDefault(), 3, fn() bool capture(pageCopy) {
+                pageCopy.refresh()
+                true
+            })
+        printerDetailStateEdit(pageId, fn(&st printerDetailPageState) void capture(timerId) { st.RefreshId = timerId })
+    })
+    discard page.Root.OnUnmap(fn() void capture(self) { self.stopRefresh() })
+    self
+}

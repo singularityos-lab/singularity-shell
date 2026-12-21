@@ -1,0 +1,398 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.text
+import std.format as format
+
+@threadlocal
+var privacyCategorySeq u64 = 0
+
+@threadlocal
+var privacyCategoryPages col.Map<PrivacyCategoryPageState> = col.NewMap<PrivacyCategoryPageState>()
+
+struct PrivacyCategoryPageState {
+    Page SettingsPage
+    View SettingsView
+    Category PrivacyCategoryInfo
+    LiveGroup Option<sinty.PreferencesGroup>
+    AppsGroup sinty.PreferencesGroup
+    Unavailable sinty.StatusPage
+    MasterRow Option<sinty.SwitchRow>
+    MasterGroup Option<sinty.PreferencesGroup>
+    Settings gio.Settings
+    PollId u32
+    Loading bool
+}
+
+/// SidebarPages.PrivacyCategoryPage.
+struct PrivacyCategoryPage {
+    Id u64
+    fn Page(self) SettingsPage { privacyCategoryStateGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { privacyCategoryStateGet(self.Id).Page.AsWidget() }
+}
+
+fn privacyCategoryStateGet(id u64) PrivacyCategoryPageState {
+    var found Option<PrivacyCategoryPageState> = .None
+    privacyCategoryPages.Edit(fn(&t col.Map<PrivacyCategoryPageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s PrivacyCategoryPageState) void capture(&found) {
+                found = .Some(PrivacyCategoryPageState {
+                    Page = s.Page View = s.View Category = privacyCategoryInfoClone(s.Category)
+                    LiveGroup = s.LiveGroup AppsGroup = s.AppsGroup Unavailable = s.Unavailable
+                    MasterRow = s.MasterRow MasterGroup = s.MasterGroup Settings = s.Settings
+                    PollId = s.PollId Loading = s.Loading
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing privacy category page")
+    }
+}
+
+fn privacyCategoryEdit(id u64, apply fn(&PrivacyCategoryPageState) void) void {
+    privacyCategoryPages.Edit(fn(&t col.Map<PrivacyCategoryPageState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s PrivacyCategoryPageState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn privacyShowUnavailable(id u64, title String, description String) void {
+    const state = privacyCategoryStateGet(id)
+    state.Unavailable.SetTitle(title)
+    state.Unavailable.SetDescription(description)
+    state.Unavailable.Root.SetVisible(true)
+    state.AppsGroup.AsWidget().SetVisible(false)
+    match state.LiveGroup {
+        Some(group): { group.AsWidget().SetVisible(false) }
+        None: {}
+    }
+    match state.MasterGroup {
+        Some(group): { group.AsWidget().SetVisible(false) }
+        None: {}
+    }
+}
+
+fn privacyCategoryLocationAvailable() bool {
+    const bus = sinty.SystemBus() else { return false }
+    const reply = bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+        sinty.VariantTuple1(sinty.VariantText("org.freedesktop.GeoClue2")), 2000) else { return false }
+    if reply.Is("(b)") && reply.At(0).Bool() { return true }
+    const names = bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListActivatableNames",
+        sinty.VariantTuple0(), 2000) else { return false }
+    if !names.Is("(as)") { return false }
+    const list = names.At(0).Strings()
+    var i = 0
+    while i < list.Len() {
+        if list.At(i) == "org.freedesktop.GeoClue2" { return true }
+        i += 1
+    }
+    false
+}
+
+fn privacyCategoryLoadFiles(id u64) i32 {
+    const state = privacyCategoryStateGet(id)
+    var count = 0
+    const apps = sinty.SandboxApps()
+    apps.Each(fn(index i32, app sinty.SandboxApp) void capture(id, state, &count) {
+        discard index
+        const perms = sinty.SandboxPermissions(app)
+        const row = sinty.NewActionRow(app.Name, AppPermissionsSummary(perms, "files"))
+        const appId = if app.PortalId != "" { text.Copy(app.PortalId) } else { text.Copy(app.Id) }
+        row.AddPrefix(PermissionRowsAppIcon(appId))
+        row.AddSuffix(PermissionRowsBadge(app.BackendLabel()))
+        row.AddSuffix(PermissionRowsChevron())
+        row.Row.SetActivatable(true)
+        const appCopy = app.Clone()
+        discard row.OnActivated(fn() void capture(id, $appCopy) {
+                const st = privacyCategoryStateGet(id)
+                const viewBack = st.View.share()
+                const viewOpen = st.View.share()
+                const page = NewAppSandboxPage(appCopy.Clone(), "files")
+                page.Page().OnBackClicked(fn() void capture($viewBack) { viewBack.NavigateTo("privacy-files") })
+                page.OnPermissionsChanged(fn() void capture(id) { privacyCategoryReload(id) })
+                viewOpen.OpenSubpage(page.Widget(), "privacy-files-app")
+            })
+        state.AppsGroup.AddRow(row.Row)
+        count += 1
+    })
+    count
+}
+
+fn privacyCategorySandboxRows(id u64) i32 {
+    const state = privacyCategoryStateGet(id)
+    if state.Category.Id == "files" { return 0 }
+    var count = 0
+    const apps = sinty.SandboxApps()
+    apps.Each(fn(index i32, app sinty.SandboxApp) void capture(id, state, &count) {
+        discard index
+        const perms = sinty.SandboxPermissions(app)
+        var foundOpt Option<sinty.SandboxPermission> = .None
+        perms.Each(fn(pi i32, perm sinty.SandboxPermission) void capture(state, &foundOpt) {
+                discard pi
+                if perm.Category == state.Category.Id && (perm.Enabled || perm.Overridden) { foundOpt = .Some(perm.Clone()) }
+            })
+        const permission = foundOpt else { return }
+        const row = NewSandboxRow(app, permission, true)
+        row.Activate()
+        const targetId = if app.PortalId != "" { text.Copy(app.PortalId) } else { text.Copy(app.Id) }
+        discard row.Action.OnActivated(fn() void capture(id, $targetId) {
+                const st = privacyCategoryStateGet(id)
+                discard PermissionRowsOpenApp(st.View.share(), targetId, "privacy-" + text.Copy(st.Category.Id))
+            })
+        row.OnUpdated(fn() void capture(id) { privacyCategoryReload(id) })
+        state.AppsGroup.AddRow(row.Widget())
+        count += 1
+    })
+    count
+}
+
+fn privacyCategoryReload(id u64) void {
+    const state = privacyCategoryStateGet(id)
+    if state.Loading { return }
+    privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void { s.Loading = true })
+    if state.Category.Id == "location" && !privacyCategoryLocationAvailable() {
+        privacyShowUnavailable(id, gio.Gettext("Location Services Unavailable"), gio.Gettext("This computer has no location service. Install GeoClue to let apps find where you are."))
+        privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void { s.Loading = false })
+        return
+    }
+    var catEnum = privacyCategoryFromId(state.Category.Id)
+    var hasStore = true
+    const needsStore = match catEnum {
+        Some(cat): cat.NeedsStore()
+        None: false
+    }
+    if state.Category.Id != "files" && needsStore {
+        const bus = sinty.SessionBus() else {
+            privacyShowUnavailable(id, gio.Gettext("Permissions Unavailable"), gio.Gettext("The permission store of the desktop portal is not running, so app permissions cannot be read."))
+            privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void { s.Loading = false })
+            return
+        }
+        const probe = bus.CallSync("org.freedesktop.impl.portal.PermissionStore", "/org/freedesktop/impl/portal/PermissionStore", "org.freedesktop.impl.portal.PermissionStore", "List", sinty.VariantTuple1(sinty.VariantText("devices")), 2000)
+        hasStore = false
+        match probe {
+            Ok(_): { hasStore = true }
+            Err(_): {}
+        }
+    }
+    const stateNow = privacyCategoryStateGet(id)
+    stateNow.Unavailable.Root.SetVisible(false)
+    stateNow.AppsGroup.AsWidget().SetVisible(true)
+    match stateNow.MasterGroup {
+        Some(group): { group.AsWidget().SetVisible(true) }
+        None: {}
+    }
+    stateNow.AppsGroup.Clear()
+    var count = 0
+    if stateNow.Category.Id == "files" {
+        count = privacyCategoryLoadFiles(id)
+    } else {
+        var masterOff = false
+        match stateNow.MasterRow {
+            Some(row): { masterOff = !row.GetActive() }
+            None: {}
+        }
+        if hasStore {
+            match catEnum {
+                Some(cat): {
+                    match sinty.SessionBus() {
+                        Some(bus): {
+                            var grants = services.LoadGrants(bus, cat)
+                            while true {
+                                const grantOpt = grants.Dequeue()
+                                const grant = grantOpt else { break }
+                                const grantAppId = text.Copy(grant.AppId)
+                                const row = NewGrantRow(grant, masterOff, false, bus, .Some(cat))
+                                discard row.Action.OnActivated(fn() void capture(id, $grantAppId) {
+                                    const st = privacyCategoryStateGet(id)
+                                    discard PermissionRowsOpenApp(st.View.share(), grantAppId, "privacy-" + text.Copy(st.Category.Id))
+                                })
+                                row.OnUpdated(fn() void capture(id) { privacyCategoryReload(id) })
+                                stateNow.AppsGroup.AddRow(row.Widget())
+                                count += 1
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        count += privacyCategorySandboxRows(id)
+    }
+    if count == 0 {
+        stateNow.AppsGroup.AddRow(PermissionRowsEmptyRow(stateNow.Category.LargeIcon, stateNow.Category.EmptyTitle, stateNow.Category.EmptyDescription))
+    }
+    privacyCategoryRefreshLive(id)
+    privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void { s.Loading = false })
+}
+
+fn privacyCategoryLiveRow(settingsView SettingsView, categoryId String, appId Option<String>, name String, what String) sinty.ActionRow {
+    var title = text.Copy(name)
+    match appId {
+        Some(id): {
+            if id != "" { title = services.AppsDisplayName(id) }
+        }
+        None: {}
+    }
+    if title == "" { title = gio.Gettext("Unknown App") }
+    const row = sinty.NewActionRow(title, what)
+    var iconId = ""
+    match appId {
+        Some(id): { iconId = text.Copy(id) }
+        None: {}
+    }
+    row.AddPrefix(PermissionRowsAppIcon(iconId))
+    match appId {
+        Some(id): {
+            if id != "" && PermissionRowsAppInfoFor(id).IsSome() {
+                row.Row.SetActivatable(true)
+                const viewCopy = settingsView.share()
+                const idCopy = text.Copy(id)
+                const categoryCopy = text.Copy(categoryId)
+                discard row.OnActivated(fn() void capture($viewCopy, $idCopy, $categoryCopy) {
+                    discard PermissionRowsOpenApp(viewCopy, idCopy, "privacy-" + text.Copy(categoryCopy))
+                })
+            } else {
+                row.Row.SetActivatable(false)
+            }
+        }
+        None: { row.Row.SetActivatable(false) }
+    }
+    row
+}
+
+fn privacyCategoryCopyBackgroundApp(app services.BackgroundApp) services.BackgroundApp {
+    services.BackgroundApp {
+        AppId = text.Copy(app.AppId)
+        Instance = text.Copy(app.Instance)
+        Message = text.Copy(app.Message)
+    }
+}
+
+fn privacyCategoryRefreshLive(id u64) void {
+    const state = privacyCategoryStateGet(id)
+    const liveGroup = state.LiveGroup else { return }
+    liveGroup.Clear()
+    var count = 0
+    if state.Category.Id == "camera" || state.Category.Id == "microphone" {
+        const clients = if state.Category.Id == "camera" {
+            PrivacyInUseCameraSync()
+        } else {
+            PrivacyInUseMicrophoneSync()
+        }
+        clients.Each(fn(index i32, client PrivacyInUse) void capture(state, liveGroup, &count) {
+            discard index
+            const what = if state.Category.Id == "camera" { gio.Gettext("Using a camera now") } else { gio.Gettext("Recording sound now") }
+            liveGroup.AddRow(privacyCategoryLiveRow(state.View, state.Category.Id, client.AppId, client.Name, what).Row)
+            count += 1
+        })
+    } else {
+        if state.Category.Id == "background" {
+            const background = services.BackgroundAppsDefault()
+            background.Start(fn() void {})
+            const list = background.List()
+            list.Each(fn(index i32, app services.BackgroundApp) void capture(state, liveGroup, background, &count) {
+                discard index
+                var what = gio.Gettext("No open windows")
+                if app.Message != "" { what = text.Copy(app.Message) }
+                const row = privacyCategoryLiveRow(state.View, state.Category.Id, .Some(text.Copy(app.AppId)), app.DisplayName(), what)
+                const stop = sit.NewButtonWithLabel(gio.Gettext("Stop"))
+                stop.SetValign(.Center)
+                const appCopy = privacyCategoryCopyBackgroundApp(app)
+                const bgInner = services.BackgroundAppsDefault()
+                discard stop.OnClicked(fn() void capture(stop, $bgInner, $appCopy) {
+                        stop.SetSensitive(false)
+                        bgInner.Stop(appCopy, fn(ok bool) void {
+                                discard ok
+                                services.BackgroundAppsDefault().Refresh(fn() void {})
+                            })
+                    })
+                row.AddSuffix(stop)
+                liveGroup.AddRow(row.Row)
+                count += 1
+            })
+        }
+    }
+    liveGroup.AsWidget().SetVisible(count > 0)
+}
+
+fn PrivacyInUseCameraSync() col.Vec<PrivacyInUse> {
+    PrivacyInUseCameraList()
+}
+
+fn PrivacyInUseMicrophoneSync() col.Vec<PrivacyInUse> {
+    PrivacyInUseMicrophoneList()
+}
+
+/// new SidebarPages.PrivacyCategoryPage(view, category).
+fn NewPrivacyCategoryPage(settingsView SettingsView, category PrivacyCategoryInfo) PrivacyCategoryPage {
+    const id = privacyCategorySeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(category.Title)
+    page.BackBtn.SetVisible(true)
+    const backView = settingsView.share()
+    discard page.OnBackClicked(fn() void capture($backView) { backView.NavigateTo("privacy") })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const unavailable = sinty.NewStatusPage(category.LargeIcon, "", "")
+    unavailable.Root.SetVisible(false)
+    page.AddWidget(unavailable.Root.AsWidget())
+    var masterGroup Option<sinty.PreferencesGroup> = .None
+    var masterRow Option<sinty.SwitchRow> = .None
+    if category.MasterKey != "" && settings.GetSettingsSchema().HasKey(category.MasterKey) {
+        const group = sinty.NewPreferencesGroup(category.MasterTitle)
+        const row = sinty.NewSwitchRow(category.MasterSubtitle, "", settings.GetBoolean(category.MasterKey))
+        sit.SettingsBind(settings, category.MasterKey, row.Switch, "active", sit.SettingsBindDefault())
+        group.AddRow(row.Action.Row)
+        page.AddGroup(group.Root)
+        masterGroup = .Some(group)
+        masterRow = .Some(row)
+        discard settings.OnChanged(category.MasterKey, fn(key String) void capture(id) { discard key privacyCategoryReload(id) })
+    }
+    var liveGroup Option<sinty.PreferencesGroup> = .None
+    if category.Id == "camera" || category.Id == "microphone" {
+        const group = sinty.NewPreferencesGroup(gio.Gettext("In Use Now"))
+        group.AsWidget().SetVisible(false)
+        page.AddGroup(group.Root)
+        liveGroup = .Some(group)
+    } else {
+        if category.Id == "background" {
+            const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Running in Background"), gio.Gettext("Stop an app to close it until you open it again."))
+            group.AsWidget().SetVisible(false)
+            page.AddGroup(group.Root)
+            liveGroup = .Some(group)
+            discard services.BackgroundAppsDefault().OnChanged(fn() void capture(id) { privacyCategoryRefreshLive(id) })
+        }
+    }
+    const appsGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Apps"), category.Description)
+    page.AddGroup(appsGroup.Root)
+    privacyCategoryPages.Edit(fn(&t col.Map<PrivacyCategoryPageState>) void capture(id, page, settingsView, category, liveGroup, appsGroup, unavailable, masterRow, masterGroup, settings) {
+        t.Set(format.U64(id), PrivacyCategoryPageState {
+            Page = page View = settingsView.share() Category = privacyCategoryInfoClone(category) LiveGroup = liveGroup AppsGroup = appsGroup
+            Unavailable = unavailable MasterRow = masterRow MasterGroup = masterGroup Settings = settings.Share() PollId = 0 Loading = false
+        })
+    })
+    discard page.Root.OnMap(fn() void capture(id) {
+        privacyCategoryReload(id)
+        const state = privacyCategoryStateGet(id)
+        if state.LiveGroup.IsSome() && state.PollId == 0 {
+            const pid = sit.AddTimeoutSeconds(sit.PriorityDefault(), 3, fn() bool capture(id) {
+                    privacyCategoryRefreshLive(id)
+                    true
+                })
+            privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void capture(pid) { s.PollId = pid })
+        }
+    })
+    discard page.Root.OnUnmap(fn() void capture(id) {
+        const state = privacyCategoryStateGet(id)
+        if state.PollId != 0 { discard sit.RemoveSource(state.PollId) }
+        privacyCategoryEdit(id, fn(&s PrivacyCategoryPageState) void { s.PollId = 0 })
+    })
+    privacyCategoryReload(id)
+    PrivacyCategoryPage { Id = id }
+}

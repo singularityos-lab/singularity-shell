@@ -1,0 +1,1400 @@
+package shell
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.numeric as numeric
+import sit.gio as gio
+import std.bytes as bytes
+import std.fs as fs
+import std.json as tree
+import std.text as text
+import texts
+import sit
+import std.format as format
+
+/// ScreenReaderBackendKind: backend storage kind for Orca screen reader settings.
+enum ScreenReaderBackendKind {
+    None
+    GSettings
+    Json
+}
+
+/// Parses a screen reader backend kind from a config string.
+fn ScreenReaderBackendKindParse(value String) ScreenReaderBackendKind {
+    const lower = gio.AsciiStrdown(gio.StrStrip(value))
+    if lower == "gsettings" { return .GSettings }
+    if lower == "json" { return .Json }
+    .None
+}
+
+/// ScreenReaderConfig: configuration from singularity/screen-reader.conf.
+struct ScreenReaderConfig {
+    Backend String
+    Profile String
+    JsonPath String
+    VoicesCommand String
+    InstallHint String
+    SourcePath Option<String>
+
+    /// Loads screen reader configuration from a keyfile path.
+    fn LoadFile(&self, path String) bool {
+        const kf = match keyfile.Open(path, keyfile.NoFlags()) {
+            Ok(found): found
+            Err(problem): {
+                discard problem
+                return false
+            }
+        }
+        self.Backend = screenReaderConfigRead(kf, "Backend", self.Backend)
+        self.Profile = screenReaderConfigRead(kf, "Profile", self.Profile)
+        self.JsonPath = screenReaderConfigRead(kf, "JsonPath", self.JsonPath)
+        self.VoicesCommand = screenReaderConfigRead(kf, "VoicesCommand", self.VoicesCommand)
+        self.InstallHint = screenReaderConfigRead(kf, "InstallHint", self.InstallHint)
+        self.SourcePath = .Some(text.Copy(path))
+        true
+    }
+}
+
+fn screenReaderConfigRead(kf keyfile.KeyFile, key String, fallback String) String {
+    if kf.HasKey("ScreenReader", key) {
+        match kf.String("ScreenReader", key) {
+            Ok(found): { return gio.StrStrip(found) }
+            Err(problem): { discard problem }
+        }
+    }
+    text.Copy(fallback)
+}
+
+/// Returns default ScreenReaderConfig values.
+fn NewScreenReaderConfig() ScreenReaderConfig {
+    ScreenReaderConfig {
+        Backend = "auto"
+        Profile = "default"
+        JsonPath = ""
+        VoicesCommand = "spd-say"
+        InstallHint = ""
+        SourcePath = .None
+    }
+}
+
+/// Loads ScreenReaderConfig from system config directories.
+fn ScreenReaderConfigLoad() ScreenReaderConfig {
+    var cfg = NewScreenReaderConfig()
+    const dirs = gio.XdgSystemConfigDirs()
+    var index = 0
+    while index < dirs.Len() {
+        const path = gio.BuildFilename(col.TextAt(dirs, index), "singularity/screen-reader.conf")
+        if gio.FileTest(path, gio.FileTestIsRegular()) && cfg.LoadFile(path) {
+            return cfg
+        }
+        index += 1
+    }
+    cfg
+}
+
+/// Returns verbosity level identifiers.
+fn ScreenReaderVerbosityLevels() texts.List {
+    var list = texts.NewList()
+    list.Append("brief")
+    list.Append("verbose")
+    list
+}
+
+/// Returns punctuation level identifiers.
+fn ScreenReaderPunctuationLevels() texts.List {
+    var list = texts.NewList()
+    list.Append("all")
+    list.Append("most")
+    list.Append("some")
+    list.Append("none")
+    list
+}
+
+/// Returns keyboard layout identifiers.
+fn ScreenReaderKeyboardLayouts() texts.List {
+    var list = texts.NewList()
+    list.Append("desktop")
+    list.Append("laptop")
+    list
+}
+
+/// Returns desktop Orca modifier keys.
+fn ScreenReaderDesktopModifiers() texts.List {
+    var list = texts.NewList()
+    list.Append("Insert")
+    list.Append("KP_Insert")
+    list
+}
+
+/// Returns laptop Orca modifier keys.
+fn ScreenReaderLaptopModifiers() texts.List {
+    var list = texts.NewList()
+    list.Append("Caps_Lock")
+    list.Append("Shift_Lock")
+    list
+}
+
+enum screenReaderStoreKind {
+    GSettings
+    Json
+}
+
+struct screenReaderStoreState {
+    kind screenReaderStoreKind
+    profile String
+    gsettingsCache col.Map<gio.Settings>
+    jsonPath String
+    jsonRaw String
+    jsonWriting bool
+    monitor Option<gio.FileMonitor>
+    changedHandlers sinty.Handlers
+}
+
+@threadlocal
+var screenReaderStores col.Map<screenReaderStoreState> = col.NewMap<screenReaderStoreState>()
+
+fn screenReaderStoreKey(id u64) String {
+    format.U64(id)
+}
+
+/// ScreenReaderStore: abstraction over Orca GSettings and JSON stores.
+struct ScreenReaderStore {
+    id u64
+
+    /// Connects a callback invoked when the store changes.
+    fn OnChanged(self, $handler fn() void) void {
+        const k = screenReaderStoreKey(self.id)
+        var pending Option<fn() void> = .Some($handler)
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &pending) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(&pending) {
+                    const moved = replace pending with .None
+                    const cb = moved else { return }
+                    discard st.changedHandlers.Add($cb)
+                })
+        })
+    }
+
+    fn emitChanged(self) void {
+        const k = screenReaderStoreKey(self.id)
+        var pendingBatch Option<sinty.HandlerBatch> = .None
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &pendingBatch) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(&pendingBatch) {
+                    pendingBatch = .Some(st.changedHandlers.Take())
+                })
+        })
+        const taken = replace pendingBatch with .None
+        const batch = taken else { return }
+        batch.Call()
+        var restoreBatch Option<sinty.HandlerBatch> = .Some(batch)
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &restoreBatch) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(&restoreBatch) {
+                    const moved = replace restoreBatch with .None
+                    const back = moved else { return }
+                    st.changedHandlers.Restore($back)
+                })
+        })
+    }
+
+    /// Reads a boolean setting from the store.
+    fn GetBool(self, key String) bool {
+        const k = screenReaderStoreKey(self.id)
+        var result = false
+        var isGs = false
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs, &raw, &profile) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: {
+                            isGs = false
+                            raw = text.Copy(st.jsonRaw)
+                            profile = text.Copy(st.profile)
+                        }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            return gs.GetBoolean(orcaGSettingsKeyFor(key))
+        }
+        result = orcaJsonGetBool(raw, profile, key)
+        result
+    }
+
+    /// Writes a boolean setting to the store.
+    fn SetBool(self, key String, value bool) bool {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: { isGs = false }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            return gs.SetBoolean(orcaGSettingsKeyFor(key), value)
+        }
+        self.jsonSetBool(key, value)
+        true
+    }
+
+    /// Reads an integer setting from the store.
+    fn GetInt(self, key String) i32 {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs, &raw, &profile) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: {
+                            isGs = false
+                            raw = text.Copy(st.jsonRaw)
+                            profile = text.Copy(st.profile)
+                        }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            return gs.GetInt(orcaGSettingsKeyFor(key))
+        }
+        orcaJsonGetInt(raw, profile, key)
+    }
+
+    /// Writes an integer setting to the store.
+    fn SetInt(self, key String, value i32) bool {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: { isGs = false }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            const ok = gs.SetInt(orcaGSettingsKeyFor(key), value)
+            self.markGSettingsVoice(key)
+            return ok
+        }
+        self.jsonSetInt(key, value)
+        true
+    }
+
+    /// Reads a floating-point setting from the store.
+    fn GetDouble(self, key String) f64 {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs, &raw, &profile) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: {
+                            isGs = false
+                            raw = text.Copy(st.jsonRaw)
+                            profile = text.Copy(st.profile)
+                        }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            return gs.GetDouble(orcaGSettingsKeyFor(key))
+        }
+        orcaJsonGetDouble(raw, profile, key)
+    }
+
+    /// Writes a floating-point setting to the store.
+    fn SetDouble(self, key String, value f64) bool {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: { isGs = false }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            const ok = gs.SetDouble(orcaGSettingsKeyFor(key), value)
+            self.markGSettingsVoice(key)
+            return ok
+        }
+        self.jsonSetDouble(key, value)
+        true
+    }
+
+    /// Reads a string setting from the store.
+    fn GetString(self, key String) String {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs, &raw, &profile) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: {
+                            isGs = false
+                            raw = text.Copy(st.jsonRaw)
+                            profile = text.Copy(st.profile)
+                        }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            return gs.GetString(orcaGSettingsKeyFor(key))
+        }
+        orcaJsonGetString(raw, profile, key)
+    }
+
+    /// Writes a string setting to the store.
+    fn SetString(self, key String, value String) bool {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: { isGs = false }
+                    }
+                })
+        })
+        if isGs {
+            const gs = self.gsettingsFor(key)
+            const ok = gs.SetString(orcaGSettingsKeyFor(key), value)
+            self.markGSettingsVoice(key)
+            return ok
+        }
+        self.jsonSetString(key, value)
+        true
+    }
+
+    /// Reads a string list setting from the store.
+    fn GetStrv(self, key String) texts.List {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs, &raw, &profile) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: {
+                            isGs = false
+                            raw = text.Copy(st.jsonRaw)
+                            profile = text.Copy(st.profile)
+                        }
+                    }
+                })
+        })
+        if isGs {
+            var resolved = text.Copy(key)
+            if key == "modifier-keys" {
+                resolved = self.GetString("keyboard-layout") + "-modifier-keys"
+            }
+            const gs = self.gsettingsFor(resolved)
+            return gs.GetStrv(orcaGSettingsKeyFor(resolved))
+        }
+        orcaJsonGetStrv(raw, profile, key)
+    }
+
+    /// Writes a string list setting to the store.
+    fn SetStrv(self, key String, value texts.List) bool {
+        const k = screenReaderStoreKey(self.id)
+        var isGs = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &isGs) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&isGs) {
+                    match st.kind {
+                        GSettings: { isGs = true }
+                        Json: { isGs = false }
+                    }
+                })
+        })
+        if isGs {
+            var resolved = text.Copy(key)
+            if key == "modifier-keys" {
+                resolved = self.GetString("keyboard-layout") + "-modifier-keys"
+            }
+            const gs = self.gsettingsFor(resolved)
+            return gs.SetStrv(orcaGSettingsKeyFor(resolved), value)
+        }
+        self.jsonSetStrv(key, value)
+        true
+    }
+
+    fn gsettingsFor(self, key String) gio.Settings {
+        const loc = orcaGSettingsLocate(key)
+        var profile = "default"
+        const k = screenReaderStoreKey(self.id)
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&profile) {
+                    profile = text.Copy(st.profile)
+                })
+        })
+        const path = gio.StrdupPrintf("/org/gnome/orca/%s/%s/", [gio.PrintfS(profile), gio.PrintfS(loc.SubPath)])
+        const cacheKey = loc.SchemaId + path
+        var found Option<gio.Settings> = .None
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, cacheKey, &found) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(cacheKey, &found) {
+                    discard st.gsettingsCache.Visit(cacheKey, fn(gs gio.Settings) void capture(&found) {
+                            found = .Some(gs)
+                        })
+                })
+        })
+        match found {
+            Some(gs): { return gs }
+            None: {}
+        }
+        const gs = gio.NewSettingsWithPath(loc.SchemaId, path)
+        const storeRef = self.share()
+        discard gs.OnChanged("", fn(changedKey String) void capture(storeRef) {
+            discard changedKey
+            storeRef.emitChanged()
+        })
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, cacheKey, gs) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(cacheKey, gs) {
+                    st.gsettingsCache.Set(text.Copy(cacheKey), gs)
+                })
+        })
+        gs
+    }
+
+    fn markGSettingsVoice(self, key String) void {
+        const loc = orcaGSettingsLocate(key)
+        if loc.SchemaId != "org.gnome.Orca.Voice" { return }
+        const gs = self.gsettingsFor("established")
+        if !gs.GetBoolean("established") {
+            discard gs.SetBoolean("established", true)
+        }
+    }
+
+    fn reloadJson(self) void {
+        const k = screenReaderStoreKey(self.id)
+        var path = ""
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &path) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&path) {
+                    path = text.Copy(st.jsonPath)
+                })
+        })
+        var raw = "{}"
+        if gio.FileTest(path, gio.FileTestIsRegular()) {
+            const loaded = fs.ReadTextSync(path, 16777216) else { "{}" }
+            if loaded != "" { raw = loaded }
+        }
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, raw) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(raw) {
+                    st.jsonRaw = text.Copy(raw)
+                })
+        })
+    }
+
+    fn saveJson(self, updated String) void {
+        const k = screenReaderStoreKey(self.id)
+        var path = ""
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, updated, &path) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void capture(updated, &path) {
+                    st.jsonRaw = text.Copy(updated)
+                    st.jsonWriting = true
+                    path = text.Copy(st.jsonPath)
+                })
+        })
+        discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+        discard gio.FileSetContents(path, bytes.FromText(updated))
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k) {
+            discard t.Edit(k, fn(&st screenReaderStoreState) void {
+                    st.jsonWriting = false
+                })
+        })
+        self.emitChanged()
+    }
+
+    fn jsonSetBool(self, key String, value bool) void {
+        const k = screenReaderStoreKey(self.id)
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&raw, &profile) {
+                    raw = text.Copy(st.jsonRaw)
+                    profile = text.Copy(st.profile)
+                })
+        })
+        const updated = orcaJsonSetMember(raw, profile, orcaJsonBoolMember(key), tree.Value.Bool(value))
+        self.saveJson(updated)
+    }
+
+    fn jsonSetInt(self, key String, value i32) void {
+        if key != "rate" { return }
+        const k = screenReaderStoreKey(self.id)
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&raw, &profile) {
+                    raw = text.Copy(st.jsonRaw)
+                    profile = text.Copy(st.profile)
+                })
+        })
+        const spelling = format.I32(value)
+        const updated = orcaJsonSetVoiceMember(raw, profile, "rate", tree.Value.Number(spelling))
+        self.saveJson(updated)
+    }
+
+    fn jsonSetDouble(self, key String, value f64) void {
+        if key != "pitch" && key != "volume" { return }
+        const k = screenReaderStoreKey(self.id)
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&raw, &profile) {
+                    raw = text.Copy(st.jsonRaw)
+                    profile = text.Copy(st.profile)
+                })
+        })
+        const spelling = sjson.DoubleText(value)
+        const updated = orcaJsonSetVoiceMember(raw, profile, orcaJsonVoiceMember(key), tree.Value.Number(spelling))
+        self.saveJson(updated)
+    }
+
+    fn jsonSetString(self, key String, value String) void {
+        const k = screenReaderStoreKey(self.id)
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&raw, &profile) {
+                    raw = text.Copy(st.jsonRaw)
+                    profile = text.Copy(st.profile)
+                })
+        })
+        if key == "speech-server" || key == "synthesizer" {
+            var server = orcaJsonGetString(raw, profile, "speech-server")
+            var synth = orcaJsonGetString(raw, profile, "synthesizer")
+            if key == "speech-server" { server = text.Copy(value) }
+            if key == "synthesizer" { synth = text.Copy(value) }
+            var arr = tree.NewArray()
+            discard arr.Add(tree.Value.Text(text.Copy(server)))
+            discard arr.Add(tree.Value.Text(text.Copy(synth)))
+            const r1 = orcaJsonSetMember(raw, profile, "speechServerFactory", tree.Value.Text("speechdispatcherfactory"))
+            const r2 = orcaJsonSetMember(r1, profile, "speechServerInfo", tree.Value.Array(arr))
+            self.saveJson(r2)
+            return
+        }
+        if key == "verbosity" || key == "punctuation" {
+            var levels = ScreenReaderPunctuationLevels()
+            var memberName = "verbalizePunctuationStyle"
+            if key == "verbosity" {
+                levels = ScreenReaderVerbosityLevels()
+                memberName = "speechVerbosityLevel"
+            }
+            const idx = orcaNickIndex(value, levels)
+            const spelling = format.I32(idx)
+            const updated = orcaJsonSetMember(raw, profile, memberName, tree.Value.Number(spelling))
+            self.saveJson(updated)
+            return
+        }
+        if key == "keyboard-layout" {
+            var layoutCode = "1"
+            if value == "laptop" { layoutCode = "2" }
+            const updated = orcaJsonSetMember(raw, profile, "keyboardLayout", tree.Value.Number(layoutCode))
+            self.saveJson(updated)
+            return
+        }
+        if key == "voice" || key == "voice-lang" || key == "voice-variant" {
+            var memberName = "variant"
+            if key == "voice" { memberName = "name" }
+            if key == "voice-lang" { memberName = "lang" }
+            const updated = orcaJsonSetVoiceFamilyMember(raw, profile, memberName, text.Copy(value))
+            self.saveJson(updated)
+        }
+    }
+
+    fn jsonSetStrv(self, key String, value texts.List) void {
+        if key != "modifier-keys" { return }
+        const k = screenReaderStoreKey(self.id)
+        var raw = "{}"
+        var profile = "default"
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, &raw, &profile) {
+            discard t.Visit(k, fn(st screenReaderStoreState) void capture(&raw, &profile) {
+                    raw = text.Copy(st.jsonRaw)
+                    profile = text.Copy(st.profile)
+                })
+        })
+        var arr = tree.NewArray()
+        var idx = 0
+        while idx < value.Len() {
+            discard arr.Add(tree.Value.Text(text.Copy(value.At(idx))))
+            idx += 1
+        }
+        const updated = orcaJsonSetMember(raw, profile, "orcaModifierKeys", tree.Value.Array(arr))
+        self.saveJson(updated)
+    }
+    fn share(self) ScreenReaderStore { ScreenReaderStore { id = self.id } }
+}
+
+struct orcaGSettingsLocation {
+    SchemaId String
+    SubPath String
+    GsKey String
+}
+
+/// Checks whether the Orca GSettings schemas are installed.
+fn OrcaGSettingsSchemasInstalled() bool {
+    const speech = gio.NewSettingsWithPath("org.gnome.Orca.Speech", "/org/gnome/orca/default/speech/")
+    const voice = gio.NewSettingsWithPath("org.gnome.Orca.Voice", "/org/gnome/orca/default/voice-sets/primary/default/")
+    speech.GetSettingsSchema().ListKeys().Len() > 0 && voice.GetSettingsSchema().ListKeys().Len() > 0
+}
+
+/// Sanitizes an Orca profile name for GSettings paths.
+fn OrcaGSettingsSanitize(name String) String {
+    const lower = gio.AsciiStrdown(name)
+    var out = ""
+    var dash = false
+    var i u64 = 0
+    const total = text.ByteLen(lower)
+    while i < total {
+        const ch = text.ByteAt(lower, i) else { break }
+        const ok = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+        if ok {
+            const slice = text.Slice(lower, i, i + 1) else { "" }
+            out = out + slice
+            dash = false
+        } else {
+            if !dash {
+                out = out + "-"
+                dash = true
+            }
+        }
+        i += 1
+    }
+    var start u64 = 0
+    var end = text.ByteLen(out)
+    while start < end {
+        const ch = text.ByteAt(out, start) else { break }
+        if ch != 45 { break }
+        start += 1
+    }
+    while end > start {
+        const ch = text.ByteAt(out, end - 1) else { break }
+        if ch != 45 { break }
+        end -= 1
+    }
+    match text.Slice(out, start, end) {
+        Ok(_s): _s
+        Err(_): ""
+    }
+}
+
+fn orcaGSettingsLocate(key String) orcaGSettingsLocation {
+    const voicePath = "voice-sets/primary/default"
+    if key == "speech-server" || key == "synthesizer" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Speech" SubPath = "speech" GsKey = text.Copy(key) }
+    }
+    if key == "verbosity" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Speech" SubPath = "speech" GsKey = "verbosity-level" }
+    }
+    if key == "punctuation" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Speech" SubPath = "speech" GsKey = "punctuation-level" }
+    }
+    if key == "key-echo" || key == "character-echo" || key == "word-echo" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.TypingEcho" SubPath = "typing-echo" GsKey = text.Copy(key) }
+    }
+    if key == "keyboard-layout" || key == "desktop-modifier-keys" || key == "laptop-modifier-keys" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Keybindings" SubPath = "keybindings" GsKey = text.Copy(key) }
+    }
+    if key == "voice" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Voice" SubPath = voicePath GsKey = "family-name" }
+    }
+    if key == "voice-lang" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Voice" SubPath = voicePath GsKey = "family-lang" }
+    }
+    if key == "voice-variant" {
+        return orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Voice" SubPath = voicePath GsKey = "family-variant" }
+    }
+    orcaGSettingsLocation { SchemaId = "org.gnome.Orca.Voice" SubPath = voicePath GsKey = text.Copy(key) }
+}
+
+fn orcaGSettingsKeyFor(key String) String {
+    const located = orcaGSettingsLocate(key)
+    text.Copy(located.GsKey)
+}
+
+/// Creates a ScreenReaderStore backed by Orca GSettings.
+fn NewOrcaGSettingsStore(profile String) ScreenReaderStore {
+    var clean = "default"
+    if profile != "" {
+        const sanitized = OrcaGSettingsSanitize(profile)
+        if sanitized != "" { clean = sanitized }
+    }
+    const id = sinty.NewStateId()
+    const k = screenReaderStoreKey(id)
+    screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, $clean) {
+        t.Set(k, screenReaderStoreState {
+            kind = .GSettings
+            profile = text.Copy(clean)
+            gsettingsCache = col.NewMap<gio.Settings>()
+            jsonPath = ""
+            jsonRaw = "{}"
+            jsonWriting = false
+            monitor = .None
+            changedHandlers = sinty.NewHandlers()
+        })
+    })
+    ScreenReaderStore { id = id }
+}
+
+/// Resolves the Orca JSON settings file path.
+fn OrcaJsonStoreResolvePath(configured String) String {
+    if configured != "" {
+        if text.StartsWith(configured, "~/") {
+            const rest = text.Slice(configured, 2, text.ByteLen(configured)) else { "" }
+            return gio.BuildFilename(gio.HomeDirectory(), rest)
+        }
+        return text.Copy(configured)
+    }
+    gio.BuildFilename(gio.XdgUserDataDir(), "orca/user-settings.conf")
+}
+
+/// Creates a ScreenReaderStore backed by Orca JSON settings.
+fn NewOrcaJsonStore(path String, profile String) ScreenReaderStore {
+    var clean = "default"
+    if profile != "" { clean = text.Copy(profile) }
+    const id = sinty.NewStateId()
+    const k = screenReaderStoreKey(id)
+    screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, path, $clean) {
+        t.Set(k, screenReaderStoreState {
+            kind = .Json
+            profile = text.Copy(clean)
+            gsettingsCache = col.NewMap<gio.Settings>()
+            jsonPath = text.Copy(path)
+            jsonRaw = "{}"
+            jsonWriting = false
+            monitor = .None
+            changedHandlers = sinty.NewHandlers()
+        })
+    })
+    const store = ScreenReaderStore { id = id }
+    store.reloadJson()
+    const mon = gio.MonitorPath(path, false, fn(p String, other String, ev gio.FileEvent) void capture(store) {
+        discard p
+        discard other
+        const k2 = screenReaderStoreKey(store.id)
+        var isWriting = false
+        screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k2, &isWriting) {
+                discard t.Visit(k2, fn(st screenReaderStoreState) void capture(&isWriting) {
+                        isWriting = st.jsonWriting
+                    })
+            })
+        if isWriting { return }
+        match ev {
+            ChangesDone: {
+                store.reloadJson()
+                store.emitChanged()
+            }
+            Created: {
+                store.reloadJson()
+                store.emitChanged()
+            }
+            Deleted: {
+                store.reloadJson()
+                store.emitChanged()
+            }
+            _: {}
+        }
+    })
+    screenReaderStores.Edit(fn(&t col.Map<screenReaderStoreState>) void capture(k, mon) {
+        discard t.Edit(k, fn(&st screenReaderStoreState) void capture(mon) {
+                st.monitor = mon
+            })
+    })
+    store
+}
+
+fn orcaJsonBoolMember(key String) String {
+    if key == "key-echo" { return "enableKeyEcho" }
+    if key == "character-echo" { return "enableEchoByCharacter" }
+    if key == "word-echo" { return "enableEchoByWord" }
+    text.Copy(key)
+}
+
+fn orcaJsonVoiceMember(key String) String {
+    if key == "pitch" { return "average-pitch" }
+    if key == "volume" { return "gain" }
+    text.Copy(key)
+}
+
+fn orcaNickIndex(value String, nicks texts.List) i32 {
+    var i = 0
+    while i < nicks.Len() {
+        if nicks.At(i) == value { return i }
+        i += 1
+    }
+    0
+}
+
+fn orcaEnumNick(value i64, nicks texts.List) String {
+    if value < 0 || value >= i64.From(nicks.Len()) { return nicks.At(0) }
+    const idx = i32.From(value) else { return nicks.At(0) }
+    nicks.At(idx)
+}
+
+fn orcaJsonParseRoot(raw String) own tree.Object {
+    match tree.Parse(raw) {
+        Ok(val): {
+            match val {
+                Object(obj): { return $obj }
+                _: {}
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    tree.NewObject()
+}
+
+fn orcaJsonSerializeObject($obj own tree.Object) String {
+    var writer = sjson.NewWriter(true)
+    writer.AddValue(tree.Value.Object($obj))
+    writer.Text()
+}
+
+fn orcaJsonLookup(raw String, profile String, member String) Option<tree.Value> {
+    var root = orcaJsonParseRoot(raw)
+    var generalNode = root.Take("general")
+    match root.Take("profiles") {
+        Some(profilesVal): {
+            match profilesVal {
+                Object(profilesObj): {
+                    var pObj = profilesObj
+                    match pObj.Take(profile) {
+                        Some(profVal): {
+                            match profVal {
+                                Object(profObj): {
+                                    var profMut = profObj
+                                    match profMut.Take(member) {
+                                        Some(found): { return .Some($found) }
+                                        None: {}
+                                    }
+                                }
+                                _: {}
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    match generalNode {
+        Some(genVal): {
+            match genVal {
+                Object(genObj): {
+                    var genMut = genObj
+                    return genMut.Take(member)
+                }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    .None
+}
+
+fn orcaJsonLookupVoice(raw String, profile String) Option<own tree.Object> {
+    const voicesVal = orcaJsonLookup(raw, profile, "voices") else { return .None }
+    match voicesVal {
+        Object(voicesObj): {
+            var vObj = voicesObj
+            match vObj.Take("default") {
+                Some(defVal): {
+                    match defVal {
+                        Object(defObj): { return .Some(defObj) }
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        _: {}
+    }
+    .None
+}
+
+fn orcaJsonLookupFamily(raw String, profile String) Option<own tree.Object> {
+    const vObjOpt = orcaJsonLookupVoice(raw, profile) else { return .None }
+    var vObj = vObjOpt
+    match vObj.Take("family") {
+        Some(famVal): {
+            match famVal {
+                Object(famObj): { return .Some(famObj) }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    .None
+}
+
+fn orcaJsonGetBool(raw String, profile String, key String) bool {
+    const fallback = key == "key-echo"
+    const node = orcaJsonLookup(raw, profile, orcaJsonBoolMember(key)) else { return fallback }
+    match node {
+        Bool(flag): { return flag }
+        _: {}
+    }
+    fallback
+}
+
+fn orcaJsonVoiceNumber(raw String, profile String, key String, fallback f64) f64 {
+    const vObjOpt = orcaJsonLookupVoice(raw, profile) else { return fallback }
+    var vObj = vObjOpt
+    const node = vObj.Take(orcaJsonVoiceMember(key)) else { return fallback }
+    match node {
+        Number(spelling): { return sjson.DoubleOf(tree.Value.Number(spelling)) }
+        _: {}
+    }
+    fallback
+}
+
+fn orcaJsonGetInt(raw String, profile String, key String) i32 {
+    if key == "rate" {
+        return numeric.RoundInt(orcaJsonVoiceNumber(raw, profile, "rate", 50.0))
+    }
+    0
+}
+
+fn orcaJsonGetDouble(raw String, profile String, key String) f64 {
+    if key == "pitch" { return orcaJsonVoiceNumber(raw, profile, "pitch", 5.0) }
+    if key == "volume" { return orcaJsonVoiceNumber(raw, profile, "volume", 10.0) }
+    0.0
+}
+
+fn orcaJsonGetString(raw String, profile String, key String) String {
+    if key == "speech-server" || key == "synthesizer" {
+        var idx = 1
+        if key == "speech-server" { idx = 0 }
+        const node = orcaJsonLookup(raw, profile, "speechServerInfo") else { return "" }
+        match node {
+            Array(arr): {
+                var a = arr
+                var pos = 0
+                while true {
+                    const el = a.PopFront() else { break }
+                    if pos == idx {
+                        const txt = sjson.TextOf(el) else { "" }
+                        return txt
+                    }
+                    pos += 1
+                }
+            }
+            _: {}
+        }
+        return ""
+    }
+    if key == "verbosity" || key == "punctuation" {
+        var memberName = "verbalizePunctuationStyle"
+        var nicks = ScreenReaderPunctuationLevels()
+        var fallback = "most"
+        if key == "verbosity" {
+            memberName = "speechVerbosityLevel"
+            nicks = ScreenReaderVerbosityLevels()
+            fallback = "verbose"
+        }
+        const node = orcaJsonLookup(raw, profile, memberName) else { return fallback }
+        match node {
+            Number(spelling): { return orcaEnumNick(sjson.IntOf(tree.Value.Number(spelling)), nicks) }
+            Bool(flag): {
+                var idx i64 = 0
+                if flag { idx = 1 }
+                return orcaEnumNick(idx, nicks)
+            }
+            Text(str): { return str }
+            _: {}
+        }
+        return fallback
+    }
+    if key == "keyboard-layout" {
+        const node = orcaJsonLookup(raw, profile, "keyboardLayout") else { return "desktop" }
+        match node {
+            Number(spelling): {
+                if sjson.IntOf(tree.Value.Number(spelling)) == 2 { return "laptop" }
+            }
+            _: {}
+        }
+        return "desktop"
+    }
+    if key == "voice" || key == "voice-lang" || key == "voice-variant" {
+        var memberName = "variant"
+        if key == "voice" { memberName = "name" }
+        if key == "voice-lang" { memberName = "lang" }
+        const famOpt = orcaJsonLookupFamily(raw, profile) else { return "" }
+        var fam = famOpt
+        const node = fam.Take(memberName) else { return "" }
+        const txt = sjson.TextOf(node) else { "" }
+        return txt
+    }
+    ""
+}
+
+fn orcaJsonGetStrv(raw String, profile String, key String) texts.List {
+    if key != "modifier-keys" { return texts.NewList() }
+    const node = orcaJsonLookup(raw, profile, "orcaModifierKeys") else {
+        if orcaJsonGetString(raw, profile, "keyboard-layout") == "laptop" {
+            return ScreenReaderLaptopModifiers()
+        }
+        return ScreenReaderDesktopModifiers()
+    }
+    var result = texts.NewList()
+    match node {
+        Array(arr): {
+            var a = arr
+            while true {
+                const el = a.PopFront() else { break }
+                match el {
+                    Text(str): result.Append($str)
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+    result
+}
+
+fn orcaJsonTakeOrNewObject(&parent tree.Object, key String) own tree.Object {
+    match parent.Take(key) {
+        Some(val): {
+            match val {
+                Object(obj): { return $obj }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    tree.NewObject()
+}
+
+fn orcaJsonEnsureProfile(&profiles tree.Object, profile String) own tree.Object {
+    match profiles.Take(profile) {
+        Some(val): {
+            match val {
+                Object(obj): { return obj }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    var obj = tree.NewObject()
+    var label = tree.NewArray()
+    var displayName = text.Copy(profile)
+    if profile == "default" { displayName = "Default" }
+    discard label.Add(tree.Value.Text(text.Copy(displayName)))
+    discard label.Add(tree.Value.Text(text.Copy(profile)))
+    discard obj.Set("profile", tree.Value.Array(label))
+    $obj
+}
+
+fn orcaJsonSetMember(raw String, profile String, member String, $value tree.Value) String {
+    var root = orcaJsonParseRoot(raw)
+    var profiles = orcaJsonTakeOrNewObject(&root, "profiles")
+    var prof = orcaJsonEnsureProfile(&profiles, profile)
+    discard prof.Take(member)
+    discard prof.Set(text.Copy(member), $value)
+    discard profiles.Set(text.Copy(profile), tree.Value.Object($prof))
+    discard root.Set("profiles", tree.Value.Object($profiles))
+    orcaJsonSerializeObject($root)
+}
+
+fn orcaJsonSetVoiceMember(raw String, profile String, member String, $value tree.Value) String {
+    var root = orcaJsonParseRoot(raw)
+    var profiles = orcaJsonTakeOrNewObject(&root, "profiles")
+    var prof = orcaJsonEnsureProfile(&profiles, profile)
+    var voices = orcaJsonTakeOrNewObject(&prof, "voices")
+    var def = orcaJsonTakeOrNewObject(&voices, "default")
+    discard def.Take(member)
+    discard def.Set(text.Copy(member), $value)
+    discard def.Take("established")
+    discard def.Set("established", tree.Value.Bool(true))
+    discard voices.Set("default", tree.Value.Object($def))
+    discard prof.Set("voices", tree.Value.Object($voices))
+    discard profiles.Set(text.Copy(profile), tree.Value.Object($prof))
+    discard root.Set("profiles", tree.Value.Object($profiles))
+    orcaJsonSerializeObject($root)
+}
+
+fn orcaJsonSetVoiceFamilyMember(raw String, profile String, member String, value String) String {
+    var root = orcaJsonParseRoot(raw)
+    var profiles = orcaJsonTakeOrNewObject(&root, "profiles")
+    var prof = orcaJsonEnsureProfile(&profiles, profile)
+    var voices = orcaJsonTakeOrNewObject(&prof, "voices")
+    var def = orcaJsonTakeOrNewObject(&voices, "default")
+    var fam = orcaJsonTakeOrNewObject(&def, "family")
+    discard fam.Take(member)
+    discard fam.Set(text.Copy(member), tree.Value.Text(text.Copy(value)))
+    discard def.Take("established")
+    discard def.Set("established", tree.Value.Bool(true))
+    discard def.Set("family", tree.Value.Object($fam))
+    discard voices.Set("default", tree.Value.Object($def))
+    discard prof.Set("voices", tree.Value.Object($voices))
+    discard profiles.Set(text.Copy(profile), tree.Value.Object($prof))
+    discard root.Set("profiles", tree.Value.Object($profiles))
+    orcaJsonSerializeObject($root)
+}
+
+/// ScreenReaderSettings: high-level Orca settings facade.
+struct ScreenReaderSettings {
+    Kind ScreenReaderBackendKind
+    Config ScreenReaderConfig
+    Store Option<ScreenReaderStore>
+    Available bool
+
+    /// Connects a callback invoked when underlying settings change.
+    fn OnChanged(self, $handler fn() void) void {
+        match self.Store {
+            Some(store): store.OnChanged($handler)
+            None: {}
+        }
+    }
+
+    /// Returns the active Orca modifier choice: "insert", "caps-lock", or "both".
+    fn ModifierChoice(self) String {
+        const store = self.Store else { return "insert" }
+        ScreenReaderModifierChoiceFor(store.GetStrv("modifier-keys"))
+    }
+
+    /// Persists the Orca modifier choice.
+    fn SetModifierChoice(self, choice String) void {
+        const store = self.Store else { return }
+        discard store.SetStrv("modifier-keys", ScreenReaderModifierKeysFor(choice))
+    }
+}
+
+/// Maps a modifier choice identifier to Orca modifier key names.
+fn ScreenReaderModifierKeysFor(choice String) texts.List {
+    if choice == "caps-lock" { return ScreenReaderLaptopModifiers() }
+    if choice == "both" {
+        var list = texts.NewList()
+        list.Append("Insert")
+        list.Append("KP_Insert")
+        list.Append("Caps_Lock")
+        list.Append("Shift_Lock")
+        return list
+    }
+    ScreenReaderDesktopModifiers()
+}
+
+/// Maps Orca modifier key names to "insert", "caps-lock", or "both".
+fn ScreenReaderModifierChoiceFor(keys texts.List) String {
+    var insert = false
+    var caps = false
+    var i = 0
+    while i < keys.Len() {
+        const k = keys.At(i)
+        if k == "Insert" || k == "KP_Insert" { insert = true }
+        if k == "Caps_Lock" || k == "Shift_Lock" { caps = true }
+        i += 1
+    }
+    if insert && caps { return "both" }
+    if caps { return "caps-lock" }
+    "insert"
+}
+
+/// Detects the active Orca settings backend using default config.
+fn ScreenReaderSettingsDetect() ScreenReaderSettings {
+    ScreenReaderSettingsDetectWithConfig(ScreenReaderConfigLoad())
+}
+
+/// Detects the active Orca settings backend using the given config.
+fn ScreenReaderSettingsDetectWithConfig(cfg ScreenReaderConfig) ScreenReaderSettings {
+    var kind = ScreenReaderBackendKind.None
+    const lowerBackend = gio.AsciiStrdown(cfg.Backend)
+    if lowerBackend == "auto" || cfg.Backend == "" {
+        if OrcaGSettingsSchemasInstalled() {
+            kind = .GSettings
+        } else {
+            if gio.FindProgramInPath("orca") != "" {
+                kind = .Json
+            }
+        }
+    } else {
+        kind = ScreenReaderBackendKindParse(cfg.Backend)
+        match kind {
+            GSettings: {
+                if !OrcaGSettingsSchemasInstalled() { kind = .None }
+            }
+            _: {}
+        }
+    }
+    var store Option<ScreenReaderStore> = .None
+    match kind {
+        GSettings: { store = .Some(NewOrcaGSettingsStore(cfg.Profile)) }
+        Json: { store = .Some(NewOrcaJsonStore(OrcaJsonStoreResolvePath(cfg.JsonPath), cfg.Profile)) }
+        None: {}
+    }
+    ScreenReaderSettings {
+        Kind = kind
+        Config = copyScreenReaderConfigValue(cfg)
+        Store = store
+        Available = store.IsSome()
+    }
+}
+
+fn copyScreenReaderStringOpt(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn copyScreenReaderConfigValue(s ScreenReaderConfig) ScreenReaderConfig {
+    var sourcePath Option<String> = .None
+    match copyScreenReaderStringOpt(s.SourcePath) {
+        Some(found): { sourcePath = .Some(text.Copy(found)) }
+        None: {}
+    }
+    ScreenReaderConfig {
+        Backend = text.Copy(s.Backend)
+        Profile = text.Copy(s.Profile)
+        JsonPath = text.Copy(s.JsonPath)
+        VoicesCommand = text.Copy(s.VoicesCommand)
+        InstallHint = text.Copy(s.InstallHint)
+        SourcePath = sourcePath
+    }
+}
+
+/// SpeechVoice: one voice entry reported by Speech Dispatcher.
+struct SpeechVoice {
+    Name String
+    Language String
+    Variant String
+}
+
+/// SpeechVoices: enumerates Speech Dispatcher modules and voices.
+struct SpeechVoices {
+    Command String
+
+    /// Returns whether the configured speech command is available in PATH.
+    fn Available(self) bool {
+        self.Command != "" && gio.FindProgramInPath(self.Command) != ""
+    }
+
+    /// Lists available Speech Dispatcher output modules.
+    fn ListModules(self, $handler fn(col.Vec<String>) void) void {
+        if !self.Available() {
+            handler(col.NewVec<String>())
+            return
+        }
+        var argv = texts.NewList()
+        argv.Append(text.Copy(self.Command))
+        argv.Append("-O")
+        match sinty.RunCommand(argv, 0) {
+            Ok(res): { handler(SpeechVoicesParseModules(res.Output)) }
+            Err(problem): {
+                discard problem
+                handler(col.NewVec<String>())
+            }
+        }
+    }
+
+    /// Lists voices for the given Speech Dispatcher output module.
+    fn ListVoices(self, module String, $handler fn(col.Vec<SpeechVoice>) void) void {
+        if !self.Available() {
+            handler(col.NewVec<SpeechVoice>())
+            return
+        }
+        var argv = texts.NewList()
+        argv.Append(text.Copy(self.Command))
+        if module != "" {
+            argv.Append("-o")
+            argv.Append(text.Copy(module))
+        }
+        argv.Append("-L")
+        match sinty.RunCommand(argv, 0) {
+            Ok(res): { handler(SpeechVoicesParseVoices(res.Output)) }
+            Err(problem): {
+                discard problem
+                handler(col.NewVec<SpeechVoice>())
+            }
+        }
+    }
+}
+
+/// Creates a SpeechVoices enumerator for the given command.
+fn NewSpeechVoices(command String) SpeechVoices {
+    var cmd = "spd-say"
+    if command != "" { cmd = text.Copy(command) }
+    SpeechVoices { Command = cmd }
+}
+
+/// Parses output module names from `spd-say -O` output.
+fn SpeechVoicesParseModules(output String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const lines = gio.StrSplit(output, "\n")
+    var i i32 = 0
+    while i < lines.Len() {
+        const line = gio.StrStrip(col.TextAt(lines, i))
+        i += 1
+        if line == "" || text.StartsWith(line, "OUTPUT MODULES") { continue }
+        result.Push($line)
+    }
+    result
+}
+
+/// Parses voice entries from `spd-say -L` output.
+fn SpeechVoicesParseVoices(output String) col.Vec<SpeechVoice> {
+    var result = col.NewVec<SpeechVoice>()
+    const lines = gio.StrSplit(output, "\n")
+    var i i32 = 0
+    while i < lines.Len() {
+        const line = gio.StrStrip(col.TextAt(lines, i))
+        i += 1
+        if line == "" { continue }
+        const normLine = texts.Replace(line, "\t", " ")
+        const parts = gio.StrSplit(normLine, " ")
+        var nonEmpty = col.NewVec<String>()
+        var j i32 = 0
+        while j < parts.Len() {
+            const p = col.TextAt(parts, j)
+            if p != "" { nonEmpty.Push(text.Copy(p)) }
+            j += 1
+        }
+        const n = nonEmpty.Len()
+        if n < 3 { continue }
+        var first = ""
+        var lang = ""
+        var variant = ""
+        nonEmpty.Visit(0, fn(v String) void capture(&first) { first = text.Copy(v) })
+        nonEmpty.Visit(n - 2, fn(v String) void capture(&lang) { lang = text.Copy(v) })
+        nonEmpty.Visit(n - 1, fn(v String) void capture(&variant) { variant = text.Copy(v) })
+        if first == "NAME" && lang == "LANGUAGE" { continue }
+        var voiceName = ""
+        var k = 0
+        while k < n - 2 {
+            var part = ""
+            nonEmpty.Visit(k, fn(v String) void capture(&part) { part = text.Copy(v) })
+            if k > 0 { voiceName = voiceName + " " }
+            voiceName = voiceName + part
+            k += 1
+        }
+        result.Push(SpeechVoice {
+            Name = voiceName
+            Language = lang
+            Variant = variant
+        })
+    }
+    result
+}

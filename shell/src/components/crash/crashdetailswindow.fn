@@ -1,0 +1,364 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.text
+import std.format as format
+
+@threadlocal
+var crashDetailsSeq u64 = 0
+
+@threadlocal
+var crashDetailsCopyTimer col.Map<u32> = col.NewMap<u32>()
+
+fn nextCrashDetailsId() u64 {
+    var out u64 = 0
+    crashDetailsSeq.Edit(fn(&v u64) void capture(&out) {
+        v = v + 1
+        out = v + 0
+    })
+    out
+}
+
+fn crashDetailsSourceTitle(kind CrashSourceKind) String {
+    match kind {
+        Handler: gio.Gettext("Singularity crash handler")
+        Coredumpctl: gio.Gettext("systemd-coredump")
+        Launcher: gio.Gettext("App launcher")
+    }
+}
+
+fn crashDetailsAddInfo(group sinty.PreferencesGroup, title String, value String) void {
+    if value == "" {
+        return
+    }
+    const row = sinty.NewActionRow(title, "")
+    row.Row.SetActivatable(false)
+    const label = sit.NewLabel(value)
+    label.SetSelectable(true)
+    label.SetWrap(true)
+    label.SetWrapMode(sit.WrapMode.WordChar)
+    label.SetXalign(1.0)
+    label.SetMaxWidthChars(40)
+    label.AddCssClass("dim-label")
+    row.AddSuffix(label)
+    group.AddRow(row.Row)
+}
+
+/// NewCrashDetailsWindow creates a CrashDetailsWindow for the given crash report and config.
+fn NewCrashDetailsWindow(report CrashReport, config CrashConfig) CrashDetailsWindow {
+    const id = nextCrashDetailsId()
+
+    const dlg = sinty.NewShellDialog(sit.ApplicationGetDefault())
+    dlg.Window.AddCssClass("crash-details")
+    dlg.Window.SetTitle(gio.Gettext("Problem Details"))
+    dlg.Window.SetDefaultSize(620, 640)
+
+    const body = sit.NewBox(sit.Orientation.Vertical, 18)
+    body.SetMarginStart(24)
+    body.SetMarginEnd(24)
+    body.SetMarginTop(8)
+    body.SetMarginBottom(8)
+
+    const header = sit.NewBox(sit.Orientation.Horizontal, 16)
+    const icon = sit.NewImage()
+    icon.SetPixelSize(64)
+    const app = CrashMetadataFindApp(report)
+    var hasApp = false
+    var hasAppIcon = false
+    match app {
+        Some(appInfo): {
+            hasApp = true
+            match appInfo.GetIcon() {
+                Some(gicon): {
+                    icon.SetFromGicon($gicon)
+                    hasAppIcon = true
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if !hasAppIcon {
+        icon.SetFromIconName("dialog-warning")
+    }
+    icon.SetValign(sit.Align.Center)
+    header.Append(icon)
+
+    const titles = sit.NewBox(sit.Orientation.Vertical, 4)
+    titles.SetValign(sit.Align.Center)
+    titles.SetHexpand(true)
+    const titleLbl = sit.NewLabel(gio.StrdupPrintf(gio.Gettext("%s quit unexpectedly"), [gio.PrintfS(report.DisplayName())]))
+    titleLbl.AddCssClass("title-2")
+    titleLbl.SetXalign(0.0)
+    titleLbl.SetWrap(true)
+    titles.Append(titleLbl)
+
+    const when = report.FormatTime()
+    const signalText = CrashSignalLabel(report.SignalNumber)
+    const subText = if when != "" { signalText + ", " + when } else { signalText }
+    const subLbl = sit.NewLabel(subText)
+    subLbl.AddCssClass("dim-label")
+    subLbl.SetXalign(0.0)
+    subLbl.SetWrap(true)
+    titles.Append(subLbl)
+    header.Append(titles)
+    body.Append(header)
+
+    const traceGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Backtrace"), gio.Gettext("The functions that were running when the app stopped."))
+    const traceBox = sit.NewBox(sit.Orientation.Vertical, 8)
+    const statusRow = sit.NewBox(sit.Orientation.Horizontal, 8)
+    statusRow.SetMarginStart(12)
+    statusRow.SetMarginEnd(12)
+    statusRow.SetMarginTop(4)
+    statusRow.SetMarginBottom(4)
+
+    const spinner = sit.NewSpinner()
+    statusRow.Append(spinner)
+
+    const backtraceStatus = sit.NewLabel("")
+    backtraceStatus.AddCssClass("dim-label")
+    backtraceStatus.SetXalign(0.0)
+    backtraceStatus.SetWrap(true)
+    backtraceStatus.SetHexpand(true)
+    statusRow.Append(backtraceStatus)
+    traceBox.Append(statusRow)
+
+    const tv = sit.NewTextView()
+    tv.SetEditable(false)
+    tv.SetCursorVisible(false)
+    tv.SetMonospace(true)
+    tv.SetWrapMode(sit.WrapMode.None)
+    tv.SetTopMargin(10)
+    tv.SetBottomMargin(10)
+    tv.SetLeftMargin(12)
+    tv.SetRightMargin(12)
+    tv.AddCssClass("card")
+
+    const traceScroll = sit.NewScrolledWindow()
+    traceScroll.SetMinContentHeight(260)
+    traceScroll.SetVexpand(true)
+    traceScroll.SetChild(tv)
+    traceBox.Append(traceScroll)
+    traceGroup.AddRow(traceBox)
+    body.Append(traceGroup.Root)
+
+    const about = sinty.NewPreferencesGroup(gio.Gettext("App and System"))
+    const versionText = if report.AppVersion != "" { text.Copy(report.AppVersion) } else { gio.Gettext("Unknown") }
+    crashDetailsAddInfo(about, gio.Gettext("Version"), versionText)
+    crashDetailsAddInfo(about, gio.Gettext("Program"), report.Executable)
+    crashDetailsAddInfo(about, gio.Gettext("Process"), format.I32(report.Pid))
+    crashDetailsAddInfo(about, gio.Gettext("Collected By"), crashDetailsSourceTitle(report.Source))
+    crashDetailsAddInfo(about, gio.Gettext("Operating System"), report.OsName)
+    crashDetailsAddInfo(about, gio.Gettext("Kernel"), report.Kernel)
+    body.Append(about.Root)
+
+    const note = sit.NewLabel(gio.Gettext("Nothing is sent automatically. Report Issue opens the page of the app's developers, where you can paste the copied report."))
+    note.AddCssClass("dim-label")
+    note.AddCssClass("caption")
+    note.SetWrap(true)
+    note.SetXalign(0.0)
+    body.Append(note)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(sit.PolicyType.Never, sit.PolicyType.Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(body)
+    dlg.ContentBox().Append(scroll)
+
+    const footer = sit.NewBox(sit.Orientation.Horizontal, 12)
+    footer.SetMarginTop(12)
+    footer.SetMarginBottom(16)
+    footer.SetMarginStart(16)
+    footer.SetMarginEnd(16)
+
+    const closeBtn = sit.NewButtonWithLabel(gio.Gettext("Close"))
+    closeBtn.AddCssClass("pill")
+    footer.Append(closeBtn)
+
+    const spacer = sit.NewBox(sit.Orientation.Horizontal, 0)
+    spacer.SetHexpand(true)
+    footer.Append(spacer)
+
+    var issueBtn Option<sit.Button> = .None
+    if report.BugUrl != "" {
+        const issue = sit.NewButtonWithLabel(gio.Gettext("Report Issue"))
+        issue.AddCssClass("pill")
+        issue.SetTooltipText(report.BugUrl)
+        footer.Append(issue)
+        issueBtn = .Some(issue)
+    }
+
+    const copyBtn = sit.NewButtonWithLabel(gio.Gettext("Copy Report"))
+    copyBtn.AddCssClass("pill")
+    footer.Append(copyBtn)
+
+    var reopenBtn Option<sit.Button> = .None
+    if hasApp {
+        const reopen = sit.NewButtonWithLabel(gio.Gettext("Reopen"))
+        reopen.AddCssClass("pill")
+        reopen.AddCssClass("suggested-action")
+        footer.Append(reopen)
+        reopenBtn = .Some(reopen)
+    }
+
+    dlg.ContentBox().Append(footer)
+
+    const win = CrashDetailsWindow {
+        Dialog = dlg
+        Report = report.Clone()
+        Config = config.Clone()
+        BacktraceView = tv
+        Spinner = spinner
+        BacktraceStatus = backtraceStatus
+        CopyBtn = copyBtn
+        TraceScroll = traceScroll
+        Id = id
+    }
+    win.connectSignals(closeBtn, issueBtn, reopenBtn)
+    win.loadBacktrace()
+    win
+}
+
+/// CrashDetailsWindow displays crash backtrace, app/system metadata and bug report actions.
+struct CrashDetailsWindow {
+    Dialog sinty.ShellDialog
+    Report CrashReport
+    Config CrashConfig
+    BacktraceView sit.TextView
+    Spinner sit.Spinner
+    BacktraceStatus sit.Label
+    CopyBtn sit.Button
+    TraceScroll sit.ScrolledWindow
+    Id u64
+
+    fn share(self) CrashDetailsWindow {
+        CrashDetailsWindow {
+            Dialog = self.Dialog
+            Report = self.Report.Clone()
+            Config = self.Config.Clone()
+            BacktraceView = self.BacktraceView
+            Spinner = self.Spinner
+            BacktraceStatus = self.BacktraceStatus
+            CopyBtn = self.CopyBtn
+            TraceScroll = self.TraceScroll
+            Id = self.Id
+        }
+    }
+
+    fn connectSignals(
+        self,
+        closeBtn sit.Button,
+        issueBtn Option<sit.Button>,
+        reopenBtn Option<sit.Button>
+    ) void {
+        const wClose = self.share()
+        discard closeBtn.OnClicked(fn() void capture($wClose) {
+            wClose.CloseDialog()
+        })
+        match issueBtn {
+            Some(issue): {
+                const wIssue = self.share()
+                discard issue.OnClicked(fn() void capture($wIssue) {
+                    wIssue.openBugTracker()
+                })
+            }
+            None: {}
+        }
+        const wCopy = self.share()
+        discard self.CopyBtn.OnClicked(fn() void capture($wCopy) {
+            wCopy.copyReport()
+        })
+        match reopenBtn {
+            Some(reopen): {
+                const wReopen = self.share()
+                discard reopen.OnClicked(fn() void capture($wReopen) {
+                    CrashReporterDefault().Reopen(wReopen.Report)
+                    wReopen.CloseDialog()
+                })
+            }
+            None: {}
+        }
+    }
+
+    fn loadBacktrace(self) void {
+        if self.Report.Backtrace == "" {
+            self.Spinner.SetSpinning(true)
+            self.BacktraceStatus.SetLabel(gio.Gettext("Reading the crash data..."))
+            const w = self.share()
+            CrashSymbolizerFill(self.Report.Clone(), self.Config.Clone(), fn(filled CrashReport) void capture($w) {
+                w.applyBacktrace(filled)
+            })
+            return
+        }
+        self.applyBacktrace(self.Report.Clone())
+    }
+
+    fn applyBacktrace(self, filled CrashReport) void {
+        self.Spinner.SetSpinning(false)
+        self.Spinner.SetVisible(false)
+        if filled.Backtrace != "" {
+            self.BacktraceView.GetBuffer().SetText(filled.Backtrace, -1)
+            self.BacktraceStatus.SetLabel(gio.StrdupPrintf(gio.Gettext("Made with %s."), [gio.PrintfS(filled.BacktraceTool)]))
+            return
+        }
+        self.TraceScroll.SetVisible(false)
+        if filled.Source == .Launcher {
+            self.BacktraceStatus.SetLabel(gio.Gettext("No crash data was saved. Your distribution can turn on the Singularity crash handler or systemd-coredump to get backtraces."))
+        } else {
+            if gio.FindProgramInPath("gdb") == "" && gio.FindProgramInPath("eu-stack") == "" {
+                self.BacktraceStatus.SetLabel(gio.Gettext("Install gdb or elfutils to read the crash data."))
+            } else {
+                self.BacktraceStatus.SetLabel(gio.Gettext("The crash data could not be read."))
+            }
+        }
+    }
+
+    fn copyReport(self) void {
+        self.Dialog.Window.GetClipboard().SetText(self.Report.ToText())
+        self.CopyBtn.SetLabel(gio.Gettext("Copied"))
+        const key = format.U64(self.Id)
+        var prev u32 = 0
+        crashDetailsCopyTimer.Edit(fn(&table col.Map<u32>) void capture(key, &prev) {
+            discard table.Visit(key, fn(v u32) void capture(&prev) { prev = v + 0 })
+        })
+        if prev != 0 {
+            discard sit.RemoveSource(prev)
+        }
+        const w = self.share()
+        const timerKey = text.Copy(key)
+        const tid = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool capture($w, $timerKey) {
+            w.CopyBtn.SetLabel(gio.Gettext("Copy Report"))
+            crashDetailsCopyTimer.Edit(fn(&table col.Map<u32>) void capture(timerKey) {
+                    table.Set(text.Copy(timerKey), 0)
+                })
+            false
+        })
+        crashDetailsCopyTimer.Edit(fn(&table col.Map<u32>) void capture(key, tid) {
+            table.Set(text.Copy(key), tid)
+        })
+    }
+
+    fn openBugTracker(self) void {
+        if self.Report.BugUrl == "" {
+            return
+        }
+        const launcher = sit.NewUriLauncher(self.Report.BugUrl)
+        launcher.LaunchAsync(.Some(self.Dialog.Window), .None, fn(l sit.UriLauncher, $res sit.UriLaunchResult) void {
+            discard l
+            discard res
+        })
+    }
+
+    /// OpenDialog shows the crash details dialog.
+    fn OpenDialog(self) void {
+        self.Dialog.OpenDialog()
+    }
+
+    /// CloseDialog hides the crash details dialog.
+    fn CloseDialog(self) void {
+        self.Dialog.CloseDialog()
+    }
+}

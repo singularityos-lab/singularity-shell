@@ -1,0 +1,1849 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.json as tree
+import std.text as text
+import texts
+
+@threadlocal
+var profileEditorSeq u64 = 0
+
+@threadlocal
+var profileEditors col.Map<ProfileEditorState> = col.NewMap<ProfileEditorState>()
+
+struct ProfileEditorState {
+    Profile sinty.Profile
+    Areas texts.List
+    Facts String
+    SaveId u32
+}
+
+/// Singularity.SidebarPages.ProfileEditor.
+struct ProfileEditor {
+    Id u64
+    fn Profile(self) sinty.Profile { profileEditorGet(self.Id).Profile.Clone() }
+    fn SetProfile(self, value sinty.Profile) void { profileEditorEdit(self.Id, fn(&s ProfileEditorState) void capture(value) { s.Profile = value.Clone() }) }
+    fn Areas(self) texts.List { profileEditorGet(self.Id).Areas.Copy() }
+    fn SetAreas(self, value texts.List) void { profileEditorEdit(self.Id, fn(&s ProfileEditorState) void capture(value) { s.Areas = value.Copy() }) }
+    fn Facts(self) String { text.Copy(profileEditorGet(self.Id).Facts) }
+    fn SetFacts(self, value String) void { profileEditorEdit(self.Id, fn(&s ProfileEditorState) void capture(value) { s.Facts = text.Copy(value) }) }
+    fn Commit(self) void {
+        const id = self.Id
+        const current = profileEditorGet(id)
+        if current.SaveId != 0 { discard sit.RemoveSource(current.SaveId) }
+        const tid = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool capture(id) {
+            profileEditorEdit(id, fn(&s ProfileEditorState) void { s.SaveId = 0 })
+            profileEditorSaveNow(id, fn(problem String) void { discard problem })
+            false
+        })
+        profileEditorEdit(id, fn(&s ProfileEditorState) void capture(tid) { s.SaveId = tid })
+    }
+    fn SaveNow(self, $done fn(String) void) void { profileEditorSaveNow(self.Id, $done) }
+    fn FactList(self, key String) texts.List {
+        const state = profileEditorGet(self.Id)
+        profileEditorFactList(state.Facts, key)
+    }
+}
+
+fn profileEditorGet(id u64) ProfileEditorState {
+    var found Option<ProfileEditorState> = .None
+    profileEditors.Edit(fn(&t col.Map<ProfileEditorState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfileEditorState) void capture(&found) {
+                found = .Some(ProfileEditorState { Profile = s.Profile.Clone() Areas = s.Areas.Copy() Facts = text.Copy(s.Facts) SaveId = s.SaveId })
+            })
+    })
+    const value = found else { panic("missing profile editor") }
+    value
+}
+
+fn profileEditorEdit(id u64, apply fn(&ProfileEditorState) void) void {
+    profileEditors.Edit(fn(&t col.Map<ProfileEditorState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s ProfileEditorState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn NewProfileEditor(profile sinty.Profile) ProfileEditor {
+    const id = profileEditorSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    profileEditors.Edit(fn(&t col.Map<ProfileEditorState>) void capture(id, profile) {
+        t.Set(format.U64(id), ProfileEditorState { Profile = profile.Clone() Areas = texts.NewList() Facts = "" SaveId = 0 })
+    })
+    ProfileEditor { Id = id }
+}
+
+fn profileEditorSaveNow(id u64, $done fn(String) void) void {
+    const current = profileEditorGet(id)
+    const profile = current.Profile.Clone()
+    const profileId = text.Copy(profile.Id)
+    sinty.ProfilesClientDefault().Save(profile, fn(result Option<String>, problem String) void capture(id, $done, $profileId) {
+        var saved = text.Copy(profileId)
+        match result {
+            Some(found): {
+                saved = text.Copy(found)
+                profileEditorEdit(id, fn(&s ProfileEditorState) void capture(saved) { s.Profile.Id = text.Copy(saved) })
+            }
+            None: { sit.Warning("", "profiles: could not save " + profileId + ": " + problem) }
+        }
+        done(saved)
+    })
+}
+
+fn profileEditorFactList(facts String, key String) texts.List {
+    var outList = texts.NewList()
+    if facts == "" { return outList }
+    const parsed = tree.Parse(facts) else { return outList }
+    const root = match parsed {
+        Object(obj): obj
+        _: { return outList }
+    }
+    var object = root
+    const member = object.Take(key) else { return outList }
+    match member {
+        Text(value): { if value != "" { outList.Append(text.Copy(value)) } }
+        Array(items): {
+            var arr = items
+            while true {
+                const item = arr.PopFront() else { break }
+                match item {
+                    Text(value): { if value != "" { outList.Append(text.Copy(value)) } }
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+    outList
+}
+
+@threadlocal
+var profilesPageSeq u64 = 0
+
+@threadlocal
+var profilesPages col.Map<ProfilesPageState> = col.NewMap<ProfilesPageState>()
+
+struct ProfilesPageState {
+    Page SettingsPage
+    View SettingsView
+    StatusGroup sinty.PreferencesGroup
+    ListGroup sinty.PreferencesGroup
+    HasSet bool
+    Set sinty.ProfileSet
+    ReloadSerial u32
+    Handlers col.Vec<i32>
+}
+
+/// Singularity.SidebarPages.ProfilesPage.
+struct ProfilesPage {
+    Id u64
+    fn Page(self) SettingsPage { profilesPageGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { profilesPageGet(self.Id).Page.AsWidget() }
+}
+
+fn profilesPageGet(id u64) ProfilesPageState {
+    var found Option<ProfilesPageState> = .None
+    profilesPages.Edit(fn(&t col.Map<ProfilesPageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfilesPageState) void capture(&found) {
+                var hs = col.NewVec<i32>()
+                s.Handlers.Each(fn(i i32, h i32) void capture(&hs) { discard i hs.Push(h) })
+                found = .Some(ProfilesPageState { Page = s.Page View = s.View StatusGroup = s.StatusGroup ListGroup = s.ListGroup HasSet = s.HasSet Set = s.Set.Clone() ReloadSerial = s.ReloadSerial Handlers = hs })
+            })
+    })
+    const value = found else { panic("missing profiles page") }
+    value
+}
+
+fn profilesPageEdit(id u64, apply fn(&ProfilesPageState) void) void {
+    profilesPages.Edit(fn(&t col.Map<ProfilesPageState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s ProfilesPageState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn ProfilesPageBuiltinName(id String) String {
+    sinty.ProfileDisplayName(sinty.NewProfile(id, id, "", true))
+}
+
+fn ProfilesPageProfileSummary(p sinty.Profile, active String, reason String) String {
+    discard active
+    discard reason
+    var enabled = 0
+    p.Rules.Each(fn(i i32, rule sinty.ProfileRule) void capture(&enabled) {
+        discard i
+        if rule.Enabled && rule.Conditions.Len() > 0 { enabled += 1 }
+    })
+    const changes = p.CountValues()
+    var what = gio.Gettext("Changes nothing yet")
+    if changes != 0 {
+        const count64 = u64.From(changes) else { 0 }
+        what = gio.StrdupPrintf(gio.Ngettext("Changes %d setting", "Changes %d settings", count64), [gio.PrintfD(i64.From(changes))])
+    }
+    if enabled == 0 { return what }
+    var first = sinty.NewProfileRule()
+    var found = false
+    p.Rules.Each(fn(i i32, rule sinty.ProfileRule) void capture(&first, &found) {
+        discard i
+        if !found && rule.Enabled && rule.Conditions.Len() > 0 { first = rule.Clone() found = true }
+    })
+    gio.StrdupPrintf(gio.Gettext("%s, %s"), [gio.PrintfS(what), gio.PrintfS(sinty.ProfileDescribeRule(first))])
+}
+
+fn profilesPageShowArtwork(id u64, profile Option<sinty.Profile>) void {
+    var symbolic = "focus-custom-symbolic"
+    match profile {
+        Some(found): { if found.IconName != "" { symbolic = text.Copy(found.IconName) } }
+        None: {}
+    }
+    var art = "focus-custom"
+    match SettingsArtworkFind("", symbolic) {
+        Some(found): { art = found }
+        None: {}
+    }
+    profilesPageGet(id).Page.SetArtwork(art)
+}
+
+fn profilesPageReload(id u64) void {
+    const client = sinty.ProfilesClientDefault()
+    const state = profilesPageGet(id)
+    const serial = state.ReloadSerial + 1
+    profilesPageEdit(id, fn(&s ProfilesPageState) void capture(serial) { s.ReloadSerial = serial })
+    state.StatusGroup.Clear()
+    state.ListGroup.Clear()
+    if !client.Available() {
+        profilesPageShowArtwork(id, .None)
+        state.StatusGroup.AddRow(shellActionRow(gio.Gettext("Profiles Are Not Running"),
+                gio.Gettext("The profiles service did not start. Log out and back in to try again."), "dialog-warning-symbolic").Row)
+        return
+    }
+    client.Load(fn(loaded Option<sinty.ProfileSet>, problem String) void capture(id, serial, client) {
+        const st = profilesPageGet(id)
+        if serial != st.ReloadSerial { return }
+        match loaded {
+            None: {
+                profilesPageShowArtwork(id, .None)
+                st.StatusGroup.AddRow(shellActionRow(gio.Gettext("Profiles Are Not Running"), problem, "dialog-warning-symbolic").Row)
+                return
+            }
+            Some(set): {
+                profilesPageEdit(id, fn(&s ProfilesPageState) void capture(set) { s.HasSet = true s.Set = set.Clone() })
+            }
+        }
+        const currentState = profilesPageGet(id)
+        const setNow = currentState.Set.Clone()
+        const active = client.ActiveProfile()
+        var currentOpt Option<sinty.Profile> = .None
+        const idx = setNow.Find(active)
+        if active != "" && idx >= 0 { currentOpt = .Some(col.At(setNow.Profiles, idx).Clone()) }
+        profilesPageShowArtwork(id, currentOpt)
+        match currentOpt {
+            Some(current): {
+                const detail = client.Detail()
+                var subtitle = gio.Gettext("On")
+                if detail != "" { subtitle = text.Copy(detail) }
+                const row = shellActionRow(sinty.ProfileDisplayName(current), subtitle, current.IconName)
+                const off = sit.NewButtonWithLabel(gio.Gettext("Turn Off"))
+                off.SetValign(.Center)
+                off.AddCssClass("pill")
+                discard off.OnClicked(fn() void {
+                        sinty.ProfilesClientDefault().Deactivate(fn(problem String) void { discard problem })
+                    })
+                row.AddSuffix(off)
+                currentState.StatusGroup.AddRow(row.Row)
+            }
+            None: { currentState.StatusGroup.AddRow(shellActionRow(gio.Gettext("No Profile"), gio.Gettext("Your settings are as you left them"), "focus-custom-symbolic").Row) }
+        }
+        setNow.Profiles.Each(fn(i i32, profile sinty.Profile) void capture(id, currentState, active) {
+                discard i
+                const row = shellActionRow(sinty.ProfileDisplayName(profile), ProfilesPageProfileSummary(profile, active, sinty.ProfilesClientDefault().Reason()), profile.IconName)
+                row.Row.SetActivatable(true)
+                if profile.Id == active {
+                    const on = sit.NewLabel(gio.Gettext("On"))
+                    on.AddCssClass("focus-on-label")
+                    on.SetValign(.Center)
+                    row.AddSuffix(on)
+                }
+                row.AddSuffix(PermissionRowsChevron())
+                const profileId = text.Copy(profile.Id)
+                discard row.OnActivated(fn() void capture(id, $profileId) { profilesPageOpenProfile(id, profileId) })
+                currentState.ListGroup.AddRow(row.Row)
+            })
+        const add = shellActionRow(gio.Gettext("Add Profile…"), gio.Gettext("Starts with everything set to Don't Change"), "list-add-symbolic")
+        add.Row.SetActivatable(true)
+        add.AddSuffix(PermissionRowsChevron())
+        discard add.OnActivated(fn() void capture(id) { profilesPageCreate(id) })
+        currentState.ListGroup.AddRow(add.Row)
+    })
+}
+
+fn profilesPageCreate(id u64) void {
+    const profile = sinty.NewProfile("", gio.Gettext("New Profile"), "focus-custom-symbolic", false)
+    const editor = NewProfileEditor(profile)
+    editor.SaveNow(fn(saved String) void capture(id) { profilesPageOpenProfile(id, saved) })
+}
+
+fn profilesPageOpenProfile(id u64, profileId String) void {
+    const client = sinty.ProfilesClientDefault()
+    const target = text.Copy(profileId)
+    client.Load(fn(loaded Option<sinty.ProfileSet>, problem String) void capture(id, $target, client) {
+        const set = match loaded {
+            Some(found): found.Clone()
+            None: {
+                sit.Warning("", "profiles: could not open " + target + ": " + problem)
+                return
+            }
+        }
+        const idx = set.Find(target)
+        if idx < 0 { return }
+        const editor = NewProfileEditor(col.At(set.Profiles, idx).Clone())
+        client.Areas(fn(areas col.Vec<sinty.ProfileAreaInfo>, areaProblem String) void capture(id, editor, client) {
+                discard areaProblem
+                var ids = texts.NewList()
+                areas.Each(fn(i i32, area sinty.ProfileAreaInfo) void capture(&ids) { discard i ids.Append(text.Copy(area.Id)) })
+                editor.SetAreas(ids)
+                client.Facts(fn(facts String, factProblem String) void capture(id, editor) {
+                        discard factProblem
+                        editor.SetFacts(facts)
+                        const st = profilesPageGet(id)
+                        st.View.OpenSubpage(NewProfileDetailPage(st.View, editor).Page().Root, "profile")
+                    })
+            })
+    })
+}
+
+/// new Singularity.SidebarPages.ProfilesPage(view).
+fn NewProfilesPage(settingsView SettingsView) ProfilesPage {
+    const id = profilesPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(gio.Gettext("Profiles"))
+    discard page.OnBackClicked(fn() void capture(settingsView) { settingsView.GoHome() })
+    const statusGroup = sinty.NewPreferencesGroup(gio.Gettext("Now"))
+    page.AddGroup(statusGroup.Root)
+    const listGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Profiles"),
+        gio.Gettext("A profile changes only what you pick. Everything set to Don't Change stays as you left it, and is put back when the profile ends."))
+    page.AddGroup(listGroup.Root)
+    profilesPages.Edit(fn(&t col.Map<ProfilesPageState>) void capture(id, page, settingsView, statusGroup, listGroup) {
+        t.Set(format.U64(id), ProfilesPageState {
+            Page = page View = settingsView StatusGroup = statusGroup ListGroup = listGroup
+            HasSet = false Set = sinty.ProfileSet { Profiles = col.NewVec<sinty.Profile>() } ReloadSerial = 0 Handlers = col.NewVec<i32>()
+        })
+    })
+    const client = sinty.ProfilesClientDefault()
+    const h1 = client.OnStatusChanged(fn() void capture(id) { profilesPageReload(id) })
+    const h2 = client.OnProfilesChanged(fn() void capture(id) { profilesPageReload(id) })
+    profilesPageEdit(id, fn(&s ProfilesPageState) void capture(h1, h2) { s.Handlers.Push(h1) s.Handlers.Push(h2) })
+    const builtins = ["work", "evening", "game", "presentation", "sleep"]
+    for builtinItem in builtins {
+        const pid = text.Copy(builtinItem)
+        page.AddSearchAction(ProfilesPageBuiltinName(pid), gio.Gettext("Profile"), fn() void capture(id, $pid) { profilesPageOpenProfile(id, pid) })
+    }
+    const clientRef = client
+    discard page.Root.OnDestroy(fn() void capture(id, clientRef) {
+        const st = profilesPageGet(id)
+        st.Handlers.Each(fn(i i32, handler i32) void capture(clientRef) {
+                discard i
+                clientRef.DisconnectStatusChanged(handler)
+                clientRef.DisconnectProfilesChanged(handler)
+            })
+    })
+    profilesPageReload(id)
+    ProfilesPage { Id = id }
+}
+
+@threadlocal
+var profileDetailSeq u64 = 0
+
+@threadlocal
+var profileDetails col.Map<ProfileDetailState> = col.NewMap<ProfileDetailState>()
+
+struct ProfileDetailState {
+    Page SettingsPage
+    View SettingsView
+    Editor ProfileEditor
+    OnRow sinty.SwitchRow
+    RulesGroup sinty.PreferencesGroup
+    Syncing bool
+    Handler i32
+}
+
+/// Singularity.SidebarPages.ProfileDetailPage.
+struct ProfileDetailPage {
+    Id u64
+    fn Page(self) SettingsPage { profileDetailGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { profileDetailGet(self.Id).Page.AsWidget() }
+}
+
+fn profileDetailGet(id u64) ProfileDetailState {
+    var found Option<ProfileDetailState> = .None
+    profileDetails.Edit(fn(&t col.Map<ProfileDetailState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfileDetailState) void capture(&found) { found = .Some(s) })
+    })
+    const value = found else { panic("missing profile detail") }
+    value
+}
+
+fn profileDetailEdit(id u64, apply fn(&ProfileDetailState) void) void {
+    profileDetails.Edit(fn(&t col.Map<ProfileDetailState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDetailState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn profileDetailSyncState(id u64) void {
+    const state = profileDetailGet(id)
+    const client = sinty.ProfilesClientDefault()
+    const profile = state.Editor.Profile()
+    const on = client.ActiveProfile() == profile.Id
+    profileDetailEdit(id, fn(&s ProfileDetailState) void { s.Syncing = true })
+    state.OnRow.SetActive(on)
+    var subtitle = ""
+    if on && client.Reason() != "manual" && client.Detail() != "" { subtitle = client.Detail() }
+    state.OnRow.Action.SetSubtitle(subtitle)
+    profileDetailEdit(id, fn(&s ProfileDetailState) void { s.Syncing = false })
+}
+
+fn ProfileDetailNotificationsSummary(p sinty.Profile) String {
+    const value = p.GetValue(sinty.ProfileAreaNotifications(), "rules")
+    const json = value else { return gio.Gettext("Don't Change") }
+    const parsed = tree.Parse(json) else { return gio.Gettext("Don't Change") }
+    const root = match parsed {
+        Object(obj): obj
+        _: { return gio.Gettext("Don't Change") }
+    }
+    var object = root
+    var silence = true
+    const silenceValue = object.Take("silence")
+    match silenceValue {
+        Some(inner): {
+            match inner {
+                Bool(flag): { silence = flag }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    if !silence { return gio.Gettext("Everyone") }
+    var people = 0
+    var apps = 0
+    match object.Take("people") {
+        Some(inner): {
+            match inner {
+                Array(items): {
+                    const n = i32.From(items.Len()) else { 0 }
+                    people = n
+                }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    match object.Take("apps") {
+        Some(inner): {
+            match inner {
+                Array(items): {
+                    const n = i32.From(items.Len()) else { 0 }
+                    apps = n
+                }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    if people == 0 && apps == 0 { return gio.Gettext("Silenced, with exceptions you choose") }
+    const people64 = u64.From(people) else { 0 }
+    const apps64 = u64.From(apps) else { 0 }
+    const peopleText = gio.StrdupPrintf(gio.Ngettext("%d person", "%d people", people64), [gio.PrintfD(i64.From(people))])
+    const appsText = gio.StrdupPrintf(gio.Ngettext("%d app", "%d apps", apps64), [gio.PrintfD(i64.From(apps))])
+    gio.StrdupPrintf(gio.Gettext("Silenced except %s and %s"), [gio.PrintfS(peopleText), gio.PrintfS(appsText)])
+}
+
+fn profileDetailAppsRow(id u64, title String, key String) sinty.ActionRow {
+    const state = profileDetailGet(id)
+    const p = state.Editor.Profile()
+    const raw = p.GetValue(sinty.ProfileAreaApps(), key)
+    const hasRaw = raw.IsSome()
+    const rawJson = match raw {
+        Some(v): { text.Copy(v) }
+        None: { "[]" }
+    }
+    const list = ProfileAppEntryListFrom(rawJson)
+    var sub = gio.Gettext("Don't Change")
+    if hasRaw {
+        if list.Len() == 0 {
+            sub = gio.Gettext("None")
+        } else {
+            var names = texts.NewList()
+            var i = 0
+            while i < list.Len() && i < 3 {
+                const entry = col.At(list, i)
+                i += 1
+                var name = text.Copy(entry.app)
+                match gio.NewDesktopAppInfo(entry.app + ".desktop") {
+                    Some(info): { name = info.GetDisplayName() }
+                    None: {}
+                }
+                names.Append($name)
+            }
+            sub = texts.Join(names, ", ")
+            if list.Len() > 3 { sub = sub + "…" }
+        }
+    }
+    var iconName = "window-close-symbolic"
+    if key == "open" { iconName = "view-app-grid-symbolic" }
+    const row = shellActionRow(title, sub, iconName)
+    row.Row.SetActivatable(true)
+    row.AddSuffix(PermissionRowsChevron())
+    const settingsView = state.View
+    const keyArg = text.Copy(key)
+    const titleArg = text.Copy(title)
+    discard row.OnActivated(fn() void capture(id, settingsView, $keyArg, $titleArg) {
+        settingsView.OpenSubpage(NewProfileAppsPage(settingsView, profileDetailGet(id).Editor, keyArg, titleArg).Page().Root, "profile-apps")
+    })
+    row
+}
+
+fn profileDetailRebuildRules(id u64) void {
+    const state = profileDetailGet(id)
+    state.RulesGroup.Clear()
+    const p = state.Editor.Profile()
+    p.Rules.Each(fn(index i32, rule sinty.ProfileRule) void capture(id, state) {
+        discard index
+        var detail = ""
+        if rule.Conditions.Len() > 1 {
+            const count64 = u64.From(rule.Conditions.Len()) else { 0 }
+            detail = gio.StrdupPrintf(gio.Ngettext("%d condition, all must hold", "%d conditions, all must hold", count64), [gio.PrintfD(i64.From(rule.Conditions.Len()))])
+        }
+        const row = shellActionRow(sinty.ProfileDescribeRule(rule), detail, "preferences-system-time-symbolic")
+        row.Row.SetActivatable(true)
+        const sw = sit.NewSwitch()
+        sw.SetValign(.Center)
+        sw.SetActive(rule.Enabled)
+        sw.SetTooltipText(gio.Gettext("Use this rule"))
+        const ruleIndex = index
+        discard sw.OnNotify("active", fn() void capture(id, ruleIndex, sw) {
+                const editor = profileDetailGet(id).Editor
+                var current = editor.Profile()
+                if ruleIndex >= 0 && ruleIndex < current.Rules.Len() {
+                    current.Rules.Edit(ruleIndex, fn(&slot sinty.ProfileRule) void capture(sw) { slot.Enabled = sw.GetActive() })
+                    editor.SetProfile(current)
+                    editor.Commit()
+                }
+            })
+        row.AddSuffix(sw)
+        row.AddSuffix(PermissionRowsChevron())
+        discard row.OnActivated(fn() void capture(id, state, ruleIndex) {
+                const editor = state.Editor
+                const profile = editor.Profile()
+                if ruleIndex >= 0 && ruleIndex < profile.Rules.Len() {
+                    state.View.OpenSubpage(NewProfileRulePage(state.View, editor, col.At(profile.Rules, ruleIndex).Clone(), false).Page().Root, "profile-rule")
+                }
+            })
+        state.RulesGroup.AddRow(row.Row)
+    })
+    const add = shellActionRow(gio.Gettext("Add Rule…"), gio.Gettext("Time, Wi-Fi, screens, devices, games, Sinty Key or battery"), "list-add-symbolic")
+    add.Row.SetActivatable(true)
+    add.AddSuffix(PermissionRowsChevron())
+    discard add.OnActivated(fn() void capture(id, state) {
+        state.View.OpenSubpage(NewProfileRulePage(state.View, state.Editor, sinty.NewProfileRule(), true).Page().Root, "profile-rule")
+    })
+    state.RulesGroup.AddRow(add.Row)
+}
+
+/// new Singularity.SidebarPages.ProfileDetailPage(view, editor).
+fn NewProfileDetailPage(settingsView SettingsView, editor ProfileEditor) ProfileDetailPage {
+    const id = profileDetailSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const p = editor.Profile()
+    const client = sinty.ProfilesClientDefault()
+    const page = NewSettingsPage(sinty.ProfileDisplayName(p))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(settingsView) { settingsView.NavigateTo("profiles") })
+    const status = sinty.NewPreferencesGroup(gio.Gettext("Status"))
+    const onRow = sinty.NewSwitchRow(gio.Gettext("Turn On Now"), gio.Gettext("Stays on until you turn it off or pick another profile"), false)
+    discard onRow.Switch.OnNotify("active", fn() void capture(id, onRow, settingsView) {
+        const state = profileDetailGet(id)
+        if state.Syncing { return }
+        const profile = state.Editor.Profile()
+        if onRow.GetActive() {
+            state.Editor.SaveNow(fn(saved String) void capture(id, settingsView, $profile) {
+                    discard saved
+                    discard settingsView
+                    sinty.ProfilesClientDefault().Activate(profile.Id, "settings", fn(problem String) void { discard problem })
+                })
+        } else {
+            if sinty.ProfilesClientDefault().ActiveProfile() == profile.Id { sinty.ProfilesClientDefault().Deactivate(fn(problem String) void { discard problem }) }
+        }
+    })
+    status.AddRow(onRow.Action.Row)
+    if !p.Builtin {
+        const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), p.Name)
+        discard nameRow.OnChanged(fn() void capture(id, nameRow) {
+            const editorNow = profileDetailGet(id).Editor
+            var profile = editorNow.Profile()
+            const n = texts.Trim(nameRow.Text())
+            if n == "" || n == profile.Name { return }
+            profile.Name = text.Copy(n)
+            editorNow.SetProfile(profile)
+            editorNow.Commit()
+        })
+        status.AddRow(nameRow.Row)
+    }
+    const announce = sinty.NewSwitchRow(gio.Gettext("Tell Me When It Changes"), gio.Gettext("A notification says which profile turned on and why"), p.Announce)
+    discard announce.Switch.OnNotify("active", fn() void capture(id, announce) {
+        const editorNow = profileDetailGet(id).Editor
+        var profile = editorNow.Profile()
+        profile.Announce = announce.GetActive()
+        editorNow.SetProfile(profile)
+        editorNow.Commit()
+    })
+    status.AddRow(announce.Action.Row)
+    const shortcutRow = sinty.NewEntryRow(gio.Gettext("Keyboard Shortcut"), p.Shortcut)
+    shortcutRow.Entry.SetPlaceholderText("<Super><Alt>1")
+    discard shortcutRow.OnChanged(fn() void capture(id, shortcutRow) {
+        const editorNow = profileDetailGet(id).Editor
+        var profile = editorNow.Profile()
+        const accel = texts.Trim(shortcutRow.Text())
+        if accel == profile.Shortcut { return }
+        profile.Shortcut = text.Copy(accel)
+        editorNow.SetProfile(profile)
+        editorNow.Commit()
+    })
+    status.AddRow(shortcutRow.Row)
+    page.AddGroup(status.Root)
+    const disturb = sinty.NewPreferencesGroup(gio.Gettext("Who Can Disturb"))
+    const people = shellActionRow(gio.Gettext("People, Apps and Calls"), ProfileDetailNotificationsSummary(p), "preferences-system-notifications-symbolic")
+    people.Row.SetActivatable(true)
+    people.AddSuffix(PermissionRowsChevron())
+    discard people.OnActivated(fn() void capture(id, settingsView) {
+        settingsView.OpenSubpage(NewProfileDisturbPage(settingsView, profileDetailGet(id).Editor).Page().Root, "profile-disturb")
+    })
+    disturb.AddRow(people.Row)
+    page.AddGroup(disturb.Root)
+    const rulesGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Turn On Automatically"), gio.Gettext("When more than one profile could turn on, the one with the most specific rule wins."))
+    page.AddGroup(rulesGroup.Root)
+    const apps = sinty.NewPreferencesGroup(sinty.ProfileAreaLabel(sinty.ProfileAreaApps()))
+    apps.AddRow(profileDetailAppsRow(id, gio.Gettext("Open Apps"), "open").Row)
+    apps.AddRow(profileDetailAppsRow(id, gio.Gettext("Close Apps"), "close").Row)
+    page.AddGroup(apps.Root)
+    profileDetails.Edit(fn(&t col.Map<ProfileDetailState>) void capture(id, page, settingsView, editor, onRow, rulesGroup) {
+        t.Set(format.U64(id), ProfileDetailState { Page = page View = settingsView Editor = editor OnRow = onRow RulesGroup = rulesGroup Syncing = false Handler = 0 })
+    })
+    const areaIds = editor.Areas()
+    var areaIndex = 0
+    while areaIndex < areaIds.Len() {
+        const areaId = areaIds.At(areaIndex)
+        areaIndex += 1
+        if areaId == sinty.ProfileAreaState() || areaId == sinty.ProfileAreaNotifications() || areaId == sinty.ProfileAreaApps() { continue }
+        const state = profileDetailGet(id)
+        const editorNow = state.Editor
+        var areaOpt = sinty.ProfileAreaInfosFromData(editorNow.Facts())
+        var label = text.Copy(areaId)
+        var options = col.NewVec<sinty.ProfileOption>()
+        var areaFound = false
+        var ai = 0
+        while ai < areaOpt.Len() {
+            const info = col.At(areaOpt, ai)
+            ai += 1
+            if info.Id == areaId {
+                label = text.Copy(info.Label)
+                info.Options.Each(fn(oi i32, opt sinty.ProfileOption) void capture(&options) { discard oi options.Push(opt.Clone()) })
+                areaFound = true
+            }
+        }
+        if !areaFound { continue }
+        const group = sinty.NewPreferencesGroup(label)
+        const areaIdCopy = text.Copy(areaId)
+        var rows = 0
+        options.Each(fn(oi i32, opt sinty.ProfileOption) void capture(id, editorNow, group, &rows, $areaIdCopy) {
+                discard oi
+                if opt.ReadOnly { return }
+                const rowOpt = ProfileOptionRowsBuild(editorNow, areaIdCopy, opt)
+                match rowOpt {
+                    Some(row): { group.AddRow(row) rows += 1 }
+                    None: {}
+                }
+            })
+        if rows > 0 { page.AddGroup(group.Root) }
+    }
+    const actions = sinty.NewPreferencesGroup(gio.Gettext("Save"))
+    const captureRow = shellActionRow(gio.Gettext("Save As It Is Now"), gio.Gettext("Every setting this profile can change takes the value it has right now"), "document-save-symbolic")
+    const captureBtn = sit.NewButtonWithLabel(gio.Gettext("Save"))
+    captureBtn.SetValign(.Center)
+    captureBtn.AddCssClass("pill")
+    captureRow.AddSuffix(captureBtn)
+    discard captureBtn.OnClicked(fn() void capture(id, settingsView, editor) {
+        const profile = editor.Profile()
+        const profileId = text.Copy(profile.Id)
+        sinty.ProfilesClientDefault().Capture(profileId, fn(capturedOpt Option<sinty.Profile>, problem String) void capture(id, settingsView, editor, $profile) {
+                discard problem
+                match capturedOpt {
+                    Some(captured): {
+                        var updated = captured.Clone()
+                        updated.Name = text.Copy(profile.Name)
+                        updated.IconName = text.Copy(profile.IconName)
+                        updated.Announce = profile.Announce
+                        updated.Shortcut = text.Copy(profile.Shortcut)
+                        editor.SetProfile(updated)
+                        editor.SaveNow(fn(saved String) void capture(id, settingsView, editor) {
+                                discard saved
+                                settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+                            })
+                    }
+                    None: {}
+                }
+            })
+    })
+    actions.AddRow(captureRow.Row)
+    const reset = shellActionRow(gio.Gettext("Change Nothing"), gio.Gettext("Every setting goes back to Don't Change"), "edit-clear-symbolic")
+    const resetBtn = sit.NewButtonWithLabel(gio.Gettext("Reset"))
+    resetBtn.SetValign(.Center)
+    resetBtn.AddCssClass("pill")
+    reset.AddSuffix(resetBtn)
+    discard resetBtn.OnClicked(fn() void capture(id, settingsView, editor) {
+        var profile = editor.Profile()
+        const areas = profile.Areas()
+        var i = 0
+        while i < areas.Len() {
+            profile.ClearArea(areas.At(i))
+            i += 1
+        }
+        editor.SetProfile(profile)
+        editor.SaveNow(fn(saved String) void capture(id, settingsView, editor) {
+                discard saved
+                settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+            })
+    })
+    actions.AddRow(reset.Row)
+    page.AddGroup(actions.Root)
+    if !p.Builtin {
+        const danger = sinty.NewPreferencesGroup(gio.Gettext("Remove"))
+        const remove = sinty.NewConfirmRow(gio.Gettext("Remove Profile"), gio.Gettext("Its settings and rules are removed too"), "user-trash-symbolic")
+        remove.SetConfirmLabel(gio.Gettext("Remove"))
+        remove.OnConfirmed(fn() void capture(id, settingsView, editor) {
+            const profile = editor.Profile()
+            sinty.ProfilesClientDefault().Remove(profile.Id, fn(problem String) void capture(settingsView) {
+                    discard problem
+                    settingsView.NavigateTo("profiles")
+                })
+        })
+        danger.AddRow(remove.Action.Row)
+        page.AddGroup(danger.Root)
+    }
+    profileDetails.Edit(fn(&t col.Map<ProfileDetailState>) void capture(id, page, settingsView, editor, onRow, rulesGroup) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDetailState) void capture(onRow, rulesGroup) { s.OnRow = onRow s.RulesGroup = rulesGroup })
+    })
+    profileDetailRebuildRules(id)
+    const handler = client.OnStatusChanged(fn() void capture(id) { profileDetailSyncState(id) })
+    profileDetailEdit(id, fn(&s ProfileDetailState) void capture(handler) { s.Handler = handler })
+    discard page.Root.OnDestroy(fn() void capture(id) {
+        const state = profileDetailGet(id)
+        if state.Handler != 0 { sinty.ProfilesClientDefault().DisconnectStatusChanged(state.Handler) }
+    })
+    profileDetailSyncState(id)
+    ProfileDetailPage { Id = id }
+}
+
+
+fn profileOptionChoice(id String, label String) sinty.AppSettingOption {
+    sinty.AppSettingOption { Id = text.Copy(id) Label = text.Copy(label) Subtitle = "" }
+}
+
+fn profileJsonTextValue(value String) String {
+    var node = tree.Value.Text(text.Copy(value))
+    match tree.Stringify($node) {
+        Ok(out): out
+        Err(_): "\"\""
+    }
+}
+
+fn profileOptionParse(value String) Option<tree.Value> {
+    match tree.Parse(value) {
+        Ok(parsed): .Some(parsed)
+        Err(_): .None
+    }
+}
+
+fn ProfileOptionRowsTextOf(json String) Option<String> {
+    const node = profileOptionParse(json) else { return .None }
+    match node {
+        Text(found): { return .Some(text.Copy(found)) }
+        _: { return .None }
+    }
+}
+
+fn ProfileOptionRowsBoolOf(json String) bool {
+    const node = profileOptionParse(json) else { return false }
+    match node {
+        Bool(flag): { return flag }
+        _: { return false }
+    }
+}
+
+fn ProfileOptionRowsNumberOf(json String, fallback f64) f64 {
+    const node = profileOptionParse(json) else { return fallback }
+    match node {
+        Number(spelling): {
+            const parsed = sinty.TryParseDouble(spelling) else { return fallback }
+            return parsed
+        }
+        _: { return fallback }
+    }
+}
+
+fn ProfileOptionRowsShortText(json String) String {
+    const node = profileOptionParse(json) else { return gio.Gettext("Saved") }
+    match node {
+        Text(value): {
+            var shown = text.Copy(value)
+            if text.StartsWith(shown, "file://") { shown = gio.PathBasename(shown) }
+            if shown == "" { return gio.Gettext("Empty") }
+            return shown
+        }
+        Array(items): {
+            const count = items.Len()
+            const count64 = count
+            const countI64 = match i64.From(count) {
+                Ok(v): v
+                Err(_): 0
+            }
+            return gio.StrdupPrintf(gio.Ngettext("%u item", "%u items", count64), [gio.PrintfD(countI64)])
+        }
+        _: { return gio.Gettext("Saved") }
+    }
+}
+
+fn ProfileOptionRowsNumberText(value f64, integer bool) String {
+    if integer {
+        const rounded = i64.From(reals.Whole(reals.Rounded(value)))
+        return format.I64(rounded)
+    }
+    gio.StrdupPrintf("%.2f", [gio.PrintfF(value)])
+}
+
+/// ProfileOptionRows.build.
+fn ProfileOptionRowsBuild(editor ProfileEditor, area String, opt sinty.ProfileOption) Option<sit.ListBoxRow> {
+    const p = editor.Profile()
+    const value = p.GetValue(area, opt.Key)
+    if opt.Kind == "boolean" {
+        var options = col.NewVec<sinty.AppSettingOption>()
+        options.Push(profileOptionChoice("__keep", gio.Gettext("Don't Change")))
+        options.Push(profileOptionChoice("true", gio.Gettext("On")))
+        options.Push(profileOptionChoice("false", gio.Gettext("Off")))
+        var current = "__keep"
+        match value {
+            Some(found): {
+                if ProfileOptionRowsBoolOf(found) { current = "true" } else { current = "false" }
+            }
+            None: {}
+        }
+        const row = sinty.NewOptionsSelectionRow(opt.Label, options, current)
+        if opt.Subtitle != "" { row.Expander.Action.SetSubtitle(opt.Subtitle) }
+        const areaBool = text.Copy(area)
+        const optBool = opt.Clone()
+        discard row.OnSelected(fn(id String) void capture(editor, $areaBool, $optBool) {
+            var profile = editor.Profile()
+            if id == "__keep" { profile.UnsetValue(areaBool, optBool.Key) } else { profile.SetValue(areaBool, optBool.Key, id) }
+            editor.SetProfile(profile)
+            editor.Commit()
+        })
+        return .Some(row.Row())
+    }
+    if opt.Kind == "choice" {
+        if opt.Choices.Len() == 0 && value.IsNone() { return .None }
+        var options = col.NewVec<sinty.AppSettingOption>()
+        options.Push(profileOptionChoice("__keep", gio.Gettext("Don't Change")))
+        var current = "__keep"
+        var stored Option<String> = .None
+        match value {
+            Some(found): { stored = ProfileOptionRowsTextOf(found) }
+            None: {}
+        }
+        var storedValue = ""
+        var hasStored = false
+        match stored {
+            Some(s): { storedValue = text.Copy(s) hasStored = true }
+            None: {}
+        }
+        const checkStored = text.Copy(storedValue)
+        var found = false
+        opt.Choices.Each(fn(index i32, choice sinty.ProfileChoice) void capture(&options, $checkStored, &found, hasStored) {
+            discard index
+            var id = text.Copy(choice.Value)
+            if id == "" { id = "__empty" }
+            options.Push(profileOptionChoice(id, choice.Label))
+            if hasStored && choice.Value == checkStored { found = true }
+        })
+        if hasStored {
+            if !found {
+                var id = text.Copy(storedValue)
+                if id == "" { id = "__empty" }
+                options.Push(profileOptionChoice(id, text.Copy(storedValue)))
+            }
+            if storedValue == "" { current = "__empty" } else { current = text.Copy(storedValue) }
+        }
+        const row = sinty.NewOptionsSelectionRow(opt.Label, options, current)
+        if opt.Subtitle != "" { row.Expander.Action.SetSubtitle(opt.Subtitle) }
+        const areaChoice = text.Copy(area)
+        const optChoice = opt.Clone()
+        discard row.OnSelected(fn(id String) void capture(editor, $areaChoice, $optChoice) {
+            var profile = editor.Profile()
+            if id == "__keep" { profile.UnsetValue(areaChoice, optChoice.Key) } else {
+                var raw = text.Copy(id)
+                if raw == "__empty" { raw = "" }
+                profile.SetValue(areaChoice, optChoice.Key, profileJsonTextValue(raw))
+            }
+            editor.SetProfile(profile)
+            editor.Commit()
+        })
+        return .Some(row.Row())
+    }
+    if opt.Kind == "integer" || opt.Kind == "number" {
+        const minValue = opt.Min
+        var maxValue = opt.Max
+        if maxValue <= opt.Min { maxValue = 100.0 }
+        const integer = opt.Kind == "integer"
+        var start = (minValue + maxValue) / 2.0
+        const hasValue = value.IsSome()
+        match value {
+            Some(found): { start = ProfileOptionRowsNumberOf(found, minValue) }
+            None: {}
+        }
+        var subtitle = gio.Gettext("Don't Change")
+        if hasValue && opt.Subtitle != "" { subtitle = text.Copy(opt.Subtitle) }
+        const row = sinty.NewSpinRow(opt.Label, subtitle, minValue, maxValue, if integer { 1.0 } else { 0.05 }, start)
+        if !integer { row.Spin.SetDigits(2) }
+        row.Spin.SetSensitive(hasValue)
+        const sw = sit.NewSwitch()
+        sw.SetValign(.Center)
+        sw.SetActive(hasValue)
+        sw.SetTooltipText(gio.Gettext("Change this setting"))
+        match sinty.ActionRowOf(row.Row) {
+            Some(rowAction): { rowAction.AddSuffix(sw) }
+            None: {}
+        }
+        const areaNum = text.Copy(area)
+        const optNum = opt.Clone()
+        discard sw.OnNotify("active", fn() void capture(editor, $areaNum, $optNum, row, sw, integer) {
+            row.Spin.SetSensitive(sw.GetActive())
+            var profile = editor.Profile()
+            if sw.GetActive() { profile.SetValue(areaNum, optNum.Key, ProfileOptionRowsNumberText(row.Spin.GetValue(), integer)) }
+            else { profile.UnsetValue(areaNum, optNum.Key) }
+            editor.SetProfile(profile)
+            editor.Commit()
+        })
+        const areaNum2 = text.Copy(area)
+        const optNum2 = opt.Clone()
+        discard row.Spin.OnValueChanged(fn() void capture(editor, $areaNum2, $optNum2, row, sw, integer) {
+            if !sw.GetActive() { return }
+            var profile = editor.Profile()
+            profile.SetValue(areaNum2, optNum2.Key, ProfileOptionRowsNumberText(row.Spin.GetValue(), integer))
+            editor.SetProfile(profile)
+            editor.Commit()
+        })
+        return .Some(row.Row)
+    }
+    if opt.Kind == "text" || opt.Kind == "structured" {
+        var options = col.NewVec<sinty.AppSettingOption>()
+        options.Push(profileOptionChoice("__keep", gio.Gettext("Don't Change")))
+        options.Push(profileOptionChoice("__now", gio.Gettext("As It Is Now")))
+        var current = "__now"
+        var subtitle = text.Copy(opt.Subtitle)
+        match value {
+            Some(found): { subtitle = ProfileOptionRowsShortText(found) }
+            None: { current = "__keep" }
+        }
+        const row = sinty.NewOptionsSelectionRow(opt.Label, options, current)
+        row.Expander.Action.SetSubtitle(subtitle)
+        const areaText = text.Copy(area)
+        const optText = opt.Clone()
+        discard row.OnSelected(fn(id String) void capture(editor, $areaText, $optText, row) {
+            var profile = editor.Profile()
+            if id == "__keep" {
+                profile.UnsetValue(areaText, optText.Key)
+                row.Expander.Action.SetSubtitle(optText.Subtitle)
+                editor.SetProfile(profile)
+                editor.Commit()
+                return
+            }
+            const profileId = text.Copy(profile.Id)
+            sinty.ProfilesClientDefault().Capture(profileId, fn(capturedOpt Option<sinty.Profile>, problem String) void capture(editor, row, $areaText, $optText) {
+                    discard problem
+                    match capturedOpt {
+                        Some(found): {
+                            const stored = found.GetValue(areaText, optText.Key) else { return }
+                            var updated = editor.Profile()
+                            updated.SetValue(areaText, optText.Key, stored)
+                            editor.SetProfile(updated)
+                            row.Expander.Action.SetSubtitle(ProfileOptionRowsShortText(stored))
+                            editor.Commit()
+                        }
+                        None: {}
+                    }
+                })
+        })
+        return .Some(row.Row())
+    }
+    .None
+}
+
+@threadlocal
+var profileDisturbSeq u64 = 0
+
+@threadlocal
+var profileDisturbPages col.Map<ProfileDisturbState> = col.NewMap<ProfileDisturbState>()
+
+struct ProfileDisturbState {
+    Page SettingsPage
+    View SettingsView
+    Editor ProfileEditor
+    Mode FocusMode
+    PeopleGroup sinty.PreferencesGroup
+    AppsGroup sinty.PreferencesGroup
+    ChangeRow sinty.SwitchRow
+    SilenceRow sinty.SwitchRow
+}
+
+/// Singularity.SidebarPages.ProfileDisturbPage.
+struct ProfileDisturbPage {
+    Id u64
+    fn Page(self) SettingsPage { profileDisturbGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { profileDisturbGet(self.Id).Page.AsWidget() }
+}
+
+fn profileDisturbCopy(s ProfileDisturbState) ProfileDisturbState {
+    ProfileDisturbState {
+        Page = s.Page
+        View = s.View
+        Editor = s.Editor
+        Mode = s.Mode.Clone()
+        PeopleGroup = s.PeopleGroup
+        AppsGroup = s.AppsGroup
+        ChangeRow = s.ChangeRow
+        SilenceRow = s.SilenceRow
+    }
+}
+
+fn profileDisturbGet(id u64) ProfileDisturbState {
+    var found Option<ProfileDisturbState> = .None
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfileDisturbState) void capture(&found) { found = .Some(profileDisturbCopy(s)) })
+    })
+    const value = found else { panic("missing profile disturb page") }
+    value
+}
+
+fn profileDisturbParse(id u64) void {
+    const editor = profileDisturbGet(id).Editor
+    const p = editor.Profile()
+    var silence = true
+    var parsedOpt Option<FocusMode> = .None
+    match p.GetValue(sinty.ProfileAreaNotifications(), "rules") {
+        Some(json): {
+            const node = profileOptionParse(json)
+            match node {
+                Some(value): {
+                    match value {
+                        Object(obj): {
+                            var object = obj
+                            discard object.Set("id", .Text("profile"))
+                            match FocusModeFromJson(&object) {
+                                Some(parsed): { parsedOpt = .Some(parsed) }
+                                None: {}
+                            }
+                            const silenceValue = object.Take("silence")
+                            match silenceValue {
+                                Some(inner): {
+                                    match inner {
+                                        Bool(flag): { silence = flag }
+                                        _: {}
+                                    }
+                                }
+                                None: { silence = true }
+                            }
+                        }
+                        _: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const mode = parsedOpt else {
+        var fresh = NewFocusMode("profile", p.Name, p.IconName, false)
+        fresh.AllowTimeSensitive = false
+        fresh
+    }
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, mode, silence) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(mode, silence) {
+                s.Mode = mode.Clone()
+                s.SilenceRow.SetActive(silence)
+            })
+    })
+}
+
+fn profileDisturbSave(id u64) void {
+    const state = profileDisturbGet(id)
+    const editor = state.Editor
+    var p = editor.Profile()
+    if !state.ChangeRow.GetActive() {
+        p.UnsetValue(sinty.ProfileAreaNotifications(), "rules")
+        editor.SetProfile(p)
+        editor.Commit()
+        return
+    }
+    var writer = sjson.NewWriter(false)
+    state.Mode.writeJson(&writer)
+    var object = services.UpdatedObject(writer.Text())
+    const drop = ["id", "name", "icon", "builtin", "while-presenting", "while-fullscreen", "schedules"]
+    var di usize = 0
+    while di < len(drop) {
+        discard object.Take(drop[di])
+        di += 1
+    }
+    discard object.Set("silence", .Bool(state.SilenceRow.GetActive()))
+    const value = tree.Stringify(.Object($object)) else { return }
+    p.SetValue(sinty.ProfileAreaNotifications(), "rules", value)
+    editor.SetProfile(p)
+    editor.Commit()
+}
+
+fn profileDisturbPicked(id u64) void {
+    const state = profileDisturbGet(id)
+    if !state.ChangeRow.GetActive() {
+        profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id) {
+            discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void { s.ChangeRow.SetActive(true) })
+        })
+        return
+    }
+    profileDisturbSave(id)
+}
+
+fn profileDisturbSetMode(id u64, mode FocusMode) void {
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, mode) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(mode) { s.Mode = mode.Clone() })
+    })
+}
+
+fn profileDisturbRebuild(id u64) void {
+    const state = profileDisturbGet(id)
+    state.PeopleGroup.Clear()
+    state.Mode.AllowedPeople.Each(fn(index i32, person FocusPerson) void capture(state) {
+        discard index
+        state.PeopleGroup.AddRow(shellActionRow(person.Name, texts.Join(shellVecToList(person.Handles), ", "), "avatar-default-symbolic").Row)
+    })
+    const addPerson = shellActionRow(gio.Gettext("Choose People…"), gio.Gettext("Pick from your contacts"), "list-add-symbolic")
+    addPerson.Row.SetActivatable(true)
+    addPerson.AddSuffix(PermissionRowsChevron())
+    const disturbPeopleView = state.View
+    const disturbPeopleEditor = state.Editor
+    const disturbPeopleMode = state.Mode.Clone()
+    discard addPerson.OnActivated(fn() void capture(id, disturbPeopleView, disturbPeopleEditor, $disturbPeopleMode) {
+        const backPeopleView = disturbPeopleView
+        const backPeopleEditor = disturbPeopleEditor
+        disturbPeopleView.OpenSubpage(NewFocusPeoplePage(disturbPeopleView, disturbPeopleMode,
+                .Some(fn() void capture(id, backPeopleView, backPeopleEditor) { backPeopleView.OpenSubpage(NewProfileDisturbPage(backPeopleView, backPeopleEditor).Page().Root, "profile-disturb") }),
+                .Some(fn() void capture(id) { profileDisturbPicked(id) })).AsWidget(), "focus-people")
+    })
+    state.PeopleGroup.AddRow(addPerson.Row)
+    state.AppsGroup.Clear()
+    const store = AppNotificationSettingsDefault()
+    state.Mode.AllowedApps.Each(fn(index i32, key String) void capture(state, store) {
+        discard index
+        state.AppsGroup.AddRow(sinty.NewActionRow(store.DisplayName(key), "").Row)
+    })
+    const addApp = shellActionRow(gio.Gettext("Choose Apps…"), gio.Gettext("Pick apps that may notify you"), "list-add-symbolic")
+    addApp.Row.SetActivatable(true)
+    addApp.AddSuffix(PermissionRowsChevron())
+    const disturbAppView = state.View
+    const disturbAppEditor = state.Editor
+    const disturbAppMode = state.Mode.Clone()
+    discard addApp.OnActivated(fn() void capture(id, disturbAppView, disturbAppEditor, $disturbAppMode) {
+        const backAppView = disturbAppView
+        const backAppEditor = disturbAppEditor
+        disturbAppView.OpenSubpage(NewFocusAppsPage(disturbAppView, disturbAppMode,
+                .Some(fn() void capture(id, backAppView, backAppEditor) { backAppView.OpenSubpage(NewProfileDisturbPage(backAppView, backAppEditor).Page().Root, "profile-disturb") }),
+                .Some(fn() void capture(id) { profileDisturbPicked(id) })).AsWidget(), "focus-apps")
+    })
+    state.AppsGroup.AddRow(addApp.Row)
+}
+
+/// new Singularity.SidebarPages.ProfileDisturbPage(view, editor).
+fn NewProfileDisturbPage(settingsView SettingsView, editor ProfileEditor) ProfileDisturbPage {
+    const id = profileDisturbSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(gio.Gettext("Who Can Disturb"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(settingsView, editor) {
+        settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+    })
+    const p = editor.Profile()
+    const top = sinty.NewPreferencesGroup(gio.Gettext("Notifications"))
+    const changeRow = sinty.NewSwitchRow(gio.Gettext("Change Notifications"), gio.Gettext("Off means Don't Change"), p.GetValue(sinty.ProfileAreaNotifications(), "rules").IsSome())
+    top.AddRow(changeRow.Action.Row)
+    const silenceRow = sinty.NewSwitchRow(gio.Gettext("Silence Notifications"), gio.Gettext("Silenced notifications wait quietly in the notification centre"), true)
+    top.AddRow(silenceRow.Action.Row)
+    page.AddGroup(top.Root)
+    const peopleGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Allowed People"), gio.Gettext("Notifications that name these contacts still come through."))
+    const appsGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Allowed Apps"), gio.Gettext("These apps can always notify you."))
+    const exceptions = sinty.NewPreferencesGroup(gio.Gettext("Exceptions"))
+    const extras = sinty.NewPreferencesGroup(gio.Gettext("Badges and Sounds"))
+    page.AddGroup(peopleGroup.Root)
+    page.AddGroup(appsGroup.Root)
+    page.AddGroup(exceptions.Root)
+    page.AddGroup(extras.Root)
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, page, settingsView, editor, peopleGroup, appsGroup, changeRow, silenceRow) {
+        t.Set(format.U64(id), ProfileDisturbState {
+            Page = page View = settingsView Editor = editor
+            Mode = NewFocusMode("profile", "", "", false) PeopleGroup = peopleGroup AppsGroup = appsGroup
+            ChangeRow = changeRow SilenceRow = silenceRow
+        })
+    })
+    profileDisturbParse(id)
+    const ts = sinty.NewSwitchRow(gio.Gettext("Time-Sensitive Notifications"), gio.Gettext("Apps set to time-sensitive come through"), false)
+    const rc = sinty.NewSwitchRow(gio.Gettext("Repeated Calls"), gio.Gettext("A second call from the same person within three minutes comes through"), false)
+    const badges = sinty.NewSwitchRow(gio.Gettext("Show Badges in the Dock"), gio.Gettext("Unread counts stay visible on app icons"), false)
+    const mute = sinty.NewSwitchRow(gio.Gettext("Mute Notification Sounds"), gio.Gettext("Even notifications that come through stay quiet"), false)
+    exceptions.AddRow(ts.Action.Row)
+    exceptions.AddRow(rc.Action.Row)
+    extras.AddRow(badges.Action.Row)
+    extras.AddRow(mute.Action.Row)
+    profileDisturbFlag(id, ts, fn() bool capture(id) { return profileDisturbGet(id).Mode.AllowTimeSensitive }, fn(value bool) void capture(id) { profileDisturbSetAllowTimeSensitive(id, value) })
+    profileDisturbFlag(id, rc, fn() bool capture(id) { return profileDisturbGet(id).Mode.AllowRepeatedCalls }, fn(value bool) void capture(id) { profileDisturbSetAllowRepeatedCalls(id, value) })
+    profileDisturbFlag(id, badges, fn() bool capture(id) { return profileDisturbGet(id).Mode.ShowBadges }, fn(value bool) void capture(id) { profileDisturbSetShowBadges(id, value) })
+    profileDisturbFlag(id, mute, fn() bool capture(id) { return profileDisturbGet(id).Mode.MuteSounds }, fn(value bool) void capture(id) { profileDisturbSetMuteSounds(id, value) })
+    discard changeRow.Switch.OnNotify("active", fn() void capture(id) {
+        const state = profileDisturbGet(id)
+        state.SilenceRow.Switch.SetSensitive(state.ChangeRow.GetActive())
+        profileDisturbSave(id)
+    })
+    discard silenceRow.Switch.OnNotify("active", fn() void capture(id) { profileDisturbSave(id) })
+    silenceRow.Switch.SetSensitive(changeRow.GetActive())
+    profileDisturbRebuild(id)
+    ProfileDisturbPage { Id = id }
+}
+
+fn profileDisturbSetAllowTimeSensitive(id u64, value bool) void {
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, value) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(value) { s.Mode.AllowTimeSensitive = value })
+    })
+}
+
+fn profileDisturbSetAllowRepeatedCalls(id u64, value bool) void {
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, value) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(value) { s.Mode.AllowRepeatedCalls = value })
+    })
+}
+
+fn profileDisturbSetShowBadges(id u64, value bool) void {
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, value) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(value) { s.Mode.ShowBadges = value })
+    })
+}
+
+fn profileDisturbSetMuteSounds(id u64, value bool) void {
+    profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id, value) {
+        discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void capture(value) { s.Mode.MuteSounds = value })
+    })
+}
+
+fn profileDisturbFlag(id u64, row sinty.SwitchRow, getFlag fn() bool, $setFlag fn(bool) void) void {
+    row.SetActive(getFlag())
+    discard row.Switch.OnNotify("active", fn() void capture(id, row, $setFlag) {
+        setFlag(row.GetActive())
+        const state = profileDisturbGet(id)
+        if !state.ChangeRow.GetActive() {
+            profileDisturbPages.Edit(fn(&t col.Map<ProfileDisturbState>) void capture(id) {
+                    discard t.Edit(format.U64(id), fn(&s ProfileDisturbState) void { s.ChangeRow.SetActive(true) })
+                })
+        } else {
+            profileDisturbSave(id)
+        }
+    })
+}
+
+@threadlocal
+var profileRuleSeq u64 = 0
+
+@threadlocal
+var profileRulePages col.Map<ProfileRulePageState> = col.NewMap<ProfileRulePageState>()
+
+struct ProfileRulePageState {
+    Page SettingsPage
+    View SettingsView
+    Editor ProfileEditor
+    Working sinty.ProfileRule
+    ConditionsGroup sinty.PreferencesGroup
+    IsNew bool
+}
+
+/// Singularity.SidebarPages.ProfileRulePage.
+struct ProfileRulePage {
+    Id u64
+    fn Page(self) SettingsPage { profileRulePageGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { profileRulePageGet(self.Id).Page.AsWidget() }
+}
+
+fn profileRulePageCopy(s ProfileRulePageState) ProfileRulePageState {
+    ProfileRulePageState {
+        Page = s.Page
+        View = s.View
+        Editor = s.Editor
+        Working = ProfileRulePageCopyRule(s.Working)
+        ConditionsGroup = s.ConditionsGroup
+        IsNew = s.IsNew
+    }
+}
+
+fn profileRulePageGet(id u64) ProfileRulePageState {
+    var found Option<ProfileRulePageState> = .None
+    profileRulePages.Edit(fn(&t col.Map<ProfileRulePageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfileRulePageState) void capture(&found) { found = .Some(profileRulePageCopy(s)) })
+    })
+    const value = found else { panic("missing profile rule page") }
+    value
+}
+
+fn profileRulePageEdit(id u64, apply fn(&ProfileRulePageState) void) void {
+    profileRulePages.Edit(fn(&t col.Map<ProfileRulePageState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s ProfileRulePageState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn ProfileRulePageCopyRule(rule sinty.ProfileRule) sinty.ProfileRule {
+    var copyRule = sinty.NewProfileRule()
+    copyRule.Enabled = rule.Enabled
+    rule.Conditions.Each(fn(index i32, c sinty.ProfileCondition) void capture(&copyRule) {
+        discard index
+        copyRule.Conditions.Push(c.Clone())
+    })
+    copyRule
+}
+
+fn ProfileRulePageSuggestions(editor ProfileEditor, kind String) texts.List {
+    if kind == "wifi" {
+        var list = editor.FactList("wifi")
+        const known = editor.FactList("known-wifi")
+        var ki = 0
+        while ki < known.Len() {
+            const value = text.Copy(known.At(ki))
+            ki += 1
+            if !list.Contains(value) { list.Append($value) }
+        }
+        return list
+    }
+    if kind == "screen" { return editor.FactList("screens") }
+    if kind == "device" { return editor.FactList("devices") }
+    texts.NewList()
+}
+
+fn profileRulePageDaysText(days i32) String {
+    const names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    var parts = texts.NewList()
+    var i = 0
+    while i < 7 {
+        const bit = 1 << i
+        const ni = usize.From(i) else { 0 }
+        if (days & bit) != 0 { parts.Append(gio.Gettext(names[ni])) }
+        i += 1
+    }
+    if parts.Len() == 0 { return gio.Gettext("Never") }
+    texts.Join(parts, ", ")
+}
+
+fn profileRulePageRemoveButton(id u64, index i32) sit.Button {
+    const button = sit.NewButtonFromIconName("list-remove-symbolic")
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.SetValign(.Center)
+    button.SetTooltipText(gio.Gettext("Remove"))
+    discard button.OnClicked(fn() void capture(id, index) {
+        profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index) {
+                if index >= 0 && index < s.Working.Conditions.Len() { discard s.Working.Conditions.RemoveAt(index) }
+            })
+        profileRulePageRebuild(id)
+    })
+    button
+}
+
+fn profileRulePageConditionRow(id u64, index i32) sit.WidgetRef {
+    const state = profileRulePageGet(id)
+    const condition = col.At(state.Working.Conditions, index)
+    if condition.Kind == "time" {
+        const box = sit.NewBox(.Vertical, 0)
+        const row = shellActionRow(sinty.ProfileConditionKindLabel(condition.Kind), profileRulePageDaysText(condition.Days), "preferences-system-time-symbolic")
+        const start = sinty.NewTimePicker(sinty.ProfileFormatMinute(condition.StartMinute))
+        discard start.OnChanged(fn() void capture(id, index, start) {
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, start) {
+                    if index >= 0 && index < s.Working.Conditions.Len() {
+                        s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(start) {
+                                c.StartMinute = sinty.ProfileParseMinute(start.Time(), c.StartMinute)
+                            })
+                    }
+                })
+        })
+        const end = sinty.NewTimePicker(sinty.ProfileFormatMinute(condition.EndMinute))
+        discard end.OnChanged(fn() void capture(id, index, end) {
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, end) {
+                    if index >= 0 && index < s.Working.Conditions.Len() {
+                        s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(end) {
+                                c.EndMinute = sinty.ProfileParseMinute(end.Time(), c.EndMinute)
+                            })
+                    }
+                })
+        })
+        row.AddSuffix(start.AsWidget())
+        row.AddSuffix(sit.NewLabel(gio.Gettext("to")))
+        row.AddSuffix(end.AsWidget())
+        row.AddSuffix(profileRulePageRemoveButton(id, index))
+        box.Append(row.Row.AsWidget())
+        const daysBox = sit.NewBox(.Horizontal, 4)
+        daysBox.AddCssClass("focus-days")
+        daysBox.SetHalign(.Center)
+        daysBox.SetMarginTop(4)
+        daysBox.SetMarginBottom(8)
+        const dayLabels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        var day = 0
+        while day < 7 {
+            const bit = 1 << day
+            const toggle = sit.NewToggleButtonWithLabel(gio.Gettext(dayLabels[match usize.From(day) { Ok(u): u Err(_): 0 }]))
+            toggle.SetTooltipText(gio.Gettext(dayLabels[match usize.From(day) { Ok(u): u Err(_): 0 }]))
+            toggle.AddCssClass("focus-day")
+            toggle.SetSizeRequest(36, 36)
+            toggle.SetActive((condition.Days & bit) != 0)
+            discard toggle.OnToggled(fn() void capture(id, index, toggle, bit) {
+                profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, toggle, bit) {
+                        if index >= 0 && index < s.Working.Conditions.Len() {
+                            s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(toggle, bit) {
+                                    if toggle.GetActive() {
+                                        if (c.Days / bit) % 2 == 0 { c.Days = c.Days + bit }
+                                    } else {
+                                        if (c.Days / bit) % 2 != 0 { c.Days = c.Days - bit }
+                                    }
+                                })
+                        }
+                    })
+            })
+            daysBox.Append(toggle.AsWidget())
+            day += 1
+        }
+        box.Append(daysBox.AsWidget())
+        return box.AsWidget()
+    }
+    if condition.Kind == "wifi" || condition.Kind == "screen" || condition.Kind == "device" {
+        var items = ProfileRulePageSuggestions(state.Editor, condition.Kind)
+        if condition.Match != "" && !items.Contains(condition.Match) { items.Append(text.Copy(condition.Match)) }
+        if items.Len() > 0 {
+            const row = sinty.NewSelectionRow(sinty.ProfileConditionKindLabel(condition.Kind), items, condition.Match)
+            row.Expander.Action.SetSubtitle(sinty.ProfileDescribeCondition(condition))
+            discard row.OnSelected(fn(chosen String) void capture(id, index, row) {
+                profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, chosen) {
+                        if index >= 0 && index < s.Working.Conditions.Len() {
+                            s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(chosen) { c.Match = text.Copy(chosen) })
+                        }
+                    })
+                const st = profileRulePageGet(id)
+                var c = col.At(st.Working.Conditions, index)
+                c.Match = text.Copy(chosen)
+                row.Expander.Action.SetSubtitle(sinty.ProfileDescribeCondition(c))
+            })
+            row.Expander.Action.AddSuffix(profileRulePageRemoveButton(id, index))
+            return row.Row().AsWidget()
+        }
+        const entry = sinty.NewEntryRow(sinty.ProfileConditionKindLabel(condition.Kind), condition.Match)
+        entry.Entry.SetPlaceholderText(gio.Gettext("Part of the name"))
+        discard entry.OnChanged(fn() void capture(id, index, entry) {
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, entry) {
+                    if index >= 0 && index < s.Working.Conditions.Len() {
+                        s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(entry) { c.Match = texts.Trim(entry.Text()) })
+                    }
+                })
+        })
+        entry.AddSuffix(profileRulePageRemoveButton(id, index))
+        return entry.Row.AsWidget()
+    }
+    if condition.Kind == "key" {
+        const row = sinty.NewSwitchRow(sinty.ProfileConditionKindLabel(condition.Kind), gio.Gettext("Only my own Sinty Key"), condition.Match != "")
+        discard row.Switch.OnNotify("active", fn() void capture(id, index, row) {
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, row) {
+                    if index >= 0 && index < s.Working.Conditions.Len() {
+                        s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(row) {
+                                if row.GetActive() { c.Match = gio.GetUserName() } else { c.Match = "" }
+                            })
+                    }
+                })
+        })
+        row.Action.AddSuffix(profileRulePageRemoveButton(id, index))
+        return row.Action.Row.AsWidget()
+    }
+    if condition.Kind == "battery" {
+        const row = sinty.NewSpinRow(sinty.ProfileConditionKindLabel(condition.Kind), gio.Gettext("Turns on below this charge, on battery"), 5.0, 95.0, 5.0, f64.From(condition.BelowPercent))
+        discard row.Spin.OnValueChanged(fn() void capture(id, index, row) {
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(index, row) {
+                    if index >= 0 && index < s.Working.Conditions.Len() {
+                        s.Working.Conditions.Edit(index, fn(&c sinty.ProfileCondition) void capture(row) {
+                                const below = i32.From(reals.Whole(row.Spin.GetValue())) else { 0 }
+                                c.BelowPercent = below
+                            })
+                    }
+                })
+        })
+        match sinty.ActionRowOf(row.Row) {
+            Some(rowAction): { rowAction.AddSuffix(profileRulePageRemoveButton(id, index)) }
+            None: {}
+        }
+        return row.Row.AsWidget()
+    }
+    const row = shellActionRow(sinty.ProfileConditionKindLabel(condition.Kind), sinty.ProfileDescribeCondition(condition), "emblem-default-symbolic")
+    row.AddSuffix(profileRulePageRemoveButton(id, index))
+    row.Row.AsWidget()
+}
+
+fn profileRulePageRebuild(id u64) void {
+    const state = profileRulePageGet(id)
+    state.ConditionsGroup.Clear()
+    if state.Working.Conditions.Len() == 0 {
+        state.ConditionsGroup.AddRow(shellActionRow(gio.Gettext("No Conditions Yet"), gio.Gettext("Add one below"), "dialog-information-symbolic").Row)
+    }
+    var i = 0
+    while i < state.Working.Conditions.Len() {
+        state.ConditionsGroup.AddRow(profileRulePageConditionRow(id, i))
+        i += 1
+    }
+}
+
+fn NewProfileRulePage(settingsView SettingsView, editor ProfileEditor, rule sinty.ProfileRule, isNew bool) ProfileRulePage {
+    const id = profileRuleSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    var title = gio.Gettext("Rule")
+    if isNew { title = gio.Gettext("New Rule") }
+    const page = NewSettingsPage(title)
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(settingsView, editor) {
+        settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+    })
+    const conditionsGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("When All of These Hold"), gio.Gettext("A rule with more conditions is more specific and wins over simpler ones."))
+    page.AddGroup(conditionsGroup.Root)
+    const addBox = sinty.NewPreferencesGroup(gio.Gettext("Add a Condition"))
+    const kinds = sinty.ProfileConditionKinds()
+    var ki = 0
+    while ki < kinds.Len() {
+        const kind = text.Copy(kinds.At(ki))
+        ki += 1
+        const row = shellActionRow(sinty.ProfileConditionKindLabel(kind), "", "list-add-symbolic")
+        row.Row.SetActivatable(true)
+        discard row.OnActivated(fn() void capture(id, $kind) {
+            var c = sinty.NewProfileCondition(kind)
+            const suggestions = ProfileRulePageSuggestions(profileRulePageGet(id).Editor, kind)
+            if suggestions.Len() > 0 { c.Match = text.Copy(suggestions.At(0)) }
+            profileRulePageEdit(id, fn(&s ProfileRulePageState) void capture(c) { s.Working.Conditions.Push(c.Clone()) })
+            profileRulePageRebuild(id)
+        })
+        addBox.AddRow(row.Row)
+    }
+    page.AddGroup(addBox.Root)
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    buttons.SetMarginTop(24)
+    if !isNew {
+        const remove = sit.NewButtonWithLabel(gio.Gettext("Remove"))
+        remove.AddCssClass("destructive-action")
+        remove.AddCssClass("pill")
+        discard remove.OnClicked(fn() void capture(id, settingsView, editor) {
+            const state = profileRulePageGet(id)
+            var profile = editor.Profile()
+            var at = -1
+            profile.Rules.Each(fn(i i32, rule sinty.ProfileRule) void capture(&at, state) {
+                    discard i
+                    if sinty.ProfileDescribeRule(rule) == sinty.ProfileDescribeRule(state.Working) { at = i }
+                })
+            if at >= 0 { discard profile.Rules.RemoveAt(at) }
+            editor.SetProfile(profile)
+            editor.Commit()
+            settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+        })
+        buttons.Append(remove.AsWidget())
+    }
+    const save = sit.NewButtonWithLabel(if isNew { gio.Gettext("Add") } else { gio.Gettext("Save") })
+    save.AddCssClass("suggested-action")
+    save.AddCssClass("pill")
+    discard save.OnClicked(fn() void capture(id, settingsView, editor, isNew) {
+        const state = profileRulePageGet(id)
+        if state.Working.Conditions.Len() == 0 { return }
+        var profile = editor.Profile()
+        if isNew {
+            var added = state.Working.Clone()
+            added.Enabled = true
+            profile.Rules.Push($added)
+        } else {
+            var replaced = false
+            var i = 0
+            while i < profile.Rules.Len() {
+                if !replaced && sinty.ProfileDescribeRule(col.At(profile.Rules, i)) == sinty.ProfileDescribeRule(state.Working) {
+                    profile.Rules.Put(i, state.Working.Clone())
+                    replaced = true
+                }
+                i += 1
+            }
+        }
+        editor.SetProfile(profile)
+        editor.Commit()
+        settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+    })
+    buttons.Append(save.AsWidget())
+    page.AddWidget(buttons.AsWidget())
+    profileRulePages.Edit(fn(&t col.Map<ProfileRulePageState>) void capture(id, page, settingsView, editor, rule, isNew, conditionsGroup) {
+        t.Set(format.U64(id), ProfileRulePageState {
+            Page = page View = settingsView Editor = editor
+            Working = ProfileRulePageCopyRule(rule) ConditionsGroup = conditionsGroup IsNew = isNew
+        })
+    })
+    profileRulePageRebuild(id)
+    ProfileRulePage { Id = id }
+}
+
+@threadlocal
+var profileAppsSeq u64 = 0
+
+@threadlocal
+var profileAppsPages col.Map<ProfileAppsPageState> = col.NewMap<ProfileAppsPageState>()
+
+struct ProfileAppsPageState {
+    Page SettingsPage
+    View SettingsView
+    Editor ProfileEditor
+    Key String
+    Chosen col.Vec<ProfileAppEntry>
+    ChosenGroup sinty.PreferencesGroup
+    List sinty.PreferencesGroup
+    Search sinty.SearchEntry
+    ChangeRow sinty.SwitchRow
+    Title String
+}
+
+/// Singularity.SidebarPages.ProfileAppsPage.
+struct ProfileAppsPage {
+    Id u64
+    fn Page(self) SettingsPage { profileAppsPageGet(self.Id).Page }
+    fn Widget(self) sit.WidgetRef { profileAppsPageGet(self.Id).Page.AsWidget() }
+}
+
+fn profileAppsPageGet(id u64) ProfileAppsPageState {
+    var found Option<ProfileAppsPageState> = .None
+    profileAppsPages.Edit(fn(&t col.Map<ProfileAppsPageState>) void capture(id, &found) {
+        discard t.Visit(format.U64(id), fn(s ProfileAppsPageState) void capture(&found) {
+                var chosenCopy = col.NewVec<ProfileAppEntry>()
+                s.Chosen.Each(fn(i i32, entry ProfileAppEntry) void capture(&chosenCopy) { discard i chosenCopy.Push(entry.Clone()) })
+                found = .Some(ProfileAppsPageState {
+                    Page = s.Page View = s.View Editor = s.Editor Key = text.Copy(s.Key)
+                    Chosen = chosenCopy ChosenGroup = s.ChosenGroup List = s.List Search = s.Search
+                    ChangeRow = s.ChangeRow Title = text.Copy(s.Title)
+                })
+            })
+    })
+    const value = found else { panic("missing profile apps page") }
+    value
+}
+
+fn profileAppsPageEdit(id u64, apply fn(&ProfileAppsPageState) void) void {
+    profileAppsPages.Edit(fn(&t col.Map<ProfileAppsPageState>) void capture(id, apply) {
+        discard t.Edit(format.U64(id), fn(&s ProfileAppsPageState) void capture(apply) { apply(&s) })
+    })
+}
+
+fn profileAppsPageSave(id u64) void {
+    const state = profileAppsPageGet(id)
+    const editor = state.Editor
+    var p = editor.Profile()
+    if !state.ChangeRow.GetActive() {
+        p.UnsetValue(sinty.ProfileAreaApps(), state.Key)
+    } else {
+        const fresh = profileAppsPageGet(id)
+        var chosen = col.NewVec<ProfileAppEntry>()
+        fresh.Chosen.Each(fn(index i32, entry ProfileAppEntry) void capture(&chosen) {
+            discard index
+            chosen.Push(entry.Clone())
+        })
+        p.SetValue(sinty.ProfileAreaApps(), state.Key, ProfileAppEntryListTo(chosen))
+    }
+    editor.SetProfile(p)
+    editor.Commit()
+}
+
+fn ProfileAppsPageAppName(app String) String {
+    match gio.NewDesktopAppInfo(app + ".desktop") {
+        Some(info): info.GetDisplayName()
+        None: text.Copy(app)
+    }
+}
+
+fn ProfileAppsPageAppIcon(app String) sit.Image {
+    const img = sit.NewImage()
+    img.SetPixelSize(24)
+    img.SetMarginEnd(8)
+    match gio.NewDesktopAppInfo(app + ".desktop") {
+        Some(info): {
+            match info.GetIcon() {
+                Some(icon): img.SetFromGicon($icon)
+                None: img.SetFromIconName("application-x-executable")
+            }
+        }
+        None: img.SetFromIconName("application-x-executable")
+    }
+    img
+}
+
+fn profileAppsPageRebuildChosen(id u64) void {
+    const state = profileAppsPageGet(id)
+    state.ChosenGroup.Clear()
+    if state.Chosen.Len() == 0 {
+        state.ChosenGroup.AddRow(shellActionRow(gio.Gettext("No Apps"), gio.Gettext("Pick apps below"), "view-app-grid-symbolic").Row)
+        return
+    }
+    const screens = state.Editor.FactList("screens")
+    state.Chosen.Each(fn(index i32, entry ProfileAppEntry) void capture(id, state, screens) {
+        discard index
+        const row = sinty.NewActionRow(ProfileAppsPageAppName(entry.app), "")
+        row.AddPrefix(ProfileAppsPageAppIcon(entry.app))
+        if state.Key == "open" {
+            const workspace = sit.NewSpinButtonWithRange(0.0, 9.0, 1.0)
+            workspace.SetValign(.Center)
+            workspace.SetValue(f64.From(entry.workspace + 1))
+            workspace.SetTooltipText(gio.Gettext("Desktop, 0 for the current one"))
+            discard workspace.OnValueChanged(fn() void capture(id, index, workspace) {
+                    profileAppsPageEdit(id, fn(&s ProfileAppsPageState) void capture(index, workspace) {
+                            if index >= 0 && index < s.Chosen.Len() {
+                                const next = i32.From(reals.Whole(workspace.GetValue())) else { 0 }
+                                s.Chosen.Edit(index, fn(&slot ProfileAppEntry) void capture(next) { slot.workspace = next - 1 })
+                            }
+                        })
+                    profileAppsPageSave(id)
+                })
+            row.AddSuffix(workspace)
+        }
+        const rm = sit.NewButtonFromIconName("list-remove-symbolic")
+        rm.AddCssClass("flat")
+        rm.AddCssClass("circular")
+        rm.SetValign(.Center)
+        rm.SetTooltipText(gio.Gettext("Remove"))
+        discard rm.OnClicked(fn() void capture(id, index) {
+                profileAppsPageEdit(id, fn(&s ProfileAppsPageState) void capture(index) {
+                        if index >= 0 && index < s.Chosen.Len() { discard s.Chosen.RemoveAt(index) }
+                    })
+                profileAppsPageSave(id)
+                profileAppsPageRebuildChosen(id)
+                profileAppsPageFill(id)
+            })
+        row.AddSuffix(rm)
+        state.ChosenGroup.AddRow(row.Row)
+    })
+}
+
+fn profileAppsPageFill(id u64) void {
+    const state = profileAppsPageGet(id)
+    state.List.Clear()
+    var apps = col.NewVec<gio.AppInfo>()
+    gio.AppInfoGetAll().Each(fn(i i32, info gio.AppInfo) void capture(&apps) {
+        discard i
+        if info.ShouldShow() && info.GetId().IsSome() { apps.Push(gio.CloneAppInfo(info)) }
+    })
+    apps.Sort(fn(a gio.AppInfo, b gio.AppInfo) i32 {
+        gio.Utf8Collate(a.GetDisplayName(), b.GetDisplayName())
+    })
+    const q = texts.Lower(texts.Trim(state.Search.Entry.GetText()))
+    var shown = 0
+    apps.Each(fn(index i32, info gio.AppInfo) void capture(id, state, q, &shown) {
+        discard index
+        var idValue = match info.GetId() { Some(found): text.Copy(found) None: "" }
+        if text.EndsWith(idValue, ".desktop") {
+            const cutPos = text.ByteLen(idValue) - 8
+            const cut = text.Slice(idValue, 0, cutPos)
+            match cut {
+                Ok(value): { idValue = value }
+                Err(_): {}
+            }
+        }
+        if ProfileAppEntryFind(profileAppsPageGet(id).Chosen, idValue).IsSome() { return }
+        const name = info.GetDisplayName()
+        if q != "" && !text.Contains(texts.Lower(name), q) { return }
+        const row = sinty.NewActionRow(name, "")
+        row.AddPrefix(ProfileAppsPageAppIcon(idValue))
+        row.Row.SetActivatable(true)
+        row.AddSuffix(PermissionRowsChevron())
+        const appId = text.Copy(idValue)
+        discard row.OnActivated(fn() void capture(id, $appId) {
+                profileAppsPageEdit(id, fn(&s ProfileAppsPageState) void capture(appId) {
+                        s.Chosen.Push(ProfileAppEntry { app = text.Copy(appId) workspace = -1 output = "" })
+                    })
+                if !profileAppsPageGet(id).ChangeRow.GetActive() { profileAppsPageEdit(id, fn(&s ProfileAppsPageState) void { s.ChangeRow.SetActive(true) }) } else { profileAppsPageSave(id) }
+                profileAppsPageRebuildChosen(id)
+                profileAppsPageFill(id)
+            })
+        state.List.AddRow(row.Row)
+        shown += 1
+    })
+}
+
+/// new Singularity.SidebarPages.ProfileAppsPage(view, editor, key, title).
+fn NewProfileAppsPage(settingsView SettingsView, editor ProfileEditor, key String, title String) ProfileAppsPage {
+    const id = profileAppsSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const page = NewSettingsPage(title)
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(settingsView, editor) {
+        settingsView.OpenSubpage(NewProfileDetailPage(settingsView, editor).Page().Root, "profile")
+    })
+    const profile = editor.Profile()
+    const value = profile.GetValue(sinty.ProfileAreaApps(), key)
+    const hasApps = value.IsSome()
+    var rawApps = "[]"
+    match value {
+        Some(found): { rawApps = text.Copy(found) }
+        None: {}
+    }
+    const chosen = ProfileAppEntryListFrom(rawApps)
+    var desc = gio.Gettext("These apps close when the profile starts and open again when it ends. Apps with unsaved work stay open.")
+    if key == "open" { desc = gio.Gettext("These apps open when the profile starts, and close when it ends unless they hold unsaved work.") }
+    const top = sinty.NewDescribedPreferencesGroup(gio.Gettext("Apps"), desc)
+    const changeRow = sinty.NewSwitchRow(gio.Gettext("Change Apps"), gio.Gettext("Off means Don't Change"), hasApps)
+    top.AddRow(changeRow.Action.Row)
+    page.AddGroup(top.Root)
+    const chosenGroup = sinty.NewPreferencesGroup(gio.Gettext("Chosen"))
+    page.AddGroup(chosenGroup.Root)
+    const search = sinty.NewSearchEntry(gio.Gettext("Search Apps"))
+    search.Root.SetMarginTop(12)
+    page.AddWidget(search.Root.AsWidget())
+    const list = sinty.NewPreferencesGroup(gio.Gettext("Add"))
+    page.AddGroup(list.Root)
+    profileAppsPages.Edit(fn(&t col.Map<ProfileAppsPageState>) void capture(id, page, settingsView, editor, key, chosen, chosenGroup, list, search, changeRow, title) {
+        var chosenCopy = col.NewVec<ProfileAppEntry>()
+        chosen.Each(fn(index i32, entry ProfileAppEntry) void capture(&chosenCopy) {
+            discard index
+            chosenCopy.Push(entry.Clone())
+        })
+        t.Set(format.U64(id), ProfileAppsPageState {
+            Page = page View = settingsView Editor = editor Key = text.Copy(key) Chosen = chosenCopy
+            ChosenGroup = chosenGroup List = list Search = search ChangeRow = changeRow Title = text.Copy(title)
+        })
+    })
+    discard changeRow.Switch.OnNotify("active", fn() void capture(id) { profileAppsPageSave(id) })
+    discard search.Entry.OnSearchChanged(fn() void capture(id) { profileAppsPageFill(id) })
+    profileAppsPageRebuildChosen(id)
+    profileAppsPageFill(id)
+    ProfileAppsPage { Id = id }
+}

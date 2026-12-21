@@ -1,0 +1,512 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.network as network
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn connectionLinkCeiling() f64 { 125000000.0 }
+
+/// SavedNetworksPage.
+struct SavedNetworksPage {
+    Page SettingsPage
+}
+
+/// new SavedNetworksPage(view, network).
+fn NewSavedNetworksPage(sv SettingsView, net network.NetworkManagerWrapper) SavedNetworksPage {
+    const page = NewSettingsPage(gio.Gettext("Saved Networks"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo(NetworkPageWifi()) })
+    const group = sinty.NewPreferencesGroup("")
+    const saved = net.SavedWifiConnections()
+    var i = 0
+    while i < saved.Len() {
+        saved.Visit(i, fn(conn network.NmConnection) void capture(sv, net, group) {
+            const name = conn.Id()
+            const row = sinty.NewActionRow(name, "")
+            row.SetIconName("network-wireless-symbolic")
+            row.Row.SetActivatable(true)
+            row.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+            const click = sit.NewGestureClick()
+            const rowConn = conn.Clone()
+            const rowName = text.Copy(name)
+            discard click.OnReleased(fn(n i32, x f64, y f64) void capture(sv, net, $rowConn, $rowName) {
+                    discard n
+                    discard x
+                    discard y
+                    sv.OpenSubpage(NewConnectionDetailPage(sv, net, rowConn, rowName, .None).Page.Root, "connection-detail")
+                })
+            row.Row.AddController(click)
+            group.AddRow(row.Row)
+        })
+        i += 1
+    }
+    page.AddGroup(group.AsWidget())
+    SavedNetworksPage { Page = page }
+}
+
+struct connectionDetailState {
+    net network.NetworkManagerWrapper
+    conn network.NmConnection
+    wiredIface Option<String>
+    timer u32
+    lastRx u64
+    lastTx u64
+    sampledIface Option<String>
+    trafficGroup sinty.PreferencesGroup
+    downRow sinty.ActionRow
+    upRow sinty.ActionRow
+    downLine sinty.SparkLine
+    upLine sinty.SparkLine
+    statusGroup sinty.PreferencesGroup
+    addressRow sinty.ActionRow
+    gatewayRow sinty.ActionRow
+    dnsRow sinty.ActionRow
+    hardwareRow sinty.ActionRow
+    speedRow sinty.ActionRow
+    bandRow sinty.ActionRow
+    disconnectRow sinty.ActionRow
+    methodRow sinty.SelectionRow
+    addressEntry sinty.EntryRow
+    gatewayEntry sinty.EntryRow
+    dnsEntry sinty.EntryRow
+    onlyDnsRow sinty.SwitchRow
+    autoRow sinty.SwitchRow
+    kindRow sinty.SelectionRow
+    meteredRow sinty.SwitchRow
+    errorLabel sit.Label
+}
+
+@threadlocal
+var connectionDetails col.Map<connectionDetailState> = col.NewMap<connectionDetailState>()
+
+fn connectionCopyStringOption(value Option<String>) Option<String> {
+    match value {
+        Some(found): { return .Some(text.Copy(found)) }
+        None: { return .None }
+    }
+}
+
+fn connectionDetailStateCopy(s connectionDetailState) connectionDetailState {
+    connectionDetailState {
+        net = s.net
+        conn = s.conn.Clone()
+        wiredIface = connectionCopyStringOption(s.wiredIface)
+        timer = s.timer
+        lastRx = s.lastRx
+        lastTx = s.lastTx
+        sampledIface = connectionCopyStringOption(s.sampledIface)
+        trafficGroup = s.trafficGroup
+        downRow = s.downRow
+        upRow = s.upRow
+        downLine = s.downLine
+        upLine = s.upLine
+        statusGroup = s.statusGroup
+        addressRow = s.addressRow
+        gatewayRow = s.gatewayRow
+        dnsRow = s.dnsRow
+        hardwareRow = s.hardwareRow
+        speedRow = s.speedRow
+        bandRow = s.bandRow
+        disconnectRow = s.disconnectRow
+        methodRow = s.methodRow
+        addressEntry = s.addressEntry
+        gatewayEntry = s.gatewayEntry
+        dnsEntry = s.dnsEntry
+        onlyDnsRow = s.onlyDnsRow
+        autoRow = s.autoRow
+        kindRow = s.kindRow
+        meteredRow = s.meteredRow
+        errorLabel = s.errorLabel
+    }
+}
+
+/// ConnectionDetailPage.
+struct ConnectionDetailPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<connectionDetailState> {
+        const k = self.key()
+        var found Option<connectionDetailState> = .None
+        connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s connectionDetailState) void capture(&found) { found = .Some(connectionDetailStateCopy(s)) })
+        })
+        found
+    }
+
+    /// ConnectionDetailPage.network_kind_row.
+    fn NetworkKindRow(self) Option<sit.ListBoxRow> {
+        const st = self.state() else { return .None }
+        .Some(st.kindRow.Row())
+    }
+
+    fn setManual(self, manual bool) void {
+        const st = self.state() else { return }
+        st.addressEntry.Row.SetVisible(manual)
+        st.gatewayEntry.Row.SetVisible(manual)
+        st.onlyDnsRow.Action.Row.SetVisible(!manual)
+    }
+
+    fn refreshStatus(self) void {
+        const st = self.state() else { return }
+        const device = st.net.ActiveDevice(st.conn)
+        const active = device.IsSome()
+        st.trafficGroup.Root.SetVisible(active)
+        st.statusGroup.Root.SetVisible(active)
+        st.disconnectRow.Row.SetVisible(active)
+        const dev = device else { return }
+        var addr = gio.Gettext("None")
+        if dev.Ip4Address != "" { addr = text.Copy(dev.Ip4Address) }
+        var gw = gio.Gettext("None")
+        if dev.Ip4Gateway != "" { gw = text.Copy(dev.Ip4Gateway) }
+        var dns = gio.Gettext("None")
+        if dev.Ip4Dns.Len() > 0 { dns = texts.Join(dev.Ip4Dns, ", ") }
+        var hw = gio.Gettext("Unknown")
+        if dev.HwAddress != "" { hw = text.Copy(dev.HwAddress) }
+        var spd = gio.Gettext("Unknown")
+        if dev.SpeedMbps > 0 { spd = format.U32(dev.SpeedMbps) + " Mb/s" }
+        st.addressRow.SetSubtitle(addr)
+        st.gatewayRow.SetSubtitle(gw)
+        st.dnsRow.SetSubtitle(dns)
+        st.hardwareRow.SetSubtitle(hw)
+        st.speedRow.SetSubtitle(spd)
+        const band = network.WifiBandDescribe(dev.FrequencyMhz)
+        st.bandRow.Row.SetVisible(band != "")
+        st.bandRow.SetSubtitle(band)
+    }
+
+    fn sample(self) void {
+        const st = self.state() else { return }
+        const dev = st.net.ActiveDevice(st.conn) else { return }
+        var iface = text.Copy(dev.Iface)
+        if iface == "" {
+            const wi = connectionCopyStringOption(st.wiredIface) else { return }
+            iface = wi
+        }
+        const rx = connectionReadCounter(iface, "rx_bytes")
+        const tx = connectionReadCounter(iface, "tx_bytes")
+        var sameIface = false
+        match connectionCopyStringOption(st.sampledIface) {
+            Some(prev): {
+                if prev == iface { sameIface = true }
+            }
+            None: {}
+        }
+        if sameIface {
+            var down = 0.0
+            if rx >= st.lastRx {
+                match f64.From(rx - st.lastRx) {
+                    Ok(value): { down = value }
+                    Err(error): { discard error }
+                }
+            }
+            var up = 0.0
+            if tx >= st.lastTx {
+                match f64.From(tx - st.lastTx) {
+                    Ok(value): { up = value }
+                    Err(error): { discard error }
+                }
+            }
+            sinty.PushSpark(st.downLine, connectionScaled(down))
+            sinty.PushSpark(st.upLine, connectionScaled(up))
+            var downText i64 = 0
+            match i64.From(down) {
+                Ok(value): { downText = value }
+                Err(error): { discard error }
+            }
+            var upText i64 = 0
+            match i64.From(up) {
+                Ok(value): { upText = value }
+                Err(error): { discard error }
+            }
+            st.downRow.SetSubtitle(format.I64(downText) + " B/s")
+            st.upRow.SetSubtitle(format.I64(upText) + " B/s")
+        }
+        const k = self.key()
+        connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) void capture(k, iface, rx, tx) {
+            discard t.Edit(k, fn(&s connectionDetailState) void capture(iface, rx, tx) {
+                    s.sampledIface = .Some(text.Copy(iface))
+                    s.lastRx = rx
+                    s.lastTx = tx
+                })
+        })
+    }
+
+    fn save(self) void {
+        const st = self.state() else { return }
+        st.errorLabel.SetVisible(false)
+        var servers = texts.NewList()
+        const parts = texts.Split(st.dnsEntry.Text(), 44)
+        var i = 0
+        while i < parts.Len() {
+            const srv = gio.StrStrip(parts.At(i))
+            if srv != "" { servers.Append($srv) }
+            i += 1
+        }
+        const home = st.kindRow.SelectedIndex() == 0
+        const manual = st.addressEntry.Row.GetVisible()
+        const detail = self.share()
+        if home != st.conn.HomeNetwork() || st.meteredRow.Active() != st.conn.Metered() {
+            const stCopy = connectionDetailStateCopy(st)
+            const serversCopy = servers.Copy()
+            const manualCopy = manual
+            st.net.SaveNetworkKind(st.conn, home, st.meteredRow.Active(), fn(msg String) void capture($detail, $stCopy, manualCopy, $serversCopy) {
+                if msg != "" {
+                    stCopy.errorLabel.SetLabel(msg)
+                    stCopy.errorLabel.SetVisible(true)
+                    return
+                }
+                const stInner = connectionDetailStateCopy(stCopy)
+                stCopy.net.SaveIpv4(stCopy.conn, manualCopy, stCopy.addressEntry.Text(), stCopy.gatewayEntry.Text(),
+                    serversCopy, stCopy.onlyDnsRow.Active(), stCopy.autoRow.Active(), fn(err String) void capture($stInner) {
+                        if err != "" {
+                            stInner.errorLabel.SetLabel(err)
+                            stInner.errorLabel.SetVisible(true)
+                        }
+                    })
+            })
+            return
+        }
+        const stSave = connectionDetailStateCopy(st)
+        st.net.SaveIpv4(st.conn, manual, st.addressEntry.Text(), st.gatewayEntry.Text(),
+            servers, st.onlyDnsRow.Active(), st.autoRow.Active(), fn(err String) void capture($stSave) {
+                if err != "" {
+                    stSave.errorLabel.SetLabel(err)
+                    stSave.errorLabel.SetVisible(true)
+                }
+            })
+    }
+    fn share(self) ConnectionDetailPage { ConnectionDetailPage { Page = self.Page } }
+}
+
+/// new ConnectionDetailPage(view, network, conn, title, wired_iface).
+fn NewConnectionDetailPage(sv SettingsView, net network.NetworkManagerWrapper, conn network.NmConnection, title String, wiredIface Option<String>) ConnectionDetailPage {
+    const page = NewSettingsPage(title)
+    page.BackBtn.SetVisible(true)
+    var backTarget = NetworkPageWifi()
+    if wiredIface.IsSome() { backTarget = NetworkPageWired() }
+    const backCopy = text.Copy(backTarget)
+    discard page.OnBackClicked(fn() void capture(sv, $backCopy) { sv.NavigateTo(backCopy) })
+
+    const trafficGroup = sinty.NewPreferencesGroup(gio.Gettext("Traffic"))
+    const downRow = sinty.NewActionRow(gio.Gettext("Download"), "")
+    downRow.SetIconName("go-down-symbolic")
+    const downLine = sinty.NewSparkLine(60, "")
+    downLine.Area.SetHexpand(false)
+    downLine.Area.SetVexpand(false)
+    downLine.Area.SetValign(.Center)
+    downLine.Area.SetSizeRequest(160, 32)
+    downRow.AddSuffix(downLine.Area)
+    const upRow = sinty.NewActionRow(gio.Gettext("Upload"), "")
+    upRow.SetIconName("go-up-symbolic")
+    const upLine = sinty.NewSparkLine(60, "")
+    upLine.Area.SetHexpand(false)
+    upLine.Area.SetVexpand(false)
+    upLine.Area.SetValign(.Center)
+    upLine.Area.SetSizeRequest(160, 32)
+    upRow.AddSuffix(upLine.Area)
+    trafficGroup.AddRow(downRow.Row)
+    trafficGroup.AddRow(upRow.Row)
+    page.AddGroup(trafficGroup.AsWidget())
+
+    const statusGroup = sinty.NewPreferencesGroup(gio.Gettext("Status"))
+    const addressRow = sinty.NewActionRow(gio.Gettext("IP Address"), "")
+    addressRow.SetIconName("network-workgroup-symbolic")
+    const gatewayRow = sinty.NewActionRow(gio.Gettext("Gateway"), "")
+    gatewayRow.SetIconName("network-server-symbolic")
+    const dnsRow = sinty.NewActionRow(gio.Gettext("DNS"), "")
+    dnsRow.SetIconName("network-transmit-receive-symbolic")
+    const hardwareRow = sinty.NewActionRow(gio.Gettext("Hardware Address"), "")
+    hardwareRow.SetIconName("network-wired-symbolic")
+    const speedRow = sinty.NewActionRow(gio.Gettext("Link Speed"), "")
+    speedRow.SetIconName("preferences-other-symbolic")
+    const bandRow = sinty.NewActionRow(gio.Gettext("Band"), "")
+    bandRow.SetIconName("network-wireless-symbolic")
+    bandRow.Row.SetVisible(false)
+    statusGroup.AddRow(addressRow.Row)
+    statusGroup.AddRow(gatewayRow.Row)
+    statusGroup.AddRow(dnsRow.Row)
+    statusGroup.AddRow(hardwareRow.Row)
+    statusGroup.AddRow(speedRow.Row)
+    statusGroup.AddRow(bandRow.Row)
+    page.AddGroup(statusGroup.AsWidget())
+
+    const ipv4Group = sinty.NewPreferencesGroup(gio.Gettext("IPv4"))
+    const manual = conn.Ipv4Method() == "manual"
+    const automatic = gio.Gettext("Automatic (DHCP)")
+    const byHand = gio.Gettext("Manual")
+    var methodOpts = texts.NewList()
+    methodOpts.Append(text.Copy(automatic))
+    methodOpts.Append(text.Copy(byHand))
+    var initMethod = text.Copy(automatic)
+    if manual { initMethod = text.Copy(byHand) }
+    const methodRow = sinty.NewSelectionRow(gio.Gettext("Method"), methodOpts, initMethod)
+    methodRow.Expander.Action.SetIconName("preferences-other-symbolic")
+    ipv4Group.AddRow(methodRow.Row())
+    const addressEntry = sinty.NewEntryRow(gio.Gettext("Address"), "")
+    addressEntry.Entry.SetPlaceholderText("192.168.1.20/24")
+    const gatewayEntry = sinty.NewEntryRow(gio.Gettext("Gateway"), "")
+    gatewayEntry.Entry.SetPlaceholderText("192.168.1.1")
+    const dnsEntry = sinty.NewEntryRow(gio.Gettext("DNS Servers"), "")
+    dnsEntry.Entry.SetPlaceholderText("9.9.9.9, 1.1.1.1")
+    const onlyDnsRow = sinty.NewSwitchRow(gio.Gettext("Use Only These DNS Servers"), gio.Gettext("Ignore the ones offered by the network"), conn.Ipv4IgnoreAutoDns())
+    ipv4Group.AddRow(addressEntry.Row)
+    ipv4Group.AddRow(gatewayEntry.Row)
+    ipv4Group.AddRow(dnsEntry.Row)
+    ipv4Group.AddRow(onlyDnsRow.Action.Row)
+    const addresses = conn.Ipv4Addresses()
+    if addresses.Len() > 0 { addressEntry.SetText(addresses.At(0)) }
+    gatewayEntry.SetText(conn.Ipv4Gateway())
+    dnsEntry.SetText(texts.Join(conn.Ipv4Dns(), ", "))
+    page.AddGroup(ipv4Group.AsWidget())
+
+    const actionsGroup = sinty.NewPreferencesGroup(gio.Gettext("Connection"))
+    const autoRow = sinty.NewSwitchRow(gio.Gettext("Connect Automatically"), "", conn.Autoconnect())
+    autoRow.Action.SetIconName("view-refresh-symbolic")
+    actionsGroup.AddRow(autoRow.Action.Row)
+    var kindOpts = texts.NewList()
+    kindOpts.Append(gio.Gettext("Home"))
+    kindOpts.Append(gio.Gettext("Public"))
+    var initKind = gio.Gettext("Public")
+    if conn.HomeNetwork() { initKind = gio.Gettext("Home") }
+    const kindRow = sinty.NewSelectionRow(gio.Gettext("Network Type"), kindOpts, initKind)
+    kindRow.Expander.Action.SetSubtitle(gio.Gettext("On a home network your devices can find each other and share updates. Work networks are recognised by your organisation."))
+    kindRow.Expander.Action.SetIconName("network-workgroup-symbolic")
+    actionsGroup.AddRow(kindRow.Row())
+    const meteredRow = sinty.NewSwitchRow(gio.Gettext("Limited Data Plan"), gio.Gettext("Hold back large downloads and updates on this network"), conn.Metered())
+    meteredRow.Action.SetIconName("network-cellular-symbolic")
+    actionsGroup.AddRow(meteredRow.Action.Row)
+    const disconnectRow = sinty.NewActionRow(gio.Gettext("Disconnect"), "")
+    disconnectRow.SetIconName("network-offline-symbolic")
+    disconnectRow.Row.SetActivatable(true)
+    const discClick = sit.NewGestureClick()
+    const connDisconnect = conn.Clone()
+    discard discClick.OnReleased(fn(n i32, x f64, y f64) void capture(net, $connDisconnect) {
+        discard n
+        discard x
+        discard y
+        net.DisconnectConnection(connDisconnect, fn(ok bool) void { discard ok })
+    })
+    disconnectRow.Row.AddController(discClick)
+    actionsGroup.AddRow(disconnectRow.Row)
+
+    const forgetRow = sinty.NewActionRow(gio.Gettext("Forget This Network"), "")
+    forgetRow.SetIconName("user-trash-symbolic")
+    forgetRow.Row.SetActivatable(true)
+    const forgetClick = sit.NewGestureClick()
+    discard forgetClick.OnReleased(fn(n i32, x f64, y f64) void capture(forgetRow) {
+        discard n
+        discard x
+        discard y
+        sinty.PreferencesRowOf(forgetRow.Row).RequestConfirmation(gio.Gettext("Forget"), gio.Gettext("Cancel"), .Cancel)
+    })
+    forgetRow.Row.AddController(forgetClick)
+    const connForget = conn.Clone()
+    const backForget = text.Copy(backTarget)
+    sinty.PreferencesRowOf(forgetRow.Row).OnConfirmed(fn() void capture(net, $connForget, sv, $backForget) {
+        const targetForget = text.Copy(backForget)
+        net.ForgetConnection(connForget, fn(ok bool) void capture(sv, $targetForget) {
+            discard ok
+            sv.NavigateTo(targetForget)
+        })
+    })
+    actionsGroup.AddRow(forgetRow.Row)
+    page.AddGroup(actionsGroup.AsWidget())
+
+    const errorLabel = sit.NewLabel("")
+    errorLabel.AddCssClass("error-label")
+    errorLabel.SetWrap(true)
+    errorLabel.SetJustify(.Center)
+    errorLabel.SetMarginTop(8)
+    errorLabel.SetVisible(false)
+    page.ContentBox.Append(errorLabel)
+
+    const detail = ConnectionDetailPage { Page = page }
+    const k = detail.key()
+    connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) void capture(k, net, conn, wiredIface, trafficGroup, downRow, upRow, downLine, upLine, statusGroup, addressRow, gatewayRow, dnsRow, hardwareRow, speedRow, bandRow, disconnectRow, methodRow, addressEntry, gatewayEntry, dnsEntry, onlyDnsRow, autoRow, kindRow, meteredRow, errorLabel) {
+        t.Set(k, connectionDetailState {
+            net = net conn = conn.Clone() wiredIface = connectionCopyStringOption(wiredIface) timer = 0 lastRx = 0 lastTx = 0 sampledIface = .None
+            trafficGroup = trafficGroup downRow = downRow upRow = upRow downLine = downLine upLine = upLine
+            statusGroup = statusGroup addressRow = addressRow gatewayRow = gatewayRow dnsRow = dnsRow
+            hardwareRow = hardwareRow speedRow = speedRow bandRow = bandRow disconnectRow = disconnectRow
+            methodRow = methodRow addressEntry = addressEntry gatewayEntry = gatewayEntry dnsEntry = dnsEntry
+            onlyDnsRow = onlyDnsRow autoRow = autoRow kindRow = kindRow meteredRow = meteredRow errorLabel = errorLabel
+        })
+    })
+    const byHandCopy = text.Copy(byHand)
+    methodRow.OnSelected(fn(item String) void capture(detail, $byHandCopy) { detail.setManual(item == byHandCopy) })
+    detail.setManual(manual)
+
+    const actionBar = sit.NewBox(.Horizontal, 0)
+    actionBar.AddCssClass("page-action-bar")
+    actionBar.SetMarginTop(10)
+    actionBar.SetMarginBottom(14)
+    actionBar.SetMarginStart(16)
+    actionBar.SetMarginEnd(16)
+    const saveBtn = sit.NewButtonWithLabel(gio.Gettext("Apply"))
+    saveBtn.AddCssClass("pill")
+    saveBtn.AddCssClass("suggested-action")
+    saveBtn.SetHexpand(true)
+    discard saveBtn.OnClicked(fn() void capture(detail) { detail.save() })
+    actionBar.Append(saveBtn)
+    page.Root.Append(actionBar)
+
+    const sid = net.ConnectStateChanged(fn() void capture(detail) { detail.refreshStatus() })
+    const kDestroy = text.Copy(k)
+    discard page.Root.OnDestroy(fn() void capture(net, sid, $kDestroy) {
+        net.DisconnectStateChanged(sid)
+        connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) void capture(kDestroy) { discard t.Remove(kDestroy) })
+    })
+    const kMap = text.Copy(k)
+    discard page.Root.OnMap(fn() void capture($detail, $kMap) {
+        detail.refreshStatus()
+        const already = connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) bool capture(kMap) {
+                var has = false
+                discard t.Visit(kMap, fn(s connectionDetailState) void capture(&has) { has = s.timer != 0 })
+                has
+            })
+        if !already {
+            const tid = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(detail) {
+                    detail.sample()
+                    true
+                })
+            connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) void capture(kMap, tid) {
+                    discard t.Edit(kMap, fn(&s connectionDetailState) void capture(tid) { s.timer = tid })
+                })
+        }
+    })
+    const kUnmap = text.Copy(k)
+    discard page.Root.OnUnmap(fn() void capture($kUnmap) {
+        const tid = connectionDetails.Edit(fn(&t col.Map<connectionDetailState>) u32 capture(kUnmap) {
+                var id u32 = 0
+                discard t.Edit(kUnmap, fn(&s connectionDetailState) void capture(&id) {
+                        id = s.timer
+                        s.timer = 0
+                    })
+                id
+            })
+        if tid != 0 { discard sit.RemoveSource(tid) }
+    })
+    detail
+}
+
+fn connectionReadCounter(iface String, name String) u64 {
+    const raw = shellReadTextSync("/sys/class/net/" + iface + "/statistics/" + name) else { return 0 }
+    match texts.ParseUnsigned(gio.StrStrip(raw), 10, 64) {
+        Ok(value): { return value }
+        Err(error): { discard error return 0 }
+    }
+}
+
+fn connectionScaled(rate f64) f64 {
+    const ratio = math.Log10(1.0 + rate) / math.Log10(1.0 + connectionLinkCeiling())
+    math.Clamp(ratio, 0.0, 1.0)
+}

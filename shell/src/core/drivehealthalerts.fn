@@ -1,0 +1,189 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+struct driveHealthAlertsState {
+    shown col.Map<sinty.DriveHealth>
+    openRequested sinty.HandlersOf<String>
+}
+
+@threadlocal
+var driveHealthAlerts driveHealthAlertsState = driveHealthAlertsState {
+    shown = col.NewMap<sinty.DriveHealth>() openRequested = sinty.NewHandlersOf<String>()
+}
+
+/// Warns when a drive starts to fail or wear out.
+struct DriveHealthAlerts {
+    /// Runs handler with the settings page to open.
+    fn OnOpenRequested(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some($handler)
+        driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.openRequested.Add($callback)
+        })
+    }
+}
+
+/// Follows the drive health service from now on.
+fn NewDriveHealthAlerts() DriveHealthAlerts {
+    const notifications = SystemMonitorDefault().Notifications()
+    discard notifications.OnActionInvoked(fn(answer NotificationAnswer) void {
+        var found Option<sinty.DriveHealth> = .None
+        driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) void capture(answer, &found) {
+            discard state.shown.Visit(format.U32(answer.Id), fn(health sinty.DriveHealth) void capture(&found) { found = .Some(health.Clone()) })
+        })
+        match found {
+            Some(health): driveHealthAct(health, answer.Value)
+            None: {}
+        }
+    })
+    discard notifications.OnNotificationClosed(fn(closure NotificationClosure) void {
+        driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) void capture(closure) { discard state.shown.Remove(format.U32(closure.Id)) })
+    })
+    discard sinty.DriveHealthMonitorNew(fn(key String, condition sinty.DriveCondition, reasons texts.List, alert bool) void {
+        discard condition
+        discard reasons
+        if alert { driveHealthAnnounce(key) }
+    })
+    DriveHealthAlerts {}
+}
+
+fn driveHealthAnnounce(key String) void {
+    const wanted = text.Copy(key)
+    sinty.DriveHealthAll(fn(list Option<col.Vec<sinty.DriveHealth>>, failure String) void capture($wanted) {
+        discard failure
+        match list {
+            Some(drives): drives.Each(fn(index i32, health sinty.DriveHealth) void capture(wanted) {
+                discard index
+                if health.Key != wanted || !sinty.DriveHealthTroubled(health) return
+                const drive = health.Clone()
+                DriveMountFor(health.Device, fn(mount Option<DriveMount>) void capture($drive) { driveHealthFindKey(drive, mount) })
+            })
+            None: {}
+        }
+    })
+}
+
+fn driveHealthFindKey(health sinty.DriveHealth, mount Option<DriveMount>) void {
+    if health.Device == "" || !KeyClientInstalled() {
+        driveHealthNotify(health, mount, false)
+        return
+    }
+    const drive = health.Clone()
+    var place Option<DriveMount> = .None
+    match mount {
+        Some(found): { place = .Some(found.Copy()) }
+        None: {}
+    }
+    KeyClientDefault().Drives(fn(result Result<col.Vec<KeyDrive>, KeyError>) void capture($drive, $place) {
+        var holds = false
+        match result {
+            Ok(drives): {
+                drives.Each(fn(index i32, candidate KeyDrive) void capture(drive, &holds) {
+                    discard index
+                    if candidate.Device == drive.Device && (candidate.Key || candidate.Startup) { holds = true }
+                })
+            }
+            Err(_): {}
+        }
+        driveHealthNotify(drive, place, holds)
+    })
+}
+
+fn driveHealthHoldsBackups(mount DriveMount) bool {
+    if gio.SettingsSchemaLookup("dev.sinty.backups").IsNone() return false
+    const settings = gio.NewSettings("dev.sinty.backups")
+    const kind = settings.GetString("destination-kind")
+    if kind == "disk" return mount.Uuid != "" && mount.Uuid == settings.GetString("destination-id")
+    if kind != "folder" return false
+    const path = settings.GetString("destination-path")
+    path == mount.MountPoint || text.StartsWith(path, mount.MountPoint + "/")
+}
+
+fn driveHealthNotify(health sinty.DriveHealth, mount Option<DriveMount>, holdsKey bool) void {
+    var name = text.Copy(health.Name)
+    if name == "" { name = gio.Gettext("A USB drive") }
+    var summary = gio.StrdupPrintf(gio.Gettext("%s Is Wearing Out"), [gio.PrintfS(name)])
+    var urgency u8 = 1
+    if health.Condition == .Failing {
+        summary = gio.StrdupPrintf(gio.Gettext("%s Is Failing"), [gio.PrintfS(name)])
+        urgency = 2
+    }
+    var actions = col.NewVec<String>()
+    actions.Push("default")
+    actions.Push(gio.Gettext("Details"))
+    var backups = false
+    var ejects = false
+    match mount {
+        Some(found): {
+            actions.Push("copy")
+            actions.Push(gio.Gettext("Copy Files"))
+            backups = driveHealthHoldsBackups(found)
+            ejects = found.CanEject
+        }
+        None: {}
+    }
+    if holdsKey {
+        actions.Push("key")
+        actions.Push(gio.Gettext("Make a New Key"))
+    }
+    if backups {
+        actions.Push("backups")
+        actions.Push(gio.Gettext("Move Backups"))
+    }
+    if ejects {
+        actions.Push("eject")
+        actions.Push(gio.Gettext("Eject"))
+    }
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    hints.AddEntry("urgency", sinty.VariantByte(urgency))
+    const id = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Storage"), 0, sinty.DriveHealthIcon(health), summary,
+        sinty.DriveHealthExplain(health), actions, hints.End(), -1)
+    var kept Option<sinty.DriveHealth> = .Some(health.Clone())
+    driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) void capture(id, &kept) {
+        const entry = replace kept with .None else { return }
+        state.shown.Set(format.U32(id), $entry)
+    })
+}
+
+fn driveHealthOpen(page String) void {
+    const handlers = driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) sinty.HandlerBatchOf<String> { state.openRequested.Take() })
+    handlers.Call(page)
+    var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+    driveHealthAlerts.Edit(fn(&state driveHealthAlertsState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        state.openRequested.Restore($restored)
+    })
+}
+
+fn driveHealthAct(health sinty.DriveHealth, chosen String) void {
+    if chosen == "copy" || chosen == "eject" {
+        const opens = chosen == "copy"
+        DriveMountFor(health.Device, fn(mount Option<DriveMount>) void capture(opens) {
+            const found = driveMountCopy(mount) else { return }
+            if opens {
+                found.Open()
+                return
+            }
+            found.Eject()
+        })
+        return
+    }
+    if chosen == "key" {
+        driveHealthOpen("sinty-key")
+        return
+    }
+    if chosen == "backups" {
+        const info = gio.NewDesktopAppInfo("dev.sinty.backups.desktop") else { return }
+        discard info.Launch(col.NewVec<String>())
+        return
+    }
+    driveHealthOpen("storage")
+}

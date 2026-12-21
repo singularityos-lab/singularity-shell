@@ -1,0 +1,740 @@
+package shell
+
+import std.text as text
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sit
+import sit.gio as gio
+import texts
+
+fn hasKey(settings Option<gio.Settings>, key String) bool {
+    match settings {
+        Some(bound): { return bound.GetSettingsSchema().HasKey(key) }
+        None: {}
+    }
+    false
+}
+
+fn textListOf(values [String]) texts.List {
+    var list = texts.NewList()
+    var index = 0
+    while index < (match i32.From(len(values)) { Ok(_n): _n Err(_): 0 }) {
+        list.Append(text.Copy(values[match usize.From(index) { Ok(_u): _u Err(_): 0 }]))
+        index += 1
+    }
+    list
+}
+
+fn cursorSizes() [4]i32 { [24, 32, 48, 64] }
+
+fn cursorLabels() [4]String { ["Default", gio.Gettext("Medium"), gio.Gettext("Large"), "Extra Large"] }
+
+struct accessibilityPageState {
+    sv SettingsView
+    ifaceSettings Option<gio.Settings>
+    a11yIfaceSettings Option<gio.Settings>
+    wmSettings Option<gio.Settings>
+    a11yKbSettings Option<gio.Settings>
+    a11yMouseSettings Option<gio.Settings>
+    magnifierSettings Option<gio.Settings>
+    applicationsSettings Option<gio.Settings>
+    keyboardSettings Option<gio.Settings>
+    mouseSettings Option<gio.Settings>
+    soundSettings Option<gio.Settings>
+    desktopSettings gio.Settings
+    subpages SettingsSubpages
+    readerLink Option<sinty.ActionRow>
+}
+
+@threadlocal
+var accessibilityPages col.Map<accessibilityPageState> = col.NewMap<accessibilityPageState>()
+
+fn accessibilityPageStateCopy(s accessibilityPageState) accessibilityPageState {
+    accessibilityPageState {
+        sv = s.sv
+        ifaceSettings = s.ifaceSettings
+        a11yIfaceSettings = s.a11yIfaceSettings
+        wmSettings = s.wmSettings
+        a11yKbSettings = s.a11yKbSettings
+        a11yMouseSettings = s.a11yMouseSettings
+        magnifierSettings = s.magnifierSettings
+        applicationsSettings = s.applicationsSettings
+        keyboardSettings = s.keyboardSettings
+        mouseSettings = s.mouseSettings
+        soundSettings = s.soundSettings
+        desktopSettings = s.desktopSettings
+        subpages = s.subpages.Clone()
+        readerLink = s.readerLink
+    }
+}
+
+/// SidebarPages.AccessibilityPage.
+struct AccessibilityPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<accessibilityPageState> {
+        const k = self.key()
+        var found Option<accessibilityPageState> = .None
+        accessibilityPages.Edit(fn(&t col.Map<accessibilityPageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s accessibilityPageState) void capture(&found) { found = .Some(accessibilityPageStateCopy(s)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&accessibilityPageState) void) void {
+        const k = self.key()
+        accessibilityPages.Edit(fn(&t col.Map<accessibilityPageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s accessibilityPageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    fn updateReaderSubtitle(self) void {
+        const st = self.state() else { return }
+        const readerLink = st.readerLink else { return }
+        const detected = ScreenReaderSettingsDetect()
+        if detected.Kind == .None && !AccessibilityManagerScreenReaderAvailable() {
+            readerLink.SetSubtitle(gio.Gettext("Not installed"))
+            return
+        }
+        match st.applicationsSettings {
+            Some(appSettings): {
+                if appSettings.GetSettingsSchema().HasKey("screen-reader-enabled") && appSettings.GetBoolean("screen-reader-enabled") {
+                    readerLink.SetSubtitle(gio.Gettext("On"))
+                    return
+                }
+            }
+            None: {}
+        }
+        readerLink.SetSubtitle(gio.Gettext("Off"))
+    }
+
+    fn buildHandsPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Hands-free Control")) }
+        const page = st.subpages.share().Create(gio.Gettext("Hands-free Control"))
+        const handManager = HandControlManagerDefault()
+        const handGroup = sinty.NewPreferencesGroup(gio.Gettext("Hand Control"))
+        page.AddGroup(handGroup.Root)
+        const desktopSettings = st.desktopSettings
+        const handRow = sinty.NewSwitchRow(gio.Gettext("Hand Control"), gio.Gettext("Point, click, drag, and scroll with natural hand gestures"), false)
+        handRow.SetActive(desktopSettings.GetBoolean("hand-control-enabled"))
+        handRow.Action.Row.SetSensitive(handManager.Available())
+        discard handRow.Switch.OnNotify("active", fn() void capture(desktopSettings, handRow) {
+            discard desktopSettings.SetBoolean("hand-control-enabled", handRow.Active())
+        })
+        discard desktopSettings.OnChanged("hand-control-enabled", fn(key String) void capture(desktopSettings, handRow) {
+            discard key
+            const enabled = desktopSettings.GetBoolean("hand-control-enabled")
+            if handRow.Active() != enabled { handRow.SetActive(enabled) }
+        })
+        handGroup.AddRow(handRow.Action.Row)
+        const calibrateRow = sinty.NewActionRow(gio.Gettext("Calibrate Hand Control"), gio.Gettext("Map your hand movement across every connected display"))
+        calibrateRow.SetIconName("input-touchpad-symbolic")
+        calibrateRow.Row.SetSensitive(handManager.Available() && handRow.Active())
+        calibrateRow.OnActivated(fn() void capture(handManager) { handManager.Calibrate() })
+        discard handRow.Switch.OnNotify("active", fn() void capture(handManager, handRow, calibrateRow) {
+            calibrateRow.Row.SetSensitive(handManager.Available() && handRow.Active())
+        })
+        discard handManager.OnAvailabilityChanged(fn() void capture(handManager, handRow, calibrateRow) {
+            handRow.Action.Row.SetSensitive(handManager.Available())
+            calibrateRow.Row.SetSensitive(handManager.Available() && handRow.Active())
+        })
+        handGroup.AddRow(calibrateRow.Row)
+        page
+    }
+
+    fn buildSeeingPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Seeing")) }
+        const page = st.subpages.share().Create(gio.Gettext("Seeing"))
+        const displayGroup = sinty.NewPreferencesGroup(gio.Gettext("Display"))
+        page.AddGroup(displayGroup.Root)
+        const highContrastRow = sinty.NewSwitchRow(gio.Gettext("High Contrast"), gio.Gettext("Increase the contrast of text and controls"), false)
+        self.bindSwitch(highContrastRow, st.a11yIfaceSettings, "high-contrast", false)
+        displayGroup.AddRow(highContrastRow.Action.Row)
+        const shapesRow = sinty.NewSwitchRow(gio.Gettext("On and Off Shapes"), gio.Gettext("Show shapes on switches as well as colors"), false)
+        self.bindSwitch(shapesRow, st.a11yIfaceSettings, "show-status-shapes", false)
+        displayGroup.AddRow(shapesRow.Action.Row)
+        const reduceMotionRow = sinty.NewSwitchRow(gio.Gettext("Reduced Motion"), gio.Gettext("Replace movement and zoom with short fades"), false)
+        reduceMotionRow.SetActive(sinty.MotionReduced())
+        discard reduceMotionRow.Switch.OnNotify("active", fn() void capture(reduceMotionRow) {
+            if sinty.MotionReduced() != reduceMotionRow.Active() { sinty.SetMotionReduced(reduceMotionRow.Active()) }
+        })
+        sinty.OnMotionChangedFor(self.Page.Root, fn() void capture(reduceMotionRow) {
+            if reduceMotionRow.Active() != sinty.MotionReduced() { reduceMotionRow.SetActive(sinty.MotionReduced()) }
+        })
+        displayGroup.AddRow(reduceMotionRow.Action.Row)
+        const scrollbarsRow = sinty.NewSwitchRow(gio.Gettext("Always Show Scrollbars"), gio.Gettext("Keep scrollbars visible instead of showing them on scroll"), false)
+        self.bindSwitch(scrollbarsRow, st.ifaceSettings, "overlay-scrolling", true)
+        displayGroup.AddRow(scrollbarsRow.Action.Row)
+        const focusRow = sinty.NewSwitchRow(gio.Gettext("Always Show Keyboard Focus"), gio.Gettext("Keep the focus ring visible after using the mouse"), false)
+        self.bindSwitch(focusRow, .Some(st.desktopSettings), "always-show-focus", false)
+        displayGroup.AddRow(focusRow.Action.Row)
+
+        const sizeGroup = sinty.NewPreferencesGroup(gio.Gettext("Size"))
+        page.AddGroup(sizeGroup.Root)
+        var densities = col.NewVec<sinty.AppSettingOption>()
+        densities.Push(sinty.AppSettingOption { Id = "compact" Label = gio.Gettext("Compact") Subtitle = "" })
+        densities.Push(sinty.AppSettingOption { Id = "medium" Label = gio.Gettext("Medium") Subtitle = "" })
+        densities.Push(sinty.AppSettingOption { Id = "large" Label = gio.Gettext("Large") Subtitle = "" })
+        const hasDensity = st.desktopSettings.GetSettingsSchema().HasKey("interface-density")
+        var densityCurrent = "compact"
+        if hasDensity { densityCurrent = st.desktopSettings.GetString("interface-density") }
+        const densityRow = sinty.NewOptionsSelectionRow(gio.Gettext("Interface Density"), densities, densityCurrent)
+        densityRow.Expander.Action.SetSubtitle(gio.Gettext("Size of rows, groups and pages in Settings and apps"))
+        densityRow.Row().SetSensitive(hasDensity)
+        const desktopSettings = st.desktopSettings
+        densityRow.OnSelected(fn(id String) void capture(desktopSettings, hasDensity) {
+            if hasDensity { discard desktopSettings.SetString("interface-density", id) }
+        })
+        if hasDensity {
+            discard desktopSettings.OnChanged("interface-density", fn(changed String) void capture(desktopSettings, densityRow) {
+                discard changed
+                densityRow.SetCurrentValue(desktopSettings.GetString("interface-density"))
+            })
+        }
+        sizeGroup.AddRow(densityRow.Row())
+
+        const textLabels = ["100%", "110%", "125%", "150%", "175%", "200%"]
+        const textValues = [1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+        var textCurrent = text.Copy(textLabels[0])
+        if hasKey(st.ifaceSettings, "text-scaling-factor") {
+            match st.ifaceSettings {
+                Some(iface): {
+                    const factor = iface.GetDouble("text-scaling-factor")
+                    var i = 0
+                    while i < (match i32.From(len(textValues)) { Ok(_n): _n Err(_): 0 }) {
+                        if numeric.Abs(textValues[match usize.From(i) { Ok(_u): _u Err(_): 0 }] - factor) < 0.02 { textCurrent = text.Copy(textLabels[match usize.From(i) { Ok(_u): _u Err(_): 0 }]) }
+                        i += 1
+                    }
+                }
+                None: {}
+            }
+        }
+        const textRow = sinty.NewSelectionRow(gio.Gettext("Text Size"), textListOf(textLabels), textCurrent)
+        if hasKey(st.ifaceSettings, "text-scaling-factor") {
+            match st.ifaceSettings {
+                Some(iface): {
+                    textRow.OnSelected(fn(item String) void capture(iface, $textLabels, $textValues) {
+                        var i = 0
+                        while i < (match i32.From(len(textLabels)) { Ok(_n): _n Err(_): 0 }) {
+                            if textLabels[match usize.From(i) { Ok(_u): _u Err(_): 0 }] == item { discard iface.SetDouble("text-scaling-factor", textValues[match usize.From(i) { Ok(_u): _u Err(_): 0 }]) }
+                            i += 1
+                        }
+                    })
+                }
+                None: {}
+            }
+        } else {
+            textRow.Row().SetSensitive(false)
+        }
+        sizeGroup.AddRow(textRow.Row())
+
+        const cursorLabelList = cursorLabels()
+        const cursorSizeList = cursorSizes()
+        var cursorCurrent = text.Copy(cursorLabelList[0])
+        match st.ifaceSettings {
+            Some(iface): {
+                const currentSize = iface.GetInt("cursor-size")
+                var i = 0
+                while i < (match i32.From(len(cursorSizeList)) { Ok(_n): _n Err(_): 0 }) {
+                    if cursorSizeList[match usize.From(i) { Ok(_u): _u Err(_): 0 }] == currentSize {
+                        cursorCurrent = text.Copy(cursorLabelList[match usize.From(i) { Ok(_u): _u Err(_): 0 }])
+                        break
+                    }
+                    i += 1
+                }
+            }
+            None: {}
+        }
+        const cursorRow = sinty.NewSelectionRow(gio.Gettext("Cursor Size"), textListOf(cursorLabelList), cursorCurrent)
+        match st.ifaceSettings {
+            Some(iface): {
+                const cLabels1 = cursorLabels()
+                const cSizes1 = cursorSizes()
+                cursorRow.OnSelected(fn(item String) void capture(iface, $cLabels1, $cSizes1) {
+                    var i = 0
+                    while i < (match i32.From(len(cLabels1)) { Ok(_n): _n Err(_): 0 }) {
+                        if cLabels1[match usize.From(i) { Ok(_u): _u Err(_): 0 }] == item {
+                            discard iface.SetInt("cursor-size", cSizes1[match usize.From(i) { Ok(_u): _u Err(_): 0 }])
+                            break
+                        }
+                        i += 1
+                    }
+                })
+                const cLabels2 = cursorLabels()
+                const cSizes2 = cursorSizes()
+                discard iface.OnChanged("cursor-size", fn(changed String) void capture(iface, $cLabels2, $cSizes2, cursorRow) {
+                    discard changed
+                    const sz = iface.GetInt("cursor-size")
+                    var i = 0
+                    while i < (match i32.From(len(cSizes2)) { Ok(_n): _n Err(_): 0 }) {
+                        if cSizes2[match usize.From(i) { Ok(_u): _u Err(_): 0 }] == sz {
+                            cursorRow.SetCurrentValue(cLabels2[match usize.From(i) { Ok(_u): _u Err(_): 0 }])
+                            break
+                        }
+                        i += 1
+                    }
+                })
+            }
+            None: { cursorRow.Row().SetSensitive(false) }
+        }
+        sizeGroup.AddRow(cursorRow.Row())
+
+        const filterGroup = sinty.NewPreferencesGroup(gio.Gettext("Color Filters"))
+        page.AddGroup(filterGroup.Root)
+        const filterIds = ["none", "invert", "grayscale", "deuteranopia", "protanopia", "tritanopia"]
+        const filterLabels = [gio.Gettext("None"), gio.Gettext("Inverted Colors"), gio.Gettext("Grayscale"), gio.Gettext("Green Weak (Deuteranopia)"), gio.Gettext("Red Weak (Protanopia)"), gio.Gettext("Blue Weak (Tritanopia)")]
+        filterGroup.AddRow(self.bindChoice(gio.Gettext("Filter"), .Some(st.desktopSettings), "color-filter", filterIds, filterLabels).Row())
+        page
+    }
+
+    fn buildZoomPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Zoom")) }
+        const page = st.subpages.share().Create(gio.Gettext("Zoom"))
+        const zoomGroup = sinty.NewPreferencesGroup(gio.Gettext("Magnifier"))
+        page.AddGroup(zoomGroup.Root)
+        const zoomRow = sinty.NewSwitchRow(gio.Gettext("Desktop Zoom"), gio.Gettext("Magnify the screen around the pointer, Super+Alt+8 turns it on or off"), false)
+        self.bindSwitch(zoomRow, st.applicationsSettings, "screen-magnifier-enabled", false)
+        zoomGroup.AddRow(zoomRow.Action.Row)
+        const factorRow = self.bindSpinDouble(gio.Gettext("Magnification"), "", st.magnifierSettings, "mag-factor", 1.25, 20.0, 0.25)
+        zoomGroup.AddRow(factorRow.Row)
+        const followIds = ["centered", "proportional", "push"]
+        const followLabels = [gio.Gettext("Keep the pointer centered"), gio.Gettext("Move with the pointer"), gio.Gettext("Push at the edges")]
+        const followRow = self.bindChoice(gio.Gettext("Follow the Pointer"), st.magnifierSettings, "mouse-tracking", followIds, followLabels)
+        zoomGroup.AddRow(followRow.Row())
+        const crosshairRow = sinty.NewSwitchRow(gio.Gettext("Crosshairs"), gio.Gettext("Mark the pointer with lines across the magnified view"), false)
+        self.bindSwitch(crosshairRow, st.magnifierSettings, "show-cross-hairs", false)
+        zoomGroup.AddRow(crosshairRow.Action.Row)
+        const invertZoomRow = sinty.NewSwitchRow(gio.Gettext("Invert Colors in the Magnifier"), "", false)
+        self.bindSwitch(invertZoomRow, st.magnifierSettings, "invert-lightness", false)
+        zoomGroup.AddRow(invertZoomRow.Action.Row)
+        var zoomChildren = col.NewVec<sit.WidgetRef>()
+        zoomChildren.Push(factorRow.Row.AsWidget())
+        zoomChildren.Push(followRow.Row().AsWidget())
+        zoomChildren.Push(crosshairRow.Action.Row.AsWidget())
+        zoomChildren.Push(invertZoomRow.Action.Row.AsWidget())
+        self.showWith(zoomRow, zoomChildren)
+        page
+    }
+
+    fn buildHearingPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Hearing")) }
+        const page = st.subpages.share().Create(gio.Gettext("Hearing"))
+        const alertsGroup = sinty.NewPreferencesGroup(gio.Gettext("Alerts"))
+        page.AddGroup(alertsGroup.Root)
+        const visualBellRow = sinty.NewSwitchRow(gio.Gettext("Visual Alerts"), gio.Gettext("Flash the screen or the window when an alert sound plays"), false)
+        self.bindSwitch(visualBellRow, st.wmSettings, "visual-bell", false)
+        alertsGroup.AddRow(visualBellRow.Action.Row)
+        const flashIds = ["frame-flash", "fullscreen-flash"]
+        const flashLabels = [gio.Gettext("Flash the Window"), gio.Gettext("Flash the Whole Screen")]
+        const flashRow = self.bindChoice(gio.Gettext("Flash Area"), st.wmSettings, "visual-bell-type", flashIds, flashLabels)
+        alertsGroup.AddRow(flashRow.Row())
+        var bellChildren = col.NewVec<sit.WidgetRef>()
+        bellChildren.Push(flashRow.Row().AsWidget())
+        self.showWith(visualBellRow, bellChildren)
+        const soundKeysRow = sinty.NewSwitchRow(gio.Gettext("Sound Keys"), gio.Gettext("Beep when Caps Lock or Num Lock is turned on or off"), false)
+        self.bindSwitch(soundKeysRow, st.a11yKbSettings, "togglekeys-enable", false)
+        alertsGroup.AddRow(soundKeysRow.Action.Row)
+
+        const audioGroup = sinty.NewPreferencesGroup(gio.Gettext("Audio"))
+        page.AddGroup(audioGroup.Root)
+        const overampRow = sinty.NewSwitchRow(gio.Gettext("Overamplification"), gio.Gettext("Allow the volume to go above 100%, with some loss of quality"), false)
+        self.bindSwitch(overampRow, st.soundSettings, "allow-volume-above-100-percent", false)
+        audioGroup.AddRow(overampRow.Action.Row)
+        const monoRow = sinty.NewSwitchRow(gio.Gettext("Mono Audio"), gio.Gettext("Play the same sound on the left and right speakers"), st.desktopSettings.GetBoolean("mono-audio"))
+        sit.SettingsBind(st.desktopSettings, "mono-audio", monoRow.Switch, "active", sit.SettingsBindDefault())
+        audioGroup.AddRow(monoRow.Action.Row)
+        page
+    }
+
+    fn buildTypingPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Typing")) }
+        const page = st.subpages.share().Create(gio.Gettext("Typing"))
+        const keysGroup = sinty.NewPreferencesGroup(gio.Gettext("Keyboard"))
+        page.AddGroup(keysGroup.Root)
+        const screenKeyboardRow = sinty.NewSwitchRow(gio.Gettext("Screen Keyboard"), gio.Gettext("Type with an on-screen keyboard with Ctrl, Alt, Super and Shift"), false)
+        screenKeyboardRow.SetActive(st.desktopSettings.GetBoolean("screen-keyboard-enabled"))
+        sit.SettingsBind(st.desktopSettings, "screen-keyboard-enabled", screenKeyboardRow.Switch, "active", sit.SettingsBindDefault())
+        keysGroup.AddRow(screenKeyboardRow.Action.Row)
+        const repeatRow = sinty.NewSwitchRow(gio.Gettext("Repeat Keys"), gio.Gettext("Repeat a key while it is held down"), false)
+        self.bindSwitch(repeatRow, st.keyboardSettings, "repeat", false)
+        keysGroup.AddRow(repeatRow.Action.Row)
+        const delayRow = self.bindSpinUint(gio.Gettext("Repeat Delay"), gio.Gettext("Milliseconds before a held key repeats"), st.keyboardSettings, "delay", 100, 2000, 50)
+        keysGroup.AddRow(delayRow.Row)
+        const intervalRow = self.bindSpinUint(gio.Gettext("Repeat Interval"), gio.Gettext("Milliseconds between repeats"), st.keyboardSettings, "repeat-interval", 10, 200, 5)
+        keysGroup.AddRow(intervalRow.Row)
+        var repeatChildren = col.NewVec<sit.WidgetRef>()
+        repeatChildren.Push(delayRow.Row.AsWidget())
+        repeatChildren.Push(intervalRow.Row.AsWidget())
+        self.showWith(repeatRow, repeatChildren)
+
+        const cursorGroup = sinty.NewPreferencesGroup(gio.Gettext("Text Cursor"))
+        page.AddGroup(cursorGroup.Root)
+        const blinkRow = sinty.NewSwitchRow(gio.Gettext("Cursor Blinking"), gio.Gettext("Let the text cursor blink in text fields"), false)
+        self.bindSwitch(blinkRow, st.ifaceSettings, "cursor-blink", false)
+        cursorGroup.AddRow(blinkRow.Action.Row)
+        const blinkTimeRow = self.bindSpinInt(gio.Gettext("Blink Speed"), gio.Gettext("Milliseconds for one blink"), st.ifaceSettings, "cursor-blink-time", 100, 2500, 100)
+        cursorGroup.AddRow(blinkTimeRow.Row)
+        var blinkChildren = col.NewVec<sit.WidgetRef>()
+        blinkChildren.Push(blinkTimeRow.Row.AsWidget())
+        self.showWith(blinkRow, blinkChildren)
+
+        const assistGroup = sinty.NewPreferencesGroup(gio.Gettext("Typing Assistance"))
+        page.AddGroup(assistGroup.Root)
+        const stickyKeysRow = sinty.NewSwitchRow(gio.Gettext("Sticky Keys"), gio.Gettext("Press Shift, Ctrl, Alt or Super one at a time for shortcuts"), false)
+        self.bindSwitch(stickyKeysRow, st.a11yKbSettings, "stickykeys-enable", false)
+        assistGroup.AddRow(stickyKeysRow.Action.Row)
+        const stickyOffRow = sinty.NewSwitchRow(gio.Gettext("Turn Off When Two Keys Are Pressed Together"), "", false)
+        self.bindSwitch(stickyOffRow, st.a11yKbSettings, "stickykeys-two-key-off", false)
+        assistGroup.AddRow(stickyOffRow.Action.Row)
+        const stickyBeepRow = sinty.NewSwitchRow(gio.Gettext("Beep When a Modifier Is Pressed"), "", false)
+        self.bindSwitch(stickyBeepRow, st.a11yKbSettings, "stickykeys-modifier-beep", false)
+        assistGroup.AddRow(stickyBeepRow.Action.Row)
+        var stickyChildren = col.NewVec<sit.WidgetRef>()
+        stickyChildren.Push(stickyOffRow.Action.Row.AsWidget())
+        stickyChildren.Push(stickyBeepRow.Action.Row.AsWidget())
+        self.showWith(stickyKeysRow, stickyChildren)
+        const slowKeysRow = sinty.NewSwitchRow(gio.Gettext("Slow Keys"), gio.Gettext("Accept a key only after it is held for a moment"), false)
+        self.bindSwitch(slowKeysRow, st.a11yKbSettings, "slowkeys-enable", false)
+        assistGroup.AddRow(slowKeysRow.Action.Row)
+        const slowDelayRow = self.bindSpinInt(gio.Gettext("Acceptance Delay"), gio.Gettext("Milliseconds a key must be held"), st.a11yKbSettings, "slowkeys-delay", 50, 2000, 50)
+        assistGroup.AddRow(slowDelayRow.Row)
+        var slowChildren = col.NewVec<sit.WidgetRef>()
+        slowChildren.Push(slowDelayRow.Row.AsWidget())
+        self.showWith(slowKeysRow, slowChildren)
+        const bounceKeysRow = sinty.NewSwitchRow(gio.Gettext("Bounce Keys"), gio.Gettext("Ignore a key pressed again too quickly"), false)
+        self.bindSwitch(bounceKeysRow, st.a11yKbSettings, "bouncekeys-enable", false)
+        assistGroup.AddRow(bounceKeysRow.Action.Row)
+        const bounceDelayRow = self.bindSpinInt(gio.Gettext("Acceptance Delay"), gio.Gettext("Milliseconds before the same key counts again"), st.a11yKbSettings, "bouncekeys-delay", 50, 2000, 50)
+        assistGroup.AddRow(bounceDelayRow.Row)
+        var bounceChildren = col.NewVec<sit.WidgetRef>()
+        bounceChildren.Push(bounceDelayRow.Row.AsWidget())
+        self.showWith(bounceKeysRow, bounceChildren)
+        page
+    }
+
+    fn buildPointingPage(self) SettingsPage {
+        const st = self.state() else { return NewSettingsPage(gio.Gettext("Pointing and Clicking")) }
+        const page = st.subpages.share().Create(gio.Gettext("Pointing and Clicking"))
+        const pointerGroup = sinty.NewPreferencesGroup(gio.Gettext("Pointer"))
+        page.AddGroup(pointerGroup.Root)
+        const mouseKeysRow = sinty.NewSwitchRow(gio.Gettext("Mouse Keys"), gio.Gettext("Move and click the pointer with the numeric keypad"), false)
+        self.bindSwitch(mouseKeysRow, st.a11yKbSettings, "mousekeys-enable", false)
+        pointerGroup.AddRow(mouseKeysRow.Action.Row)
+        const locateRow = sinty.NewSwitchRow(gio.Gettext("Locate Pointer"), gio.Gettext("Show where the pointer is when you press Ctrl"), false)
+        self.bindSwitch(locateRow, st.ifaceSettings, "locate-pointer", false)
+        pointerGroup.AddRow(locateRow.Action.Row)
+        const hoverFocusRow = sinty.NewSwitchRow(gio.Gettext("Activate Windows on Hover"), gio.Gettext("Focus a window when the pointer rests on it"), false)
+        if hasKey(st.wmSettings, "focus-mode") {
+            match st.wmSettings {
+                Some(wm): {
+                    hoverFocusRow.SetActive(wm.GetString("focus-mode") != "click")
+                    discard hoverFocusRow.Switch.OnNotify("active", fn() void capture(wm, hoverFocusRow) {
+                        var focusMode = "click"
+                        if hoverFocusRow.Active() { focusMode = "sloppy" }
+                        discard wm.SetString("focus-mode", focusMode)
+                    })
+                    discard wm.OnChanged("focus-mode", fn(changed String) void capture(wm, hoverFocusRow) {
+                        discard changed
+                        const hover = wm.GetString("focus-mode") != "click"
+                        if hoverFocusRow.Active() != hover { hoverFocusRow.SetActive(hover) }
+                    })
+                }
+                None: {}
+            }
+        } else {
+            hoverFocusRow.Action.Row.SetSensitive(false)
+        }
+        pointerGroup.AddRow(hoverFocusRow.Action.Row)
+        pointerGroup.AddRow(self.bindSpinInt(gio.Gettext("Double-Click Delay"), gio.Gettext("Milliseconds allowed between two clicks"), st.mouseSettings, "double-click", 100, 1000, 50).Row)
+
+        const clickGroup = sinty.NewPreferencesGroup(gio.Gettext("Click Assistance"))
+        page.AddGroup(clickGroup.Root)
+        const secondaryRow = sinty.NewSwitchRow(gio.Gettext("Simulated Secondary Click"), gio.Gettext("Hold the main button to right-click"), false)
+        self.bindSwitch(secondaryRow, st.a11yMouseSettings, "secondary-click-enabled", false)
+        clickGroup.AddRow(secondaryRow.Action.Row)
+        const secondaryTimeRow = self.bindSpinDouble(gio.Gettext("Hold Time"), gio.Gettext("Seconds to hold the button"), st.a11yMouseSettings, "secondary-click-time", 0.5, 3.0, 0.1)
+        clickGroup.AddRow(secondaryTimeRow.Row)
+        var secondaryChildren = col.NewVec<sit.WidgetRef>()
+        secondaryChildren.Push(secondaryTimeRow.Row.AsWidget())
+        self.showWith(secondaryRow, secondaryChildren)
+        const dwellRow = sinty.NewSwitchRow(gio.Gettext("Hover Click"), gio.Gettext("Click when the pointer stays still for a moment"), false)
+        self.bindSwitch(dwellRow, st.a11yMouseSettings, "dwell-click-enabled", false)
+        clickGroup.AddRow(dwellRow.Action.Row)
+        const dwellTimeRow = self.bindSpinDouble(gio.Gettext("Delay"), gio.Gettext("Seconds the pointer must rest"), st.a11yMouseSettings, "dwell-time", 0.2, 3.0, 0.1)
+        clickGroup.AddRow(dwellTimeRow.Row)
+        const dwellThresholdRow = self.bindSpinInt(gio.Gettext("Motion Threshold"), gio.Gettext("Pixels the pointer may move while resting"), st.a11yMouseSettings, "dwell-threshold", 0, 30, 1)
+        clickGroup.AddRow(dwellThresholdRow.Row)
+        var dwellChildren = col.NewVec<sit.WidgetRef>()
+        dwellChildren.Push(dwellTimeRow.Row.AsWidget())
+        dwellChildren.Push(dwellThresholdRow.Row.AsWidget())
+        self.showWith(dwellRow, dwellChildren)
+        page
+    }
+
+    fn bindSwitch(self, row sinty.SwitchRow, settings Option<gio.Settings>, key String, invert bool) void {
+        if !hasKey(settings, key) {
+            row.Action.Row.SetSensitive(false)
+            return
+        }
+        const bound = settings else { return }
+        row.SetActive(bound.GetBoolean(key) != invert)
+        const k1 = text.Copy(key)
+        const k2 = text.Copy(key)
+        discard row.Switch.OnNotify("active", fn() void capture(bound, row, $k1, invert) {
+            if bound.GetBoolean(k1) != (row.Active() != invert) {
+                discard bound.SetBoolean(k1, row.Active() != invert)
+            }
+        })
+        discard bound.OnChanged(key, fn(changed String) void capture(bound, row, $k2, invert) {
+            discard changed
+            const val = bound.GetBoolean(k2) != invert
+            if row.Active() != val { row.SetActive(val) }
+        })
+    }
+
+    fn showWith(self, parent sinty.SwitchRow, children col.Vec<sit.WidgetRef>) void {
+        children.Each(fn(index i32, child sit.WidgetRef) void capture(parent) {
+            discard index
+            child.SetVisible(parent.Active())
+        })
+        var childrenCopy = col.NewVec<sit.WidgetRef>()
+        children.Each(fn(idx i32, child sit.WidgetRef) void capture(&childrenCopy) {
+            discard idx
+            childrenCopy.Push(child)
+        })
+        discard parent.Switch.OnNotify("active", fn() void capture(parent, $childrenCopy) {
+            childrenCopy.Each(fn(index i32, child sit.WidgetRef) void capture(parent) {
+                    discard index
+                    child.SetVisible(parent.Active())
+                })
+        })
+    }
+
+    fn bindSpinInt(self, title String, subtitle String, settings Option<gio.Settings>, key String, min i32, max i32, step i32) sinty.SpinRow {
+        var current = min
+        if hasKey(settings, key) {
+            match settings {
+                Some(bound): { current = bound.GetInt(key) }
+                None: {}
+            }
+        }
+        const row = sinty.NewSpinRow(title, subtitle, f64.From(min), f64.From(max), f64.From(step), f64.From(current))
+        if !hasKey(settings, key) {
+            row.Row.SetSensitive(false)
+            return row
+        }
+        const bound = settings else { return row }
+        const k1 = text.Copy(key)
+        const k2 = text.Copy(key)
+        discard row.Spin.OnValueChanged(fn() void capture(bound, row, $k1) {
+            const val = sinty.TruncateToInt(row.Spin.GetValue())
+            if bound.GetInt(k1) != val { discard bound.SetInt(k1, val) }
+        })
+        discard bound.OnChanged(key, fn(changed String) void capture(bound, row, $k2) {
+            discard changed
+            row.Spin.SetValue(f64.From(bound.GetInt(k2)))
+        })
+        row
+    }
+
+    fn bindSpinUint(self, title String, subtitle String, settings Option<gio.Settings>, key String, min u32, max u32, step u32) sinty.SpinRow {
+        var current = min
+        if hasKey(settings, key) {
+            match settings {
+                Some(bound): { current = bound.GetUint(key) }
+                None: {}
+            }
+        }
+        const row = sinty.NewSpinRow(title, subtitle, f64.From(min), f64.From(max), f64.From(step), f64.From(current))
+        if !hasKey(settings, key) {
+            row.Row.SetSensitive(false)
+            return row
+        }
+        const bound = settings else { return row }
+        const k1 = text.Copy(key)
+        const k2 = text.Copy(key)
+        discard row.Spin.OnValueChanged(fn() void capture(bound, row, $k1) {
+            const val = u32.From(row.Spin.GetValue()) else { 0 }
+            if bound.GetUint(k1) != val { discard bound.SetUint(k1, val) }
+        })
+        discard bound.OnChanged(key, fn(changed String) void capture(bound, row, $k2) {
+            discard changed
+            row.Spin.SetValue(f64.From(bound.GetUint(k2)))
+        })
+        row
+    }
+
+    fn bindSpinDouble(self, title String, subtitle String, settings Option<gio.Settings>, key String, min f64, max f64, step f64) sinty.SpinRow {
+        var current = min
+        if hasKey(settings, key) {
+            match settings {
+                Some(bound): { current = bound.GetDouble(key) }
+                None: {}
+            }
+        }
+        const row = sinty.NewSpinRow(title, subtitle, min, max, step, current)
+        var digits u32 = 0
+        if step < 1.0 { digits = 2 }
+        row.Spin.SetDigits(digits)
+        if !hasKey(settings, key) {
+            row.Row.SetSensitive(false)
+            return row
+        }
+        const bound = settings else { return row }
+        const key1 = text.Copy(key)
+        discard row.Spin.OnValueChanged(fn() void capture(bound, row, $key1) {
+            const val = row.Spin.GetValue()
+            if numeric.Abs(bound.GetDouble(key1) - val) > 0.001 { discard bound.SetDouble(key1, val) }
+        })
+        const key2 = text.Copy(key)
+        discard bound.OnChanged(key, fn(changed String) void capture(bound, row, $key2) {
+            discard changed
+            row.Spin.SetValue(bound.GetDouble(key2))
+        })
+        row
+    }
+
+    fn bindChoice(self, title String, settings Option<gio.Settings>, key String, ids [String], labels [String]) sinty.SelectionRow {
+        const count = i32.From(len(ids)) else { 0 }
+        var current = text.Copy(labels[0])
+        if hasKey(settings, key) {
+            match settings {
+                Some(bound): {
+                    const val = bound.GetString(key)
+                    var i = 0
+                    while i < count {
+                        const slot = usize.From(i) else { 0 }
+                        if ids[slot] == val {
+                            current = text.Copy(labels[slot])
+                        }
+                        i += 1
+                    }
+                }
+                None: {}
+            }
+        }
+        const row = sinty.NewSelectionRow(title, textListOf(labels), current)
+        if !hasKey(settings, key) {
+            row.Row().SetSensitive(false)
+            return row
+        }
+        const bound = settings else { return row }
+        const key1 = text.Copy(key)
+        var ids1 = texts.NewList()
+        var labels1 = texts.NewList()
+        var index = 0
+        while index < count {
+            const slot = usize.From(index) else { 0 }
+            ids1.Append(text.Copy(ids[slot]))
+            labels1.Append(text.Copy(labels[slot]))
+            index += 1
+        }
+        const key2 = text.Copy(key)
+        const count2 = count
+        row.OnSelected(fn(item String) void capture(bound, $key1, $ids1, $labels1, count2) {
+            var i = 0
+            while i < count2 {
+                if labels1.At(i) == item && bound.GetString(key1) != ids1.At(i) {
+                    discard bound.SetString(key1, ids1.At(i))
+                }
+                i += 1
+            }
+        })
+        const ids2 = textListOf(ids)
+        const labels2 = textListOf(labels)
+        discard bound.OnChanged(key, fn(changed String) void capture(row, bound, $key2, $ids2, $labels2, count2) {
+            discard changed
+            const val = bound.GetString(key2)
+            var i = 0
+            while i < count2 {
+                if ids2.At(i) == val {
+                    row.SetCurrentValue(labels2.At(i))
+                }
+                i += 1
+            }
+        })
+        row
+    }
+
+    fn getSettings(self, schema String) Option<gio.Settings> {
+        sinty.SafeSettings(schema)
+    }
+
+    fn share(self) AccessibilityPage { AccessibilityPage { Page = self.Page } }
+}
+
+/// new SidebarPages.AccessibilityPage(view).
+fn NewAccessibilityPage(sv SettingsView) AccessibilityPage {
+    const page = NewSettingsPage(gio.Gettext("Accessibility"))
+    const accPage = AccessibilityPage { Page = page }
+    discard page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+    const ifaceSettings = accPage.getSettings("org.gnome.desktop.interface")
+    const a11yIfaceSettings = accPage.getSettings("org.gnome.desktop.a11y.interface")
+    const wmSettings = accPage.getSettings("org.gnome.desktop.wm.preferences")
+    const a11yKbSettings = accPage.getSettings("org.gnome.desktop.a11y.keyboard")
+    const a11yMouseSettings = accPage.getSettings("org.gnome.desktop.a11y.mouse")
+    const magnifierSettings = accPage.getSettings("org.gnome.desktop.a11y.magnifier")
+    const applicationsSettings = accPage.getSettings("org.gnome.desktop.a11y.applications")
+    const keyboardSettings = accPage.getSettings("org.gnome.desktop.peripherals.keyboard")
+    const mouseSettings = accPage.getSettings("org.gnome.desktop.peripherals.mouse")
+    const soundSettings = accPage.getSettings("org.gnome.desktop.sound")
+    const desktopSettings = gio.NewSettings("dev.sinty.desktop")
+    const subpages = NewSettingsSubpages(sv, page, "accessibility")
+    const k = accPage.key()
+    accessibilityPages.Edit(fn(&t col.Map<accessibilityPageState>) void capture(k, sv, ifaceSettings, a11yIfaceSettings, wmSettings, a11yKbSettings, a11yMouseSettings, magnifierSettings, applicationsSettings, keyboardSettings, mouseSettings, soundSettings, desktopSettings, subpages) {
+        t.Set(text.Copy(k), accessibilityPageState {
+            sv = sv ifaceSettings = ifaceSettings a11yIfaceSettings = a11yIfaceSettings wmSettings = wmSettings
+            a11yKbSettings = a11yKbSettings a11yMouseSettings = a11yMouseSettings magnifierSettings = magnifierSettings
+            applicationsSettings = applicationsSettings keyboardSettings = keyboardSettings mouseSettings = mouseSettings
+            soundSettings = soundSettings desktopSettings = desktopSettings subpages = subpages.Clone() readerLink = .None
+        })
+    })
+
+    const generalGroup = sinty.NewPreferencesGroup(gio.Gettext("General"))
+    page.AddGroup(generalGroup.Root)
+    const menuRow = sinty.NewSwitchRow(gio.Gettext("Always Show Accessibility Menu"), gio.Gettext("Show the accessibility menu in the top bar"), false)
+    accPage.bindSwitch(menuRow, .Some(desktopSettings), "accessibility-menu", false)
+    generalGroup.AddRow(menuRow.Action.Row)
+    const keyboardEnableRow = sinty.NewSwitchRow(gio.Gettext("Enable by Keyboard"), gio.Gettext("Press Shift five times for sticky keys, hold it for slow keys"), false)
+    accPage.bindSwitch(keyboardEnableRow, a11yKbSettings, "enable", false)
+    generalGroup.AddRow(keyboardEnableRow.Action.Row)
+
+    const visionGroup = sinty.NewPreferencesGroup(gio.Gettext("Vision"))
+    page.AddGroup(visionGroup.Root)
+    const readerPage = NewScreenReaderPage(sv, applicationsSettings)
+    const readerLink = subpages.share().Link(gio.Gettext("Screen Reader"), "", "preferences-desktop-accessibility-symbolic", readerPage.Page, "accessibility-screen-reader")
+    accPage.change(fn(&s accessibilityPageState) void capture(readerLink) { s.readerLink = .Some(readerLink) })
+    visionGroup.AddRow(readerLink.Row)
+    accPage.updateReaderSubtitle()
+    const voicePage = NewSpokenVoicePage(sv)
+    const voiceLink = subpages.share().Link(gio.Gettext("Spoken Voice"), gio.Gettext("Automatic"), "audio-speakers-symbolic", voicePage.Page, "accessibility-voice")
+    discard voicePage.OnSummaryChanged(fn(summary String) void capture(voiceLink) { voiceLink.SetSubtitle(summary) })
+    visionGroup.AddRow(voiceLink.Row)
+    if hasKey(applicationsSettings, "screen-reader-enabled") {
+        match applicationsSettings {
+            Some(appSettings): {
+                discard appSettings.OnChanged("screen-reader-enabled", fn(changed String) void capture(accPage) {
+                    discard changed
+                    accPage.updateReaderSubtitle()
+                })
+            }
+            None: {}
+        }
+    }
+    visionGroup.AddRow(subpages.share().Link(gio.Gettext("Seeing"), gio.Gettext("Contrast, motion, text size, cursor and color filters"), "display-brightness-symbolic", accPage.buildSeeingPage(), "accessibility-seeing").Row)
+    visionGroup.AddRow(subpages.share().Link(gio.Gettext("Zoom"), gio.Gettext("Magnify the screen around the pointer"), "zoom-in-symbolic", accPage.buildZoomPage(), "accessibility-zoom").Row)
+
+    const inputGroup = sinty.NewPreferencesGroup(gio.Gettext("Hearing and Input"))
+    page.AddGroup(inputGroup.Root)
+    inputGroup.AddRow(subpages.share().Link(gio.Gettext("Hearing"), gio.Gettext("Visual alerts, sound keys and mono audio"), "audio-volume-high-symbolic", accPage.buildHearingPage(), "accessibility-hearing").Row)
+    inputGroup.AddRow(subpages.share().Link(gio.Gettext("Typing"), gio.Gettext("Screen keyboard, repeat, sticky, slow and bounce keys"), "input-keyboard-symbolic", accPage.buildTypingPage(), "accessibility-typing").Row)
+    inputGroup.AddRow(subpages.share().Link(gio.Gettext("Pointing and Clicking"), gio.Gettext("Mouse keys, hover click and double-click delay"), "input-mouse-symbolic", accPage.buildPointingPage(), "accessibility-pointing").Row)
+    inputGroup.AddRow(subpages.share().Link(gio.Gettext("Hands-free Control"), gio.Gettext("Control the pointer with hand gestures"), "input-touchpad-symbolic", accPage.buildHandsPage(), "accessibility-hands").Row)
+    discard page.Root.OnDestroy(fn() void capture($k) {
+        accessibilityPages.Edit(fn(&t col.Map<accessibilityPageState>) void capture(k) { discard t.Remove(k) })
+    })
+    accPage
+}

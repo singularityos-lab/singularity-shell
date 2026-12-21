@@ -1,0 +1,1349 @@
+package shell
+
+import std.bytes as bytes
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import std.json as tree
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.fs
+import std.path
+import std.format
+import std.text
+import texts
+import xdg
+
+fn stageWindowCopy(win AppSystemWindow) AppSystemWindow {
+    AppSystemWindow { key = text.Copy(win.key) }
+}
+
+fn stageCopyOrder(order col.Vec<u32>) col.Vec<u32> {
+    var copy = col.NewVec<u32>()
+    order.Each(fn(index i32, value u32) void capture(&copy) {
+        discard index
+        copy.Push(value)
+    })
+    copy
+}
+
+fn stageOptTextCopy(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+/// StageManager.SETTINGS_KEY.
+fn StageManagerSettingsKey() String { "stage-manager" }
+
+fn stageManagerRefreshSeconds() u32 { 5 }
+
+fn stageManagerThumbMaxW() i32 { 240 }
+
+fn stageManagerThumbMaxH() i32 { 160 }
+
+struct stageManagerState {
+    constructed bool
+    enabled bool
+    lastSwitchUs i64
+    settings Option<gio.Settings>
+    app Option<sit.Application>
+    models col.Map<StageModel>
+    strips col.Map<StageStrip>
+    monitorOrder texts.List
+    monitorOf col.Map<String>
+    windows col.Map<AppSystemWindow>
+    expected col.Map<bool>
+    thumbs col.Map<sit.Texture>
+    tags col.Map<u32>
+    savedActive col.Map<u32>
+    savedOrder col.Map<col.Vec<u32>>
+    refreshId u32
+    saveId u32
+    monitorsId u32
+    switching bool
+    releaseLeftovers bool
+    pendingActivate u32
+    enabledChanged sinty.Handlers
+    thumbnailChanged sinty.HandlersOf<String>
+    setsChanged sinty.HandlersOf<String>
+}
+
+@threadlocal
+var stageManager stageManagerState = stageManagerState {
+    constructed = false enabled = false lastSwitchUs = 0 settings = .None app = .None
+    models = col.NewMap<StageModel>() strips = col.NewMap<StageStrip>()
+    monitorOrder = texts.NewList() monitorOf = col.NewMap<String>()
+    windows = col.NewMap<AppSystemWindow>() expected = col.NewMap<bool>()
+    thumbs = col.NewMap<sit.Texture>() tags = col.NewMap<u32>()
+    savedActive = col.NewMap<u32>() savedOrder = col.NewMap<col.Vec<u32>>()
+    refreshId = 0 saveId = 0 monitorsId = 0 switching = false releaseLeftovers = false pendingActivate = 0
+    enabledChanged = sinty.NewHandlers()
+    thumbnailChanged = sinty.NewHandlersOf<String>()
+    setsChanged = sinty.NewHandlersOf<String>()
+}
+
+/// StageManager.
+struct StageManager {
+    fn share(self) StageManager {
+        discard self
+        StageManager {}
+    }
+}
+
+/// StageManager.get_default.
+fn StageManagerDefault() StageManager {
+    const constructed = stageManager.Edit(fn(&s stageManagerState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        stageManager.Edit(fn(&s stageManagerState) void capture(settings) {
+            s.settings = .Some(settings)
+        })
+    }
+    StageManager {}
+}
+
+/// StageManager.key_for.
+fn StageManagerKeyFor(handle String) String {
+    text.Copy(handle)
+}
+
+fn stageMonitorConnector(monitor sit.Monitor, index i32) String {
+    const conn = monitor.GetConnector() else { return "monitor-" + format.I32(index) }
+    if conn != "" return conn
+    "monitor-" + format.I32(index)
+}
+
+fn stageStatePath() String {
+    path.Join(path.Join(xdg.StateHome(), "singularity"), "stage-groups.json")
+}
+
+methods StageManager {
+    /// StageManager.enabled.
+    fn Enabled(self) bool {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) bool { s.enabled })
+    }
+
+    /// StageManager.last_switch_us.
+    fn LastSwitchUs(self) i64 {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) i64 { s.lastSwitchUs })
+    }
+
+    /// StageManager.notify["enabled"].
+    fn OnEnabledChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        stageManager.Edit(fn(&s stageManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.enabledChanged.Add($callback)
+        })
+    }
+
+    /// StageManager.thumbnail_changed.
+    fn OnThumbnailChanged(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some(handler)
+        stageManager.Edit(fn(&s stageManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.thumbnailChanged.Add($callback)
+        })
+    }
+
+    /// StageManager.sets_changed.
+    fn OnSetsChanged(self, $handler fn(String) void) i32 {
+        discard self
+        var pending Option<fn(String) void> = .Some(handler)
+        stageManager.Edit(fn(&s stageManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.setsChanged.Add($callback)
+        })
+    }
+
+    fn emitEnabledChanged(self) void {
+        discard self
+        const handlers = stageManager.Edit(fn(&s stageManagerState) sinty.HandlerBatch { s.enabledChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        stageManager.Edit(fn(&s stageManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.enabledChanged.Restore($restored)
+        })
+    }
+
+    fn emitThumbnailChanged(self, key String) void {
+        discard self
+        const handlers = stageManager.Edit(fn(&s stageManagerState) sinty.HandlerBatchOf<String> { s.thumbnailChanged.Take() })
+        handlers.Call(key)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        stageManager.Edit(fn(&s stageManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.thumbnailChanged.Restore($restored)
+        })
+    }
+
+    fn emitSetsChanged(self, connector String) void {
+        discard self
+        const handlers = stageManager.Edit(fn(&s stageManagerState) sinty.HandlerBatchOf<String> { s.setsChanged.Take() })
+        handlers.Call(connector)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        stageManager.Edit(fn(&s stageManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.setsChanged.Restore($restored)
+        })
+    }
+
+    /// StageManager.start.
+    fn Start(self, app sit.Application) void {
+        stageManager.Edit(fn(&s stageManagerState) void capture(app) { s.app = .Some(app) })
+        const apps = AppSystemDefault()
+        const mgr = self.share()
+        discard apps.OnAppOpened(fn(handle String, appId String) void capture(mgr) { mgr.onWindowOpened(handle, appId) })
+        discard apps.OnAppClosed(fn(handle String) void capture(mgr) { mgr.onWindowClosed(handle) })
+        discard apps.OnWindowStateChanged(fn(handle String) void capture(mgr) { mgr.onWindowStateChanged(handle) })
+        discard apps.OnWindowFocused(fn(handle Option<String>) void capture(mgr) {
+            match handle {
+                Some(h): mgr.onWindowFocused(h)
+                None: {}
+            }
+        })
+        discard apps.OnWindowOutputChanged(fn(handle String) void capture(mgr) { mgr.onWindowOutputChanged(handle) })
+        discard apps.OnAppTitleChanged(fn(win AppSystemWindow) void capture(mgr) {
+            const key = StageManagerKeyFor(win.Handle())
+            var connector = ""
+            const shouldRebuild = stageManager.Edit(fn(&s stageManagerState) bool capture(key, &connector) {
+                    if !s.enabled return false
+                    if !s.monitorOf.Has(key) return false
+                    discard s.monitorOf.Visit(key, fn(c String) void capture(&connector) { connector = text.Copy(c) })
+                    true
+                })
+            if shouldRebuild { mgr.rebuildStrip(connector, false, false) }
+        })
+        discard apps.OnAppsChanged(fn() void capture(mgr) {
+            if !mgr.Enabled() return
+            const connectors = mgr.stripConnectors()
+            var i = 0
+            while i < connectors.Len() {
+                mgr.rebuildStrip(connectors.At(i), false, false)
+                i += 1
+            }
+        })
+        match sit.DisplayGetDefault() {
+            Some(display): {
+                discard display.OnMonitorsChanged(fn(pos u32, rem u32, added u32) void capture(mgr) {
+                    discard pos
+                    discard rem
+                    discard added
+                    const skip = stageManager.Edit(fn(&s stageManagerState) bool { !s.enabled || s.monitorsId != 0 })
+                    if skip return
+                    const id = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(mgr) {
+                            stageManager.Edit(fn(&s stageManagerState) void { s.monitorsId = 0 })
+                            mgr.syncMonitors()
+                            false
+                        })
+                    stageManager.Edit(fn(&s stageManagerState) void capture(id) { s.monitorsId = id })
+                })
+            }
+            None: {}
+        }
+        const settings = stageManager.Edit(fn(&s stageManagerState) Option<gio.Settings> { s.settings })
+        match settings {
+            Some(st): {
+                discard st.OnChanged(StageManagerSettingsKey(), fn(k String) void capture(mgr) {
+                    discard k
+                    mgr.applySetting()
+                })
+            }
+            None: {}
+        }
+        self.applySetting()
+        if !self.Enabled() && wayland.StageAvailable() {
+            stageManager.Edit(fn(&s stageManagerState) void { s.releaseLeftovers = true })
+            const wins = apps.GetMruWindows()
+            var i = 0
+            while i < wins.Len() {
+                wins.Visit(i, fn(w AppSystemWindow) void capture(mgr) { mgr.releaseLeftover(w.Handle()) })
+                i += 1
+            }
+            discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 10, fn() bool {
+                stageManager.Edit(fn(&s stageManagerState) void { s.releaseLeftovers = false })
+                false
+            })
+        }
+    }
+
+    fn stripConnectors(self) texts.List {
+        discard self
+        var list = texts.NewList()
+        stageManager.Edit(fn(&s stageManagerState) void capture(&list) {
+            s.strips.Each(fn(k String, v StageStrip) void capture(&list) {
+                    discard v
+                    list.Append(text.Copy(k))
+                })
+        })
+        list
+    }
+
+    fn releaseLeftover(self, handle String) void {
+        discard self
+        const st = wayland.StageWindow(handle)
+        if st.Group == 0 return
+        wayland.SetStageGroup(handle, 0)
+        if st.Hidden {
+            wayland.SetStageVisibility(handle, true, sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 })
+        }
+    }
+
+    /// StageManager.request_enabled.
+    fn RequestEnabled(self, on bool) void {
+        discard self
+        const settings = stageManager.Edit(fn(&s stageManagerState) Option<gio.Settings> { s.settings }) else { return }
+        if settings.GetBoolean(StageManagerSettingsKey()) != on {
+            discard settings.SetBoolean(StageManagerSettingsKey(), on)
+        }
+    }
+
+    /// StageManager.monitors.
+    fn Monitors(self) texts.List {
+        discard self
+        var list = texts.NewList()
+        stageManager.Edit(fn(&s stageManagerState) void capture(&list) {
+            var i = 0
+            while i < s.monitorOrder.Len() {
+                list.Append(text.Copy(s.monitorOrder.At(i)))
+                i += 1
+            }
+        })
+        list
+    }
+
+    /// StageManager.model_for.
+    fn ModelFor(self, connector String) Option<StageModel> {
+        discard self
+        var found Option<StageModel> = .None
+        stageManager.Edit(fn(&s stageManagerState) void capture(connector, &found) {
+            discard s.models.Visit(connector, fn(m StageModel) void capture(&found) { found = .Some(m.share()) })
+        })
+        found
+    }
+
+    /// StageManager.monitor_of_window.
+    fn MonitorOfWindow(self, key String) Option<String> {
+        discard self
+        var found Option<String> = .None
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, &found) {
+            discard s.monitorOf.Visit(key, fn(c String) void capture(&found) { found = .Some(text.Copy(c)) })
+        })
+        found
+    }
+
+    /// StageManager.monitor_of_set.
+    fn MonitorOfSet(self, id u32) Option<String> {
+        discard self
+        var found Option<String> = .None
+        stageManager.Edit(fn(&s stageManagerState) void capture(id, &found) {
+            s.models.Each(fn(c String, m StageModel) void capture(id, &found) {
+                    if found.IsSome() return
+                    if m.FindSet(id).IsSome() { found = .Some(text.Copy(c)) }
+                })
+        })
+        found
+    }
+
+    fn applySetting(self) void {
+        const settings = stageManager.Edit(fn(&s stageManagerState) Option<gio.Settings> { s.settings }) else { return }
+        const want = settings.GetBoolean(StageManagerSettingsKey())
+        if want == self.Enabled() return
+        if want {
+            self.enable()
+        } else {
+            self.disable()
+        }
+    }
+
+    fn currentConnectors(self) texts.List {
+        discard self
+        var list = texts.NewList()
+        const display = sit.DisplayGetDefault() else { return list }
+        var monitors = display.GetMonitors()
+        var i = 0
+        while i < monitors.Len() {
+            match monitors.At(i, fn(m sit.Monitor) sit.Monitor { m }) {
+                Some(mon): { list.Append(stageMonitorConnector(mon, i)) }
+                None: {}
+            }
+            i += 1
+        }
+        list
+    }
+
+    /// StageManager.monitor_for_connector.
+    fn MonitorForConnector(self, connector String) Option<sit.Monitor> {
+        discard self
+        const display = sit.DisplayGetDefault() else { return .None }
+        var monitors = display.GetMonitors()
+        var i = 0
+        while i < monitors.Len() {
+            match monitors.At(i, fn(m sit.Monitor) sit.Monitor { m }) {
+                Some(monitor): {
+                    if stageMonitorConnector(monitor, i) == connector return .Some(monitor)
+                }
+                None: {}
+            }
+            i += 1
+        }
+        .None
+    }
+
+    fn primaryConnector(self) String {
+        const first = stageManager.Edit(fn(&s stageManagerState) Option<String> {
+            if s.monitorOrder.Len() > 0 return .Some(text.Copy(s.monitorOrder.At(0)))
+            .None
+        })
+        match first {
+            Some(c): { return c }
+            None: {}
+        }
+        const list = self.currentConnectors()
+        if list.Len() > 0 return list.At(0)
+        ""
+    }
+
+    fn connectorFor(self, win AppSystemWindow) String {
+        match wayland.WindowMonitor(win.Handle()) {
+            Some(monitor): {
+                match sit.DisplayGetDefault() {
+                    Some(display): {
+                        var monitors = display.GetMonitors()
+                        const monConn = monitor.GetConnector()
+                        var i = 0
+                        while i < monitors.Len() {
+                            match monitors.At(i, fn(m sit.Monitor) sit.Monitor { m }) {
+                                Some(m): {
+                                    const mc = m.GetConnector()
+                                    var matches = false
+                                    match stageOptTextCopy(monConn) {
+                                        Some(a): {
+                                            match mc {
+                                                Some(b): {
+                                                    if text.Equal(a, b) { matches = true }
+                                                }
+                                                None: {}
+                                            }
+                                        }
+                                        None: {}
+                                    }
+                                    if matches {
+                                        const c = stageMonitorConnector(m, i)
+                                        const has = stageManager.Edit(fn(&s stageManagerState) bool capture(c) { s.models.Has(c) })
+                                        if has return c
+                                    }
+                                }
+                                None: {}
+                            }
+                            i += 1
+                        }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        self.primaryConnector()
+    }
+
+    fn ensureModel(self, connector String) StageModel {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) StageModel capture(connector) {
+            if !s.models.Has(connector) {
+                s.models.Set(text.Copy(connector), NewStageModel())
+                if !systemViewListContains(s.monitorOrder, connector) { s.monitorOrder.Append(text.Copy(connector)) }
+            }
+            var found Option<StageModel> = .None
+            discard s.models.Visit(connector, fn(m StageModel) void capture(&found) { found = .Some(m.share()) })
+            const model = found else { NewStageModel() }
+            model
+        })
+    }
+
+    fn ensureStrip(self, connector String) void {
+        const app = stageManager.Edit(fn(&s stageManagerState) Option<sit.Application> { s.app }) else { return }
+        const exists = stageManager.Edit(fn(&s stageManagerState) bool capture(connector) { s.strips.Has(connector) })
+        if exists return
+        const strip = NewStageStrip(app, self.share(), connector)
+        stageManager.Edit(fn(&s stageManagerState) void capture(connector, strip) { s.strips.Set(text.Copy(connector), strip) })
+        strip.Present()
+    }
+
+    fn rebuildStrip(self, connector String, cascade bool, arrive bool) void {
+        const strip = stageManager.Edit(fn(&s stageManagerState) Option<StageStrip> capture(connector) {
+            var found Option<StageStrip> = .None
+            discard s.strips.Visit(connector, fn(st StageStrip) void capture(&found) { found = .Some(st) })
+            found
+        })
+        match strip {
+            Some(st): st.Rebuild(cascade, arrive)
+            None: {}
+        }
+        self.emitSetsChanged(connector)
+    }
+
+    fn slotRect(self, connector String, slot i32) Option<sit.Rectangle> {
+        discard self
+        if slot < 0 return .None
+        const strip = stageManager.Edit(fn(&s stageManagerState) Option<StageStrip> capture(connector) {
+            var found Option<StageStrip> = .None
+            discard s.strips.Visit(connector, fn(st StageStrip) void capture(&found) { found = .Some(st) })
+            found
+        }) else { return .None }
+        strip.SlotRect(slot)
+    }
+
+    fn resetState(self) void {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) void {
+            s.models = col.NewMap<StageModel>()
+            s.monitorOrder = texts.NewList()
+            s.monitorOf = col.NewMap<String>()
+            s.windows = col.NewMap<AppSystemWindow>()
+            s.thumbs = col.NewMap<sit.Texture>()
+            s.tags = col.NewMap<u32>()
+            s.expected = col.NewMap<bool>()
+        })
+    }
+
+    fn enable(self) void {
+        stageManager.Edit(fn(&s stageManagerState) void {
+            s.releaseLeftovers = false
+            s.enabled = true
+        })
+        self.emitEnabledChanged()
+        self.resetState()
+        self.loadState()
+        const conns = self.currentConnectors()
+        var ci = 0
+        while ci < conns.Len() {
+            discard self.ensureModel(conns.At(ci))
+            ci += 1
+        }
+        const modelCount = stageManager.Edit(fn(&s stageManagerState) i32 { s.models.Len() })
+        if modelCount == 0 { discard self.ensureModel("") }
+        const groups = wayland.StageAvailable()
+        var restored = false
+        const apps = AppSystemDefault()
+        const wins = apps.GetMruWindows()
+        var wi = 0
+        while wi < wins.Len() {
+            const sCap1 = self.share()
+            wins.Visit(wi, fn(win AppSystemWindow) void capture($sCap1, groups, &restored) {
+                if !sCap1.isStageWindow(win) return
+                const key = StageManagerKeyFor(win.Handle())
+                var group u32 = 0
+                var hidden = false
+                if groups {
+                    const st = wayland.StageWindow(win.Handle())
+                    group = st.Group
+                    hidden = st.Hidden
+                }
+                if group != 0 { restored = true }
+                const connector = sCap1.connectorFor(win)
+                const model = sCap1.ensureModel(connector)
+                stageManager.Edit(fn(&s stageManagerState) void capture(key, win, connector) {
+                        s.windows.Set(text.Copy(key), stageWindowCopy(win))
+                        s.monitorOf.Set(text.Copy(key), text.Copy(connector))
+                    })
+                model.RestoreWindow(key, group, win.IsMinimized(), hidden)
+            })
+            wi += 1
+        }
+        var hide = texts.NewList()
+        var show = texts.NewList()
+        const order = self.Monitors()
+        var oi = 0
+        while oi < order.Len() {
+            const connector = order.At(oi)
+            oi += 1
+            const model = self.ModelFor(connector) else { continue }
+            if restored {
+                const plan = model.RestoreFinish(self.savedActive(connector), self.savedOrder(connector))
+                stageAppendTexts(&hide, plan.Hide)
+                stageAppendTexts(&show, plan.Show)
+            } else {
+                stageAppendTexts(&hide, self.splitByApp(model))
+            }
+        }
+        var si = 0
+        while si < order.Len() {
+            const connector = order.At(si)
+            si += 1
+            self.ensureStrip(connector)
+            self.rebuildStrip(connector, true, false)
+        }
+        var hi = 0
+        while hi < hide.Len() {
+            const key = hide.At(hi)
+            hi += 1
+            const connector = self.MonitorOfWindow(key) else { continue }
+            const model = self.ModelFor(connector) else { continue }
+            var slot = -1
+            match model.SetFor(key) {
+                Some(owner): { slot = model.InactiveIndex(owner.Id) }
+                None: {}
+            }
+            self.setHidden(key, true, self.slotRect(connector, slot))
+        }
+        var shi = 0
+        while shi < show.Len() {
+            self.setHidden(show.At(shi), false, .None)
+            shi += 1
+        }
+        self.syncTags()
+        self.scheduleSave()
+        self.refreshThumbnails()
+        const mgr = self.share()
+        const rid = sit.AddTimeoutSeconds(sit.PriorityDefault(), stageManagerRefreshSeconds(), fn() bool capture(mgr) {
+            mgr.refreshThumbnails()
+            true
+        })
+        stageManager.Edit(fn(&s stageManagerState) void capture(rid) { s.refreshId = rid })
+    }
+
+    fn disable(self) void {
+        stageManager.Edit(fn(&s stageManagerState) void { s.enabled = false })
+        self.emitEnabledChanged()
+        const rid = stageManager.Edit(fn(&s stageManagerState) u32 {
+            const id = s.refreshId
+            s.refreshId = 0
+            id
+        })
+        if rid != 0 { discard sit.RemoveSource(rid) }
+        var allToShow = texts.NewList()
+        const sCap2 = self.share()
+        stageManager.Edit(fn(&s stageManagerState) void capture($sCap2, &allToShow) {
+            const sCap3 = sCap2.share()
+            s.models.Each(fn(c String, model StageModel) void capture($sCap3, &allToShow) {
+                    discard c
+                    const allWins = model.AllWindows()
+                    var i = 0
+                    while i < allWins.Len() {
+                        const key = allWins.At(i)
+                        i += 1
+                        match sCap3.WindowFor(key) {
+                            Some(win): wayland.SetStageGroup(win.Handle(), 0)
+                            None: {}
+                        }
+                    }
+                    stageAppendTexts(&allToShow, model.Clear())
+                })
+        })
+        var i = 0
+        while i < allToShow.Len() {
+            self.setHidden(allToShow.At(i), false, .None)
+            i += 1
+        }
+        stageManager.Edit(fn(&s stageManagerState) void {
+            s.strips.Each(fn(c String, strip StageStrip) void {
+                    discard c
+                    CloseLayerWindow(strip.Window)
+                    strip.Destroy()
+                })
+            s.strips = col.NewMap<StageStrip>()
+        })
+        self.resetState()
+        self.deleteState()
+    }
+
+    fn syncMonitors(self) void {
+        if !self.Enabled() return
+        const now = self.currentConnectors()
+        if now.Len() == 0 return
+        var i = 0
+        while i < now.Len() {
+            discard self.ensureModel(now.At(i))
+            i += 1
+        }
+        var gone = texts.NewList()
+        const oldOrder = self.Monitors()
+        var j = 0
+        while j < oldOrder.Len() {
+            const c = oldOrder.At(j)
+            j += 1
+            if !systemViewListContains(now, c) { gone.Append(text.Copy(c)) }
+        }
+        stageManager.Edit(fn(&s stageManagerState) void capture(now) {
+            s.monitorOrder = texts.NewList()
+            var k = 0
+            while k < now.Len() {
+                s.monitorOrder.Append(text.Copy(now.At(k)))
+                k += 1
+            }
+        })
+        const target = now.At(0)
+        var gi = 0
+        while gi < gone.Len() {
+            const connector = gone.At(gi)
+            gi += 1
+            match self.ModelFor(connector) {
+                Some(model): {
+                    const wins = model.AllWindows()
+                    var wi = 0
+                    while wi < wins.Len() {
+                        const key = wins.At(wi)
+                        wi += 1
+                        stageManager.Edit(fn(&s stageManagerState) void capture(key, target) {
+                            s.monitorOf.Set(text.Copy(key), text.Copy(target))
+                        })
+                    }
+                    match self.ModelFor(target) {
+                        Some(targetModel): targetModel.Adopt(model)
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            stageManager.Edit(fn(&s stageManagerState) void capture(connector) {
+                discard s.models.Remove(connector)
+                match s.strips.Remove(connector) {
+                    Some(strip): {
+                        CloseLayerWindow(strip.Window)
+                        strip.Destroy()
+                    }
+                    None: {}
+                }
+            })
+        }
+        var ni = 0
+        while ni < now.Len() {
+            const connector = now.At(ni)
+            ni += 1
+            self.ensureStrip(connector)
+            stageManager.Edit(fn(&s stageManagerState) void capture(connector) {
+                discard s.strips.Visit(connector, fn(strip StageStrip) void { strip.RefreshOrigin() })
+            })
+            self.rebuildStrip(connector, false, false)
+        }
+        var handles = texts.NewList()
+        stageManager.Edit(fn(&s stageManagerState) void capture(&handles) {
+            s.windows.Each(fn(k String, w AppSystemWindow) void capture(&handles) {
+                    discard k
+                    handles.Append(w.Handle())
+                })
+        })
+        var hi = 0
+        while hi < handles.Len() {
+            self.onWindowOutputChanged(handles.At(hi))
+            hi += 1
+        }
+        self.scheduleSave()
+    }
+
+    fn splitByApp(self, model StageModel) texts.List {
+        var hide = texts.NewList()
+        const active = model.Active() else { return hide }
+        if active.Windows.Len() < 2 return hide
+        const leadWin = self.WindowFor(active.Windows.At(0)) else { return hide }
+        const lead = leadWin.AppId()
+        var sets = col.NewMap<u32>()
+        var keys = texts.NewList()
+        stageAppendTexts(&keys, active.Windows)
+        var i = keys.Len() - 1
+        while i >= 0 {
+            const key = keys.At(i)
+            i -= 1
+            const win = self.WindowFor(key) else { continue }
+            const appId = win.AppId()
+            if appId == lead continue
+            var targetSet u32 = 0
+            discard sets.Visit(appId, fn(id u32) void capture(&targetSet) { targetSet = id })
+            const plan = model.MoveWindow(key, targetSet)
+            if !sets.Has(appId) {
+                match model.SetFor(key) {
+                    Some(s): sets.Set(text.Copy(appId), s.Id)
+                    None: {}
+                }
+            }
+            stageAppendTexts(&hide, plan.Hide)
+        }
+        hide
+    }
+
+    fn isStageWindow(self, win AppSystemWindow) bool {
+        discard self
+        const h = win.Handle()
+        if h == "" return false
+        wayland.CanTile(h)
+    }
+
+    /// StageManager.window_for.
+    fn WindowFor(self, key String) Option<AppSystemWindow> {
+        discard self
+        var found Option<AppSystemWindow> = .None
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, &found) {
+            discard s.windows.Visit(key, fn(w AppSystemWindow) void capture(&found) { found = .Some(stageWindowCopy(w)) })
+        })
+        found
+    }
+
+    /// StageManager.thumbnail_for.
+    fn ThumbnailFor(self, key String) Option<sit.Texture> {
+        discard self
+        var found Option<sit.Texture> = .None
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, &found) {
+            discard s.thumbs.Visit(key, fn(t sit.Texture) void capture(&found) { found = .Some(t) })
+        })
+        found
+    }
+
+    fn modelOfWindow(self, key String) Option<StageModel> {
+        const connector = self.MonitorOfWindow(key) else { return .None }
+        self.ModelFor(connector)
+    }
+
+    fn onWindowOpened(self, handle String, appId String) void {
+        discard appId
+        if !self.Enabled() {
+            const rel = stageManager.Edit(fn(&s stageManagerState) bool { s.releaseLeftovers })
+            if rel { self.releaseLeftover(handle) }
+            return
+        }
+        const win = AppSystemDefault().GetWindowByHandle(handle) else { return }
+        if !self.isStageWindow(win) return
+        const key = StageManagerKeyFor(handle)
+        const already = stageManager.Edit(fn(&s stageManagerState) bool capture(key) { s.monitorOf.Has(key) })
+        if already return
+        const connector = self.connectorFor(win)
+        const model = self.ensureModel(connector)
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, win, connector) {
+            s.windows.Set(text.Copy(key), stageWindowCopy(win))
+            s.monitorOf.Set(text.Copy(key), text.Copy(connector))
+        })
+        var group u32 = 0
+        var hidden = false
+        if wayland.StageAvailable() {
+            const st = wayland.StageWindow(handle)
+            group = st.Group
+            hidden = st.Hidden
+        }
+        if group != 0 {
+            model.RestoreWindow(key, group, win.IsMinimized(), hidden)
+            var keep = self.savedActive(connector)
+            match model.Active() {
+                Some(a): {
+                    if a.Windows.Len() > 0 { keep = a.Id }
+                }
+                None: {}
+            }
+            const plan = model.RestoreFinish(keep, self.savedOrder(connector))
+            var hi = 0
+            while hi < plan.Hide.Len() {
+                const k = plan.Hide.At(hi)
+                hi += 1
+                var slot = -1
+                match model.SetFor(k) {
+                    Some(owner): { slot = model.InactiveIndex(owner.Id) }
+                    None: {}
+                }
+                self.setHidden(k, true, self.slotRect(connector, slot))
+            }
+            var si = 0
+            while si < plan.Show.Len() {
+                self.setHidden(plan.Show.At(si), false, .None)
+                si += 1
+            }
+        } else {
+            discard model.AddWindow(key)
+        }
+        self.syncTags()
+        self.scheduleSave()
+        self.rebuildStrip(connector, false, false)
+    }
+
+    fn onWindowClosed(self, handle String) void {
+        if !self.Enabled() return
+        const key = StageManagerKeyFor(handle)
+        const model = self.modelOfWindow(key) else { return }
+        const connector = self.MonitorOfWindow(key) else { return }
+        model.RemoveWindow(key)
+        stageManager.Edit(fn(&s stageManagerState) void capture(key) {
+            discard s.windows.Remove(key)
+            discard s.thumbs.Remove(key)
+            discard s.expected.Remove(key)
+            discard s.tags.Remove(key)
+            discard s.monitorOf.Remove(key)
+        })
+        self.scheduleSave()
+        self.rebuildStrip(connector, false, false)
+    }
+
+    fn onWindowOutputChanged(self, handle String) void {
+        const skip = stageManager.Edit(fn(&s stageManagerState) bool { !s.enabled || s.switching })
+        if skip return
+        const key = StageManagerKeyFor(handle)
+        const from = self.MonitorOfWindow(key) else { return }
+        const win = self.WindowFor(key) else { return }
+        const to = self.connectorFor(win)
+        if from == to return
+        const source = self.ModelFor(from) else { return }
+        const wasHidden = source.IsHidden(key)
+        source.RemoveWindow(key)
+        const dest = self.ensureModel(to)
+        discard dest.AddWindow(key)
+        if win.IsMinimized() && !wasHidden { dest.SetUserMinimized(key, true) }
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, to) { s.monitorOf.Set(text.Copy(key), text.Copy(to)) })
+        if wasHidden { self.setHidden(key, false, .None) }
+        self.syncTags()
+        self.scheduleSave()
+        self.rebuildStrip(from, false, false)
+        self.rebuildStrip(to, false, false)
+    }
+
+    fn onWindowStateChanged(self, handle String) void {
+        if !self.Enabled() return
+        const key = StageManagerKeyFor(handle)
+        const model = self.modelOfWindow(key) else { return }
+        const win = self.WindowFor(key) else { return }
+        const handledExpected = stageManager.Edit(fn(&s stageManagerState) bool capture(key, win) {
+            if !s.expected.Has(key) return false
+            var want = false
+            discard s.expected.Visit(key, fn(v bool) void capture(&want) { want = v })
+            if want == win.IsMinimized() {
+                discard s.expected.Remove(key)
+                return true
+            }
+            false
+        })
+        if handledExpected return
+        const owner = model.SetFor(key) else { return }
+        match model.Active() {
+            Some(act): {
+                if act.Id == owner.Id {
+                    model.SetUserMinimized(key, win.IsMinimized())
+                    return
+                }
+            }
+            None: {}
+        }
+        if !win.IsMinimized() {
+            model.MarkShown(key)
+            self.activateLater(owner.Id)
+        }
+    }
+
+    fn onWindowFocused(self, handle String) void {
+        const skip = stageManager.Edit(fn(&s stageManagerState) bool { !s.enabled || s.switching })
+        if skip || handle == "" return
+        const key = StageManagerKeyFor(handle)
+        const model = self.modelOfWindow(key) else { return }
+        const owner = model.SetFor(key) else { return }
+        match model.Active() {
+            Some(act): {
+                if act.Id == owner.Id return
+            }
+            None: {}
+        }
+        const win = self.WindowFor(key) else { return }
+        if win.IsMinimized() return
+        const expTrue = stageManager.Edit(fn(&s stageManagerState) bool capture(key) {
+            var v = false
+            discard s.expected.Visit(key, fn(b bool) void capture(&v) { v = b })
+            v
+        })
+        if expTrue return
+        self.activateLater(owner.Id)
+    }
+
+    fn activateLater(self, id u32) void {
+        const prev = stageManager.Edit(fn(&s stageManagerState) u32 {
+            const p = s.pendingActivate
+            s.pendingActivate = 0
+            p
+        })
+        if prev != 0 { discard sit.RemoveSource(prev) }
+        const mgr = self.share()
+        const pending = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(mgr, id) {
+            stageManager.Edit(fn(&s stageManagerState) void { s.pendingActivate = 0 })
+            mgr.Activate(id)
+            false
+        })
+        stageManager.Edit(fn(&s stageManagerState) void capture(pending) { s.pendingActivate = pending })
+    }
+
+    /// StageManager.activate.
+    fn Activate(self, id u32) void {
+        if !self.Enabled() return
+        const connector = self.MonitorOfSet(id) else { return }
+        const model = self.ModelFor(connector) else { return }
+        const target = model.FindSet(id) else { return }
+        discard target
+        match model.Active() {
+            Some(act): {
+                if act.Id == id return
+            }
+            None: {}
+        }
+        const t0 = gio.GetMonotonicTime()
+        stageManager.Edit(fn(&s stageManagerState) void { s.switching = true })
+        const fromSlot = model.InactiveIndex(id)
+        const fromRect = self.slotRect(connector, fromSlot)
+        const previous = model.Active()
+        var hadPrevious = false
+        match previous {
+            Some(prev): {
+                hadPrevious = prev.Windows.Len() > 0
+                self.captureNow(prev.Windows)
+            }
+            None: {}
+        }
+        const plan = model.Activate(id)
+        const toRect = self.slotRect(connector, 0)
+        var hi = 0
+        while hi < plan.Hide.Len() {
+            self.setHidden(plan.Hide.At(hi), true, toRect)
+            hi += 1
+        }
+        const orderedShow = self.orderForRestore(plan.Show)
+        var si = 0
+        while si < orderedShow.Len() {
+            self.setHidden(orderedShow.At(si), false, fromRect)
+            si += 1
+        }
+        self.rebuildStrip(connector, false, hadPrevious)
+        stageManager.Edit(fn(&s stageManagerState) void capture(t0) {
+            s.switching = false
+            s.lastSwitchUs = gio.GetMonotonicTime() - t0
+        })
+        self.syncTags()
+        self.scheduleSave()
+    }
+
+    /// StageManager.move_window.
+    fn MoveWindow(self, key String, targetId u32, connector Option<String>) void {
+        if !self.Enabled() return
+        const home = self.MonitorOfWindow(key) else { return }
+        match connector {
+            Some(c): {
+                if c != home return
+            }
+            None: {}
+        }
+        if targetId != 0 {
+            match self.MonitorOfSet(targetId) {
+                Some(m): {
+                    if m != home return
+                }
+                None: { return }
+            }
+        }
+        const model = self.ModelFor(home) else { return }
+        const source = model.SetFor(key)
+        var fromSlot = -1
+        var isActive = false
+        match source {
+            Some(src): {
+                fromSlot = model.InactiveIndex(src.Id)
+                match model.Active() {
+                    Some(act): {
+                        if act.Id == src.Id { isActive = true }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const fromRect = self.slotRect(home, fromSlot)
+        if isActive {
+            var single = texts.NewList()
+            single.Append(text.Copy(key))
+            self.captureNow(single)
+        }
+        const plan = model.MoveWindow(key, targetId)
+        const dest = model.SetFor(key)
+        var toSlot = -1
+        match dest {
+            Some(d): { toSlot = model.InactiveIndex(d.Id) }
+            None: {}
+        }
+        const toRect = self.slotRect(home, toSlot)
+        var hi = 0
+        while hi < plan.Hide.Len() {
+            self.setHidden(plan.Hide.At(hi), true, toRect)
+            hi += 1
+        }
+        var si = 0
+        while si < plan.Show.Len() {
+            self.setHidden(plan.Show.At(si), false, fromRect)
+            si += 1
+        }
+        self.rebuildStrip(home, false, false)
+        self.syncTags()
+        self.scheduleSave()
+    }
+
+    fn orderForRestore(self, keys texts.List) texts.List {
+        discard self
+        var ordered = texts.NewList()
+        const mru = AppSystemDefault().GetMruWindows()
+        var i = mru.Len() - 1
+        while i >= 0 {
+            mru.Visit(i, fn(win AppSystemWindow) void capture(keys, &ordered) {
+                const k = StageManagerKeyFor(win.Handle())
+                if systemViewListContains(keys, k) { ordered.Append($k) }
+            })
+            i -= 1
+        }
+        var j = 0
+        while j < keys.Len() {
+            const k = keys.At(j)
+            j += 1
+            if !systemViewListContains(ordered, k) { ordered.Append(text.Copy(k)) }
+        }
+        ordered
+    }
+
+    fn setHidden(self, key String, hidden bool, rect Option<sit.Rectangle>) void {
+        const win = self.WindowFor(key) else { return }
+        if win.IsMinimized() == hidden return
+        stageManager.Edit(fn(&s stageManagerState) void capture(key, hidden) { s.expected.Set(text.Copy(key), hidden) })
+        const bounds = match rect {
+            Some(r): r
+            None: sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 }
+        }
+        wayland.SetStageVisibility(win.Handle(), !hidden, bounds)
+    }
+
+    fn syncTags(self) void {
+        const order = self.Monitors()
+        var oi = 0
+        while oi < order.Len() {
+            const model = self.ModelFor(order.At(oi)) else {
+                oi += 1
+                continue
+            }
+            oi += 1
+            const allWins = model.AllWindows()
+            var wi = 0
+            while wi < allWins.Len() {
+                const key = allWins.At(wi)
+                wi += 1
+                var tag u32 = 0
+                match model.SetFor(key) {
+                    Some(owner): { tag = owner.Id }
+                    None: {}
+                }
+                const unchanged = stageManager.Edit(fn(&s stageManagerState) bool capture(key, tag) {
+                    if !s.tags.Has(key) return false
+                    var prev u32 = 0
+                    discard s.tags.Visit(key, fn(v u32) void capture(&prev) { prev = v })
+                    prev == tag
+                })
+                if unchanged continue
+                const win = self.WindowFor(key) else { continue }
+                wayland.SetStageGroup(win.Handle(), tag)
+                stageManager.Edit(fn(&s stageManagerState) void capture(key, tag) { s.tags.Set(text.Copy(key), tag) })
+            }
+        }
+    }
+
+    fn savedActive(self, connector String) u32 {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) u32 capture(connector) {
+            var found u32 = 0
+            discard s.savedActive.Visit(connector, fn(v u32) void capture(&found) { found = v })
+            found
+        })
+    }
+
+    fn savedOrder(self, connector String) Option<col.Vec<u32>> {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) Option<col.Vec<u32>> capture(connector) {
+            var found Option<col.Vec<u32>> = .None
+            discard s.savedOrder.Visit(connector, fn(v col.Vec<u32>) void capture(&found) { found = .Some(stageCopyOrder(v)) })
+            found
+        })
+    }
+
+    fn loadState(self) void {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) void {
+            s.savedActive = col.NewMap<u32>()
+            s.savedOrder = col.NewMap<col.Vec<u32>>()
+        })
+        const content = shellReadTextSync(stageStatePath()) else { return }
+        const parsed = tree.Parse(content) else { return }
+        var rootValue = match parsed {
+            Object(o): o
+            _: { return }
+        }
+        var rootMembers = json.MembersOf($rootValue)
+        const monitorsVal = rootMembers.Take("monitors") else { return }
+        var monitorsObj = match monitorsVal {
+            Object(o): o
+            _: { return }
+        }
+        while monitorsObj.Len() > 0 {
+            const memberOpt = monitorsObj.PopFront()
+            const member = memberOpt else { break }
+            const tree.ObjectEntry { Key as memberKey Value as memberValue } = member
+            const connector = text.Copy(memberKey)
+            var entryObj = match memberValue {
+                Object(o): o
+                _: { continue }
+            }
+            var mentry = json.MembersOf($entryObj)
+            var activeId u32 = 0
+            match mentry.Take("active") {
+                Some(av): {
+                    const parsedId = u32.From(json.IntOf(av)) else { 0 }
+                    activeId = parsedId
+                }
+                None: {}
+            }
+            var order = col.NewVec<u32>()
+            match mentry.Take("order") {
+                Some(ov): {
+                    var arr = match ov {
+                        Array(a): a
+                        _: { tree.NewArray() }
+                    }
+                    while true {
+                        const itemOpt = arr.PopFront()
+                        const item = itemOpt else { break }
+                        const uid = u32.From(json.IntOf(item)) else { 0 }
+                        order.Push(uid)
+                    }
+                }
+                None: {}
+            }
+            stageManager.Edit(fn(&s stageManagerState) void capture(connector, activeId, &order) {
+                s.savedActive.Set(text.Copy(connector), activeId)
+                const moved = replace order with col.NewVec<u32>()
+                s.savedOrder.Set(text.Copy(connector), $moved)
+            })
+        }
+    }
+
+    fn scheduleSave(self) void {
+        const already = stageManager.Edit(fn(&s stageManagerState) bool { s.saveId != 0 })
+        if already return
+        const mgr = self.share()
+        const id = sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool capture(mgr) {
+            stageManager.Edit(fn(&s stageManagerState) void { s.saveId = 0 })
+            mgr.saveState()
+            false
+        })
+        stageManager.Edit(fn(&s stageManagerState) void capture(id) { s.saveId = id })
+    }
+
+    fn saveState(self) void {
+        if !self.Enabled() return
+        var monitors = tree.NewObject()
+        const order = self.Monitors()
+        var i = 0
+        while i < order.Len() {
+            const connector = order.At(i)
+            i += 1
+            const model = self.ModelFor(connector) else { continue }
+            var activeId u32 = 0
+            match model.Active() {
+                Some(a): { activeId = a.Id }
+                None: {}
+            }
+            const setOrder = model.SetOrder()
+            var arr = tree.NewArray()
+            var j = 0
+            while j < setOrder.Len() {
+                setOrder.Visit(j, fn(id u32) void capture(&arr) { arr.Add(tree.Value.Number(format.U32(id))) })
+                j += 1
+            }
+            var entry = tree.NewObject()
+            discard entry.Set("active", tree.Value.Number(format.U32(activeId)))
+            discard entry.Set("order", tree.Value.Array($arr))
+            discard monitors.Set(text.Copy(connector), tree.Value.Object($entry))
+            stageManager.Edit(fn(&s stageManagerState) void capture(connector, activeId, setOrder) {
+                s.savedActive.Set(text.Copy(connector), activeId)
+                s.savedOrder.Set(text.Copy(connector), stageCopyOrder(setOrder))
+            })
+        }
+        var root = tree.NewObject()
+        discard root.Set("monitors", tree.Value.Object($monitors))
+        const stateFile = stageStatePath()
+        discard gio.MkdirWithParents(gio.PathDirname(stateFile), 448)
+        const serialized = tree.Stringify(tree.Value.Object($root)) else { return }
+        match gio.FileSetContents(stateFile, bytes.FromText(serialized)) {
+            Ok: {}
+            Err(problem): { sit.Warning("", "[Stage] could not save groups: " + problem.Message) }
+        }
+    }
+
+    fn deleteState(self) void {
+        discard self
+        stageManager.Edit(fn(&s stageManagerState) void {
+            s.savedActive = col.NewMap<u32>()
+            s.savedOrder = col.NewMap<col.Vec<u32>>()
+        })
+        discard fs.RemoveFile(stageStatePath())
+    }
+
+    fn captureNow(self, keys texts.List) void {
+        var i = 0
+        while i < keys.Len() {
+            self.captureThumb(keys.At(i))
+            i += 1
+        }
+    }
+
+    fn captureThumb(self, key String) void {
+        const win = self.WindowFor(key) else { return }
+        const mgr = self.share()
+        const k = text.Copy(key)
+        PreviewCacheDefault().Request(.Some(win.Handle()), stageManagerThumbMaxW(), stageManagerThumbMaxH(),
+            fn(texture Option<sit.Texture>) void capture($mgr, $k) {
+                const tex = texture else { return }
+                const keep = stageManager.Edit(fn(&s stageManagerState) bool capture(k) { s.enabled && s.windows.Has(k) })
+                if !keep return
+                stageManager.Edit(fn(&s stageManagerState) void capture(k, tex) { s.thumbs.Set(text.Copy(k), tex) })
+                mgr.emitThumbnailChanged(k)
+            })
+    }
+
+    fn refreshThumbnails(self) void {
+        if !self.Enabled() return
+        const order = self.Monitors()
+        var oi = 0
+        while oi < order.Len() {
+            const connector = order.At(oi)
+            oi += 1
+            const mapped = stageManager.Edit(fn(&s stageManagerState) bool capture(connector) {
+                var ok = false
+                discard s.strips.Visit(connector, fn(strip StageStrip) void capture(&ok) { ok = strip.Window.GetMapped() })
+                ok
+            })
+            if !mapped continue
+            const model = self.ModelFor(connector) else { continue }
+            const inactive = model.InactiveSets()
+            var si = 0
+            while si < inactive.Len() {
+                const sCap4 = self.share()
+                inactive.Visit(si, fn(s StageSet) void capture($sCap4) {
+                    sCap4.captureNow(s.Windows)
+                })
+                si += 1
+            }
+        }
+    }
+}
+
+fn stageAppendTexts(&dst texts.List, src texts.List) void {
+    var i = 0
+    while i < src.Len() {
+        dst.Append(text.Copy(src.At(i)))
+        i += 1
+    }
+}

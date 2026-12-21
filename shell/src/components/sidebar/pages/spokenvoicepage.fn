@@ -1,0 +1,793 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn speechBusName() String { "dev.sinty.Speech1" }
+
+fn speechObjectPath() String { "/dev/sinty/Speech1" }
+
+fn speechInterface() String { "dev.sinty.Speech1" }
+
+fn spokenVoiceRemote() services.Remote {
+    services.NewRemote(speechBusName(), speechObjectPath(), speechInterface())
+}
+
+fn option(id String, label String, subtitle String) sinty.AppSettingOption {
+    sinty.AppSettingOption { Id = text.Copy(id) Label = text.Copy(label) Subtitle = text.Copy(subtitle) }
+}
+
+fn systemLanguage() String {
+    var lang = gio.Getenv("LANG")
+    match text.Find(lang, ".") {
+        Some(cut): { lang = texts.Slice(lang, 0, cut) }
+        None: {}
+    }
+    texts.Lower(texts.Replace(lang, "_", "-"))
+}
+
+fn sameLanguage(a String, b String) bool {
+    texts.Split(gio.Utf8Strdown(a), 45).At(0) == texts.Split(b, 45).At(0)
+}
+
+fn capitalize(s String) String {
+    if s == "" return text.Copy(s)
+    const first = texts.RuneAt(s, 0)
+    gio.Utf8Strup(texts.Slice(s, 0, first.Width)) + texts.Slice(s, first.Width, text.ByteLen(s))
+}
+
+fn qualityLabel(quality String) String {
+    if quality == "x_low" { return gio.Gettext("very compact") }
+    if quality == "low" { return gio.Gettext("compact") }
+    if quality == "medium" { return gio.Gettext("good quality") }
+    if quality == "high" { return gio.Gettext("best quality") }
+    text.Copy(quality)
+}
+
+fn spokenVoiceCopyOpt(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+struct spokenVoicePageState {
+    sv SettingsView
+    bus Option<sinty.Bus>
+    syncing bool
+    writeId u32
+    voiceGroup Option<sinty.PreferencesGroup>
+    speechGroup Option<sinty.PreferencesGroup>
+    naturalGroup Option<sinty.PreferencesGroup>
+    missing sinty.StatusPage
+    voiceRow Option<sinty.SelectionRow>
+    rateScale Option<sit.Scale>
+    pitchScale Option<sit.Scale>
+    volumeScale Option<sit.Scale>
+    naturalRows col.Vec<sinty.ActionRow>
+    progressLabels col.Map<sit.Label>
+    installButtons col.Map<sit.Button>
+    voiceOptions col.Vec<sinty.AppSettingOption>
+    cachedRate Option<f64>
+    cachedPitch Option<f64>
+    cachedVolume Option<f64>
+    cachedVoice Option<String>
+    cachedNeural Option<bool>
+    pendingScroll Option<f64>
+    propsWatchId u32
+    progressWatchId u32
+    installedWatchId u32
+
+    fn copy(self) spokenVoicePageState {
+        var nr = col.NewVec<sinty.ActionRow>()
+        var i = 0
+        while i < self.naturalRows.Len() {
+            self.naturalRows.Visit(i, fn(r sinty.ActionRow) void capture(&nr) { nr.Push(r) })
+            i += 1
+        }
+        var pl = col.NewMap<sit.Label>()
+        i = 0
+        while i < self.progressLabels.Len() {
+            const pk = text.Copy(self.progressLabels.KeyAt(i))
+            discard self.progressLabels.Visit(pk, fn(l sit.Label) void capture(&pl, pk) { pl.Set(text.Copy(pk), l) })
+            i += 1
+        }
+        var ib = col.NewMap<sit.Button>()
+        i = 0
+        while i < self.installButtons.Len() {
+            const bk = text.Copy(self.installButtons.KeyAt(i))
+            discard self.installButtons.Visit(bk, fn(b sit.Button) void capture(&ib, bk) { ib.Set(text.Copy(bk), b) })
+            i += 1
+        }
+        var vo = col.NewVec<sinty.AppSettingOption>()
+        i = 0
+        while i < self.voiceOptions.Len() {
+            self.voiceOptions.Visit(i, fn(opt sinty.AppSettingOption) void capture(&vo) {
+                vo.Push(sinty.AppSettingOption { Id = text.Copy(opt.Id) Label = text.Copy(opt.Label) Subtitle = text.Copy(opt.Subtitle) })
+            })
+            i += 1
+        }
+        var cv Option<String> = .None
+        match spokenVoiceCopyOpt(self.cachedVoice) {
+            Some(v): { cv = .Some(text.Copy(v)) }
+            None: {}
+        }
+        spokenVoicePageState {
+            sv = self.sv
+            bus = self.bus
+            syncing = self.syncing
+            writeId = self.writeId
+            voiceGroup = self.voiceGroup
+            speechGroup = self.speechGroup
+            naturalGroup = self.naturalGroup
+            missing = self.missing
+            voiceRow = self.voiceRow
+            rateScale = self.rateScale
+            pitchScale = self.pitchScale
+            volumeScale = self.volumeScale
+            naturalRows = $nr
+            progressLabels = $pl
+            installButtons = $ib
+            voiceOptions = $vo
+            cachedRate = self.cachedRate
+            cachedPitch = self.cachedPitch
+            cachedVolume = self.cachedVolume
+            cachedVoice = cv
+            cachedNeural = self.cachedNeural
+            pendingScroll = self.pendingScroll
+            propsWatchId = self.propsWatchId
+            progressWatchId = self.progressWatchId
+            installedWatchId = self.installedWatchId
+        }
+    }
+}
+
+@threadlocal
+var spokenVoicePages col.Map<spokenVoicePageState> = col.NewMap<spokenVoicePageState>()
+
+@threadlocal
+var spokenVoiceSummaryHandlers col.Map<sinty.HandlersOf<String>> = col.NewMap<sinty.HandlersOf<String>>()
+
+/// SidebarPages.SpokenVoicePage.
+struct SpokenVoicePage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn state(self) Option<spokenVoicePageState> {
+        const k = self.key()
+        var found Option<spokenVoicePageState> = .None
+        spokenVoicePages.Edit(fn(&t col.Map<spokenVoicePageState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s spokenVoicePageState) void capture(&found) { found = .Some(s.copy()) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&spokenVoicePageState) void) void {
+        const k = self.key()
+        spokenVoicePages.Edit(fn(&t col.Map<spokenVoicePageState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s spokenVoicePageState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    /// SpokenVoicePage.summary_changed.
+    fn OnSummaryChanged(self, $handler fn(String) void) i32 {
+        const k = self.key()
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        spokenVoiceSummaryHandlers.Edit(fn(&t col.Map<sinty.HandlersOf<String>>) void capture(k, &pending, &id) {
+            discard t.Edit(k, fn(&hs sinty.HandlersOf<String>) void capture(&pending, &id) {
+                    const callback = replace pending with .None else { return }
+                    id = hs.Add($callback)
+                })
+        })
+        id
+    }
+
+    fn emitSummaryChanged(self, summary String) void {
+        const k = self.key()
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        spokenVoiceSummaryHandlers.Edit(fn(&t col.Map<sinty.HandlersOf<String>>) void capture(k, &batch) {
+            discard t.Edit(k, fn(&hs sinty.HandlersOf<String>) void capture(&batch) {
+                    batch = .Some(hs.Take())
+                })
+        })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(summary)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        spokenVoiceSummaryHandlers.Edit(fn(&t col.Map<sinty.HandlersOf<String>>) void capture(k, &back) {
+            discard t.Edit(k, fn(&hs sinty.HandlersOf<String>) void capture(&back) {
+                    const restored = replace back with .None else { return }
+                    hs.Restore($restored)
+                })
+        })
+    }
+
+    fn slider(self, group sinty.PreferencesGroup, title String, subtitle String, min f64, max f64, step f64, format String, factor f64) sit.Scale {
+        const row = sinty.NewActionRow(title, subtitle)
+        row.Row.SetActivatable(false)
+        const scale = sit.NewScaleWithRange(.Horizontal, min, max, step)
+        scale.SetSizeRequest(160, -1)
+        scale.SetDrawValue(true)
+        scale.SetValuePos(.Right)
+        const fmt = text.Copy(format)
+        scale.SetFormatValueFunc(fn(value f64) String capture($fmt, factor) {
+            gio.StrdupPrintf(fmt, [gio.PrintfF(value * factor)])
+        })
+        const spPage = self.share()
+        const spPageShare1 = spPage.share()
+        discard scale.OnValueChanged(fn() void capture($spPageShare1) { spPageShare1.scheduleWrite() })
+        row.AddSuffix(scale)
+        group.AddRow(row.Row)
+        scale
+    }
+
+    fn connectProxy(self) void {
+        const spPage = self.share()
+        match sinty.SessionBus() {
+            Some(bus): {
+                self.change(fn(&s spokenVoicePageState) void capture(bus) { s.bus = .Some(bus) })
+                const remote = spokenVoiceRemote()
+                const spPageShare4 = spPage.share()
+                const propsId = services.WatchProperties(bus, remote, fn(values sinty.Variant, names texts.List) void capture($spPageShare4) {
+                    discard names
+                    spPageShare4.cacheProperties(values)
+                    spPageShare4.syncValues()
+                })
+                const spPageShare3 = spPage.share()
+                const progressId = services.WatchSignal(bus, remote, "VoiceProgress", fn(parameters sinty.Variant) void capture($spPageShare3) {
+                    spPageShare3.onSignal("VoiceProgress", parameters)
+                })
+                const spPageShare2 = spPage.share()
+                const installedId = services.WatchSignal(bus, remote, "VoiceInstalled", fn(parameters sinty.Variant) void capture($spPageShare2) {
+                    spPageShare2.onSignal("VoiceInstalled", parameters)
+                })
+                self.change(fn(&s spokenVoicePageState) void capture(propsId, progressId, installedId) {
+                    s.propsWatchId = propsId
+                    s.progressWatchId = progressId
+                    s.installedWatchId = installedId
+                })
+                const spPageShare1 = spPage.share()
+                services.GetAllProperties(bus, remote, fn(values Option<sinty.Variant>) void capture($spPageShare1) {
+                    match values {
+                        Some(dict): { spPageShare1.cacheProperties(dict) }
+                        None: {}
+                    }
+                    spPageShare1.refresh()
+                })
+            }
+            None: { self.refresh() }
+        }
+    }
+
+    fn call(self, method String, args sinty.Variant, $done fn(Option<sinty.Variant>) void) void {
+        const st = self.state() else {
+            done(.None)
+            return
+        }
+        const bus = st.bus else {
+            done(.None)
+            return
+        }
+        const methodName = text.Copy(method)
+        services.CallMethod(bus, spokenVoiceRemote(), method, args, fn(reply Option<sinty.Variant>, failure String) void capture($methodName, $done) {
+            if failure != "" {
+                sit.Debug("", gio.StrdupPrintf("SpokenVoicePage: %s: %s", [gio.PrintfS(methodName), gio.PrintfS(failure)]))
+                done(.None)
+                return
+            }
+            done(reply)
+        })
+    }
+
+    fn setPropertyValue(self, name String, value sinty.Variant) void {
+        const st = self.state() else { return }
+        const bus = st.bus else { return }
+        const propertyName = text.Copy(name)
+        services.SetProperty(bus, spokenVoiceRemote(), name, value, fn(problem String) void capture($propertyName) {
+            if problem != "" {
+                sit.Debug("", gio.StrdupPrintf("SpokenVoicePage: %s: %s", [gio.PrintfS(propertyName), gio.PrintfS(problem)]))
+            }
+        })
+        if name == "Voice" && value.Is("s") {
+            const cached = text.Copy(value.Text())
+            self.change(fn(&s spokenVoicePageState) void capture(cached) { s.cachedVoice = .Some(text.Copy(cached)) })
+        }
+        if (name == "Rate" || name == "Pitch" || name == "Volume") && value.Is("d") {
+            const number = value.Double()
+            self.change(fn(&s spokenVoicePageState) void capture(name, number) {
+                if text.Equal(name, "Rate") { s.cachedRate = .Some(number) }
+                if text.Equal(name, "Pitch") { s.cachedPitch = .Some(number) }
+                if text.Equal(name, "Volume") { s.cachedVolume = .Some(number) }
+            })
+        }
+        self.updateSummary()
+    }
+
+    fn cacheProperties(self, values sinty.Variant) void {
+        match values.Lookup("Rate") {
+            Some(value): {
+                if value.Is("d") {
+                    const number = value.Double()
+                    self.change(fn(&s spokenVoicePageState) void capture(number) { s.cachedRate = .Some(number) })
+                }
+            }
+            None: {}
+        }
+        match values.Lookup("Pitch") {
+            Some(value): {
+                if value.Is("d") {
+                    const number = value.Double()
+                    self.change(fn(&s spokenVoicePageState) void capture(number) { s.cachedPitch = .Some(number) })
+                }
+            }
+            None: {}
+        }
+        match values.Lookup("Volume") {
+            Some(value): {
+                if value.Is("d") {
+                    const number = value.Double()
+                    self.change(fn(&s spokenVoicePageState) void capture(number) { s.cachedVolume = .Some(number) })
+                }
+            }
+            None: {}
+        }
+        match values.Lookup("Voice") {
+            Some(value): {
+                if value.Is("s") {
+                    const cached = text.Copy(value.Text())
+                    self.change(fn(&s spokenVoicePageState) void capture(cached) { s.cachedVoice = .Some(text.Copy(cached)) })
+                }
+            }
+            None: {}
+        }
+        match values.Lookup("NeuralVoices") {
+            Some(value): {
+                if value.Is("b") {
+                    const flag = value.Bool()
+                    self.change(fn(&s spokenVoicePageState) void capture(flag) { s.cachedNeural = .Some(flag) })
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn scheduleWrite(self) void {
+        const st = self.state() else { return }
+        if st.syncing return
+        if st.writeId != 0 { discard sit.RemoveSource(st.writeId) }
+        const spPage = self.share()
+        const spPageShare1 = spPage.share()
+        const id = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool capture($spPageShare1) {
+            spPageShare1.change(fn(&s spokenVoicePageState) void { s.writeId = 0 })
+            const onSt = spPageShare1.state() else { return false }
+            const rateScale = onSt.rateScale else { return false }
+            const pitchScale = onSt.pitchScale else { return false }
+            const volumeScale = onSt.volumeScale else { return false }
+            spPageShare1.setPropertyValue("Rate", sinty.VariantDouble(numeric.Round(rateScale.GetValue() * 100.0) / 100.0))
+            spPageShare1.setPropertyValue("Pitch", sinty.VariantDouble(numeric.Round(pitchScale.GetValue() * 100.0) / 100.0))
+            spPageShare1.setPropertyValue("Volume", sinty.VariantDouble(numeric.Round(volumeScale.GetValue() * 100.0) / 100.0))
+            false
+        })
+        self.change(fn(&s spokenVoicePageState) void capture(id) { s.writeId = id })
+    }
+
+    fn cachedDouble(self, name String, fallback f64) f64 {
+        const st = self.state() else { return fallback }
+        if name == "Rate" {
+            match st.cachedRate {
+                Some(value): { return value }
+                None: {}
+            }
+        }
+        if name == "Pitch" {
+            match st.cachedPitch {
+                Some(value): { return value }
+                None: {}
+            }
+        }
+        if name == "Volume" {
+            match st.cachedVolume {
+                Some(value): { return value }
+                None: {}
+            }
+        }
+        fallback
+    }
+
+    fn cachedString(self, name String) String {
+        if name != "Voice" return ""
+        const k = self.key()
+        var out = ""
+        spokenVoicePages.Edit(fn(&t col.Map<spokenVoicePageState>) void capture(k, &out) {
+            discard t.Visit(k, fn(s spokenVoicePageState) void capture(&out) {
+                    match spokenVoiceCopyOpt(s.cachedVoice) {
+                        Some(value): { out = text.Copy(value) }
+                        None: {}
+                    }
+                })
+        })
+        out
+    }
+
+    fn cachedBool(self, name String) bool {
+        if name != "NeuralVoices" return false
+        const st = self.state() else { return false }
+        match st.cachedNeural {
+            Some(value): { return value }
+            None: {}
+        }
+        false
+    }
+
+    fn syncValues(self) void {
+        const st = self.state() else { return }
+        if st.writeId != 0 return
+        const rateScale = st.rateScale else { return }
+        const pitchScale = st.pitchScale else { return }
+        const volumeScale = st.volumeScale else { return }
+        const voiceRow = st.voiceRow else { return }
+        self.change(fn(&s spokenVoicePageState) void { s.syncing = true })
+        rateScale.SetValue(self.cachedDouble("Rate", 1.0))
+        pitchScale.SetValue(self.cachedDouble("Pitch", 1.0))
+        volumeScale.SetValue(self.cachedDouble("Volume", 1.0))
+        voiceRow.SetCurrentValue(self.cachedString("Voice"))
+        self.change(fn(&s spokenVoicePageState) void { s.syncing = false })
+        self.updateSummary()
+    }
+
+    fn refresh(self) void {
+        const spPage = self.share()
+        const spPageShare1 = spPage.share()
+        self.call("ListVoices", sinty.VariantTuple0(), fn(reply Option<sinty.Variant>) void capture($spPageShare1) {
+            const st = spPageShare1.state() else { return }
+            match reply {
+                None: {
+                    st.missing.Root.SetVisible(true)
+                    match st.voiceGroup {
+                        Some(group): group.Root.SetVisible(false)
+                        None: {}
+                    }
+                    match st.speechGroup {
+                        Some(group): group.Root.SetVisible(false)
+                        None: {}
+                    }
+                    match st.naturalGroup {
+                        Some(group): group.Root.SetVisible(false)
+                        None: {}
+                    }
+                }
+                Some(replyValue): {
+                    st.missing.Root.SetVisible(false)
+                    match st.voiceGroup {
+                        Some(group): group.Root.SetVisible(true)
+                        None: {}
+                    }
+                    match st.speechGroup {
+                        Some(group): group.Root.SetVisible(true)
+                        None: {}
+                    }
+                    const lang = systemLanguage()
+                    var natural = col.NewVec<sinty.AppSettingOption>()
+                    var local = col.NewVec<sinty.AppSettingOption>()
+                    var others = col.NewVec<sinty.AppSettingOption>()
+                    const list = replyValue.At(0)
+                    var i = 0
+                    while i < list.Len() {
+                        const row = list.At(i)
+                        i += 1
+                        if row.Len() < 4 continue
+                        const id = text.Copy(row.At(0).Text())
+                        const name = text.Copy(row.At(1).Text())
+                        const language = text.Copy(row.At(2).Text())
+                        const engine = text.Copy(row.At(3).Text())
+                        var label = text.Copy(name)
+                        if engine == "piper" { label = capitalize(name) }
+                        var detail = text.Copy(language)
+                        if engine == "piper" { detail = gio.StrdupPrintf(gio.Gettext("Natural voice, %s"), [gio.PrintfS(language)]) }
+                        const opt = option(id, label, detail)
+                        if engine == "piper" && sameLanguage(language, lang) {
+                            natural.Push($opt)
+                        } else {
+                            if sameLanguage(language, lang) { local.Push($opt) } else { others.Push($opt) }
+                        }
+                    }
+                    var options = col.NewVec<sinty.AppSettingOption>()
+                    options.Push(option("", gio.Gettext("Automatic"), gio.Gettext("A voice for the language of the system")))
+                    natural.Each(fn(index i32, opt sinty.AppSettingOption) void capture(&options) {
+                            discard index
+                            options.Push(sinty.AppSettingOption { Id = text.Copy(opt.Id) Label = text.Copy(opt.Label) Subtitle = text.Copy(opt.Subtitle) })
+                        })
+                    local.Each(fn(index i32, opt sinty.AppSettingOption) void capture(&options) {
+                            discard index
+                            options.Push(sinty.AppSettingOption { Id = text.Copy(opt.Id) Label = text.Copy(opt.Label) Subtitle = text.Copy(opt.Subtitle) })
+                        })
+                    others.Each(fn(index i32, opt sinty.AppSettingOption) void capture(&options) {
+                            discard index
+                            options.Push(sinty.AppSettingOption { Id = text.Copy(opt.Id) Label = text.Copy(opt.Label) Subtitle = text.Copy(opt.Subtitle) })
+                        })
+                    var items = col.NewVec<sinty.SelectionItem>()
+                    options.Each(fn(index i32, opt sinty.AppSettingOption) void capture(&items) {
+                            discard index
+                            items.Push(sinty.SelectionItem { Id = text.Copy(opt.Id) Label = text.Copy(opt.Label) Subtitle = text.Copy(opt.Subtitle) Icon = .None })
+                        })
+                    spPageShare1.change(fn(&s spokenVoicePageState) void capture(options) { s.voiceOptions = col.CloneVec(options) })
+                    spPageShare1.change(fn(&s spokenVoicePageState) void { s.syncing = true })
+                    match st.voiceRow {
+                        Some(voiceRow): voiceRow.SetDetailedItems(items)
+                        None: {}
+                    }
+                    spPageShare1.change(fn(&s spokenVoicePageState) void { s.syncing = false })
+                    spPageShare1.syncValues()
+                    spPageShare1.refreshNatural()
+                }
+            }
+        })
+    }
+
+    fn restoreScrollIfPending(self) void {
+        var scrolledOption Option<f64> = .None
+        self.change(fn(&s spokenVoicePageState) void capture(&scrolledOption) {
+            scrolledOption = s.pendingScroll
+            s.pendingScroll = .None
+        })
+        const scrolled = scrolledOption else { return }
+        const spPage = self.share()
+        const spPageShare1 = spPage.share()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($spPageShare1, scrolled) {
+            spPageShare1.Page.Scroller.GetVadjustment().SetValue(scrolled)
+            false
+        })
+    }
+
+    fn refreshNatural(self) void {
+        const scrolled = self.Page.Scroller.GetVadjustment().GetValue()
+        self.change(fn(&s spokenVoicePageState) void capture(scrolled) { s.pendingScroll = .Some(scrolled) })
+        self.fillNatural()
+    }
+
+    fn fillNatural(self) void {
+        const spPage = self.share()
+        const st = self.state() else { return }
+        const naturalGroup = st.naturalGroup else { return }
+        st.naturalRows.Each(fn(index i32, row sinty.ActionRow) void capture(naturalGroup) {
+            discard index
+            naturalGroup.RemoveRow(row.Row)
+        })
+        self.change(fn(&s spokenVoicePageState) void {
+            s.naturalRows = col.NewVec<sinty.ActionRow>()
+            s.progressLabels.Clear()
+            s.installButtons.Clear()
+        })
+        if !self.cachedBool("NeuralVoices") {
+            naturalGroup.Root.SetVisible(false)
+            self.restoreScrollIfPending()
+            return
+        }
+        naturalGroup.Root.SetVisible(true)
+        const spPageShare3 = spPage.share()
+        self.call("AvailableVoices", sinty.VariantTuple1(sinty.VariantText("")), fn(reply Option<sinty.Variant>) void capture($spPageShare3, naturalGroup) {
+            match reply {
+                None: {
+                    const row = sinty.NewActionRow(gio.Gettext("The list of voices cannot be downloaded right now"), gio.Gettext("Check the connection and open this page again."))
+                    row.Row.SetActivatable(false)
+                    naturalGroup.AddRow(row.Row)
+                    spPageShare3.change(fn(&s spokenVoicePageState) void capture(row) { s.naturalRows.Push(row) })
+                    spPageShare3.restoreScrollIfPending()
+                }
+                Some(replyValue): {
+                    const list = replyValue.At(0)
+                    if list.Len() == 0 {
+                        const row = sinty.NewActionRow(gio.Gettext("No natural voice speaks the language of the system yet"), "")
+                        row.Row.SetActivatable(false)
+                        naturalGroup.AddRow(row.Row)
+                        spPageShare3.change(fn(&s spokenVoicePageState) void capture(row) { s.naturalRows.Push(row) })
+                    }
+                    var i = 0
+                    while i < list.Len() {
+                        const entry = list.At(i)
+                        i += 1
+                        if entry.Len() < 6 continue
+                        const key = text.Copy(entry.At(0).Text())
+                        const name = text.Copy(entry.At(1).Text())
+                        const language = text.Copy(entry.At(2).Text())
+                        const quality = text.Copy(entry.At(3).Text())
+                        const size = entry.At(4).Int64()
+                        const installed = entry.At(5).Bool()
+                        const sizeValue = u64.From(size) else { 0 }
+                        const sizeText = shellFormatSize(sizeValue)
+                        const subtitle = gio.StrdupPrintf("%s, %s, %s", [gio.PrintfS(language), gio.PrintfS(qualityLabel(quality)), gio.PrintfS(sizeText)])
+                        const row = sinty.NewActionRow(capitalize(name), subtitle)
+                        row.Row.SetActivatable(false)
+                        const progress = sit.NewLabel("")
+                        progress.AddCssClass("dim-label")
+                        progress.SetVisible(false)
+                        progress.SetValign(.Center)
+                        row.AddSuffix(progress)
+                        spPageShare3.change(fn(&s spokenVoicePageState) void capture(key, progress) { s.progressLabels.Set(key, progress) })
+                        var buttonLabel = gio.Gettext("Download")
+                        if installed { buttonLabel = gio.Gettext("Remove") }
+                        const btn = sit.NewButtonWithLabel(buttonLabel)
+                        btn.SetValign(.Center)
+                        if installed { btn.AddCssClass("destructive-action") }
+                        const spPageShare2 = spPageShare3.share()
+                        const keyCb = text.Copy(key)
+                        discard btn.OnClicked(fn() void capture($spPageShare2, installed, $keyCb, btn, $progress) {
+                                if installed {
+                                    const spPageShare1 = spPageShare2.share()
+                                    spPageShare2.call("RemoveVoice", sinty.VariantTuple1(sinty.VariantText(keyCb)), fn(reply Option<sinty.Variant>) void capture($spPageShare1) {
+                                            discard reply
+                                            spPageShare1.refresh()
+                                        })
+                                } else {
+                                    btn.SetSensitive(false)
+                                    progress.SetLabel(gio.Gettext("Starting"))
+                                    progress.SetVisible(true)
+                                    spPageShare2.call("InstallVoice", sinty.VariantTuple1(sinty.VariantText(keyCb)), fn(reply Option<sinty.Variant>) void {
+                                            discard reply
+                                        })
+                                }
+                            })
+                        spPageShare3.change(fn(&s spokenVoicePageState) void capture(key, btn) { s.installButtons.Set(key, btn) })
+                        row.AddSuffix(btn)
+                        naturalGroup.AddRow(row.Row)
+                        spPageShare3.change(fn(&s spokenVoicePageState) void capture(row) { s.naturalRows.Push(row) })
+                    }
+                    spPageShare3.restoreScrollIfPending()
+                }
+            }
+        })
+    }
+
+    fn onSignal(self, name String, args sinty.Variant) void {
+        if name == "VoiceProgress" {
+            if args.Len() < 3 return
+            const key = text.Copy(args.At(0).Text())
+            const done = args.At(1).Int64()
+            const total = args.At(2).Int64()
+            if total <= 0 return
+            const st = self.state() else { return }
+            var labelOption Option<sit.Label> = .None
+            discard st.progressLabels.Visit(key, fn(label sit.Label) void capture(&labelOption) { labelOption = .Some(label) })
+            const label = labelOption else { return }
+            const percent = i32.From(done * 100 / total) else { 0 }
+            label.SetLabel(gio.StrdupPrintf("%d%%", [gio.PrintfD(i64.From(percent))]))
+            label.SetVisible(true)
+            return
+        }
+        if name == "VoiceInstalled" {
+            if args.Len() < 3 return
+            const key = text.Copy(args.At(0).Text())
+            const ok = args.At(1).Bool()
+            const error = text.Copy(args.At(2).Text())
+            if ok {
+                self.setPropertyValue("Voice", sinty.VariantText("piper:" + key))
+                self.refresh()
+                return
+            }
+            const st = self.state() else { return }
+            var labelOption Option<sit.Label> = .None
+            discard st.progressLabels.Visit(key, fn(label sit.Label) void capture(&labelOption) { labelOption = .Some(label) })
+            match labelOption {
+                Some(label): {
+                    label.SetLabel(gio.Gettext("Download failed"))
+                    label.SetTooltipText(error)
+                    label.SetVisible(true)
+                }
+                None: {}
+            }
+            var buttonOption Option<sit.Button> = .None
+            discard st.installButtons.Visit(key, fn(btn sit.Button) void capture(&buttonOption) { buttonOption = .Some(btn) })
+            match buttonOption {
+                Some(btn): btn.SetSensitive(true)
+                None: {}
+            }
+        }
+    }
+
+    fn updateSummary(self) void {
+        const st = self.state() else { return }
+        const id = self.cachedString("Voice")
+        var label = gio.Gettext("Automatic")
+        if id != "" {
+            st.voiceOptions.Each(fn(index i32, opt sinty.AppSettingOption) void capture(id, &label) {
+                discard index
+                if opt.Id == id { label = text.Copy(opt.Label) }
+            })
+        }
+        self.emitSummaryChanged(label)
+    }
+
+    fn dispose(self) void {
+        const st = self.state() else { return }
+        const bus = st.bus else { return }
+        if st.propsWatchId != 0 { bus.Unsubscribe(st.propsWatchId) }
+        if st.progressWatchId != 0 { bus.Unsubscribe(st.progressWatchId) }
+        if st.installedWatchId != 0 { bus.Unsubscribe(st.installedWatchId) }
+    }
+
+    fn share(self) SpokenVoicePage { SpokenVoicePage { Page = self.Page } }
+}
+
+/// new SidebarPages.SpokenVoicePage(view).
+fn NewSpokenVoicePage(sv SettingsView) SpokenVoicePage {
+    const page = NewSettingsPage(gio.Gettext("Spoken Voice"))
+    const spPage = SpokenVoicePage { Page = page }
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(sv) { sv.NavigateTo("accessibility") })
+    const missing = sinty.NewStatusPage("audio-speakers", gio.Gettext("Speech Not Available"), gio.Gettext("The speech service of the system is not running, so text cannot be read aloud."))
+    missing.SetCompact(true)
+    missing.Root.SetVisible(false)
+    page.AddWidget(missing.Root)
+    const k = spPage.key()
+    spokenVoiceSummaryHandlers.Edit(fn(&t col.Map<sinty.HandlersOf<String>>) void capture(k) {
+        t.Set(text.Copy(k), sinty.NewHandlersOf<String>())
+    })
+    spokenVoicePages.Edit(fn(&t col.Map<spokenVoicePageState>) void capture(k, sv, missing) {
+        t.Set(text.Copy(k), spokenVoicePageState {
+            sv = sv bus = .None syncing = false writeId = 0 voiceGroup = .None speechGroup = .None naturalGroup = .None
+            missing = missing voiceRow = .None rateScale = .None pitchScale = .None volumeScale = .None
+            naturalRows = col.NewVec<sinty.ActionRow>() progressLabels = col.NewMap<sit.Label>() installButtons = col.NewMap<sit.Button>()
+            voiceOptions = col.NewVec<sinty.AppSettingOption>()
+            cachedRate = .None cachedPitch = .None cachedVolume = .None cachedVoice = .None cachedNeural = .None
+            pendingScroll = .None
+            propsWatchId = 0 progressWatchId = 0 installedWatchId = 0
+        })
+    })
+    const voiceGroup = sinty.NewPreferencesGroup(gio.Gettext("Reading Aloud"))
+    voiceGroup.SetDescription(gio.Gettext("The voice apps use to read text aloud. Automatic picks a voice for the language of the system."))
+    const voiceRow = sinty.NewOptionsSelectionRow(gio.Gettext("Voice"), col.NewVec<sinty.AppSettingOption>(), "")
+    voiceRow.OnSelected(fn(id String) void capture(spPage) {
+        const st = spPage.state() else { return }
+        if st.syncing return
+        spPage.setPropertyValue("Voice", sinty.VariantText(id))
+    })
+    voiceGroup.AddRow(voiceRow.Row())
+    const tryRow = sinty.NewActionRow(gio.Gettext("Try the Voice"), gio.Gettext("Hear a short sentence"))
+    tryRow.Row.SetActivatable(false)
+    const tryBtn = sit.NewButtonWithLabel(gio.Gettext("Play"))
+    tryBtn.SetValign(.Center)
+    discard tryBtn.OnClicked(fn() void capture(spPage, voiceRow) {
+        const current = voiceRow.CurrentValue()
+        spPage.call("Preview", sinty.VariantTuple1(sinty.VariantText(current)), fn(reply Option<sinty.Variant>) void {
+                discard reply
+            })
+    })
+    tryRow.AddSuffix(tryBtn)
+    voiceGroup.AddRow(tryRow.Row)
+    page.AddGroup(voiceGroup.Root)
+    spPage.change(fn(&s spokenVoicePageState) void capture(voiceGroup, voiceRow) {
+        s.voiceGroup = .Some(voiceGroup)
+        s.voiceRow = .Some(voiceRow)
+    })
+    const speechGroup = sinty.NewPreferencesGroup(gio.Gettext("Speech"))
+    const rateScale = spPage.slider(speechGroup, gio.Gettext("Speed"), gio.Gettext("How fast the voice speaks"), 0.5, 2.5, 0.05, "%.2f×", 1.0)
+    const pitchScale = spPage.slider(speechGroup, gio.Gettext("Pitch"), gio.Gettext("How high the voice sounds"), 0.5, 2.0, 0.05, "%.2f×", 1.0)
+    const volumeScale = spPage.slider(speechGroup, gio.Gettext("Volume"), gio.Gettext("How loud the voice is, next to the other sounds"), 0.0, 1.5, 0.05, "%.0f%%", 100.0)
+    page.AddGroup(speechGroup.Root)
+    spPage.change(fn(&s spokenVoicePageState) void capture(speechGroup, rateScale, pitchScale, volumeScale) {
+        s.speechGroup = .Some(speechGroup)
+        s.rateScale = .Some(rateScale)
+        s.pitchScale = .Some(pitchScale)
+        s.volumeScale = .Some(volumeScale)
+    })
+    const naturalGroup = sinty.NewPreferencesGroup(gio.Gettext("Natural Voices"))
+    naturalGroup.SetDescription(gio.Gettext("Voices that sound like a person. Each one is a download of tens of megabytes, checked before it is installed, and then works without a connection."))
+    naturalGroup.Root.SetVisible(false)
+    page.AddGroup(naturalGroup.Root)
+    spPage.change(fn(&s spokenVoicePageState) void capture(naturalGroup) { s.naturalGroup = .Some(naturalGroup) })
+    discard page.Root.OnMap(fn() void capture(spPage) { spPage.refresh() })
+    spPage.connectProxy()
+    const pageKey = text.Copy(k)
+    discard page.Root.OnDestroy(fn() void capture(spPage, $pageKey) {
+        spPage.dispose()
+        spokenVoicePages.Edit(fn(&t col.Map<spokenVoicePageState>) void capture(pageKey) { discard t.Remove(pageKey) })
+    })
+    spPage
+}

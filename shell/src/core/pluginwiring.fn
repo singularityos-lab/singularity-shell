@@ -1,0 +1,227 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import std.text
+
+struct pluginWiringState {
+    hosts col.Map<sit.Window>
+    workspaceClaim Option<ShellSurfaceProvider>
+    workspacesPending bool
+}
+
+@threadlocal
+var pluginWiring pluginWiringState = pluginWiringState {
+    hosts = col.NewMap<sit.Window>()
+    workspaceClaim = .None
+    workspacesPending = false
+}
+
+methods SingularityApp {
+    /// The plugin context as activate() connects it.
+    fn connectPlugins(self) void {
+        const context = PluginManagerDefault().GetContext()
+        const app = self.share()
+        context.QuickTiles().Each(fn(index i32, tile QuickTile) void capture(app) {
+            discard index
+            app.watchTileDetail(tile)
+        })
+        const listener = self.share()
+        discard context.OnEvent(fn(event PluginEvent) void capture($listener) { listener.handlePluginEvent(event) })
+
+        const widgets = sinty.OverviewWidgetRegistryDefault()
+        const store = OverviewWidgetSettingsStore {}
+        const saver = OverviewWidgetSettingsStore {}
+        widgets.SetConfigStore(.Some(sinty.NewOverviewWidgetConfigStore(
+            fn(instanceId String) Option<sinty.Variant> capture($store) { store.LoadConfig(instanceId) },
+            fn(instanceId String, $config Option<sinty.Variant>) void capture($saver) { saver.SaveConfig(instanceId, config) })))
+        const close = self.share()
+        discard widgets.OnCloseOverviewRequested(fn() void capture($close) { close.hideOverview() })
+        sinty.WallpaperProviderRegistryDefault().Add(NewSingularityWallpaperProvider())
+
+        const rebuild = self.share()
+        discard ShellSurfaceRegistryDefault().OnChanged(fn() void capture($rebuild) { rebuild.scheduleShellRecreate() })
+
+        const workspaces = self.share()
+        discard AppSystemDefault().OnWorkspacesChanged(fn() void capture($workspaces) { workspaces.schedulePluginWorkspaces() })
+        self.pushPluginWorkspaces()
+        self.connectPluginNotifications()
+    }
+
+    fn handlePluginEvent(self, event PluginEvent) void {
+        const panel = self.state().Panel
+        match event {
+            QuickTileAdded(tile): self.watchTileDetail(tile)
+            PanelWidgetAdded(placement): {
+                match panel {
+                    Some(found): found.AddWidget(placement.Widget, placement.Alignment)
+                    None: {}
+                }
+            }
+            PanelWidgetRemoved(widget): {
+                match panel {
+                    Some(found): found.RemoveWidget(widget)
+                    None: {}
+                }
+            }
+            ClockSuffixWidgetAdded(widget): {
+                match panel {
+                    Some(found): found.AddClockSuffixWidget(widget)
+                    None: {}
+                }
+            }
+            ClockSuffixWidgetRemoved(widget): {
+                match panel {
+                    Some(found): found.RemoveWidget(widget)
+                    None: {}
+                }
+            }
+            OverviewWidgetAdded(provider): sinty.OverviewWidgetRegistryDefault().Add(provider)
+            OverviewWidgetRemoved(provider): sinty.OverviewWidgetRegistryDefault().Remove(provider)
+            SearchProviderAdded(provider): sinty.SearchProviderRegistryDefault().Add(provider)
+            SearchProviderRemoved(provider): sinty.SearchProviderRegistryDefault().Remove(provider)
+            VpnProviderAdded(provider): sinty.VpnProviderRegistryDefault().Add(provider)
+            VpnProviderRemoved(id): sinty.VpnProviderRegistryDefault().Remove(id)
+            WallpaperProviderAdded(provider): sinty.WallpaperProviderRegistryDefault().Add(provider)
+            WallpaperProviderRemoved(provider): sinty.WallpaperProviderRegistryDefault().Remove(provider)
+            ShellSurfaceProviderAdded(provider): ShellSurfaceRegistryDefault().Add(provider)
+            ShellSurfaceProviderRemoved(provider): ShellSurfaceRegistryDefault().Remove(provider)
+            NotificationDismissRequested(id): SystemMonitorDefault().Notifications().CloseNotification(id)
+            WorkspaceSwitchRequested(index): self.switchPluginWorkspace(index)
+            _: {}
+        }
+    }
+
+    /// Fans the notifications out to the plugins.
+    fn connectPluginNotifications(self) void {
+        discard self
+        const notifications = SystemMonitorDefault().Notifications()
+        discard notifications.OnNewNotification(fn(arrival NotificationArrival) void {
+            PluginManagerDefault().GetContext().EmitNotification(PluginNotification {
+                Id = arrival.Id
+                AppName = text.Copy(arrival.AppName)
+                Summary = text.Copy(arrival.Summary)
+                Body = OneTimeCodeServiceDefault().SafeText(arrival.Id, arrival.Body)
+                Icon = text.Copy(arrival.Icon)
+            })
+        })
+        discard notifications.OnNotificationClosed(fn(closure NotificationClosure) void {
+            PluginManagerDefault().GetContext().EmitNotificationClosed(closure.Id, closure.Reason)
+        })
+    }
+
+    /// Creates the sidebar for a tile that opens its page before the sidebar exists.
+    fn watchTileDetail(self, tile QuickTile) void {
+        const app = self.share()
+        const id = tile.id
+        discard tile.OnEvent(fn(event QuickTileEvent) void capture($app, id) {
+            match event {
+                DetailPageRequested: {
+                    if app.state().Sidebar.IsSome() return
+                    app.ensureSidebar()
+                    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(id) {
+                        QuickTile { id = id }.OpenDetailPage()
+                        false
+                    })
+                }
+                _: {}
+            }
+        })
+    }
+
+    fn schedulePluginWorkspaces(self) void {
+        const waiting = pluginWiring.Edit(fn(&s pluginWiringState) bool {
+                const before = s.workspacesPending
+                s.workspacesPending = true
+                before
+            })
+        if waiting return
+        const app = self.share()
+        sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($app) {
+            pluginWiring.Edit(fn(&s pluginWiringState) void { s.workspacesPending = false })
+            app.pushPluginWorkspaces()
+            false
+        })
+    }
+
+    fn pushPluginWorkspaces(self) void {
+        discard self
+        var list = col.NewVec<WorkspaceDescriptor>()
+        AppSystemDefault().GetWorkspacesForMonitor(.None).Each(fn(index i32, workspace AppSystemWorkspace) void capture(&list) {
+            list.Push(WorkspaceDescriptor { Name = workspace.Name() Active = workspace.Active() Index = index })
+        })
+        PluginManagerDefault().GetContext().UpdateWorkspaces($list)
+    }
+
+    fn switchPluginWorkspace(self, target i32) void {
+        discard self
+        const system = AppSystemDefault()
+        system.GetWorkspacesForMonitor(.None).Each(fn(index i32, workspace AppSystemWorkspace) void capture(system, target) {
+            if index == target { system.ActivateWorkspace(workspace) }
+        })
+    }
+
+    /// Hands a claimed role over to its provider.
+    fn activateShellSurface(self, role ShellRole) void {
+        const provider = ShellSurfaceRegistryDefault().Claimant(role) else { return }
+        var target = PanelFindPrimaryMonitor()
+        if target.IsNone() {
+            mainMonitors().Visit(0, fn(monitor sit.Monitor) void capture(&target) { target = .Some(monitor) })
+        }
+        const monitor = target else { return }
+        match provider.Mode {
+            ContentInjection: {
+                const host = NewShellSurfaceHost(self.App, provider, monitor)
+                const window = host.Window
+                pluginWiring.Edit(fn(&s pluginWiringState) void capture(role, window) { s.hosts.Set(ShellRoleKey(role), window) })
+            }
+            SurfaceOwnership: provider.SurfaceActivate(monitor)
+        }
+    }
+
+    fn teardownShellSurface(self, role ShellRole) void {
+        discard self
+        const held = pluginWiring.Edit(fn(&s pluginWiringState) Option<sit.Window> capture(role) { s.hosts.Remove(ShellRoleKey(role)) })
+        match held {
+            Some(window): window.Destroy()
+            None: {}
+        }
+        const provider = ShellSurfaceRegistryDefault().Claimant(role) else { return }
+        if provider.Mode != ShellSurfaceMode.SurfaceOwnership return
+        mainMonitors().Each(fn(index i32, monitor sit.Monitor) void capture(provider) {
+            discard index
+            provider.SurfaceDeactivate(monitor)
+        })
+    }
+
+    /// Lets the provider that claims role toggle its surface.
+    fn toggleClaimed(self, role ShellRole) bool {
+        discard self
+        const provider = ShellSurfaceRegistryDefault().Claimant(role) else { return false }
+        provider.Toggle()
+        true
+    }
+
+    fn holdWorkspaceClaim(self) bool {
+        discard self
+        const claim = ShellSurfaceRegistryDefault().Claimant(.Workspaces)
+        const held = claim.IsSome()
+        pluginWiring.Edit(fn(&s pluginWiringState) void capture(claim) {
+            match claim {
+                Some(found): { s.workspaceClaim = .Some(found.share()) }
+                None: { s.workspaceClaim = .None }
+            }
+        })
+        held
+    }
+
+    /// Ends the gesture of the provider that claims the workspaces.
+    fn endWorkspaceClaim(self, commit bool) bool {
+        discard self
+        const held = pluginWiring.Edit(fn(&s pluginWiringState) Option<ShellSurfaceProvider> { replace s.workspaceClaim with .None })
+        const claim = held else { return false }
+        if commit { claim.Toggle() }
+        true
+    }
+}

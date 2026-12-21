@@ -1,0 +1,1106 @@
+package shell
+
+import std.format
+import std.text as text
+import sit
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+
+fn FocusScheduleTitle(s FocusSchedule) String {
+    return shellFormatStr2(
+        gio.Gettext("From %s to %s"),
+        FocusScheduleFormatMinute(s.StartMinute),
+        FocusScheduleFormatMinute(s.EndMinute)
+    )
+}
+
+fn FocusDaysLabel(days i32) String {
+    if days == FocusScheduleAllDays() {
+        return gio.Gettext("Every day")
+    }
+    if days == FocusScheduleWeekdays() {
+        return gio.Gettext("Weekdays")
+    }
+    if days == 0x60 {
+        return gio.Gettext("Weekends")
+    }
+    if days == 0 {
+        return gio.Gettext("No days")
+    }
+    var names = col.NewVec<String>()
+    const mondayOpt = gio.NewDateTimeLocal(2024, 1, 1, 12, 0, 0)
+    const monday = mondayOpt else { return gio.Gettext("No days") }
+    var i i32 = 0
+    while i < 7 {
+        if (days & (1 << i)) != 0 {
+            const dayOpt = monday.AddDays(i)
+            const day = match dayOpt {
+                Some(found): found
+                None: { i = i + 1 continue }
+            }
+            const dayNameOpt = day.Format("%a")
+            const dayName = match dayNameOpt {
+                Some(found): found
+                None: { i = i + 1 continue }
+            }
+            names.Push($dayName)
+        }
+        i = i + 1
+    }
+    var joined = ""
+    var ji = 0
+    while ji < names.Len() {
+        if ji > 0 { joined = joined + ", " }
+        names.Visit(ji, fn(n String) void capture(&joined) { joined = joined + n })
+        ji = ji + 1
+    }
+    return joined
+}
+
+fn focusRemoveButton(tooltip String) sit.Button {
+    const b = sit.NewButtonFromIconName("list-remove-symbolic")
+    b.AddCssClass("flat")
+    b.AddCssClass("circular")
+    b.SetValign(sit.Align.Center)
+    b.SetTooltipText(tooltip)
+    return b
+}
+
+@threadlocal
+var focusModePageSeq u64 = 0
+
+@threadlocal
+var focusModePageStates col.Map<FocusModePageState> = col.NewMap<FocusModePageState>()
+
+fn focusModePageEditMode(id String, change fn(&FocusMode) void) void {
+    focusManager.Edit(fn(&s focusManagerState) void capture(id, change) {
+        discard s.modes.EditMode(id, change)
+    })
+}
+
+fn focusModePageStatesEdit(id u64, apply fn(&FocusModePageState) void) void {
+    const key = format.U64(id)
+    focusModePageStates.Edit(fn(&table col.Map<FocusModePageState>) void capture(key, apply) {
+        discard table.Edit(key, apply)
+    })
+}
+
+fn focusModePageStateGet(id u64) FocusModePageState {
+    const key = format.U64(id)
+    var found Option<FocusModePageState> = .None
+    focusModePageStates.Edit(fn(&table col.Map<FocusModePageState>) void capture(key, &found) {
+        discard table.Visit(key, fn(st FocusModePageState) void capture(&found) {
+                found = .Some(FocusModePageState {
+                    Page = st.Page
+                    ViewArg = st.ViewArg
+                    Mode = st.Mode.Clone()
+                    OnRow = st.OnRow
+                    PeopleGroup = st.PeopleGroup
+                    AppsGroup = st.AppsGroup
+                    ScheduleGroup = st.ScheduleGroup
+                    Syncing = st.Syncing
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing state")
+    }
+}
+
+fn focusModePageStateSet(id u64, st FocusModePageState) void {
+    const key = format.U64(id)
+    focusModePageStates.Edit(fn(&table col.Map<FocusModePageState>) void capture(key, st) {
+        table.Set(text.Copy(key), FocusModePageState {
+            Page = st.Page
+            ViewArg = st.ViewArg
+            Mode = st.Mode.Clone()
+            OnRow = st.OnRow
+            PeopleGroup = st.PeopleGroup
+            AppsGroup = st.AppsGroup
+            ScheduleGroup = st.ScheduleGroup
+            Syncing = st.Syncing
+        })
+    })
+}
+
+struct FocusModePageState {
+    Page SettingsPage
+    ViewArg SettingsView
+    Mode FocusMode
+    OnRow sinty.SwitchRow
+    PeopleGroup sinty.PreferencesGroup
+    AppsGroup sinty.PreferencesGroup
+    ScheduleGroup sinty.PreferencesGroup
+    Syncing bool
+}
+
+struct FocusModePage {
+    id u64
+
+    fn AsWidget(self) sit.WidgetRef { self.Widget() }
+
+    fn Widget(self) sit.WidgetRef {
+        return focusModePageStateGet(self.id).Page.AsWidget()
+    }
+
+    fn isOn(self) bool {
+        const st = focusModePageStateGet(self.id)
+        const state = FocusManagerDefault().State()
+        match focusCopyModeOpt(state.Mode) {
+            Some(_m): { return _m.Id == st.Mode.Id }
+            None: { return false }
+        }
+    }
+
+    fn syncState(self) void {
+        const me = self.id
+        focusModePageStatesEdit(me, fn(&s FocusModePageState) void {
+            s.Syncing = true
+        })
+        const st = focusModePageStateGet(me)
+        const on = self.isOn()
+        st.OnRow.SetActive(on)
+        const state = FocusManagerDefault().State()
+        if on && state.Reason != FocusReason.Manual {
+            st.OnRow.Action.SetSubtitle(FocusManagerReasonLabel(state.Reason))
+        } else {
+            st.OnRow.Action.SetSubtitle("")
+        }
+        focusModePageStatesEdit(me, fn(&s FocusModePageState) void {
+            s.Syncing = false
+        })
+    }
+
+    fn removeButton(self, tooltip String) sit.Button {
+        const b = sit.NewButtonFromIconName("list-remove-symbolic")
+        b.AddCssClass("flat")
+        b.AddCssClass("circular")
+        b.SetValign(sit.Align.Center)
+        b.SetTooltipText(tooltip)
+        return b
+    }
+
+    fn addRow(self, title String, subtitle String) sinty.ActionRow {
+        const row = shellActionRow(title, subtitle, "list-add-symbolic")
+        row.Row.SetActivatable(true)
+        row.AddSuffix(PermissionRowsChevron())
+        return row
+    }
+
+    fn rebuildLists(self) void {
+        const me = self.id
+        const st = focusModePageStateGet(me)
+        const focus = FocusManagerDefault()
+        st.PeopleGroup.Clear()
+        const allowedPeople = col.CloneVec<FocusPerson>(st.Mode.AllowedPeople)
+        var api i32 = 0
+        while api < allowedPeople.Len() {
+            discard allowedPeople.Visit(api, fn(person FocusPerson) void capture(st, focus) {
+                var sub = ""
+                var hi = 0
+                while hi < person.Handles.Len() {
+                    if hi > 0 { sub = sub + ", " }
+                    person.Handles.Visit(hi, fn(h String) void capture(&sub) { sub = sub + h })
+                    hi = hi + 1
+                }
+                const row = shellActionRow(person.Name, sub, "avatar-default-symbolic")
+                const rm = focusRemoveButton(gio.Gettext("Remove"))
+                const pName = text.Copy(person.Name)
+                const modeId = text.Copy(st.Mode.Id)
+                rm.OnClicked(fn() void capture($modeId, $pName, focus) {
+                        focusModePageEditMode(modeId, fn(&m FocusMode) void capture(pName) {
+                                var idx i32 = -1
+                                var pi i32 = 0
+                                while pi < m.AllowedPeople.Len() {
+                                    var matched = false
+                                    m.AllowedPeople.Visit(pi, fn(p FocusPerson) void capture(pName, &matched) {
+                                            if p.Name == pName { matched = true }
+                                        })
+                                    if matched {
+                                        idx = pi
+                                        break
+                                    }
+                                    pi = pi + 1
+                                }
+                                if idx >= 0 { discard m.AllowedPeople.RemoveAt(idx) }
+                            })
+                        focus.SaveModes()
+                    })
+                row.AddSuffix(rm.AsWidget())
+                st.PeopleGroup.AddRow(row.AsWidget())
+            })
+            api = api + 1
+        }
+        const addPerson = self.addRow(gio.Gettext("Add People…"), gio.Gettext("Pick from your contacts"))
+        addPerson.OnActivated(fn() void capture(me) {
+            const cur = focusModePageStateGet(me)
+            cur.ViewArg.OpenSubpage(NewFocusPeoplePage(cur.ViewArg, cur.Mode.Clone(), .None, .None).AsWidget(), "focus-people")
+        })
+        st.PeopleGroup.AddRow(addPerson.AsWidget())
+
+        st.AppsGroup.Clear()
+        const store = AppNotificationSettingsDefault()
+        const allowedApps = col.CloneTexts(st.Mode.AllowedApps)
+        var aai i32 = 0
+        while aai < allowedApps.Len() {
+            const key = col.TextAt(allowedApps, aai)
+            const row = shellActionRow(store.DisplayName(key), "", "")
+            const img = sit.NewImage()
+            img.SetPixelSize(24)
+            img.SetMarginEnd(8)
+            match store.IconFor(key) {
+                Some(gicon): { img.SetFromGicon($gicon) }
+                None: { img.SetFromIconName("application-x-executable") }
+            }
+            row.AddPrefix(img.AsWidget())
+            const rm = focusRemoveButton(gio.Gettext("Remove"))
+            const k = text.Copy(key)
+            const modeId = text.Copy(st.Mode.Id)
+            rm.OnClicked(fn() void capture($modeId, $k, focus) {
+                focusModePageEditMode(modeId, fn(&m FocusMode) void capture(k) { m.RemoveAllowedApp(k) })
+                focus.SaveModes()
+            })
+            row.AddSuffix(rm.AsWidget())
+            st.AppsGroup.AddRow(row.AsWidget())
+            aai = aai + 1
+        }
+        const addApp = self.addRow(gio.Gettext("Add Apps…"), gio.Gettext("Pick apps that may notify you"))
+        addApp.OnActivated(fn() void capture(me) {
+            const cur = focusModePageStateGet(me)
+            cur.ViewArg.OpenSubpage(NewFocusAppsPage(cur.ViewArg, cur.Mode.Clone(), .None, .None).AsWidget(), "focus-apps")
+        })
+        st.AppsGroup.AddRow(addApp.AsWidget())
+
+        st.ScheduleGroup.Clear()
+        const scheds = col.CloneVec<FocusSchedule>(st.Mode.Schedules)
+        var sci i32 = 0
+        while sci < scheds.Len() {
+            discard scheds.Visit(sci, fn(sched FocusSchedule) void capture(me, st, focus) {
+                const row = shellActionRow(FocusScheduleTitle(sched), FocusDaysLabel(sched.Days), "preferences-system-time-symbolic")
+                row.Row.SetActivatable(true)
+                const sw = sit.NewSwitch()
+                sw.SetValign(sit.Align.Center)
+                sw.SetActive(sched.Enabled)
+                sw.SetTooltipText(gio.Gettext("Use this schedule"))
+                const s = sched.Clone()
+                const modeId = text.Copy(st.Mode.Id)
+                discard sw.OnActive(fn() void capture($s, sw, focus, $modeId) {
+                        var updated = s.Clone()
+                        updated.SetEnabled(sw.GetActive())
+                        focusModePageEditMode(modeId, fn(&m FocusMode) void capture(s, updated) { m.UpdateSchedule(s, updated) })
+                        focus.SaveModes()
+                    })
+                row.AddSuffix(sw.AsWidget())
+                row.AddSuffix(PermissionRowsChevron())
+                row.OnActivated(fn() void capture(me, s) {
+                        const cur = focusModePageStateGet(me)
+                        cur.ViewArg.OpenSubpage(NewFocusSchedulePage(cur.ViewArg, cur.Mode.Clone(), s, false).AsWidget(), "focus-schedule")
+                    })
+                st.ScheduleGroup.AddRow(row.AsWidget())
+            })
+            sci = sci + 1
+        }
+        const addSchedule = self.addRow(gio.Gettext("Add Schedule…"), gio.Gettext("Pick days and hours"))
+        addSchedule.OnActivated(fn() void capture(me) {
+            const cur = focusModePageStateGet(me)
+            const s = NewFocusSchedule(FocusScheduleWeekdays(), 9 * 60, 17 * 60, true)
+            cur.ViewArg.OpenSubpage(NewFocusSchedulePage(cur.ViewArg, cur.Mode.Clone(), s, true).AsWidget(), "focus-schedule")
+        })
+        st.ScheduleGroup.AddRow(addSchedule.AsWidget())
+    }
+}
+
+fn NewFocusModePage(viewArg SettingsView, mode FocusMode) FocusModePage {
+    const page = NewSettingsPage(FocusManagerDisplayName(mode))
+    page.SetBackVisible(true)
+    const viewBack = viewArg.share()
+    page.OnBackClicked(fn() void capture($viewBack) {
+        viewBack.NavigateTo("notifications")
+    })
+    const focus = FocusManagerDefault()
+
+    const status = shellPreferencesGroup(gio.Gettext("Status"), "")
+    const onRow = sinty.NewSwitchRow(gio.Gettext("Turn On Now"), gio.Gettext("Stays on until you turn it off"), false)
+    status.AddRow(onRow.AsWidget())
+    if !mode.Builtin {
+        const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), "")
+        nameRow.SetText(mode.Name)
+        const modeId = text.Copy(mode.Id)
+        nameRow.OnChanged(fn() void capture(nameRow, $modeId, focus) {
+            const n = shellStrTrim(nameRow.Text())
+            if n == "" {
+                return
+            }
+            focusModePageEditMode(modeId, fn(&m FocusMode) void capture(n) {
+                    m.Name = text.Copy(n)
+                })
+            focus.SaveModes()
+        })
+        status.AddRow(nameRow.Row)
+    }
+    page.AddGroup(status.Root)
+
+    const peopleGroup = shellPreferencesGroup(
+        gio.Gettext("Allowed People"),
+        gio.Gettext("Notifications that name these contacts still come through.")
+    )
+    page.AddGroup(peopleGroup.Root)
+
+    const appsGroup = shellPreferencesGroup(
+        gio.Gettext("Allowed Apps"),
+        gio.Gettext("These apps can always notify you in this mode.")
+    )
+    page.AddGroup(appsGroup.Root)
+
+    const exceptions = shellPreferencesGroup(gio.Gettext("Exceptions"), "")
+    const ts = sinty.NewSwitchRow(
+        gio.Gettext("Time-Sensitive Notifications"),
+        gio.Gettext("Apps set to time-sensitive in Notifications come through"),
+        mode.AllowTimeSensitive
+    )
+    const tsModeId = text.Copy(mode.Id)
+    discard ts.Switch.OnActive(fn() void capture(ts, $tsModeId, focus) {
+        focusModePageEditMode(tsModeId, fn(&m FocusMode) void capture(ts) {
+                m.AllowTimeSensitive = ts.Active()
+            })
+        focus.SaveModes()
+    })
+    exceptions.AddRow(ts.Action.Row)
+    page.AddGroup(exceptions.Root)
+
+    const scheduleGroup = shellPreferencesGroup(gio.Gettext("Schedules"), gio.Gettext("The mode turns on and off by itself at these times."))
+    page.AddGroup(scheduleGroup.Root)
+
+    const triggers = shellPreferencesGroup(gio.Gettext("Turn On Automatically"), "")
+    const presenting = sinty.NewSwitchRow(
+        gio.Gettext("While Presenting or Sharing the Screen"),
+        "",
+        mode.WhilePresenting
+    )
+    const presModeId = text.Copy(mode.Id)
+    discard presenting.Switch.OnActive(fn() void capture(presenting, $presModeId, focus) {
+        focusModePageEditMode(presModeId, fn(&m FocusMode) void capture(presenting) {
+                m.WhilePresenting = presenting.Active()
+            })
+        focus.SaveModes()
+    })
+    triggers.AddRow(presenting.Action.Row)
+
+    const fullscreen = sinty.NewSwitchRow(
+        gio.Gettext("While a Full-Screen App or Game Runs"),
+        "",
+        mode.WhileFullscreen
+    )
+    const fsModeId = text.Copy(mode.Id)
+    discard fullscreen.Switch.OnActive(fn() void capture(fullscreen, $fsModeId, focus) {
+        focusModePageEditMode(fsModeId, fn(&m FocusMode) void capture(fullscreen) {
+                m.WhileFullscreen = fullscreen.Active()
+            })
+        focus.SaveModes()
+    })
+    triggers.AddRow(fullscreen.Action.Row)
+    page.AddGroup(triggers.Root)
+
+    if !mode.Builtin {
+        const danger = shellPreferencesGroup(gio.Gettext("Remove"), "")
+        const remove = sinty.NewConfirmRow(
+            gio.Gettext("Remove Focus Mode"),
+            gio.Gettext("Its people, apps and schedules are removed too"),
+            "user-trash-symbolic"
+        )
+        remove.SetConfirmLabel(gio.Gettext("Remove"))
+        const modeDanger = mode.Clone()
+        const viewDanger = viewArg.share()
+        remove.OnConfirmed(fn() void capture(focus, $modeDanger, $viewDanger) {
+            focus.RemoveMode(modeDanger.Id)
+            viewDanger.NavigateTo("notifications")
+        })
+        danger.AddRow(remove.Action.Row)
+        page.AddGroup(danger.AsWidget())
+    }
+
+    const id = focusModePageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const modeCopy = mode.Clone()
+    focusModePageStateSet(id, FocusModePageState {
+        Page = page
+        ViewArg = viewArg
+        Mode = $modeCopy
+        OnRow = onRow
+        PeopleGroup = peopleGroup
+        AppsGroup = appsGroup
+        ScheduleGroup = scheduleGroup
+        Syncing = false
+    })
+
+    onRow.OnActiveChanged(fn() void capture(id) {
+        const st = focusModePageStateGet(id)
+        if st.Syncing {
+            return
+        }
+        const f = FocusManagerDefault()
+        if st.OnRow.GetActive() {
+            f.Activate(st.Mode.Id, 0)
+        } else {
+            const p = FocusModePage { id = id }
+            if p.isOn() {
+                f.Deactivate()
+            }
+        }
+    })
+
+    const h1 = focus.OnChanged(fn() void capture(id) {
+        const p = FocusModePage { id = id }
+        p.syncState()
+    })
+    const h2 = focus.OnModesChanged(fn() void capture(id) {
+        const p = FocusModePage { id = id }
+        p.rebuildLists()
+    })
+    page.AsWidget().OnDestroy(fn() void capture(focus, h1, h2) {
+        focus.DisconnectChanged(h1)
+        focus.DisconnectModesChanged(h2)
+    })
+
+    const fp = FocusModePage { id = id }
+    fp.syncState()
+    fp.rebuildLists()
+    return fp
+}
+
+struct FocusSchedulePage {
+    page SettingsPage
+
+    fn AsWidget(self) sit.WidgetRef {
+        return self.Widget()
+    }
+
+    fn Widget(self) sit.WidgetRef {
+        return self.page.AsWidget()
+    }
+}
+
+fn NewFocusSchedulePage(viewArg SettingsView, mode FocusMode, sched FocusSchedule, isNew bool) FocusSchedulePage {
+    var title = gio.Gettext("Schedule")
+    if isNew {
+        title = gio.Gettext("New Schedule")
+    }
+    const page = NewSettingsPage(title)
+    page.SetBackVisible(true)
+    const viewBack = viewArg.share()
+    const modeBack = mode.Clone()
+    page.OnBackClicked(fn() void capture($viewBack, $modeBack) {
+        viewBack.OpenSubpage(NewFocusModePage(viewBack, modeBack).AsWidget(), "focus-mode")
+    })
+    const focus = FocusManagerDefault()
+    const pageId = focusSchedulePageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const working = NewFocusSchedule(sched.Days, sched.StartMinute, sched.EndMinute, sched.Enabled)
+    focusScheduleDraftSet(pageId, working)
+
+    const time = shellPreferencesGroup(
+        gio.Gettext("Hours"),
+        gio.Gettext("When the end comes before the start, the schedule runs past midnight.")
+    )
+    const startRow = shellActionRow(gio.Gettext("Starts"), "", "")
+    startRow.Row.SetActivatable(false)
+    const startPicker = sinty.NewTimePicker(FocusScheduleFormatMinute(working.StartMinute))
+    startPicker.OnChanged(fn() void capture(pageId, startPicker) {
+        const current = focusScheduleDraftGet(pageId)
+        const minute = FocusScheduleParseMinute(startPicker.Time(), current.StartMinute)
+        focusScheduleDraftEdit(pageId, fn(&d FocusSchedule) void capture(minute) { d.SetStartMinute(minute) })
+    })
+    startRow.AddSuffix(startPicker.AsWidget())
+    time.AddRow(startRow.AsWidget())
+
+    const endRow = shellActionRow(gio.Gettext("Ends"), "", "")
+    endRow.Row.SetActivatable(false)
+    const endPicker = sinty.NewTimePicker(FocusScheduleFormatMinute(working.EndMinute))
+    endPicker.OnChanged(fn() void capture(pageId, endPicker) {
+        const current = focusScheduleDraftGet(pageId)
+        const minute = FocusScheduleParseMinute(endPicker.Time(), current.EndMinute)
+        focusScheduleDraftEdit(pageId, fn(&d FocusSchedule) void capture(minute) { d.SetEndMinute(minute) })
+    })
+    endRow.AddSuffix(endPicker.AsWidget())
+    time.AddRow(endRow.AsWidget())
+    page.AddGroup(time.AsWidget())
+
+    const daysGroup = shellPreferencesGroup(gio.Gettext("Days"), "")
+    const daysBox = sit.NewBox(sit.Orientation.Horizontal, 4)
+    daysBox.AddCssClass("focus-days")
+    daysBox.SetHalign(sit.Align.Center)
+    daysBox.SetMarginTop(8)
+    daysBox.SetMarginBottom(8)
+    const mondayOpt = gio.NewDateTimeLocal(2024, 1, 1, 12, 0, 0)
+    const monday = mondayOpt else { return FocusSchedulePage { page = page } }
+    var i i32 = 0
+    while i < 7 {
+        const bit = 1 << i
+        const dayDateOpt = monday.AddDays(i)
+        const dayDate = match dayDateOpt {
+            Some(found): found
+            None: { i = i + 1 continue }
+        }
+        const labelOpt = dayDate.Format("%a")
+        const label = match labelOpt {
+            Some(found): found
+            None: { i = i + 1 continue }
+        }
+        const longOpt = dayDate.Format("%A")
+        const longName = match longOpt {
+            Some(found): found
+            None: { i = i + 1 continue }
+        }
+        const toggle = sit.NewToggleButtonWithLabel(label)
+        toggle.SetTooltipText(longName)
+        toggle.AddCssClass("focus-day")
+        toggle.SetSizeRequest(36, 36)
+        toggle.SetHexpand(false)
+        toggle.SetActive((working.Days & bit) != 0)
+        toggle.OnToggled(fn() void capture(pageId, toggle, bit) {
+            focusScheduleDraftEdit(pageId, fn(&d FocusSchedule) void capture(toggle, bit) {
+                if toggle.GetActive() {
+                    d.SetDays(d.Days | bit)
+                } else {
+                    d.SetDays(d.Days & (~bit))
+                }
+            })
+        })
+        daysBox.Append(toggle.AsWidget())
+        i = i + 1
+    }
+    sinty.SetWidgetData(daysBox.AsWidget(), "settings-title", gio.Gettext("Days"))
+    daysGroup.AddRow(daysBox.AsWidget())
+    page.AddGroup(daysGroup.AsWidget())
+
+    const buttons = sit.NewBox(sit.Orientation.Horizontal, 12)
+    buttons.SetHalign(sit.Align.Center)
+    buttons.SetMarginTop(24)
+    if !isNew {
+        const remove = sit.NewButtonWithLabel(gio.Gettext("Remove"))
+        remove.AddCssClass("destructive-action")
+        remove.AddCssClass("pill")
+        const modeRemove = mode.Clone()
+        const viewRemove = viewArg.share()
+        const schedRemove = sched.Clone()
+        remove.OnClicked(fn() void capture($modeRemove, $viewRemove, $schedRemove, focus) {
+            focusModePageEditMode(text.Copy(modeRemove.Id), fn(&m FocusMode) void capture(schedRemove) { m.RemoveSchedule(schedRemove) })
+            focus.SaveModes()
+            viewRemove.OpenSubpage(NewFocusModePage(viewRemove, modeRemove).AsWidget(), "focus-mode")
+        })
+        buttons.Append(remove.AsWidget())
+    }
+    var saveLabel = gio.Gettext("Save")
+    if isNew {
+        saveLabel = gio.Gettext("Add")
+    }
+    const save = sit.NewButtonWithLabel(saveLabel)
+    save.AddCssClass("suggested-action")
+    save.AddCssClass("pill")
+    const modeSave = mode.Clone()
+    const viewSave = viewArg.share()
+    const schedSave = sched.Clone()
+    save.OnClicked(fn() void capture(pageId, isNew, $modeSave, $viewSave, focus, $schedSave) {
+        const current = focusScheduleDraftGet(pageId)
+        var updated = schedSave.Clone()
+        updated.SetDays(current.Days)
+        updated.SetStartMinute(current.StartMinute)
+        updated.SetEndMinute(current.EndMinute)
+        if isNew {
+            updated.SetEnabled(true)
+            focusModePageEditMode(text.Copy(modeSave.Id), fn(&m FocusMode) void capture(updated) { m.AddSchedule(updated) })
+        } else {
+            focusModePageEditMode(text.Copy(modeSave.Id), fn(&m FocusMode) void capture(schedSave, updated) { m.UpdateSchedule(schedSave, updated) })
+        }
+        focus.SaveModes()
+        viewSave.OpenSubpage(NewFocusModePage(viewSave, modeSave).AsWidget(), "focus-mode")
+    })
+    buttons.Append(save.AsWidget())
+    page.AddWidget(buttons.AsWidget())
+
+    return FocusSchedulePage {
+        page = page
+    }
+}
+
+@threadlocal
+var focusSchedulePageSeq u64 = 0
+
+@threadlocal
+var focusScheduleDrafts col.Map<FocusSchedule> = col.NewMap<FocusSchedule>()
+
+fn focusScheduleDraftGet(id u64) FocusSchedule {
+    var out = NewFocusSchedule(0, 0, 0, true)
+    const key = format.U64(id)
+    focusScheduleDrafts.Edit(fn(&t col.Map<FocusSchedule>) void capture(key, &out) {
+        discard t.Visit(key, fn(d FocusSchedule) void capture(&out) { out = d.Clone() })
+    })
+    out
+}
+
+fn focusScheduleDraftSet(id u64, sched FocusSchedule) void {
+    const key = format.U64(id)
+    const copy = sched.Clone()
+    focusScheduleDrafts.Edit(fn(&t col.Map<FocusSchedule>) void capture(key, $copy) {
+        t.Set(text.Copy(key), $copy)
+    })
+}
+
+fn focusScheduleDraftEdit(id u64, change fn(&FocusSchedule) void) void {
+    const key = format.U64(id)
+    focusScheduleDrafts.Edit(fn(&t col.Map<FocusSchedule>) void capture(key, change) {
+        discard t.Edit(key, change)
+    })
+}
+
+@threadlocal
+var focusPeoplePageSeq u64 = 0
+
+@threadlocal
+var focusPeoplePageStates col.Map<FocusPeoplePageState> = col.NewMap<FocusPeoplePageState>()
+
+fn focusPeoplePageStatesEdit(id u64, apply fn(&FocusPeoplePageState) void) void {
+    focusPeoplePageStates.Edit(fn(&table col.Map<FocusPeoplePageState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+@threadlocal
+var focusPeopleSavedCbs col.Map<fn() void> = col.NewMap<fn() void>()
+
+fn focusPeopleSavedCbSet(id u64, $savedCb Option<fn() void>) void {
+    var pending Option<fn() void> = .None
+    match savedCb {
+        Some(cb): { pending = .Some(cb) }
+        None: {}
+    }
+    focusPeopleSavedCbs.Edit(fn(&t col.Map<fn() void>) void capture(id, &pending) {
+        const moved = replace pending with .None
+        match moved {
+            Some(cb): { t.Set(format.U64(id), $cb) }
+            None: {}
+        }
+    })
+}
+
+fn focusPeopleCommit(id u64) void {
+    var handled = false
+    focusPeopleSavedCbs.Edit(fn(&t col.Map<fn() void>) void capture(id, &handled) {
+        discard t.Visit(format.U64(id), fn(cb fn() void) void capture(&handled) {
+            cb()
+            handled = true
+        })
+    })
+    if !handled {
+        FocusManagerDefault().SaveModes()
+    }
+}
+
+fn focusPeoplePageStateGet(id u64) FocusPeoplePageState {
+    var found Option<FocusPeoplePageState> = .None
+    focusPeoplePageStates.Edit(fn(&table col.Map<FocusPeoplePageState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st FocusPeoplePageState) void capture(&found) {
+                found = .Some(FocusPeoplePageState {
+                    Page = st.Page
+                    Mode = st.Mode.Clone()
+                    List = st.List
+                    Search = st.Search
+                    People = col.CloneVec<FocusPerson>(st.People)
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing state")
+    }
+}
+
+fn focusPeoplePageStateCopy(st FocusPeoplePageState) FocusPeoplePageState {
+    FocusPeoplePageState {
+        Page = st.Page
+        Mode = st.Mode.Clone()
+        List = st.List
+        Search = st.Search
+        People = col.CloneVec<FocusPerson>(st.People)
+    }
+}
+
+fn focusPeoplePageStateSet(id u64, st FocusPeoplePageState) void {
+    const key = format.U64(id)
+    focusPeoplePageStates.Edit(fn(&table col.Map<FocusPeoplePageState>) void capture(key, st) {
+        table.Set(key, focusPeoplePageStateCopy(st))
+    })
+}
+
+struct FocusPeoplePageState {
+    Page SettingsPage
+    Mode FocusMode
+    List sinty.PreferencesGroup
+    Search sinty.SearchEntry
+    People col.Vec<FocusPerson>
+}
+
+struct FocusPeoplePage {
+    id u64
+
+    fn AsWidget(self) sit.WidgetRef { self.Widget() }
+
+    fn Widget(self) sit.WidgetRef {
+        return focusPeoplePageStateGet(self.id).Page.AsWidget()
+    }
+
+    fn commit(self) void {
+        focusPeopleCommit(self.id)
+    }
+
+    fn chosen(self, p FocusPerson) bool {
+        const st = focusPeoplePageStateGet(self.id)
+        const allowed = col.CloneVec<FocusPerson>(st.Mode.AllowedPeople)
+        var qi i32 = 0
+        var isChosen = false
+        while qi < allowed.Len() {
+            discard allowed.Visit(qi, fn(q FocusPerson) void capture(p, &isChosen) {
+                if q.Name == p.Name {
+                    isChosen = true
+                }
+            })
+            if isChosen { return true }
+            qi = qi + 1
+        }
+        return false
+    }
+
+    fn fill(self) void {
+        const me = self.id
+        const st = focusPeoplePageStateGet(me)
+        st.List.Clear()
+        const q = shellStrLower(shellStrTrim(st.Search.Entry.GetText()))
+        var shown i32 = 0
+        var pi i32 = 0
+        while pi < st.People.Len() {
+            discard st.People.Visit(pi, fn(p FocusPerson) void capture(me, st, q, &shown) {
+                var handlesText = ""
+                var hi i32 = 0
+                while hi < p.Handles.Len() {
+                    if hi > 0 { handlesText = handlesText + ", " }
+                    p.Handles.Visit(hi, fn(h String) void capture(&handlesText) { handlesText = handlesText + h })
+                    hi = hi + 1
+                }
+                if q != "" && !text.Contains(gio.Utf8Strdown(p.Name), q) && !text.Contains(gio.Utf8Strdown(handlesText), q) {
+                    return
+                }
+                const row = shellActionRow(p.Name, handlesText, "avatar-default-symbolic")
+                const check = sit.NewCheckButton()
+                check.SetValign(sit.Align.Center)
+                const selfPage = FocusPeoplePage { id = me }
+                check.SetActive(selfPage.chosen(p))
+                const person = p.Clone()
+                check.OnToggled(fn() void capture(me, $person, check) {
+                        const cur = focusPeoplePageStateGet(me)
+                        const pageObj = FocusPeoplePage { id = me }
+                        if check.GetActive() && !pageObj.chosen(person) {
+                            focusModePageEditMode(text.Copy(cur.Mode.Id), fn(&m FocusMode) void capture(person) {
+                                    m.AddAllowedPerson(NewFocusPerson(person.Name, col.CloneTexts(person.Handles)))
+                                })
+                        } else {
+                            if !check.GetActive() {
+                                focusModePageEditMode(text.Copy(cur.Mode.Id), fn(&m FocusMode) void capture(person) {
+                                        m.RemoveAllowedPersonByName(person.Name)
+                                    })
+                            }
+                        }
+                        pageObj.commit()
+                    })
+                row.AddSuffix(check.AsWidget())
+                row.Row.SetActivatable(true)
+                row.OnActivated(fn() void capture(check) {
+                        check.SetActive(!check.GetActive())
+                    })
+                st.List.AddRow(row.AsWidget())
+                shown = shown + 1
+            })
+            if shown >= 60 {
+                break
+            }
+            pi = pi + 1
+        }
+        if shown == 0 {
+            var title = gio.Gettext("No Matches")
+            var sub = ""
+            if st.People.Len() == 0 {
+                title = gio.Gettext("No Contacts")
+                sub = gio.Gettext("Add people in the Contacts app or connect an account with contacts.")
+            }
+            st.List.AddRow(shellActionRow(title, sub, "avatar-default-symbolic").AsWidget())
+        }
+    }
+}
+
+fn NewFocusPeoplePage(viewArg SettingsView, mode FocusMode, $backCb Option<fn() void>, $savedCb Option<fn() void>) FocusPeoplePage {
+    const page = NewSettingsPage(gio.Gettext("Add People"))
+    page.SetBackVisible(true)
+    match backCb {
+        Some(cb): {
+            page.OnBackClicked($cb)
+        }
+        None: {
+            const viewNone = viewArg.share()
+            const modeNone = mode.Clone()
+            page.OnBackClicked(fn() void capture($viewNone, $modeNone) {
+                viewNone.OpenSubpage(NewFocusModePage(viewNone, modeNone).AsWidget(), "focus-mode")
+            })
+        }
+    }
+
+    const search = sinty.NewSearchEntry(gio.Gettext("Search Contacts"))
+    search.AsWidget().SetMarginTop(12)
+    page.AddWidget(search.AsWidget())
+
+    const list = shellPreferencesGroup(gio.Gettext("Contacts"), gio.Gettext("From Contacts and your online accounts."))
+    page.AddGroup(list.AsWidget())
+
+    const id = focusPeoplePageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    focusPeoplePageStateSet(id, FocusPeoplePageState {
+        Page = page
+        Mode = mode.Clone()
+        List = list
+        Search = search
+        People = col.NewVec<FocusPerson>()
+    })
+    focusPeopleSavedCbSet(id, $savedCb)
+
+    search.Entry.OnSearchChanged(fn() void capture(id) {
+        const p = FocusPeoplePage { id = id }
+        p.fill()
+    })
+    FocusContactsLoad(fn(loaded col.Vec<FocusPerson>) void capture(id) {
+        focusPeoplePageStatesEdit(id, fn(&s FocusPeoplePageState) void capture(loaded) {
+                s.People = col.CloneVec<FocusPerson>(loaded)
+            })
+        const p = FocusPeoplePage { id = id }
+        p.fill()
+    })
+    return FocusPeoplePage { id = id }
+}
+
+@threadlocal
+var focusAppsPageSeq u64 = 0
+
+@threadlocal
+var focusAppsPageStates col.Map<FocusAppsPageState> = col.NewMap<FocusAppsPageState>()
+
+@threadlocal
+var focusAppsSavedCbs col.Map<fn() void> = col.NewMap<fn() void>()
+
+fn focusAppsSavedCbSet(id u64, $savedCb Option<fn() void>) void {
+    var pending Option<fn() void> = .None
+    match savedCb {
+        Some(cb): { pending = .Some(cb) }
+        None: {}
+    }
+    focusAppsSavedCbs.Edit(fn(&t col.Map<fn() void>) void capture(id, &pending) {
+        const moved = replace pending with .None
+        match moved {
+            Some(cb): { t.Set(format.U64(id), $cb) }
+            None: {}
+        }
+    })
+}
+
+fn focusAppsCommit(id u64) void {
+    var handled = false
+    focusAppsSavedCbs.Edit(fn(&t col.Map<fn() void>) void capture(id, &handled) {
+        discard t.Visit(format.U64(id), fn(cb fn() void) void capture(&handled) {
+            cb()
+            handled = true
+        })
+    })
+    if !handled {
+        FocusManagerDefault().SaveModes()
+    }
+}
+
+fn focusAppsPageStateGet(id u64) FocusAppsPageState {
+    var found Option<FocusAppsPageState> = .None
+    focusAppsPageStates.Edit(fn(&table col.Map<FocusAppsPageState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st FocusAppsPageState) void capture(&found) {
+                found = .Some(FocusAppsPageState {
+                    Page = st.Page
+                    Mode = st.Mode.Clone()
+                    List = st.List
+                    Search = st.Search
+                })
+            })
+    })
+    match found {
+        Some(v): v
+        None: panic("missing state")
+    }
+}
+
+fn focusAppsPageStateCopy(st FocusAppsPageState) FocusAppsPageState {
+    FocusAppsPageState {
+        Page = st.Page
+        Mode = st.Mode.Clone()
+        List = st.List
+        Search = st.Search
+    }
+}
+
+fn focusAppsPageStateSet(id u64, st FocusAppsPageState) void {
+    const key = format.U64(id)
+    focusAppsPageStates.Edit(fn(&table col.Map<FocusAppsPageState>) void capture(key, st) {
+        table.Set(key, focusAppsPageStateCopy(st))
+    })
+}
+
+struct FocusAppsPageState {
+    Page SettingsPage
+    Mode FocusMode
+    List sinty.PreferencesGroup
+    Search sinty.SearchEntry
+}
+
+struct FocusAppsPage {
+    id u64
+
+    fn AsWidget(self) sit.WidgetRef { self.Widget() }
+
+    fn Widget(self) sit.WidgetRef {
+        return focusAppsPageStateGet(self.id).Page.AsWidget()
+    }
+
+    fn commit(self) void {
+        focusAppsCommit(self.id)
+    }
+
+    fn fill(self) void {
+        const me = self.id
+        const st = focusAppsPageStateGet(me)
+        st.List.Clear()
+        const store = AppNotificationSettingsDefault()
+        var keys = col.NewVec<String>()
+        const knownApps = store.KnownApps()
+        var kai i32 = 0
+        while kai < knownApps.Len() {
+            keys.Push(text.Copy(knownApps.At(kai)))
+            kai = kai + 1
+        }
+        const allInfos = gio.AppInfoGetAll()
+        var aii i32 = 0
+        while aii < allInfos.Len() {
+            discard allInfos.Visit(aii, fn(info gio.AppInfo) void capture(&keys) {
+                if !info.ShouldShow() || text.Equal(shellUnwrapText(info.GetId(), ""), "") {
+                    return
+                }
+                const k = NotificationRulesAppKeyFor("", info.GetId())
+                if !col.HasText(keys, k) {
+                    keys.Push($k)
+                }
+            })
+            aii = aii + 1
+        }
+        keys.Sort(fn(a String, b String) i32 capture(store) {
+            return text.Compare(store.DisplayName(a), store.DisplayName(b))
+        })
+        const q = shellStrLower(shellStrTrim(st.Search.Entry.GetText()))
+        var shown i32 = 0
+        var ki i32 = 0
+        while ki < keys.Len() {
+            const key = col.TextAt(keys, ki)
+            ki = ki + 1
+            const name = store.DisplayName(key)
+            if q != "" && !shellStrContains(shellStrLower(name), q) {
+                continue
+            }
+            const row = shellActionRow(name, "", "")
+            const img = sit.NewImage()
+            img.SetPixelSize(24)
+            img.SetMarginEnd(8)
+            match store.IconFor(key) {
+                Some(gicon): { img.SetFromGicon($gicon) }
+                None: { img.SetFromIconName("application-x-executable") }
+            }
+            row.AddPrefix(img.AsWidget())
+            const check = sit.NewCheckButton()
+            check.SetValign(sit.Align.Center)
+            check.SetActive(st.Mode.AllowsApp(key))
+            const k = text.Copy(key)
+            check.OnToggled(fn() void capture(me, $k, check) {
+                const cur = focusAppsPageStateGet(me)
+                if check.GetActive() && !cur.Mode.AllowsApp(k) {
+                    focusModePageEditMode(text.Copy(cur.Mode.Id), fn(&m FocusMode) void capture(k) { m.AddAllowedApp(k) })
+                } else {
+                    if !check.GetActive() {
+                        focusModePageEditMode(text.Copy(cur.Mode.Id), fn(&m FocusMode) void capture(k) { m.RemoveAllowedApp(k) })
+                    }
+                }
+                const pageObj = FocusAppsPage { id = me }
+                pageObj.commit()
+            })
+            row.AddSuffix(check.AsWidget())
+            row.Row.SetActivatable(true)
+            row.OnActivated(fn() void capture(check) {
+                check.SetActive(!check.GetActive())
+            })
+            st.List.AddRow(row.AsWidget())
+            shown = shown + 1
+            if shown >= 80 {
+                break
+            }
+        }
+    }
+}
+
+fn NewFocusAppsPage(viewArg SettingsView, mode FocusMode, $backCb Option<fn() void>, $savedCb Option<fn() void>) FocusAppsPage {
+    const page = NewSettingsPage(gio.Gettext("Add Apps"))
+    page.SetBackVisible(true)
+    match backCb {
+        Some(cb): {
+            page.OnBackClicked($cb)
+        }
+        None: {
+            const viewNone = viewArg.share()
+            const modeNone = mode.Clone()
+            page.OnBackClicked(fn() void capture($viewNone, $modeNone) {
+                viewNone.OpenSubpage(NewFocusModePage(viewNone, modeNone).AsWidget(), "focus-mode")
+            })
+        }
+    }
+
+    const search = sinty.NewSearchEntry(gio.Gettext("Search Apps"))
+    search.AsWidget().SetMarginTop(12)
+    page.AddWidget(search.AsWidget())
+
+    const list = shellPreferencesGroup(gio.Gettext("Apps"), "")
+    page.AddGroup(list.AsWidget())
+
+    const id = focusAppsPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    focusAppsPageStateSet(id, FocusAppsPageState {
+        Page = page
+        Mode = mode.Clone()
+        List = list
+        Search = search
+    })
+    focusAppsSavedCbSet(id, $savedCb)
+
+    search.Entry.OnSearchChanged(fn() void capture(id) {
+        const p = FocusAppsPage { id = id }
+        p.fill()
+    })
+    const fap = FocusAppsPage { id = id }
+    fap.fill()
+    return fap
+}

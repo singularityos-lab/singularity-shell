@@ -1,0 +1,189 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit
+import sit.gio as gio
+
+fn powerKeyManagerChordMs() u32 { 400 }
+
+struct powerKeyManagerState {
+    started bool
+    settings Option<gio.Settings>
+    inhibitor Option<i32>
+    volumeDownAt i64
+    volumeBefore f64
+    pendingPower u32
+}
+
+@threadlocal
+var powerKeyManager powerKeyManagerState = powerKeyManagerState {
+    started = false
+    settings = .None
+    inhibitor = .None
+    volumeDownAt = 0
+    volumeBefore = -1.0
+    pendingPower = 0
+}
+
+fn powerKeyManagerSettings() Option<gio.Settings> {
+    powerKeyManager.Edit(fn(&state powerKeyManagerState) Option<gio.Settings> { state.settings })
+}
+
+/// PowerKeyManager.get_default.
+fn PowerKeyManagerDefault() PowerKeyManager {
+    const fresh = powerKeyManager.Edit(fn(&state powerKeyManagerState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if fresh {
+        const settings = gio.NewSettings("dev.sinty.desktop")
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(settings) { state.settings = .Some(settings) })
+        const manager = PowerKeyManager {}
+        manager.takeInhibitor()
+    }
+    PowerKeyManager {}
+}
+
+struct PowerKeyManager {
+    fn takeInhibitor(self) void {
+        discard self
+        const bus = sinty.SystemBus() else {
+            sit.Debug("", "PowerKeyManager: no logind key inhibitor: Cannot connect to the system bus")
+            return
+        }
+        var parameters = sinty.NewVariantBuilder("r")
+        parameters.Add(sinty.VariantText("handle-power-key:handle-suspend-key"))
+        parameters.Add(sinty.VariantText("Singularity"))
+        parameters.Add(sinty.VariantText(gio.Gettext("The desktop decides what the power button does")))
+        parameters.Add(sinty.VariantText("block"))
+        const message = parameters.End()
+        bus.CallTakingFile(
+            "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", "Inhibit", message, 3000,
+            fn(reply Option<sinty.Variant>, descriptor i32, failure String) void {
+                discard reply
+                if failure != "" {
+                    sit.Debug("", "PowerKeyManager: no logind key inhibitor: " + failure)
+                    return
+                }
+                if descriptor < 0 {
+                    sit.Debug("", "PowerKeyManager: no logind key inhibitor: no file descriptor")
+                    return
+                }
+                powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(descriptor) { state.inhibitor = .Some(descriptor) })
+            }
+        )
+    }
+
+    fn VolumeDownPressed(self, volume f64) bool {
+        discard self
+        if !sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) return false
+        var pending u32 = 0
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(&pending) { pending = state.pendingPower })
+        if pending != 0 {
+            discard sit.RemoveSource(pending)
+            powerKeyManager.Edit(fn(&state powerKeyManagerState) void { state.pendingPower = 0 })
+            self.captureChord()
+            return true
+        }
+        const now = gio.GetMonotonicTime()
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(now, volume) {
+            state.volumeDownAt = now
+            state.volumeBefore = volume
+        })
+        false
+    }
+
+    fn PowerPressed(self) void {
+        const idle = IdleManagerDefault()
+        if idle.Blanked() {
+            sit.Message("", "PowerKeyManager: power button, turning the screen back on")
+            idle.Wake()
+            return
+        }
+        if !sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) {
+            self.runPowerAction()
+            return
+        }
+        var volumeDownAt i64 = 0
+        var volumeBefore f64 = -1.0
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(&volumeDownAt, &volumeBefore) {
+            volumeDownAt = state.volumeDownAt
+            volumeBefore = state.volumeBefore
+        })
+        if gio.GetMonotonicTime() - volumeDownAt < i64.From(powerKeyManagerChordMs()) * 1000 {
+            powerKeyManager.Edit(fn(&state powerKeyManagerState) void { state.volumeDownAt = 0 })
+            if volumeBefore >= 0.0 { SystemMonitorDefault().Audio().UpdateVolume(volumeBefore) }
+            self.captureChord()
+            return
+        }
+        var pending u32 = 0
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(&pending) { pending = state.pendingPower })
+        if pending != 0 { discard sit.RemoveSource(pending) }
+        const manager = self.share()
+        const id = sit.AddTimeout(sit.PriorityDefault(), powerKeyManagerChordMs(), fn() bool capture(manager) {
+            powerKeyManager.Edit(fn(&state powerKeyManagerState) void { state.pendingPower = 0 })
+            manager.runPowerAction()
+            false
+        })
+        powerKeyManager.Edit(fn(&state powerKeyManagerState) void capture(id) { state.pendingPower = id })
+    }
+
+    fn captureChord(self) void {
+        discard self
+        sit.Message("", "PowerKeyManager: power and volume down, taking a screenshot")
+        SystemMonitorDefault().Shortcuts().CaptureFullscreen()
+    }
+
+    fn runPowerAction(self) void {
+        discard self
+        const idle = IdleManagerDefault()
+        const settings = powerKeyManagerSettings() else { return }
+        var actionId = settings.GetString("power-button-action")
+        if actionId == "auto" {
+            if sinty.FormFactorKindIsHandheld(sinty.FormFactorCurrent()) { actionId = "screen-off" } else { actionId = "ask" }
+        }
+        sit.Message("", "PowerKeyManager: power button, action " + actionId)
+        if actionId == "screen-off" {
+            services.PowerActionsDefault().LockScreen()
+            idle.HoldScreensOff()
+            return
+        }
+        if actionId == "suspend" {
+            services.SessionManagerDefault().Suspend()
+            return
+        }
+        if actionId == "power-off" {
+            services.SessionManagerDefault().Shutdown()
+            return
+        }
+        if actionId == "lock" {
+            services.PowerActionsDefault().LockScreen()
+            return
+        }
+        if actionId == "nothing" return
+        self.ask()
+    }
+
+    fn SleepPressed(self) void {
+        discard self
+        services.SessionManagerDefault().Suspend()
+    }
+
+    fn ask(self) void {
+        discard self
+        const app = sit.ApplicationGetDefault() else { return }
+        const dialog = NewPowerConfirmDialog(
+            app, gio.Gettext("Power Off"), "system-shutdown-symbolic",
+            gio.Gettext("Your computer will turn off. Unsaved work in open apps may be lost."), gio.Gettext("Power Off"),
+            fn() void { services.SessionManagerDefault().Shutdown() }, true
+        )
+        dialog.Dialog.OpenDialog()
+    }
+    fn share(self) PowerKeyManager {
+        discard self
+        PowerKeyManager {}
+    }
+}

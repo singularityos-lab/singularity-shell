@@ -1,0 +1,355 @@
+package shell
+
+import std.text
+import texts
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+
+fn storageLowPercent() u64 { 20 }
+
+struct storagePageState {
+    sv SettingsView
+    drivesGroup sinty.PreferencesGroup
+    spaceRow sinty.ActionRow
+    spaceWarning sit.Image
+    healthMonitor Option<sinty.DriveHealthMonitor>
+}
+
+@threadlocal
+var storagePages col.Map<storagePageState> = col.NewMap<storagePageState>()
+
+/// StoragePage.
+struct StoragePage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn updateSpace(self) void {
+        const key = self.key()
+        var rowOpt Option<sinty.ActionRow> = .None
+        var warnOpt Option<sit.Image> = .None
+        storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key, &rowOpt, &warnOpt) {
+            discard t.Visit(key, fn(s storagePageState) void capture(&rowOpt, &warnOpt) {
+                    rowOpt = .Some(s.spaceRow)
+                    warnOpt = .Some(s.spaceWarning)
+                })
+        })
+        const row = rowOpt else { return }
+        const warn = warnOpt else { return }
+        const info = gio.QueryFilesystemInfo(gio.HomeDirectory()) else {
+            row.SetSubtitle("")
+            warn.SetVisible(false)
+            return
+        }
+        const sz = info.Size
+        const free = info.Free
+        var txt = gio.StrdupPrintf(gio.Gettext("%s free of %s"), [gio.PrintfS(storageFormatSize(free)), gio.PrintfS(storageFormatSize(sz))])
+        const low = sz > 0 && free * 100 < sz * storageLowPercent()
+        warn.SetVisible(low)
+        if low {
+            txt = gio.StrdupPrintf(gio.Gettext("%s. Less than %d%% is free: the disk slows down and updates may not fit. Remove files you no longer need."), [gio.PrintfS(txt), gio.PrintfU(storageLowPercent())])
+        }
+        row.SetSubtitle(txt)
+    }
+
+    fn refresh(self) void {
+        const key = self.key()
+        var grpOpt Option<sinty.PreferencesGroup> = .None
+        storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key, &grpOpt) {
+            discard t.Visit(key, fn(s storagePageState) void capture(&grpOpt) { grpOpt = .Some(s.drivesGroup) })
+        })
+        const grp = grpOpt else { return }
+        const pageCopy = StoragePage { Page = self.Page }
+        sinty.DriveHealthServiceRunning(fn(running bool) void capture(pageCopy, grp) {
+            grp.Root.SetVisible(running)
+            if !running return
+            sinty.DriveHealthAll(fn(listOpt Option<col.Vec<sinty.DriveHealth>>, err String) void capture(pageCopy, grp) {
+                    discard err
+                    grp.Clear()
+                    const list = match listOpt {
+                        Some(foundList): col.CloneVec<sinty.DriveHealth>(foundList)
+                        None: {
+                            const empty = sinty.NewActionRow(gio.Gettext("No USB drives yet"), "")
+                            empty.SetIconName("drive-removable-media-symbolic")
+                            grp.AddRow(empty.Row)
+                            return
+                        }
+                    }
+                    if list.Len() == 0 {
+                        const empty = sinty.NewActionRow(gio.Gettext("No USB drives yet"), "")
+                        empty.SetIconName("drive-removable-media-symbolic")
+                        grp.AddRow(empty.Row)
+                        return
+                    }
+                    var sorted = storageSortDrives(list)
+                    var i = 0
+                    while i < sorted.Len() {
+                        sorted.Visit(i, fn(h sinty.DriveHealth) void capture(pageCopy, grp) {
+                                grp.AddRow(pageCopy.driveRow(h).Row)
+                            })
+                        i += 1
+                    }
+                })
+        })
+    }
+
+    fn driveRow(self, h sinty.DriveHealth) sinty.ActionRow {
+        var name = text.Copy(h.Name)
+        if name == "" { name = gio.Gettext("USB Drive") }
+        var where = ""
+        if h.Device != "" {
+            where = gio.Gettext("Connected")
+        } else {
+            where = gio.StrdupPrintf(gio.Gettext("Last used %s"), [gio.PrintfS(StoragePageWhen(h.LastSeen))])
+        }
+        const row = sinty.NewActionRow(name + ", " + storageFormatSize(h.Size), sinty.DriveHealthSummary(h) + ". " + where)
+        const image = sit.NewImageFromIconName("drive-removable-media")
+        image.SetPixelSize(32)
+        row.AddPrefix(image)
+        if sinty.DriveHealthTroubled(h) {
+            const mark = sit.NewImageFromIconName(sinty.DriveHealthIcon(h))
+            mark.SetValign(.Center)
+            match h.Condition {
+                Failing: mark.AddCssClass("error")
+                _: mark.AddCssClass("warning")
+            }
+            row.AddSuffix(mark)
+        }
+        row.Row.SetActivatable(true)
+        row.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+        const key = self.key()
+        const hCopy = storageCloneDrive(h)
+        discard row.OnActivated(fn() void capture($key, $hCopy) {
+            var svOpt Option<SettingsView> = .None
+            storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key, &svOpt) {
+                    discard t.Visit(key, fn(s storagePageState) void capture(&svOpt) { svOpt = .Some(s.sv) })
+                })
+            const sv = svOpt else { return }
+            const page = NewStorageDrivePage(hCopy)
+            page.Page.BackBtn.SetVisible(true)
+            discard page.Page.OnBackClicked(fn() void capture(sv) { StoragePageOpen(sv) })
+            sv.OpenSubpage(page.Page.Root, "storage-drive")
+        })
+        row
+    }
+}
+
+/// StoragePage.open.
+fn StoragePageOpen(sv SettingsView) void {
+    const page = NewStoragePage(sv)
+    page.Page.BackBtn.SetVisible(true)
+    discard page.Page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+    sv.OpenSubpage(page.Page.Root, "storage")
+}
+
+/// StoragePage.when.
+fn StoragePageWhen(t i64) String {
+    if t <= 0 return gio.Gettext("never")
+    const d = gio.NewDateTimeFromUnixLocal(t) else { return "" }
+    match d.Format(gio.Gettext("%-d %B %Y")) {
+        Some(v): v
+        None: ""
+    }
+}
+
+/// new StoragePage(view).
+fn NewStoragePage(sv SettingsView) StoragePage {
+    const page = NewSettingsPage(gio.Gettext("Storage"))
+    const computer = sinty.NewPreferencesGroup("")
+    const spaceRow = sinty.NewActionRow(gio.Gettext("This Computer"), "")
+    spaceRow.SetIconName("drive-harddisk-symbolic")
+    const spaceWarning = sit.NewImageFromIconName("dialog-warning-symbolic")
+    spaceWarning.SetValign(.Center)
+    spaceWarning.AddCssClass("warning")
+    spaceWarning.SetVisible(false)
+    spaceRow.AddSuffix(spaceWarning)
+    computer.AddRow(spaceRow.Row)
+    page.AddGroup(computer.Root.AsWidget())
+
+    const drivesGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("USB Drives"),
+        gio.Gettext("Sinty OS keeps an eye on the USB drives you use and warns you when one starts to wear out."))
+    page.AddGroup(drivesGroup.Root.AsWidget())
+
+    const sp = StoragePage { Page = page }
+    const key = sp.key()
+    storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key, sv, drivesGroup, spaceRow, spaceWarning) {
+        t.Set(key, storagePageState {
+            sv = sv
+            drivesGroup = drivesGroup
+            spaceRow = spaceRow
+            spaceWarning = spaceWarning
+            healthMonitor = .None
+        })
+    })
+    sp.updateSpace()
+    const mon = sinty.DriveHealthMonitorNew(fn(dev String, cond sinty.DriveCondition, details texts.List, smart bool) void capture(sp) { discard dev
+        discard cond
+        discard details
+        discard smart
+        sp.refresh() })
+    const media = services.RemovableMonitorDefault()
+    const mediaHandler = media.OnChanged(fn() void capture(sp) { sp.refresh() })
+    discard page.Root.OnDestroy(fn() void capture(media, mediaHandler) { media.Disconnect(mediaHandler) })
+    storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key, mon) {
+        discard t.Edit(key, fn(&s storagePageState) void capture(mon) {
+                s.healthMonitor = .Some(mon)
+            })
+    })
+    discard page.Root.OnDestroy(fn() void capture($key) {
+        storagePages.Edit(fn(&t col.Map<storagePageState>) void capture(key) {
+                discard t.Visit(key, fn(s storagePageState) void {
+                        match s.healthMonitor {
+                            Some(m): { sinty.DriveHealthMonitorStop(m) }
+                            None: {}
+                        }
+                    })
+            })
+    })
+    sp.refresh()
+    sp
+}
+
+/// StorageDrivePage.
+struct StorageDrivePage {
+    Page SettingsPage
+}
+
+/// new StorageDrivePage(health).
+fn NewStorageDrivePage(health sinty.DriveHealth) StorageDrivePage {
+    var title = text.Copy(health.Name)
+    if title == "" { title = gio.Gettext("USB Drive") }
+    const page = NewSettingsPage(title)
+
+    const stateGrp = sinty.NewPreferencesGroup("")
+    var explain = ""
+    if health.Reasons.Len() > 0 { explain = sinty.DriveHealthExplain(health) }
+    const stateRow = sinty.NewActionRow(sinty.DriveHealthSummary(health), explain)
+    const image = sit.NewImageFromIconName(sinty.DriveHealthIcon(health))
+    image.SetValign(.Center)
+    match health.Condition {
+        Failing: image.AddCssClass("error")
+        Worn: image.AddCssClass("warning")
+        _: {}
+    }
+    stateRow.AddPrefix(image)
+    stateGrp.AddRow(stateRow.Row)
+    page.AddGroup(stateGrp.Root.AsWidget())
+
+    const facts = sinty.NewPreferencesGroup(gio.Gettext("Details"))
+    facts.AddRow(storageFactRow(gio.Gettext("Capacity"), storageFormatSize(health.Size)).Row)
+    if health.RealSize > 0 {
+        facts.AddRow(storageFactRow(gio.Gettext("Real Capacity"), gio.StrdupPrintf(gio.Gettext("About %s"), [gio.PrintfS(storageFormatSize(health.RealSize))])).Row)
+    }
+    if health.Serial != "" {
+        facts.AddRow(storageFactRow(gio.Gettext("Serial Number"), health.Serial).Row)
+    }
+    var used = StoragePageWhen(health.LastSeen)
+    if health.Device != "" { used = gio.Gettext("Connected now") }
+    facts.AddRow(storageFactRow(gio.Gettext("Last Used"), used).Row)
+    page.AddGroup(facts.Root.AsWidget())
+
+    const troubled = sinty.DriveHealthTroubled(health)
+    DriveMountFor(health.Device, fn(found Option<DriveMount>) void capture(page, troubled) {
+        const mount = driveMountCopy(found) else { return }
+        const actions = sinty.NewPreferencesGroup("")
+        const row = sinty.NewActionRow(gio.Gettext("Files on This Drive"), gio.Gettext("Copy them to this computer before the drive gets worse."))
+        const copy = RowButton(gio.Gettext("Copy Files…"), troubled)
+        const opened = mount.Copy()
+        discard copy.OnClicked(fn() void capture($opened) { opened.Open() })
+        row.AddSuffix(copy)
+        if mount.CanEject {
+            const eject = RowButton(gio.Gettext("Eject"), false)
+            const ejected = mount.Copy()
+            discard eject.OnClicked(fn() void capture($ejected) { ejected.Eject() })
+            row.AddSuffix(eject)
+        }
+        actions.AddRow(row.Row)
+        page.AddGroup(actions.Root.AsWidget())
+    })
+    StorageDrivePage { Page = page }
+}
+
+fn storageFactRow(title String, value String) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, "")
+    const label = sit.NewLabel(value)
+    label.AddCssClass("dim-label")
+    label.SetSelectable(true)
+    label.SetValign(.Center)
+    row.AddSuffix(label)
+    row
+}
+
+fn storageFormatSize(sizeBytes u64) String {
+    if sizeBytes < 1000 return format.U64(sizeBytes) + " B"
+    if sizeBytes < 1000000 return format.U64(sizeBytes / 1000) + " kB"
+    if sizeBytes < 1000000000 return format.U64(sizeBytes / 1000000) + " MB"
+    if sizeBytes < 1000000000000 return format.U64(sizeBytes / 1000000000) + " GB"
+    format.U64(sizeBytes / 1000000000000) + " TB"
+}
+
+fn storageCloneDrive(h sinty.DriveHealth) sinty.DriveHealth {
+    sinty.DriveHealth {
+        Key = text.Copy(h.Key)
+        Device = text.Copy(h.Device)
+        Name = text.Copy(h.Name)
+        Serial = text.Copy(h.Serial)
+        Size = h.Size
+        Condition = h.Condition
+        Reasons = h.Reasons.Without("")
+        LastSeen = h.LastSeen
+        RealSize = h.RealSize
+    }
+}
+
+fn storageSortDrives(list col.Vec<sinty.DriveHealth>) col.Vec<sinty.DriveHealth> {
+    var out = col.NewVec<sinty.DriveHealth>()
+    var i = 0
+    while i < list.Len() {
+        list.Visit(i, fn(h sinty.DriveHealth) void capture(&out) { out.Push(storageCloneDrive(h)) })
+        i += 1
+    }
+    const n = out.Len()
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            var swap = false
+            out.Visit(a, fn(ha sinty.DriveHealth) void capture(&out, b, &swap) {
+                out.Visit(b, fn(hb sinty.DriveHealth) void capture(ha, &swap) {
+                        if ha.Device != "" && hb.Device == "" return
+                        if ha.Device == "" && hb.Device != "" {
+                            swap = true
+                            return
+                        }
+                        if hb.LastSeen > ha.LastSeen { swap = true }
+                    })
+            })
+            if swap {
+                var aOpt Option<sinty.DriveHealth> = .None
+                var bOpt Option<sinty.DriveHealth> = .None
+                out.Visit(a, fn(ha sinty.DriveHealth) void capture(&aOpt) { aOpt = .Some(storageCloneDrive(ha)) })
+                out.Visit(b, fn(hb sinty.DriveHealth) void capture(&bOpt) { bOpt = .Some(storageCloneDrive(hb)) })
+                match aOpt {
+                    Some(av): {
+                        match bOpt {
+                            Some(bv): {
+                                discard out.Edit(a, fn(&s sinty.DriveHealth) void capture(bv) { s = storageCloneDrive(bv) })
+                                discard out.Edit(b, fn(&s sinty.DriveHealth) void capture(av) { s = storageCloneDrive(av) })
+                            }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}

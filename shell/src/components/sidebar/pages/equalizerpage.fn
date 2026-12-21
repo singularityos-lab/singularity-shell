@@ -1,0 +1,427 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text as stdtext
+import texts
+
+struct equalizerPageState {
+    manager services.EqualizerManager
+    profile Option<services.EqualizerProfile>
+    unavailable sinty.StatusPage
+    outputGroup sinty.PreferencesGroup
+    toneGroup sinty.PreferencesGroup
+    bandsGroup sinty.PreferencesGroup
+    enabledRow sinty.SwitchRow
+    presetRow sinty.SelectionRow
+    scales col.Vec<sit.Scale>
+    values col.Vec<sit.Label>
+    loading bool
+    saveId u32
+    changedHandler i32
+}
+
+@threadlocal
+var equalizerPages col.Map<equalizerPageState> = col.NewMap<equalizerPageState>()
+
+fn copyEqualizerProfileOption(value Option<services.EqualizerProfile>) Option<services.EqualizerProfile> {
+    match value {
+        Some(found): { return .Some(found.Copy()) }
+        None: { return .None }
+    }
+}
+
+fn copyEqualizerScales(source col.Vec<sit.Scale>) col.Vec<sit.Scale> {
+    var result = col.NewVec<sit.Scale>()
+    source.Each(fn(index i32, entry sit.Scale) void capture(&result) {
+        discard index
+        result.Push(entry)
+    })
+    result
+}
+
+fn copyEqualizerLabels(source col.Vec<sit.Label>) col.Vec<sit.Label> {
+    var result = col.NewVec<sit.Label>()
+    source.Each(fn(index i32, entry sit.Label) void capture(&result) {
+        discard index
+        result.Push(entry)
+    })
+    result
+}
+
+fn equalizerPageStateCopy(s equalizerPageState) equalizerPageState {
+    equalizerPageState {
+        manager = s.manager
+        profile = copyEqualizerProfileOption(s.profile)
+        unavailable = s.unavailable
+        outputGroup = s.outputGroup
+        toneGroup = s.toneGroup
+        bandsGroup = s.bandsGroup
+        enabledRow = s.enabledRow
+        presetRow = s.presetRow
+        scales = copyEqualizerScales(s.scales)
+        values = copyEqualizerLabels(s.values)
+        loading = s.loading
+        saveId = s.saveId
+        changedHandler = s.changedHandler
+    }
+}
+
+fn equalizerState(key String) Option<equalizerPageState> {
+    var found Option<equalizerPageState> = .None
+    equalizerPages.Edit(fn(&table col.Map<equalizerPageState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state equalizerPageState) void capture(&found) { found = .Some(equalizerPageStateCopy(state)) })
+    })
+    found
+}
+
+fn equalizerChange(key String, apply fn(&equalizerPageState) void) void {
+    equalizerPages.Edit(fn(&table col.Map<equalizerPageState>) void capture(key, apply) {
+        discard table.Edit(key, fn(&state equalizerPageState) void capture(apply) { apply(&state) })
+    })
+}
+
+/// EqualizerPage.status.
+fn EqualizerPageStatus(manager services.EqualizerManager) String {
+    if manager.Ready() && !manager.Available() { return gio.Gettext("Not available on this system") }
+    if manager.OutputDevice() == "" { return gio.Gettext("Off") }
+    const profile = manager.ProfileFor(manager.OutputDevice())
+    if !profile.Enabled { return gio.Gettext("Off") }
+    EqualizerPagePresetName(profile.Preset)
+}
+
+/// EqualizerPage.preset_name.
+fn EqualizerPagePresetName(id String) String {
+    match services.EqualizerFindPreset(id) {
+        Some(preset): stdtext.Copy(preset.Name)
+        None: gio.Gettext("Custom")
+    }
+}
+
+/// EqualizerPage.entry_row.
+fn EqualizerPageEntryRow(settingsView SettingsView) sinty.ActionRow {
+    const manager = services.EqualizerManagerDefault()
+    const row = sinty.NewActionRow(gio.Gettext("Equalizer"), EqualizerPageStatus(manager))
+    row.SetIconName("singularity-equalizer-symbolic")
+    row.Row.SetActivatable(true)
+    row.AddSuffix(PermissionRowsChevron())
+    row.OnActivated(fn() void capture(settingsView) {
+        settingsView.OpenSubpage(NewEqualizerPage(settingsView).Page.Root, "equalizer")
+    })
+    const handler = manager.ConnectChanged(fn() void capture(row, manager) {
+        row.SetSubtitle(EqualizerPageStatus(manager))
+    })
+    discard row.Row.OnDestroy(fn() void capture(manager, handler) { manager.DisconnectChanged(handler) })
+    row
+}
+
+/// EqualizerPage.register_search.
+fn EqualizerPageRegisterSearch(page SettingsPage, settingsView SettingsView, entry sit.Widget) void {
+    sinty.SetWidgetData(entry, "settings-search-skip", "1")
+    var names = texts.NewList()
+    var index = 0
+    while index < services.EqualizerPresetCount() {
+        names.Append(stdtext.Copy(services.EqualizerPresetAt(index).Name))
+        index += 1
+    }
+    page.AddSearchAction(gio.Gettext("Equalizer"), texts.Join(names, ", "), fn() void capture(settingsView) {
+        settingsView.OpenSubpage(NewEqualizerPage(settingsView).Page.Root, "equalizer")
+    })
+}
+
+fn equalizerShortGain(gain f64) String {
+    const g = services.EqualizerClampGain(gain)
+    if g == 0.0 { return "0" }
+    var text = reals.Fixed(g, 1)
+    if reals.Abs(g - reals.Rounded(g)) < 0.05 {
+        const rounded = i32.From(reals.Whole(reals.Rounded(g))) else { 0 }
+        text = format.I32(rounded)
+    }
+    if g > 0.0 { return "+" + text }
+    text
+}
+
+/// Singularity.EqualizerPage.
+struct EqualizerPage {
+    Page SettingsPage
+
+    fn key(self) String { sinty.WidgetKey(self.Page.Root) }
+
+    fn reload(self) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        const manager = st.manager
+        const ready = manager.Ready()
+        st.unavailable.Root.SetVisible(ready && !manager.Available())
+        const usable = ready && manager.Available() && manager.OutputDevice() != ""
+        st.outputGroup.Root.SetVisible(usable)
+        st.toneGroup.Root.SetVisible(usable)
+        st.bandsGroup.Root.SetVisible(usable)
+        if !usable { return }
+        var sameDevice = false
+        match copyEqualizerProfileOption(st.profile) {
+            Some(current): { sameDevice = current.Device == manager.OutputDevice() }
+            None: {}
+        }
+        if sameDevice {
+            st.enabledRow.Action.SetTitle(manager.OutputDescription())
+            return
+        }
+        self.flush()
+        const fresh = manager.ProfileFor(manager.OutputDevice())
+        st.enabledRow.Action.SetTitle(manager.OutputDescription())
+        st.enabledRow.Switch.SetActive(fresh.Enabled)
+        var preset = stdtext.Copy(fresh.Preset)
+        if services.EqualizerMatchPreset(fresh.Gains) == "custom" { preset = "custom" }
+        st.presetRow.SetCurrentValue(preset)
+        var index = 0
+        while index < st.scales.Len() {
+            const gain = fresh.Gains[match usize.From(index) { Ok(_u): _u Err(_): 0 }]
+            st.scales.Visit(index, fn(scale sit.Scale) void capture(gain) { scale.SetValue(gain) })
+            const label = equalizerShortGain(gain)
+            st.values.Visit(index, fn(value sit.Label) void capture(label) { value.SetLabel(label) })
+            index += 1
+        }
+        equalizerChange(key, fn(&s equalizerPageState) void capture($fresh) {
+            s.profile = .Some(fresh.Copy())
+            s.loading = true
+        })
+        equalizerChange(key, fn(&s equalizerPageState) void { s.loading = false })
+        self.updateSensitivity()
+    }
+
+    fn updateSensitivity(self) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        var active = false
+        match copyEqualizerProfileOption(st.profile) {
+            Some(current): { active = current.Enabled }
+            None: {}
+        }
+        st.toneGroup.Root.SetSensitive(active)
+        st.bandsGroup.Root.SetSensitive(active)
+    }
+
+    fn onPreset(self, id String) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        const profileValue = copyEqualizerProfileOption(st.profile) else { return }
+        var current = profileValue
+        if st.loading { return }
+        const preset = services.EqualizerFindPreset(id)
+        current.Preset = stdtext.Copy(id)
+        match preset {
+            Some(found): {
+                equalizerChange(key, fn(&s equalizerPageState) void capture(found) {
+                    s.loading = true
+                })
+                current.Gains = services.EqualizerNormalize(found.Gains)
+                var index = 0
+                while index < st.scales.Len() {
+                    const gain = current.Gains[match usize.From(index) { Ok(_u): _u Err(_): 0 }]
+                    st.scales.Visit(index, fn(scale sit.Scale) void capture(gain) { scale.SetValue(gain) })
+                    const label = equalizerShortGain(gain)
+                    st.values.Visit(index, fn(value sit.Label) void capture(label) { value.SetLabel(label) })
+                    index += 1
+                }
+                equalizerChange(key, fn(&s equalizerPageState) void capture($current) {
+                    s.profile = .Some(current.Copy())
+                })
+                equalizerChange(key, fn(&s equalizerPageState) void { s.loading = false })
+            }
+            None: {
+                equalizerChange(key, fn(&s equalizerPageState) void capture($current) {
+                    s.profile = .Some(current.Copy())
+                })
+            }
+        }
+        self.queueSave()
+    }
+
+    fn onBandChanged(self, band i32) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        const profileValue = copyEqualizerProfileOption(st.profile) else { return }
+        var current = profileValue
+        if st.loading { return }
+        var value f64 = 0.0
+        st.scales.Visit(band, fn(scale sit.Scale) void capture(&value) { value = scale.GetValue() })
+        const gain = services.EqualizerClampGain(value)
+        current.Gains[match usize.From(band) { Ok(_u): _u Err(_): 0 }] = gain
+        current.Preset = services.EqualizerMatchPreset(current.Gains)
+        const label = equalizerShortGain(gain)
+        st.values.Visit(band, fn(item sit.Label) void capture(label) { item.SetLabel(label) })
+        equalizerChange(key, fn(&s equalizerPageState) void {
+            s.loading = true
+        })
+        st.presetRow.SetCurrentValue(current.Preset)
+        equalizerChange(key, fn(&s equalizerPageState) void capture($current) {
+            s.profile = .Some(current.Copy())
+            s.loading = false
+        })
+        const gainText = services.EqualizerFormatGain(gain)
+        st.scales.Visit(band, fn(scale sit.Scale) void capture(gainText) {
+            scale.UpdateProperty(.ValueText, sit.AccessibleString(gainText))
+        })
+        self.queueSave()
+    }
+
+    fn queueSave(self) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        if st.saveId != 0 { discard sit.RemoveSource(st.saveId) }
+        const eqManager = st.manager
+        const keyCopy = stdtext.Copy(key)
+        const source = sit.AddTimeout(sit.PriorityDefault(), 120, fn() bool capture($keyCopy, eqManager) {
+            equalizerChange(keyCopy, fn(&s equalizerPageState) void { s.saveId = 0 })
+            const state = equalizerState(keyCopy) else { return false }
+            const current = copyEqualizerProfileOption(state.profile) else { return false }
+            eqManager.SaveProfile(current.Copy())
+            false
+        })
+        equalizerChange(key, fn(&s equalizerPageState) void capture(source) { s.saveId = source })
+    }
+
+    fn flush(self) void {
+        const key = self.key()
+        const st = equalizerState(key) else { return }
+        if st.saveId == 0 { return }
+        discard sit.RemoveSource(st.saveId)
+        equalizerChange(key, fn(&s equalizerPageState) void { s.saveId = 0 })
+        const current = copyEqualizerProfileOption(st.profile) else { return }
+        st.manager.SaveProfile(current.Copy())
+    }
+}
+
+/// new Singularity.EqualizerPage(view).
+fn NewEqualizerPage(settingsView SettingsView) EqualizerPage {
+    const page = NewSettingsPage(gio.Gettext("Equalizer"))
+    page.BackBtn.SetVisible(true)
+    discard page.OnBackClicked(fn() void capture(settingsView) { settingsView.NavigateTo("sound") })
+    const manager = services.EqualizerManagerDefault()
+
+    const unavailable = sinty.NewStatusPage("singularity-equalizer", gio.Gettext("Equalizer Not Available"),
+        gio.Gettext("The equalizer needs PipeWire. Your distribution can also connect its own sound effects program."))
+    unavailable.SetCompact(true)
+    unavailable.Root.SetVisible(false)
+    page.AddWidget(unavailable.Root)
+
+    const outputGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Output"),
+        gio.Gettext("Each output device keeps its own settings."))
+    const enabledRow = sinty.NewSwitchRow(gio.Gettext("Output Device"), gio.Gettext("Use the equalizer on this output"), false)
+    outputGroup.AddRow(enabledRow.Action.Row)
+    page.AddGroup(outputGroup.Root.AsWidget())
+
+    const toneGroup = sinty.NewPreferencesGroup(gio.Gettext("Tone"))
+    var options = col.NewVec<sinty.AppSettingOption>()
+    var presetIndex = 0
+    while presetIndex < services.EqualizerPresetCount() {
+        const preset = services.EqualizerPresetAt(presetIndex)
+        presetIndex += 1
+        options.Push(sinty.AppSettingOption { Id = stdtext.Copy(preset.Id) Label = stdtext.Copy(preset.Name) Subtitle = "" })
+    }
+    options.Push(sinty.AppSettingOption { Id = "custom" Label = gio.Gettext("Custom") Subtitle = "" })
+    const presetRow = sinty.NewOptionsSelectionRow(gio.Gettext("Preset"), options, "flat")
+    toneGroup.AddRow(presetRow.Row())
+    page.AddGroup(toneGroup.Root.AsWidget())
+
+    const bandsGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Bands"), gio.Gettext("Drag a slider up to boost a range, down to soften it."))
+    const row = sinty.NewPreferencesRow()
+    row.Row.SetActivatable(false)
+    const grid = sit.NewBox(.Horizontal, 0)
+    grid.SetHomogeneous(true)
+    grid.SetMarginTop(12)
+    grid.SetMarginBottom(12)
+    grid.SetMarginStart(2)
+    grid.SetMarginEnd(2)
+    grid.AddCssClass("equalizer-bands")
+    var scales = col.NewVec<sit.Scale>()
+    var values = col.NewVec<sit.Label>()
+    var band = 0
+    while band < services.EqualizerBandCount() {
+        const column = sit.NewBox(.Vertical, 4)
+        column.SetHalign(.Center)
+        column.AddCssClass("equalizer-band")
+        const value = sit.NewLabel("0")
+        value.AddCssClass("caption")
+        value.AddCssClass("numeric")
+        value.AddCssClass("equalizer-value")
+        values.Push(value)
+        const scale = sit.NewScaleWithRange(.Vertical, services.EqualizerMinGain(), services.EqualizerMaxGain(), 0.5)
+        scale.SetInverted(true)
+        scale.SetDrawValue(false)
+        scale.SetSizeRequest(-1, 150)
+        scale.SetHalign(.Center)
+        scale.AddMark(0.0, .Right, .None)
+        const accessible = gio.StrdupPrintf(gio.Gettext("%s Hz"), [gio.PrintfS(services.EqualizerBandLabel(band))])
+        discard scale.UpdateProperty(.Label, sit.AccessibleString(accessible))
+        scales.Push(scale)
+        const freq = sit.NewLabel(services.EqualizerBandLabel(band))
+        freq.AddCssClass("caption")
+        freq.AddCssClass("dim-label")
+        column.Append(value)
+        column.Append(scale)
+        column.Append(freq)
+        grid.Append(column)
+        band += 1
+    }
+    row.Row.SetChild(grid)
+    bandsGroup.AddRow(row.Row)
+    page.AddGroup(bandsGroup.Root.AsWidget())
+
+    const equalizer = EqualizerPage { Page = page }
+    const key = equalizer.key()
+    equalizerPages.Edit(fn(&table col.Map<equalizerPageState>) void capture(key, manager, unavailable, outputGroup, toneGroup, bandsGroup, enabledRow, presetRow, scales, values) {
+        table.Set(stdtext.Copy(key), equalizerPageState {
+            manager = manager
+            profile = .None
+            unavailable = unavailable
+            outputGroup = outputGroup
+            toneGroup = toneGroup
+            bandsGroup = bandsGroup
+            enabledRow = enabledRow
+            presetRow = presetRow
+            scales = copyEqualizerScales(scales)
+            values = copyEqualizerLabels(values)
+            loading = false
+            saveId = 0
+            changedHandler = 0
+        })
+    })
+    const activeKey = stdtext.Copy(key)
+    discard enabledRow.Switch.OnActive(fn() void capture(equalizer, $activeKey) {
+        const state = equalizerState(activeKey) else { return }
+        if state.loading { return }
+        const profileValue = copyEqualizerProfileOption(state.profile) else { return }
+        var current = profileValue
+        current.Enabled = state.enabledRow.Active()
+        state.manager.SaveProfile(current)
+        equalizerChange(activeKey, fn(&s equalizerPageState) void capture($current) { s.profile = .Some(current.Copy()) })
+        equalizer.updateSensitivity()
+    })
+    presetRow.OnSelected(fn(id String) void capture(equalizer) { equalizer.onPreset(id) })
+    var connectBand = 0
+    while connectBand < services.EqualizerBandCount() {
+        const band = connectBand
+        connectBand += 1
+        scales.Visit(band, fn(scale sit.Scale) void capture(equalizer, band) {
+            discard scale.OnValueChanged(fn() void capture(equalizer, band) { equalizer.onBandChanged(band) })
+        })
+    }
+    const handler = manager.ConnectChanged(fn() void capture(equalizer) { equalizer.reload() })
+    equalizerChange(key, fn(&s equalizerPageState) void capture(handler) { s.changedHandler = handler })
+    discard page.Root.OnDestroy(fn() void capture(equalizer, $key, manager) {
+        const state = equalizerState(key) else { return }
+        if state.changedHandler != 0 { manager.DisconnectChanged(state.changedHandler) }
+        equalizerChange(key, fn(&s equalizerPageState) void { s.changedHandler = 0 })
+        equalizer.flush()
+        equalizerPages.Edit(fn(&table col.Map<equalizerPageState>) void capture(key) { discard table.Remove(key) })
+    })
+    equalizer.reload()
+    equalizer
+}

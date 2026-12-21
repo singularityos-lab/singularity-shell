@@ -1,0 +1,427 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.bytes as bytes
+import std.format as format
+import std.text as text
+import texts
+
+/// SidebarPages.PinSecurityKey.
+struct PinSecurityKey implements col.Cloner<PinSecurityKey> {
+    Index String
+    Name String
+
+    fn Clone(self) PinSecurityKey {
+        PinSecurityKey { Index = text.Copy(self.Index) Name = text.Copy(self.Name) }
+    }
+}
+
+/// SidebarPages.PinKeys.SOCKET.
+fn PinKeysSocket() String { "/run/sinty-pind.sock" }
+
+/// SidebarPages.PinKeys.available.
+fn PinKeysAvailable() bool {
+    system.IsSintyOs() && gio.FileTest(PinKeysSocket(), gio.FileTestExists())
+}
+
+/// SidebarPages.PinKeys.message.
+fn PinKeysMessage(reason String) String {
+    if reason == "security-key-absent" { return gio.Gettext("Plug in the security key.") }
+    if reason == "security-key-untouched" { return gio.Gettext("The security key was not touched in time.") }
+    if reason == "security-key-unknown" { return gio.Gettext("This security key does not belong to this account.") }
+    if reason == "security-key-pin-required" { return gio.Gettext("This security key has its own PIN. Enter it too.") }
+    if reason == "security-key-pin-invalid" { return gio.Gettext("The PIN of the security key is not correct.") }
+    if reason == "security-key-pin-blocked" { return gio.Gettext("The PIN of the security key is blocked.") }
+    if reason == "security-key-unsupported" { return gio.Gettext("This security key cannot keep a secret for the computer.") }
+    if reason == "security-key-exists" { return gio.Gettext("This security key already belongs to this account.") }
+    if reason == "security-key-full" { return gio.Gettext("This account already has as many security keys as it can hold.") }
+    if reason == "security-key-failed" { return gio.Gettext("The security key did not answer.") }
+    text.Copy(reason)
+}
+
+fn pinKeysSplitLines(raw String) texts.List {
+    var out = texts.NewList()
+    var start u64 = 0
+    const total = text.ByteLen(raw)
+    var i u64 = 0
+    while i < total {
+        const b = text.ByteAt(raw, i) else { break }
+        if b == 10 {
+            out.Append(shellStrTrim(texts.Slice(raw, start, i)))
+            i = i + 1
+            start = i
+            continue
+        }
+        i = i + 1
+    }
+    if start < total {
+        out.Append(shellStrTrim(texts.Slice(raw, start, total)))
+    }
+    out
+}
+
+fn pinKeysExchangeText(request String) Result<String, String> {
+    const reply = sinty.ExchangeOverUnixSocket(PinKeysSocket(), bytes.FromText(request), 65536, 150) else problem {
+        return .Err(problem)
+    }
+    const raw = reply.Text() else { return .Err(gio.Gettext("The security keys could not be read.")) }
+    .Ok(raw)
+}
+
+/// SidebarPages.PinKeys.exchange.
+fn PinKeysExchange(request String) Result<texts.List, String> {
+    const raw = pinKeysExchangeText(request) else problem {
+        return .Err(problem)
+    }
+    .Ok(pinKeysSplitLines(raw))
+}
+
+/// SidebarPages.PinKeys.check.
+fn PinKeysCheck(lines texts.List, fallback String) Result<void, String> {
+    if lines.Len() > 0 {
+        const last = lines.At(lines.Len() - 1)
+        if last == "OK" {
+            return .Ok
+        }
+        var reason = text.Copy(last)
+        if shellStrStartsWith(reason, "FAIL:") {
+            reason = shellStrTrim(texts.Slice(reason, 5, text.ByteLen(reason)))
+        }
+        if reason != "" {
+            return .Err(PinKeysMessage(reason))
+        }
+    }
+    .Err(text.Copy(fallback))
+}
+
+/// SidebarPages.PinKeys.parse.
+fn PinKeysParse(lines texts.List) col.Vec<PinSecurityKey> {
+    var keys = col.NewVec<PinSecurityKey>()
+    var i = 0
+    while i < lines.Len() {
+        const line = lines.At(i)
+        i = i + 1
+        if !shellStrStartsWith(line, "KEY ") { continue }
+        const rest = texts.Slice(line, 4, text.ByteLen(line))
+        const tab = shellStrIndexOf(rest, "\t")
+        if tab >= 0 {
+            const pos = match u64.From(tab) {
+                Ok(v): v
+                Err(_): 0
+            }
+            keys.Push(PinSecurityKey {
+                Index = text.Copy(texts.Slice(rest, 0, pos))
+                Name = text.Copy(texts.Slice(rest, pos + 1, text.ByteLen(rest)))
+            })
+        }
+    }
+    keys
+}
+
+@threadlocal
+var pinKeysRunDone col.Map<fn(Result<texts.List, String>) void> = col.NewMap<fn(Result<texts.List, String>) void>()
+
+@threadlocal
+var pinKeysRunSeq u64 = 0
+
+fn pinKeysRunDoneStore($handler fn(Result<texts.List, String>) void) u64 {
+    const id = pinKeysRunSeq.Edit(fn(&value u64) u64 {
+        value = value + 1
+        value + 0
+    })
+    const key = format.U64(id)
+    var pending Option<fn(Result<texts.List, String>) void> = .Some($handler)
+    pinKeysRunDone.Edit(fn(&table col.Map<fn(Result<texts.List, String>) void>) void capture(key, &pending) {
+        const moved = replace pending with .None
+        match moved {
+            Some(callback): { table.Set(text.Copy(key), $callback) }
+            None: {}
+        }
+    })
+    id
+}
+
+fn pinKeysRunDoneTake(id u64) Option<fn(Result<texts.List, String>) void> {
+    const key = format.U64(id)
+    var found Option<fn(Result<texts.List, String>) void> = .None
+    pinKeysRunDone.Edit(fn(&table col.Map<fn(Result<texts.List, String>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    found
+}
+
+/// SidebarPages.PinKeys.run.
+fn PinKeysRun(request String, $done fn(Result<texts.List, String>) void) void {
+    const payload = text.Copy(request)
+    const doneId = pinKeysRunDoneStore($done)
+    const queued = sinty.RunWithResult<Result<String, String>>(
+        fn() Result<String, String> capture($payload) { pinKeysExchangeText(payload) },
+        fn(reply Result<String, String>) void capture(doneId) {
+            const moved = pinKeysRunDoneTake(doneId)
+            match moved {
+                Some(callback): {
+                    match reply {
+                        Ok(raw): callback(.Ok(pinKeysSplitLines(raw)))
+                        Err(problem): callback(.Err(text.Copy(problem)))
+                    }
+                }
+                None: {}
+            }
+        })
+    if !queued {
+        const moved = pinKeysRunDoneTake(doneId)
+        match moved {
+            Some(callback): { callback(.Err(gio.Gettext("The security keys could not be read."))) }
+            None: {}
+        }
+    }
+}
+
+/// SidebarPages.PinKeys.list.
+fn PinKeysList($done fn(Result<col.Vec<PinSecurityKey>, String>) void) void {
+    PinKeysRun("keys v1\n", fn(reply Result<texts.List, String>) void capture($done) {
+        var lines = texts.NewList()
+        match reply {
+            Ok(values): { lines = values.Copy() }
+            Err(problem): {
+                done(.Err(text.Copy(problem)))
+                return
+            }
+        }
+        match PinKeysCheck(lines, gio.Gettext("The security keys could not be read.")) {
+            Ok: done(.Ok(PinKeysParse(lines)))
+            Err(problem): done(.Err(problem))
+        }
+    })
+}
+
+/// SidebarPages.PinKeys.add.
+fn PinKeysAdd(pin String, name String, keyPin String, $done fn(Option<String>) void) void {
+    const request = gio.StrdupPrintf("add-key v1\n%s\n%s\n%s\n", [gio.PrintfS(pin), gio.PrintfS(name), gio.PrintfS(keyPin)])
+    PinKeysRun(request, fn(reply Result<texts.List, String>) void capture($done) {
+        match reply {
+            Err(problem): {
+                done(.Some(text.Copy(problem)))
+            }
+            Ok(lines): {
+                match PinKeysCheck(lines, gio.Gettext("The PIN is not correct, or the security key was not added.")) {
+                    Ok: done(.None)
+                    Err(problem): done(.Some(text.Copy(problem)))
+                }
+            }
+        }
+    })
+}
+
+/// SidebarPages.PinKeys.remove.
+fn PinKeysRemove(pin String, index String, $done fn(Option<String>) void) void {
+    const request = gio.StrdupPrintf("remove-key v1\n%s\n%s\n", [gio.PrintfS(pin), gio.PrintfS(index)])
+    PinKeysRun(request, fn(reply Result<texts.List, String>) void capture($done) {
+        match reply {
+            Err(problem): {
+                done(.Some(text.Copy(problem)))
+            }
+            Ok(lines): {
+                match PinKeysCheck(lines, gio.Gettext("The PIN is not correct, or the security key was not removed.")) {
+                    Ok: done(.None)
+                    Err(problem): done(.Some(text.Copy(problem)))
+                }
+            }
+        }
+    })
+}
+
+struct pinSecurityKeysState {
+    busy bool
+}
+
+@threadlocal
+var pinSecurityKeysSeq u64 = 0
+
+@threadlocal
+var pinSecurityKeysStates col.Map<pinSecurityKeysState> = col.NewMap<pinSecurityKeysState>()
+
+fn pinSecurityKeysStatesEdit(id u64, apply fn(&pinSecurityKeysState) void) void {
+    pinSecurityKeysStates.Edit(fn(&table col.Map<pinSecurityKeysState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn pinSecurityKeysBusy(id u64) bool {
+    var found = false
+    pinSecurityKeysStates.Edit(fn(&table col.Map<pinSecurityKeysState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st pinSecurityKeysState) void capture(&found) { found = st.busy })
+    })
+    found
+}
+
+/// SidebarPages.PinSecurityKeysPage.
+struct PinSecurityKeysPage {
+    Page SettingsPage
+    View SettingsView
+    Id u64
+    KeysGroup sinty.PreferencesGroup
+    PinRow sinty.EntryRow
+    Status sit.Label
+
+    fn share(self) PinSecurityKeysPage {
+        PinSecurityKeysPage {
+            Page = self.Page
+            View = self.View
+            Id = self.Id
+            KeysGroup = self.KeysGroup
+            PinRow = self.PinRow
+            Status = self.Status
+        }
+    }
+
+    fn say(self, message String) void {
+        self.Status.SetLabel(message)
+        self.Status.SetVisible(message != "")
+    }
+
+    fn refresh(self) void {
+        self.KeysGroup.Clear()
+        self.KeysGroup.SetTitle(gio.Gettext("Security Keys"))
+        const pageRef = self.share()
+        PinKeysList(fn(result Result<col.Vec<PinSecurityKey>, String>) void capture($pageRef) {
+            var keys = col.NewVec<PinSecurityKey>()
+            match result {
+                Ok(values): { keys = col.CloneVec(values) }
+                Err(problem): {
+                    const row = sinty.NewActionRow(problem, "")
+                    row.SetIconName("dialog-warning-symbolic")
+                    pageRef.KeysGroup.AddRow(row.Row)
+                    return
+                }
+            }
+            const last = keys.Len() == 1
+            var index = 0
+            while index < keys.Len() {
+                const k = col.At(keys, index)
+                index = index + 1
+                const row = sinty.NewActionRow(k.Name, "")
+                row.SetIconName("security-high-symbolic")
+                const remove = RowButton(gio.Gettext("Remove"), false)
+                remove.AddCssClass("destructive-action")
+                const keyIndex = text.Copy(k.Index)
+                const pageRemove = pageRef.share()
+                discard remove.OnClicked(fn() void capture($pageRemove, $keyIndex, last) {
+                        pageRemove.removeKey(keyIndex, last)
+                    })
+                row.AddSuffix(remove)
+                pageRef.KeysGroup.AddRow(row.Row)
+            }
+            const name = sinty.NewEntryRow(gio.Gettext("Name"), "")
+            var defaultName = gio.Gettext("Security Key")
+            if keys.Len() > 0 { defaultName = gio.Gettext("Spare") }
+            name.SetText(defaultName)
+            const keyPin = sinty.NewPasswordRow(gio.Gettext("Security Key PIN, if It Has One"), "")
+            var addLabel = gio.Gettext("Add")
+            if keys.Len() > 0 { addLabel = gio.Gettext("Add Spare") }
+            const add = RowButton(addLabel, false)
+            keyPin.AddSuffix(add)
+            pageRef.KeysGroup.AddRow(name.Row)
+            pageRef.KeysGroup.AddRow(keyPin.Row)
+            const strong = keys.Len() > 0
+            const pageAdd = pageRef.share()
+            discard add.OnClicked(fn() void capture($pageAdd, $name, $keyPin, strong) {
+                    pageAdd.addKey(name, keyPin, strong)
+                })
+        })
+    }
+
+    fn addKey(self, name sinty.EntryRow, keyPin sinty.EntryRow, strong bool) void {
+        if pinSecurityKeysBusy(self.Id) { return }
+        const pinText = text.Copy(self.PinRow.Text())
+        if pinText == "" {
+            self.say(gio.Gettext("Enter the PIN first."))
+            return
+        }
+        const nameText = text.Copy(shellStrTrim(name.Text()))
+        if nameText == "" {
+            self.say(gio.Gettext("Give the security key a name."))
+            return
+        }
+        pinSecurityKeysStatesEdit(self.Id, fn(&s pinSecurityKeysState) void { s.busy = true })
+        if strong {
+            self.say(gio.Gettext("Touch a security key of this account, then touch the new one twice…"))
+        } else {
+            self.say(gio.Gettext("Plug in the security key and touch it when it blinks, up to two times…"))
+        }
+        const cleanName = texts.Replace(nameText, "\n", " ")
+        const keyPinText = text.Copy(keyPin.Text())
+        const pageRef = self.share()
+        PinKeysAdd(pinText, cleanName, keyPinText, fn(result Option<String>) void capture($pageRef) {
+            match result {
+                Some(problem): {
+                    pageRef.say(problem)
+                }
+                None: {
+                    pageRef.say(gio.Gettext("The security key was added."))
+                    pageRef.refresh()
+                }
+            }
+            pinSecurityKeysStatesEdit(pageRef.Id, fn(&s pinSecurityKeysState) void { s.busy = false })
+        })
+    }
+
+    fn removeKey(self, index String, last bool) void {
+        if pinSecurityKeysBusy(self.Id) { return }
+        const pinText = text.Copy(self.PinRow.Text())
+        if pinText == "" {
+            self.say(gio.Gettext("Enter the PIN first."))
+            return
+        }
+        pinSecurityKeysStatesEdit(self.Id, fn(&s pinSecurityKeysState) void { s.busy = true })
+        self.say(gio.Gettext("Touch a security key of this account…"))
+        const target = text.Copy(index)
+        const pageRef = self.share()
+        PinKeysRemove(pinText, target, fn(result Option<String>) void capture($pageRef, last) {
+            match result {
+                Some(problem): {
+                    pageRef.say(problem)
+                }
+                None: {
+                    if last {
+                        pageRef.say(gio.Gettext("The account opens with the PIN alone again."))
+                    } else {
+                        pageRef.say(gio.Gettext("The security key was removed."))
+                    }
+                    pageRef.refresh()
+                }
+            }
+            pinSecurityKeysStatesEdit(pageRef.Id, fn(&s pinSecurityKeysState) void { s.busy = false })
+        })
+    }
+}
+
+/// new SidebarPages.PinSecurityKeysPage(view, back).
+fn NewPinSecurityKeysPage(viewArg SettingsView, back String) PinSecurityKeysPage {
+    const page = NewSettingsPage(gio.Gettext("Security Keys"))
+    const id = pinSecurityKeysSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    pinSecurityKeysStatesEdit(id, fn(&s pinSecurityKeysState) void { s.busy = false })
+    const backTarget = text.Copy(back)
+    discard page.OnBackClicked(fn() void capture(viewArg, $backTarget) {
+        viewArg.NavigateTo(backTarget)
+    })
+    const pinGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("PIN"),
+        gio.Gettext("With a FIDO2 security key this account opens only when one of its security keys is touched, together with the PIN. Register a spare and keep it apart. The recovery code still opens the account without them."))
+    const pinRow = sinty.NewPasswordRow(gio.Gettext("PIN"), "")
+    pinGroup.AddRow(pinRow.Row)
+    page.AddGroup(pinGroup.Root)
+    const keysGroup = sinty.NewPreferencesGroup(gio.Gettext("Security Keys"))
+    page.AddGroup(keysGroup.Root)
+    const status = StatusLabel()
+    page.AddWidget(status.AsWidget())
+    const result = PinSecurityKeysPage { Page = page View = viewArg Id = id KeysGroup = keysGroup PinRow = pinRow Status = status }
+    result.refresh()
+    result
+}

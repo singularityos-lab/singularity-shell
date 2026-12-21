@@ -1,0 +1,353 @@
+package shell
+
+import sinty
+import sinty.services as services
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.format as format
+import std.text
+
+fn updatesFirstRunDelaySec() u32 { 120 }
+fn updatesTickIntervalSec() u32 { 1800 }
+fn updatesDaySec() i64 { 86400 }
+
+struct updatesSchedulerState {
+    settings gio.Settings
+    running bool
+    started bool
+    mirroring bool
+    shown col.Map<String>
+    onOpenRequested Option<fn(String) void>
+}
+
+@threadlocal
+var updatesSchedulerOpt col.Map<updatesSchedulerState> = col.NewMap<updatesSchedulerState>()
+
+fn updatesSchedulerOptHas() bool {
+    updatesSchedulerOpt.With(fn(table col.Map<updatesSchedulerState>) bool {
+        table.Has("s")
+    })
+}
+
+fn updatesSchedulerOptSet($st updatesSchedulerState) void {
+    var held Option<updatesSchedulerState> = .Some(st)
+    updatesSchedulerOpt.Edit(fn(&table col.Map<updatesSchedulerState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn updatesSchedulerOptClear() void {
+    updatesSchedulerOpt.Edit(fn(&table col.Map<updatesSchedulerState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn updatesSchedulerOptDo(apply fn(&updatesSchedulerState) void) void {
+    updatesSchedulerOpt.Edit(fn(&table col.Map<updatesSchedulerState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn updatesSchedulerOptGet<R>($fallback R, apply fn(&updatesSchedulerState) R) R {
+    var res = $fallback
+    updatesSchedulerOpt.Edit(fn(&table col.Map<updatesSchedulerState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st updatesSchedulerState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// UpdatesSchedulerDefault returns the shared UpdatesScheduler instance.
+fn UpdatesSchedulerDefault() UpdatesScheduler {
+    if !updatesSchedulerOptHas() {
+        updatesSchedulerOptSet(updatesSchedulerState {
+            settings = gio.NewSettings("dev.sinty.desktop")
+            running = false
+            started = false
+            mirroring = false
+            shown = col.NewMap<String>()
+            onOpenRequested = .None
+        })
+    }
+    UpdatesScheduler {}
+}
+
+fn updatesTakeOpenRequested() Option<fn(String) void> {
+    var found Option<fn(String) void> = .None
+    updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(&found) {
+        found = replace st.onOpenRequested with .None
+    })
+    found
+}
+
+fn updatesRestoreOpenRequested($callback fn(String) void) void {
+    var pending Option<fn(String) void> = .Some($callback)
+    updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(&pending) {
+        const stored = replace pending with .None else { return }
+        st.onOpenRequested = .Some($stored)
+    })
+}
+
+/// UpdatesScheduler: periodic background check/download and notification scheduler.
+struct UpdatesScheduler {
+    fn SetOnOpenRequested(self, $cb fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($cb)
+        updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(&pending) {
+            const stored = replace pending with .None else { return }
+            st.onOpenRequested = .Some($stored)
+        })
+    }
+
+    fn Start(self) void {
+        const already = updatesSchedulerOptGet<bool>(true, fn(&st updatesSchedulerState) bool {
+            if st.started { return true }
+            st.started = true
+            return false
+        })
+        if already { return }
+
+        const notifs = SystemMonitorDefault().Notifications()
+        discard notifs.OnActionInvoked(fn(answer NotificationAnswer) void {
+            const id = answer.Id
+            const act = text.Copy(answer.Value)
+            const key = format.U32(id)
+            const has = updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool capture(key) {
+                    st.shown.Has(key)
+                })
+            if has && act == "default" {
+                const cbOpt = updatesTakeOpenRequested()
+                match cbOpt {
+                    Some(cb): {
+                        cb("updates")
+                        updatesRestoreOpenRequested($cb)
+                    }
+                    None: {}
+                }
+            }
+        })
+        discard notifs.OnNotificationClosed(fn(closure NotificationClosure) void {
+            const key = format.U32(closure.Id)
+            updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(key) {
+                    discard st.shown.Remove(key)
+                })
+        })
+
+        const settingsOpt = updatesSchedulerOptGet<Option<gio.Settings>>(.None, fn(&st updatesSchedulerState) Option<gio.Settings> {
+            .Some(st.settings)
+        })
+        match settingsOpt {
+            Some(settings): {
+                discard settings.OnChanged("*", fn(key String) void {
+                    const mir = updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool {
+                            st.mirroring
+                        })
+                    if !mir && (key == "updates-automatic-download" || key == "updates-automatic-check") {
+                        updatesSchedulerForwardAutomaticDownload()
+                    }
+                })
+            }
+            None: {}
+        }
+
+        updatesSchedulerSyncAutomaticDownload()
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), updatesFirstRunDelaySec(), fn() bool {
+            updatesSchedulerTick()
+            false
+        })
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), updatesTickIntervalSec(), fn() bool {
+            updatesSchedulerTick()
+            true
+        })
+    }
+
+    fn Interval(self) i64 {
+        const freq = updatesSchedulerOptGet<String>("", fn(&st updatesSchedulerState) String {
+            st.settings.GetString("updates-check-frequency")
+        })
+        if freq == "weekly" { return 7 * updatesDaySec() }
+        updatesDaySec()
+    }
+
+    fn Due(self, now i64) bool {
+        const enabled = updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool {
+            st.settings.GetBoolean("updates-automatic-check")
+        })
+        if !enabled { return false }
+        const last = updatesSchedulerOptGet<i64>(0, fn(&st updatesSchedulerState) i64 {
+            st.settings.GetInt64("updates-last-check")
+        })
+        last <= 0 || (now - last) >= self.Interval() || now < last
+    }
+
+    fn RunAutomatic(self) void {
+        const busy = updatesSchedulerOptGet<bool>(true, fn(&st updatesSchedulerState) bool {
+            if st.running { return true }
+            st.running = true
+            return false
+        })
+        if busy { return }
+        services.UpdateProviderDefault(fn(provider services.UpdateProvider) void {
+            if provider.Kind() == "none" || provider.State().Busy() || provider.State() == .Scheduled {
+                updatesSchedulerSetRunning(false)
+                return
+            }
+            provider.Check(fn(problem String) void capture(provider) {
+                    if problem != "" {
+                        updatesSchedulerSetRunning(false)
+                        return
+                    }
+                    const nowSec = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 })
+                    updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(nowSec) {
+                            discard st.settings.SetInt64("updates-last-check", nowSec)
+                        })
+                    const autoDl = updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool {
+                            st.settings.GetBoolean("updates-automatic-download")
+                        })
+                    const metered = false
+                    if provider.State() == .Available && provider.CanDownload() && !provider.SystemDownloads() && autoDl && !metered {
+                        provider.Download(fn(problem String) void capture(provider) {
+                                discard problem
+                                updatesSchedulerAnnounce(provider)
+                                updatesSchedulerSetRunning(false)
+                            })
+                        return
+                    }
+                    updatesSchedulerAnnounce(provider)
+                    updatesSchedulerSetRunning(false)
+                })
+        })
+    }
+}
+
+fn updatesSchedulerSetRunning(val bool) void {
+    updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(val) {
+        st.running = val
+    })
+}
+
+fn updatesSchedulerTick() void {
+    const now = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 })
+    const sched = UpdatesSchedulerDefault()
+    if !sched.Due(now) { return }
+    sched.RunAutomatic()
+}
+
+fn updatesSchedulerWantsAutomaticDownload() bool {
+    updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool {
+        st.settings.GetBoolean("updates-automatic-check") && st.settings.GetBoolean("updates-automatic-download")
+    })
+}
+
+fn updatesSchedulerSyncAutomaticDownload() void {
+    services.UpdateProviderDefault(fn(provider services.UpdateProvider) void {
+        if !provider.SystemDownloads() { return }
+        const shouldForward = updatesSchedulerOptGet<bool>(false, fn(&st updatesSchedulerState) bool {
+                !st.settings.GetBoolean("updates-automatic-check")
+            })
+        if shouldForward {
+            updatesSchedulerForwardAutomaticDownload()
+            return
+        }
+        updatesSchedulerMirrorAutomaticDownload(provider)
+    })
+}
+
+fn updatesSchedulerMirrorAutomaticDownload(provider services.UpdateProvider) void {
+    provider.AutomaticDownload(fn(setting Option<bool>, problem String) void {
+        discard problem
+        const hasSetting = setting.IsSome()
+        const enabled = match setting {
+            Some(found): found
+            None: false
+        }
+        if !hasSetting { return }
+        updatesSchedulerOptDo(fn(&st updatesSchedulerState) void capture(enabled) {
+                if enabled == st.settings.GetBoolean("updates-automatic-download") { return }
+                st.mirroring = true
+                discard st.settings.SetBoolean("updates-automatic-download", enabled)
+                st.mirroring = false
+            })
+    })
+}
+
+fn updatesSchedulerForwardAutomaticDownload() void {
+    services.UpdateProviderDefault(fn(provider services.UpdateProvider) void {
+        if !provider.SystemDownloads() { return }
+        provider.SetAutomaticDownload(updatesSchedulerWantsAutomaticDownload(), fn(problem String) void capture(provider) {
+                if problem != "" {
+                    updatesSchedulerMirrorAutomaticDownload(provider)
+                }
+            })
+    })
+}
+
+/// UpdatesSchedulerSignature returns a stable update-set key for deduplicating notifications.
+fn UpdatesSchedulerSignature(provider services.UpdateProvider) String {
+    const ver = provider.AvailableVersion()
+    if shellStrLen(ver) > 0 { return ver }
+    const pkgs = provider.Packages()
+    var names = col.NewVec<String>()
+    var i i32 = 0
+    while i < pkgs.Len() {
+        const pkg = col.At(pkgs, i)
+        names.Push(text.Copy(pkg.Name) + "=" + text.Copy(pkg.Version))
+        i = i + 1
+    }
+    names.Sort(fn(a String, b String) i32 { text.Compare(a, b) })
+    var joined = ""
+    i = 0
+    while i < names.Len() {
+        if i > 0 { joined = joined + "," }
+        joined = joined + col.TextAt(names, i)
+        i = i + 1
+    }
+    gio.ComputeChecksumForString(.Sha1, joined)
+}
+
+fn updatesSchedulerAnnounce(provider services.UpdateProvider) void {
+    const st = provider.State()
+    if st != .Available && st != .Ready { return }
+    var stateTag = "available"
+    if st == .Ready { stateTag = "ready" }
+    const key = stateTag + ":" + UpdatesSchedulerSignature(provider)
+
+    const alreadyNotified = updatesSchedulerOptGet<bool>(true, fn(&state updatesSchedulerState) bool capture(key) {
+        if state.settings.GetString("updates-notified") == key { return true }
+        discard state.settings.SetString("updates-notified", key)
+        false
+    })
+    if alreadyNotified { return }
+
+    var title = ""
+    var body = ""
+    if st == .Ready {
+        title = gio.Gettext("Updates Ready to Install")
+        body = gio.Gettext("They are installed the next time you restart. Choose when in Settings.")
+    } else {
+        const ver = provider.AvailableVersion()
+        if shellStrLen(ver) > 0 {
+            title = gio.StrdupPrintf(gio.Gettext("%s Is Available"), [gio.PrintfS(ver)])
+            body = gio.Gettext("Download it from Settings when it suits you.")
+        } else {
+            const count = provider.Packages().Len()
+            if count == 1 {
+                title = "1 Update Available"
+            } else {
+                title = format.I32(count) + " Updates Available"
+            }
+            body = gio.Gettext("Download them from Settings when it suits you.")
+        }
+    }
+
+    var actions = col.NewVec<String>()
+    actions.Push("default")
+    actions.Push(gio.Gettext("Open Settings"))
+    const hints = shellVariantEmptyDict()
+    const nid = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Updates"), 0, "singularity-updates", title, body, actions, hints, -1)
+    updatesSchedulerOptDo(fn(&state updatesSchedulerState) void capture(nid, key) {
+        state.shown.Set(format.U32(nid), text.Copy(key))
+    })
+}

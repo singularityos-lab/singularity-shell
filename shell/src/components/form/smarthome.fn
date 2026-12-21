@@ -1,0 +1,561 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import sinty.services as services
+import std.text as text
+
+fn smartHomeNightKey() String { "smart-display-night-mode" }
+fn smartHomeZeroU32() u32 { 0 }
+
+fn smartHomeSignalI32(value u32) i32 {
+    const converted = i32.From(value) else { return 0 }
+    converted
+}
+
+fn smartHomeSignalU32(value i32) u32 {
+    match u32.From(i64.From(value)) {
+        Err(problem): {
+            discard problem
+            smartHomeZeroU32()
+        }
+        Ok(slot): { slot }
+    }
+}
+
+fn smartHomeNowUsec() i64 {
+    match gio.NewDateTimeNowUtc() {
+        Some(utc): { return utc.ToUnix() * 1000000 }
+        None: { return 0 }
+    }
+}
+fn smartHomeNightIdleSec() i64 { 120 }
+fn smartHomeNightFrom() i32 { 22 }
+fn smartHomeNightUntil() i32 { 7 }
+
+struct smartHomeState {
+    win sit.ApplicationWindow
+    greeting sit.Label
+    clock sit.Label
+    dateLabel sit.Label
+    scenesBox sit.Box
+    roomsBox sit.Box
+    devicesGrid sit.FlowBox
+    emptyLabel sit.Label
+    nightOverlay sit.Box
+    nightClock sit.Label
+    nightDate sit.Label
+    doorbellBox sit.Box
+    doorbellTitle sit.Label
+    doorbellPic sit.Picture
+    doorbellUnlock sit.Button
+    doorbellTimeout u32
+    room String
+    settings Option<gio.Settings>
+    sigClock u32
+    sigHub i32
+    lastTouchUs i64
+}
+
+@threadlocal
+var smartHomeOpt col.Map<smartHomeState> = col.NewMap<smartHomeState>()
+
+fn smartHomeOptHas() bool {
+    smartHomeOpt.With(fn(table col.Map<smartHomeState>) bool {
+        table.Has("s")
+    })
+}
+
+fn smartHomeOptSet($st smartHomeState) void {
+    var held Option<smartHomeState> = .Some(st)
+    smartHomeOpt.Edit(fn(&table col.Map<smartHomeState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn smartHomeOptClear() void {
+    smartHomeOpt.Edit(fn(&table col.Map<smartHomeState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn smartHomeOptDo(apply fn(&smartHomeState) void) void {
+    smartHomeOpt.Edit(fn(&table col.Map<smartHomeState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn smartHomeOptGet<R>($fallback R, apply fn(&smartHomeState) R) R {
+    var res = $fallback
+    smartHomeOpt.Edit(fn(&table col.Map<smartHomeState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st smartHomeState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// SmartHome: smart-display home screen with scenes, rooms, devices, climate, camera and night mode.
+struct SmartHome {
+    fn Destroy(self) void {
+        discard self
+        smartHomeOptDo(fn(&st smartHomeState) void {
+            st.win.Close()
+        })
+        smartHomeOptClear()
+    }
+
+    fn Present(self) void {
+        smartHomeOptDo(fn(&st smartHomeState) void {
+        })
+    }
+
+    fn Dispose(self) void {
+        smartHomeOptDo(fn(&st smartHomeState) void {
+            if st.sigClock != 0 {
+                sinty.SharedClockDefault().Disconnect(smartHomeSignalI32(st.sigClock))
+                st.sigClock = 0
+            }
+            if st.sigHub != 0 {
+                services.HomeHubDisconnectChanged(services.HomeHubDefault(), st.sigHub)
+                st.sigHub = 0
+            }
+            if st.doorbellTimeout != 0 {
+                sit.RemoveSource(st.doorbellTimeout)
+                st.doorbellTimeout = 0
+            }
+        })
+    }
+}
+
+/// NewSmartHome constructs the SmartHome layer-shell window on monitor.
+fn NewSmartHome(app sit.Application, monitor sit.Monitor) SmartHome {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, "singularity-smart-home")
+    sit.LayerSetLayer(win, .Bottom)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("smart-home")
+    if monitor.GetGeometry().Height < 700 { win.AddCssClass("home-compact") }
+
+    var settingsOpt Option<gio.Settings> = .None
+    const s = gio.NewSettings("dev.sinty.desktop")
+    const schema = s.GetSettingsSchema()
+    if schema.HasKey(smartHomeNightKey()) {
+        discard s.OnChanged(smartHomeNightKey(), fn(k String) void {
+            discard k
+            smartHomeSyncNight()
+        })
+        settingsOpt = .Some(s)
+    }
+
+    const stage = sit.NewOverlay()
+    const page = sit.NewBox(.Vertical, 0)
+    page.AddCssClass("home-page")
+
+    const head = sit.NewBox(.Horizontal, 0)
+    head.AddCssClass("home-head")
+    const left = sit.NewBox(.Vertical, 0)
+    left.SetHexpand(true)
+    const greeting = sit.NewLabel("")
+    greeting.AddCssClass("home-greeting")
+    greeting.SetXalign(0.0)
+    const dateLabel = sit.NewLabel("")
+    dateLabel.AddCssClass("home-date")
+    dateLabel.SetXalign(0.0)
+    left.Append(greeting)
+    left.Append(dateLabel)
+    head.Append(left)
+    const clock = sit.NewLabel("")
+    clock.AddCssClass("home-clock")
+    clock.SetValign(.Center)
+    head.Append(clock)
+    page.Append(head)
+
+    const body = sit.NewBox(.Horizontal, 0)
+    body.AddCssClass("home-body")
+    body.SetVexpand(true)
+
+    const mainCol = sit.NewBox(.Vertical, 0)
+    mainCol.SetHexpand(true)
+    mainCol.AddCssClass("home-main")
+    mainCol.Append(smartHomeSection(gio.Gettext("Scenes")))
+    const scenesBox = sit.NewBox(.Horizontal, 0)
+    scenesBox.AddCssClass("home-scenes")
+    mainCol.Append(smartHomeScroller(scenesBox))
+    const roomsBox = sit.NewBox(.Horizontal, 0)
+    roomsBox.AddCssClass("home-rooms")
+    mainCol.Append(smartHomeScroller(roomsBox))
+
+    const devicesGrid = sit.NewFlowBox()
+    devicesGrid.AddCssClass("home-devices")
+    devicesGrid.SetSelectionMode(.None)
+    devicesGrid.SetHomogeneous(true)
+    devicesGrid.SetMinChildrenPerLine(2)
+    devicesGrid.SetMaxChildrenPerLine(3)
+    devicesGrid.SetValign(.Start)
+
+    const flow = sit.NewBox(.Vertical, 0)
+    flow.Append(devicesGrid)
+    const emptyLabel = sit.NewLabel(gio.Gettext("No devices yet. Add them from the Home settings."))
+    emptyLabel.AddCssClass("glance-subtitle")
+    emptyLabel.SetXalign(0.0)
+    flow.Append(emptyLabel)
+    flow.Append(smartHomeSection(gio.Gettext("Widgets")))
+    flow.Append(NewTvWidgetRow(0).AsWidget())
+
+    const devScroll = sit.NewScrolledWindow()
+    devScroll.SetPolicy(.Never, .Automatic)
+    devScroll.SetVexpand(true)
+    devScroll.SetChild(flow)
+    mainCol.Append(devScroll)
+    body.Append(mainCol)
+
+    const side = sit.NewBox(.Vertical, 0)
+    side.AddCssClass("home-side")
+    side.Append(NewGlanceMedia(false, 96, "home-card").AsWidget())
+    body.Append(side)
+    page.Append(body)
+    stage.SetChild(page)
+
+    const nightOverlay = sit.NewBox(.Vertical, 0)
+    nightOverlay.AddCssClass("home-night")
+    nightOverlay.SetVisible(false)
+    nightOverlay.SetValign(.Fill)
+    const nightCenter = sit.NewBox(.Vertical, 0)
+    nightCenter.SetVexpand(true)
+    nightCenter.SetValign(.Center)
+    const nightClock = sit.NewLabel("")
+    nightClock.AddCssClass("home-night-clock")
+    const nightDate = sit.NewLabel("")
+    nightDate.AddCssClass("home-night-date")
+    nightCenter.Append(nightClock)
+    nightCenter.Append(nightDate)
+    nightOverlay.Append(nightCenter)
+    stage.AddOverlay(nightOverlay)
+
+    const doorbellBox = sit.NewBox(.Vertical, 0)
+    doorbellBox.AddCssClass("home-doorbell")
+    doorbellBox.SetVisible(false)
+    const doorbellTitle = sit.NewLabel("")
+    doorbellTitle.AddCssClass("home-doorbell-title")
+    doorbellBox.Append(doorbellTitle)
+    const doorbellPic = sit.NewPicture()
+    doorbellPic.SetContentFit(.Cover)
+    doorbellPic.SetCanShrink(true)
+    doorbellPic.SetVexpand(true)
+    doorbellPic.AddCssClass("home-doorbell-picture")
+    doorbellBox.Append(doorbellPic)
+    const dbActions = sit.NewBox(.Horizontal, 0)
+    dbActions.AddCssClass("home-doorbell-actions")
+    dbActions.SetHalign(.Center)
+    const talkBtn = smartHomePillAction("audio-input-microphone-symbolic", gio.Gettext("Talk"), "suggested-action")
+    const doorbellUnlock = smartHomePillAction("changes-allow-symbolic", gio.Gettext("Unlock Door"), "")
+    const dismissBtn = smartHomePillAction("window-close-symbolic", gio.Gettext("Dismiss"), "")
+    dismissBtn.OnClicked(fn() void {
+        smartHomeHideBell()
+    })
+    dbActions.Append(talkBtn)
+    dbActions.Append(doorbellUnlock)
+    dbActions.Append(dismissBtn)
+    doorbellBox.Append(dbActions)
+    stage.AddOverlay(doorbellBox)
+
+    win.SetChild(stage)
+
+    const touch = sit.NewGestureClick()
+    touch.SetPropagationPhase(.Capture)
+    touch.OnPressed(fn(n i32, x f64, y f64) void capture(touch) {
+        discard n
+        discard x
+        discard y
+        const nowUs = (match gio.NewDateTimeNowUtc() { Some(_dt): _dt.ToUnix() None: 0 }) * 1000000
+        smartHomeOptDo(fn(&st smartHomeState) void capture(nowUs, touch) {
+                st.lastTouchUs = nowUs
+                if st.nightOverlay.GetVisible() {
+                    st.nightOverlay.SetVisible(false)
+                    touch.SetState(.Claimed)
+                }
+            })
+    })
+    win.AddController(touch)
+
+    const sigHub = services.HomeHubOnChanged(services.HomeHubDefault(), fn() void {
+        smartHomeFill()
+    })
+    const sigClock = sinty.SharedClockDefault().ConnectMinuteChanged(fn() void {
+        smartHomeTick()
+    })
+
+    smartHomeOptSet(smartHomeState {
+        win = win
+        greeting = greeting
+        clock = clock
+        dateLabel = dateLabel
+        scenesBox = scenesBox
+        roomsBox = roomsBox
+        devicesGrid = devicesGrid
+        emptyLabel = emptyLabel
+        nightOverlay = nightOverlay
+        nightClock = nightClock
+        nightDate = nightDate
+        doorbellBox = doorbellBox
+        doorbellTitle = doorbellTitle
+        doorbellPic = doorbellPic
+        doorbellUnlock = doorbellUnlock
+        doorbellTimeout = smartHomeZeroU32()
+        room = ""
+        settings = settingsOpt
+        sigClock = smartHomeSignalU32(sigClock)
+        sigHub = sigHub
+        lastTouchUs = smartHomeNowUsec()
+    })
+
+    smartHomeFill()
+    smartHomeTick()
+    SmartHome {}
+}
+
+fn smartHomeSection(caption String) sit.Label {
+    const label = sit.NewLabel(caption)
+    label.AddCssClass("home-section")
+    label.SetXalign(0.0)
+    label
+}
+
+fn smartHomeScroller(child sit.Widget) sit.ScrolledWindow {
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.External, .Never)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetChild(child)
+    scroll
+}
+
+fn smartHomePillAction(iconName String, label String, css String) sit.Button {
+    const box = sit.NewBox(.Horizontal, 0)
+    box.Append(sit.NewImageFromIconName(iconName))
+    box.Append(sit.NewLabel(label))
+    const b = sit.NewButton()
+    b.SetChild(box)
+    b.AddCssClass("home-pill")
+    if shellStrLen(css) > 0 { b.AddCssClass(css) }
+    b
+}
+
+fn smartHomeTick() void {
+    const now = gio.NewDateTimeNowLocal() else { return }
+    const hhmm = now.Format("%H:%M") else { return }
+    const dateStr = now.Format("%A %e %B") else { return }
+    const hour = now.GetHour()
+    var greet = gio.Gettext("Good evening")
+    if hour < 12 {
+        greet = gio.Gettext("Good morning")
+    } else {
+        if hour < 18 { greet = gio.Gettext("Good afternoon") }
+    }
+    smartHomeOptDo(fn(&st smartHomeState) void capture(hhmm, dateStr, greet) {
+        st.clock.SetText(hhmm)
+        st.dateLabel.SetText(dateStr)
+        st.greeting.SetText(greet)
+        st.nightClock.SetText(hhmm)
+        st.nightDate.SetText(dateStr)
+    })
+    smartHomeSyncNight()
+}
+
+fn smartHomeSyncNight() void {
+    smartHomeOptDo(fn(&st smartHomeState) void {
+        var mode = "auto"
+        match st.settings {
+            Some(s): { mode = s.GetString(smartHomeNightKey()) }
+            None: {}
+        }
+        if mode == "always" {
+            st.nightOverlay.SetVisible(true)
+            return
+        }
+        if mode == "never" {
+            st.nightOverlay.SetVisible(false)
+            return
+        }
+        var hour i32 = 0
+        match gio.NewDateTimeNowLocal() {
+            Some(local): { hour = local.GetHour() }
+            None: {}
+        }
+        const nightHours = hour >= smartHomeNightFrom() || hour < smartHomeNightUntil()
+        const nowUs = smartHomeNowUsec()
+        const idle = ((nowUs - st.lastTouchUs) / 1000000) >= smartHomeNightIdleSec()
+        if nightHours && idle && !st.doorbellBox.GetVisible() {
+            st.nightOverlay.SetVisible(true)
+        }
+    })
+}
+
+fn smartHomeHideBell() void {
+    smartHomeOptDo(fn(&st smartHomeState) void {
+        st.doorbellBox.SetVisible(false)
+        if st.doorbellTimeout != 0 {
+            sit.RemoveSource(st.doorbellTimeout)
+            st.doorbellTimeout = 0
+        }
+    })
+}
+
+fn smartHomeCopyScene(sc services.HomeScene) services.HomeScene {
+    services.HomeScene { Id = text.Copy(sc.Id) Name = text.Copy(sc.Name) Icon = text.Copy(sc.Icon) }
+}
+
+fn smartHomeCopyDevice(d services.HomeDevice) services.HomeDevice {
+    services.HomeDevice {
+        Id = text.Copy(d.Id)
+        Name = text.Copy(d.Name)
+        Room = text.Copy(d.Room)
+        Kind = d.Kind
+        On = d.On
+        Level = d.Level
+        HasTemperature = d.HasTemperature
+        Temperature = d.Temperature
+        HasTarget = d.HasTarget
+        Target = d.Target
+        HasHumidity = d.HasHumidity
+        Humidity = d.Humidity
+        Snapshot = text.Copy(d.Snapshot)
+        Reachable = d.Reachable
+    }
+}
+
+fn smartHomeDeviceStateLabel(d services.HomeDevice) String {
+    if !d.Reachable { return "Not responding" }
+    match d.Kind {
+        Thermostat: {
+            if !d.HasTemperature { return "" }
+            if !d.HasTarget { return gio.StrdupPrintf("%.1f°", [gio.PrintfF(d.Temperature)]) }
+            return gio.StrdupPrintf("%.1f° · set to %.1f°", [gio.PrintfF(d.Temperature), gio.PrintfF(d.Target)])
+        }
+        Lock: {
+            if d.On { return "Locked" }
+            return "Unlocked"
+        }
+        Cover: {
+            if d.On { return "Open" }
+            return "Closed"
+        }
+        Sensor: {
+            if d.HasTemperature && d.HasHumidity {
+                return gio.StrdupPrintf("%.1f° · %d%%", [gio.PrintfF(d.Temperature), gio.PrintfD(i64.From(sinty.TruncateToInt(d.Humidity)))])
+            }
+            if d.HasTemperature { return gio.StrdupPrintf("%.1f°", [gio.PrintfF(d.Temperature)]) }
+            return ""
+        }
+        Camera: { return "Live" }
+        _: {
+            if !d.On { return "Off" }
+            if d.Level > 0.0 { return gio.StrdupPrintf("%d%%", [gio.PrintfD(d.LevelPercent())]) }
+            return "On"
+        }
+    }
+}
+
+fn smartHomeFill() void {
+    smartHomeOptDo(fn(&st smartHomeState) void {
+        while true {
+            match st.scenesBox.GetFirstChild() {
+                Some(c): { st.scenesBox.Remove(c) }
+                None: { break }
+            }
+        }
+        const hub = services.HomeHubDefault()
+        const scenes = services.HomeHubScenes(hub)
+        var i i32 = 0
+        while i < scenes.Len() {
+            var sceneOpt Option<services.HomeScene> = .None
+            scenes.Visit(i, fn(found services.HomeScene) void capture(&sceneOpt) {
+                    sceneOpt = .Some(smartHomeCopyScene(found))
+                })
+            i = i + 1
+            const sc = sceneOpt else { continue }
+            const box = sit.NewBox(.Horizontal, 0)
+            var ic = text.Copy(sc.Icon)
+            if shellStrLen(ic) == 0 { ic = "starred-symbolic" }
+            box.Append(sit.NewImageFromIconName(ic))
+            box.Append(sit.NewLabel(sc.Name))
+            const btn = sit.NewButton()
+            btn.SetChild(box)
+            btn.AddCssClass("home-pill")
+            btn.AddCssClass("home-scene")
+            const scClick = smartHomeCopyScene(sc)
+            btn.OnClicked(fn() void capture($scClick) {
+                    services.HomeHubActivateScene(services.HomeHubDefault(), scClick, fn(problem String) void {
+                            discard problem
+                        })
+                })
+            st.scenesBox.Append(btn)
+        }
+        st.scenesBox.SetVisible(scenes.Len() > 0)
+        smartHomeFillDevices()
+    })
+}
+
+fn smartHomeFillDevices() void {
+    smartHomeOptDo(fn(&st smartHomeState) void {
+        while true {
+            match st.devicesGrid.GetFirstChild() {
+                Some(c): { st.devicesGrid.Remove(c) }
+                None: { break }
+            }
+        }
+        const devs = services.HomeHubDevices(services.HomeHubDefault())
+        var shown i32 = 0
+        var i i32 = 0
+        while i < devs.Len() {
+            var devOpt Option<services.HomeDevice> = .None
+            devs.Visit(i, fn(found services.HomeDevice) void capture(&devOpt) {
+                    devOpt = .Some(smartHomeCopyDevice(found))
+                })
+            i = i + 1
+            const d = devOpt else { continue }
+            if d.Kind == services.HomeDeviceKind.Camera || d.Kind == services.HomeDeviceKind.Thermostat { continue }
+            if shellStrLen(st.room) > 0 && !text.Equal(d.Room, st.room) { continue }
+            const tile = sit.NewButton()
+            tile.AddCssClass("home-device")
+            const box = sit.NewBox(.Vertical, 0)
+            const icon = sit.NewImageFromIconName(d.Kind.IconName())
+            icon.AddCssClass("home-device-icon")
+            icon.SetHalign(.Start)
+            box.Append(icon)
+            const name = sit.NewLabel(d.Name)
+            name.AddCssClass("home-device-name")
+            name.SetXalign(0.0)
+            name.SetEllipsize(.End)
+            box.Append(name)
+            const stateLbl = sit.NewLabel(smartHomeDeviceStateLabel(d))
+            stateLbl.AddCssClass("home-device-state")
+            stateLbl.SetXalign(0.0)
+            stateLbl.SetEllipsize(.End)
+            box.Append(stateLbl)
+            tile.SetChild(box)
+            const dClick = smartHomeCopyDevice(d)
+            tile.OnClicked(fn() void capture($dClick) {
+                    services.HomeHubToggle(services.HomeHubDefault(), dClick, fn(problem String) void {
+                            discard problem
+                        })
+                })
+            st.devicesGrid.Append(tile)
+            shown = shown + 1
+        }
+        st.emptyLabel.SetVisible(shown == 0)
+        st.devicesGrid.SetVisible(shown > 0)
+    })
+}

@@ -59,7 +59,14 @@ static void *heif_library(void) {
 }
 
 static void put_message(char **message, const char *text) {
-    if (message != NULL && *message == NULL) *message = strdup(text);
+    if (message != NULL && *message == NULL) {
+        size_t length = strlen(text) + 1;
+        char *copy = malloc(length);
+        if (copy != NULL) {
+            memcpy(copy, text, length);
+            *message = copy;
+        }
+    }
 }
 
 static void put_frame_message(char **message, int index, const char *text) {

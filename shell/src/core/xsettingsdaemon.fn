@@ -1,0 +1,523 @@
+package shell
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.numeric as num
+import sit
+import sit.gio as gio
+import std.collections
+import std.format
+import std.fs
+import std.parse
+import std.path as paths
+import std.process
+import std.text as stdtext
+import texts
+
+fn xsettingsMaxQuickExits() i32 { 5 }
+
+fn xsettingsQuickExitUsec() i64 { 10000000 }
+
+fn xsettingsReloadDelayMs() u32 { 150 }
+
+fn xsettingsStartupGraceUsec() i64 { 1000000 }
+
+struct xsettingsDaemonState {
+    configPath String
+    program String
+    statePath String
+    child Option<sinty.CommandProcess>
+    startedAt i64
+    quickExits i32
+    restartSource u32
+    reloadSource u32
+    missingReported bool
+    stopping bool
+    childStarted sinty.HandlersOf<i32>
+    childExited sinty.HandlersOf<i32>
+}
+
+@threadlocal
+var xsettingsDaemons col.Map<xsettingsDaemonState> = col.NewMap<xsettingsDaemonState>()
+
+/// XSettingsDaemon: runs xsettingsd for X11 apps and manages its config file.
+struct XSettingsDaemon {
+    id String
+
+    fn ConfigPath(self) String {
+        const key = stdtext.Copy(self.id)
+        var out = ""
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &out) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(&out) { out = stdtext.Copy(s.configPath) })
+        })
+        out
+    }
+
+    fn Program(self) String {
+        const key = stdtext.Copy(self.id)
+        var out = ""
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &out) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(&out) { out = stdtext.Copy(s.program) })
+        })
+        out
+    }
+
+    fn StatePath(self) String {
+        const key = stdtext.Copy(self.id)
+        var out = ""
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &out) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(&out) { out = stdtext.Copy(s.statePath) })
+        })
+        out
+    }
+
+    /// XSettingsDaemon::child_started.
+    fn OnChildStarted(self, $handler fn(i32) void) i32 {
+        const key = stdtext.Copy(self.id)
+        var pending Option<fn(i32) void> = .Some(handler)
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) i32 capture(key, &pending) {
+            var out = -1
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&pending, &out) {
+                    const cb = replace pending with .None else { return }
+                    out = s.childStarted.Add($cb)
+                })
+            out
+        })
+    }
+
+    /// XSettingsDaemon::child_exited.
+    fn OnChildExited(self, $handler fn(i32) void) i32 {
+        const key = stdtext.Copy(self.id)
+        var pending Option<fn(i32) void> = .Some(handler)
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) i32 capture(key, &pending) {
+            var out = -1
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&pending, &out) {
+                    const cb = replace pending with .None else { return }
+                    out = s.childExited.Add($cb)
+                })
+            out
+        })
+    }
+
+    fn emitChildStarted(self, pid i32) void {
+        const key = stdtext.Copy(self.id)
+        const batchOpt = xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) Option<sinty.HandlerBatchOf<i32>> capture(key) {
+            var out Option<sinty.HandlerBatchOf<i32>> = .None
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&out) { out = .Some(s.childStarted.Take()) })
+            out
+        })
+        const batch = batchOpt else { return }
+        batch.Call(pid)
+        var back Option<sinty.HandlerBatchOf<i32>> = .Some(batch)
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &back) {
+            const restored = replace back with .None else { return }
+            var slot Option<sinty.HandlerBatchOf<i32>> = .Some(restored)
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&slot) {
+                    const kept = replace slot with .None else { return }
+                    s.childStarted.Restore($kept)
+                })
+        })
+    }
+
+    fn emitChildExited(self, pid i32) void {
+        const key = stdtext.Copy(self.id)
+        const batchOpt = xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) Option<sinty.HandlerBatchOf<i32>> capture(key) {
+            var out Option<sinty.HandlerBatchOf<i32>> = .None
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&out) { out = .Some(s.childExited.Take()) })
+            out
+        })
+        const batch = batchOpt else { return }
+        batch.Call(pid)
+        var back Option<sinty.HandlerBatchOf<i32>> = .Some(batch)
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &back) {
+            const restored = replace back with .None else { return }
+            var slot Option<sinty.HandlerBatchOf<i32>> = .Some(restored)
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&slot) {
+                    const kept = replace slot with .None else { return }
+                    s.childExited.Restore($kept)
+                })
+        })
+    }
+
+    /// XSettingsDaemon.pid.
+    fn Pid(self) i32 {
+        const key = stdtext.Copy(self.id)
+        var out = 0
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &out) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(&out) {
+                    match xsettingsCopyChild(s.child) {
+                        Some(proc): {
+                            const id = parse.I32(proc.Identifier()) else { return }
+                            out = id
+                        }
+                        None: {}
+                    }
+                })
+        })
+        out
+    }
+
+    /// XSettingsDaemon.running.
+    fn Running(self) bool { self.Pid() > 0 }
+
+    /// XSettingsDaemon.update.
+    fn Update(self, dropPrefixes texts.List, lines texts.List) Result<void, String> {
+        var existing = ""
+        const cfg = self.ConfigPath()
+        if gio.FileTest(cfg, gio.FileTestExists()) {
+            existing = match fs.ReadTextSync(cfg, 16777216) {
+                Ok(found): found
+                Err(problem): { return .Err(xsettingsErrorText(problem)) }
+            }
+        }
+        match fs.WriteTextAtomic(cfg, XSettingsDaemonMerge(existing, dropPrefixes, lines), 16777216) {
+            Ok: {}
+            Err(problem): { return .Err(xsettingsErrorText(problem)) }
+        }
+        self.Reload()
+        .Ok
+    }
+
+    /// XSettingsDaemon.reload.
+    fn Reload(self) void {
+        const key = stdtext.Copy(self.id)
+        var hasChild = false
+        var alreadyReloading = false
+        var startedAt i64 = 0
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &hasChild, &alreadyReloading, &startedAt) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&hasChild, &alreadyReloading, &startedAt) {
+                    s.stopping = false
+                    match xsettingsCopyChild(s.child) {
+                        Some(_): { hasChild = true }
+                        None: { s.quickExits = 0 }
+                    }
+                    alreadyReloading = s.reloadSource != 0
+                    startedAt = s.startedAt
+                })
+        })
+        if !hasChild {
+            self.start()
+            return
+        }
+        if alreadyReloading return
+        const age = gio.GetMonotonicTime() - startedAt
+        var delay = xsettingsReloadDelayMs()
+        if age < xsettingsStartupGraceUsec() {
+            delay = num.UnsignedOf((xsettingsStartupGraceUsec() - age) / 1000) + xsettingsReloadDelayMs()
+        }
+        const daemon = XSettingsDaemon { id = stdtext.Copy(self.id) }
+        const keyCopy = stdtext.Copy(key)
+        const id = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture($daemon, $keyCopy) {
+            var childOpt Option<sinty.CommandProcess> = .None
+            xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(keyCopy, &childOpt) {
+                    discard t.Edit(keyCopy, fn(&s xsettingsDaemonState) void capture(&childOpt) {
+                            s.reloadSource = 0
+                            childOpt = xsettingsCopyChild(s.child)
+                        })
+                })
+            match childOpt {
+                Some(proc): { proc.Reload() }
+                None: { daemon.start() }
+            }
+            false
+        })
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, id) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(id) { s.reloadSource = id })
+        })
+    }
+
+    /// XSettingsDaemon.stop.
+    fn Stop(self) void {
+        const key = stdtext.Copy(self.id)
+        var childOpt Option<sinty.CommandProcess> = .None
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &childOpt) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&childOpt) {
+                    s.stopping = true
+                    if s.restartSource != 0 {
+                        discard sit.RemoveSource(s.restartSource)
+                        s.restartSource = 0
+                    }
+                    if s.reloadSource != 0 {
+                        discard sit.RemoveSource(s.reloadSource)
+                        s.reloadSource = 0
+                    }
+                    childOpt = xsettingsCopyChild(s.child)
+                })
+        })
+        match childOpt {
+            Some(proc): { proc.Terminate() }
+            None: {}
+        }
+    }
+
+    fn start(self) void {
+        const key = stdtext.Copy(self.id)
+        var skip = false
+        var prog = ""
+        var cfg = ""
+        var reported = false
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &skip, &prog, &cfg, &reported) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(&skip, &prog, &cfg, &reported) {
+                    match xsettingsCopyChild(s.child) {
+                        Some(_): { skip = true }
+                        None: {}
+                    }
+                    if s.stopping { skip = true }
+                    prog = stdtext.Copy(s.program)
+                    cfg = stdtext.Copy(s.configPath)
+                    reported = s.missingReported
+                })
+        })
+        if skip return
+        const foundPath = gio.FindProgramInPath(prog)
+        if foundPath == "" {
+            if !reported {
+                sit.Message("", "xsettingsd: " + prog + " not found, X11 apps keep their default settings")
+                xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key) {
+                    discard t.Edit(key, fn(&s xsettingsDaemonState) void { s.missingReported = true })
+                })
+            }
+            return
+        }
+        match gio.GetenvValue("DISPLAY") {
+            Some(_): {}
+            None: {
+                sit.Debug("", "xsettingsd: no DISPLAY yet, settings saved to " + cfg)
+                return
+            }
+        }
+        self.endStaleInstance(foundPath)
+        var words = collections.NewList<String>()
+        words.PushFront($cfg)
+        words.PushFront("-c")
+        words.PushFront(stdtext.Copy(foundPath))
+        const proc = match sinty.LaunchSessionHelper($words) {
+            Ok(found): found
+            Err(problem): {
+                sit.Warning("", "xsettingsd: cannot start " + foundPath + ": " + problem)
+                return
+            }
+        }
+        const now = gio.GetMonotonicTime()
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, proc, now) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(proc, now) {
+                    s.child = .Some(proc.Clone())
+                    s.startedAt = now
+                })
+        })
+        const pid = self.Pid()
+        self.writeState(pid)
+        self.emitChildStarted(pid)
+        const watcher = XSettingsDaemon { id = stdtext.Copy(self.id) }
+        proc.Wait(fn(success bool) void capture($watcher, $proc) {
+            discard success
+            watcher.onChildExit(proc)
+        })
+    }
+
+    fn onChildExit(self, proc sinty.CommandProcess) void {
+        const key = stdtext.Copy(self.id)
+        var same = false
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, proc, &same) {
+            discard t.Visit(key, fn(s xsettingsDaemonState) void capture(proc, &same) {
+                    match xsettingsCopyChild(s.child) {
+                        Some(cur): { same = cur.Identifier() == proc.Identifier() }
+                        None: {}
+                    }
+                })
+        })
+        if !same return
+        const exitedPid = match parse.I32(proc.Identifier()) {
+            Ok(found): found
+            Err(_): 0
+        }
+        var stopping = false
+        var startedAt i64 = 0
+        var quickExits = 0
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, &stopping, &startedAt, &quickExits) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(&stopping, &startedAt, &quickExits) {
+                    s.child = .None
+                    if s.reloadSource != 0 {
+                        discard sit.RemoveSource(s.reloadSource)
+                        s.reloadSource = 0
+                    }
+                    stopping = s.stopping
+                    startedAt = s.startedAt
+                    if gio.GetMonotonicTime() - startedAt < xsettingsQuickExitUsec() {
+                        s.quickExits += 1
+                    } else {
+                        s.quickExits = 0
+                    }
+                    quickExits = s.quickExits
+                })
+        })
+        self.clearState()
+        self.emitChildExited(exitedPid)
+        if stopping return
+        if quickExits >= xsettingsMaxQuickExits() {
+            sit.Warning("", "xsettingsd: exited " + format.I32(quickExits) + " times in a row, not restarting until the next settings change")
+            return
+        }
+        const delay = num.UnsignedOf(i64.From(500) << i64.From(num.MinInt(quickExits, 5)))
+        const daemon = XSettingsDaemon { id = stdtext.Copy(self.id) }
+        const keyCopy = stdtext.Copy(key)
+        const id = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture($daemon, $keyCopy) {
+            xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(keyCopy) {
+                    discard t.Edit(keyCopy, fn(&s xsettingsDaemonState) void { s.restartSource = 0 })
+                })
+            daemon.start()
+            false
+        })
+        xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(key, id) {
+            discard t.Edit(key, fn(&s xsettingsDaemonState) void capture(id) { s.restartSource = id })
+        })
+    }
+
+    fn writeState(self, childPid i32) void {
+        const sp = self.StatePath()
+        discard gio.MkdirWithParents(gio.PathDirname(sp), 448)
+        match fs.WriteTextAtomic(sp, format.I32(childPid) + "\n", 4096) {
+            Ok: {}
+            Err(problem): { sit.Debug("", "xsettingsd: cannot record pid: " + xsettingsErrorText(problem)) }
+        }
+    }
+
+    fn clearState(self) void { discard gio.Remove(self.StatePath()) }
+
+    fn endStaleInstance(self, programPath String) void {
+        const contents = match fs.ReadTextSync(self.StatePath(), 4096) {
+            Ok(found): found
+            Err(_): { return }
+        }
+        const stale = match parse.I32(texts.TrimSpace(contents)) {
+            Ok(found): found
+            Err(_): 0
+        }
+        self.clearState()
+        const disp = match gio.GetenvValue("DISPLAY") {
+            Some(v): v
+            None: ""
+        }
+        if !XSettingsDaemonOwnsProcess(stale, programPath, self.ConfigPath(), disp) return
+        sit.Message("", "xsettingsd: ending instance " + format.I32(stale) + " left by a previous shell")
+        discard linux.Signal(stale, 15)
+        var i = 0
+        while i < 20 && linux.Alive(stale) {
+            gio.Usleep(25000)
+            i += 1
+        }
+    }
+}
+
+fn xsettingsCopyChild(value Option<sinty.CommandProcess>) Option<sinty.CommandProcess> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// XSettingsDaemon.merge.
+fn XSettingsDaemonMerge(existing String, dropPrefixes texts.List, lines texts.List) String {
+    var body = ""
+    const old = texts.Split(existing, 10)
+    var i = 0
+    while i < old.Len() {
+        const line = old.At(i)
+        i += 1
+        const clean = texts.TrimSpace(line)
+        if clean == "" continue
+        var drop = false
+        var p = 0
+        while p < dropPrefixes.Len() {
+            if shellStrStartsWith(clean, dropPrefixes.At(p)) {
+                drop = true
+                break
+            }
+            p += 1
+        }
+        if drop continue
+        body += line + "\n"
+    }
+    i = 0
+    while i < lines.Len() {
+        body += lines.At(i) + "\n"
+        i += 1
+    }
+    body
+}
+
+fn xsettingsSplitNul(path String) texts.List {
+    match fs.ReadBytesSync(path, 1048576) {
+        Ok(raw): {
+            var parts = texts.Split(texts.Lossy(raw), 0)
+            if parts.Len() > 0 && parts.At(parts.Len() - 1) == "" { parts = parts.WithoutAt(parts.Len() - 1) }
+            parts
+        }
+        Err(_): texts.NewList()
+    }
+}
+
+/// XSettingsDaemon.owns_process.
+fn XSettingsDaemonOwnsProcess(candidate i32, programPath String, config String, disp String) bool {
+    if candidate <= 1 || num.WideOf(i64.From(candidate)) == process.CurrentID() return false
+    const procDir = "/proc/" + format.I32(candidate)
+    match linux.Owner(procDir) {
+        Ok(owner): { if owner.User != linux.UserId() return false }
+        Err(_): { return false }
+    }
+    if !gio.FileTest(procDir + "/cmdline", gio.FileTestExists()) return false
+    const argv = xsettingsSplitNul(procDir + "/cmdline")
+    if argv.Len() != 3 || argv.At(1) != "-c" || argv.At(2) != config return false
+    if paths.FileName(argv.At(0)) != paths.FileName(programPath) return false
+    const environ = xsettingsSplitNul(procDir + "/environ")
+    environ.Contains("DISPLAY=" + disp)
+}
+
+fn xsettingsErrorText(err fs.HostError) String {
+    match err {
+        NotFound: "not found"
+        Permission: "permission denied"
+        InvalidPath: "invalid path"
+        InvalidUtf8: "invalid utf-8"
+        TooLarge: "too large"
+        Io: "i/o error"
+        AlreadyExists: "already exists"
+        NotDirectory: "not a directory"
+        IsDirectory: "is a directory"
+        Unsupported: "unsupported"
+        NotEmpty: "not empty"
+        CrossDevice: "cross-device"
+        Closed: "closed"
+    }
+}
+
+/// new XSettingsDaemon(config_path, program, state_path).
+fn NewXSettingsDaemon(configPath String, program String, statePath String) XSettingsDaemon {
+    const id = configPath + "|" + program + "|" + statePath
+    xsettingsDaemons.Edit(fn(&t col.Map<xsettingsDaemonState>) void capture(id, configPath, program, statePath) {
+        if t.Has(id) return
+        t.Set(id, xsettingsDaemonState {
+            configPath = stdtext.Copy(configPath)
+            program = stdtext.Copy(program)
+            statePath = stdtext.Copy(statePath)
+            child = .None
+            startedAt = 0
+            quickExits = 0
+            restartSource = 0
+            reloadSource = 0
+            missingReported = false
+            stopping = false
+            childStarted = sinty.NewHandlersOf<i32>()
+            childExited = sinty.NewHandlersOf<i32>()
+        })
+    })
+    XSettingsDaemon { id = id }
+}
+
+/// XSettingsDaemon.get_default.
+fn XSettingsDaemonDefault() XSettingsDaemon {
+    const cfg = shellPathBuild2(gio.HomeDirectory(), ".xsettingsd")
+    const st = gio.BuildFilename3(shellUserRuntimeDir(), "singularity", "xsettingsd.pid")
+    NewXSettingsDaemon(cfg, "xsettingsd", st)
+}

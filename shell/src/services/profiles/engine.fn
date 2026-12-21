@@ -1,0 +1,1294 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.fs as fs
+import std.json as tree
+import std.parse as parse
+import std.text as text
+import texts
+
+@threadlocal
+var engineSeq u64 = 0
+
+@threadlocal
+var engines col.Map<engineState> = col.NewMap<engineState>()
+
+struct announceEvent {
+    Profile sinty.Profile
+    Text String
+}
+
+struct engineState {
+    Pset sinty.ProfileSet
+    ActiveId String
+    Reason String
+    Detail String
+    Facts sinty.ProfileFacts
+    KnownWifi texts.List
+    Path String
+    SessionPath String
+    Areas col.Map<AreaHandle>
+    Candidates col.Map<col.Vec<AreaHandle>>
+    Before col.Map<col.Map<String>>
+    Applied col.Map<col.Map<String>>
+    Manual String
+    ManualSource String
+    Suppressed String
+    Busy bool
+    Again bool
+    TickId u32
+    PendingAreas col.Map<bool>
+    StatusChanged sinty.Handlers
+    ProfilesChanged sinty.Handlers
+    Announce sinty.HandlersOf<announceEvent>
+}
+
+fn engineEdit<R>(id u64, $fallback R, apply fn(&engineState) R) R {
+    const key = format.U64(id)
+    var result = $fallback
+    engines.Edit(fn(&table col.Map<engineState>) void capture(key, apply, &result) {
+        discard table.Edit(key, fn(&st engineState) void capture(apply, &result) {
+                result = apply(&st)
+            })
+    })
+    result
+}
+
+fn engineAreaCopy(h AreaHandle) AreaHandle {
+    AreaHandle {
+        Id = text.Copy(h.Id)
+        Owner = text.Copy(h.Owner)
+        SystemBus = h.SystemBus
+        Rank = h.Rank
+        Ref = h.Ref
+    }
+}
+
+fn engineAreaVecCopy(list col.Vec<AreaHandle>) col.Vec<AreaHandle> {
+    var out = col.NewVec<AreaHandle>()
+    list.Each(fn(index i32, item AreaHandle) void capture(&out) {
+        discard index
+        out.Push(engineAreaCopy(item))
+    })
+    out
+}
+
+fn engineStringMapCopy(source col.Map<String>) col.Map<String> {
+    var out = col.NewMap<String>()
+    source.Each(fn(key String, value String) void capture(&out) {
+        out.Set(text.Copy(key), text.Copy(value))
+    })
+    out
+}
+
+fn engineStringMapText(source col.Map<String>, key String) Option<String> {
+    var found Option<String> = .None
+    discard source.Visit(key, fn(value String) void capture(&found) { found = .Some(text.Copy(value)) })
+    found
+}
+
+fn engineStringMapEqual(first col.Map<String>, second col.Map<String>) bool {
+    if first.Len() != second.Len() { return false }
+    var same = true
+    first.Each(fn(key String, value String) void capture(second, &same) {
+        const other = engineStringMapText(second, key) else {
+            same = false
+            return
+        }
+        if !text.Equal(value, other) { same = false }
+    })
+    same
+}
+
+fn engineTableCopy(source col.Map<col.Map<String>>) col.Map<col.Map<String>> {
+    var out = col.NewMap<col.Map<String>>()
+    source.Each(fn(key String, value col.Map<String>) void capture(&out) {
+        var copied = engineStringMapCopy(value)
+        out.Set(text.Copy(key), $copied)
+    })
+    out
+}
+
+fn engineTableGet(tables col.Map<col.Map<String>>, key String) col.Map<String> {
+    var found Option<col.Map<String>> = .None
+    discard tables.Visit(key, fn(value col.Map<String>) void capture(&found) { found = .Some(engineStringMapCopy(value)) })
+    const current = found else { return col.NewMap<String>() }
+    current
+}
+
+fn engineJsonEscape(value String) String {
+    ShellJsonEscapeString(value)
+}
+
+fn engineJsonTable(body String) String {
+    text.Copy(body)
+}
+
+fn engineSessionWriteTable(name String, tables col.Map<col.Map<String>>) String {
+    var out = "\"" + name + "\":{"
+    var firstArea = true
+    tables.Each(fn(area String, values col.Map<String>) void capture(&out, &firstArea) {
+        if !firstArea { out += "," }
+        firstArea = false
+        out += "\"" + engineJsonEscape(area) + "\":{"
+        var firstKey = true
+        values.Each(fn(key String, value String) void capture(&out, &firstKey) {
+                if !firstKey { out += "," }
+                firstKey = false
+                out += "\"" + engineJsonEscape(key) + "\":" + value
+            })
+        out += "}"
+    })
+    out + "}"
+}
+
+fn engineSessionReadTable($value own tree.Object) col.Map<col.Map<String>> {
+    var out = col.NewMap<col.Map<String>>()
+    var areaObject = value
+    while areaObject.Len() > 0 {
+        const entryOpt = areaObject.PopFront()
+        const entry = entryOpt else { break }
+        const tree.ObjectEntry { Key as entryKey Value as entryValue } = entry
+        const innerObj = match entryValue {
+            Object(found): found
+            _: { continue }
+        }
+        var inner = innerObj
+        var values = col.NewMap<String>()
+        while inner.Len() > 0 {
+            const memberOpt = inner.PopFront()
+            const member = memberOpt else { break }
+            const tree.ObjectEntry { Key as memberKey Value as memberValue } = member
+            const raw = tree.Stringify($memberValue) else { continue }
+            values.Set(text.Copy(memberKey), $raw)
+        }
+        out.Set(text.Copy(entryKey), $values)
+    }
+    out
+}
+
+fn engineEmitStatus(id u64) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&batch) {
+        batch = .Some(st.StatusChanged.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.StatusChanged.Restore($restored)
+        true
+    })
+}
+
+fn engineEmitProfiles(id u64) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&batch) {
+        batch = .Some(st.ProfilesChanged.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.ProfilesChanged.Restore($restored)
+        true
+    })
+}
+
+fn engineEmitAnnounce(id u64, profile sinty.Profile, detail String) void {
+    var batch Option<sinty.HandlerBatchOf<announceEvent>> = .None
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&batch) {
+        batch = .Some(st.Announce.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call(announceEvent { Profile = profile.Clone() Text = text.Copy(detail) })
+    var back Option<sinty.HandlerBatchOf<announceEvent>> = .Some(handlers)
+    discard engineEdit<bool>(id, false, fn(&st engineState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.Announce.Restore($restored)
+        true
+    })
+}
+
+fn engineAreaLookup(areas col.Map<AreaHandle>, key String) Option<AreaHandle> {
+    var found Option<AreaHandle> = .None
+    discard areas.Visit(key, fn(value AreaHandle) void capture(&found) { found = .Some(engineAreaCopy(value)) })
+    found
+}
+
+fn engineJsonText(value Option<String>) String {
+    const raw = match value {
+        Some(found): { text.Copy(found) }
+        None: { return "" }
+    }
+    const parsed = tree.Parse(raw) else { return "" }
+    match parsed {
+        Text(found): { return text.Copy(found) }
+        _: { return "" }
+    }
+}
+
+fn engineJsonBool(value Option<String>) bool {
+    const raw = match value {
+        Some(found): { text.Copy(found) }
+        None: { return false }
+    }
+    text.Equal(texts.Trim(raw), "true")
+}
+
+fn engineJsonList(value Option<String>) texts.List {
+    var out = texts.NewList()
+    const raw = match value {
+        Some(found): { text.Copy(found) }
+        None: { return out }
+    }
+    const parsed = tree.Parse(raw) else { return out }
+    const items = match parsed {
+        Array(found): found
+        _: { return out }
+    }
+    var array = items
+    while array.Len() > 0 {
+        const itemOpt = array.PopFront()
+        const item = itemOpt else { break }
+        match item {
+            Text(found): { out.Append(text.Copy(found)) }
+            _: {}
+        }
+    }
+    out
+}
+
+fn engineSameValue(first Option<String>, second Option<String>) bool {
+    const left = match first {
+        Some(found): { text.Copy(found) }
+        None: { return false }
+    }
+    const right = match second {
+        Some(found): { text.Copy(found) }
+        None: { return false }
+    }
+    if text.Equal(left, right) { return true }
+    const leftParsed = tree.Parse(left) else { return false }
+    const rightParsed = tree.Parse(right) else { return false }
+    const leftText = tree.Stringify($leftParsed) else { return false }
+    const rightText = tree.Stringify($rightParsed) else { return false }
+    text.Equal(leftText, rightText)
+}
+
+/// Singularity.ProfilesService.Engine.
+struct Engine {
+    Id u64
+
+    fn ActiveId(self) String {
+        engineEdit<String>(self.Id, "", fn(&st engineState) String { text.Copy(st.ActiveId) })
+    }
+
+    fn Reason(self) String {
+        engineEdit<String>(self.Id, "", fn(&st engineState) String { text.Copy(st.Reason) })
+    }
+
+    fn Detail(self) String {
+        engineEdit<String>(self.Id, "", fn(&st engineState) String { text.Copy(st.Detail) })
+    }
+
+    fn Set(self) sinty.ProfileSet {
+        const profiles = engineEdit<col.Vec<sinty.Profile>>(self.Id, col.NewVec<sinty.Profile>(), fn(&st engineState) col.Vec<sinty.Profile> {
+            var out = col.NewVec<sinty.Profile>()
+            var index = 0
+            while index < st.Pset.Profiles.Len() {
+                const profile = col.At(st.Pset.Profiles, index)
+                out.Push(profile.Clone())
+                index = index + 1
+            }
+            out
+        })
+        sinty.ProfileSet { Profiles = profiles }
+    }
+
+    fn Facts(self) sinty.ProfileFacts {
+        engineEdit<sinty.ProfileFacts>(self.Id, sinty.NewProfileFacts(), fn(&st engineState) sinty.ProfileFacts {
+            var out = sinty.NewProfileFacts()
+            out.Now = st.Facts.Now
+            out.WifiSsid = text.Copy(st.Facts.WifiSsid)
+            out.Screens = st.Facts.Screens.Copy()
+            out.Devices = st.Facts.Devices.Copy()
+            out.Fullscreen = st.Facts.Fullscreen
+            out.Game = st.Facts.Game
+            out.Presenting = st.Facts.Presenting
+            out.KeyPresent = st.Facts.KeyPresent
+            out.KeyOwner = text.Copy(st.Facts.KeyOwner)
+            out.OnBattery = st.Facts.OnBattery
+            out.BatteryPercent = st.Facts.BatteryPercent
+            out
+        })
+    }
+
+    fn KnownWifi(self) texts.List {
+        engineEdit<texts.List>(self.Id, texts.NewList(), fn(&st engineState) texts.List {
+            st.KnownWifi.Copy()
+        })
+    }
+
+    fn Areas(self) col.Vec<AreaHandle> {
+        engineEdit<col.Vec<AreaHandle>>(self.Id, col.NewVec<AreaHandle>(), fn(&st engineState) col.Vec<AreaHandle> {
+            var out = col.NewVec<AreaHandle>()
+            st.Areas.Each(fn(key String, value AreaHandle) void capture(&out) {
+                    discard key
+                    out.Push(engineAreaCopy(value))
+                })
+            out
+        })
+    }
+
+    fn Area(self, id String) Option<AreaHandle> {
+        engineEdit<Option<AreaHandle>>(self.Id, .None, fn(&st engineState) Option<AreaHandle> capture(id) {
+            engineAreaLookup(st.Areas, id)
+        })
+    }
+
+    fn OnStatusChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.StatusChanged.Add($callback)
+            true
+        })
+    }
+
+    fn OnProfilesChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.ProfilesChanged.Add($callback)
+            true
+        })
+    }
+
+    fn OnAnnounce(self, $handler fn(sinty.Profile, String) void) void {
+        var pending Option<fn(announceEvent) void> = .Some(fn(event announceEvent) void capture($handler) {
+            handler(event.Profile, event.Text)
+        })
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.Announce.Add($callback)
+            true
+        })
+    }
+
+    fn load(self) void {
+        var path = ""
+        var sessionPath = ""
+        var pset = sinty.ProfileSetDefaults()
+        var active = ""
+        var reason = ""
+        var detail = ""
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&path, &sessionPath, &pset, &active, &reason, &detail) {
+            path = text.Copy(st.Path)
+            sessionPath = text.Copy(st.SessionPath)
+            pset = st.Pset.Clone()
+            active = text.Copy(st.ActiveId)
+            reason = text.Copy(st.Reason)
+            detail = text.Copy(st.Detail)
+            true
+        })
+        discard sessionPath
+        discard active
+        discard reason
+        discard detail
+        var loaded = false
+        match shellReadTextSync(path) {
+            Ok(found): {
+                match sinty.ProfileSetFromData(found) {
+                    Some(parsed): {
+                        pset = parsed
+                        loaded = true
+                    }
+                    None: {
+                        discard fs.WriteTextAtomic(path + ".unreadable", found, 67108864)
+                    }
+                }
+            }
+            Err(_): {}
+        }
+        if !loaded {
+            pset = sinty.ProfileSetDefaults()
+            const dir = gio.PathDirname(path)
+            FocusMigrationMerge(&pset, gio.BuildFilename(dir, "focus-modes.json"))
+        }
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(pset, loaded) {
+            st.Pset = pset.Clone()
+            true
+        })
+        if !loaded { self.Save() }
+    }
+
+    fn Save(self) void {
+        var path = ""
+        var data = ""
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&path, &data) {
+            path = text.Copy(st.Path)
+            data = st.Pset.ToData()
+            true
+        })
+        const dir = gio.PathDirname(path)
+        discard gio.MkdirWithParents(dir, 448)
+        match fs.WriteTextAtomic(path, data, 67108864) {
+            Ok: {}
+            Err(_): { sit.Warning("", "profiles: could not save") }
+        }
+    }
+
+    fn loadSession(self) void {
+        const sessionPath = engineEdit<String>(self.Id, "", fn(&st engineState) String { text.Copy(st.SessionPath) })
+        const data = match shellReadTextSync(sessionPath) {
+            Ok(found): found
+            Err(_): { return }
+        }
+        const parsedRoot = tree.Parse(data) else { return }
+        var root = match parsedRoot {
+            Object(found): found
+            _: { return }
+        }
+        var activeId = ""
+        var reason = ""
+        var detail = ""
+        var manual = ""
+        var manualSource = ""
+        var suppressed = ""
+        var before = col.NewMap<col.Map<String>>()
+        var applied = col.NewMap<col.Map<String>>()
+        while root.Len() > 0 {
+            const entryOpt = root.PopFront()
+            const entry = entryOpt else { break }
+            const tree.ObjectEntry { Key as entryKey Value as entryValue } = entry
+            const key = text.Copy(entryKey)
+            match entryValue {
+                Text(found): {
+                    if key == "active" { activeId = text.Copy(found) }
+                    if key == "reason" { reason = text.Copy(found) }
+                    if key == "detail" { detail = text.Copy(found) }
+                    if key == "manual" { manual = text.Copy(found) }
+                    if key == "manual-source" { manualSource = text.Copy(found) }
+                    if key == "suppressed" { suppressed = text.Copy(found) }
+                }
+                Object(found): {
+                    if key == "before" {
+                        before = engineSessionReadTable($found)
+                    } else {
+                        if key == "applied" { applied = engineSessionReadTable($found) }
+                    }
+                }
+                _: {}
+            }
+        }
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(activeId, reason, detail, manual, manualSource, suppressed, before, applied) {
+            st.ActiveId = text.Copy(activeId)
+            st.Reason = text.Copy(reason)
+            st.Detail = text.Copy(detail)
+            st.Manual = text.Copy(manual)
+            st.ManualSource = text.Copy(manualSource)
+            st.Suppressed = text.Copy(suppressed)
+            st.Before = engineTableCopy(before)
+            st.Applied = engineTableCopy(applied)
+            if st.Pset.Find(st.ActiveId) < 0 { st.ActiveId = "" }
+            true
+        })
+    }
+
+    fn saveSession(self) void {
+        var sessionPath = ""
+        var out = ""
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&sessionPath, &out) {
+            sessionPath = text.Copy(st.SessionPath)
+            out = "{\"active\":\"" + engineJsonEscape(st.ActiveId) + "\",\"reason\":\"" + engineJsonEscape(st.Reason) +
+                "\",\"detail\":\"" + engineJsonEscape(st.Detail) + "\",\"manual\":\"" + engineJsonEscape(st.Manual) +
+                "\",\"manual-source\":\"" + engineJsonEscape(st.ManualSource) + "\",\"suppressed\":\"" + engineJsonEscape(st.Suppressed) +
+                "\"," + engineSessionWriteTable("before", st.Before) + "," + engineSessionWriteTable("applied", st.Applied) + "}"
+            true
+        })
+        const dir = gio.PathDirname(sessionPath)
+        discard gio.MkdirWithParents(dir, 448)
+        match fs.WriteTextAtomic(sessionPath, out, 67108864) {
+            Ok: {}
+            Err(_): { sit.Warning("", "profiles: could not save the session") }
+        }
+    }
+
+    fn AddArea(self, handle AreaHandle) void {
+        const meId = self.Id
+        const id = text.Copy(handle.Id)
+        const handleCopy = engineAreaCopy(handle)
+        discard engineEdit<bool>(meId, false, fn(&st engineState) bool capture(id, handleCopy) {
+            var list = engineAreaVecCopy(engineCandidateList(st.Candidates, id))
+            var i = list.Len() - 1
+            while i >= 0 {
+                var remove = false
+                list.Visit(i, fn(item AreaHandle) void capture(handleCopy, &remove) {
+                        if text.Equal(item.Owner, handleCopy.Owner) && item.SystemBus == handleCopy.SystemBus { remove = true }
+                    })
+                if remove { discard list.RemoveAt(i) }
+                i = i - 1
+            }
+            list.Push(engineAreaCopy(handleCopy))
+            st.Candidates.Set(id, $list)
+            true
+        })
+        const refId = handle.Ref
+        handle.OnChanged(fn(keys texts.List) void capture(meId, $id, refId) {
+            discard keys
+            const isState = text.Equal(id, sinty.ProfileAreaState())
+            if !isState { return }
+            var current = false
+            discard engineEdit<bool>(meId, false, fn(&st engineState) bool capture(id, refId, &current) {
+                    match engineAreaLookup(st.Areas, id) {
+                        Some(area): {
+                            if area.Ref == refId { current = true }
+                        }
+                        None: {}
+                    }
+                    true
+                })
+            const eng = Engine { Id = meId }
+            if current { eng.refreshFacts() }
+        })
+        self.elect(handle.Id)
+    }
+
+    fn elect(self, id String) void {
+        const changedState = text.Equal(id, sinty.ProfileAreaState())
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id, changedState) {
+            const list = engineCandidateList(st.Candidates, id)
+            var bestRef u64 = 0
+            var bestRank i32 = -1
+            var index = 0
+            while index < list.Len() {
+                list.Visit(index, fn(item AreaHandle) void capture(&bestRef, &bestRank) {
+                        if bestRank < 0 || item.Rank > bestRank {
+                            bestRank = item.Rank
+                            bestRef = item.Ref
+                        }
+                    })
+                index = index + 1
+            }
+            var currentRef u64 = 0
+            match engineAreaLookup(st.Areas, id) {
+                Some(area): { currentRef = area.Ref }
+                None: {}
+            }
+            if bestRef == currentRef { return false }
+            if bestRef == 0 {
+                discard st.Areas.Remove(id)
+            } else {
+                var selected Option<AreaHandle> = .None
+                var j = 0
+                while j < list.Len() {
+                    list.Visit(j, fn(item AreaHandle) void capture(bestRef, &selected) {
+                            if item.Ref == bestRef { selected = .Some(engineAreaCopy(item)) }
+                        })
+                    j = j + 1
+                }
+                match selected {
+                    Some(found): {
+                        var copy = found
+                        st.Areas.Set(id, $copy)
+                    }
+                    None: {}
+                }
+            }
+            st.PendingAreas.Set(text.Copy(id), true)
+            true
+        })
+        if changedState { self.refreshFacts() }
+        self.Evaluate()
+    }
+
+    fn RemoveArea(self, id String, owner String, systemBus bool) void {
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id, owner, systemBus) {
+            var list = engineAreaVecCopy(engineCandidateList(st.Candidates, id))
+            if list.Len() == 0 { return false }
+            var i = list.Len() - 1
+            while i >= 0 {
+                var remove = false
+                list.Visit(i, fn(item AreaHandle) void capture(owner, systemBus, &remove) {
+                        if text.Equal(item.Owner, owner) && item.SystemBus == systemBus { remove = true }
+                    })
+                if remove { discard list.RemoveAt(i) }
+                i = i - 1
+            }
+            st.Candidates.Set(id, $list)
+            true
+        })
+        self.elect(id)
+    }
+
+    fn RemoveOwner(self, owner String, systemBus bool) void {
+        var ids = texts.NewList()
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(owner, systemBus, &ids) {
+            st.Candidates.Each(fn(id String, list col.Vec<AreaHandle>) void capture(&st, owner, systemBus, &ids) {
+                    discard list
+                    var matched = false
+                    var index = 0
+                    discard st.Candidates.Visit(id, fn(listInner col.Vec<AreaHandle>) void capture(owner, systemBus, &matched) {
+                            listInner.Each(fn(i i32, item AreaHandle) void capture(owner, systemBus, &matched) {
+                                    discard i
+                                    if text.Equal(item.Owner, owner) && item.SystemBus == systemBus { matched = true }
+                                })
+                        })
+                    if matched { ids.Append(text.Copy(id)) }
+                })
+            true
+        })
+        var index = 0
+        while index < ids.Len() {
+            self.RemoveArea(text.Copy(ids.At(index)), owner, systemBus)
+            index = index + 1
+        }
+    }
+
+    fn refreshFacts(self) void {
+        const stateHandle = engineEdit<Option<AreaHandle>>(self.Id, .None, fn(&st engineState) Option<AreaHandle> {
+            engineAreaLookup(st.Areas, sinty.ProfileAreaState())
+        })
+        const handle = stateHandle else { return }
+        const keys = texts.NewList()
+        const snapshot = handle.SnapshotSync(keys)
+        var facts = sinty.NewProfileFacts()
+        facts.Now = sinty.LocalNow()
+        facts.WifiSsid = engineJsonText(engineStringMapText(snapshot, "wifi"))
+        facts.Screens = engineJsonList(engineStringMapText(snapshot, "screens"))
+        facts.Devices = engineJsonList(engineStringMapText(snapshot, "devices"))
+        facts.Fullscreen = engineJsonBool(engineStringMapText(snapshot, "fullscreen"))
+        facts.Game = engineJsonBool(engineStringMapText(snapshot, "game"))
+        facts.Presenting = engineJsonBool(engineStringMapText(snapshot, "presenting"))
+        facts.KeyPresent = engineJsonBool(engineStringMapText(snapshot, "key"))
+        facts.KeyOwner = engineJsonText(engineStringMapText(snapshot, "key-owner"))
+        facts.OnBattery = engineJsonBool(engineStringMapText(snapshot, "on-battery"))
+        var battery = 100
+        match engineStringMapText(snapshot, "battery") {
+            Some(raw): {
+                const parsedText = engineJsonText(.Some(raw))
+                const value = parseIntSafe(parsedText) else { 100 }
+                battery = value
+            }
+            None: {}
+        }
+        facts.BatteryPercent = battery
+        const known = engineJsonList(engineStringMapText(snapshot, "known-wifi"))
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(facts, known) {
+            st.Facts = sinty.ProfileFacts { Now = facts.Now WifiSsid = text.Copy(facts.WifiSsid) Screens = facts.Screens.Copy() Devices = facts.Devices.Copy() Fullscreen = facts.Fullscreen Game = facts.Game Presenting = facts.Presenting KeyPresent = facts.KeyPresent KeyOwner = text.Copy(facts.KeyOwner) OnBattery = facts.OnBattery BatteryPercent = facts.BatteryPercent }
+            st.KnownWifi = known.Copy()
+            true
+        })
+        self.Evaluate()
+    }
+
+    fn scheduleTick(self) void {
+        const now = sinty.LocalNow()
+        var wait = 60 - now.Second
+        if wait <= 0 { wait = 60 }
+        const id = self.Id
+        const waitSeconds = match u32.From(wait) {
+            Ok(value): value
+            Err(_): 60
+        }
+        const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), waitSeconds, fn() bool capture(id) {
+            discard engineEdit<bool>(id, false, fn(&st engineState) bool {
+                    st.TickId = 0
+                    st.Facts.Now = sinty.LocalNow()
+                    true
+                })
+            const eng = Engine { Id = id }
+            eng.Evaluate()
+            eng.scheduleTick()
+            false
+        })
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(tick) {
+            st.TickId = tick
+            true
+        })
+    }
+
+    fn Activate(self, id String, source String) void {
+        const valid = engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id) {
+            st.Pset.Find(id) >= 0
+        })
+        if !valid { return }
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id, source) {
+            st.Manual = text.Copy(id)
+            st.ManualSource = text.Copy(source)
+            st.Suppressed = ""
+            true
+        })
+        self.Evaluate()
+    }
+
+    fn Deactivate(self) void {
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool {
+            if st.ActiveId != "" && st.Reason != "manual" { st.Suppressed = text.Copy(st.ActiveId) }
+            st.Manual = ""
+            true
+        })
+        self.Evaluate()
+    }
+
+    fn Evaluate(self) void {
+        var isBusy = false
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&isBusy) {
+            if st.Busy {
+                st.Again = true
+                isBusy = true
+            }
+            true
+        })
+        if isBusy { return }
+        self.run()
+    }
+
+    fn run(self) void {
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool {
+            st.Busy = true
+            true
+        })
+        var repeat = true
+        while repeat {
+            var suppressed = ""
+            var manual = ""
+            var manualSource = ""
+            var activeId = ""
+            var reason = ""
+            var detail = ""
+            var pset = sinty.ProfileSet { Profiles = col.NewVec<sinty.Profile>() }
+            var facts = sinty.NewProfileFacts()
+            var pendingCount = 0
+            discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&suppressed, &manual, &manualSource, &activeId, &reason, &detail, &pset, &facts, &pendingCount) {
+                st.Again = false
+                st.Facts.Now = sinty.LocalNow()
+                facts = engineFactsCopy(st.Facts)
+                if st.Suppressed != "" {
+                    const idx = st.Pset.Find(st.Suppressed)
+                    if idx < 0 {
+                        st.Suppressed = ""
+                    } else {
+                        const candidate = col.At(st.Pset.Profiles, idx)
+                        const matching = candidate.MatchingRule(facts)
+                        if matching < 0 { st.Suppressed = "" }
+                    }
+                }
+                suppressed = text.Copy(st.Suppressed)
+                manual = text.Copy(st.Manual)
+                manualSource = text.Copy(st.ManualSource)
+                activeId = text.Copy(st.ActiveId)
+                reason = text.Copy(st.Reason)
+                detail = text.Copy(st.Detail)
+                var profiles = col.NewVec<sinty.Profile>()
+                var pi = 0
+                while pi < st.Pset.Profiles.Len() {
+                    profiles.Push(col.At(st.Pset.Profiles, pi).Clone())
+                    pi = pi + 1
+                }
+                pset = sinty.ProfileSet { Profiles = profiles }
+                pendingCount = st.PendingAreas.Len()
+                st.PendingAreas.Clear()
+                true
+            })
+            const selection = pset.Choose(manual, suppressed, facts)
+            var nextId = ""
+            var nextReason = ""
+            var nextDetail = ""
+            var newProfile Option<sinty.Profile> = .None
+            var oldProfile Option<sinty.Profile> = .None
+            if selection.Profile >= 0 {
+                const found = col.At(pset.Profiles, selection.Profile)
+                newProfile = .Some(found.Clone())
+                nextId = text.Copy(found.Id)
+                if selection.Manual {
+                    nextReason = "manual"
+                    nextDetail = sourceText(manualSource)
+                } else {
+                    nextReason = "rule"
+                    if selection.Rule >= 0 {
+                        const rule = col.At(found.Rules, selection.Rule)
+                        nextDetail = sinty.ProfileDescribeRule(rule)
+                    }
+                }
+            }
+            if activeId != "" {
+                const oldIdx = pset.Find(activeId)
+                if oldIdx >= 0 { oldProfile = .Some(col.At(pset.Profiles, oldIdx).Clone()) }
+            }
+            const areasArrived = pendingCount > 0
+            if !text.Equal(nextId, activeId) || areasArrived {
+                const previous = text.Copy(activeId)
+                self.transition(oldProfile, newProfile)
+                discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(nextId, nextReason, nextDetail) {
+                    st.ActiveId = text.Copy(nextId)
+                    st.Reason = text.Copy(nextReason)
+                    st.Detail = text.Copy(nextDetail)
+                    true
+                })
+                self.saveSession()
+                engineEmitStatus(self.Id)
+                var announceIt = false
+                var announceProfile = sinty.Profile { Id = "" Name = "" IconName = "" Builtin = false Shortcut = "" Announce = false Rules = col.NewVec<sinty.ProfileRule>() Values = col.NewVec<sinty.ProfileValue>() }
+                if !text.Equal(nextId, previous) {
+                    match newProfile {
+                        Some(found): {
+                            if found.Announce {
+                                announceIt = true
+                                announceProfile = found.Clone()
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                if announceIt { engineEmitAnnounce(self.Id, announceProfile, nextDetail) }
+            } else {
+                if !text.Equal(nextReason, reason) || !text.Equal(nextDetail, detail) {
+                    discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(nextReason, nextDetail) {
+                        st.Reason = text.Copy(nextReason)
+                        st.Detail = text.Copy(nextDetail)
+                        true
+                    })
+                    self.saveSession()
+                    engineEmitStatus(self.Id)
+                }
+            }
+            const again = engineEdit<bool>(self.Id, false, fn(&st engineState) bool { st.Again })
+            if !again { repeat = false }
+        }
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool {
+            st.Busy = false
+            true
+        })
+    }
+
+    fn Reapply(self) void {
+        var isBusy = false
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&isBusy) {
+            if st.Busy {
+                st.Again = true
+                isBusy = true
+            }
+            true
+        })
+        if isBusy { return }
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool {
+            st.Busy = true
+            true
+        })
+        var activeProfile Option<sinty.Profile> = .None
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&activeProfile) {
+            if st.ActiveId != "" {
+                const idx = st.Pset.Find(st.ActiveId)
+                if idx >= 0 { activeProfile = .Some(col.At(st.Pset.Profiles, idx).Clone()) }
+            }
+            true
+        })
+        const current = engineProfileOptionCopy(activeProfile)
+        self.transition(current, current)
+        self.saveSession()
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool {
+            st.Busy = false
+            true
+        })
+        const again = engineEdit<bool>(self.Id, false, fn(&st engineState) bool { st.Again })
+        if again { self.Evaluate() }
+    }
+
+    fn transition(self, oldSel Option<sinty.Profile>, newSel Option<sinty.Profile>) void {
+        discard oldSel
+        var touched = texts.NewList()
+        var appliedSnapshot = col.NewMap<col.Map<String>>()
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&appliedSnapshot) {
+            appliedSnapshot = engineTableCopy(st.Applied)
+            true
+        })
+        appliedSnapshot.Each(fn(area String, values col.Map<String>) void capture(&touched) {
+            discard values
+            if !textsContains(touched, area) { touched.Append(text.Copy(area)) }
+        })
+        match newSel {
+            Some(profile): {
+                const areas = profile.Areas()
+                var index = 0
+                while index < areas.Len() {
+                    const area = areas.At(index)
+                    if !textsContains(touched, area) { touched.Append(text.Copy(area)) }
+                    index = index + 1
+                }
+            }
+            None: {}
+        }
+        var ti = 0
+        while ti < touched.Len() {
+            const areaId = text.Copy(touched.At(ti))
+            ti = ti + 1
+            const handleOpt = engineEdit<Option<AreaHandle>>(self.Id, .None, fn(&st engineState) Option<AreaHandle> capture(areaId) {
+                engineAreaLookup(st.Areas, areaId)
+            })
+            const handle = handleOpt else { continue }
+            var wanted = col.NewVec<sinty.ProfileValue>()
+            match newSel {
+                Some(profile): { wanted = profile.ValuesFor(areaId) }
+                None: {}
+            }
+            var applied = col.NewMap<String>()
+            var before = col.NewMap<String>()
+            var appliedStored = false
+            var beforeStored = false
+            discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(areaId, &applied, &before, &appliedStored, &beforeStored) {
+                appliedStored = st.Applied.Has(areaId)
+                if appliedStored { applied = engineTableGet(st.Applied, areaId) }
+                beforeStored = st.Before.Has(areaId)
+                if beforeStored { before = engineTableGet(st.Before, areaId) }
+                true
+            })
+            const info = handle.Info()
+            var missing = texts.NewList()
+            var wi = 0
+            while wi < wanted.Len() {
+                const entry = col.At(wanted, wi)
+                wi = wi + 1
+                var skip = false
+                const optIndex = info.Find(entry.Key)
+                if optIndex < 0 {
+                    skip = true
+                } else {
+                    const option = col.At(info.Options, optIndex)
+                    if option.ReadOnly { skip = true }
+                }
+                if skip { continue }
+                if !before.Has(entry.Key) { missing.Append(text.Copy(entry.Key)) }
+            }
+            if missing.Len() > 0 {
+                const current = handle.SnapshotSync(missing)
+                var mi = 0
+                while mi < missing.Len() {
+                    const key = text.Copy(missing.At(mi))
+                    mi = mi + 1
+                    match engineStringMapText(current, key) {
+                        Some(value): { before.Set(key, $value) }
+                        None: {}
+                    }
+                }
+            }
+            var leaving = texts.NewList()
+            applied.Each(fn(key String, value String) void capture(&wanted, &leaving) {
+                discard value
+                var inWanted = false
+                var index = 0
+                while index < wanted.Len() {
+                    if text.Equal(col.At(wanted, index).Key, key) { inWanted = true }
+                    index = index + 1
+                }
+                if !inWanted { leaving.Append(text.Copy(key)) }
+            })
+            var restore = col.NewMap<String>()
+            if leaving.Len() > 0 {
+                const current = handle.SnapshotSync(leaving)
+                var li = 0
+                while li < leaving.Len() {
+                    const key = text.Copy(leaving.At(li))
+                    li = li + 1
+                    const original = engineStringMapText(before, key)
+                    const appliedValue = engineStringMapText(applied, key)
+                    var untouched = text.Equal(areaId, sinty.ProfileAreaApps())
+                    if !untouched { untouched = engineSameValue(engineStringMapText(current, key), appliedValue) }
+                    if untouched {
+                        match original {
+                            Some(found): { restore.Set(key, $found) }
+                            None: {}
+                        }
+                    }
+                    discard before.Remove(key)
+                    discard applied.Remove(key)
+                }
+            }
+            discard handle.ApplySync(restore)
+            var values = col.NewMap<String>()
+            var vi = 0
+            while vi < wanted.Len() {
+                const entry = col.At(wanted, vi)
+                vi = vi + 1
+                var skip = false
+                const optIndex = info.Find(entry.Key)
+                if optIndex < 0 {
+                    skip = true
+                } else {
+                    const option = col.At(info.Options, optIndex)
+                    if option.ReadOnly { skip = true }
+                }
+                if !skip && !before.Has(entry.Key) { skip = true }
+                if !skip {
+                    if applied.Has(entry.Key) {
+                        if engineSameValue(engineStringMapText(applied, entry.Key), .Some(text.Copy(entry.Json))) { skip = true }
+                    }
+                }
+                if skip { continue }
+                values.Set(text.Copy(entry.Key), text.Copy(entry.Json))
+                applied.Set(text.Copy(entry.Key), text.Copy(entry.Json))
+            }
+            discard handle.ApplySync(values)
+            discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(areaId, &applied, &before, appliedStored, beforeStored) {
+                if applied.Len() > 0 {
+                    var copy = engineStringMapCopy(applied)
+                    st.Applied.Set(areaId, $copy)
+                } else {
+                    discard st.Applied.Remove(areaId)
+                }
+                if before.Len() > 0 {
+                    var copy = engineStringMapCopy(before)
+                    st.Before.Set(areaId, $copy)
+                } else {
+                    discard st.Before.Remove(areaId)
+                }
+                true
+            })
+        }
+    }
+
+    fn Capture(self, id String) sinty.Profile {
+        var profile = sinty.NewProfile("", "", "", false)
+        var found = false
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id, &profile, &found) {
+            const idx = st.Pset.Find(id)
+            if idx >= 0 {
+                profile = col.At(st.Pset.Profiles, idx).Clone()
+                found = true
+            }
+            true
+        })
+        if !found { profile = sinty.NewProfile(id, id, "focus-custom-symbolic", false) }
+        var handles = col.NewVec<AreaHandle>()
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&handles) {
+            handles = engineAreasFromMap(st.Areas)
+            true
+        })
+        var hi = 0
+        while hi < handles.Len() {
+            const handle = col.At(handles, hi)
+            hi = hi + 1
+            if text.Equal(handle.Id, sinty.ProfileAreaState()) { continue }
+            if text.Equal(handle.Id, sinty.ProfileAreaApps()) {
+                var keys = texts.NewList()
+                keys.Append("running")
+                const running = handle.SnapshotSync(keys)
+                match engineStringMapText(running, "running") {
+                    Some(value): { profile.SetValue(sinty.ProfileAreaApps(), "open", value) }
+                    None: {}
+                }
+                continue
+            }
+            const info = handle.Info()
+            var keys = texts.NewList()
+            var oi = 0
+            while oi < info.Options.Len() {
+                const option = col.At(info.Options, oi)
+                oi = oi + 1
+                if !option.ReadOnly { keys.Append(text.Copy(option.Key)) }
+            }
+            if keys.Len() == 0 { continue }
+            const snap = handle.SnapshotSync(keys)
+            var ki = 0
+            while ki < keys.Len() {
+                const key = text.Copy(keys.At(ki))
+                ki = ki + 1
+                match engineStringMapText(snap, key) {
+                    Some(value): { profile.SetValue(handle.Id, key, value) }
+                    None: {}
+                }
+            }
+        }
+        profile
+    }
+
+    fn SaveProfile(self, incoming sinty.Profile) Result<String, String> {
+        if texts.Trim(incoming.Name) == "" { return .Err("A profile needs a name") }
+        var profile = incoming.Clone()
+        const idValid = profile.Id != "" && (self.SetHas(profile.Id) || text.StartsWith(profile.Id, "custom"))
+        if !idValid {
+            const unique = engineUniqueId(self.Id, profile.Name)
+            profile.Id = unique
+        }
+        var savedId = ""
+        var activeNow = ""
+        var pending Option<sinty.Profile> = .Some(profile)
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(&pending, &savedId) {
+            const item = replace pending with .None else { return false }
+            savedId = text.Copy(item.Id)
+            const existing = st.Pset.Find(item.Id)
+            if existing >= 0 {
+                const existingProfile = col.At(st.Pset.Profiles, existing)
+                var adjusted = item
+                adjusted.Builtin = existingProfile.Builtin
+                st.Pset.Profiles.Put(existing, $adjusted)
+            } else {
+                var adjusted = item
+                adjusted.Builtin = false
+                st.Pset.Profiles.Push($adjusted)
+            }
+            true
+        })
+        self.Save()
+        engineEmitProfiles(self.Id)
+        activeNow = self.ActiveId()
+        if text.Equal(savedId, activeNow) {
+            self.Reapply()
+        } else {
+            self.Evaluate()
+        }
+        .Ok(savedId)
+    }
+
+    fn DeleteProfile(self, id String) Result<bool, String> {
+        var builtin = false
+        var exists = false
+        discard engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id, &builtin, &exists) {
+            const idx = st.Pset.Find(id)
+            if idx < 0 { return false }
+            exists = true
+            const profile = col.At(st.Pset.Profiles, idx)
+            builtin = profile.Builtin
+            if builtin { return true }
+            discard st.Pset.Profiles.RemoveAt(idx)
+            if text.Equal(st.Manual, id) { st.Manual = "" }
+            if text.Equal(st.Suppressed, id) { st.Suppressed = "" }
+            true
+        })
+        if !exists { return .Err("No profile named " + id) }
+        if builtin { return .Err("Built-in profiles can be changed but not removed") }
+        self.Save()
+        engineEmitProfiles(self.Id)
+        self.Evaluate()
+        .Ok(true)
+    }
+
+    fn SetHas(self, id String) bool {
+        engineEdit<bool>(self.Id, false, fn(&st engineState) bool capture(id) { st.Pset.Find(id) >= 0 })
+    }
+}
+
+fn engineProfileOptionCopy(value Option<sinty.Profile>) Option<sinty.Profile> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn engineFactsCopy(facts sinty.ProfileFacts) sinty.ProfileFacts {
+    sinty.ProfileFacts {
+        Now = facts.Now
+        WifiSsid = text.Copy(facts.WifiSsid)
+        Screens = facts.Screens.Copy()
+        Devices = facts.Devices.Copy()
+        Fullscreen = facts.Fullscreen
+        Game = facts.Game
+        Presenting = facts.Presenting
+        KeyPresent = facts.KeyPresent
+        KeyOwner = text.Copy(facts.KeyOwner)
+        OnBattery = facts.OnBattery
+        BatteryPercent = facts.BatteryPercent
+    }
+}
+
+fn engineCandidateList(candidates col.Map<col.Vec<AreaHandle>>, id String) col.Vec<AreaHandle> {
+    var found Option<col.Vec<AreaHandle>> = .None
+    discard candidates.Visit(id, fn(list col.Vec<AreaHandle>) void capture(&found) {
+        found = .Some(engineAreaVecCopy(list))
+    })
+    const current = found else { return col.NewVec<AreaHandle>() }
+    current
+}
+
+fn engineAreasFromMap(areas col.Map<AreaHandle>) col.Vec<AreaHandle> {
+    var out = col.NewVec<AreaHandle>()
+    areas.Each(fn(key String, value AreaHandle) void capture(&out) {
+        discard key
+        out.Push(engineAreaCopy(value))
+    })
+    out
+}
+
+fn engineUniqueId(id u64, name String) String {
+    engineEdit<String>(id, text.Copy(name), fn(&st engineState) String capture(name) {
+        st.Pset.UniqueId(name)
+    })
+}
+
+fn textsContains(list texts.List, needle String) bool {
+    var index = 0
+    while index < list.Len() {
+        if text.Equal(list.At(index), needle) { return true }
+        index = index + 1
+    }
+    false
+}
+
+fn parseIntSafe(value String) Option<i32> {
+    const parsed = stdparseI32(texts.Trim(value)) else { return .None }
+    .Some(parsed)
+}
+
+fn stdparseI32(value String) Result<i32, parse.IntegerError> {
+    parse.I32(value)
+}
+
+/// Engine.source_text.
+fn sourceText(source String) String {
+    if source == "menu" { return gio.Gettext("Turned on from the system menu") }
+    if source == "shortcut" { return gio.Gettext("Turned on with its keyboard shortcut") }
+    if source == "settings" { return gio.Gettext("Turned on in Settings") }
+    if source == "agent" { return gio.Gettext("Turned on by Sinty AI") }
+    gio.Gettext("Turned on by hand")
+}
+
+/// new ProfilesService.Engine(config_dir, state_dir).
+fn NewEngine(configDir String, stateDir String) Engine {
+    const id = engineSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    const profilePath = gio.BuildFilename(configDir, "profiles.json")
+    const sessionPath = gio.BuildFilename(stateDir, "profiles-session.json")
+    engines.Edit(fn(&table col.Map<engineState>) void capture(id, profilePath, sessionPath) {
+        table.Set(format.U64(id), engineState {
+            Pset = sinty.ProfileSet { Profiles = col.NewVec<sinty.Profile>() }
+            ActiveId = ""
+            Reason = ""
+            Detail = ""
+            Facts = sinty.NewProfileFacts()
+            KnownWifi = texts.NewList()
+            Path = text.Copy(profilePath)
+            SessionPath = text.Copy(sessionPath)
+            Areas = col.NewMap<AreaHandle>()
+            Candidates = col.NewMap<col.Vec<AreaHandle>>()
+            Before = col.NewMap<col.Map<String>>()
+            Applied = col.NewMap<col.Map<String>>()
+            Manual = ""
+            ManualSource = ""
+            Suppressed = ""
+            Busy = false
+            Again = false
+            TickId = 0
+            PendingAreas = col.NewMap<bool>()
+            StatusChanged = sinty.NewHandlers()
+            ProfilesChanged = sinty.NewHandlers()
+            Announce = sinty.NewHandlersOf<announceEvent>()
+        })
+    })
+    const eng = Engine { Id = id }
+    eng.load()
+    eng.loadSession()
+    eng.scheduleTick()
+    eng
+}

@@ -1,0 +1,677 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.collections as stdcol
+import std.format
+import std.text as text
+import texts
+
+@threadlocal
+var appDetailsPageSeq u64 = 0
+
+@threadlocal
+var appDetailsPages col.Map<appDetailsPageState> = col.NewMap<appDetailsPageState>()
+
+struct appDetailsPageState {
+    Loading bool
+    Dirty bool
+    Resolved Option<AppPermissions>
+}
+
+fn appDetailsEdit<R>(id u64, $fallback R, apply fn(&appDetailsPageState) R) R {
+    const key = format.U64(id)
+    var result = $fallback
+    appDetailsPages.Edit(fn(&table col.Map<appDetailsPageState>) void capture(key, apply, &result) {
+        discard table.Edit(key, fn(&st appDetailsPageState) void capture(apply, &result) {
+                result = apply(&st)
+            })
+    })
+    result
+}
+
+fn appDetailsCopySandboxOption(value Option<sinty.SandboxApp>) Option<sinty.SandboxApp> {
+    match value {
+        Some(app): .Some(app.Clone())
+        None: .None
+    }
+}
+
+fn appDetailsCopyPermissionsOption(value Option<AppPermissions>) Option<AppPermissions> {
+    match value {
+        Some(found): .Some(appDetailsCopyPermissions(found))
+        None: .None
+    }
+}
+
+fn appDetailsCopyPermissions(source AppPermissions) AppPermissions {
+    const sandboxed = appDetailsCopySandboxOption(source.Sandboxed)
+    var ids = col.NewVec<String>()
+    source.AppIds.Each(fn(index i32, id String) void capture(&ids) {
+        discard index
+        ids.Push(text.Copy(id))
+    })
+    AppPermissions { Sandboxed = sandboxed Backend = text.Copy(source.Backend) AppIds = ids }
+}
+
+fn appDetailsHasAppId(ids col.Vec<String>, appId String) bool {
+    var index = 0
+    while index < ids.Len() {
+        if text.Equal(col.TextAt(ids, index), appId) { return true }
+        index = index + 1
+    }
+    false
+}
+
+fn appDetailsCopyGrant(grant services.Grant) services.Grant {
+    services.Grant {
+        Category = text.Copy(grant.Category)
+        AppId = text.Copy(grant.AppId)
+        Key = text.Copy(grant.Key)
+        Description = text.Copy(grant.Description)
+        Accelerator = text.Copy(grant.Accelerator)
+        HasSwitch = grant.HasSwitch
+        Active = grant.Active
+        Count = grant.Count
+        LastUsed = grant.LastUsed
+        UsedMonotonic = grant.UsedMonotonic
+    }
+}
+
+/// Singularity.SidebarPages.AppDetailsPage.
+struct AppDetailsPage {
+    Id u64
+    Page SettingsPage
+    App SingularityApp
+    Info gio.AppInfo
+    HasView bool
+    ViewArg SettingsView
+    PermissionsGroup sinty.PreferencesGroup
+    SandboxGroup sinty.PreferencesGroup
+    SourceBadge sit.Label
+    BackPage String
+
+    fn share(self) AppDetailsPage {
+        AppDetailsPage {
+            Id = self.Id
+            Page = self.Page
+            App = self.App.share()
+            Info = gio.CloneAppInfo(self.Info)
+            HasView = self.HasView
+            ViewArg = self.ViewArg
+            PermissionsGroup = self.PermissionsGroup
+            SandboxGroup = self.SandboxGroup
+            SourceBadge = self.SourceBadge
+            BackPage = text.Copy(self.BackPage)
+        }
+    }
+
+    fn reloadPermissions(self) void {
+        var wasLoading = false
+        appDetailsEdit<bool>(self.Id, false, fn(&st appDetailsPageState) bool capture(&wasLoading) {
+            if st.Loading {
+                st.Dirty = true
+                wasLoading = true
+                return false
+            }
+            st.Loading = true
+            true
+        })
+        if wasLoading { return }
+        self.runPermissions()
+    }
+
+    fn runPermissions(self) void {
+        const resolved = appDetailsEdit<Option<AppPermissions>>(self.Id, .None, fn(&st appDetailsPageState) Option<AppPermissions> {
+            appDetailsCopyPermissionsOption(st.Resolved)
+        })
+        match resolved {
+            Some(found): {
+                self.fillPermissions(found)
+                self.fillSandbox(found)
+                self.finishPermissions()
+            }
+            None: {
+                const page = self.share()
+                AppPermissionsResolve(self.Info, fn(found AppPermissions) void capture($page) {
+                    discard appDetailsEdit<bool>(page.Id, false, fn(&st appDetailsPageState) bool capture(found) {
+                            st.Resolved = .Some(appDetailsCopyPermissions(found))
+                            true
+                        })
+                    page.runPermissions()
+                })
+            }
+        }
+    }
+
+    fn finishPermissions(self) void {
+        const again = appDetailsEdit<bool>(self.Id, false, fn(&st appDetailsPageState) bool {
+            if st.Dirty {
+                st.Dirty = false
+                return true
+            }
+            st.Loading = false
+            false
+        })
+        if again { self.runPermissions() }
+    }
+
+    fn fillPermissions(self, resolved AppPermissions) void {
+        const busOpt = sinty.SessionBus()
+        match busOpt {
+            Some(bus): {
+                const page = self.share()
+                const resolvedCopy = appDetailsCopyPermissions(resolved)
+                const busCopy = bus.Share()
+                services.ProbePermissionStore(bus, fn(ok bool) void capture($page, $resolvedCopy, $busCopy) {
+                    page.fillPermissionsStore(resolvedCopy, ok, .Some(busCopy))
+                })
+            }
+            None: {
+                self.fillPermissionsStore(resolved, false, .None)
+            }
+        }
+    }
+
+    fn fillPermissionsStore(self, resolved AppPermissions, store bool, busOpt Option<sinty.Bus>) void {
+        self.PermissionsGroup.Clear()
+        var count = 0
+        match busOpt {
+            Some(bus): {
+                const categories = services.PrivacyCategories()
+                var ci usize = 0
+                while ci < 9 {
+                    const category = categories[ci]
+                    ci = ci + 1
+                    if category.NeedsStore() && !store { continue }
+                    var grants = services.LoadGrants(bus, category)
+                    var gi = 0
+                    while gi < grants.Len() {
+                        const grantOpt = grants.At(gi, fn(g services.Grant) services.Grant { appDetailsCopyGrant(g) })
+                        gi = gi + 1
+                        const grant = grantOpt else { break }
+                        if !appDetailsHasAppId(resolved.AppIds, grant.AppId) { continue }
+                        const row = NewGrantRow(grant, false, true, bus, .Some(category))
+                        const page = self.share()
+                        row.OnUpdated(fn() void capture($page) { page.reloadPermissions() })
+                        self.PermissionsGroup.AddRow(row.Row())
+                        count = count + 1
+                    }
+                }
+            }
+            None: {}
+        }
+        const sandboxedOpt = appDetailsCopySandboxOption(resolved.Sandboxed)
+        match appDetailsCopySandboxOption(sandboxedOpt) {
+            Some(sandboxed): {
+                const permissions = sinty.SandboxPermissions(sandboxed)
+                var pi = 0
+                while pi < permissions.Len() {
+                    const permission = col.At(permissions, pi)
+                    pi = pi + 1
+                    if text.ByteLen(permission.Category) == 0 { continue }
+                    if !permission.Enabled && !permission.Overridden { continue }
+                    const row = NewSandboxRow(sandboxed, permission, false)
+                    row.Action.SetTitle(PermissionRowsCategoryTitle(permission.Category))
+                    row.Action.SetIconName(PermissionRowsCategoryIcon(permission.Category))
+                    row.Action.SetSubtitle(gio.StrdupPrintf(gio.Gettext("%s, set in the sandbox"), [gio.PrintfS(permission.Label)]))
+                    const page = self.share()
+                    row.OnUpdated(fn() void capture($page) { page.reloadPermissions() })
+                    self.PermissionsGroup.AddRow(row.Widget())
+                    count = count + 1
+                }
+            }
+            None: {}
+        }
+        if count == 0 && sandboxedOpt.IsNone() {
+            self.PermissionsGroup.AsWidget().SetVisible(false)
+            return
+        }
+        if count == 0 {
+            self.PermissionsGroup.AddRow(PermissionRowsEmptyRow("preferences-system-privacy",
+                    gio.Gettext("No Permissions Requested"), gio.Gettext("Camera, location and other requests from this app appear here.")))
+        }
+        self.PermissionsGroup.AsWidget().SetVisible(true)
+    }
+
+    fn fillSandbox(self, resolved AppPermissions) void {
+        self.SandboxGroup.Clear()
+        const sandboxed = match appDetailsCopySandboxOption(resolved.Sandboxed) {
+            Some(found): found
+            None: {
+                self.SandboxGroup.AsWidget().SetVisible(false)
+                return
+            }
+        }
+        self.SourceBadge.SetLabel(resolved.Backend)
+        self.SourceBadge.SetVisible(true)
+        self.SandboxGroup.SetDescription(gio.StrdupPrintf(gio.Gettext("The app runs in a %s sandbox. These are the limits of that sandbox."), [gio.PrintfS(resolved.Backend)]))
+        const permissions = sinty.SandboxPermissions(sandboxed)
+        var changedAny = false
+        var otherChanges = 0
+        var otherTitles = texts.NewList()
+        const groups = sinty.SandboxGroups()
+        var gi = 0
+        while gi < groups.Len() {
+            const group = groups.At(gi)
+            gi = gi + 1
+            var n = 0
+            var changes = 0
+            var pi = 0
+            while pi < permissions.Len() {
+                const permission = col.At(permissions, pi)
+                pi = pi + 1
+                if !text.Equal(permission.Group, group) { continue }
+                n = n + 1
+                if permission.Overridden && !permission.Revocable { changes = changes + 1 }
+            }
+            if changes > 0 { changedAny = true }
+            if n == 0 { continue }
+            if !text.Equal(group, "files") && !text.Equal(group, "network") {
+                otherChanges = otherChanges + changes
+                otherTitles.Append(sinty.SandboxGroupTitle(group))
+                continue
+            }
+            const page = self.share()
+            const groupCopy = text.Copy(group)
+            const sandboxGroup = sandboxed.Clone()
+            const row = appSandboxGroupRow(permissions, group, fn() void capture($page, $sandboxGroup, $groupCopy) {
+                page.openGroup(sandboxGroup, groupCopy)
+            })
+            self.SandboxGroup.AddRow(row.Row)
+        }
+        if otherTitles.Len() > 0 {
+            var subtitle = gio.Gettext("Devices, display, sound and services")
+            if otherChanges > 0 {
+                const count = u64.From(otherChanges) else { 0 }
+                subtitle = gio.StrdupPrintf(gio.Ngettext("%d changed by you", "%d changed by you", count), [gio.PrintfD(i64.From(otherChanges))])
+            }
+            const more = shellActionRow(gio.Gettext("Other Permissions"), subtitle, "view-more-symbolic")
+            more.Row.SetActivatable(true)
+            more.AddSuffix(PermissionRowsChevron())
+            const page = self.share()
+            const sandboxMore = sandboxed.Clone()
+            discard more.OnActivated(fn() void capture($page, $sandboxMore) { page.openOverview(sandboxMore) })
+            self.SandboxGroup.AddRow(more.Row)
+        }
+        if changedAny {
+            const reset = shellActionRow(gio.Gettext("Reset All to Defaults"), gio.Gettext("Undo every change you made to this sandbox"), "edit-undo-symbolic")
+            reset.Row.SetActivatable(false)
+            const button = sit.NewButtonWithLabel(gio.Gettext("Reset"))
+            button.SetValign(.Center)
+            discard button.OnClicked(fn() void capture(reset) {
+                sinty.PreferencesRowOf(reset.Row).RequestConfirmation(gio.Gettext("Reset"), gio.Gettext("Cancel"), .Cancel)
+            })
+            const page = self.share()
+            const sandboxReset = sandboxed.Clone()
+            sinty.PreferencesRowOf(reset.Row).OnConfirmed(fn() void capture($page, $sandboxReset) {
+                discard sinty.ResetSandboxPermissions(sandboxReset)
+                page.reloadPermissions()
+            })
+            reset.AddSuffix(button)
+            self.SandboxGroup.AddRow(reset.Row)
+        }
+        self.SandboxGroup.AsWidget().SetVisible(true)
+    }
+
+    fn openOverview(self, sandboxed sinty.SandboxApp) void {
+        if !self.HasView { return }
+        const page = NewAppSandboxOverviewPage(self.ViewArg, sandboxed)
+        const viewArg = self.ViewArg
+        discard page.Page().OnBackClicked(fn() void capture(viewArg) { viewArg.ShowPageName("app-details") })
+        const details = self.share()
+        page.OnPermissionsChanged(fn() void capture($details) { details.reloadPermissions() })
+        self.ViewArg.OpenSubpage(page.Page().Root, "app-details-sandbox-all")
+    }
+
+    fn openGroup(self, sandboxed sinty.SandboxApp, group String) void {
+        if !self.HasView { return }
+        const page = NewAppSandboxPage(sandboxed, group)
+        const viewArg = self.ViewArg
+        discard page.Page().OnBackClicked(fn() void capture(viewArg) { viewArg.ShowPageName("app-details") })
+        const details = self.share()
+        page.OnPermissionsChanged(fn() void capture($details) { details.reloadPermissions() })
+        self.ViewArg.OpenSubpage(page.Page().Root, "app-details-sandbox")
+    }
+
+    fn buildPluginsSection(self) void {
+        if !self.HasView { return }
+        var appId = ""
+        match self.Info.GetId() {
+            Some(found): { appId = text.Copy(found) }
+            None: {}
+        }
+        const count = AppPluginRowsItemCount(appId)
+        if count == 0 { return }
+        const subpages = NewSettingsSubpages(self.ViewArg, self.Page, "app-details")
+        const page = subpages.Create(gio.Gettext("Plugins"))
+        const group = shellPreferencesGroup(gio.Gettext("Plugins"), gio.Gettext("Sources and services this app can load"))
+        page.AddGroup(group.AsWidget())
+        const widgets = shellPreferencesGroup(gio.Gettext("Widgets"), gio.Gettext("Widgets become active when you add them to the launcher"))
+        page.AddGroup(widgets.AsWidget())
+        AppPluginRowsFill(group, appId)
+        AppPluginRowsFillWidgets(widgets, appId)
+        const countU64 = u64.From(count) else { 0 }
+        const subtitle = gio.StrdupPrintf(gio.Ngettext("%d item", "%d items", countU64), [gio.PrintfD(i64.From(count))])
+        const link = subpages.Link(gio.Gettext("Plugins and Widgets"), subtitle, "application-x-addon-symbolic", page, "app-details-plugins")
+        const appIdMap = text.Copy(appId)
+        discard page.Root.OnMap(fn() void capture(group, widgets, $appIdMap) {
+            AppPluginRowsFill(group, appIdMap)
+            AppPluginRowsFillWidgets(widgets, appIdMap)
+        })
+        const pluginsGroup = sinty.NewPreferencesGroup("")
+        pluginsGroup.AddRow(link.Row)
+        self.Page.AddGroup(pluginsGroup.AsWidget())
+    }
+
+    fn buildInfoSection(&self) void {
+        const group = sinty.NewPreferencesGroup("")
+        const row = sinty.NewPreferencesRow()
+        const box = sit.NewBox(.Horizontal, 12)
+        box.SetMarginTop(12)
+        box.SetMarginBottom(12)
+        box.SetMarginStart(12)
+        box.SetMarginEnd(12)
+        const icon = sit.NewImage()
+        match self.Info.GetIcon() {
+            Some(gicon): { icon.SetFromGicon($gicon) }
+            None: {}
+        }
+        icon.SetPixelSize(sinty.PageHeroIconSize())
+        sinty.IconMotionPlayWhenShown(icon)
+        box.Append(icon)
+        const vbox = sit.NewBox(.Vertical, 4)
+        vbox.SetValign(.Center)
+        vbox.SetHexpand(true)
+        var description = self.Info.GetName()
+        match self.Info.GetDescription() {
+            Some(found): { description = found }
+            None: {}
+        }
+        const desc = sit.NewLabel(description)
+        desc.AddCssClass("title")
+        desc.SetXalign(0.0)
+        desc.SetWrap(true)
+        desc.SetWrapMode(.WordChar)
+        desc.SetLines(2)
+        desc.SetEllipsize(.End)
+        vbox.Append(desc)
+        var executable = ""
+        match self.Info.GetExecutable() {
+            Some(found): { executable = found }
+            None: {}
+        }
+        const exec = sit.NewLabel(executable)
+        exec.AddCssClass("subtitle")
+        exec.SetHalign(.Start)
+        exec.SetEllipsize(.Middle)
+        vbox.Append(exec)
+        box.Append(vbox)
+        self.SourceBadge = PermissionRowsBadge("")
+        self.SourceBadge.SetVisible(false)
+        box.Append(self.SourceBadge)
+        row.Row.SetChild(box)
+        group.AddRow(row.Row)
+        self.Page.AddGroup(group.AsWidget())
+    }
+
+    fn buildPermissionsSection(&self) void {
+        self.PermissionsGroup = shellPreferencesGroup(gio.Gettext("Permissions"), gio.Gettext("What the app asked for through the desktop. Changes also show in Privacy."))
+        self.PermissionsGroup.AsWidget().SetVisible(false)
+        self.Page.AddGroup(self.PermissionsGroup.AsWidget())
+        self.SandboxGroup = shellPreferencesGroup(gio.Gettext("Sandbox"), "")
+        self.SandboxGroup.AsWidget().SetVisible(false)
+        self.Page.AddGroup(self.SandboxGroup.AsWidget())
+        const page = self.share()
+        discard self.Page.Root.OnMap(fn() void capture($page) { page.reloadPermissions() })
+    }
+
+    fn buildSettingsSection(self) void {
+        const group = shellPreferencesGroup(gio.Gettext("App Settings"), "")
+        const loadingRow = sinty.NewPreferencesRow()
+        const loading = sit.NewLabel(gio.Gettext("Loading settings..."))
+        loading.AddCssClass("dim-label")
+        loading.SetMarginTop(12)
+        loading.SetMarginBottom(12)
+        loadingRow.Row.SetChild(loading)
+        group.AddRow(loadingRow.Row)
+        self.Page.AddGroup(group.AsWidget())
+        self.loadSettings(group, loadingRow)
+    }
+
+    fn loadSettings(self, group sinty.PreferencesGroup, loadingRow sinty.PreferencesRow) void {
+        var appId = ""
+        match self.Info.GetId() {
+            Some(found): { appId = text.Copy(found) }
+            None: {}
+        }
+        sit.Message("", "AppDetailsPage: Loading settings for app_id='" + appId + "'")
+        const descriptor = sinty.LoadAppSettings(appId) else {
+            group.RemoveRow(loadingRow.Row)
+            const row = sinty.NewPreferencesRow()
+            const label = sit.NewLabel(gio.Gettext("No settings available"))
+            label.AddCssClass("dim-label")
+            label.SetMarginTop(12)
+            label.SetMarginBottom(12)
+            row.Row.SetChild(label)
+            group.AddRow(row.Row)
+            return
+        }
+        group.RemoveRow(loadingRow.Row)
+        var baseSettings Option<gio.Settings> = .None
+        if text.ByteLen(descriptor.SchemaId) > 0 {
+            if gio.SettingsSchemaLookup(descriptor.SchemaId).IsNone() {
+                sit.Warning("", "Schema " + descriptor.SchemaId + " not found")
+                const row = sinty.NewPreferencesRow()
+                const errLabel = sit.NewLabel(gio.Gettext("Settings schema not found"))
+                errLabel.AddCssClass("error-label")
+                errLabel.SetMarginTop(12)
+                errLabel.SetMarginBottom(12)
+                row.Row.SetChild(errLabel)
+                group.AddRow(row.Row)
+                return
+            }
+            baseSettings = .Some(gio.NewSettings(descriptor.SchemaId))
+        }
+        var ii = 0
+        while ii < descriptor.Items.Len() {
+            const item = col.At(descriptor.Items, ii)
+            ii = ii + 1
+            if item.IsList() {
+                const listGroup = sinty.NewAppSettingsListGroup(item)
+                self.Page.AddGroup(listGroup.Group.AsWidget())
+                continue
+            }
+            var settingsOpt Option<gio.Settings> = .None
+            if text.ByteLen(item.SchemaId) > 0 {
+                settingsOpt = sinty.AppSettingsFor(descriptor, item)
+            } else {
+                settingsOpt = baseSettings
+            }
+            const settings = settingsOpt else { continue }
+            if !gio.SchemaHasKey(settings.GetSchemaId(), item.Key) {
+                sit.Warning("", "AppDetailsPage: " + settings.GetSchemaId() + " has no key " + item.Key)
+                continue
+            }
+            var wanted = "s"
+            if text.Equal(item.SettingType, "boolean") { wanted = "b" }
+            if text.Equal(item.SettingType, "int") { wanted = "i" }
+            const keyType = gio.SchemaKeyType(settings.GetSchemaId(), item.Key)
+            if !text.Equal(keyType, wanted) {
+                sit.Warning("", "AppDetailsPage: " + settings.GetSchemaId() + " key " + item.Key + " is not a " + item.SettingType)
+                continue
+            }
+            if text.Equal(item.SettingType, "boolean") {
+                const row = sinty.NewSwitchRow(item.Label, item.Subtitle, settings.GetBoolean(item.Key))
+                sit.SettingsBind(settings, item.Key, row.Switch, "active", sit.SettingsBindDefault())
+                group.AddRow(row.Action.Row)
+                continue
+            }
+            if text.Equal(item.SettingType, "int") {
+                const row = shellActionRow(item.Label, item.Subtitle, "")
+                if text.Equal(item.Widget, "spin") {
+                    const adjustment = sit.NewAdjustment(f64.From(settings.GetInt(item.Key)), item.Min, item.Max, 1.0, 10.0, 0.0)
+                    const spin = sit.NewSpinButton(adjustment, 1.0, 0)
+                    spin.SetValign(.Center)
+                    sit.SettingsBind(settings, item.Key, spin, "value", sit.SettingsBindDefault())
+                    row.AddSuffix(spin)
+                } else {
+                    const entry = sit.NewEntry()
+                    entry.SetText(format.I32(settings.GetInt(item.Key)))
+                    entry.SetValign(.Center)
+                    entry.SetWidthChars(5)
+                    const itemEntry = item.Clone()
+                    discard entry.OnActivate(fn() void capture(settings, $itemEntry, entry) {
+                        const value = texts.Trim(entry.GetText())
+                        if text.ByteLen(value) == 0 { return }
+                        if text.Equal(value, "-") { return }
+                        const number = appDetailsParseInt(value) else { return }
+                        discard settings.SetInt(itemEntry.Key, number)
+                    })
+                    row.AddSuffix(entry)
+                }
+                group.AddRow(row.Row)
+                continue
+            }
+            if !text.Equal(item.SettingType, "string") { continue }
+            if text.Equal(item.Widget, "color-scheme-selector") {
+                var themes = EditThemesGetAll()
+                if text.Equal(item.ThemeSet, "terminal") || text.Equal(item.ThemeSet, "leafs") {
+                    themes = EditThemesGetAll()
+                } else {
+                    if text.Equal(item.ThemeSet, "edit") || text.Equal(item.ThemeSet, "write") {
+                        themes = EditThemesGetAll()
+                    } else {
+                        const currentValue = settings.GetString(item.Key)
+                        const editThemes = EditThemesGetAll()
+                        if text.ByteLen(currentValue) > 0 {
+                            var foundEdit = false
+                            var ti = 0
+                            while ti < editThemes.Len() {
+                                editThemes.Visit(ti, fn(theme sinty.TerminalTheme) void capture(currentValue, &foundEdit) {
+                                    if text.Equal(theme.Id, currentValue) { foundEdit = true }
+                                })
+                                ti = ti + 1
+                            }
+                            if foundEdit { themes = editThemes }
+                        }
+                    }
+                }
+                const current = settings.GetString(item.Key)
+                const row = sinty.NewColorSchemeRow(item.Label, themes, current)
+                const itemSelected = item.Clone()
+                discard row.OnSchemeSelected(fn(id String) void capture(settings, $itemSelected) {
+                    discard settings.SetString(itemSelected.Key, id)
+                })
+                const itemChanged = item.Clone()
+                discard settings.OnChanged(item.Key, fn(key String) void capture(row, settings, $itemChanged) {
+                    discard key
+                    row.SetCurrentScheme(settings.GetString(itemChanged.Key))
+                })
+                group.AddRow(row.Row.Row)
+                continue
+            }
+            if text.Equal(item.Widget, "combo") {
+                const current = settings.GetString(item.Key)
+                const row = sinty.NewOptionsSelectionRow(item.Label, item.Options, current)
+                row.Expander.Action.SetSubtitle(item.Subtitle)
+                const itemOption = item.Clone()
+                discard row.OnSelected(fn(id String) void capture(settings, $itemOption) {
+                    discard settings.SetString(itemOption.Key, id)
+                })
+                const itemCombo = item.Clone()
+                discard settings.OnChanged(item.Key, fn(key String) void capture(row, settings, $itemCombo) {
+                    discard key
+                    row.SetCurrentValue(settings.GetString(itemCombo.Key))
+                })
+                group.AddRow(row.Row())
+                continue
+            }
+            if text.Equal(item.Widget, "entry") {
+                const row = sinty.NewEntryRow(item.Label, "")
+                row.Action().SetSubtitle(item.Subtitle)
+                row.SetText(settings.GetString(item.Key))
+                const itemEntryRow = item.Clone()
+                discard row.OnChanged(fn() void capture(settings, $itemEntryRow, row) {
+                    const cleaned = gio.StrStrip(row.Text())
+                    const currentValue = settings.GetString(itemEntryRow.Key)
+                    if !text.Equal(currentValue, cleaned) { discard settings.SetString(itemEntryRow.Key, cleaned) }
+                })
+                group.AddRow(row.Row)
+                continue
+            }
+        }
+        group.AsWidget().SetVisible(group.RowCount() > 0)
+    }
+}
+
+fn appDetailsParseInt(value String) Option<i32> {
+    var negative = false
+    var body = text.Copy(value)
+    if text.StartsWith(body, "-") {
+        negative = true
+        const rest = text.Slice(body, 1, text.ByteLen(body)) else { return .None }
+        body = rest
+    }
+    if text.ByteLen(body) == 0 { return .None }
+    var result i32 = 0
+    var index u64 = 0
+    while index < text.ByteLen(body) {
+        const code = text.ByteAt(body, index) else { return .None }
+        if code < 48 || code > 57 { return .None }
+        const digit = i32.From(code - 48) else { return .None }
+        result = result * 10 + digit
+        index = index + 1
+    }
+    if negative { return .Some(0 - result) }
+    .Some(result)
+}
+
+/// new SidebarPages.AppDetailsPage(app, info, view = null, back_page = "apps").
+fn NewAppDetailsPage(app SingularityApp, info gio.AppInfo, viewArg Option<SettingsView>, backPage String) AppDetailsPage {
+    const id = appDetailsPageSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    appDetailsPages.Edit(fn(&table col.Map<appDetailsPageState>) void capture(id) {
+        table.Set(format.U64(id), appDetailsPageState { Loading = false Dirty = false Resolved = .None })
+    })
+    const page = NewSettingsPage(info.GetName())
+    const hasView = match viewArg {
+        Some(_): true
+        None: false
+    }
+    var storedView = SettingsView { Box = sit.NewBox(.Vertical, 0) }
+    match viewArg {
+        Some(found): { storedView = found }
+        None: {}
+    }
+    var self = AppDetailsPage {
+        Id = id
+        Page = page
+        App = app.share()
+        Info = gio.CloneAppInfo(info)
+        HasView = hasView
+        ViewArg = storedView
+        PermissionsGroup = sinty.NewPreferencesGroup("")
+        SandboxGroup = sinty.NewPreferencesGroup("")
+        SourceBadge = sit.NewLabel("")
+        BackPage = text.Copy(backPage)
+    }
+    self.buildInfoSection()
+    self.buildPluginsSection()
+    self.buildPermissionsSection()
+    self.buildSettingsSection()
+    const pageRef = self.share()
+    discard page.OnBackClicked(fn() void capture($pageRef) {
+        if pageRef.HasView && !text.Equal(pageRef.BackPage, "apps") {
+            pageRef.ViewArg.NavigateTo(pageRef.BackPage)
+            return
+        }
+        pageRef.App.OpenSettingsPage("apps")
+    })
+    self
+}

@@ -1,0 +1,1067 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import gvariant
+import texts
+
+/// SettingsEntryKind.
+enum SettingsEntryKind {
+    Toggle
+    Launch
+    Reveal
+}
+
+/// SettingsEntry.
+struct SettingsEntry implements col.Cloner<SettingsEntry> {
+    PageName String
+    PageTitle String
+    IconName String
+    Title String
+    Subtitle String
+    Group String
+    Widget Option<sit.WidgetRef>
+    Kind SettingsEntryKind
+    Action Option<SettingsSearchAction> = .None
+
+    fn Clone(self) SettingsEntry {
+        SettingsEntry {
+            PageName = text.Copy(self.PageName)
+            PageTitle = text.Copy(self.PageTitle)
+            IconName = text.Copy(self.IconName)
+            Title = text.Copy(self.Title)
+            Subtitle = text.Copy(self.Subtitle)
+            Group = text.Copy(self.Group)
+            Widget = self.Widget
+            Kind = self.Kind
+            Action = settingsActionCopy(self.Action)
+        }
+    }
+}
+
+fn settingsActionCopy(extra Option<SettingsSearchAction>) Option<SettingsSearchAction> {
+    match extra {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+struct settingsViewState {
+    mainStack sit.Stack
+    settingsStack sit.Stack
+    splitBox Option<sit.Box>
+    navBox sit.Box
+    navScroller Option<sit.ScrolledWindow>
+    searchEntry sit.SearchEntry
+    searchResultsBox sit.Box
+    app Option<SingularityApp>
+    splitMode bool
+    folded bool
+    pageCache col.Map<sit.WidgetRef>
+    desktopSettings gio.Settings
+    quickGrid sit.Grid
+    navList sit.Box
+    hideBackButtons bool
+    history texts.List
+    historyIndex i32
+    restoringHistory bool
+    backToSystem sinty.Handlers
+    pageShown sinty.HandlersOf<String>
+}
+
+@threadlocal
+var settingsViews col.Map<settingsViewState> = col.NewMap<settingsViewState>()
+
+fn copySettingsWidgetCache(source col.Map<sit.WidgetRef>) col.Map<sit.WidgetRef> {
+    var result = col.NewMap<sit.WidgetRef>()
+    source.Each(fn(key String, value sit.WidgetRef) void capture(&result) {
+        result.Set(text.Copy(key), value)
+    })
+    result
+}
+
+fn settingsViewStateCopy(s settingsViewState) settingsViewState {
+    settingsViewState {
+        mainStack = s.mainStack
+        settingsStack = s.settingsStack
+        splitBox = s.splitBox
+        navBox = s.navBox
+        navScroller = s.navScroller
+        searchEntry = s.searchEntry
+        searchResultsBox = s.searchResultsBox
+        app = s.app
+        splitMode = s.splitMode
+        folded = s.folded
+        pageCache = copySettingsWidgetCache(s.pageCache)
+        desktopSettings = s.desktopSettings
+        quickGrid = s.quickGrid
+        navList = s.navList
+        hideBackButtons = s.hideBackButtons
+        history = s.history.Copy()
+        historyIndex = s.historyIndex
+        restoringHistory = s.restoringHistory
+        backToSystem = sinty.NewHandlers()
+        pageShown = sinty.NewHandlersOf<String>()
+    }
+}
+
+/// SettingsView.
+struct SettingsView {
+    Box sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Box) }
+
+    /// Returns the underlying widget reference.
+    fn AsWidget(self) sit.WidgetRef { self.Box.AsWidget() }
+
+    fn state(self) Option<settingsViewState> {
+        const k = self.key()
+        var found Option<settingsViewState> = .None
+        settingsViews.Edit(fn(&t col.Map<settingsViewState>) void capture(k, &found) {
+            discard t.Visit(k, fn(s settingsViewState) void capture(&found) { found = .Some(settingsViewStateCopy(s)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&settingsViewState) void) void {
+        const k = self.key()
+        settingsViews.Edit(fn(&t col.Map<settingsViewState>) void capture(k, apply) {
+            discard t.Edit(k, fn(&s settingsViewState) void capture(apply) { apply(&s) })
+        })
+    }
+
+    /// SettingsView.back_to_system.
+    fn OnBackToSystem(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&s settingsViewState) void capture(&pending, &id) {
+            const cb = replace pending with .None else { return }
+            id = s.backToSystem.Add($cb)
+        })
+        id
+    }
+
+    /// SettingsView.page_shown.
+    fn OnPageShown(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        var id = -1
+        self.change(fn(&s settingsViewState) void capture(&pending, &id) {
+            const cb = replace pending with .None else { return }
+            id = s.pageShown.Add($cb)
+        })
+        id
+    }
+
+    fn emitBackToSystem(self) void {
+        const k = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&s settingsViewState) void capture(&batch) { batch = .Some(s.backToSystem.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        settingsViews.Edit(fn(&t col.Map<settingsViewState>) void capture(k, &back) {
+            discard t.Edit(k, fn(&s settingsViewState) void capture(&back) {
+                    const r = replace back with .None else { return }
+                    s.backToSystem.Restore($r)
+                })
+        })
+    }
+
+    fn emitPageShown(self, name String) void {
+        const k = self.key()
+        var batch Option<sinty.HandlerBatchOf<String>> = .None
+        self.change(fn(&s settingsViewState) void capture(&batch) { batch = .Some(s.pageShown.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call(name)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        settingsViews.Edit(fn(&t col.Map<settingsViewState>) void capture(k, &back) {
+            discard t.Edit(k, fn(&s settingsViewState) void capture(&back) {
+                    const r = replace back with .None else { return }
+                    s.pageShown.Restore($r)
+                })
+        })
+    }
+
+    fn SetHideBackButtons(self, value bool) void {
+        self.change(fn(&s settingsViewState) void capture(value) { s.hideBackButtons = value })
+    }
+
+    /// SettingsView.current_page_name.
+    fn CurrentPageName(self) String {
+        const st = self.state() else { return "" }
+        st.settingsStack.GetVisibleChildName()
+    }
+
+    /// SettingsView.show_page_name.
+    fn ShowPageName(self, name String) void {
+        const st = self.state() else { return }
+        if name == "" || st.settingsStack.GetChildByName(name).IsNone() return
+        st.settingsStack.SetVisibleChildName(name)
+        if st.folded { st.mainStack.SetVisibleChildName("content") }
+    }
+
+    /// SettingsView.focus_search.
+    fn FocusSearch(self) void {
+        const st = self.state() else { return }
+        discard st.searchEntry.GrabFocus()
+    }
+
+    /// SettingsView.go_home.
+    fn GoHome(self) void {
+        const st = self.state() else { return }
+        st.searchEntry.SetText("")
+        if st.splitMode {
+            if st.folded {
+                st.mainStack.SetVisibleChildName("sidebar")
+            } else {
+                self.NavigateTo("desktop")
+            }
+            return
+        }
+        st.settingsStack.SetVisibleChildName("home")
+    }
+
+    /// SettingsView.navigate_to.
+    fn NavigateTo(self, pageName String) void {
+        const st = self.state() else { return }
+        var page Option<sit.WidgetRef> = .None
+        if st.pageCache.Has(pageName) {
+            discard st.pageCache.Visit(pageName, fn(w sit.WidgetRef) void capture(&page) { page = .Some(w) })
+            match page {
+                Some(w): {
+                    if st.settingsStack.GetChildByName(pageName).IsNone() {
+                        st.settingsStack.AddNamed(w, pageName)
+                    }
+                }
+                None: {}
+            }
+        } else {
+            page = self.buildPage(pageName)
+        }
+        match page {
+            Some(w): settingsShowAdaptiveBack(w, st.folded)
+            None: {}
+        }
+        st.settingsStack.SetVisibleChildName(pageName)
+        if st.folded { st.mainStack.SetVisibleChildName("content") }
+    }
+
+    /// SettingsView.open_subpage.
+    fn OpenSubpage(self, page sit.Widget, name String) void {
+        const st = self.state() else { return }
+        match st.settingsStack.GetChildByName(name) {
+            Some(existing): st.settingsStack.Remove(existing)
+            None: {}
+        }
+        match SettingsPageOf(page) {
+            Some(sp): {
+                const mainStack = st.mainStack
+                sp.AdaptiveBackBtn.SetVisible(st.folded)
+                discard sp.AdaptiveBackBtn.OnClicked(fn() void capture(mainStack) { mainStack.SetVisibleChildName("sidebar") })
+            }
+            None: {}
+        }
+        st.settingsStack.AddNamed(page, name)
+        st.settingsStack.SetVisibleChildName(name)
+        if st.folded { st.mainStack.SetVisibleChildName("content") }
+    }
+
+    /// SettingsView.open_app_details.
+    fn OpenAppDetails(self, info gio.AppInfo, backPage String) void {
+        const st = self.state() else { return }
+        const app = st.app else { return }
+        const details = NewAppDetailsPage(app, info, .Some(self.share()), backPage)
+        details.Page.SetBackVisible(true)
+        self.OpenSubpage(details.Page.Root, "app-details")
+    }
+
+    /// SettingsView.reveal_widget.
+    fn RevealWidget(self, page SettingsPage, target sit.Widget) void {
+        discard self
+        settingsHighlight(page, target.AsWidget(), false)
+    }
+
+    /// SettingsView.warm_search_index: builds one page per idle turn, then calls done.
+    fn WarmSearchIndex(self, $done fn() void) void {
+        const pages = settingsSearchablePages()
+        const sv = self.share()
+        var next = 0
+        discard sit.AddIdle(sit.PriorityLow(), fn() bool capture($sv, $pages, var next, $done) {
+            while next < pages.Len() {
+                const page = pages.At(next)
+                next += 1
+                const st = sv.state() else { break }
+                if st.pageCache.Has(page) continue
+                discard sv.buildPage(page)
+                return true
+            }
+            done()
+            false
+        })
+    }
+
+    /// SettingsView.settings_entries.
+    fn SettingsEntries(self) col.Vec<SettingsEntry> {
+        const pages = settingsSearchablePages()
+        var entries = col.NewVec<SettingsEntry>()
+        var index = 0
+        while index < pages.Len() {
+            const name = pages.At(index)
+            index += 1
+            const page = self.cachedPage(name) else { continue }
+            settingsCollectEntries(&entries, name, page)
+        }
+        entries
+    }
+
+    fn cachedPage(self, pageName String) Option<SettingsPage> {
+        const st = self.state() else { return .None }
+        var found Option<sit.WidgetRef> = .None
+        discard st.pageCache.Visit(pageName, fn(w sit.WidgetRef) void capture(&found) { found = .Some(w) })
+        if found.IsNone() { found = self.buildPage(pageName) }
+        const widget = found else { return .None }
+        SettingsPageOf(widget)
+    }
+
+    /// SettingsView.reveal.
+    fn Reveal(self, entry SettingsEntry, activate bool) void {
+        self.NavigateTo(entry.PageName)
+        const linked = settingsActionCopy(entry.Action)
+        match linked {
+            Some(extra): {
+                extra.Invoke()
+                return
+            }
+            None: {}
+        }
+        const target = entry.Widget else { return }
+        const page = self.cachedPage(entry.PageName) else { return }
+        settingsHighlight(page, target, activate)
+    }
+
+    /// SettingsView.reveal_title: opens the page and highlights the row with that title.
+    fn RevealTitle(self, pageName String, title String) void {
+        const wanted = shellStrLower(shellStrTrim(title))
+        self.NavigateTo(pageName)
+        const page = self.cachedPage(pageName) else { return }
+        var entries = col.NewVec<SettingsEntry>()
+        settingsCollectEntries(&entries, pageName, page)
+        var index = 0
+        while index < entries.Len() {
+            const entry = col.At(entries, index)
+            index += 1
+            if shellStrLower(entry.Title) != wanted continue
+            const target = entry.Widget else { continue }
+            settingsHighlight(page, target, false)
+            return
+        }
+    }
+
+    fn updateSearchResults(self) void {
+        const st = self.state() else { return }
+        const query = shellStrLower(shellStrTrim(st.searchEntry.GetText()))
+        settingsClearBox(st.searchResultsBox)
+        st.searchResultsBox.SetVisible(query != "")
+        st.quickGrid.SetVisible(query == "")
+        if query == "" return
+        const entries = self.SettingsEntries()
+        var seen = col.NewMap<bool>()
+        var shown = 0
+        var rank = 0
+        while rank < 4 && shown < 12 {
+            var index = 0
+            while index < entries.Len() && shown < 12 {
+                const entry = col.At(entries, index)
+                index += 1
+                if settingsSearchRank(entry, query) != rank || settingsEntryHidden(entry) continue
+                const key = entry.PageName + "|" + shellStrLower(entry.Title + "|" + entry.Subtitle + "|" + entry.Group)
+                if seen.Has(key) continue
+                seen.Set(key, true)
+                st.searchResultsBox.Append(self.createResultRow(entry))
+                shown += 1
+            }
+            rank += 1
+        }
+        if shown > 0 return
+        const empty = sinty.NewStatusPage("edit-find-symbolic", gio.Gettext("No Results"),
+            gio.Gettext("Try other words, or look through the list of settings."))
+        empty.SetCompact(true)
+        const clear = sit.NewButtonWithLabel(gio.Gettext("Clear Search"))
+        clear.AddCssClass("pill")
+        const entryBox = st.searchEntry
+        discard clear.OnClicked(fn() void capture(entryBox) {
+            entryBox.SetText("")
+            discard entryBox.GrabFocus()
+        })
+        empty.Add(clear)
+        st.searchResultsBox.Append(empty.Root)
+    }
+
+    fn createResultRow(self, entry SettingsEntry) sit.Box {
+        const row = sit.NewBox(.Horizontal, 10)
+        row.AddCssClass("sidebar-row")
+        row.AddCssClass("settings-search-result")
+        const icon = sit.NewImageFromIconName(entry.IconName)
+        icon.SetPixelSize(18)
+        row.Append(icon)
+        const labels = sit.NewBox(.Vertical, 2)
+        labels.SetHexpand(true)
+        const title = sit.NewLabel(entry.Title)
+        title.SetHalign(.Start)
+        title.SetEllipsize(.End)
+        labels.Append(title)
+        const path = if entry.Group != "" { entry.PageTitle + " / " + entry.Group } else { text.Copy(entry.PageTitle) }
+        const sub = sit.NewLabel(path)
+        sub.AddCssClass("dim-label")
+        sub.SetHalign(.Start)
+        sub.SetEllipsize(.End)
+        labels.Append(sub)
+        row.Append(labels)
+        const gesture = sit.NewGestureClick()
+        const sv = self.share()
+        const target = entry.Clone()
+        discard gesture.OnReleased(fn(n i32, x f64, y f64) void capture($sv, $target) {
+            discard n
+            discard x
+            discard y
+            const st = sv.state() else { return }
+            st.searchEntry.SetText("")
+            sv.Reveal(target, target.Kind == .Launch)
+        })
+        row.AddController(gesture)
+        row
+    }
+
+    fn rebuildQuick(self) void {
+        const st = self.state() else { return }
+        var child = st.quickGrid.GetFirstChild()
+        while true {
+            const found = child else { break }
+            st.quickGrid.Remove(found)
+            child = st.quickGrid.GetFirstChild()
+        }
+        const available = self.navPages()
+        const usage = SettingsGuardValue(st.desktopSettings, "settings-page-usage", "a{si}")
+        var ranked = texts.NewList()
+        while ranked.Len() < 4 {
+            var best = ""
+            var bestCount i64 = -1
+            var index u64 = 0
+            while index < usage.Len() {
+                const entry = usage.Child(index)
+                index += 1
+                const name = entry.Child(0).Text()
+                const count = entry.Child(1).Signed()
+                if !available.Contains(name) || ranked.Contains(name) continue
+                if count > bestCount || (count == bestCount && text.Compare(name, best) < 0) {
+                    best = text.Copy(name)
+                    bestCount = count
+                }
+            }
+            if best == "" break
+            ranked.Append($best)
+        }
+        const defaults = ["network", "sound", "displays", "power"]
+        var position usize = 0
+        while position < 4 {
+            const page = text.Copy(defaults[position])
+            position += 1
+            if ranked.Len() < 4 && !ranked.Contains(page) && available.Contains(page) { ranked.Append(text.Copy(page)) }
+        }
+        var slot = 0
+        while slot < ranked.Len() {
+            const page = ranked.At(slot)
+            const tile = sinty.NewQuickSettingTile(settingsNavTitle(page), settingsGetPageIcon(page), false)
+            tile.SetAutoToggle(false)
+            tile.Button.SetHexpand(true)
+            const sv = self.share()
+            const target = text.Copy(page)
+            discard tile.Button.OnClicked(fn() void capture($sv, $target) {
+                sv.NavigateTo(target)
+                sv.countUse(target)
+            })
+            st.quickGrid.Attach(tile.Button, slot % 2, slot / 2, 1, 1)
+            slot += 1
+        }
+    }
+
+    fn countUse(self, page String) void {
+        if !settingsIsTopLevelPage(page) return
+        const st = self.state() else { return }
+        const usage = SettingsGuardValue(st.desktopSettings, "settings-page-usage", "a{si}")
+        var builder = gvariant.NewArray()
+        var found = false
+        var index u64 = 0
+        while index < usage.Len() {
+            const entry = usage.Child(index)
+            index += 1
+            const name = entry.Child(0).Text()
+            const stored = i32.From(entry.Child(1).Signed()) else { 0 }
+            var count = stored
+            if text.Equal(name, page) {
+                count += 1
+                found = true
+            }
+            builder.Add(gvariant.Entry(gvariant.String(name), gvariant.Int32(count)))
+        }
+        if !found { builder.Add(gvariant.Entry(gvariant.String(page), gvariant.Int32(1))) }
+        SettingsGuardStore(st.desktopSettings, "settings-page-usage", builder.Array("{si}"))
+    }
+
+    fn visiblePageChanged(self) void {
+        const st = self.state() else { return }
+        const name = st.settingsStack.GetVisibleChildName()
+        if name == "" return
+        if st.hideBackButtons {
+            match st.settingsStack.GetChildByName(name) {
+                Some(shown): {
+                    match SettingsPageOf(shown) {
+                        Some(page): {
+                            page.SetBackVisible(false)
+                            page.AdaptiveBackBtn.SetVisible(false)
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        self.emitPageShown(name)
+        self.change(fn(&s settingsViewState) void capture(name) {
+            if s.restoringHistory return
+            if s.historyIndex >= 0 && s.historyIndex < s.history.Len() && s.history.At(s.historyIndex) == name return
+            var kept = texts.NewList()
+            var index = 0
+            while index <= s.historyIndex && index < s.history.Len() {
+                kept.Append(text.Copy(s.history.At(index)))
+                index += 1
+            }
+            kept.Append(text.Copy(name))
+            s.historyIndex = kept.Len() - 1
+            s.history = kept
+        })
+    }
+
+    fn historyStep(self, step i32) bool {
+        const st = self.state() else { return false }
+        const next = st.historyIndex + step
+        if next < 0 || next >= st.history.Len() return false
+        const target = st.history.At(next)
+        if st.settingsStack.GetChildByName(target).IsNone() return false
+        self.change(fn(&s settingsViewState) void capture(next) {
+            s.historyIndex = next
+            s.restoringHistory = true
+        })
+        self.ShowPageName(target)
+        self.change(fn(&s settingsViewState) void { s.restoringHistory = false })
+        true
+    }
+
+    /// SettingsView.update_adaptive_layout: one pane below 720 pixels, two above.
+    fn updateAdaptiveLayout(self, width i32) void {
+        const st = self.state() else { return }
+        const splitBox = st.splitBox else { return }
+        const scroller = st.navScroller else { return }
+        if width <= 0 return
+        const fold = width < 720
+        if fold == st.folded && (splitBox.GetParent().IsSome() || st.mainStack.GetParent().IsSome()) return
+        self.change(fn(&s settingsViewState) void capture(fold) { s.folded = fold })
+        if fold {
+            if splitBox.GetParent().IsSome() { self.Box.Remove(splitBox) }
+            if scroller.GetParent().IsSome() { splitBox.Remove(scroller) }
+            if st.settingsStack.GetParent().IsSome() { splitBox.Remove(st.settingsStack) }
+            self.Box.Append(st.mainStack)
+            st.mainStack.AddNamed(scroller, "sidebar")
+            st.mainStack.AddNamed(st.settingsStack, "content")
+            const shown = st.settingsStack.GetVisibleChildName()
+            st.mainStack.SetVisibleChildName(if shown == "" || shown == "home" { "sidebar" } else { "content" })
+        } else {
+            if st.mainStack.GetParent().IsSome() {
+                self.Box.Remove(st.mainStack)
+                st.mainStack.Remove(scroller)
+                st.mainStack.Remove(st.settingsStack)
+            }
+            self.Box.Append(splitBox)
+            splitBox.Append(scroller)
+            splitBox.Append(st.settingsStack)
+        }
+        var child = st.settingsStack.GetFirstChild()
+        while true {
+            const page = child else { break }
+            settingsShowAdaptiveBack(page, fold && st.settingsStack.GetVisibleChildName() != "home")
+            child = page.GetNextSibling()
+        }
+    }
+
+    /// SettingsView.history_back.
+    fn HistoryBack(self) bool { self.historyStep(-1) }
+
+    /// SettingsView.forget_history.
+    fn ForgetHistory(self) void {
+        self.change(fn(&s settingsViewState) void {
+            s.history = texts.NewList()
+            s.historyIndex = -1
+        })
+    }
+
+    /// SettingsView.all_pages.
+    fn AllPages(self) texts.List {
+        self.navPages()
+    }
+
+    /// SettingsView.page_title.
+    fn PageTitle(self, page String) String {
+        discard self
+        settingsNavTitle(page)
+    }
+
+    /// SettingsView.page_icon.
+    fn PageIcon(self, page String) String {
+        discard self
+        settingsGetPageIcon(page)
+    }
+
+    fn navPages(self) texts.List {
+        const st = self.state() else { return texts.NewList() }
+        var pages = texts.NewList()
+        const basePages = ["network", "sharing", "apps", "autostart", "privacy", "users", "accounts", "displays",
+            "region", "datetime", "desktop", "sound", "notifications", "profiles", "wellbeing", "safety", "bluetooth",
+            "connected-devices", "printers", "smart-home", "car", "keyboard", "tablet", "accessibility", "plugins",
+            "power", "performance", "updates", "storage", "system"]
+        var i = 0
+        while i < 30 {
+            pages.Append(text.Copy(basePages[match usize.From(i) { Ok(_u): _u Err(_): 0 }]))
+            i += 1
+        }
+        if st.desktopSettings.GetBoolean("developer-mode") { pages.Append("developer") }
+        if AgentConfigAvailable() { pages.Append("agent") }
+        if KeyClientInstalled() { pages.Append("sinty-key") }
+        pages
+    }
+
+    fn buildPage(self, pageName String) Option<sit.WidgetRef> {
+        const st = self.state() else { return .None }
+        var page = self.resolvePageWidget(pageName)
+        const built = page else { return .None }
+        match SettingsPageOf(built) {
+            Some(sp): self.dressPage(sp, pageName, st.splitMode, st.folded, st.mainStack)
+            None: {}
+        }
+        st.settingsStack.AddNamed(built, pageName)
+        self.change(fn(&s settingsViewState) void capture(pageName, built) {
+            s.pageCache.Set(text.Copy(pageName), built)
+        })
+        .Some(built)
+    }
+
+    fn dressPage(self, sp SettingsPage, pageName String, splitMode bool, folded bool, mainStack sit.Stack) void {
+        sp.ShowTopSpacer(splitMode && !folded)
+        const topLevel = splitMode && settingsIsTopLevelPage(pageName)
+        sp.SetBackVisible(!topLevel)
+        if !topLevel && !settingsPageOwnsBack(pageName) {
+            const sv = self.share()
+            discard sp.OnBackClicked(fn() void capture($sv) { sv.GoHome() })
+        }
+        discard sp.AdaptiveBackBtn.OnClicked(fn() void capture(mainStack) { mainStack.SetVisibleChildName("sidebar") })
+        sp.ShowArtwork(settingsPageArtwork(pageName))
+    }
+
+    fn resolvePageWidget(self, pageName String) Option<sit.WidgetRef> {
+        if pageName == "network" return .Some(NewNetworkPage(self.share(), "").Page.Root.AsWidget())
+        if pageName == NetworkPageWifi() return .Some(NewNetworkPage(self.share(), NetworkPageWifi()).Page.Root.AsWidget())
+        if pageName == NetworkPageWired() return .Some(NewNetworkPage(self.share(), NetworkPageWired()).Page.Root.AsWidget())
+        if pageName == NetworkPageVpn() return .Some(NewNetworkPage(self.share(), NetworkPageVpn()).Page.Root.AsWidget())
+        if pageName == NetworkPageHotspot() return .Some(NewNetworkPage(self.share(), NetworkPageHotspot()).Page.Root.AsWidget())
+        if pageName == NetworkPageDynamic() return .Some(NewNetworkPage(self.share(), NetworkPageDynamic()).Page.Root.AsWidget())
+        if pageName == MobilePageId() return .Some(NewMobilePage(self.share()).Sub.Page.Root.AsWidget())
+        if pageName == EsimPageId() return .Some(NewEsimPage(self.share()).Page.Root.AsWidget())
+        if pageName == ModemPageId() return .Some(NewModemPage(self.share()).Page.Root.AsWidget())
+        if pageName == "firewall" return .Some(NewFirewallPage(self.share()).Page.Root.AsWidget())
+        if pageName == "storage" return .Some(NewStoragePage(self.share()).Page.Root.AsWidget())
+        if pageName == "sound" return .Some(NewSoundPage(self.share()).Page.Root.AsWidget())
+        if pageName == "power" return .Some(NewPowerPage(self.share()).Page.Root.AsWidget())
+        if pageName == "notifications" return .Some(NewNotificationSettingsPage(self.share()).Page.Root.AsWidget())
+        if pageName == "hub" {
+            const hub = NewHubPage(self.share())
+            const sv = self.share()
+            discard hub.Page.OnBackClicked(fn() void capture($sv) { sv.NavigateTo("notifications") })
+            return .Some(hub.Page.Root.AsWidget())
+        }
+        if pageName == "privacy" return .Some(NewPrivacyPage(self.share()).Page.Root.AsWidget())
+        if pageName == PrivacyLogPageId() return .Some(NewPrivacyLogPage(self.share()).Page.Root.AsWidget())
+        if pageName == "keyboard" return .Some(NewKeyboardPage(self.share()).Page.Root.AsWidget())
+        if pageName == "sinty-key" return .Some(NewSintyKeyPage(self.share()).Page.Root.AsWidget())
+        if pageName == "sinty-core" return .Some(NewSintyCorePage(self.share()).Page.Root.AsWidget())
+        if pageName == "sharing" return .Some(NewSharingPage(self.share()).Page.Root.AsWidget())
+        if pageName == "sharing-files" return .Some(NewFileSharingPage(self.share()).Widget())
+        if pageName == "sharing-media" return .Some(NewMediaSharingPage(self.share()).Widget())
+        if pageName == "sharing-remote" return .Some(NewRemoteDesktopPage(self.share()).Widget())
+        if pageName == "sharing-collab" return .Some(NewCollaborationPage(self.share()).Page.Root.AsWidget())
+        if pageName == "organization" return .Some(NewOrganizationPage(self.share()).Page.Root.AsWidget())
+        if pageName == "quick-unlock" return .Some(NewQuickUnlockPage(self.share(), "users").Page.Root.AsWidget())
+        if pageName == "users" return .Some(NewUsersPage(self.share()).Page.Root.AsWidget())
+        if pageName == "accounts" return .Some(NewAccountsPage(self.share()).Page.Root.AsWidget())
+        if pageName == "displays" return .Some(NewDisplaysPage(self.share()).Page.Root.AsWidget())
+        if pageName == "region" return .Some(NewRegionPage(self.share()).Page.Root.AsWidget())
+        if pageName == "datetime" return .Some(NewDateTimePage(self.share()).Page.Root.AsWidget())
+        if pageName == "wellbeing" return .Some(NewWellbeingPage(self.share()).Widget())
+        if pageName == "safety" return .Some(NewSafetyPage(self.share()).Page.Root.AsWidget())
+        if pageName == "profiles" return .Some(NewProfilesPage(self.share()).Widget())
+        if pageName == "bluetooth" return .Some(NewBluetoothPage(self.share()).Page.Root.AsWidget())
+        if pageName == "connected-devices" return .Some(NewConnectedDevicesPage(self.share()).Page.Root.AsWidget())
+        if pageName == "printers" return .Some(NewPrintersPage(self.share()).Page.Root.AsWidget())
+        if pageName == "smart-home" return .Some(NewHomePage(self.share()).Page.Root.AsWidget())
+        if pageName == "car" return .Some(NewCarPage(self.share()).Widget())
+        if pageName == "tablet" return .Some(NewTabletPage(self.share()).Widget())
+        if pageName == "developer" return .Some(NewDeveloperPage(self.share()).Widget())
+        if pageName == "autostart" return .Some(NewAutostartPage(self.share()).Page.Root.AsWidget())
+        if pageName == "accessibility" return .Some(NewAccessibilityPage(self.share()).Page.Root.AsWidget())
+        if pageName == "plugins" return .Some(NewPluginsPage(self.share()).Widget())
+        if pageName == "performance" return .Some(NewPerformancePage(self.share()).Page.Root.AsWidget())
+        if pageName == "agent" return .Some(NewAgentPage(self.share()).Widget())
+        if pageName == "updates" return .Some(NewUpdatesPage(self.share()).Page.Root.AsWidget())
+        if pageName == "system" return .Some(NewSystemPage(self.share()).Page.Root.AsWidget())
+        if pageName == "apps" {
+            const st = self.state() else { return .None }
+            return .Some(NewAppsPage(st.app, self.share()).Page.Root.AsWidget())
+        }
+        if pageName == "desktop" {
+            const desktop = NewDesktopPage(self.share())
+            settingsDesktopPages.Edit(fn(&t col.Map<DesktopPage>) void capture(self, desktop) { t.Set(self.key(), desktop) })
+            return .Some(desktop.Widget())
+        }
+        if pageName == "wallpaper-browser" {
+            const browser = NewWallpaperProviderBrowserPage(self.share())
+            const key = self.key()
+            browser.OnImported(fn() void capture($key) {
+                var desktop Option<DesktopPage> = .None
+                settingsDesktopPages.Edit(fn(&t col.Map<DesktopPage>) void capture(key, &desktop) {
+                    discard t.Visit(key, fn(found DesktopPage) void capture(&desktop) { desktop = .Some(found) })
+                })
+                match desktop {
+                    Some(found): found.RefreshAfterImport()
+                    None: {}
+                }
+            })
+            return .Some(browser.Widget())
+        }
+        match settingsPrivacyCategory(pageName) {
+            Some(category): { return .Some(NewPrivacyCategoryPage(self.share(), category).Widget()) }
+            None: {}
+        }
+        .None
+    }
+
+    fn rebuildNav(self) void {
+        const st = self.state() else { return }
+        var child = st.navList.GetFirstChild()
+        while true {
+            const c = child else { break }
+            st.navList.Remove(c)
+            child = st.navList.GetFirstChild()
+        }
+        var pages = col.NewVec<String>()
+        const unsorted = self.navPages()
+        var at = 0
+        while at < unsorted.Len() {
+            pages.Push(text.Copy(unsorted.At(at)))
+            at += 1
+        }
+        pages.Sort(fn(a String, b String) i32 { gio.Utf8Collate(settingsNavTitle(a), settingsNavTitle(b)) })
+        var i = 0
+        while i < pages.Len() {
+            var p = ""
+            pages.Visit(i, fn(name String) void capture(&p) { p = text.Copy(name) })
+            i += 1
+            st.navList.Append(self.createSettingsRow(settingsNavTitle(p), settingsGetPageIcon(p), p))
+        }
+        self.rebuildQuick()
+    }
+
+    fn createSettingsRow(self, label String, iconName String, targetPage String) sit.Box {
+        const row = sit.NewBox(.Horizontal, 12)
+        row.AddCssClass("sidebar-row")
+        const icon = sit.NewImageFromIconName(iconName)
+        icon.SetPixelSize(20)
+        row.Append(icon)
+        const lbl = sit.NewLabel(label)
+        lbl.SetHexpand(true)
+        lbl.SetHalign(.Start)
+        row.Append(lbl)
+        const arrow = sit.NewImageFromIconName("go-next-symbolic")
+        arrow.AddCssClass("dim-label")
+        arrow.SetPixelSize(16)
+        row.Append(arrow)
+        const gesture = sit.NewGestureClick()
+        const sv = self.share()
+        const target = text.Copy(targetPage)
+        discard gesture.OnReleased(fn(n i32, x f64, y f64) void capture($sv, $target) {
+            discard n
+            discard x
+            discard y
+            sv.NavigateTo(target)
+            sv.countUse(target)
+        })
+        row.AddController(gesture)
+        row
+    }
+
+    fn share(self) SettingsView { SettingsView { Box = self.Box } }
+}
+
+/// new SettingsView(app, split_mode).
+fn NewSettingsView(app Option<SingularityApp>, splitMode bool) SettingsView {
+    const root = sit.NewBox(.Vertical, 0)
+    const desktopSettings = gio.NewSettings("dev.sinty.desktop")
+    const mainStack = sit.NewStack()
+    mainStack.SetTransitionType(.SlideLeftRight)
+    mainStack.SetVexpand(true)
+    mainStack.SetHexpand(true)
+
+    const settingsStack = sit.NewStack()
+    settingsStack.SetTransitionType(.SlideLeftRight)
+    settingsStack.SetHexpand(true)
+    settingsStack.SetVhomogeneous(false)
+    settingsStack.SetHhomogeneous(true)
+
+    const navBox = sit.NewBox(.Vertical, 8)
+    navBox.AddCssClass("navigation-sidebar")
+    navBox.SetVexpand(true)
+
+    if AppSystemDefault().IsContainer() {
+        const notice = sit.NewBox(.Horizontal, 12)
+        notice.AddCssClass("warning-box")
+        notice.SetMarginBottom(12)
+        notice.Append(sit.NewImageFromIconName("dialog-warning-symbolic"))
+        const label = sit.NewLabel(gio.Gettext("Container Mode\nSome features may be limited."))
+        label.SetWrap(true)
+        label.SetXalign(0.0)
+        notice.Append(label)
+        navBox.Append(notice)
+    }
+
+    const searchEntry = sit.NewSearchEntry()
+    searchEntry.SetPlaceholderText(gio.Gettext("Search Settings"))
+    searchEntry.SetMarginBottom(8)
+    navBox.Append(searchEntry)
+
+    const searchResultsBox = sit.NewBox(.Vertical, 4)
+    searchResultsBox.SetVisible(false)
+    navBox.Append(searchResultsBox)
+
+    const quickGrid = sit.NewGrid()
+    quickGrid.SetColumnHomogeneous(true)
+    quickGrid.SetRowSpacing(8)
+    quickGrid.SetColumnSpacing(8)
+    quickGrid.SetMarginBottom(8)
+    quickGrid.AddCssClass("quick-settings-grid")
+    navBox.Append(quickGrid)
+
+    const navList = sit.NewBox(.Vertical, 8)
+    navBox.Append(navList)
+
+    var splitBox Option<sit.Box> = .None
+    var navScroller Option<sit.ScrolledWindow> = .None
+    if splitMode {
+        const scroller = sit.NewScrolledWindow()
+        scroller.SetPolicy(.Never, .Automatic)
+        scroller.SetVexpand(true)
+        scroller.SetSizeRequest(240, -1)
+        scroller.SetChild(navBox)
+        const sb = sit.NewBox(.Horizontal, 0)
+        sb.SetVexpand(true)
+        sb.Append(scroller)
+        sb.Append(settingsStack)
+        root.Append(sb)
+        splitBox = .Some(sb)
+        navScroller = .Some(scroller)
+    } else {
+        settingsStack.SetHhomogeneous(false)
+        root.Append(settingsStack)
+    }
+
+    const sv = SettingsView { Box = root }
+    const k = sv.key()
+    settingsViews.Edit(fn(&t col.Map<settingsViewState>) void capture(k, mainStack, settingsStack, splitBox, navBox, navScroller, searchEntry, searchResultsBox, app, splitMode, desktopSettings, quickGrid, navList) {
+        t.Set(k, settingsViewState {
+            mainStack = mainStack settingsStack = settingsStack splitBox = splitBox navBox = navBox
+            navScroller = navScroller searchEntry = searchEntry searchResultsBox = searchResultsBox
+            app = app splitMode = splitMode folded = false pageCache = col.NewMap<sit.WidgetRef>()
+            desktopSettings = desktopSettings quickGrid = quickGrid navList = navList
+            hideBackButtons = false history = texts.NewList() historyIndex = -1 restoringHistory = false
+            backToSystem = sinty.NewHandlers() pageShown = sinty.NewHandlersOf<String>()
+        })
+    })
+    sv.rebuildNav()
+    discard desktopSettings.OnChanged("developer-mode", fn(keyName String) void capture(sv) {
+        discard keyName
+        sv.rebuildNav()
+    })
+    discard desktopSettings.OnChanged("settings-page-usage", fn(keyName String) void capture(sv) {
+        discard keyName
+        sv.rebuildQuick()
+    })
+    discard searchEntry.OnSearchChanged(fn() void capture(sv) { sv.updateSearchResults() })
+    discard settingsStack.OnNotify("visible-child-name", fn() void capture(sv) { sv.visiblePageChanged() })
+    discard root.OnRealize(fn() void capture(sv, root, searchEntry, splitMode) {
+        const window = root.GetRoot() else { return }
+        searchEntry.SetKeyCaptureWidget(window)
+        if !splitMode return
+        discard window.OnNotify("default-width", fn() void capture(sv, window) { sv.updateAdaptiveLayout(window.GetWidth()) })
+        sv.updateAdaptiveLayout(window.GetWidth())
+    })
+    const navigation = sit.NewGestureClick()
+    navigation.SetButton(0)
+    navigation.SetPropagationPhase(.Capture)
+    discard navigation.OnPressed(fn(count i32, x f64, y f64) void capture(sv, navigation) {
+        discard count
+        discard x
+        discard y
+        const button = navigation.GetCurrentButton()
+        if button != 8 && button != 9 return
+        discard navigation.SetState(.Claimed)
+        discard sv.historyStep(if button == 8 { -1 } else { 1 })
+    })
+    root.AddController(navigation)
+    if splitMode {
+        sv.NavigateTo("desktop")
+    } else {
+        const homePage = NewSettingsPage(gio.Gettext("Settings"))
+        homePage.BackBtn.SetVisible(true)
+        discard homePage.OnBackClicked(fn() void capture(sv) { sv.emitBackToSystem() })
+        homePage.AddWidget(navBox)
+        settingsStack.AddNamed(homePage.Root, "home")
+        settingsStack.SetVisibleChildName("home")
+    }
+    sv
+}
+
+/// The desktop page of each settings view, refreshed when a wallpaper is imported.
+@threadlocal
+var settingsDesktopPages col.Map<DesktopPage> = col.NewMap<DesktopPage>()
+
+fn settingsShowAdaptiveBack(widget sit.Widget, folded bool) void {
+    match SettingsPageOf(widget) {
+        Some(sp): sp.AdaptiveBackBtn.SetVisible(folded)
+        None: {}
+    }
+}
+
+/// The category a "privacy-..." page name stands for.
+fn settingsPrivacyCategory(pageName String) Option<PrivacyCategoryInfo> {
+    if !text.StartsWith(pageName, "privacy-") return .None
+    PrivacyCategoryFind(gio.StrReplace(pageName, "privacy-", ""))
+}
+
+/// SettingsView.is_top_level_page.
+fn settingsIsTopLevelPage(pageName String) bool {
+    if pageName == "network-mobile" || pageName == "network-esim" || pageName == "dev-modem" return true
+    if pageName == "developer" || pageName == "agent" || pageName == "hub" || pageName == "sinty-key" return true
+    settingsNavTitle(pageName) != pageName
+}
+
+/// The pages whose back button returns to their parent page instead of the settings home.
+fn settingsPageOwnsBack(pageName String) bool {
+    if pageName == "wallpaper-browser" || pageName == "firewall" || pageName == "quick-unlock" || pageName == "organization" return true
+    if pageName == "hub" return true
+    text.StartsWith(pageName, "privacy-") || text.StartsWith(pageName, "sharing-") || text.StartsWith(pageName, "network-")
+}
+
+/// SettingsView.page_artwork.
+fn settingsPageArtwork(pageName String) String {
+    if pageName == "system" return SystemDistroIconName()
+    match settingsPrivacyCategory(pageName) {
+        Some(category): { return text.Copy(category.LargeIcon) }
+        None: {}
+    }
+    match SettingsArtworkFind(pageName, settingsGetPageIcon(pageName)) {
+        Some(found): found
+        None: SettingsArtworkGeneric()
+    }
+}
+
+fn settingsGetPageIcon(pageName String) String {
+    if pageName == "network" return "network-wireless-symbolic"
+    if pageName == NetworkPageWifi() || pageName == NetworkPageWired() || pageName == NetworkPageVpn() || pageName == NetworkPageDynamic() || pageName == NetworkPageHotspot() {
+        return NetworkPageSectionIcon(pageName)
+    }
+    if pageName == "network-mobile" || pageName == "dev-modem" return "network-cellular-symbolic"
+    if pageName == "network-esim" return "media-flash-symbolic"
+    if pageName == "sharing" return "folder-remote-symbolic"
+    if pageName == "apps" return "view-app-grid-symbolic"
+    if pageName == "users" return "system-users-symbolic"
+    if pageName == "accounts" return "avatar-default-symbolic"
+    if pageName == "displays" return "video-display-symbolic"
+    if pageName == "region" return "preferences-desktop-locale-symbolic"
+    if pageName == "datetime" return "preferences-system-time-symbolic"
+    if pageName == "desktop" return "preferences-desktop-wallpaper-symbolic"
+    if pageName == "sound" return "audio-volume-high-symbolic"
+    if pageName == "notifications" return "preferences-system-notifications-symbolic"
+    if pageName == "hub" return "mail-inbox-symbolic"
+    if pageName == "wellbeing" return "preferences-system-time-symbolic"
+    if pageName == "safety" return "aegis-security-symbolic"
+    if pageName == "profiles" return "focus-custom-symbolic"
+    if pageName == "bluetooth" return "bluetooth-active-symbolic"
+    if pageName == "connected-devices" return "phone-symbolic"
+    if pageName == "printers" return "printer-symbolic"
+    if pageName == "smart-home" return "go-home-symbolic"
+    if pageName == "car" return "sinty-car-symbolic"
+    if pageName == "keyboard" return "input-keyboard-symbolic"
+    if pageName == "tablet" return "input-tablet-symbolic"
+    if pageName == "developer" return "applications-engineering-symbolic"
+    if pageName == "autostart" return "system-run-symbolic"
+    if pageName == "privacy" return "preferences-system-privacy-symbolic"
+    if pageName == "accessibility" return "preferences-desktop-accessibility-symbolic"
+    if pageName == "plugins" return "emblem-system-symbolic"
+    if pageName == "power" return "battery-full-charged-symbolic"
+    if pageName == "performance" return "power-profile-performance-symbolic"
+    if pageName == "agent" return "dialog-question-symbolic"
+    if pageName == "updates" return "software-update-available-symbolic"
+    if pageName == "system" return "computer-symbolic"
+    if pageName == "sinty-key" return "drive-removable-media-symbolic"
+    if pageName == "storage" return "drive-harddisk-symbolic"
+    if pageName == "sinty-core" return "video-display-symbolic"
+    "preferences-system-symbolic"
+}
+
+fn settingsNavTitle(page String) String {
+    if page == "network" return gio.Gettext("Network")
+    if page == "sharing" return gio.Gettext("Sharing")
+    if page == "apps" return gio.Gettext("Apps")
+    if page == "autostart" return gio.Gettext("Autostart")
+    if page == "privacy" return gio.Gettext("Privacy")
+    if page == "users" return gio.Gettext("Users")
+    if page == "accounts" return gio.Gettext("Online Accounts")
+    if page == "displays" return gio.Gettext("Displays")
+    if page == "region" return gio.Gettext("Region & Language")
+    if page == "datetime" return gio.Gettext("Date & Time")
+    if page == "desktop" return gio.Gettext("Desktop")
+    if page == "sound" return gio.Gettext("Sound")
+    if page == "notifications" return gio.Gettext("Notifications")
+    if page == "hub" return gio.Gettext("Hub")
+    if page == "wellbeing" return gio.Gettext("Wellbeing")
+    if page == "safety" return gio.Gettext("Safety")
+    if page == "profiles" return gio.Gettext("Profiles")
+    if page == "bluetooth" return gio.Gettext("Bluetooth")
+    if page == "connected-devices" return gio.Gettext("Connected Devices")
+    if page == "printers" return gio.Gettext("Printers")
+    if page == "smart-home" return gio.Gettext("Home")
+    if page == "car" return gio.Gettext("Car")
+    if page == "keyboard" return gio.Gettext("Keyboard")
+    if page == "tablet" return gio.Gettext("Graphics Tablet")
+    if page == "developer" return gio.Gettext("Developer")
+    if page == "accessibility" return gio.Gettext("Accessibility")
+    if page == "plugins" return gio.Gettext("Plugins")
+    if page == "power" return gio.Gettext("Power")
+    if page == "performance" return gio.Gettext("Performance")
+    if page == "agent" return gio.Gettext("Sinty AI")
+    if page == "updates" return gio.Gettext("Updates")
+    if page == "system" return gio.Gettext("System")
+    if page == "sinty-key" return gio.Gettext("Sinty Key")
+    if page == "storage" return gio.Gettext("Storage")
+    text.Copy(page)
+}

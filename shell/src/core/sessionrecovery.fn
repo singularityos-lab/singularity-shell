@@ -1,0 +1,420 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.json as json
+import std.text
+
+/// Singularity.SessionEntry.
+struct SessionEntry implements col.Cloner<SessionEntry> {
+    AppId String
+    Name String
+    Title String
+    IconName String
+    Gicon Option<gio.Icon>
+    X i32
+    Y i32
+    W i32
+    H i32
+    Maximized bool
+    Fullscreen bool
+    Monitor String
+    Selected bool
+
+    fn Clone(self) SessionEntry {
+        SessionEntry {
+            AppId = text.Copy(self.AppId)
+            Name = text.Copy(self.Name)
+            Title = text.Copy(self.Title)
+            IconName = text.Copy(self.IconName)
+            Gicon = sessionRecoveryCopyIcon(self.Gicon)
+            X = self.X
+            Y = self.Y
+            W = self.W
+            H = self.H
+            Maximized = self.Maximized
+            Fullscreen = self.Fullscreen
+            Monitor = text.Copy(self.Monitor)
+            Selected = self.Selected
+        }
+    }
+}
+
+fn sessionRecoveryCopyIcon(icon Option<gio.Icon>) Option<gio.Icon> {
+    match icon {
+        Some(found): {
+            match gio.IconCopy(found) {
+                Some(copied): .Some(copied)
+                None: .None
+            }
+        }
+        None: .None
+    }
+}
+
+struct sessionRecoveryQueue {
+    items col.Vec<SessionEntry>
+}
+
+struct sessionRecoveryState {
+    statePath String
+    pending col.Map<sessionRecoveryQueue>
+    pendingActive bool
+    openedHandler i32
+    stopTimer u32
+}
+
+@threadlocal
+var sessionRecoveries col.Map<sessionRecoveryState> = col.NewMap<sessionRecoveryState>()
+
+fn sessionRecoveryEdit<R>(id u64, $fallback R, change fn(&sessionRecoveryState) R) R {
+    const key = format.U64(id)
+    var pending Option<R> = .Some($fallback)
+    var outcome Option<R> = .None
+    sessionRecoveries.Edit(fn(&table col.Map<sessionRecoveryState>) void capture(key, change, &pending, &outcome) {
+        discard table.Edit(key, fn(&state sessionRecoveryState) void capture(change, &outcome) {
+                outcome = .Some(change(&state))
+            })
+        if outcome.IsNone() {
+            const fb = replace pending with .None else { return }
+            outcome = .Some(fb)
+        }
+    })
+    const found = outcome else { panic("session recovery edit lost its result") }
+    found
+}
+
+fn sessionRecoveryCopyQueue(queue sessionRecoveryQueue) sessionRecoveryQueue {
+    var copy = sessionRecoveryQueue { items = col.NewVec<SessionEntry>() }
+    queue.items.Each(fn(index i32, item SessionEntry) void capture(&copy) {
+        discard index
+        copy.items.Push(item.Clone())
+    })
+    copy
+}
+
+/// Singularity.SessionRecovery.
+struct SessionRecovery {
+    id u64
+
+    fn path(self) String {
+        sessionRecoveryEdit<String>(self.id, "", fn(&s sessionRecoveryState) String { text.Copy(s.statePath) })
+    }
+
+    /// SessionRecovery.has_session.
+    fn HasSession(self) bool {
+        const statePath = self.path()
+        if !gio.FileTest(statePath, gio.FileTestExists()) { return false }
+        self.Load().Len() > 0
+    }
+
+    /// SessionRecovery.capture.
+    fn Capture(self) void {
+        const statePath = self.path()
+        const appSystem = AppSystemDefault()
+        var writer = sjson.NewWriter(true)
+        writer.BeginObject()
+        writer.SetMemberName("captured_at")
+        var stamp = ""
+        match gio.NewDateTimeNowLocal() {
+            Some(now): {
+                const formatted = now.FormatIso8601() else { "" }
+                stamp = formatted
+            }
+            None: {}
+        }
+        writer.AddStringValue(stamp)
+        writer.SetMemberName("entries")
+        writer.BeginArray()
+        appSystem.GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(&writer, appSystem) {
+            discard index
+            const appId = win.AppId()
+            if appId == "" { return }
+            const info = appSystem.GetAppInfo(appId) else { return }
+            if text.StartsWith(appId, "dev.sinty.desktop") { return }
+            var x i32 = 0
+            var y i32 = 0
+            var w i32 = 0
+            var h i32 = 0
+            var monitor = ""
+            var maximized = false
+            var fullscreen = false
+            match wayland.ReadWindow(win.Handle()) {
+                Some(state): {
+                    x = state.Bounds.X
+                    y = state.Bounds.Y
+                    w = state.Bounds.Width
+                    h = state.Bounds.Height
+                    monitor = text.Copy(state.Connector)
+                    maximized = state.Maximized
+                    fullscreen = state.Fullscreen
+                }
+                None: {}
+            }
+            writer.BeginObject()
+            writer.SetMemberName("app_id")
+            writer.AddStringValue(appId)
+            writer.SetMemberName("name")
+            writer.AddStringValue(info.GetDisplayName())
+            writer.SetMemberName("title")
+            writer.AddStringValue(win.Title())
+            writer.SetMemberName("x")
+            writer.AddIntValue(i64.From(x))
+            writer.SetMemberName("y")
+            writer.AddIntValue(i64.From(y))
+            writer.SetMemberName("w")
+            writer.AddIntValue(i64.From(w))
+            writer.SetMemberName("h")
+            writer.AddIntValue(i64.From(h))
+            writer.SetMemberName("maximized")
+            writer.AddBooleanValue(maximized)
+            writer.SetMemberName("fullscreen")
+            writer.AddBooleanValue(fullscreen)
+            writer.SetMemberName("monitor")
+            writer.AddStringValue(monitor)
+            writer.EndObject()
+        })
+        writer.EndArray()
+        writer.EndObject()
+        fs.WriteTextAtomic(statePath, writer.Text(), 67108864) else {
+            sit.Warning("", "session capture: cannot write " + statePath)
+            return
+        }
+    }
+
+    /// SessionRecovery.load.
+    fn Load(self) col.Vec<SessionEntry> {
+        var list = col.NewVec<SessionEntry>()
+        const statePath = self.path()
+        if !gio.FileTest(statePath, gio.FileTestExists()) { return list }
+        const data = fs.ReadTextSync(statePath, 8388608) else {
+            sit.Warning("", "session load: cannot read " + statePath)
+            return list
+        }
+        const root = json.Parse(data) else {
+            sit.Warning("", "session load: invalid json")
+            return list
+        }
+        match root {
+            Object(fields): {
+                var object = fields
+                match sjson.TakeArray(&object, "entries") {
+                    Some(values): {
+                        var items = values
+                        while true {
+                            const item = match items.PopFront() {
+                                Some(value): value
+                                None: { break }
+                            }
+                            match item {
+                                Object(value): {
+                                    var row = value
+                                    const appId = sjson.TakeText(&row, "app_id", "")
+                                    if appId == "" { continue }
+                                    const name = sjson.TakeText(&row, "name", appId)
+                                    const title = sjson.TakeText(&row, "title", "")
+                                    const x = i32.From(sjson.TakeInt(&row, "x", 0)) else { 0 }
+                                    const y = i32.From(sjson.TakeInt(&row, "y", 0)) else { 0 }
+                                    const w = i32.From(sjson.TakeInt(&row, "w", 0)) else { 0 }
+                                    const h = i32.From(sjson.TakeInt(&row, "h", 0)) else { 0 }
+                                    const maximized = sjson.TakeBool(&row, "maximized", false)
+                                    const fullscreen = sjson.TakeBool(&row, "fullscreen", false)
+                                    const monitor = sjson.TakeText(&row, "monitor", "")
+                                    var gicon Option<gio.Icon> = .None
+                                    var iconName = "application-x-executable"
+                                    match AppSystemDefault().GetAppInfo(appId) {
+                                        Some(info): {
+                                            gicon = info.GetIcon()
+                                            iconName = text.Copy(appId)
+                                        }
+                                        None: {}
+                                    }
+                                    list.Push(SessionEntry {
+                                        AppId = appId
+                                        Name = name
+                                        Title = title
+                                        IconName = iconName
+                                        Gicon = gicon
+                                        X = x
+                                        Y = y
+                                        W = w
+                                        H = h
+                                        Maximized = maximized
+                                        Fullscreen = fullscreen
+                                        Monitor = monitor
+                                        Selected = true
+                                    })
+                                }
+                                _: {}
+                            }
+                        }
+                    }
+                    None: {}
+                }
+            }
+            _: {}
+        }
+        list
+    }
+
+    /// SessionRecovery.clear.
+    fn Clear(self) void {
+        discard fs.RemoveFile(self.path())
+    }
+
+    /// SessionRecovery.restore.
+    fn Restore(self, entries col.Vec<SessionEntry>) void {
+        const saved = sessionRecoveryEdit<i32>(self.id, 0, fn(&s sessionRecoveryState) i32 capture(entries) {
+            var pending = col.NewMap<sessionRecoveryQueue>()
+            var count = 0
+            var index = 0
+            while index < entries.Len() {
+                const entry = col.At(entries, index)
+                index += 1
+                if !entry.Selected { continue }
+                var queue = sessionRecoveryQueue { items = col.NewVec<SessionEntry>() }
+                var existing = false
+                discard pending.Visit(entry.AppId, fn(found sessionRecoveryQueue) void capture(&existing, &queue) {
+                        existing = true
+                        queue = sessionRecoveryCopyQueue(found)
+                    })
+                discard existing
+                queue.items.Push(entry.Clone())
+                pending.Set(text.Copy(entry.AppId), $queue)
+                count += 1
+            }
+            s.pending = pending
+            s.pendingActive = true
+            count
+        })
+        var launchIndex = 0
+        while launchIndex < entries.Len() {
+            const entry = col.At(entries, launchIndex)
+            launchIndex += 1
+            if !entry.Selected { continue }
+            self.launch(entry.AppId)
+        }
+        discard saved
+        const pendingCount = sessionRecoveryEdit<i32>(self.id, 0, fn(&s sessionRecoveryState) i32 { s.pending.Len() })
+        if pendingCount == 0 {
+            self.Clear()
+            return
+        }
+        const rec = SessionRecovery { id = self.id }
+        const openedHandler = AppSystemDefault().OnAppOpened(fn(handle String, appId String) void capture(rec) {
+            rec.onAppOpened(handle, appId)
+        })
+        sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool capture(openedHandler) {
+            s.openedHandler = openedHandler
+            true
+        })
+        const rec2 = SessionRecovery { id = self.id }
+        const stopTimer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 20, fn() bool capture(rec2) {
+            rec2.stopListening()
+            false
+        })
+        sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool capture(stopTimer) {
+            s.stopTimer = stopTimer
+            true
+        })
+        self.Clear()
+    }
+
+    fn launch(self, appId String) void {
+        discard self
+        const info = AppSystemDefault().GetAppInfo(appId) else { return }
+        const display = sit.DisplayGetDefault() else { return }
+        const context = display.GetAppLaunchContext()
+        match info.LaunchUris(col.NewVec<String>(), context) {
+            Ok: {}
+            Err(problem): sit.Warning("", "session restore launch " + appId + ": " + problem.Message)
+        }
+    }
+
+    fn onAppOpened(self, handle String, appId String) void {
+        var taken Option<SessionEntry> = .None
+        var empty = false
+        discard sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool capture(appId, &taken, &empty) {
+            if !s.pendingActive { return false }
+            var queue = sessionRecoveryQueue { items = col.NewVec<SessionEntry>() }
+            var exists = false
+            discard s.pending.Visit(appId, fn(found sessionRecoveryQueue) void capture(&exists, &queue) {
+                    exists = true
+                    queue = sessionRecoveryCopyQueue(found)
+                })
+            if !exists || queue.items.Len() == 0 { return false }
+            taken = .Some(queue.items.RemoveAt(0))
+            if queue.items.Len() == 0 {
+                discard s.pending.Remove(appId)
+            } else {
+                s.pending.Set(text.Copy(appId), $queue)
+            }
+            empty = s.pending.Len() == 0
+            true
+        })
+        const entry = taken else { return }
+        const handleCb = text.Copy(handle)
+        const entryCb = entry.Clone()
+        discard sit.AddTimeout(sit.PriorityDefault(), 120, fn() bool capture($handleCb, $entryCb) {
+            if entryCb.W > 0 && entryCb.H > 0 {
+                wayland.PlaceWindow(handleCb, sit.Rectangle {
+                    X = entryCb.X
+                    Y = entryCb.Y
+                    Width = entryCb.W
+                    Height = entryCb.H
+                }, false)
+            }
+            false
+        })
+        if empty { self.stopListening() }
+    }
+
+    fn stopListening(self) void {
+        const opened = sessionRecoveryEdit<i32>(self.id, 0, fn(&s sessionRecoveryState) i32 { s.openedHandler })
+        if opened != 0 {
+            AppSystemDefault().DisconnectAppOpened(opened)
+            sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool {
+                s.openedHandler = 0
+                true
+            })
+        }
+        const timer = sessionRecoveryEdit<u32>(self.id, 0, fn(&s sessionRecoveryState) u32 { s.stopTimer })
+        if timer != 0 {
+            discard sit.RemoveSource(timer)
+            sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool {
+                s.stopTimer = 0
+                true
+            })
+        }
+        sessionRecoveryEdit<bool>(self.id, false, fn(&s sessionRecoveryState) bool {
+            s.pending = col.NewMap<sessionRecoveryQueue>()
+            s.pendingActive = false
+            true
+        })
+    }
+}
+
+/// new Singularity.SessionRecovery().
+fn NewSessionRecovery() SessionRecovery {
+    const id = sinty.NewStateId()
+    const dir = gio.BuildFilename(gio.XdgUserStateDir(), "singularity")
+    discard gio.MkdirWithParents(dir, 493)
+    const statePath = gio.BuildFilename(dir, "session.json")
+    const key = format.U64(id)
+    sessionRecoveries.Edit(fn(&table col.Map<sessionRecoveryState>) void capture(key, statePath) {
+        table.Set(text.Copy(key), sessionRecoveryState {
+            statePath = text.Copy(statePath)
+            pending = col.NewMap<sessionRecoveryQueue>()
+            pendingActive = false
+            openedHandler = 0
+            stopTimer = 0
+        })
+    })
+    SessionRecovery { id = id }
+}

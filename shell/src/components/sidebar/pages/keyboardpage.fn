@@ -1,0 +1,1044 @@
+package shell
+
+import gvariant
+import texts
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+struct keyboardShortcutItem {
+    row sinty.ActionRow
+    terms String
+    shortcutId String
+}
+
+struct keyboardShortcutSection {
+    group sinty.PreferencesGroup
+    terms String
+    items col.Vec<keyboardShortcutItem>
+}
+
+struct keyboardPageState {
+    sv SettingsView
+    inputGroup sinty.PreferencesGroup
+    manager ShortcutManager
+    shortcutSearch sinty.SearchEntry
+    shortcutsBox sit.Box
+    emptyGroup Option<sinty.PreferencesGroup>
+    sections col.Vec<keyboardShortcutSection>
+    shortcutLabels col.Map<ShortcutLabel>
+    resetButtons col.Map<sit.Button>
+    secondaryLabels col.Map<ShortcutLabel>
+}
+
+@threadlocal
+var keyboardPages col.Map<keyboardPageState> = col.NewMap<keyboardPageState>()
+
+@threadlocal
+var keyboardCaptureSeq u64 = 0
+
+@threadlocal
+var keyboardCaptureCallbacks col.Map<fn(String) void> = col.NewMap<fn(String) void>()
+
+fn keyboardCaptureStore($chosen fn(String) void) u64 {
+    var id u64 = 0
+    keyboardCaptureSeq.Edit(fn(&v u64) void capture(&id) { v = v + 1 id = v + 0 })
+    var pendingChosen Option<fn(String) void> = .Some($chosen)
+    keyboardCaptureCallbacks.Edit(fn(&t col.Map<fn(String) void>) void capture(id, &pendingChosen) {
+        const moved = replace pendingChosen with .None
+        const stored = moved else { return }
+        t.Set(format.U64(id), $stored)
+    })
+    id
+}
+
+fn keyboardCaptureCall(id u64, accel String) void {
+    const key = format.U64(id)
+    keyboardCaptureCallbacks.Edit(fn(&t col.Map<fn(String) void>) void capture(key, accel) {
+        discard t.Visit(key, fn(cb fn(String) void) void capture(accel) {
+            cb(accel)
+        })
+    })
+}
+
+/// KeyboardPage.
+struct KeyboardPage {
+    Page SettingsPage
+
+    fn key(self) String { self.Page.key() }
+
+    fn choiceRow(self, settings gio.Settings, gkey String, title String, ids [String], labels [String]) sinty.SelectionRow {
+        discard self
+        var options = col.NewVec<sinty.SelectionItem>()
+        var i = 0
+        while i < match i32.From(len(ids)) { Ok(_l): _l Err(_): 0 } {
+            var item = sinty.NewSelectionItem(labels[match usize.From(i) { Ok(_u): _u Err(_): 0 }])
+            item.Id = text.Copy(ids[match usize.From(i) { Ok(_u): _u Err(_): 0 }])
+            options.Push($item)
+            i += 1
+        }
+        const row = sinty.NewDetailedSelectionRow(title, options, settings.GetString(gkey))
+        const gkeySel = text.Copy(gkey)
+        discard row.OnSelected(fn(id String) void capture(settings, $gkeySel) {
+            discard settings.SetString(gkeySel, id)
+        })
+        discard settings.OnChanged(gkey, fn(k String) void capture(settings, row) {
+            row.SetCurrentValue(settings.GetString(k))
+        })
+        row
+    }
+
+    fn scaleRow(self, settings gio.Settings, gkey String, title String, subtitle String, min f64, max f64, factor f64) sinty.ActionRow {
+        discard self
+        const row = sinty.NewActionRow(title, subtitle)
+        row.Row.SetActivatable(false)
+        var step = 1.0
+        if factor >= 100.0 { step = 5.0 }
+        const scale = sit.NewScaleWithRange(.Horizontal, min, max, step)
+        scale.SetSizeRequest(170, -1)
+        scale.SetDrawValue(true)
+        scale.SetValuePos(.Right)
+        if factor >= 100.0 {
+            scale.AddMark(100.0, .Bottom, .None)
+            scale.SetFormatValueFunc(fn(val f64) String {
+                format.F64(val) + "%"
+            })
+        } else {
+            scale.SetFormatValueFunc(fn(val f64) String {
+                format.F64(val)
+            })
+        }
+        var mult = 1.0
+        if factor >= 100.0 { mult = 100.0 }
+        scale.SetValue(settings.GetDouble(gkey) * mult)
+        const timerKey = "scale:" + gkey
+        const gkeyScale = text.Copy(gkey)
+        const timerKeyScale = text.Copy(timerKey)
+        discard scale.OnValueChanged(fn() void capture(settings, $gkeyScale, scale, mult, $timerKeyScale) {
+            keyboardCancelDebounce(timerKeyScale)
+            const gkeyTick = text.Copy(gkeyScale)
+            const timerKeyTick = text.Copy(timerKeyScale)
+            const tid = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool capture(settings, $gkeyTick, scale, mult, $timerKeyTick) {
+                    keyboardClearDebounce(timerKeyTick)
+                    discard settings.SetDouble(gkeyTick, scale.GetValue() / mult)
+                    false
+                })
+            keyboardSetDebounce(timerKeyScale, tid)
+        })
+        row.AddSuffix(scale.AsWidget())
+        row
+    }
+
+    fn scrollSpeedRow(self, settings gio.Settings, gkey String, title String, subtitle String) sinty.ActionRow {
+        discard self
+        const row = sinty.NewActionRow(title, subtitle)
+        row.Row.SetActivatable(false)
+        const scale = sit.NewScaleWithRange(.Horizontal, 25.0, 175.0, 5.0)
+        scale.SetSizeRequest(170, -1)
+        scale.SetDrawValue(true)
+        scale.SetValuePos(.Right)
+        scale.AddMark(100.0, .Bottom, .None)
+        scale.SetFormatValueFunc(fn(val f64) String {
+            format.F64(val) + "%"
+        })
+        scale.SetValue(settings.GetDouble(gkey) * 100.0)
+        const timerKey = "scroll:" + gkey
+        const gkeyScroll = text.Copy(gkey)
+        const timerKeyScroll = text.Copy(timerKey)
+        discard scale.OnValueChanged(fn() void capture(settings, $gkeyScroll, scale, $timerKeyScroll) {
+            keyboardCancelDebounce(timerKeyScroll)
+            const gkeySTick = text.Copy(gkeyScroll)
+            const timerKeySTick = text.Copy(timerKeyScroll)
+            const tid = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool capture(settings, $gkeySTick, scale, $timerKeySTick) {
+                    keyboardClearDebounce(timerKeySTick)
+                    discard settings.SetDouble(gkeySTick, scale.GetValue() / 100.0)
+                    false
+                })
+            keyboardSetDebounce(timerKeyScroll, tid)
+        })
+        row.AddSuffix(scale.AsWidget())
+        row
+    }
+
+    fn rebuildShortcuts(self) void {
+        const key = self.key()
+        var boxOpt Option<sit.Box> = .None
+        var mgrOpt Option<ShortcutManager> = .None
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, &boxOpt, &mgrOpt) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(&boxOpt, &mgrOpt) {
+                    s.shortcutLabels = col.NewMap<ShortcutLabel>()
+                    s.resetButtons = col.NewMap<sit.Button>()
+                    s.secondaryLabels = col.NewMap<ShortcutLabel>()
+                    s.sections = col.NewVec<keyboardShortcutSection>()
+                    boxOpt = .Some(s.shortcutsBox)
+                    mgrOpt = .Some(s.manager)
+                })
+        })
+        const box = boxOpt else { return }
+        const manager = mgrOpt else { return }
+
+        var child = box.GetFirstChild()
+        while true {
+            const cur = child else { break }
+            const nxt = cur.GetNextSibling()
+            box.Remove(cur)
+            child = nxt
+        }
+
+        const desktop = self.addSection(box, gio.Gettext("Desktop"), gio.Gettext("Launch apps and desktop tools"))
+        const windows = self.addSection(box, gio.Gettext("Windows"), gio.Gettext("Move, tile and switch windows"))
+        const workspaces = self.addSection(box, gio.Gettext("Workspaces"), gio.Gettext("Switch workspaces or move the focused window"))
+        const captureSec = self.addSection(box, gio.Gettext("Capture"), gio.Gettext("Screenshots and picture in picture"))
+        const hardware = self.addSection(box, gio.Gettext("Hardware"), gio.Gettext("Sound, display and keyboard controls"))
+
+        const shorts = manager.Shortcuts()
+        var s = 0
+        while s < shorts.Len() {
+            const selfRef7 = self.share()
+            shorts.Visit(s, fn(sc Shortcut) void capture($selfRef7, desktop, windows, workspaces, captureSec, hardware) {
+                const sec = keyboardSectionForAction(sc.ActionName, desktop, windows, workspaces, captureSec, hardware)
+                selfRef7.addEditableShortcut(sec, sc)
+            })
+            s += 1
+        }
+
+        self.addFixedShortcut(windows, gio.Gettext("Switch to Next Window"), gio.Gettext("Cycle forward through open windows"), "<Alt>Tab", "focus-windows-symbolic")
+        self.addFixedShortcut(windows, gio.Gettext("Switch to Previous Window"), gio.Gettext("Cycle backward through open windows"), "<Shift><Alt>Tab", "focus-windows-symbolic")
+        self.addFixedShortcut(windows, gio.Gettext("Close Window"), gio.Gettext("Close the focused window"), "<Alt>F4", "window-close-symbolic")
+
+        var i = 1
+        while i <= 4 {
+            self.addFixedShortcut(workspaces, gio.StrdupPrintf(gio.Gettext("Switch to Workspace %d"), [gio.PrintfD(i64.From(i))]),
+                gio.StrdupPrintf(gio.Gettext("Show workspace %d"), [gio.PrintfD(i64.From(i))]), "<Control><Alt>" + format.I32(i),
+                "preferences-desktop-workspaces-symbolic")
+            i += 1
+        }
+        i = 1
+        while i <= 4 {
+            self.addFixedShortcut(workspaces, gio.StrdupPrintf(gio.Gettext("Move Window to Workspace %d"), [gio.PrintfD(i64.From(i))]),
+                gio.StrdupPrintf(gio.Gettext("Send the focused window to workspace %d"), [gio.PrintfD(i64.From(i))]),
+                "<Control><Alt><Shift>" + format.I32(i), "go-jump-symbolic")
+            i += 1
+        }
+
+        const customSec = self.addSection(box, gio.Gettext("Custom"), gio.Gettext("Your own shortcuts for commands and app actions"))
+        const cbs = manager.CustomKeybindings()
+        var c = 0
+        while c < cbs.Len() {
+            const selfRef6 = self.share()
+            cbs.Visit(c, fn(kb CustomKeybinding) void capture($selfRef6, customSec) {
+                selfRef6.addCustomShortcut(customSec, kb)
+            })
+            c += 1
+        }
+        const addRow = sinty.NewActionRow(gio.Gettext("Add Shortcut"), gio.Gettext("Run a command or an app action with a key combination"))
+        addRow.SetIconName("list-add-symbolic")
+        const selfRef5 = self.share()
+        discard addRow.OnActivated(fn() void capture($selfRef5) { selfRef5.openCustomEditor(.None) })
+        customSec.group.AddRow(addRow.Row)
+        self.appendItem(customSec, keyboardShortcutItem {
+            row = addRow
+            terms = gio.Utf8Strdown(gio.Gettext("Add Shortcut") + " custom")
+            shortcutId = ""
+        })
+
+        const emptyGrp = sinty.NewPreferencesGroup("")
+        emptyGrp.Root.SetMarginTop(12)
+        const noFound = sinty.NewActionRow(gio.Gettext("No shortcuts found"), gio.Gettext("Try a different search"))
+        noFound.SetIconName("system-search-symbolic")
+        emptyGrp.AddRow(noFound.Row)
+        box.Append(emptyGrp.Root.AsWidget())
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, emptyGrp) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(emptyGrp) { s.emptyGroup = .Some(emptyGrp) })
+        })
+        self.filterShortcuts()
+    }
+
+    fn addSection(self, box sit.Box, title String, description String) keyboardShortcutSection {
+        const grp = sinty.NewDescribedPreferencesGroup(title, description)
+        grp.Root.SetMarginTop(12)
+        box.Append(grp.Root.AsWidget())
+        const sec = keyboardShortcutSection {
+            group = grp
+            terms = gio.Utf8Strdown(title + " " + description)
+            items = col.NewVec<keyboardShortcutItem>()
+        }
+        const key = self.key()
+        var pending Option<keyboardShortcutSection> = .Some(keyboardShortcutSection { group = sec.group terms = text.Copy(sec.terms) items = col.NewVec<keyboardShortcutItem>() })
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, &pending) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(&pending) {
+                    const moved = replace pending with .None
+                    const section = moved else { return }
+                    s.sections.Push($section)
+                })
+        })
+        sec
+    }
+
+    fn appendItem(self, sec keyboardShortcutSection, item keyboardShortcutItem) void {
+        const key = self.key()
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, sec, item) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(sec, item) {
+                    var i = 0
+                    while i < s.sections.Len() {
+                        var matched = false
+                        s.sections.Visit(i, fn(cur keyboardShortcutSection) void capture(sec, &matched) {
+                                if sinty.WidgetKey(cur.group.Root.AsWidget()) == sinty.WidgetKey(sec.group.Root.AsWidget()) { matched = true }
+                            })
+                        if matched {
+                            discard s.sections.Edit(i, fn(&cur keyboardShortcutSection) void capture(item) {
+                                    cur.items.Push(keyboardShortcutItem {
+                                        row = item.row
+                                        terms = text.Copy(item.terms)
+                                        shortcutId = text.Copy(item.shortcutId)
+                                    })
+                                })
+                            return
+                        }
+                        i += 1
+                    }
+                })
+        })
+    }
+
+    fn addEditableShortcut(self, sec keyboardShortcutSection, sc Shortcut) void {
+        const row = sinty.NewActionRow(gio.Gettext(sc.Name), gio.Gettext(sc.Description))
+        row.SetIconName(keyboardIconForAction(sc.ActionName))
+        row.Row.SetActivatable(false)
+
+        const resetBtn = sit.NewButtonFromIconName("edit-undo-symbolic")
+        resetBtn.AddCssClass("flat")
+        resetBtn.SetTooltipText(gio.Gettext("Reset to Default"))
+        resetBtn.SetVisible(sc.Accelerator != sc.DefaultAccelerator)
+        row.AddSuffix(resetBtn)
+
+        const key = self.key()
+        const sid = text.Copy(sc.Id)
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, sid, resetBtn) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(sid, resetBtn) { s.resetButtons.Set(sid, resetBtn) })
+        })
+
+        if sc.SecondaryAccelerator != "" {
+            const secLbl = NewShortcutLabel(sc.SecondaryAccelerator)
+            secLbl.AsWidget().SetVisible(sc.Accelerator != "" && sc.SecondaryAccelerator != sc.Accelerator)
+            row.AddSuffix(secLbl.AsWidget())
+            keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, sid, secLbl) {
+                discard t.Edit(key, fn(&s keyboardPageState) void capture(sid, secLbl) { s.secondaryLabels.Set(sid, secLbl) })
+            })
+        }
+
+        var shownAccel = text.Copy(sc.Accelerator)
+        if shownAccel == "" && sc.SecondaryAccelerator != "" { shownAccel = text.Copy(sc.SecondaryAccelerator) }
+        const shortcutLabel = NewShortcutLabel(shownAccel)
+        const editBtn = sit.NewButton()
+        editBtn.SetHasFrame(false)
+        editBtn.AddCssClass("flat")
+        editBtn.SetTooltipText(gio.Gettext("Change Shortcut"))
+        editBtn.SetChild(shortcutLabel.AsWidget())
+        const selfRef4 = self.share()
+        const scCopy = sc.Clone()
+        discard editBtn.OnClicked(fn() void capture($selfRef4, $scCopy) { selfRef4.showEditDialog(scCopy) })
+        row.AddSuffix(editBtn)
+
+        const resetKey = text.Copy(key)
+        const focusEdit = editBtn
+        const resetSid = text.Copy(sid)
+        discard resetBtn.OnClicked(fn() void capture($resetKey, $resetSid, focusEdit) {
+            discard focusEdit.GrabFocus()
+            var mgrOpt Option<ShortcutManager> = .None
+            keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(resetKey, &mgrOpt) {
+                    discard t.Visit(resetKey, fn(s keyboardPageState) void capture(&mgrOpt) { mgrOpt = .Some(s.manager) })
+                })
+            match mgrOpt {
+                Some(m): { m.ResetShortcut(resetSid) }
+                None: {}
+            }
+        })
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, sid, shortcutLabel) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(sid, shortcutLabel) { s.shortcutLabels.Set(sid, shortcutLabel) })
+        })
+
+        sec.group.AddRow(row.Row)
+        const terms = gio.Utf8Strdown(sc.Name + " " + sc.Description + " " + sc.Accelerator + " " + sc.SecondaryAccelerator)
+        self.appendItem(sec, keyboardShortcutItem { row = row terms = terms shortcutId = sid })
+    }
+
+    fn refreshShortcut(self, act String, accel String) void {
+        discard accel
+        const key = self.key()
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, act) {
+            discard t.Edit(key, fn(&s keyboardPageState) void capture(act) {
+                    const shorts = s.manager.Shortcuts()
+                    var i = 0
+                    while i < shorts.Len() {
+                        const sc = col.At(shorts, i)
+                        if !text.Equal(sc.ActionName, act) || !s.shortcutLabels.Has(sc.Id) {
+                            i += 1
+                            continue
+                        }
+                        var shown = text.Copy(sc.Accelerator)
+                        if shown == "" && sc.SecondaryAccelerator != "" { shown = text.Copy(sc.SecondaryAccelerator) }
+                        discard s.shortcutLabels.Visit(sc.Id, fn(lbl ShortcutLabel) void capture(shown) { lbl.SetAccelerator(shown) })
+                        discard s.resetButtons.Visit(sc.Id, fn(btn sit.Button) void capture(sc) {
+                                btn.SetVisible(sc.Accelerator != sc.DefaultAccelerator)
+                            })
+                        discard s.secondaryLabels.Visit(sc.Id, fn(secLbl ShortcutLabel) void capture(sc) {
+                                secLbl.AsWidget().SetVisible(sc.Accelerator != "" && sc.SecondaryAccelerator != sc.Accelerator)
+                            })
+                        i += 1
+                    }
+                })
+        })
+        self.filterShortcuts()
+    }
+
+    fn addCustomShortcut(self, sec keyboardShortcutSection, kb CustomKeybinding) void {
+        var subtitle = text.Copy(kb.Command)
+        var gicon Option<gio.Icon> = .None
+        if kb.IsAppAction() {
+            match kb.AppInfo() {
+                Some(info): {
+                    subtitle = info.GetDisplayName() + ", " + kb.Action
+                    gicon = info.GetIcon()
+                }
+                None: {
+                    if kb.Accelerator == "" return
+                    subtitle = gio.StrdupPrintf(gio.Gettext("%s is not installed"), [gio.PrintfS(kb.AppId)])
+                }
+            }
+        }
+        const row = sinty.NewActionRow(kb.Name, subtitle)
+        match gicon {
+            Some(gi): {
+                const img = sit.NewImageFromGicon($gi)
+                img.SetPixelSize(24)
+                row.AddPrefix(img)
+            }
+            None: { row.SetIconName("system-run-symbolic") }
+        }
+        row.Row.SetActivatable(false)
+
+        const editBtn = sit.NewButtonFromIconName("document-edit-symbolic")
+        editBtn.AddCssClass("flat")
+        editBtn.SetTooltipText(gio.Gettext("Edit"))
+        editBtn.SetValign(.Center)
+        const selfRef3 = self.share()
+        const kbCopy = kb.Clone()
+        discard editBtn.OnClicked(fn() void capture($selfRef3, $kbCopy) { selfRef3.openCustomEditor(.Some(kbCopy.Clone())) })
+        row.AddSuffix(editBtn)
+
+        const key = self.key()
+        const kbid = text.Copy(kb.Id)
+        const removeBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+        removeBtn.AddCssClass("flat")
+        removeBtn.SetTooltipText(gio.Gettext("Remove"))
+        removeBtn.SetValign(.Center)
+        discard removeBtn.OnClicked(fn() void capture(row) {
+            sinty.PreferencesRowOf(row.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+        })
+        const removeKey = text.Copy(key)
+        const kbidRemove = text.Copy(kbid)
+        discard sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture($removeKey, $kbidRemove) {
+            var mgrOpt Option<ShortcutManager> = .None
+            keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(removeKey, &mgrOpt) {
+                    discard t.Visit(removeKey, fn(s keyboardPageState) void capture(&mgrOpt) { mgrOpt = .Some(s.manager) })
+                })
+            match mgrOpt {
+                Some(m): { m.RemoveCustomKeybinding(kbidRemove) }
+                None: {}
+            }
+        })
+        row.AddSuffix(removeBtn)
+
+        const shortcutLabel = NewShortcutLabel(kb.Accelerator)
+        const keyBtn = sit.NewButton()
+        keyBtn.SetHasFrame(false)
+        keyBtn.AddCssClass("flat")
+        keyBtn.SetTooltipText(gio.Gettext("Change Shortcut"))
+        keyBtn.SetChild(shortcutLabel.AsWidget())
+        const kbName = text.Copy(kb.Name)
+        const kbAccel = text.Copy(kb.Accelerator)
+        const selfRef2 = self.share()
+        const clickKey = text.Copy(key)
+        const clickKbid = text.Copy(kbid)
+        discard keyBtn.OnClicked(fn() void capture($selfRef2, $clickKey, $clickKbid, $kbName, $kbAccel) {
+            const innerKey = text.Copy(clickKey)
+            const innerKbid = text.Copy(clickKbid)
+            selfRef2.showCaptureDialog(kbName, "system-run-symbolic", kbAccel, fn(newAccel String) void capture($innerKey, $innerKbid) {
+                    var mgrOpt Option<ShortcutManager> = .None
+                    keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(innerKey, &mgrOpt) {
+                            discard t.Visit(innerKey, fn(s keyboardPageState) void capture(&mgrOpt) { mgrOpt = .Some(s.manager) })
+                        })
+                    match mgrOpt {
+                        Some(m): { m.SetCustomKeybindingAccelerator(innerKbid, newAccel) }
+                        None: {}
+                    }
+                })
+        })
+        row.AddSuffix(keyBtn)
+
+        sec.group.AddRow(row.Row)
+        self.appendItem(sec, keyboardShortcutItem {
+            row = row
+            terms = gio.Utf8Strdown(kb.Name + " " + subtitle + " " + kb.Accelerator + " custom")
+            shortcutId = ""
+        })
+    }
+
+    fn openCustomEditor(self, kb Option<CustomKeybinding>) void {
+        const key = self.key()
+        var svOpt Option<SettingsView> = .None
+        var mgrOpt Option<ShortcutManager> = .None
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, &svOpt, &mgrOpt) {
+            discard t.Visit(key, fn(s keyboardPageState) void capture(&svOpt, &mgrOpt) {
+                    svOpt = .Some(s.sv)
+                    mgrOpt = .Some(s.manager)
+                })
+        })
+        const sv = svOpt else { return }
+        const mgr = mgrOpt else { return }
+        const editor = NewCustomShortcutPage(sv, mgr, kb)
+        sv.OpenSubpage(editor.Page.Root, "custom-shortcut")
+    }
+
+    fn addFixedShortcut(self, sec keyboardShortcutSection, title String, desc String, accel String, iconName String) void {
+        const row = sinty.NewActionRow(title, desc)
+        row.SetIconName(iconName)
+        row.Row.SetActivatable(false)
+        row.AddSuffix(NewShortcutLabel(accel).AsWidget())
+        sec.group.AddRow(row.Row)
+        self.appendItem(sec, keyboardShortcutItem {
+            row = row
+            terms = gio.Utf8Strdown(title + " " + desc + " " + accel)
+            shortcutId = ""
+        })
+    }
+
+    fn filterShortcuts(self) void {
+        const key = self.key()
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key) {
+            discard t.Visit(key, fn(s keyboardPageState) void {
+                    const query = gio.Utf8Strdown(texts.TrimSpace(s.shortcutSearch.Entry.GetText()))
+                    var visibleRows = 0
+                    var i = 0
+                    while i < s.sections.Len() {
+                        s.sections.Visit(i, fn(sec keyboardShortcutSection) void capture(query, &visibleRows) {
+                                const secMatch = query == "" || text.Contains(sec.terms, query)
+                                var secRows = 0
+                                var k = 0
+                                while k < sec.items.Len() {
+                                    sec.items.Visit(k, fn(item keyboardShortcutItem) void capture(secMatch, query, &secRows) {
+                                            const vis = secMatch || text.Contains(item.terms, query)
+                                            item.row.Row.SetVisible(vis)
+                                            if vis { secRows += 1 }
+                                        })
+                                    k += 1
+                                }
+                                sec.group.Root.SetVisible(secRows > 0)
+                                visibleRows += secRows
+                            })
+                        i += 1
+                    }
+                    match s.emptyGroup {
+                        Some(eg): { eg.Root.SetVisible(visibleRows == 0) }
+                        None: {}
+                    }
+                })
+        })
+    }
+
+    fn showEditDialog(self, sc Shortcut) void {
+        const key = self.key()
+        const sid = text.Copy(sc.Id)
+        const clickKey = text.Copy(key)
+        const clickSid = text.Copy(sid)
+        const title = gio.Gettext(sc.Name)
+        const actionIcon = keyboardIconForAction(sc.ActionName)
+        const accelerator = text.Copy(sc.Accelerator)
+        self.showCaptureDialog(title, actionIcon, accelerator, fn(accel String) void capture($clickKey, $clickSid) {
+            var mgrOpt Option<ShortcutManager> = .None
+            keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(clickKey, &mgrOpt) {
+                    discard t.Visit(clickKey, fn(s keyboardPageState) void capture(&mgrOpt) { mgrOpt = .Some(s.manager) })
+                })
+            match mgrOpt {
+                Some(m): { m.UpdateShortcut(clickSid, accel) }
+                None: {}
+            }
+        })
+    }
+
+    fn showCaptureDialog(self, name String, iconName String, accel String, $chosen fn(String) void) void {
+        discard self
+        const cbId = keyboardCaptureStore($chosen)
+        const app = sit.ApplicationGetDefault()
+        const dialog = sinty.NewShellDialog(app)
+        const content = sit.NewBox(.Vertical, 16)
+        content.SetMarginTop(32)
+        content.SetMarginBottom(32)
+        content.SetMarginStart(32)
+        content.SetMarginEnd(32)
+        content.SetHalign(.Center)
+        content.SetValign(.Center)
+        content.SetSizeRequest(340, -1)
+
+        const icon = sit.NewImageFromIconName(iconName)
+        icon.SetPixelSize(48)
+        content.Append(icon)
+
+        const title = sit.NewLabel(name)
+        title.AddCssClass("title-1")
+        title.SetWrap(true)
+        title.SetJustify(.Center)
+        content.Append(title)
+
+        const hint = sit.NewLabel(gio.Gettext("Press the new key combination"))
+        hint.AddCssClass("dim-label")
+        content.Append(hint)
+
+        const current = NewShortcutLabel(accel)
+        current.AsWidget().SetHalign(.Center)
+        content.Append(current.AsWidget())
+
+        const actions = sit.NewBox(.Horizontal, 8)
+        actions.SetHalign(.Center)
+        const disableBtn = sit.NewButtonWithLabel(gio.Gettext("Disable"))
+        disableBtn.AddCssClass("flat")
+        discard disableBtn.OnClicked(fn() void capture(cbId, dialog) {
+            keyboardCaptureCall(cbId, "")
+            dialog.CloseDialog()
+        })
+        actions.Append(disableBtn)
+        const cancelBtn = sit.NewButtonWithLabel(gio.Gettext("Cancel"))
+        cancelBtn.AddCssClass("flat")
+        discard cancelBtn.OnClicked(fn() void capture(dialog) { dialog.CloseDialog() })
+        actions.Append(cancelBtn)
+        content.Append(actions)
+        dialog.ContentBox().Append(content)
+
+        const controller = sit.NewEventControllerKey()
+        controller.SetPropagationPhase(.Capture)
+        discard controller.OnKeyPressed(fn(keyval u32, keycode u32, st u32) bool capture(cbId, dialog) {
+            discard keycode
+            if keyval == 65307 {
+                dialog.CloseDialog()
+                return true
+            }
+            if keyval == 65507 || keyval == 65508 || keyval == 65505 || keyval == 65506 || keyval == 65513 || keyval == 65514 || keyval == 65515 || keyval == 65516 || keyval == 65511 || keyval == 65512 {
+                return true
+            }
+            const modifiers = st & sit.AcceleratorGetDefaultModMask()
+            const newAccel = sit.AcceleratorName(keyval, modifiers)
+            if newAccel != "" {
+                keyboardCaptureCall(cbId, newAccel)
+                dialog.CloseDialog()
+            }
+            true
+        })
+        dialog.Window.AsWidget().AddController(controller)
+        dialog.OpenDialog()
+        discard dialog.Window.AsWidget().GrabFocus()
+    }
+
+    fn refreshInputSources(self, sv SettingsView) void {
+        const key = self.key()
+        var grpOpt Option<sinty.PreferencesGroup> = .None
+        keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, &grpOpt) {
+            discard t.Visit(key, fn(s keyboardPageState) void capture(&grpOpt) { grpOpt = .Some(s.inputGroup) })
+        })
+        const grp = grpOpt else { return }
+        grp.Clear()
+        if shellHasSchema("org.gnome.desktop.input-sources") {
+            const settings = gio.NewSettings("org.gnome.desktop.input-sources")
+            const sources = SettingsGuardValue(settings, "sources", "a(ss)")
+            const count = sources.Len()
+            var i u64 = 0
+            while i < count {
+                const entry = sources.Child(i)
+                if entry.Len() >= 2 {
+                    const stype = text.Copy(entry.Child(0).Text())
+                    const sid = text.Copy(entry.Child(1).Text())
+                    var labelText = text.Copy(sid)
+                    if stype == "xkb" { labelText = gio.Utf8Strup(sid) }
+                    const row = sinty.NewActionRow(labelText, gio.Gettext("Keyboard layout"))
+                    row.SetIconName("input-keyboard-symbolic")
+                    const removeBtn = sit.NewButtonFromIconName("user-trash-symbolic")
+                    removeBtn.AddCssClass("flat")
+                    removeBtn.AddCssClass("destructive-action")
+                    if count <= 1 {
+                        removeBtn.SetSensitive(false)
+                        removeBtn.SetTooltipText(gio.Gettext("Cannot remove the last input source"))
+                    } else {
+                        removeBtn.SetTooltipText(gio.Gettext("Remove Input Source"))
+                        discard removeBtn.OnClicked(fn() void capture(row) {
+                            sinty.PreferencesRowOf(row.Row).RequestConfirmation(gio.Gettext("Remove"), gio.Gettext("Cancel"), .Cancel)
+                        })
+                        const selfRef1 = self.share()
+                        const removeType = text.Copy(stype)
+                        const removeId = text.Copy(sid)
+                        discard sinty.PreferencesRowOf(row.Row).OnConfirmed(fn() void capture($selfRef1, sv, $removeType, $removeId) {
+                            selfRef1.removeInputSource(removeType, removeId)
+                            selfRef1.refreshInputSources(sv)
+                        })
+                    }
+                    row.AddSuffix(removeBtn)
+                    grp.AddRow(row.Row)
+                }
+                i += 1
+            }
+        }
+        const addRow = sinty.NewActionRow(gio.Gettext("Add Input Source"), gio.Gettext("Add another keyboard layout"))
+        addRow.SetIconName("list-add-symbolic")
+        addRow.Row.SetActivatable(true)
+        discard addRow.OnActivated(fn() void capture(sv) {
+            const addPage = NewAddInputSourcePage(sv)
+            addPage.OnSourceSelected(fn(sid String, sname String) void capture(sv) {
+                    discard sname
+                    const isettings = gio.NewSettings("org.gnome.desktop.input-sources")
+                    const current = SettingsGuardValue(isettings, "sources", "a(ss)")
+                    var builder = gvariant.NewArray()
+                    const n = current.Len()
+                    var exists = false
+                    var j u64 = 0
+                    while j < n {
+                        const entry = current.Child(j)
+                        if entry.Len() >= 2 {
+                            const ct = text.Copy(entry.Child(0).Text())
+                            const cid = text.Copy(entry.Child(1).Text())
+                            if ct == "xkb" && cid == sid { exists = true }
+                            var tuple = gvariant.NewTuple()
+                            tuple.Add(gvariant.String(ct))
+                            tuple.Add(gvariant.String(cid))
+                            builder.Add(tuple.Tuple())
+                        }
+                        j += 1
+                    }
+                    if !exists {
+                        var tuple = gvariant.NewTuple()
+                        tuple.Add(gvariant.String("xkb"))
+                        tuple.Add(gvariant.String(sid))
+                        builder.Add(tuple.Tuple())
+                    }
+                    const nextSources = builder.Array("(ss)")
+                    SettingsGuardStore(isettings, "sources", nextSources)
+                    keyboardSyncSchema(nextSources)
+                    sv.NavigateTo("keyboard")
+                })
+            sv.OpenSubpage(addPage.Page.Root, "add-input-source")
+        })
+        grp.AddRow(addRow.Row)
+    }
+
+    fn removeInputSource(self, stype String, sid String) void {
+        discard self
+        const settings = gio.NewSettings("org.gnome.desktop.input-sources")
+        const current = SettingsGuardValue(settings, "sources", "a(ss)")
+        var builder = gvariant.NewArray()
+        const n = current.Len()
+        var i u64 = 0
+        while i < n {
+            const entry = current.Child(i)
+            if entry.Len() >= 2 {
+                const ct = text.Copy(entry.Child(0).Text())
+                const cid = text.Copy(entry.Child(1).Text())
+                if !(ct == stype && cid == sid) {
+                    var tuple = gvariant.NewTuple()
+                    tuple.Add(gvariant.String(ct))
+                    tuple.Add(gvariant.String(cid))
+                    builder.Add(tuple.Tuple())
+                }
+            }
+            i += 1
+        }
+        const sources = builder.Array("(ss)")
+        SettingsGuardStore(settings, "sources", sources)
+        keyboardSyncSchema(sources)
+    }
+
+    fn share(self) KeyboardPage { KeyboardPage { Page = self.Page } }
+}
+
+@threadlocal
+var keyboardDebounces col.Map<u32> = col.NewMap<u32>()
+
+fn keyboardCancelDebounce(k String) void {
+    keyboardDebounces.Edit(fn(&t col.Map<u32>) void capture(k) {
+        discard t.Visit(k, fn(tid u32) void {
+                if tid != 0 { discard sit.RemoveSource(tid) }
+            })
+        discard t.Remove(k)
+    })
+}
+
+fn keyboardSetDebounce(k String, tid u32) void {
+    keyboardDebounces.Edit(fn(&t col.Map<u32>) void capture(k, tid) { t.Set(k, tid) })
+}
+
+fn keyboardClearDebounce(k String) void {
+    keyboardDebounces.Edit(fn(&t col.Map<u32>) void capture(k) { discard t.Remove(k) })
+}
+
+fn keyboardSyncSchema(sources gvariant.Variant) void {
+    const n = sources.Len()
+    var i u64 = 0
+    while i < n {
+        const entry = sources.Child(i)
+        if entry.Len() >= 2 && entry.Child(0).Text() == "xkb" {
+            services.KeyboardLayoutsDefault().Select(entry.Child(1).Text())
+            return
+        }
+        i += 1
+    }
+}
+
+fn keyboardSectionCopy(s keyboardShortcutSection) keyboardShortcutSection {
+    var items = col.NewVec<keyboardShortcutItem>()
+    s.items.Each(fn(index i32, item keyboardShortcutItem) void capture(&items) {
+        discard index
+        items.Push(keyboardShortcutItem {
+            row = item.row
+            terms = text.Copy(item.terms)
+            shortcutId = text.Copy(item.shortcutId)
+        })
+    })
+    keyboardShortcutSection { group = s.group terms = text.Copy(s.terms) items = items }
+}
+
+fn keyboardSectionForAction(act String, desktop keyboardShortcutSection, windows keyboardShortcutSection, workspaces keyboardShortcutSection, captureSec keyboardShortcutSection, hardware keyboardShortcutSection) keyboardShortcutSection {
+    if act == "snap_left" || act == "snap_right" || act == "snap_up" || act == "snap_down" || act == "retile_windows" { return keyboardSectionCopy(windows) }
+    if act == "toggle_workspace_overview" { return keyboardSectionCopy(workspaces) }
+    if act == "screenshot_tool" || act == "screenshot_region" || act == "screenshot_window" || act == "pip_region" || act == "pip_window" { return keyboardSectionCopy(captureSec) }
+    if act == "volume_up" || act == "volume_down" || act == "volume_mute" || act == "mic_mute" || act == "media_play_pause" || act == "media_next" || act == "media_previous" || act == "brightness_up" || act == "brightness_down" || act == "kbd_brightness_up" || act == "kbd_brightness_down" || act == "kbd_brightness_toggle" { return keyboardSectionCopy(hardware) }
+    keyboardSectionCopy(desktop)
+}
+
+fn keyboardIconForAction(act String) String {
+    if act == "toggle_launcher" return "view-app-grid-symbolic"
+    if act == "toggle_workspace_overview" return "preferences-desktop-workspaces-symbolic"
+    if act == "toggle_desktop_reveal" return "user-desktop-symbolic"
+    if act == "spawn_terminal" return "utilities-terminal-symbolic"
+    if act == "toggle_emoji_picker" return "face-smile-symbolic"
+    if act == "toggle_clipboard_history" return "edit-paste-symbolic"
+    if act == "toggle_dictation" return "audio-input-microphone-symbolic"
+    if act == "switch_input_method" return "input-keyboard-symbolic"
+    if act == "run_command" return "system-run-symbolic"
+    if act == "lock_screen" return "system-lock-screen-symbolic"
+    if act == "screenshot_tool" || act == "screenshot_region" || act == "screenshot_window" return "camera-photo-symbolic"
+    if act == "pip_region" || act == "pip_window" return "video-display-symbolic"
+    if act == "volume_up" return "audio-volume-high-symbolic"
+    if act == "volume_down" return "audio-volume-low-symbolic"
+    if act == "volume_mute" return "audio-volume-muted-symbolic"
+    if act == "mic_mute" return "microphone-sensitivity-muted-symbolic"
+    if act == "media_play_pause" return "media-playback-start-symbolic"
+    if act == "media_next" return "media-skip-forward-symbolic"
+    if act == "media_previous" return "media-skip-backward-symbolic"
+    if act == "brightness_up" || act == "brightness_down" return "display-brightness-symbolic"
+    if act == "kbd_brightness_up" || act == "kbd_brightness_down" || act == "kbd_brightness_toggle" return "input-keyboard-symbolic"
+    "focus-windows-symbolic"
+}
+
+fn keyboardBindSwitch(settings gio.Settings, gkey String, row sinty.SwitchRow) void {
+    const set1 = settings.Share()
+    discard settings.OnChanged(gkey, fn(k String) void capture($set1, row) {
+        const val = set1.GetBoolean(k)
+        if row.Active() != val { row.SetActive(val) }
+    })
+    const set2 = settings.Share()
+    const gkey2 = text.Copy(gkey)
+    discard row.Switch.OnActive(fn() void capture($set2, $gkey2, row) {
+        if set2.GetBoolean(gkey2) != row.Active() {
+            discard set2.SetBoolean(gkey2, row.Active())
+        }
+    })
+}
+
+fn keyboardBindVisible(settings gio.Settings, gkey String, widget sit.WidgetRef) void {
+    widget.SetVisible(settings.GetBoolean(gkey))
+    const set1 = settings.Share()
+    discard settings.OnChanged(gkey, fn(k String) void capture($set1, widget) {
+        widget.SetVisible(set1.GetBoolean(k))
+    })
+}
+
+/// new KeyboardPage(view).
+fn NewKeyboardPage(sv SettingsView) KeyboardPage {
+    const page = NewSettingsPage(gio.Gettext("Keyboard"))
+    discard page.OnBackClicked(fn() void capture(sv) { sv.GoHome() })
+
+    const manager = SystemMonitorDefault().Shortcuts()
+    const search = sinty.NewSearchEntry(gio.Gettext("Search shortcuts..."))
+    search.Root.SetMarginTop(4)
+    search.Root.SetMarginBottom(4)
+    search.Root.SetMarginStart(12)
+    search.Root.SetMarginEnd(12)
+    page.AddWidget(search.Root)
+
+    const shortcutsBox = sit.NewBox(.Vertical, 0)
+    page.AddWidget(shortcutsBox)
+
+    const inputGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Input Sources"), gio.Gettext("Choose the keyboard layouts available in the desktop"))
+    page.AddGroup(inputGroup.Root.AsWidget())
+
+    const kp = KeyboardPage { Page = page }
+    const key = kp.key()
+    keyboardPages.Edit(fn(&t col.Map<keyboardPageState>) void capture(key, sv, inputGroup, manager, search, shortcutsBox) {
+        t.Set(key, keyboardPageState {
+            sv = sv
+            inputGroup = inputGroup
+            manager = manager
+            shortcutSearch = search
+            shortcutsBox = shortcutsBox
+            emptyGroup = .None
+            sections = col.NewVec<keyboardShortcutSection>()
+            shortcutLabels = col.NewMap<ShortcutLabel>()
+            resetButtons = col.NewMap<sit.Button>()
+            secondaryLabels = col.NewMap<ShortcutLabel>()
+        })
+    })
+
+    discard search.Entry.OnChanged(fn() void capture(kp) { kp.filterShortcuts() })
+    kp.rebuildShortcuts()
+    discard manager.OnShortcutChanged(fn(act String, accel String) void capture(kp) { kp.refreshShortcut(act, accel) })
+    discard manager.OnCustomKeybindingsChanged(fn() void capture(kp) { kp.rebuildShortcuts() })
+    kp.refreshInputSources(sv)
+
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const schema = settings.GetSettingsSchema()
+
+    const langGroup = sinty.NewPreferencesGroup(gio.Gettext("Input Methods and Dictation"))
+    langGroup.AddRow(InputMethodsPageEntryRow(sv).Row)
+    langGroup.AddRow(DictationPageEntryRow(sv).Row)
+    const allAppsRow = sinty.NewSwitchRow(gio.Gettext("Check Spelling in All Apps"),
+        gio.Gettext("Suggest corrections near the cursor in other apps too. Press Tab to take one. Words are not underlined there."),
+        settings.GetBoolean("spell-check-all-apps"))
+    keyboardBindSwitch(settings, "spell-check-all-apps", allAppsRow)
+    langGroup.AddRow(allAppsRow.Action.Row)
+    page.AddGroup(langGroup.Root.AsWidget())
+
+    const typingGroup = sinty.NewPreferencesGroup(gio.Gettext("Typing"))
+    const spellRow = sinty.NewSwitchRow(gio.Gettext("Check Spelling"), gio.Gettext("Underline misspelled words and suggest corrections"), settings.GetBoolean("spell-check-enabled"))
+    keyboardBindSwitch(settings, "spell-check-enabled", spellRow)
+    typingGroup.AddRow(spellRow.Action.Row)
+
+    const autoRow = sinty.NewSwitchRow(gio.Gettext("Correct Spelling Automatically"),
+        gio.Gettext("Fix misspelled words on Space, press Backspace to undo"), settings.GetBoolean("spell-autocorrect"))
+    keyboardBindSwitch(settings, "spell-autocorrect", autoRow)
+    typingGroup.AddRow(autoRow.Action.Row)
+
+    const sugRow = sinty.NewSwitchRow(gio.Gettext("Show Suggestions"),
+        gio.Gettext("Offer corrections under the word or above the screen keyboard"), settings.GetBoolean("spell-suggestions"))
+    keyboardBindSwitch(settings, "spell-suggestions", sugRow)
+    typingGroup.AddRow(sugRow.Action.Row)
+
+    if schema.HasKey("keyboard-haptic-feedback") && services.HapticsDefault().Available() {
+        const hapRow = sinty.NewSwitchRow(gio.Gettext("Vibrate on Key Press"), gio.Gettext("A short vibration on every key of the screen keyboard"), settings.GetBoolean("keyboard-haptic-feedback"))
+        keyboardBindSwitch(settings, "keyboard-haptic-feedback", hapRow)
+        typingGroup.AddRow(hapRow.Action.Row)
+    }
+
+    const accRow = sinty.NewSwitchRow(gio.Gettext("Hold Keys for Accents"),
+        gio.Gettext("Hold a letter to pick an accented variant instead of repeating it"), settings.GetBoolean("press-hold-accents"))
+    keyboardBindSwitch(settings, "press-hold-accents", accRow)
+    typingGroup.AddRow(accRow.Action.Row)
+
+    if schema.HasKey("shortcut-cheatsheet-hold") {
+        const csRow = sinty.NewSwitchRow(gio.Gettext("Hold Super for Shortcuts"),
+            gio.Gettext("Hold the Super key to see the shortcuts of the desktop and of the focused app"), settings.GetBoolean("shortcut-cheatsheet-hold"))
+        keyboardBindSwitch(settings, "shortcut-cheatsheet-hold", csRow)
+        typingGroup.AddRow(csRow.Action.Row)
+    }
+    typingGroup.AddRow(ClipboardSettingsPageEntryRow(sv).Row)
+    page.AddGroup(typingGroup.Root.AsWidget())
+
+    const ptrGroup = sinty.NewPreferencesGroup(gio.Gettext("Mouse & Touchpad"))
+    const accelRow = sinty.NewSwitchRow(gio.Gettext("Mouse Acceleration"),
+        gio.Gettext("Turn off for a flat 1:1 pointer profile"), settings.GetBoolean("mouse-acceleration"))
+    keyboardBindSwitch(settings, "mouse-acceleration", accelRow)
+    ptrGroup.AddRow(accelRow.Action.Row)
+
+    if schema.HasKey("window-drag-modifier") {
+        ptrGroup.AddRow(kp.choiceRow(settings, "window-drag-modifier", gio.Gettext("Move Windows From Anywhere"),
+                ["super", "alt", "none"], [gio.Gettext("Hold Super and Drag"), gio.Gettext("Hold Alt and Drag"), gio.Gettext("Off")]).Expander.Action.Row)
+    }
+    if schema.HasKey("touchpad-tap-to-click") {
+        const tapRow = sinty.NewSwitchRow(gio.Gettext("Tap to Click"), gio.Gettext("Tap the touchpad lightly instead of pressing to click"), settings.GetBoolean("touchpad-tap-to-click"))
+        keyboardBindSwitch(settings, "touchpad-tap-to-click", tapRow)
+        ptrGroup.AddRow(tapRow.Action.Row)
+    }
+    if schema.HasKey("touchpad-disable-while-typing") {
+        const typRow = sinty.NewSwitchRow(gio.Gettext("Ignore Touchpad While Typing"), gio.Gettext("A palm resting on the touchpad does not move the pointer while you type"), settings.GetBoolean("touchpad-disable-while-typing"))
+        keyboardBindSwitch(settings, "touchpad-disable-while-typing", typRow)
+        ptrGroup.AddRow(typRow.Action.Row)
+    }
+    if schema.HasKey("touchpad-off-with-mouse") {
+        const msRow = sinty.NewSwitchRow(gio.Gettext("Turn Off Touchpad With a Mouse"), gio.Gettext("Use only the mouse while one is connected"), settings.GetBoolean("touchpad-off-with-mouse"))
+        keyboardBindSwitch(settings, "touchpad-off-with-mouse", msRow)
+        ptrGroup.AddRow(msRow.Action.Row)
+    }
+
+    const twoFingerRow = sinty.NewSwitchRow(gio.Gettext("Two-Finger Scrolling"), gio.Gettext("Scroll with two fingers anywhere on the touchpad"), settings.GetBoolean("touchpad-two-finger-scroll"))
+    keyboardBindSwitch(settings, "touchpad-two-finger-scroll", twoFingerRow)
+    ptrGroup.AddRow(twoFingerRow.Action.Row)
+
+    const natRow = sinty.NewSwitchRow(gio.Gettext("Natural Scrolling"), gio.Gettext("Reverse the two-finger scroll direction"), settings.GetBoolean("natural-scrolling"))
+    keyboardBindSwitch(settings, "natural-scrolling", natRow)
+    keyboardBindVisible(settings, "touchpad-two-finger-scroll", natRow.Action.Row.AsWidget())
+    ptrGroup.AddRow(natRow.Action.Row)
+
+    const edgeRow = sinty.NewSwitchRow(gio.Gettext("Edge Scrolling"), gio.Gettext("Scroll with one finger along the right or bottom edge"), settings.GetBoolean("touchpad-edge-scroll"))
+    keyboardBindSwitch(settings, "touchpad-edge-scroll", edgeRow)
+    ptrGroup.AddRow(edgeRow.Action.Row)
+
+    const edgeNatRow = sinty.NewSwitchRow(gio.Gettext("Natural Edge Scrolling"), gio.Gettext("Reverse the edge scroll direction"), settings.GetBoolean("touchpad-edge-natural-scroll"))
+    keyboardBindSwitch(settings, "touchpad-edge-natural-scroll", edgeNatRow)
+    keyboardBindVisible(settings, "touchpad-edge-scroll", edgeNatRow.Action.Row.AsWidget())
+    ptrGroup.AddRow(edgeNatRow.Action.Row)
+
+    const circRow = sinty.NewSwitchRow(gio.Gettext("Circular Scrolling"), gio.Gettext("Start on an edge, then keep scrolling by moving in a circle"), settings.GetBoolean("touchpad-circular-scroll"))
+    keyboardBindSwitch(settings, "touchpad-circular-scroll", circRow)
+    keyboardBindVisible(settings, "touchpad-edge-scroll", circRow.Action.Row.AsWidget())
+    ptrGroup.AddRow(circRow.Action.Row)
+
+    ptrGroup.AddRow(kp.scrollSpeedRow(settings, "touchpad-scroll-speed", gio.Gettext("Touchpad Scroll Speed"), gio.Gettext("How far content moves as your fingers scroll")).Row)
+    ptrGroup.AddRow(kp.scrollSpeedRow(settings, "mouse-scroll-speed", gio.Gettext("Mouse Scroll Speed"), gio.Gettext("How far content moves for each wheel step")).Row)
+    ptrGroup.AddRow(PulsePageEntryRow(sv).Row)
+    page.AddGroup(ptrGroup.Root.AsWidget())
+
+    const gestGroup = sinty.NewDescribedPreferencesGroup(gio.Gettext("Touchpad Gestures"),
+        gio.Gettext("Swipe left or right to change workspace, down for the workspace overview and up for the launcher."))
+    const gestRow = sinty.NewSwitchRow(gio.Gettext("Gestures"), gio.Gettext("Turn off to leave every multi-finger swipe to applications"), settings.GetBoolean("gestures-enabled"))
+    keyboardBindSwitch(settings, "gestures-enabled", gestRow)
+    gestGroup.AddRow(gestRow.Action.Row)
+
+    const fingersRow = kp.choiceRow(settings, "gesture-fingers", gio.Gettext("Fingers"),
+        ["3", "4", "both"], [gio.Gettext("Three"), gio.Gettext("Four"), gio.Gettext("Three or Four")])
+    keyboardBindVisible(settings, "gestures-enabled", fingersRow.Expander.Action.Row.AsWidget())
+    gestGroup.AddRow(fingersRow.Expander.Action.Row)
+
+    const dirRow = kp.choiceRow(settings, "gesture-direction", gio.Gettext("Direction"),
+        ["natural", "inverted", "follow-scroll"], [gio.Gettext("Content Follows Fingers"), gio.Gettext("Inverted"), gio.Gettext("Same as Scrolling")])
+    keyboardBindVisible(settings, "gestures-enabled", dirRow.Expander.Action.Row.AsWidget())
+    gestGroup.AddRow(dirRow.Expander.Action.Row)
+
+    const twoDRow = sinty.NewSwitchRow(gio.Gettext("Change Direction Mid-Swipe"),
+        gio.Gettext("Switch workspace and open the overview, or move between workspaces in the overview, in one swipe"), settings.GetBoolean("gesture-two-dimensional"))
+    keyboardBindSwitch(settings, "gesture-two-dimensional", twoDRow)
+    keyboardBindVisible(settings, "gestures-enabled", twoDRow.Action.Row.AsWidget())
+    gestGroup.AddRow(twoDRow.Action.Row)
+
+    const sensRow = kp.scaleRow(settings, "gesture-sensitivity", gio.Gettext("Sensitivity"),
+        gio.Gettext("Higher values need a shorter swipe for each step"), 50.0, 200.0, 100.0)
+    keyboardBindVisible(settings, "gestures-enabled", sensRow.Row.AsWidget())
+    gestGroup.AddRow(sensRow.Row)
+
+    const thrRow = kp.scaleRow(settings, "gesture-threshold", gio.Gettext("Direction Delay"),
+        gio.Gettext("How far the fingers move before a gesture picks its first direction"), 8.0, 32.0, 1.0)
+    keyboardBindVisible(settings, "gestures-enabled", thrRow.Row.AsWidget())
+    gestGroup.AddRow(thrRow.Row)
+
+    page.AddGroup(gestGroup.Root.AsWidget())
+    kp
+}

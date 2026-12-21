@@ -1,0 +1,1012 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import std.format as format
+
+fn switcherGridItemHeight() i32 { 160 }
+fn switcherGridItemMaxWidth() i32 { 284 }
+fn switcherGridItemMinWidth() i32 { 120 }
+fn switcherGridItemWaitingWidth() i32 { 240 }
+fn switcherMaxColumns() i32 { 5 }
+fn switcherGridGap() i32 { 12 }
+fn switcherGridInset() i32 { 8 }
+
+fn switcherToI32(v f64) i32 {
+    match i32.From(v) {
+        Ok(out): out
+        Err(_): 0
+    }
+}
+
+fn sanitizeUtf8(s String) String {
+    if text.ByteLen(s) == 0 {
+        return ""
+    }
+    if gio.Utf8Validate(s) {
+        return text.Copy(s)
+    }
+    const raw = bytes.FromText(s)
+    gio.Utf8MakeValidBytes(raw, 0, text.ByteLen(s))
+}
+
+fn applyWindowIcon(icon sit.Image, win AppSystemWindow) void {
+    match win.Gicon() {
+        Some(gicon): {
+            icon.SetFromGicon($gicon)
+            return
+        }
+        None: {}
+    }
+    const iconName = win.IconName()
+    const appId = win.AppId()
+    const title = win.Title()
+    match sit.DisplayGetDefault() {
+        Some(display): {
+            const theme = sit.IconThemeGetForDisplay(display)
+            var cands = col.NewVec<String>()
+            if text.ByteLen(iconName) > 0 {
+                cands.Push($iconName)
+            }
+            if text.ByteLen(appId) > 0 {
+                cands.Push(text.Copy(appId))
+                cands.Push(gio.Utf8Strdown(appId))
+                const parts = gio.StrSplit(appId, ".")
+                if parts.Len() > 1 {
+                    const tail = col.TextAt(parts, parts.Len() - 1)
+                    if text.ByteLen(tail) > 0 {
+                        cands.Push(gio.Utf8Strdown(tail))
+                    }
+                }
+            }
+            var i i32 = 0
+            var matched = false
+            while i < cands.Len() && !matched {
+                cands.Visit(i, fn(cand String) void capture(&matched, theme, icon) {
+                    if !matched && theme.HasIcon(cand) {
+                        icon.SetFromIconName(cand)
+                        matched = true
+                    }
+                })
+                i = i + 1
+            }
+            if matched {
+                return
+            }
+        }
+        None: {}
+    }
+    match wayland.XwaylandIcon(appId, title) {
+        Some(tex): {
+            icon.SetFromPaintable(tex)
+            return
+        }
+        None: {}
+    }
+    icon.SetFromIconName("application-x-executable")
+}
+
+@threadlocal
+var switcherGridSeq u64 = 0
+
+@threadlocal
+var switcherGridStates col.Map<SwitcherGridItemState> = col.NewMap<SwitcherGridItemState>()
+
+struct SwitcherGridItemState {
+    Destroyed bool
+    CaptureReq Option<own wayland.PreviewRequest>
+}
+
+fn nextSwitcherGridId() u64 {
+    switcherGridSeq.Edit(fn(&v u64) u64 {
+        const next = v + 1
+        v = next
+        next
+    })
+}
+
+fn switcherGridDestroy(id u64) void {
+    switcherGridStates.Edit(fn(&table col.Map<SwitcherGridItemState>) void capture(id) {
+        discard table.Edit(format.U64(id), fn(&st SwitcherGridItemState) void {
+                st.Destroyed = true
+                st.CaptureReq = .None
+            })
+    })
+}
+
+fn newSwitcherGridItem(win AppSystemWindow, selected bool) SwitcherGridItem {
+    const id = nextSwitcherGridId()
+    switcherGridStates.Edit(fn(&table col.Map<SwitcherGridItemState>) void capture(id) {
+        table.Set(format.U64(id), SwitcherGridItemState {
+            Destroyed = false
+            CaptureReq = .None
+        })
+    })
+
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("app-switcher-item")
+    root.AddCssClass("preview")
+    if selected {
+        root.AddCssClass("selected")
+    }
+    root.SetValign(.Center)
+
+    const thumbBox = sit.NewBox(.Vertical, 0)
+    thumbBox.SetSizeRequest(switcherGridItemWaitingWidth(), switcherGridItemHeight())
+    thumbBox.SetOverflow(.Hidden)
+    thumbBox.AddCssClass("switcher-thumbnail-box")
+
+    const overlay = sit.NewOverlay()
+    overlay.SetVexpand(true)
+
+    const previewImg = sit.NewPicture()
+    previewImg.SetContentFit(.Contain)
+    previewImg.SetCanShrink(true)
+    previewImg.AddCssClass("window-preview-thumbnail")
+
+    const sized = sit.NewBox(.Vertical, 0)
+    overlay.SetChild(sized)
+    overlay.AddOverlay(previewImg)
+
+    const fallbackIcon = sit.NewImage()
+    fallbackIcon.SetPixelSize(64)
+    applyWindowIcon(fallbackIcon, win)
+    fallbackIcon.SetHalign(.Center)
+    fallbackIcon.SetValign(.Center)
+    fallbackIcon.SetMarginBottom(24)
+    overlay.AddOverlay(fallbackIcon)
+
+    const titleBar = sit.NewBox(.Horizontal, 6)
+    titleBar.AddCssClass("window-preview-titlebar")
+    titleBar.SetHalign(.Center)
+    titleBar.SetValign(.End)
+    titleBar.SetMarginStart(8)
+    titleBar.SetMarginEnd(8)
+
+    const icon = sit.NewImage()
+    icon.SetPixelSize(24)
+    applyWindowIcon(icon, win)
+    icon.AddCssClass("window-preview-icon")
+    titleBar.Append(icon)
+
+    var titleStr = win.Title()
+    if text.ByteLen(titleStr) == 0 {
+        titleStr = win.AppId()
+    }
+    const label = sit.NewLabel(sanitizeUtf8(titleStr))
+    label.AddCssClass("window-preview-label")
+    label.SetEllipsize(.End)
+    label.SetMaxWidthChars(22)
+    titleBar.Append(label)
+    overlay.AddOverlay(titleBar)
+
+    thumbBox.Append(overlay)
+    root.Append(thumbBox)
+
+    const item = SwitcherGridItem {
+        Root = root
+        Win = AppSystemWindow { key = win.Handle() }
+        ThumbBox = thumbBox
+        PreviewImg = previewImg
+        FallbackIcon = fallbackIcon
+        Id = id
+    }
+    discard root.OnDestroy(fn() void capture(id) {
+        switcherGridDestroy(id)
+    })
+    item.capturePreview()
+    item
+}
+
+struct SwitcherGridItem {
+    Root sit.Box
+    Win AppSystemWindow
+    ThumbBox sit.Box
+    PreviewImg sit.Picture
+    FallbackIcon sit.Image
+    Id u64
+
+    fn capturePreview(self) void {
+        const handle = self.Win.Handle()
+        if text.ByteLen(handle) == 0 {
+            return
+        }
+        const id = self.Id
+        const thumbBox = self.ThumbBox
+        const previewImg = self.PreviewImg
+        const fallbackIcon = self.FallbackIcon
+        var req = wayland.CaptureSwitcherPreview(handle, fn(texOpt Option<sit.Texture>) void capture(id, thumbBox, previewImg, fallbackIcon) {
+            var destroyed = false
+            switcherGridStates.Edit(fn(&table col.Map<SwitcherGridItemState>) void capture(id, &destroyed) {
+                    discard table.Edit(format.U64(id), fn(&st SwitcherGridItemState) void capture(&destroyed) {
+                            destroyed = st.Destroyed
+                            st.CaptureReq = .None
+                        })
+                })
+            if destroyed {
+                return
+            }
+            const tex = texOpt else { return }
+            const w = tex.GetWidth()
+            const h = tex.GetHeight()
+            if w <= 0 || h <= 0 {
+                return
+            }
+            var targetW = switcherGridItemHeight() * w / h
+            if targetW < switcherGridItemMinWidth() {
+                targetW = switcherGridItemMinWidth()
+            }
+            if targetW > switcherGridItemMaxWidth() {
+                targetW = switcherGridItemMaxWidth()
+            }
+            thumbBox.SetSizeRequest(targetW, switcherGridItemHeight())
+            previewImg.SetPaintable(tex)
+            fallbackIcon.SetVisible(false)
+        })
+        var pending = $req
+        switcherGridStates.Edit(fn(&table col.Map<SwitcherGridItemState>) void capture(id, &pending) {
+            discard table.Edit(format.U64(id), fn(&st SwitcherGridItemState) void capture(&pending) {
+                    if st.Destroyed {
+                        st.CaptureReq = .None
+                    } else {
+                        st.CaptureReq = replace pending with .None
+                    }
+                })
+        })
+    }
+}
+
+@threadlocal
+var appSwitcherSeq u64 = 0
+
+@threadlocal
+var appSwitcherStates col.Map<AppSwitcherState> = col.NewMap<AppSwitcherState>()
+
+struct AppSwitcherState {
+    Dialog sinty.ShellDialog
+    OuterBox sit.Box
+    ItemsBox sit.FlowBox
+    GridBox sit.Box
+    Scroll sit.ScrolledWindow
+    Settings gio.Settings
+    Items col.Vec<sit.WidgetRef>
+    GridWidth i32
+    GridHeight i32
+    DefaultWidth i32
+    DefaultHeight i32
+    Windows col.Vec<AppSystemWindow>
+    SelectedIndex i32
+    ListMode bool
+    TapCheckId u32
+}
+
+fn nextAppSwitcherId() u64 {
+    appSwitcherSeq.Edit(fn(&v u64) u64 {
+        const next = v + 1
+        v = next
+        next
+    })
+}
+
+fn appSwitcherFromState(id u64) Option<AppSwitcher> {
+    var out Option<AppSwitcher> = .None
+    appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&out, id) {
+                out = .Some(AppSwitcher {
+                    Dialog = st.Dialog
+                    OuterBox = st.OuterBox
+                    ItemsBox = st.ItemsBox
+                    GridBox = st.GridBox
+                    Scroll = st.Scroll
+                    Settings = st.Settings
+                    Id = id
+                })
+            })
+    })
+    out
+}
+
+/// NewAppSwitcher creates the Alt+Tab application switcher overlay.
+fn NewAppSwitcher(app sit.Application) AppSwitcher {
+    const id = nextAppSwitcherId()
+
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const listMode = settings.GetString("switcher-style") != "grid"
+
+    const dlg = sinty.NewAnchoredShellDialog(.Some(app), true, true, true, true)
+    sit.LayerSetKeyboardMode(dlg.Window, .Exclusive)
+    dlg.Window.SetDefaultSize(800, 500)
+    dlg.Window.AddCssClass("app-switcher-window")
+
+    const outerBox = sit.NewBox(.Vertical, 0)
+    outerBox.AddCssClass("power-card")
+    outerBox.AddCssClass("app-switcher-card")
+    outerBox.SetHalign(.Center)
+    outerBox.SetValign(.Center)
+    outerBox.SetMarginTop(28)
+    outerBox.SetMarginBottom(28)
+    outerBox.SetMarginStart(40)
+    outerBox.SetMarginEnd(40)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Never)
+    scroll.SetPropagateNaturalWidth(false)
+    scroll.SetPropagateNaturalHeight(false)
+    scroll.SetMinContentHeight(0)
+    scroll.SetMinContentWidth(0)
+    scroll.SetMaxContentHeight(500)
+    scroll.SetMaxContentWidth(900)
+
+    const itemsBox = sit.NewFlowBox()
+    itemsBox.SetSelectionMode(.None)
+    itemsBox.SetHomogeneous(true)
+    itemsBox.SetRowSpacing(0)
+    itemsBox.SetColumnSpacing(0)
+    itemsBox.AddCssClass("app-switcher-items")
+    itemsBox.SetMarginTop(8)
+    itemsBox.SetMarginBottom(8)
+    itemsBox.SetMarginStart(8)
+    itemsBox.SetMarginEnd(8)
+
+    const gridBox = sit.NewBox(.Vertical, switcherGridGap())
+    gridBox.SetMarginTop(switcherGridInset())
+    gridBox.SetMarginBottom(switcherGridInset())
+    gridBox.SetMarginStart(switcherGridInset())
+    gridBox.SetMarginEnd(switcherGridInset())
+
+    outerBox.Append(scroll)
+    dlg.ContentBox().Append(outerBox)
+
+    appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, dlg, outerBox, itemsBox, gridBox, scroll, settings, listMode) {
+        table.Set(format.U64(id), AppSwitcherState {
+            Dialog = dlg
+            OuterBox = outerBox
+            ItemsBox = itemsBox
+            GridBox = gridBox
+            Scroll = scroll
+            Settings = settings
+            Items = col.NewVec<sit.WidgetRef>()
+            GridWidth = 800
+            GridHeight = 500
+            DefaultWidth = 800
+            DefaultHeight = 500
+            Windows = col.NewVec<AppSystemWindow>()
+            SelectedIndex = 0
+            ListMode = listMode
+            TapCheckId = 0
+        })
+    })
+
+    const sw = AppSwitcher {
+        Dialog = dlg
+        OuterBox = outerBox
+        ItemsBox = itemsBox
+        GridBox = gridBox
+        Scroll = scroll
+        Settings = settings
+        Id = id
+    }
+    sw.configureLayout()
+    sw.connectSignals()
+    dlg.Window.SetVisible(false)
+    sw
+}
+
+/// AppSwitcher presents the Alt+Tab window switcher in list or preview grid mode.
+struct AppSwitcher {
+    Dialog sinty.ShellDialog
+    OuterBox sit.Box
+    ItemsBox sit.FlowBox
+    GridBox sit.Box
+    Scroll sit.ScrolledWindow
+    Settings gio.Settings
+    Id u64
+
+    fn connectSignals(self) void {
+        const id = self.Id
+        discard self.Settings.OnChanged("switcher-style", fn(k String) void capture(id) {
+            discard k
+            const sw = appSwitcherFromState(id) else { return }
+            appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, sw) {
+                    discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(sw) {
+                            st.ListMode = sw.Settings.GetString("switcher-style") != "grid"
+                        })
+                })
+            sw.configureLayout()
+            sw.rebuildUi()
+        })
+
+        const click = sit.NewGestureClick()
+        discard click.OnPressed(fn(n i32, x f64, y f64) void capture(id) {
+            discard n
+            const sw = appSwitcherFromState(id) else { return }
+            const bounds = sw.OuterBox.ComputeBounds(sw.Dialog.Window) else { return }
+            if x < bounds.X || x > bounds.X + bounds.Width || y < bounds.Y || y > bounds.Y + bounds.Height {
+                sw.dismiss()
+            }
+        })
+        self.Dialog.Window.AddController(click)
+
+        const keyCtrl = sit.NewEventControllerKey()
+        discard keyCtrl.OnKeyPressed(fn(keyval u32, keycode u32, state u32) bool capture(id) {
+            const sw = appSwitcherFromState(id) else { return false }
+            sw.onKeyPressed(keyval, keycode, state)
+        })
+        discard keyCtrl.OnKeyReleased(fn(keyval u32, keycode u32, state u32) void capture(id) {
+            const sw = appSwitcherFromState(id) else { return }
+            sw.onKeyReleased(keyval, keycode, state)
+        })
+        self.Dialog.Window.AddController(keyCtrl)
+    }
+
+    fn onKeyPressed(self, keyval u32, keycode u32, state u32) bool {
+        discard keycode
+        if keyval == sit.KeyTab() || keyval == sit.KeyISO_Left_Tab() {
+            if (state & sit.ModifierTypeShiftMask()) != 0 {
+                self.cycle(-1)
+            } else {
+                self.cycle(1)
+            }
+            return true
+        }
+        if keyval == sit.KeyReturn() || keyval == sit.KeyKP_Enter() {
+            self.activateSelected()
+            return true
+        }
+        if keyval == sit.KeyEscape() {
+            self.dismiss()
+            return true
+        }
+        false
+    }
+
+    fn onKeyReleased(self, keyval u32, keycode u32, state u32) void {
+        discard keycode
+        discard state
+        if keyval == sit.KeyAlt_L() || keyval == sit.KeyAlt_R() || keyval == sit.KeyMeta_L() || keyval == sit.KeyMeta_R() {
+            self.activateSelected()
+        }
+    }
+
+    fn scheduleTapCheck(self) void {
+        self.cancelTapCheck()
+        const id = self.Id
+        const tid = sit.AddTimeout(sit.PriorityDefault(), 220, fn() bool capture(id) {
+            appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id) {
+                    discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void {
+                            st.TapCheckId = 0
+                        })
+                })
+            const sw = appSwitcherFromState(id) else { return false }
+            if !sw.Dialog.Window.GetVisible() {
+                return false
+            }
+            const display = sw.Dialog.Window.GetDisplay()
+            match display.GetDefaultSeat() {
+                Some(seat): {
+                    match seat.GetKeyboard() {
+                        Some(kbd): {
+                            if (kbd.GetModifierState() & sit.ModifierTypeAltMask()) == 0 {
+                                sw.activateSelected()
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            false
+        })
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, tid) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(tid) {
+                    st.TapCheckId = tid
+                })
+        })
+    }
+
+    fn cancelTapCheck(self) void {
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void {
+                    if st.TapCheckId != 0 {
+                        discard sit.RemoveSource(st.TapCheckId)
+                        st.TapCheckId = 0
+                    }
+                })
+        })
+    }
+
+    fn refreshWindowList(self) void {
+        var wins = AppSystemDefault().GetMruWindows()
+        if wins.Len() == 0 {
+            wins = AppSystemDefault().GetWindows()
+        }
+        const id = self.Id
+        var pending Option<col.Vec<AppSystemWindow>> = .Some(wins)
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &pending) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(&pending) {
+                    const nextWins = replace pending with .None else { return }
+                    st.Windows = nextWins
+                })
+        })
+    }
+
+    fn rebuildUi(self) void {
+        self.clearItems()
+        var wins = col.NewVec<AppSystemWindow>()
+        var selectedIndex i32 = 0
+        var listMode = false
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &wins, &selectedIndex, &listMode) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&wins, &selectedIndex, &listMode) {
+                    st.Windows.Each(fn(pos i32, w AppSystemWindow) void capture(&wins) {
+                            discard pos
+                            wins.Push(AppSystemWindow { key = w.Handle() })
+                        })
+                    selectedIndex = st.SelectedIndex
+                    listMode = st.ListMode
+                })
+        })
+        if wins.Len() == 0 {
+            return
+        }
+        const columns = self.gridColumns()
+        var row Option<sit.Box> = .None
+        var items = col.NewVec<sit.WidgetRef>()
+        var i i32 = 0
+        while i < wins.Len() {
+            const idx = i
+            var winOpt Option<AppSystemWindow> = .None
+            wins.Visit(i, fn(w AppSystemWindow) void capture(&winOpt) {
+                winOpt = .Some(AppSystemWindow { key = w.Handle() })
+            })
+            const win = winOpt else {
+                i = i + 1
+                continue
+            }
+            var itemRef Option<sit.WidgetRef> = .None
+            if listMode {
+                const listItem = self.buildListItem(win, idx == selectedIndex)
+                itemRef = .Some(listItem.AsWidget())
+                const child = sit.NewFlowBoxChild()
+                child.SetChild(listItem)
+                self.ItemsBox.Append(child)
+            } else {
+                const gi = newSwitcherGridItem(win, idx == selectedIndex)
+                itemRef = .Some(gi.Root.AsWidget())
+                var needNewRow = false
+                match row {
+                    None: { needNewRow = true }
+                    Some(_): {
+                        if items.Len() % columns == 0 {
+                            needNewRow = true
+                        }
+                    }
+                }
+                if needNewRow {
+                    const newRow = sit.NewBox(.Horizontal, switcherGridGap())
+                    newRow.SetHalign(.Center)
+                    self.GridBox.Append(newRow)
+                    row = .Some(newRow)
+                }
+                match row {
+                    Some(r): { r.Append(gi.Root) }
+                    None: {}
+                }
+            }
+            match itemRef {
+                Some(item): {
+                    const c = sit.NewGestureClick()
+                    discard c.OnPressed(fn(n i32, x f64, y f64) void capture(id, idx) {
+                        discard n
+                        discard x
+                        discard y
+                        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, idx) {
+                                discard table.Edit(format.U64(id), fn(&cur AppSwitcherState) void capture(idx) {
+                                        cur.SelectedIndex = idx
+                                    })
+                            })
+                        const sw = appSwitcherFromState(id) else { return }
+                        sw.activateSelected()
+                    })
+                    item.AddController(c)
+                    items.Push(item)
+                }
+                None: {}
+            }
+            i = i + 1
+        }
+        var pending Option<col.Vec<sit.WidgetRef>> = .Some(items)
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &pending) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(&pending) {
+                    const nextItems = replace pending with .None else { return }
+                    st.Items = nextItems
+                })
+        })
+        self.updateViewportSize()
+    }
+
+    fn clearItems(self) void {
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void {
+                    st.Items = col.NewVec<sit.WidgetRef>()
+                })
+        })
+        var c = self.ItemsBox.GetFirstChild()
+        while true {
+            match c {
+                Some(child): {
+                    const nxt = child.GetNextSibling()
+                    self.ItemsBox.Remove(child)
+                    c = nxt
+                }
+                None: { break }
+            }
+        }
+        var g = self.GridBox.GetFirstChild()
+        while true {
+            match g {
+                Some(child): {
+                    const nxt = child.GetNextSibling()
+                    self.GridBox.Remove(child)
+                    g = nxt
+                }
+                None: { break }
+            }
+        }
+    }
+
+    fn gridColumns(self) i32 {
+        var gridWidth i32 = 800
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &gridWidth) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&gridWidth) {
+                    gridWidth = st.GridWidth
+                })
+        })
+        const slot = switcherGridItemMaxWidth() + switcherGridGap()
+        var cols = (gridWidth - 2 * switcherGridInset() + switcherGridGap()) / slot
+        if cols < 1 {
+            cols = 1
+        }
+        if cols > switcherMaxColumns() {
+            cols = switcherMaxColumns()
+        }
+        cols
+    }
+
+    fn configureLayout(self) void {
+        var listMode = false
+        var defaultWidth i32 = 800
+        var defaultHeight i32 = 500
+        var gridWidth i32 = 800
+        var gridHeight i32 = 500
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &listMode, &defaultWidth, &defaultHeight, &gridWidth, &gridHeight) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&listMode, &defaultWidth, &defaultHeight, &gridWidth, &gridHeight) {
+                    listMode = st.ListMode
+                    defaultWidth = st.DefaultWidth
+                    defaultHeight = st.DefaultHeight
+                    gridWidth = st.GridWidth
+                    gridHeight = st.GridHeight
+                })
+        })
+        self.ItemsBox.SetMinChildrenPerLine(1)
+        self.ItemsBox.SetMaxChildrenPerLine(1)
+        self.Scroll.SetPropagateNaturalWidth(!listMode)
+        if listMode {
+            self.Scroll.SetMaxContentWidth(defaultWidth)
+            self.Scroll.SetMaxContentHeight(defaultHeight)
+            self.Scroll.SetChild(self.ItemsBox)
+        } else {
+            self.Scroll.SetMaxContentWidth(gridWidth)
+            self.Scroll.SetMaxContentHeight(gridHeight)
+            self.Scroll.SetChild(self.GridBox)
+        }
+    }
+
+    fn updateViewportSize(self) void {
+        var count i32 = 0
+        var listMode = false
+        var gridHeight i32 = 500
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &count, &listMode, &gridHeight) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&count, &listMode, &gridHeight) {
+                    count = st.Windows.Len()
+                    listMode = st.ListMode
+                    gridHeight = st.GridHeight
+                })
+        })
+        if listMode {
+            var h = count * 48 + 16
+            if h > 500 {
+                h = 500
+            }
+            self.Scroll.SetSizeRequest(360, h)
+        } else {
+            const columns = self.gridColumns()
+            const rows = (count + columns - 1) / columns
+            var h = rows * switcherGridItemHeight() + (rows - 1) * switcherGridGap() + 2 * switcherGridInset()
+            if h > gridHeight {
+                h = gridHeight
+            }
+            self.Scroll.SetSizeRequest(-1, h)
+        }
+    }
+
+    fn buildListItem(self, win AppSystemWindow, selected bool) sit.Box {
+        discard self
+        const box = sit.NewBox(.Horizontal, 12)
+        box.AddCssClass("app-switcher-item")
+        if selected {
+            box.AddCssClass("selected")
+        }
+        box.SetMarginTop(2)
+        box.SetMarginBottom(2)
+        box.SetMarginStart(6)
+        box.SetMarginEnd(6)
+        box.SetSizeRequest(300, -1)
+
+        const icon = sit.NewImage()
+        icon.SetPixelSize(32)
+        applyWindowIcon(icon, win)
+        box.Append(icon)
+
+        var titleStr = win.Title()
+        if text.ByteLen(titleStr) == 0 {
+            titleStr = win.AppId()
+        }
+        const label = sit.NewLabel(sanitizeUtf8(titleStr))
+        label.SetHalign(.Start)
+        label.SetHexpand(true)
+        label.SetEllipsize(.End)
+        label.SetMaxWidthChars(40)
+        box.Append(label)
+        box
+    }
+
+    fn cycle(self, direction i32) void {
+        var oldIdx i32 = 0
+        var newIdx i32 = 0
+        var hasWindows = false
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, direction, &oldIdx, &newIdx, &hasWindows) {
+            discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(direction, &oldIdx, &newIdx, &hasWindows) {
+                    const total = st.Windows.Len()
+                    if total == 0 {
+                        return
+                    }
+                    hasWindows = true
+                    oldIdx = st.SelectedIndex
+                    st.SelectedIndex = ((st.SelectedIndex + direction) + total) % total
+                    newIdx = st.SelectedIndex
+                })
+        })
+        if hasWindows {
+            self.updateSelection(oldIdx, newIdx)
+        }
+    }
+
+    fn updateSelection(self, oldIdx i32, newIdx i32) void {
+        var oldItem Option<sit.WidgetRef> = .None
+        var newItem Option<sit.WidgetRef> = .None
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, oldIdx, newIdx, &oldItem, &newItem) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(oldIdx, newIdx, &oldItem, &newItem) {
+                    if oldIdx >= 0 && oldIdx < st.Items.Len() {
+                        st.Items.Visit(oldIdx, fn(w sit.WidgetRef) void capture(&oldItem) {
+                                oldItem = .Some(w)
+                            })
+                    }
+                    if newIdx >= 0 && newIdx < st.Items.Len() {
+                        st.Items.Visit(newIdx, fn(w sit.WidgetRef) void capture(&newItem) {
+                                newItem = .Some(w)
+                            })
+                    }
+                })
+        })
+        match oldItem {
+            Some(item): { item.RemoveCssClass("selected") }
+            None: {}
+        }
+        match newItem {
+            Some(item): {
+                item.AddCssClass("selected")
+                self.scrollSelectedIntoView(item)
+            }
+            None: {}
+        }
+    }
+
+    fn scrollSelectedIntoView(self, item sit.WidgetRef) void {
+        var listMode = false
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &listMode) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&listMode) {
+                    listMode = st.ListMode
+                })
+        })
+        var target = self.GridBox.AsWidget()
+        if listMode {
+            target = self.ItemsBox.AsWidget()
+        }
+        const bounds = item.ComputeBounds(target) else { return }
+        const inset = switcherGridInset()
+        self.scrollAxisIntoView(self.Scroll.GetHadjustment(), switcherToI32(bounds.X), switcherToI32(bounds.Width) + 2 * inset)
+        self.scrollAxisIntoView(self.Scroll.GetVadjustment(), switcherToI32(bounds.Y), switcherToI32(bounds.Height) + 2 * inset)
+    }
+
+    fn scrollAxisIntoView(self, adj sit.Adjustment, itemStart i32, itemSize i32) void {
+        discard self
+        const itemEnd = itemStart + itemSize
+        const viewportSize = switcherToI32(adj.GetPageSize())
+        if itemStart < switcherToI32(adj.GetValue()) {
+            adj.SetValue(f64.From(itemStart))
+        } else {
+            if itemEnd > switcherToI32(adj.GetValue()) + viewportSize {
+                adj.SetValue(f64.From(itemEnd - viewportSize))
+            }
+        }
+    }
+
+    fn activateSelected(self) void {
+        var handle = ""
+        var valid = false
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &handle, &valid) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&handle, &valid) {
+                    if st.Windows.Len() == 0 || st.SelectedIndex < 0 || st.SelectedIndex >= st.Windows.Len() {
+                        return
+                    }
+                    valid = true
+                    st.Windows.Visit(st.SelectedIndex, fn(win AppSystemWindow) void capture(&handle) {
+                            handle = win.Handle()
+                        })
+                })
+        })
+        if !valid {
+            self.dismiss()
+            return
+        }
+        if text.ByteLen(handle) > 0 {
+            wayland.ActivateWindow(handle)
+        }
+        self.dismiss()
+    }
+
+    fn dismiss(self) void {
+        self.cancelTapCheck()
+        self.clearItems()
+        self.Dialog.Window.SetVisible(false)
+    }
+
+    /// ShowAndCycleNext opens the switcher or advances to the next window.
+    fn ShowAndCycleNext(self) void {
+        self.refreshWindowList()
+        var count i32 = 0
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &count) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&count) {
+                    count = st.Windows.Len()
+                })
+        })
+        if count == 0 {
+            return
+        }
+        if !self.Dialog.Window.GetVisible() {
+            self.anchorToFocusedMonitor()
+            appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id) {
+                discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void {
+                        var idx i32 = 0
+                        if st.Windows.Len() > 1 {
+                            idx = 1
+                        }
+                        st.SelectedIndex = idx
+                    })
+            })
+            self.rebuildUi()
+            self.Dialog.Window.SetOpacity(1.0)
+            self.Dialog.Window.Present()
+            self.scheduleTapCheck()
+        } else {
+            self.cancelTapCheck()
+            self.cycle(1)
+        }
+    }
+
+    /// ShowAndCyclePrev opens the switcher or moves to the previous window.
+    fn ShowAndCyclePrev(self) void {
+        self.refreshWindowList()
+        var count i32 = 0
+        const id = self.Id
+        appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, &count) {
+            discard table.Visit(format.U64(id), fn(st AppSwitcherState) void capture(&count) {
+                    count = st.Windows.Len()
+                })
+        })
+        if count == 0 {
+            return
+        }
+        if !self.Dialog.Window.GetVisible() {
+            self.anchorToFocusedMonitor()
+            appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id) {
+                discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void {
+                        st.SelectedIndex = st.Windows.Len() - 1
+                    })
+            })
+            self.rebuildUi()
+            self.Dialog.Window.SetOpacity(1.0)
+            self.Dialog.Window.Present()
+            self.scheduleTapCheck()
+        } else {
+            self.cancelTapCheck()
+            self.cycle(-1)
+        }
+    }
+
+    fn anchorToFocusedMonitor(self) void {
+        var targetMon Option<sit.Monitor> = .None
+        match AppSystemDefault().GetFocusedWindowHandle() {
+            Some(focused): {
+                targetMon = wayland.WindowMonitor(focused)
+            }
+            None: {}
+        }
+        match targetMon {
+            None: {
+                targetMon = PanelFindPrimaryMonitor()
+            }
+            Some(_): {}
+        }
+        match targetMon {
+            Some(mon): {
+                sit.LayerSetMonitor(self.Dialog.Window, mon)
+                const geom = mon.GetGeometry()
+                const gw = geom.Width
+                const gh = geom.Height
+                var maxW = switcherToI32(f64.From(gw) * 0.70)
+                if maxW < 320 {
+                    maxW = 320
+                }
+                var maxH = switcherToI32(f64.From(gh) * 0.60)
+                if maxH < 180 {
+                    maxH = 180
+                }
+                var defW = 800
+                if maxW < defW {
+                    defW = maxW
+                }
+                var defH = 500
+                if maxH < defH {
+                    defH = maxH
+                }
+                var gW = switcherToI32(f64.From(gw) * 0.9) - 80
+                if gW < 320 {
+                    gW = 320
+                }
+                var gH = switcherToI32(f64.From(gh) * 0.8)
+                if gH < 180 {
+                    gH = 180
+                }
+                const id = self.Id
+                appSwitcherStates.Edit(fn(&table col.Map<AppSwitcherState>) void capture(id, defW, defH, gW, gH) {
+                    discard table.Edit(format.U64(id), fn(&st AppSwitcherState) void capture(defW, defH, gW, gH) {
+                            st.DefaultWidth = defW
+                            st.DefaultHeight = defH
+                            st.GridWidth = gW
+                            st.GridHeight = gH
+                        })
+                })
+                self.Dialog.Window.SetDefaultSize(defW, defH)
+                self.configureLayout()
+            }
+            None: {}
+        }
+    }
+}

@@ -1,0 +1,481 @@
+package shell
+
+import sit.gio as gio
+import sinty
+import sit
+import sinty.collections as col
+
+fn phoneHomeColumns() i32 { 4 }
+fn phoneHomeWideSlot() i32 { 150 }
+fn phoneHomeWideMinCols() i32 { 6 }
+fn phoneHomeWideMaxCols() i32 { 8 }
+fn phoneHomeSpacing() i32 { 8 }
+fn phoneHomeCellHeight() i32 { 104 }
+fn phoneHomeIconSize() i32 { 64 }
+fn phoneHomeTopGap() i32 { 16 }
+fn phoneHomeDotsHeight() i32 { 28 }
+fn phoneHomeEditScale() f64 { 0.84 }
+fn phoneHomePageCommit() f64 { 0.18 }
+fn phoneHomeSwipeSlop() f64 { 12.0 }
+fn phoneHomeBarTravel() i32 { 48 }
+fn phoneHomeEdgeZone() i32 { 40 }
+fn phoneHomeEdgeDwellMs() u32 { 650 }
+
+struct phoneHomeState {
+    win sit.ApplicationWindow
+    monitor sit.Monitor
+    grid AppLauncherGrid
+    pager sit.ScrolledWindow
+    dots sit.Box
+    stage sinty.MotionBin
+    bar sinty.MotionBin
+    width i32
+    height i32
+    page i32
+    editing bool
+    wide bool
+    swiping bool
+    swipeOrigin f64
+    scrollX f64
+    edgeDir i32
+    edgeSource u32
+    hub Option<HubView>
+    hubReveal Option<HubReveal>
+    hubX f64
+    hubOpen bool
+    hubDrag bool
+    hubOrigin f64
+    onWallpaperRequested Option<fn() void>
+}
+
+@threadlocal
+var phoneHomeOpt col.Map<phoneHomeState> = col.NewMap<phoneHomeState>()
+
+fn phoneHomeOptHas() bool {
+    phoneHomeOpt.With(fn(table col.Map<phoneHomeState>) bool {
+        table.Has("s")
+    })
+}
+
+fn phoneHomeOptSet($st phoneHomeState) void {
+    var held Option<phoneHomeState> = .Some(st)
+    phoneHomeOpt.Edit(fn(&table col.Map<phoneHomeState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn phoneHomeOptClear() void {
+    phoneHomeOpt.Edit(fn(&table col.Map<phoneHomeState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn phoneHomeOptDo(apply fn(&phoneHomeState) void) void {
+    phoneHomeOpt.Edit(fn(&table col.Map<phoneHomeState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn phoneHomeHubCopy(hub Option<HubView>) Option<HubView> {
+    match hub {
+        Some(found): .Some(found.share())
+        None: .None
+    }
+}
+
+fn phoneHomeOptGet<R>($fallback R, apply fn(&phoneHomeState) R) R {
+    var res = $fallback
+    phoneHomeOpt.Edit(fn(&table col.Map<phoneHomeState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st phoneHomeState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// PhoneHome: paged touch launcher home screen with hub drawer and edit mode.
+struct PhoneHome {
+    fn Destroy(self) void {
+        discard self
+        phoneHomeOptDo(fn(&st phoneHomeState) void {
+            st.win.Close()
+        })
+        phoneHomeOptClear()
+    }
+
+    fn SetOnWallpaperRequested(self, $cb fn() void) void {
+        var _pending Option<fn() void> = .Some(cb)
+        phoneHomeOptDo(fn(&st phoneHomeState) void capture(&_pending) { st.onWallpaperRequested = replace _pending with .None })
+    }
+
+    fn Editing(self) bool {
+        phoneHomeOptGet<bool>(false, fn(&st phoneHomeState) bool {
+            return st.editing
+        })
+    }
+
+    fn Monitor(self) Option<sit.Monitor> {
+        phoneHomeOptGet<Option<sit.Monitor>>(.None, fn(&st phoneHomeState) Option<sit.Monitor> {
+            return .Some(st.monitor)
+        })
+    }
+
+    fn HubOpen(self) bool {
+        phoneHomeOptGet<bool>(false, fn(&st phoneHomeState) bool {
+            return st.hubOpen
+        })
+    }
+
+    fn OpenHub(self) void {
+        phoneHomeOpenHub()
+    }
+
+    fn LeaveHub(self) bool {
+        phoneHomeLeaveHub()
+    }
+
+    fn HubBack(self) bool {
+        phoneHomeOptGet<bool>(false, fn(&st phoneHomeState) bool {
+            if !st.hubOpen { return false }
+            const hubOpt = phoneHomeHubCopy(st.hub)
+            match hubOpt {
+                Some(h): { return h.CloseCard() }
+                None: { return false }
+            }
+        })
+    }
+
+    fn GoToPage(self, page i32) void {
+        phoneHomeGoToPage(page)
+    }
+
+    fn EnterEdit(self) void {
+        phoneHomeEnterEdit()
+    }
+
+    fn LeaveEdit(self) bool {
+        phoneHomeLeaveEdit()
+    }
+
+    fn Present(self) void {
+        phoneHomeOptDo(fn(&st phoneHomeState) void {
+        })
+    }
+}
+
+/// NewPhoneHome constructs the PhoneHome bottom-layer launcher window.
+fn NewPhoneHome(app sit.Application, monitor sit.Monitor, wide bool) PhoneHome {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, "singularity-phone-home")
+    sit.LayerSetLayer(win, .Bottom)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("phone-home")
+
+    const grid = NewAppLauncherGrid(app, phoneHomeIconSize(), phoneHomeColumns(), phoneHomeSpacing())
+    grid.SetReorderEnabled(false)
+    grid.SetClipCells(false)
+    grid.SetLabelLines(1)
+    grid.AsWidget().SetHalign(.Start)
+    grid.AsWidget().SetValign(.Start)
+    grid.AsWidget().SetMarginTop(phoneHomeTopGap())
+    grid.SetOnPageCountChanged(fn() void {
+        phoneHomeRefreshPages()
+    })
+    grid.SetOnEditRequested(fn() void {
+        phoneHomeEnterEdit()
+    })
+
+    const pager = sit.NewScrolledWindow()
+    pager.SetPolicy(.External, .Never)
+    pager.SetKineticScrolling(false)
+    pager.SetVexpand(true)
+    pager.SetChild(grid.AsWidget())
+    pager.AddCssClass("phone-home-pages")
+
+    const dots = sit.NewBox(.Horizontal, 6)
+    dots.AddCssClass("singularity-carousel-dots")
+    dots.SetHalign(.Center)
+    dots.SetSizeRequest(-1, phoneHomeDotsHeight())
+    dots.SetValign(.Center)
+
+    const column = sit.NewBox(.Vertical, 0)
+    column.Append(pager)
+    column.Append(dots)
+    const stage = sinty.NewMotionBin(column)
+    stage.SetTransformInput(true)
+
+    const editBar = sit.NewBox(.Horizontal, 12)
+    editBar.AddCssClass("phone-home-edit-bar")
+    editBar.SetHalign(.Center)
+    editBar.SetValign(.End)
+    editBar.SetMarginBottom(12)
+    editBar.Append(phoneHomeEditButton("preferences-desktop-wallpaper-symbolic", gio.Gettext("Wallpaper"), fn() void {
+        discard phoneHomeLeaveEdit()
+        var callbackOpt Option<fn() void> = .None
+        phoneHomeOptDo(fn(&st phoneHomeState) void capture(&callbackOpt) {
+                callbackOpt = replace st.onWallpaperRequested with .None
+            })
+        const run = callbackOpt else { return }
+        run()
+        var back Option<fn() void> = .Some(run)
+        phoneHomeOptDo(fn(&st phoneHomeState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                st.onWallpaperRequested = .Some(restored)
+            })
+    }))
+    editBar.Append(phoneHomeEditButton("view-grid-symbolic", gio.Gettext("Widgets"), fn() void {
+        phoneHomeOptDo(fn(&st phoneHomeState) void {
+                st.grid.SetInsertPage(st.page)
+                st.grid.ShowWidgetPicker(st.bar.Widget, -1.0, -1.0)
+            })
+    }))
+    editBar.Append(phoneHomeEditButton("object-select-symbolic", gio.Gettext("Done"), fn() void {
+        discard phoneHomeLeaveEdit()
+    }))
+
+    const bar = sinty.NewMotionBin(editBar)
+    bar.Widget.AsWidget().SetHalign(.Center)
+    bar.Widget.AsWidget().SetValign(.End)
+    bar.Widget.AsWidget().SetVisible(false)
+
+    var hubOpt Option<HubView> = .None
+    var hubRevealOpt Option<HubReveal> = .None
+    const root = sit.NewOverlay()
+    if !wide || sinty.FormFactorDefault().Kind() == .Tablet {
+        const hv = NewHubView()
+        discard hv.OnCloseRequested(fn() void {
+            discard phoneHomeLeaveHub()
+        })
+        const hr = NewHubReveal(hv.Root)
+        hubOpt = .Some(hv)
+        hubRevealOpt = .Some(hr)
+        const layers = sit.NewOverlay()
+        layers.SetChild(hr.Widget)
+        layers.AddOverlay(stage.Widget)
+        root.SetChild(layers)
+    } else {
+        root.SetChild(stage.Widget)
+    }
+    root.AddOverlay(bar.Widget)
+    win.SetChild(root)
+
+    const geo = monitor.GetGeometry()
+    phoneHomeOptSet(phoneHomeState {
+        win = win
+        monitor = monitor
+        grid = grid
+        pager = pager
+        dots = dots
+        stage = stage
+        bar = bar
+        width = geo.Width
+        height = geo.Height
+        page = 0
+        editing = false
+        wide = wide
+        swiping = false
+        swipeOrigin = 0.0
+        scrollX = 0.0
+        edgeDir = 0
+        edgeSource = 0
+        hub = hubOpt
+        hubReveal = hubRevealOpt
+        hubX = 0.0
+        hubOpen = false
+        hubDrag = false
+        hubOrigin = 0.0
+        onWallpaperRequested = .None
+    })
+
+    phoneHomeInstallGestures(root)
+    win.OnMap(fn() void {
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+                phoneHomeFit()
+                false
+            })
+    })
+    PhoneHome {}
+}
+
+fn phoneHomeEditButton(iconName String, label String, $cb fn() void) sit.Button {
+    const content = sit.NewBox(.Horizontal, 8)
+    content.Append(sit.NewImageFromIconName(iconName))
+    content.Append(sit.NewLabel(label))
+    const b = sit.NewButton()
+    b.AddCssClass("pill")
+    b.SetChild(content)
+    b.OnClicked($cb)
+    b
+}
+
+fn phoneHomeFit() void {
+    phoneHomeOptDo(fn(&st phoneHomeState) void {
+        if st.width <= 0 || st.height <= 0 { return }
+        var cols = phoneHomeColumns()
+        if st.wide {
+            cols = st.width / phoneHomeWideSlot()
+            if cols < phoneHomeWideMinCols() { cols = phoneHomeWideMinCols() }
+            if cols > phoneHomeWideMaxCols() { cols = phoneHomeWideMaxCols() }
+        }
+        const slot = st.width / cols
+        var rows = (st.height - phoneHomeTopGap() - phoneHomeDotsHeight()) / (phoneHomeCellHeight() + phoneHomeSpacing())
+        if rows < 1 { rows = 1 }
+        st.grid.AsWidget().SetMarginStart(phoneHomeSpacing() / 2)
+        st.grid.SetCellMetrics(slot, slot - phoneHomeSpacing(), phoneHomeCellHeight(), phoneHomeSpacing(), cols)
+        st.grid.SetPageRows(rows)
+        st.grid.SetColumnsForWidth(st.width)
+        st.grid.Populate(false)
+    })
+    phoneHomeRefreshPages()
+}
+
+fn phoneHomeRefreshPages() void {
+    phoneHomeOptDo(fn(&st phoneHomeState) void {
+        var pages = st.grid.PageCount()
+        if pages < 1 { pages = 1 }
+        if st.width > 0 { st.grid.AsWidget().SetSizeRequest(pages * st.width, -1) }
+        if st.page >= pages { st.page = pages - 1 }
+        while true {
+            match st.dots.GetFirstChild() {
+                Some(c): { st.dots.Remove(c) }
+                None: { break }
+            }
+        }
+        var i i32 = 0
+        while i < pages {
+            const dot = sit.NewButton()
+            dot.AddCssClass("flat")
+            dot.AddCssClass("phone-home-dot-button")
+            const mark = sit.NewBox(.Horizontal, 0)
+            mark.AddCssClass("singularity-carousel-dot")
+            if i == st.page { mark.AddCssClass("active") }
+            mark.SetSizeRequest(8, 8)
+            mark.SetHalign(.Center)
+            mark.SetValign(.Center)
+            dot.SetChild(mark)
+            const target = i
+            dot.OnClicked(fn() void capture(target) {
+                    phoneHomeGoToPage(target)
+                })
+            st.dots.Append(dot)
+            i = i + 1
+        }
+        st.dots.SetVisible(pages > 1 || st.editing)
+    })
+}
+
+fn phoneHomeGoToPage(page i32) void {
+    phoneHomeOptDo(fn(&st phoneHomeState) void capture(page) {
+        var pages = st.grid.PageCount()
+        if pages < 1 { pages = 1 }
+        var clamped = page
+        if clamped < 0 { clamped = 0 }
+        if clamped >= pages { clamped = pages - 1 }
+        st.page = clamped
+        st.scrollX = f64.From(clamped * st.width)
+        st.pager.GetHadjustment().SetValue(st.scrollX)
+    })
+    phoneHomeRefreshPages()
+}
+
+fn phoneHomeOpenHub() void {
+    discard phoneHomeLeaveEdit()
+    phoneHomeOptDo(fn(&st phoneHomeState) void {
+        const hubOpt = phoneHomeHubCopy(st.hub)
+        match hubOpt {
+            Some(h): {
+                st.hubOpen = true
+                discard h.Root.AsWidget().GrabFocus()
+                st.hubX = f64.From(st.width)
+                st.stage.SetTranslateX(st.hubX)
+            }
+            None: {}
+        }
+    })
+}
+
+fn phoneHomeLeaveHub() bool {
+    phoneHomeOptGet<bool>(false, fn(&st phoneHomeState) bool {
+        if st.hub.IsNone() || (!st.hubOpen && st.hubX == 0.0) { return false }
+        st.hubOpen = false
+        st.hubX = 0.0
+        st.stage.SetTranslateX(0.0)
+        const hubOpt = phoneHomeHubCopy(st.hub)
+        match hubOpt {
+            Some(h): { h.Reset() }
+            None: {}
+        }
+        return true
+    })
+}
+
+fn phoneHomeEnterEdit() void {
+    phoneHomeOptDo(fn(&st phoneHomeState) void {
+        if st.editing { return }
+        st.editing = true
+        st.grid.SetReorderEnabled(true)
+        st.grid.SetEditMode(true)
+        st.stage.Widget.AddCssClass("editing")
+        st.dots.SetVisible(true)
+        discard sinty.SpringTo(st.stage, "scale", phoneHomeEditScale(), .Snappy, .None)
+        st.bar.Widget.AsWidget().SetVisible(true)
+        st.bar.Widget.AsWidget().SetOpacity(0.0)
+        st.bar.SetTranslateY(f64.From(phoneHomeBarTravel()))
+        discard sinty.SpringTo(st.bar, "translate-y", 0.0, .Snappy, .None)
+        discard sinty.Tween(st.bar, "opacity", 1.0, sinty.DurationMs(.Small), .Enter)
+    })
+}
+
+fn phoneHomeLeaveEdit() bool {
+    const changed = phoneHomeOptGet<bool>(false, fn(&st phoneHomeState) bool {
+        if !st.editing { return false }
+        st.editing = false
+        st.grid.SetReorderEnabled(false)
+        st.grid.SetEditMode(false)
+        st.stage.Widget.RemoveCssClass("editing")
+        discard sinty.SpringTo(st.stage, "scale", 1.0, .Snappy, .None)
+        discard sinty.SpringTo(st.bar, "translate-y", f64.From(phoneHomeBarTravel()), .Snappy, .None)
+        const fade = sinty.Tween(st.bar, "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+        fade.OnDone(fn() void {
+                phoneHomeOptDo(fn(&cur phoneHomeState) void {
+                        if !cur.editing { cur.bar.Widget.SetVisible(false) }
+                    })
+            })
+        return true
+    })
+    if changed { phoneHomeRefreshPages() }
+    changed
+}
+
+fn phoneHomeInstallGestures(root sit.Widget) void {
+    const hold = sit.NewGestureLongPress()
+    hold.OnPressed(fn(x f64, y f64) void {
+        discard x
+        discard y
+        phoneHomeEnterEdit()
+    })
+    root.AddController(hold)
+
+    const context = sit.NewGestureClick()
+    context.SetButton(3)
+    const rootRef = root.AsWidget()
+    context.OnPressed(fn(n i32, x f64, y f64) void capture(rootRef) {
+        discard n
+        const menu = sinty.NewContextMenu(rootRef)
+        menu.PointAt(match i32.From(x) { Ok(val): val Err(_): 0 }, match i32.From(y) { Ok(val): val Err(_): 0 })
+        menu.AddItem(gio.Gettext("Edit Home Screen"), "document-edit-symbolic", fn() void {
+                phoneHomeEnterEdit()
+            })
+        menu.Popup()
+    })
+    root.AddController(context)
+}

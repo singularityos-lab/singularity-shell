@@ -1,0 +1,1028 @@
+package shell
+
+import sinty
+import sinty.system as system
+import sinty.collections as col
+import sinty.numeric as numeric
+import keyfile
+import sit
+import sit.gio as gio
+import std.bytes as bytes
+import std.format as format
+import std.text as text
+import texts
+
+/// Singularity.FanControlError codes.
+enum FanControlErrorCode {
+    UnknownChannel
+    Unsupported
+    InvalidCurve
+    WriteFailed
+    NotAuthorized
+}
+
+/// Singularity.FanControlError.
+struct FanControlError {
+    Code FanControlErrorCode
+    Message String
+}
+
+fn fanControlError(code FanControlErrorCode, message String) FanControlError {
+    FanControlError { Code = code Message = text.Copy(message) }
+}
+
+/// Singularity.FanCurve.
+struct FanCurve implements col.Cloner<FanCurve> {
+    Temps col.Vec<i32>
+    Percents col.Vec<i32>
+
+    fn Clone(self) FanCurve {
+        FanCurve { Temps = col.CloneInts(self.Temps) Percents = col.CloneInts(self.Percents) }
+    }
+
+    fn PercentAt(self, millidegrees i32) i32 {
+        const n = self.Temps.Len()
+        if millidegrees <= fanVecAt(self.Temps, 0) { return fanVecAt(self.Percents, 0) }
+        var i = 1
+        while i < n {
+            const temp = fanVecAt(self.Temps, i)
+            if millidegrees <= temp {
+                const prevTemp = fanVecAt(self.Temps, i - 1)
+                const t = f64.From(millidegrees - prevTemp) / f64.From(temp - prevTemp)
+                const prevPercent = fanVecAt(self.Percents, i - 1)
+                const curPercent = fanVecAt(self.Percents, i)
+                return numeric.RoundInt(f64.From(prevPercent) + t * f64.From(curPercent - prevPercent))
+            }
+            i = i + 1
+        }
+        fanVecAt(self.Percents, n - 1)
+    }
+}
+
+fn fanVecAt(values col.Vec<i32>, index i32) i32 {
+    var out = 0
+    values.Visit(index, fn(value i32) void capture(&out) { out = value })
+    out
+}
+
+/// Singularity.FanChannel.
+struct FanChannel implements col.Cloner<FanChannel> {
+    Id String
+    HwmonPath String
+    Pwm i32
+    Chip String
+    Driver String
+    Label String
+    Method String
+    Reason String
+    MaxPoints i32
+    ChipPoints i32
+    Probed bool
+    HasCurve bool
+    Curve FanCurve
+    Active String
+    FirmwareEnable i32
+    LastPercent i32
+
+    fn Clone(self) FanChannel {
+        FanChannel {
+            Id = text.Copy(self.Id)
+            HwmonPath = text.Copy(self.HwmonPath)
+            Pwm = self.Pwm
+            Chip = text.Copy(self.Chip)
+            Driver = text.Copy(self.Driver)
+            Label = text.Copy(self.Label)
+            Method = text.Copy(self.Method)
+            Reason = text.Copy(self.Reason)
+            MaxPoints = self.MaxPoints
+            ChipPoints = self.ChipPoints
+            Probed = self.Probed
+            HasCurve = self.HasCurve
+            Curve = self.Curve.Clone()
+            Active = text.Copy(self.Active)
+            FirmwareEnable = self.FirmwareEnable
+            LastPercent = self.LastPercent
+        }
+    }
+
+    fn EnablePath(self) String {
+        gio.StrdupPrintf("%s/pwm%d_enable", [gio.PrintfS(self.HwmonPath), gio.PrintfD(i64.From(self.Pwm))])
+    }
+
+    fn PwmPath(self) String {
+        gio.StrdupPrintf("%s/pwm%d", [gio.PrintfS(self.HwmonPath), gio.PrintfD(i64.From(self.Pwm))])
+    }
+
+    fn PointPath(self, point i32, kind String) String {
+        gio.StrdupPrintf("%s/pwm%d_auto_point%d_%s", [gio.PrintfS(self.HwmonPath), gio.PrintfD(i64.From(self.Pwm)), gio.PrintfD(i64.From(point)), gio.PrintfS(kind)])
+    }
+}
+
+fn fanChannelDefault() FanChannel {
+    FanChannel {
+        Id = ""
+        HwmonPath = ""
+        Pwm = 0
+        Chip = ""
+        Driver = ""
+        Label = ""
+        Method = ""
+        Reason = ""
+        MaxPoints = fanControllerMaxPoints()
+        ChipPoints = 0
+        Probed = false
+        HasCurve = false
+        Curve = FanCurve { Temps = col.NewVec<i32>() Percents = col.NewVec<i32>() }
+        Active = "firmware"
+        FirmwareEnable = 2
+        LastPercent = 100
+    }
+}
+
+fn fanControllerMinPercent() i32 { 20 }
+fn fanControllerMinPoints() i32 { 4 }
+fn fanControllerMaxPoints() i32 { 6 }
+fn fanControllerMinCurveMillidegrees() i32 { 20000 }
+fn fanControllerCritMarginMillidegrees() i32 { 5000 }
+fn fanControllerRampDownPercent() i32 { 5 }
+fn fanControllerHardwareCurveEnable() i32 { 5 }
+fn fanControllerTickSeconds() i32 { 2 }
+fn fanControllerResumeSettleSeconds() i32 { 10 }
+
+fn fanControllerSoftwareDriver(driver String) bool {
+    if driver == "nct6775" { return true }
+    if driver == "it87" { return true }
+    if driver == "f71882fg" { return true }
+    if driver == "thinkpad_hwmon" { return true }
+    if driver == "dell_smm_hwmon" { return true }
+    if driver == "amdgpu" { return true }
+    false
+}
+
+fn fanControllerHardwareDriver(driver String) bool {
+    driver == "nct6775"
+}
+
+fn readLine(path String) Option<String> {
+    const raw = gio.FileGetContents(path) else { return .None }
+    const decoded = raw.Text() else { return .None }
+    .Some(text.Copy(shellStrTrim(decoded)))
+}
+
+fn readInt(path String, fallback i32) i32 {
+    const raw = readLine(path) else { return fallback }
+    const parsed = numeric.TryParseInt64(raw) else { return fallback }
+    match i32.From(parsed) {
+        Ok(v): v
+        Err(_): fallback
+    }
+}
+
+/// Singularity.FanController.write_value.
+fn FanControllerWriteValue(path String, value i32) bool {
+    sinty.WriteKernelFile(path, gio.StrdupPrintf("%d\n", [gio.PrintfD(i64.From(value))]))
+}
+
+fn isWritable(path String) bool {
+    match gio.Stat(path) {
+        Ok(st): (st.Mode & 128) != 0
+        Err(_): false
+    }
+}
+
+fn linkBasename(path String) String {
+    match gio.FileReadLink(path) {
+        Ok(target): gio.PathBasename(target)
+        Err(_): ""
+    }
+}
+
+fn fanCurveAt(list col.Vec<i32>, index i32) i32 {
+    fanVecAt(list, index)
+}
+
+/// Singularity.FanController.next_percent.
+fn FanControllerNextPercent(curve FanCurve, millidegrees i32, crit i32, lastPercent i32) i32 {
+    var target = curve.PercentAt(millidegrees)
+    if millidegrees >= crit - fanControllerCritMarginMillidegrees() {
+        target = 100
+    }
+    if target < fanControllerMinPercent() {
+        target = fanControllerMinPercent()
+    }
+    if target < lastPercent - fanControllerRampDownPercent() {
+        target = lastPercent - fanControllerRampDownPercent()
+    }
+    numeric.ClampInt(target, fanControllerMinPercent(), 100)
+}
+
+fn toPwm(percent i32) i32 {
+    numeric.RoundInt(f64.From(percent) * 255.0 / 100.0)
+}
+
+struct fanControllerState {
+    SysfsRoot String
+    ConfigDir String
+    StatePath String
+    Channels col.Vec<FanChannel>
+    TickId u32
+    LastActivityUs i64
+    Changed sinty.Handlers
+}
+
+@threadlocal
+var fanControllerSeq u64 = 0
+
+@threadlocal
+var fanControllerStates col.Map<fanControllerState> = col.NewMap<fanControllerState>()
+
+fn fanControllerStatesEdit(id u64, apply fn(&fanControllerState) void) void {
+    fanControllerStates.Edit(fn(&table col.Map<fanControllerState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), apply)
+    })
+}
+
+fn fanControllerStateGet(id u64) fanControllerState {
+    var found Option<fanControllerState> = .None
+    fanControllerStates.Edit(fn(&table col.Map<fanControllerState>) void capture(id, &found) {
+        discard table.Visit(format.U64(id), fn(st fanControllerState) void capture(&found) {
+            var channels = col.NewVec<FanChannel>()
+            var i = 0
+            while i < st.Channels.Len() {
+                st.Channels.Visit(i, fn(ch FanChannel) void capture(&channels) { channels.Push(ch.Clone()) })
+                i = i + 1
+            }
+            found = .Some(fanControllerState {
+                SysfsRoot = text.Copy(st.SysfsRoot)
+                ConfigDir = text.Copy(st.ConfigDir)
+                StatePath = text.Copy(st.StatePath)
+                Channels = channels
+                TickId = st.TickId
+                LastActivityUs = st.LastActivityUs
+                Changed = sinty.NewHandlers()
+            })
+        })
+    })
+    match found {
+        Some(v): v
+        None: fanControllerState { SysfsRoot = "" ConfigDir = "" StatePath = "" Channels = col.NewVec<FanChannel>() TickId = 0 LastActivityUs = 0 Changed = sinty.NewHandlers() }
+    }
+}
+
+fn fanControllerChannelAt(id u64, index i32) FanChannel {
+    var out Option<FanChannel> = .None
+    fanControllerStates.Edit(fn(&table col.Map<fanControllerState>) void capture(id, index, &out) {
+        discard table.Visit(format.U64(id), fn(st fanControllerState) void capture(index, &out) {
+            if index >= 0 && index < st.Channels.Len() {
+                out = .Some(col.At(st.Channels, index))
+            }
+        })
+    })
+    match out {
+        Some(ch): ch
+        None: fanChannelDefault()
+    }
+}
+
+fn fanControllerPutChannel(id u64, index i32, ch FanChannel) void {
+    fanControllerStatesEdit(id, fn(&s fanControllerState) void capture(index, ch) {
+        s.Channels.Put(index, ch.Clone())
+    })
+}
+
+fn fanControllerEmitChanged(id u64) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    fanControllerStatesEdit(id, fn(&s fanControllerState) void capture(&batch) {
+        batch = .Some(s.Changed.Take())
+    })
+    match batch {
+        Some(found): {
+            found.Call()
+            var back Option<sinty.HandlerBatch> = .Some(found)
+            fanControllerStatesEdit(id, fn(&s fanControllerState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                s.Changed.Restore($restored)
+            })
+        }
+        None: {}
+    }
+}
+
+/// Singularity.FanController.
+struct FanController {
+    Id u64
+
+    fn SysfsRoot(self) String { text.Copy(fanControllerStateGet(self.Id).SysfsRoot) }
+
+    fn ConfigDir(self) String { text.Copy(fanControllerStateGet(self.Id).ConfigDir) }
+
+    fn StatePath(self) String { text.Copy(fanControllerStateGet(self.Id).StatePath) }
+
+    fn OnChanged(self, $handler fn() void) void {
+        const id = self.Id
+        var pending Option<fn() void> = .Some($handler)
+        fanControllerStatesEdit(id, fn(&s fanControllerState) void capture(&pending) {
+            const callback = replace pending with .None else { return }
+            discard s.Changed.Add($callback)
+        })
+    }
+
+    fn start(self) void {
+        self.scan()
+        self.reapplySaved()
+        if fanControllerStateGet(self.Id).TickId == 0 {
+            const id = self.Id
+            const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 2, fn() bool capture(id) {
+                const ctrl = FanController { Id = id }
+                ctrl.tick()
+                true
+            })
+            fanControllerStatesEdit(self.Id, fn(&s fanControllerState) void capture(timer) { s.TickId = timer })
+        }
+    }
+
+    fn touch(self) void {
+        const now = gio.GetMonotonicTime()
+        fanControllerStatesEdit(self.Id, fn(&s fanControllerState) void capture(now) { s.LastActivityUs = now })
+    }
+
+    fn idleSeconds(self) i32 {
+        const st = fanControllerStateGet(self.Id)
+        const elapsed = gio.GetMonotonicTime() - st.LastActivityUs
+        match i32.From(elapsed / 1000000) {
+            Ok(v): v
+            Err(_): 0
+        }
+    }
+
+    fn hasSoftwareCurves(self) bool {
+        const st = fanControllerStateGet(self.Id)
+        var i = 0
+        while i < st.Channels.Len() {
+            var active = ""
+            st.Channels.Visit(i, fn(ch FanChannel) void capture(&active) { active = text.Copy(ch.Active) })
+            if active == "software" { return true }
+            i = i + 1
+        }
+        false
+    }
+
+    fn list(self) col.Vec<FanChannel> {
+        const st = fanControllerStateGet(self.Id)
+        var out = col.NewVec<FanChannel>()
+        var i = 0
+        while i < st.Channels.Len() {
+            st.Channels.Visit(i, fn(ch FanChannel) void capture(&out) { out.Push(ch.Clone()) })
+            i = i + 1
+        }
+        out
+    }
+
+    fn findIndex(self, id String) Option<i32> {
+        const st = fanControllerStateGet(self.Id)
+        var i = 0
+        while i < st.Channels.Len() {
+            var chId = ""
+            st.Channels.Visit(i, fn(ch FanChannel) void capture(&chId) { chId = text.Copy(ch.Id) })
+            if chId == id { return .Some(i) }
+            i = i + 1
+        }
+        .None
+    }
+
+    fn find(self, id String) Option<FanChannel> {
+        const found = self.findIndex(id) else { return .None }
+        .Some(fanControllerChannelAt(self.Id, found))
+    }
+
+    fn scan(self) void {
+        const root = self.SysfsRoot()
+        const oldState = fanControllerStateGet(self.Id)
+        var old = col.NewVec<FanChannel>()
+        var oi = 0
+        while oi < oldState.Channels.Len() {
+            oldState.Channels.Visit(oi, fn(ch FanChannel) void capture(&old) { old.Push(ch.Clone()) })
+            oi = oi + 1
+        }
+        var found = col.NewVec<FanChannel>()
+        const hwmonDir = root + "/sys/class/hwmon"
+        const names = system.DirectoryNames(hwmonDir)
+        var ni = 0
+        while ni < names.Len() {
+            const node = names.At(ni)
+            ni = ni + 1
+            const basePath = hwmonDir + "/" + node
+            var chip = text.Copy(node)
+            match readLine(basePath + "/name") {
+                Some(name): { chip = text.Copy(name) }
+                None: {}
+            }
+            const driver = linkBasename(basePath + "/device/driver")
+            var device = linkBasename(basePath + "/device")
+            if device == "" { device = text.Copy(chip) }
+            var pwm = 1
+            while pwm <= 16 {
+                const pwmPath = gio.StrdupPrintf("%s/pwm%d", [gio.PrintfS(basePath), gio.PrintfD(i64.From(pwm))])
+                const enablePath = gio.StrdupPrintf("%s/pwm%d_enable", [gio.PrintfS(basePath), gio.PrintfD(i64.From(pwm))])
+                if !gio.FileTest(pwmPath, gio.FileTestExists()) || !gio.FileTest(enablePath, gio.FileTestExists()) {
+                    pwm = pwm + 1
+                    continue
+                }
+                const id = gio.StrdupPrintf("%s-pwm%d", [gio.PrintfS(device), gio.PrintfD(i64.From(pwm))])
+                var ch = fanChannelDefault()
+                var existing = false
+                var ei = 0
+                while ei < old.Len() {
+                    var same = false
+                    old.Visit(ei, fn(item FanChannel) void capture(id, &same) { same = item.Id == id })
+                    if same {
+                        old.Visit(ei, fn(item FanChannel) void capture(&ch) { ch = item.Clone() })
+                        existing = true
+                    }
+                    ei = ei + 1
+                }
+                discard existing
+                ch.Id = text.Copy(id)
+                ch.HwmonPath = text.Copy(basePath)
+                ch.Pwm = pwm
+                ch.Chip = text.Copy(chip)
+                ch.Driver = text.Copy(driver)
+                const fanLabelPath = gio.StrdupPrintf("%s/fan%d_label", [gio.PrintfS(basePath), gio.PrintfD(i64.From(pwm))])
+                const fanLabel = readLine(fanLabelPath)
+                var label = gio.StrdupPrintf("%s fan %d", [gio.PrintfS(chip), gio.PrintfD(i64.From(pwm))])
+                match fanLabel {
+                    Some(name): {
+                        if name != "" {
+                            label = gio.StrdupPrintf("%s %s", [gio.PrintfS(chip), gio.PrintfS(name)])
+                        }
+                    }
+                    None: {}
+                }
+                ch.Label = label
+                if !ch.Probed {
+                    fanChannelClassify(&ch, root)
+                }
+                found.Push(ch.Clone())
+                pwm = pwm + 1
+            }
+        }
+        fanControllerStatesEdit(self.Id, fn(&s fanControllerState) void capture(&found) {
+            s.Channels = col.NewVec<FanChannel>()
+            var i = 0
+            while i < found.Len() {
+                found.Visit(i, fn(ch FanChannel) void capture(&s) { s.Channels.Push(ch.Clone()) })
+                i = i + 1
+            }
+        })
+    }
+
+    fn critMillidegrees(self) i32 {
+        const root = self.SysfsRoot()
+        var sensors = system.NewSensorMonitor()
+        sensors.SysfsRoot = text.Copy(root)
+        sensors.GpuSampling = false
+        sensors.Refresh()
+        var crit = 0
+        var readings = sensors.Readings()
+        while true {
+            const reading = readings.Dequeue() else { break }
+            if reading.Kind != .Cpu { continue }
+            if crit == 0 || reading.LimitMillidegrees < crit {
+                crit = reading.LimitMillidegrees
+            }
+        }
+        if crit > 0 { return crit }
+        system.FallbackLimit(.Cpu)
+    }
+
+    fn currentMillidegrees(self) i32 {
+        const root = self.SysfsRoot()
+        var sensors = system.NewSensorMonitor()
+        sensors.SysfsRoot = text.Copy(root)
+        sensors.GpuSampling = false
+        sensors.Refresh()
+        if sensors.CpuMillidegrees > 0 { return sensors.CpuMillidegrees }
+        sensors.SystemMillidegrees
+    }
+
+    fn validate(self, ch FanChannel, temps col.Vec<i32>, percents col.Vec<i32>, crit i32) Result<void, FanControlError> {
+        discard self
+        const n = temps.Len()
+        if n != percents.Len() || n < fanControllerMinPoints() || n > ch.MaxPoints {
+            return .Err(fanControlError(.InvalidCurve, gio.StrdupPrintf("A fan curve needs between %d and %d points", [gio.PrintfD(i64.From(fanControllerMinPoints())), gio.PrintfD(i64.From(ch.MaxPoints))])))
+        }
+        const ceiling = crit - fanControllerCritMarginMillidegrees()
+        var i = 0
+        while i < n {
+            const temp = fanCurveAt(temps, i)
+            if temp < fanControllerMinCurveMillidegrees() || temp > ceiling {
+                return .Err(fanControlError(.InvalidCurve, gio.StrdupPrintf("Curve points must lie between %d °C and %d °C", [gio.PrintfD(i64.From(fanControllerMinCurveMillidegrees() / 1000)), gio.PrintfD(i64.From(ceiling / 1000))])))
+            }
+            if i > 0 && temp <= fanCurveAt(temps, i - 1) {
+                return .Err(fanControlError(.InvalidCurve, "Temperatures must increase from point to point"))
+            }
+            const percent = fanCurveAt(percents, i)
+            if percent < fanControllerMinPercent() || percent > 100 {
+                return .Err(fanControlError(.InvalidCurve, gio.StrdupPrintf("Fan speed must stay between %d%% and 100%%", [gio.PrintfD(i64.From(fanControllerMinPercent()))])))
+            }
+            if i > 0 && percent < fanCurveAt(percents, i - 1) {
+                return .Err(fanControlError(.InvalidCurve, "Fan speed must not drop as the temperature rises"))
+            }
+            i = i + 1
+        }
+        .Ok
+    }
+
+    fn configFile(self, name String) String {
+        gio.BuildFilename(self.ConfigDir(), name)
+    }
+
+    fn loadKeyfile(path String) keyfile.KeyFile {
+        match keyfile.Open(path, keyfile.NoFlags()) {
+            Ok(found): found
+            Err(err): {
+                discard err
+                keyfile.New()
+            }
+        }
+    }
+
+    fn saveKeyfile(kf keyfile.KeyFile, path String) void {
+        discard gio.MkdirWithParents(gio.PathDirname(path), 493)
+        match gio.FileSetContents(path, bytes.FromText(kf.Text())) {
+            Ok: {}
+            Err(err): {
+                sit.Warning("", gio.StrdupPrintf("fan control: cannot write %s: %s", [gio.PrintfS(path), gio.PrintfS(err.Message)]))
+            }
+        }
+    }
+
+    fn snapshotFirmware(self, ch FanChannel) void {
+        const path = self.configFile("firmware.conf")
+        var kf = FanController.loadKeyfile(path)
+        if kf.HasGroup(ch.Id) { return }
+        discard kf.SetString(ch.Id, "enable", format.I64(i64.From(ch.FirmwareEnable)))
+        var temps = col.NewVec<i32>()
+        var pwms = col.NewVec<i32>()
+        var point = 1
+        while point <= ch.ChipPoints {
+            temps.Push(readInt(ch.PointPath(point, "temp"), 0))
+            pwms.Push(readInt(ch.PointPath(point, "pwm"), 255))
+            point = point + 1
+        }
+        if temps.Len() > 0 {
+            discard kf.SetStringList(ch.Id, "temps", fanIntStrings(temps))
+            discard kf.SetStringList(ch.Id, "pwms", fanIntStrings(pwms))
+        }
+        FanController.saveKeyfile(kf, path)
+    }
+
+    fn saveCurve(self, ch FanChannel) void {
+        const path = self.configFile("curves.conf")
+        var kf = FanController.loadKeyfile(path)
+        if !ch.HasCurve {
+            discard kf.RemoveGroup(ch.Id)
+        } else {
+            discard kf.SetStringList(ch.Id, "temps", fanIntStrings(ch.Curve.Temps))
+            discard kf.SetStringList(ch.Id, "percents", fanIntStrings(ch.Curve.Percents))
+        }
+        FanController.saveKeyfile(kf, path)
+    }
+
+    fn recordManual(self, ch FanChannel, manual bool) void {
+        const path = self.StatePath()
+        var kf = FanController.loadKeyfile(path)
+        if manual {
+            discard kf.SetString(ch.Id, "path", ch.EnablePath())
+            discard kf.SetString(ch.Id, "enable", format.I64(i64.From(ch.FirmwareEnable)))
+        } else {
+            discard kf.RemoveGroup(ch.Id)
+        }
+        FanController.saveKeyfile(kf, path)
+    }
+
+    fn apply(self, id String, temps col.Vec<i32>, percents col.Vec<i32>) Result<void, FanControlError> {
+        self.touch()
+        const idx = self.findIndex(id) else {
+            return .Err(fanControlError(.UnknownChannel, gio.StrdupPrintf("No fan channel named %s", [gio.PrintfS(id)])))
+        }
+        var ch = fanControllerChannelAt(self.Id, idx)
+        if ch.Method == "" {
+            return .Err(fanControlError(.Unsupported, text.Copy(ch.Reason)))
+        }
+        const crit = self.critMillidegrees()
+        match self.validate(ch, temps, percents, crit) {
+            Err(err): { return .Err(err) }
+            Ok: {}
+        }
+        self.snapshotFirmware(ch)
+        const curve = FanCurve { Temps = col.CloneInts(temps) Percents = col.CloneInts(percents) }
+        if ch.Method == "hardware" {
+            match writeHardwareCurve(FanController { Id = self.Id }, &ch, curve, crit) {
+                Err(err): {
+                    fanControllerPutChannel(self.Id, idx, ch)
+                    return .Err(err)
+                }
+                Ok: {}
+            }
+        } else {
+            match startSoftwareCurve(FanController { Id = self.Id }, &ch, curve, crit) {
+                Err(err): {
+                    fanControllerPutChannel(self.Id, idx, ch)
+                    return .Err(err)
+                }
+                Ok: {}
+            }
+        }
+        fanControllerPutChannel(self.Id, idx, ch)
+        self.saveCurve(ch)
+        fanControllerEmitChanged(self.Id)
+        .Ok
+    }
+
+    fn tick(self) void {
+        if !self.hasSoftwareCurves() { return }
+        const millidegrees = self.currentMillidegrees()
+        const crit = self.critMillidegrees()
+        var dropped = false
+        var count = fanControllerStateGet(self.Id).Channels.Len()
+        var index = 0
+        while index < count {
+            var ch = fanControllerChannelAt(self.Id, index)
+            if ch.Active != "software" {
+                index = index + 1
+                continue
+            }
+            if readInt(ch.EnablePath(), -1) != 1 {
+                ch.Active = "firmware"
+                self.recordManual(ch, false)
+                fanControllerPutChannel(self.Id, index, ch)
+                dropped = true
+                index = index + 1
+                continue
+            }
+            drive(FanController { Id = self.Id }, &ch, millidegrees, crit)
+            if ch.Active != "software" { dropped = true }
+            fanControllerPutChannel(self.Id, index, ch)
+            index = index + 1
+        }
+        if dropped { fanControllerEmitChanged(self.Id) }
+    }
+
+    fn releaseAll(self) void {
+        var any = false
+        const count = fanControllerStateGet(self.Id).Channels.Len()
+        var index = 0
+        while index < count {
+            var ch = fanControllerChannelAt(self.Id, index)
+            if ch.Active != "software" {
+                index = index + 1
+                continue
+            }
+            releaseChannel(FanController { Id = self.Id }, &ch)
+            fanControllerPutChannel(self.Id, index, ch)
+            any = true
+            index = index + 1
+        }
+        if any { fanControllerEmitChanged(self.Id) }
+    }
+
+    fn resume(self) void {
+        const id = self.Id
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 10, fn() bool capture(id) {
+            const ctrl = FanController { Id = id }
+            ctrl.reapplySaved()
+            false
+        })
+    }
+
+    fn reset(self, id String) Result<void, FanControlError> {
+        self.touch()
+        const idx = self.findIndex(id) else {
+            return .Err(fanControlError(.UnknownChannel, gio.StrdupPrintf("No fan channel named %s", [gio.PrintfS(id)])))
+        }
+        var ch = fanControllerChannelAt(self.Id, idx)
+        if ch.Method == "" {
+            return .Err(fanControlError(.Unsupported, text.Copy(ch.Reason)))
+        }
+        if ch.Active == "software" {
+            releaseChannel(FanController { Id = self.Id }, &ch)
+        }
+        restoreFirmwareSnapshot(FanController { Id = self.Id }, &ch)
+        ch.HasCurve = false
+        ch.Curve = FanCurve { Temps = col.NewVec<i32>() Percents = col.NewVec<i32>() }
+        ch.Active = "firmware"
+        fanControllerPutChannel(self.Id, idx, ch)
+        self.saveCurve(ch)
+        fanControllerEmitChanged(self.Id)
+        .Ok
+    }
+
+    fn reapplySaved(self) void {
+        const path = self.configFile("curves.conf")
+        var kf = FanController.loadKeyfile(path)
+        const count = fanControllerStateGet(self.Id).Channels.Len()
+        var index = 0
+        while index < count {
+            var ch = fanControllerChannelAt(self.Id, index)
+            index = index + 1
+            if ch.Method == "" || !kf.HasGroup(ch.Id) { continue }
+            const temps = fanIntList(kf, ch.Id, "temps")
+            const percents = fanIntList(kf, ch.Id, "percents")
+            match self.apply(ch.Id, temps, percents) {
+                Ok: {}
+                Err(err): {
+                    sit.Warning("", gio.StrdupPrintf("fan control: cannot restore the saved curve for %s: %s", [gio.PrintfS(ch.Id), gio.PrintfS(err.Message)]))
+                }
+            }
+        }
+    }
+
+    fn describe(self) col.Vec<sinty.Variant> {
+        self.scan()
+        const crit = self.critMillidegrees()
+        var result = col.NewVec<sinty.Variant>()
+        const count = fanControllerStateGet(self.Id).Channels.Len()
+        var index = 0
+        while index < count {
+            const ch = fanControllerChannelAt(self.Id, index)
+            index = index + 1
+            var dict = sinty.NewVariantBuilder("a{sv}")
+            dict.AddEntry("id", sinty.VariantText(ch.Id))
+            dict.AddEntry("hwmon", sinty.VariantText(gio.PathBasename(ch.HwmonPath)))
+            dict.AddEntry("pwm", sinty.VariantInt32(ch.Pwm))
+            dict.AddEntry("label", sinty.VariantText(ch.Label))
+            dict.AddEntry("method", sinty.VariantText(ch.Method))
+            dict.AddEntry("active", sinty.VariantText(ch.Active))
+            dict.AddEntry("reason", sinty.VariantText(ch.Reason))
+            dict.AddEntry("crit", sinty.VariantInt32(crit))
+            dict.AddEntry("min_percent", sinty.VariantInt32(fanControllerMinPercent()))
+            dict.AddEntry("max_points", sinty.VariantInt32(ch.MaxPoints))
+            var temps = col.NewVec<i32>()
+            var percents = col.NewVec<i32>()
+            if ch.HasCurve {
+                temps = col.CloneInts(ch.Curve.Temps)
+                percents = col.CloneInts(ch.Curve.Percents)
+            } else {
+                if ch.Method == "hardware" {
+                    var point = 1
+                    while point <= ch.MaxPoints {
+                        temps.Push(readInt(ch.PointPath(point, "temp"), 0))
+                        percents.Push(numeric.RoundInt(f64.From(readInt(ch.PointPath(point, "pwm"), 255)) * 100.0 / 255.0))
+                        point = point + 1
+                    }
+                }
+            }
+            var tempsBuilder = sinty.NewVariantBuilder("ai")
+            var ti = 0
+            while ti < temps.Len() {
+                tempsBuilder.Add(sinty.VariantInt32(fanVecAt(temps, ti)))
+                ti = ti + 1
+            }
+            dict.AddEntry("temps", tempsBuilder.End())
+            var percentsBuilder = sinty.NewVariantBuilder("ai")
+            var pi = 0
+            while pi < percents.Len() {
+                percentsBuilder.Add(sinty.VariantInt32(fanVecAt(percents, pi)))
+                pi = pi + 1
+            }
+            dict.AddEntry("percents", percentsBuilder.End())
+            result.Push(dict.End())
+        }
+        result
+    }
+}
+
+fn fanChannelClassify(&ch FanChannel, root String) void {
+    ch.Probed = true
+    ch.Method = ""
+    ch.Reason = ""
+    var name = text.Copy(ch.Chip)
+    if ch.Driver != "" { name = text.Copy(ch.Driver) }
+    if !fanControllerSoftwareDriver(ch.Driver) {
+        ch.Reason = gio.StrdupPrintf("The %s driver is not a supported fan controller", [gio.PrintfS(name)])
+        return
+    }
+    if ch.Driver == "thinkpad_hwmon" {
+        const allowed = readLine(root + "/sys/module/thinkpad_acpi/parameters/fan_control")
+        var enabled = false
+        match allowed {
+            Some(value): { enabled = shellStrLower(value) == "y" }
+            None: {}
+        }
+        if !enabled {
+            ch.Reason = "The kernel keeps ThinkPad fan control disabled (thinkpad_acpi fan_control=0)"
+            return
+        }
+    }
+    const enable = readInt(ch.EnablePath(), -1)
+    if enable < 0 {
+        ch.Reason = "The fan controller does not report its control mode"
+        return
+    }
+    if !FanControllerWriteValue(ch.EnablePath(), enable) {
+        ch.Reason = "The kernel rejected a write to the fan controller"
+        return
+    }
+    var firmware = 2
+    if enable >= 2 { firmware = enable }
+    ch.FirmwareEnable = firmware
+    var points = 0
+    while points < 16 && isWritable(ch.PointPath(points + 1, "temp")) && isWritable(ch.PointPath(points + 1, "pwm")) {
+        points = points + 1
+    }
+    ch.ChipPoints = points
+    if fanControllerHardwareDriver(ch.Driver) && points >= fanControllerMinPoints() {
+        ch.Method = "hardware"
+        var maxPoints = points
+        if maxPoints > fanControllerMaxPoints() { maxPoints = fanControllerMaxPoints() }
+        ch.MaxPoints = maxPoints
+        return
+    }
+    ch.Method = "software"
+    ch.MaxPoints = fanControllerMaxPoints()
+}
+
+
+fn fanIntStrings(values col.Vec<i32>) texts.List {
+    var out = texts.NewList()
+    var i = 0
+    while i < values.Len() {
+        out.Append(format.I64(i64.From(fanVecAt(values, i))))
+        i = i + 1
+    }
+    out
+}
+
+fn fanIntList(kf keyfile.KeyFile, group String, key String) col.Vec<i32> {
+    var out = col.NewVec<i32>()
+    match kf.StringList(group, key) {
+        Ok(items): {
+            var i = 0
+            while i < items.Len() {
+                const raw = items.At(i)
+                i = i + 1
+                match numeric.TryParseInt64(raw) {
+                    Some(value): {
+                        match i32.From(value) {
+                            Ok(n): out.Push(n)
+                            Err(_): {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+        }
+        Err(err): {
+            discard err
+        }
+    }
+    out
+}
+
+fn clampAbs(value i32) i32 {
+    if value < 0 { return -value }
+    value
+}
+
+fn writeHardwareCurve(self FanController, &ch FanChannel, curve FanCurve, crit i32) Result<void, FanControlError> {
+    const n = curve.Temps.Len()
+    var temps = col.NewVec<i32>()
+    var pwms = col.NewVec<i32>()
+    var i = 0
+    while i < ch.ChipPoints {
+        if i < n {
+            temps.Push(fanCurveAt(curve.Temps, i))
+            pwms.Push(toPwm(fanCurveAt(curve.Percents, i)))
+        } else {
+            const lastTemp = fanCurveAt(curve.Temps, n - 1)
+            var nextTemp = lastTemp + (i - n + 1) * 1000
+            if nextTemp > crit { nextTemp = crit }
+            temps.Push(nextTemp)
+            pwms.Push(255)
+        }
+        i = i + 1
+    }
+    var ok = true
+    i = 0
+    while i < ch.ChipPoints && ok {
+        ok = FanControllerWriteValue(ch.PointPath(i + 1, "temp"), fanVecAt(temps, i)) && FanControllerWriteValue(ch.PointPath(i + 1, "pwm"), fanVecAt(pwms, i))
+        i = i + 1
+    }
+    ok = ok && FanControllerWriteValue(ch.EnablePath(), fanControllerHardwareCurveEnable())
+    i = 0
+    while i < ch.ChipPoints && ok {
+        ok = clampAbs(readInt(ch.PointPath(i + 1, "temp"), -1) - fanVecAt(temps, i)) <= 1000 && clampAbs(readInt(ch.PointPath(i + 1, "pwm"), -1) - fanVecAt(pwms, i)) <= 4
+        i = i + 1
+    }
+    ok = ok && readInt(ch.EnablePath(), -1) == fanControllerHardwareCurveEnable()
+    if !ok {
+        restoreFirmwareSnapshot(self, &ch)
+        return .Err(fanControlError(.WriteFailed, "The fan chip did not accept the curve; firmware control was restored"))
+    }
+    ch.HasCurve = true
+    ch.Curve = curve.Clone()
+    ch.Active = "hardware"
+    .Ok
+}
+
+fn startSoftwareCurve(self FanController, &ch FanChannel, curve FanCurve, crit i32) Result<void, FanControlError> {
+    self.recordManual(ch, true)
+    if !FanControllerWriteValue(ch.EnablePath(), 1) {
+        self.recordManual(ch, false)
+        return .Err(fanControlError(.WriteFailed, "The fan controller refused manual mode"))
+    }
+    ch.HasCurve = true
+    ch.Curve = curve.Clone()
+    ch.Active = "software"
+    ch.LastPercent = 100
+    drive(self, &ch, self.currentMillidegrees(), self.critMillidegrees())
+    discard crit
+    .Ok
+}
+
+fn drive(self FanController, &ch FanChannel, millidegrees i32, crit i32) void {
+    if millidegrees <= 0 {
+        releaseChannel(self, &ch)
+        sit.Warning("", gio.StrdupPrintf("fan control: no temperature reading, %s handed back to firmware", [gio.PrintfS(ch.Id)]))
+        return
+    }
+    const percent = FanControllerNextPercent(ch.Curve, millidegrees, crit, ch.LastPercent)
+    if !FanControllerWriteValue(ch.PwmPath(), toPwm(percent)) {
+        releaseChannel(self, &ch)
+        sit.Warning("", gio.StrdupPrintf("fan control: cannot write %s, handed back to firmware", [gio.PrintfS(ch.PwmPath())]))
+        return
+    }
+    ch.LastPercent = percent
+}
+
+fn releaseChannel(self FanController, &ch FanChannel) void {
+    discard FanControllerWriteValue(ch.EnablePath(), ch.FirmwareEnable)
+    ch.Active = "firmware"
+    self.recordManual(ch, false)
+}
+
+fn restoreFirmwareSnapshot(self FanController, &ch FanChannel) void {
+    var kf = FanController.loadKeyfile(self.configFile("firmware.conf"))
+    if kf.HasGroup(ch.Id) {
+        if kf.HasKey(ch.Id, "temps") {
+            const temps = fanIntList(kf, ch.Id, "temps")
+            const pwms = fanIntList(kf, ch.Id, "pwms")
+            var i = 0
+            while i < temps.Len() && i < pwms.Len() {
+                discard FanControllerWriteValue(ch.PointPath(i + 1, "temp"), fanCurveAt(temps, i))
+                discard FanControllerWriteValue(ch.PointPath(i + 1, "pwm"), fanCurveAt(pwms, i))
+                i = i + 1
+            }
+        }
+        match kf.Integer(ch.Id, "enable") {
+            Ok(enable): { ch.FirmwareEnable = enable }
+            Err(err): { discard err }
+        }
+    }
+    var firmware = 2
+    if ch.FirmwareEnable >= 2 { firmware = ch.FirmwareEnable }
+    discard FanControllerWriteValue(ch.EnablePath(), firmware)
+}
+
+/// Singularity.FanController.restore_from_state.
+fn FanControllerRestoreFromState(statePath String) i32 {
+    const opened = keyfile.Open(statePath, keyfile.NoFlags()) else { return 0 }
+    var kf = opened
+    var restored = 0
+    const groups = kf.Groups()
+    var gi = 0
+    while gi < groups.Len() {
+        const group = groups.At(gi)
+        gi = gi + 1
+        const pathVal = kf.String(group, "path")
+        const enableVal = kf.Integer(group, "enable")
+        const path = pathVal else { continue }
+        const enable = enableVal else { continue }
+        var firmware = 2
+        if enable >= 2 { firmware = enable }
+        if FanControllerWriteValue(path, firmware) { restored = restored + 1 }
+    }
+    discard gio.Unlink(statePath)
+    restored
+}
+
+/// new Singularity.FanController(sysfs_root, config_dir, state_path).
+fn NewFanController(sysfsRoot String, configDir String, statePath String) FanController {
+    const id = fanControllerSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+    fanControllerStates.Edit(fn(&table col.Map<fanControllerState>) void capture(id, sysfsRoot, configDir, statePath) {
+        table.Set(format.U64(id), fanControllerState {
+            SysfsRoot = text.Copy(sysfsRoot)
+            ConfigDir = text.Copy(configDir)
+            StatePath = text.Copy(statePath)
+            Channels = col.NewVec<FanChannel>()
+            TickId = 0
+            LastActivityUs = gio.GetMonotonicTime()
+            Changed = sinty.NewHandlers()
+        })
+    })
+    FanController { Id = id }
+}

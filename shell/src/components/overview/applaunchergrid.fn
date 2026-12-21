@@ -1,0 +1,2694 @@
+package shell
+
+
+import gvariant
+import sinty
+import sinty.collections as scol
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+enum Kind {
+    All
+    AppsOnly
+    WidgetsOnly
+}
+
+struct pendingWidget {
+    wrapper Option<sit.Overlay>
+    skeleton Option<sit.WidgetRef>
+    provider sinty.OverviewWidgetProvider
+    iid String
+    w i32
+    h i32
+    cfg Option<sinty.Variant>
+}
+
+struct widgetChrome {
+    Overlay sit.Overlay
+    Content sit.WidgetRef
+    Handle sit.WidgetRef
+    Badge sit.WidgetRef
+}
+
+struct fixedCell {
+    Widget sit.WidgetRef
+    Bin sinty.MotionBin
+}
+
+struct buildItemResult {
+    Widget Option<sit.WidgetRef>
+    W i32
+    H i32
+}
+
+struct resizeHandleDragState {
+    StartW i32
+    StartH i32
+    CandidateW i32
+    CandidateH i32
+    StartRect sit.WidgetBounds
+    Provider sinty.OverviewWidgetProvider
+}
+
+@threadlocal
+var appLauncherIconTextures scol.Map<sit.Texture> = scol.NewMap<sit.Texture>()
+
+@threadlocal
+var appLauncherIconWaiters scol.Map<scol.Vec<sit.Image>> = scol.NewMap<scol.Vec<sit.Image>>()
+
+@threadlocal
+var appLauncherGridResizeHandles scol.Map<resizeHandleDragState> = scol.NewMap<resizeHandleDragState>()
+
+struct appLauncherGridState {
+    kindFilter Kind
+    fillHorizontally bool
+    fillHorizontallyNotify sinty.Handlers
+    pageRows i32
+    reorderEnabled bool
+    clipCells bool
+    labelLines i32
+    pageCount i32
+    lastRow i32
+    grid sit.Grid
+    gridOverlay sit.Overlay
+    resizeFrame ResizeFrame
+    resizeScrollSig Option<sit.Subscription>
+    resizeAdj Option<sit.Adjustment>
+    resizeOverlay Option<sit.Overlay>
+    resizeHandles scol.Vec<sit.WidgetRef>
+    appSystem AppSystem
+    gtkApp sit.Application
+    iconSize i32
+    columns i32
+    maxColumns i32
+    columnSlot i32
+    viewportHint i32
+    lastAvail i32
+    cellW i32
+    cellH i32
+    resizeModeIid Option<String>
+    dropTargetKey Option<String>
+    folderOverlays scol.Map<AppFolderOverlay>
+    onAppLaunched Option<sinty.Action>
+    onAppLaunching Option<sinty.Callback<String>>
+    needsRepopulate bool
+    inPopulate bool
+    pendingWidgets scol.Vec<pendingWidget>
+    pendingSource u32
+    buildKeys scol.Vec<String>
+    buildIndex i32
+    occ scol.Vec<bool>
+    pageFirstKeys scol.Map<String>
+    pageLastKeys scol.Map<String>
+    insertPage i32
+    onEditRequested Option<sinty.Action>
+    onPageCountChanged Option<sinty.Action>
+    widgetChromes scol.Vec<widgetChrome>
+    editMode bool
+    occRows i32
+    buildSource u32
+    revealRows i32
+    revealFirstRow i32
+    revealCount u32
+    appsChangedId i32
+    foldersChangedId i32
+    registryChangedId i32
+    themeChanged Option<sit.Subscription>
+}
+
+@threadlocal
+var appLauncherGrids scol.Map<appLauncherGridState> = scol.NewMap<appLauncherGridState>()
+
+fn emptyWidgetBounds() sit.WidgetBounds {
+    sit.WidgetBounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 }
+}
+
+fn spacingInt(value u32) i32 {
+    sinty.TruncateToInt(sinty.FloatOfUnsigned(value))
+}
+
+fn spacingWord(value i32) u32 {
+    const word = u32.From(value) else { return 0 }
+    word
+}
+
+fn copyBoolVec(list scol.Vec<bool>) scol.Vec<bool> {
+    var copied = scol.NewVec<bool>()
+    list.Each(fn(index i32, value bool) void capture(&copied) {
+        discard index
+        copied.Push(value)
+    })
+    copied
+}
+
+fn pageLookup(map scol.Map<String>, page i32) Option<String> {
+    var found Option<String> = .None
+    map.Visit(format.I32(page), fn(value String) void capture(&found) { found = .Some(text.Copy(value)) })
+    found
+}
+
+fn sameOptionalText(left Option<String>, right Option<String>) bool {
+    match left {
+        Some(a): {
+            match right {
+                Some(b): { return text.Equal(a, b) }
+                None: {}
+            }
+            return false
+        }
+        None: {}
+    }
+    right.IsNone()
+}
+
+fn copyWidgetInstance(inst OverviewWidgetInstance) OverviewWidgetInstance {
+    OverviewWidgetInstance {
+        InstanceId = text.Copy(inst.InstanceId)
+        ProviderId = text.Copy(inst.ProviderId)
+        W = inst.W
+        H = inst.H
+        ConfigJson = text.Copy(inst.ConfigJson)
+    }
+}
+
+fn folderZone(target sit.Widget, x f64, y f64) bool {
+    const w = f64.From(target.GetWidth())
+    const h = f64.From(target.GetHeight())
+    if w <= 0.0 || h <= 0.0 return true
+    math.Abs(x - f64.From(w) / 2.0) < w * 0.22 && math.Abs(y - h * 0.4) < h * 0.25
+}
+
+fn iconLocalPath(file String) Option<String> {
+    if gio.PathIsAbsolute(file) return .Some(text.Copy(file))
+    gio.FileUriPath(file)
+}
+
+fn resizeHandleStateFor(key String) Option<resizeHandleDragState> {
+    var found Option<resizeHandleDragState> = .None
+    appLauncherGridResizeHandles.Edit(fn(&table scol.Map<resizeHandleDragState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state resizeHandleDragState) void capture(&found) {
+                found = .Some(resizeHandleDragState {
+                    StartW = state.StartW
+                    StartH = state.StartH
+                    CandidateW = state.CandidateW
+                    CandidateH = state.CandidateH
+                    StartRect = state.StartRect
+                    Provider = state.Provider.Clone()
+                })
+            })
+    })
+    found
+}
+
+fn resizeHandleChange(key String, change fn(&resizeHandleDragState) void) void {
+    appLauncherGridResizeHandles.Edit(fn(&table scol.Map<resizeHandleDragState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state resizeHandleDragState) void capture(change) { change(&state) })
+    })
+}
+
+fn deliverIcon(key String, texture Option<sit.Texture>) void {
+    var waiting Option<scol.Vec<sit.Image>> = .None
+    appLauncherIconWaiters.Edit(fn(&table scol.Map<scol.Vec<sit.Image>>) void capture(key, &waiting) {
+        waiting = table.Remove(key)
+    })
+    match texture {
+        Some(loaded): {
+            appLauncherIconTextures.Edit(fn(&table scol.Map<sit.Texture>) void capture(key, loaded) {
+                table.Set(text.Copy(key), loaded)
+            })
+        }
+        None: {}
+    }
+    const images = waiting else { return }
+    images.Each(fn(index i32, img sit.Image) void capture(texture) {
+        discard index
+        match texture {
+            Some(loaded): { img.SetFromPaintable(loaded) }
+            None: { applyIconFallback(img) }
+        }
+    })
+}
+
+fn applyIconFallback(img sit.Image) void {
+    match sinty.WidgetData(img, "icon-fallback-gicon") {
+        Some(saved): {
+            match gio.IconNewForString(saved) {
+                Some(icon): {
+                    img.SetFromGicon($icon)
+                    return
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const fallback = sinty.WidgetData(img, "icon-fallback-name") else { "application-x-executable" }
+    img.SetFromIconName(fallback)
+}
+
+fn newFixedCell(child sit.Widget, fw i32, fh i32) fixedCell {
+    const custom = sit.NewCustomWidget("widget")
+    const widget = custom.AsWidget()
+    const bin = sinty.NewMotionBin(child)
+    widget.SetOverflow(.Hidden)
+    bin.Widget.SetParent(widget)
+    custom.SetRequestMode(.ConstantSize)
+    custom.OnMeasure(fn(orientation sit.Orientation, forSize i32) sit.CustomMeasure capture(fw, fh) {
+        discard forSize
+        var natural = fw
+        if orientation == .Vertical { natural = fh }
+        sit.CustomMeasure { Minimum = natural Natural = natural MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    custom.OnAllocate(fn(width i32, height i32, baseline i32) void capture(bin) {
+        bin.Widget.Allocate(width, height, baseline, sit.NewTransform())
+    })
+    custom.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(bin) {
+        discard width
+        discard height
+        snapshot.AppendChild(bin.Widget)
+    })
+    discard widget.OnDestroy(fn() void capture(bin) { bin.Widget.Unparent() })
+    fixedCell { Widget = widget Bin = bin }
+}
+
+fn copyGridStringOption(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn copyGridStringVec(list scol.Vec<String>) scol.Vec<String> {
+    var copied = scol.NewVec<String>()
+    list.Each(fn(index i32, value String) void capture(&copied) {
+        discard index
+        copied.Push(text.Copy(value))
+    })
+    copied
+}
+
+fn copyGridWidgetRefVec(list scol.Vec<sit.WidgetRef>) scol.Vec<sit.WidgetRef> {
+    var copied = scol.NewVec<sit.WidgetRef>()
+    list.Each(fn(index i32, value sit.WidgetRef) void capture(&copied) {
+        discard index
+        copied.Push(value)
+    })
+    copied
+}
+
+fn copyGridStringMap(source scol.Map<String>) scol.Map<String> {
+    var copied = scol.NewMap<String>()
+    source.Each(fn(key String, value String) void capture(&copied) {
+        copied.Set(text.Copy(key), text.Copy(value))
+    })
+    copied
+}
+
+fn copyGridFolderOverlayMap(source scol.Map<AppFolderOverlay>) scol.Map<AppFolderOverlay> {
+    var copied = scol.NewMap<AppFolderOverlay>()
+    source.Each(fn(key String, value AppFolderOverlay) void capture(&copied) {
+        copied.Set(text.Copy(key), value)
+    })
+    copied
+}
+
+fn copyGridWidgetChromeVec(list scol.Vec<widgetChrome>) scol.Vec<widgetChrome> {
+    var copied = scol.NewVec<widgetChrome>()
+    list.Each(fn(index i32, value widgetChrome) void capture(&copied) {
+        discard index
+        copied.Push(value)
+    })
+    copied
+}
+
+fn gridPendingWidgetCfg(value Option<sinty.Variant>) Option<sinty.Variant> {
+    match value {
+        Some(found): { .Some(found.Copy()) }
+        None: { .None }
+    }
+}
+
+fn copyGridPendingWidgetVec(list scol.Vec<pendingWidget>) scol.Vec<pendingWidget> {
+    var copied = scol.NewVec<pendingWidget>()
+    list.Each(fn(index i32, value pendingWidget) void capture(&copied) {
+        discard index
+        const cfg = gridPendingWidgetCfg(value.cfg)
+        copied.Push(pendingWidget {
+            wrapper = value.wrapper
+            skeleton = value.skeleton
+            provider = value.provider.Clone()
+            iid = text.Copy(value.iid)
+            w = value.w
+            h = value.h
+            cfg = cfg
+        })
+    })
+    copied
+}
+
+fn copyGridActionOption(value Option<sinty.Action>) Option<sinty.Action> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn copyGridCallbackOption(value Option<sinty.Callback<String>>) Option<sinty.Callback<String>> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn copyAppLauncherGridState(s appLauncherGridState) appLauncherGridState {
+    appLauncherGridState {
+        kindFilter = s.kindFilter
+        fillHorizontally = s.fillHorizontally
+        fillHorizontallyNotify = sinty.NewHandlers()
+        pageRows = s.pageRows
+        reorderEnabled = s.reorderEnabled
+        clipCells = s.clipCells
+        labelLines = s.labelLines
+        pageCount = s.pageCount
+        lastRow = s.lastRow
+        grid = s.grid
+        gridOverlay = s.gridOverlay
+        resizeFrame = s.resizeFrame
+        resizeScrollSig = s.resizeScrollSig
+        resizeAdj = s.resizeAdj
+        resizeOverlay = s.resizeOverlay
+        resizeHandles = copyGridWidgetRefVec(s.resizeHandles)
+        appSystem = s.appSystem
+        gtkApp = s.gtkApp
+        iconSize = s.iconSize
+        columns = s.columns
+        maxColumns = s.maxColumns
+        columnSlot = s.columnSlot
+        viewportHint = s.viewportHint
+        lastAvail = s.lastAvail
+        cellW = s.cellW
+        cellH = s.cellH
+        resizeModeIid = copyGridStringOption(s.resizeModeIid)
+        dropTargetKey = copyGridStringOption(s.dropTargetKey)
+        folderOverlays = copyGridFolderOverlayMap(s.folderOverlays)
+        onAppLaunched = copyGridActionOption(s.onAppLaunched)
+        onAppLaunching = copyGridCallbackOption(s.onAppLaunching)
+        needsRepopulate = s.needsRepopulate
+        inPopulate = s.inPopulate
+        pendingWidgets = copyGridPendingWidgetVec(s.pendingWidgets)
+        pendingSource = s.pendingSource
+        buildKeys = copyGridStringVec(s.buildKeys)
+        buildIndex = s.buildIndex
+        occ = copyBoolVec(s.occ)
+        pageFirstKeys = copyGridStringMap(s.pageFirstKeys)
+        pageLastKeys = copyGridStringMap(s.pageLastKeys)
+        insertPage = s.insertPage
+        onEditRequested = copyGridActionOption(s.onEditRequested)
+        onPageCountChanged = copyGridActionOption(s.onPageCountChanged)
+        widgetChromes = copyGridWidgetChromeVec(s.widgetChromes)
+        editMode = s.editMode
+        occRows = s.occRows
+        buildSource = s.buildSource
+        revealRows = s.revealRows
+        revealFirstRow = s.revealFirstRow
+        revealCount = s.revealCount
+        appsChangedId = s.appsChangedId
+        foldersChangedId = s.foldersChangedId
+        registryChangedId = s.registryChangedId
+        themeChanged = s.themeChanged
+    }
+}
+
+struct AppLauncherGrid {
+    Box sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Box) }
+
+    fn state(self) Option<appLauncherGridState> {
+        const key = self.key()
+        var found Option<appLauncherGridState> = .None
+        appLauncherGrids.Edit(fn(&table scol.Map<appLauncherGridState>) void capture(key, &found) {
+            discard table.Visit(key, fn(state appLauncherGridState) void capture(&found) { found = .Some(copyAppLauncherGridState(state)) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&appLauncherGridState) void) void {
+        const key = self.key()
+        appLauncherGrids.Edit(fn(&table scol.Map<appLauncherGridState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state appLauncherGridState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn KindFilter(self) Kind {
+        const current = self.state() else { return .All }
+        current.kindFilter
+    }
+
+    fn SetKindFilter(self, value Kind) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.kindFilter = value })
+    }
+
+    fn FillHorizontally(self) bool {
+        const current = self.state() else { return false }
+        current.fillHorizontally
+    }
+
+    fn SetFillHorizontally(self, value bool) void {
+        var changed = false
+        self.change(fn(&state appLauncherGridState) void capture(value, &changed) {
+            if state.fillHorizontally == value return
+            state.fillHorizontally = value
+            changed = true
+        })
+        if !changed return
+        const current = self.state() else { return }
+        if value {
+            current.grid.SetHalign(.Fill)
+            current.grid.SetHexpand(true)
+            self.Box.SetHalign(.Fill)
+        } else {
+            current.grid.SetHalign(.Center)
+            current.grid.SetHexpand(false)
+            self.Box.SetHalign(.Center)
+        }
+        self.emitFillHorizontallyNotify()
+    }
+
+    fn OnNotifyFillHorizontally(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.change(fn(&state appLauncherGridState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = state.fillHorizontallyNotify.Add($callback)
+        })
+        id
+    }
+
+    fn DisconnectNotifyFillHorizontally(self, id i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(id) { state.fillHorizontallyNotify.Remove(id) })
+    }
+
+    fn emitFillHorizontallyNotify(self) void {
+        const key = self.key()
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&batch) { batch = .Some(state.fillHorizontallyNotify.Take()) })
+        const handlers = replace batch with .None else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        appLauncherGrids.Edit(fn(&table scol.Map<appLauncherGridState>) void capture(key, &back) {
+            discard table.Edit(key, fn(&state appLauncherGridState) void capture(&back) {
+                    const found = replace back with .None else { return }
+                    state.fillHorizontallyNotify.Restore($found)
+                })
+        })
+    }
+
+    fn PageRows(self) i32 {
+        const current = self.state() else { return 0 }
+        current.pageRows
+    }
+
+    fn SetPageRows(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.pageRows = value })
+    }
+
+    fn ReorderEnabled(self) bool {
+        const current = self.state() else { return true }
+        current.reorderEnabled
+    }
+
+    fn SetReorderEnabled(self, value bool) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.reorderEnabled = value })
+    }
+
+    fn ClipCells(self) bool {
+        const current = self.state() else { return true }
+        current.clipCells
+    }
+
+    fn SetClipCells(self, value bool) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.clipCells = value })
+    }
+
+    fn LabelLines(self) i32 {
+        const current = self.state() else { return 2 }
+        current.labelLines
+    }
+
+    fn SetLabelLines(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.labelLines = value })
+    }
+
+    fn PageCount(self) i32 {
+        const current = self.state() else { return 1 }
+        current.pageCount
+    }
+
+    fn IconSize(self) i32 {
+        const current = self.state() else { return 0 }
+        current.iconSize
+    }
+
+    fn SetIconSize(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.iconSize = value })
+    }
+
+    fn MaxColumns(self) i32 {
+        const current = self.state() else { return 0 }
+        current.maxColumns
+    }
+
+    fn SetMaxColumns(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.maxColumns = value })
+    }
+
+    fn ColumnSlot(self) i32 {
+        const current = self.state() else { return 0 }
+        current.columnSlot
+    }
+
+    fn SetColumnSlot(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.columnSlot = value })
+    }
+
+    fn ViewportHint(self) i32 {
+        const current = self.state() else { return 0 }
+        current.viewportHint
+    }
+
+    fn SetViewportHint(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.viewportHint = value })
+    }
+
+    fn CellW(self) i32 {
+        const current = self.state() else { return 0 }
+        current.cellW
+    }
+
+    fn SetCellW(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.cellW = value })
+    }
+
+    fn CellH(self) i32 {
+        const current = self.state() else { return 0 }
+        current.cellH
+    }
+
+    fn SetCellH(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.cellH = value })
+    }
+
+    fn InsertPage(self) i32 {
+        const current = self.state() else { return -1 }
+        current.insertPage
+    }
+
+    fn SetInsertPage(self, value i32) void {
+        self.change(fn(&state appLauncherGridState) void capture(value) { state.insertPage = value })
+    }
+
+    fn EditMode(self) bool {
+        const current = self.state() else { return false }
+        current.editMode
+    }
+
+    fn SetEditMode(self, value bool) void {
+        var changed = false
+        self.change(fn(&state appLauncherGridState) void capture(value, &changed) {
+            if state.editMode == value return
+            state.editMode = value
+            changed = true
+        })
+        if !changed return
+        if !value { self.clearResizeChrome() }
+        const current = self.state() else { return }
+        const selfRef32 = self.share()
+        current.widgetChromes.Each(fn(index i32, chrome widgetChrome) void capture($selfRef32) {
+            discard index
+            selfRef32.syncChrome(chrome)
+        })
+    }
+
+    fn SetOnAppLaunched(self, $callback fn() void) void {
+        var pending Option<sinty.Action> = .Some(sinty.NewAction($callback))
+        self.change(fn(&state appLauncherGridState) void capture(&pending) { state.onAppLaunched = replace pending with .None })
+    }
+
+    fn SetOnAppLaunching(self, $callback fn(String) void) void {
+        var pending Option<sinty.Callback<String>> = .Some(sinty.NewCallback<String>($callback))
+        self.change(fn(&state appLauncherGridState) void capture(&pending) { state.onAppLaunching = replace pending with .None })
+    }
+
+    fn SetOnEditRequested(self, $callback fn() void) void {
+        var pending Option<sinty.Action> = .Some(sinty.NewAction($callback))
+        self.change(fn(&state appLauncherGridState) void capture(&pending) { state.onEditRequested = replace pending with .None })
+    }
+
+    fn SetOnPageCountChanged(self, $callback fn() void) void {
+        var pending Option<sinty.Action> = .Some(sinty.NewAction($callback))
+        self.change(fn(&state appLauncherGridState) void capture(&pending) { state.onPageCountChanged = replace pending with .None })
+    }
+
+    fn notifyAppLaunched(self) void {
+        var callback Option<sinty.Action> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&callback) {
+            callback = copyGridActionOption(state.onAppLaunched)
+        })
+        const run = callback else { return }
+        run.Call()
+    }
+
+    fn notifyAppLaunching(self, appId Option<String>) void {
+        var callback Option<sinty.Callback<String>> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&callback) {
+            callback = copyGridCallbackOption(state.onAppLaunching)
+        })
+        const run = callback else { return }
+        match appId {
+            Some(id): run.Call(text.Copy(id))
+            None: {}
+        }
+    }
+
+    fn notifyEditRequested(self) void {
+        var callback Option<sinty.Action> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&callback) {
+            callback = copyGridActionOption(state.onEditRequested)
+        })
+        const run = callback else { return }
+        run.Call()
+    }
+
+    fn SetCellMetrics(self, slot i32, width i32, height i32, spacing i32, maxCols i32) void {
+        const current = self.state() else { return }
+        const currentSpacing = spacingInt(current.grid.GetColumnSpacing())
+        if current.columnSlot == slot && current.cellW == width && current.cellH == height
+        && currentSpacing == spacing && current.maxColumns == maxCols return
+        self.change(fn(&state appLauncherGridState) void capture(slot, width, height, maxCols) {
+            state.columnSlot = slot
+            state.cellW = width
+            state.cellH = height
+            state.maxColumns = maxCols
+            state.columns = -1
+        })
+        const word = spacingWord(spacing)
+        current.grid.SetColumnSpacing(word)
+        current.grid.SetRowSpacing(word)
+    }
+
+    fn SetColumnsForWidth(self, avail i32) void {
+        if avail <= 0 return
+        self.change(fn(&state appLauncherGridState) void capture(avail) { state.lastAvail = avail })
+        const current = self.state() else { return }
+        const sp = spacingInt(current.grid.GetColumnSpacing())
+        var slot = current.cellW + sp
+        if current.columnSlot > 0 { slot = current.columnSlot }
+        if slot == 0 return
+        var t = avail / slot
+        if t < 2 { t = 2 }
+        if current.maxColumns > 0 && t > current.maxColumns { t = current.maxColumns }
+        if t == current.columns return
+        self.change(fn(&state appLauncherGridState) void capture(t) { state.columns = t })
+        if self.Box.GetMapped() {
+            self.Populate(false)
+        } else {
+            self.change(fn(&state appLauncherGridState) void { state.needsRepopulate = true })
+        }
+    }
+
+    fn onAppsChanged(self) void {
+        const current = self.state() else { return }
+        if current.inPopulate return
+        self.change(fn(&state appLauncherGridState) void { state.needsRepopulate = true })
+        if self.Box.GetMapped() { self.Populate(false) }
+    }
+
+    fn IsPopulated(self) bool {
+        const current = self.state() else { return false }
+        !current.needsRepopulate && current.grid.GetFirstChild().IsSome()
+    }
+
+    fn Populate(self, animate bool) void {
+        discard animate
+        self.CloseFolderOverlays()
+        var buildSource u32 = 0
+        var pendingSource u32 = 0
+        self.change(fn(&state appLauncherGridState) void capture(&buildSource, &pendingSource) {
+            buildSource = state.buildSource
+            state.buildSource = 0
+            pendingSource = state.pendingSource
+            state.pendingSource = 0
+            state.pendingWidgets.Clear()
+            state.needsRepopulate = false
+        })
+        if buildSource != 0 { discard sit.RemoveSource(buildSource) }
+        if pendingSource != 0 { discard sit.RemoveSource(pendingSource) }
+        const current = self.state() else { return }
+        var c = current.grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            const next = child.GetNextSibling()
+            current.grid.Remove(child)
+            c = next
+        }
+        const appSystem = current.appSystem
+        var keys = appSystem.GetOrderedGridItems()
+        if current.kindFilter != .All {
+            const filter = current.kindFilter
+            var filtered = scol.NewVec<String>()
+            keys.Each(fn(index i32, key String) void capture(filter, &filtered) {
+                discard index
+                const isWidget = text.StartsWith(key, "widget:")
+                if filter == .AppsOnly && !isWidget { filtered.Push(text.Copy(key)) }
+                if filter == .WidgetsOnly && isWidget { filtered.Push(text.Copy(key)) }
+            })
+            keys = filtered
+        }
+        self.change(fn(&state appLauncherGridState) void capture(&keys) {
+            state.buildKeys = replace keys with scol.NewVec<String>()
+            state.buildIndex = 0
+            state.occ = scol.NewVec<bool>()
+            state.occRows = 0
+            state.lastRow = 0
+            state.pageFirstKeys.Clear()
+            state.pageLastKeys.Clear()
+            state.widgetChromes.Clear()
+        })
+        self.buildBatch(12)
+        self.startWidgetJobs()
+        const after = self.state() else { return }
+        if after.buildIndex < after.buildKeys.Len() {
+            const selfRef31 = self.share()
+            const source = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($selfRef31) {
+                selfRef31.buildBatch(16)
+                selfRef31.startWidgetJobs()
+                const now = selfRef31.state() else { return false }
+                if now.buildIndex >= now.buildKeys.Len() {
+                    selfRef31.change(fn(&state appLauncherGridState) void {
+                            state.buildSource = 0
+                            state.revealRows = -1
+                        })
+                    selfRef31.updatePageCount()
+                    return false
+                }
+                true
+            })
+            self.change(fn(&state appLauncherGridState) void capture(source) { state.buildSource = source })
+            return
+        }
+        self.change(fn(&state appLauncherGridState) void { state.revealRows = -1 })
+        self.updatePageCount()
+    }
+
+    fn updatePageCount(self) void {
+        const current = self.state() else { return }
+        var pages = 1
+        if current.pageRows > 0 { pages = current.lastRow / current.pageRows + 1 }
+        if pages == current.pageCount return
+        var callback Option<sinty.Action> = .None
+        self.change(fn(&state appLauncherGridState) void capture(pages, &callback) {
+            state.pageCount = pages
+            callback = copyGridActionOption(state.onPageCountChanged)
+        })
+        const run = callback else { return }
+        run.Call()
+    }
+
+    fn PlayReveal(self) void {
+        self.change(fn(&state appLauncherGridState) void { state.revealRows = -1 })
+        if sinty.MotionReduced() return
+        const current = self.state() else { return }
+        var top = 0.0
+        var page = f64.From(current.viewportHint)
+        match self.findVadjustment() {
+            Some(adj): {
+                top = adj.GetValue()
+                const pageSize = adj.GetPageSize()
+                if pageSize > 0.0 { page = pageSize }
+            }
+            None: {}
+        }
+        if page <= 0.0 { page = 1080.0 }
+        const rowPx = current.cellH + spacingInt(current.grid.GetRowSpacing())
+        if rowPx <= 0 return
+        const firstRow = math.FloorInt(top / f64.From(rowPx))
+        const rows = math.CeilInt((top + page) / f64.From(rowPx))
+        self.change(fn(&state appLauncherGridState) void capture(firstRow, rows) {
+            state.revealFirstRow = firstRow
+            state.revealRows = rows
+            state.revealCount = 0
+        })
+        var visibleCells = scol.NewVec<sit.WidgetRef>()
+        var c = current.grid.GetFirstChild()
+        while true {
+            const cell = c else { break }
+            if self.inRevealRows(cell) {
+                match cell.GetFirstChild() {
+                    Some(child): {
+                        match sinty.MotionBinFor(child) {
+                            Some(bin): { visibleCells.Push(bin.Widget.AsWidget()) }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            c = cell.GetNextSibling()
+        }
+        const count = u32.From(visibleCells.Len()) else { 0 }
+        self.change(fn(&state appLauncherGridState) void capture(count) { state.revealCount = count })
+        discard sinty.Cascade(visibleCells, .FadeSlide, sinty.StaggerStep(), sinty.StaggerCap())
+        const after = self.state() else { return }
+        if self.IsPopulated() && after.buildSource == 0 {
+            self.change(fn(&state appLauncherGridState) void { state.revealRows = -1 })
+        }
+    }
+
+    fn AppButtons(self) scol.Vec<sit.WidgetRef> {
+        var found = scol.NewVec<sit.WidgetRef>()
+        const current = self.state() else { return found }
+        var c = current.grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            self.collectAppButtons(child, &found, 0)
+            c = child.GetNextSibling()
+        }
+        found
+    }
+
+    fn collectAppButtons(self, widget sit.Widget, &found scol.Vec<sit.WidgetRef>, depth i32) void {
+        discard self
+        if sinty.WidgetData(widget, "app_id").IsSome() {
+            found.Push(widget.AsWidget())
+            return
+        }
+        if depth > 4 return
+        var c = widget.GetFirstChild()
+        while true {
+            const child = c else { break }
+            self.collectAppButtons(child, &found, depth + 1)
+            c = child.GetNextSibling()
+        }
+    }
+
+    fn inRevealRows(self, cell sit.Widget) bool {
+        const current = self.state() else { return false }
+        if current.revealRows < 0 return false
+        const query = current.grid.QueryChild(cell)
+        query.Row < current.revealRows && query.Row + query.Height > current.revealFirstRow
+    }
+
+    fn buildBatch(self, count i32) void {
+        const current = self.state() else { return }
+        const grid = current.grid
+        const columns = current.columns
+        const pageRows = current.pageRows
+        const cellW = current.cellW
+        const cellH = current.cellH
+        const revealRows = current.revealRows
+        const revealFirstRow = current.revealFirstRow
+        const clipCells = current.clipCells
+        const fillHorizontally = current.fillHorizontally
+        const keys = copyGridStringVec(current.buildKeys)
+        const spacingCol = spacingInt(grid.GetColumnSpacing())
+        const spacingRow = spacingInt(grid.GetRowSpacing())
+        var buildIndex = current.buildIndex
+        var occRows = current.occRows
+        var occ = copyBoolVec(current.occ)
+        var lastRow = current.lastRow
+        var revealCount = current.revealCount
+        var done = 0
+        while buildIndex < keys.Len() && done < count {
+            const key = scol.TextAt(keys, buildIndex)
+            buildIndex += 1
+            const built = self.buildItem(key)
+            const childOpt = built.Widget
+            const child = childOpt else { continue }
+            var w = built.W
+            var h = built.H
+            if w > columns { w = columns }
+            if pageRows > 0 && h > pageRows { h = pageRows }
+            var row = 0
+            var col = 0
+            var placed = false
+            while !placed {
+                if row + h > occRows {
+                    const newRows = row + h + 4
+                    var next = scol.NewVec<bool>()
+                    var fill = 0
+                    while fill < newRows * columns {
+                        next.Push(false)
+                        fill += 1
+                    }
+                    var i = 0
+                    while i < occRows * columns {
+                        var value = false
+                        occ.Visit(i, fn(item bool) void capture(&value) { value = item })
+                        next.Put(i, value)
+                        i += 1
+                    }
+                    occ = next
+                    occRows = newRows
+                }
+                var foundCol = false
+                var candidate = 0
+                while candidate + w <= columns {
+                    var free = true
+                    if pageRows > 0 && (row % pageRows) + h > pageRows { free = false }
+                    var dr = 0
+                    while dr < h && free {
+                        var dc = 0
+                        while dc < w && free {
+                            var occupied = false
+                            occ.Visit((row + dr) * columns + (candidate + dc), fn(item bool) void capture(&occupied) { occupied = item })
+                            if occupied { free = false }
+                            dc += 1
+                        }
+                        dr += 1
+                    }
+                    if free {
+                        col = candidate
+                        foundCol = true
+                        break
+                    }
+                    candidate += 1
+                }
+                if foundCol {
+                    placed = true
+                    continue
+                }
+                row += 1
+            }
+            var dr = 0
+            while dr < h {
+                var dc = 0
+                while dc < w {
+                    occ.Put((row + dr) * columns + (col + dc), true)
+                    dc += 1
+                }
+                dr += 1
+            }
+            sinty.SetWidgetData(child, "grid-key", key)
+            const fw = cellW * w + spacingCol * (w - 1)
+            const fh = cellH * h + spacingRow * (h - 1)
+            const cell = newFixedCell(child, fw, fh)
+            if !clipCells && !text.StartsWith(key, "widget:") { cell.Widget.SetOverflow(.Visible) }
+            if pageRows > 0 {
+                const pageKey = format.I32(row / pageRows)
+                const keyCopy = text.Copy(key)
+                self.change(fn(&state appLauncherGridState) void capture(pageKey, keyCopy) {
+                    if !state.pageFirstKeys.Has(pageKey) { state.pageFirstKeys.Set(text.Copy(pageKey), text.Copy(keyCopy)) }
+                    state.pageLastKeys.Set(text.Copy(pageKey), text.Copy(keyCopy))
+                })
+            }
+            const capped = cell.Widget
+            sinty.SetWidgetData(capped, "grid-key", key)
+            capped.SetSizeRequest(fw, fh)
+            if fillHorizontally { capped.SetHexpand(true) }
+            if row + h - 1 > lastRow { lastRow = row + h - 1 }
+            if pageRows > 0 {
+                grid.Attach(capped, col + (row / pageRows) * columns, row % pageRows, w, h)
+            } else {
+                grid.Attach(capped, col, row, w, h)
+            }
+            if revealRows >= 0 && row < revealRows && row + h > revealFirstRow {
+                const delay = sinty.StaggerDelay(revealCount, sinty.StaggerStep(), sinty.StaggerCap())
+                discard sinty.Reveal(cell.Bin.Widget, .FadeSlide, delay)
+                revealCount += 1
+            }
+            done += 1
+        }
+        self.change(fn(&state appLauncherGridState) void capture(buildIndex, occRows, lastRow, revealCount, &occ) {
+            state.buildIndex = buildIndex
+            state.occRows = occRows
+            state.occ = replace occ with scol.NewVec<bool>()
+            state.lastRow = lastRow
+            state.revealCount = revealCount
+        })
+    }
+
+    fn startWidgetJobs(self) void {
+        const current = self.state() else { return }
+        if current.pendingSource != 0 || current.pendingWidgets.Len() == 0 return
+        const selfRef30 = self.share()
+        const source = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($selfRef30) { selfRef30.processNextWidget() })
+        self.change(fn(&state appLauncherGridState) void capture(source) { state.pendingSource = source })
+    }
+
+    fn processNextWidget(self) bool {
+        const current = self.state() else { return false }
+        if current.pendingWidgets.Len() == 0 {
+            self.change(fn(&state appLauncherGridState) void { state.pendingSource = 0 })
+            return false
+        }
+        var taken Option<pendingWidget> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&taken) {
+            taken = .Some(state.pendingWidgets.RemoveAt(0))
+        })
+        const job = taken else { return false }
+        const pendingWidget { wrapper, skeleton, provider, iid, w, h, cfg } = $job
+        match wrapper {
+            Some(reveal): {
+                const content = provider.CreateInstance(iid, sinty.NewWidgetSize(w, h), $cfg)
+                if content.IsAlive() {
+                    content.SetHexpand(true)
+                    content.SetVexpand(true)
+                    reveal.AddOverlay(content)
+                    if reveal.GetMapped() {
+                        match skeleton {
+                            Some(skel): { discard sinty.Crossfade(skel, content) }
+                            None: {}
+                        }
+                    } else {
+                        match skeleton {
+                            Some(skel): { skel.SetVisible(false) }
+                            None: {}
+                        }
+                    }
+                }
+            }
+            None: {}
+        }
+        const after = self.state() else { return false }
+        if after.pendingWidgets.Len() == 0 {
+            self.change(fn(&state appLauncherGridState) void { state.pendingSource = 0 })
+            return false
+        }
+        true
+    }
+
+    fn CloseFolderOverlays(self) void {
+        const current = self.state() else { return }
+        var overlays = scol.NewVec<AppFolderOverlay>()
+        current.folderOverlays.Each(fn(key String, overlay AppFolderOverlay) void capture(&overlays) {
+            discard key
+            overlays.Push(overlay)
+        })
+        self.change(fn(&state appLauncherGridState) void { state.folderOverlays.Clear() })
+        overlays.Each(fn(index i32, overlay AppFolderOverlay) void {
+            discard index
+            overlay.ForceClose()
+        })
+    }
+
+    fn Depopulate(self) void {
+        self.CloseFolderOverlays()
+        const current = self.state() else { return }
+        var c = current.grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            const next = child.GetNextSibling()
+            current.grid.Remove(child)
+            c = next
+        }
+    }
+
+    fn buildItem(self, key String) buildItemResult {
+        var w = 1
+        var h = 1
+        if text.StartsWith(key, "widget:") {
+            const iid = text.Slice(key, 7, text.ByteLen(key)) else { return buildItemResult { Widget = .None W = w H = h } }
+            const current = self.state() else { return buildItemResult { Widget = .None W = w H = h } }
+            const appSystem = current.appSystem
+            const inst = appSystem.GetOverviewWidget(iid) else { return buildItemResult { Widget = .None W = w H = h } }
+            w = math.MaxInt(1, inst.W)
+            h = math.MaxInt(1, inst.H)
+            const registry = sinty.OverviewWidgetRegistryDefault()
+            const providerOpt = registry.Find(inst.ProviderId)
+            const provider = providerOpt else {
+                return buildItemResult { Widget = .Some(self.buildWidgetPlaceholder(iid, inst)) W = w H = h }
+            }
+            var cfg Option<sinty.Variant> = .None
+            if text.ByteLen(inst.ConfigJson) > 0 {
+                match sinty.ParseVariant("", inst.ConfigJson) {
+                    Some(parsed): { cfg = .Some(parsed) }
+                    None: {}
+                }
+            }
+            const placeholder = sit.NewBox(.Vertical, 0)
+            placeholder.AddCssClass("overview-widget-loading")
+            const reveal = sit.NewOverlay()
+            reveal.SetChild(placeholder)
+            const instCopy = copyWidgetInstance(inst)
+            const wrapper = self.wrapWidget(iid, instCopy, provider.Clone(), reveal.AsWidget())
+            const job = pendingWidget {
+                wrapper = .Some(reveal)
+                skeleton = .Some(placeholder.AsWidget())
+                provider = provider.Clone()
+                iid = text.Copy(iid)
+                w = w
+                h = h
+                cfg = cfg
+            }
+            var pendingJob Option<pendingWidget> = .Some($job)
+            self.change(fn(&state appLauncherGridState) void capture(&pendingJob) {
+                const taken = replace pendingJob with .None else { return }
+                state.pendingWidgets.Push($taken)
+            })
+            return buildItemResult { Widget = .Some(wrapper) W = w H = h }
+        }
+        if text.StartsWith(key, "folder:") {
+            const fid = text.Slice(key, 7, text.ByteLen(key)) else { return buildItemResult { Widget = .None W = w H = h } }
+            const current = self.state() else { return buildItemResult { Widget = .None W = w H = h } }
+            if current.appSystem.GetFolder(fid).IsNone() return buildItemResult { Widget = .None W = w H = h }
+            const fb = self.createFolderButton(fid)
+            const wrapped = self.cellWrap(fb.Box)
+            return buildItemResult { Widget = .Some(wrapped) W = w H = h }
+        }
+        const current = self.state() else { return buildItemResult { Widget = .None W = w H = h } }
+        const app = current.appSystem.GetAppInfo(key) else { return buildItemResult { Widget = .None W = w H = h } }
+        if !app.ShouldShow() return buildItemResult { Widget = .None W = w H = h }
+        const btn = self.createAppButton(app, key)
+        const wrapped = self.cellWrap(btn)
+        buildItemResult { Widget = .Some(wrapped) W = w H = h }
+    }
+
+    fn cellWrap(self, child sit.Widget) sit.WidgetRef {
+        discard self
+        child.SetHalign(.Center)
+        child.SetValign(.Center)
+        child.AsWidget()
+    }
+
+    fn wrapWidget(
+        self,
+        iid String,
+        inst OverviewWidgetInstance,
+        provider sinty.OverviewWidgetProvider,
+        content sit.WidgetRef
+    ) sit.WidgetRef {
+        const overlay = sit.NewOverlay()
+        overlay.AddCssClass("overview-widget")
+        content.SetHexpand(true)
+        content.SetVexpand(true)
+        overlay.SetChild(content)
+        const handle = sit.NewImageFromIconName("view-more-horizontal-symbolic")
+        handle.SetPixelSize(18)
+        handle.SetHalign(.Center)
+        handle.SetValign(.Start)
+        handle.SetMarginTop(4)
+        handle.AddCssClass("overview-widget-handle")
+        handle.SetCursor(sit.NewCursorFromName("grab"))
+        handle.SetOpacity(0.0)
+        overlay.AddOverlay(handle)
+        const hover = sit.NewEventControllerMotion()
+        discard hover.OnEnter(fn(x f64, y f64) void capture(handle) {
+            discard x
+            discard y
+            handle.SetOpacity(1.0)
+        })
+        const selfRef29 = self.share()
+        discard hover.OnLeave(fn() void capture($selfRef29, handle) {
+            if !selfRef29.EditMode() { handle.SetOpacity(0.0) }
+        })
+        overlay.AddController(hover)
+        const badge = sit.NewButtonFromIconName("list-remove-symbolic")
+        badge.AddCssClass("edit-remove-badge")
+        badge.SetTooltipText(gio.Gettext("Remove"))
+        badge.SetHalign(.End)
+        badge.SetValign(.Start)
+        badge.SetSizeRequest(24, 24)
+        const removeIid = text.Copy(iid)
+        discard badge.OnClicked(fn() void capture($removeIid) {
+            const appSystem = AppSystemDefault()
+            appSystem.RemoveOverviewWidget(removeIid)
+        })
+        overlay.AddOverlay(badge)
+        const overlayWidget = overlay.AsWidget()
+        const tap = sit.NewGestureClick()
+        const tapIid = text.Copy(iid)
+        const tapInst = copyWidgetInstance(inst)
+        const tapProvider = provider.Clone()
+        const selfRef28 = self.share()
+        discard tap.OnReleased(fn(n i32, x f64, y f64) void capture($selfRef28, tap, overlay, $tapIid, $tapInst, $tapProvider) {
+            discard n
+            discard x
+            discard y
+            if !selfRef28.EditMode() return
+            discard tap.SetState(.Claimed)
+            const current = selfRef28.state() else { return }
+            var same = false
+            const activeOpt = copyGridStringOption(current.resizeModeIid)
+            match activeOpt {
+                Some(active): { same = text.Equal(active, tapIid) }
+                None: {}
+            }
+            if same {
+                selfRef28.clearResizeChrome()
+                return
+            }
+            selfRef28.clearResizeChrome()
+            selfRef28.change(fn(&state appLauncherGridState) void capture(tapIid) { state.resizeModeIid = .Some(text.Copy(tapIid)) })
+            selfRef28.attachResizeChrome(overlay, tapIid, tapInst, tapProvider.Clone())
+        })
+        overlay.AddController(tap)
+        const rc = sit.NewGestureClick()
+        rc.SetButton(3)
+        const rcIid = text.Copy(iid)
+        const rcInst = copyWidgetInstance(inst)
+        const rcProvider = provider.Clone()
+        const selfRef27 = self.share()
+        discard rc.OnPressed(fn(n i32, x f64, y f64) void capture($selfRef27, overlayWidget, $rcIid, $rcInst, $rcProvider) {
+            discard n
+            selfRef27.showWidgetContextMenu(overlayWidget, rcIid, rcInst, rcProvider.Clone(), x, y)
+        })
+        overlay.AddController(rc)
+        const drag = sit.NewDragSource()
+        drag.SetActions(sit.DragActionMove())
+        const captured = "widget:" + iid
+        const selfRef26 = self.share()
+        discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture($selfRef26, $captured) {
+            discard x
+            discard y
+            if !selfRef26.ReorderEnabled() return .None
+            .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(captured)))
+        })
+        const selfRef25 = self.share()
+        discard drag.OnDragBegin(fn(d sit.Drag) void capture($selfRef25, drag, overlayWidget) {
+            discard d
+            match selfRef25.paintableFor(overlayWidget) {
+                Some(paintable): {
+                    const hotX = paintable.GetIntrinsicWidth() / 2
+                    const hotY = paintable.GetIntrinsicHeight() / 2
+                    drag.SetIcon(.Some(paintable), hotX, hotY)
+                }
+                None: {}
+            }
+            overlayWidget.AddCssClass("dragging")
+        })
+        discard drag.OnDragEnd(fn(d sit.Drag, deleteData bool) void capture(overlayWidget) {
+            discard d
+            discard deleteData
+            overlayWidget.RemoveCssClass("dragging")
+        })
+        handle.AddController(drag)
+        const bodyDrag = sit.NewDragSource()
+        bodyDrag.SetActions(sit.DragActionMove())
+        const capturedBody = "widget:" + iid
+        const selfRef24 = self.share()
+        discard bodyDrag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture($selfRef24, $capturedBody) {
+            discard x
+            discard y
+            if !selfRef24.EditMode() || !selfRef24.ReorderEnabled() return .None
+            .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(capturedBody)))
+        })
+        const selfRef23 = self.share()
+        discard bodyDrag.OnDragBegin(fn(d sit.Drag) void capture($selfRef23, bodyDrag, overlayWidget) {
+            discard d
+            selfRef23.clearResizeChrome()
+            match selfRef23.paintableFor(overlayWidget) {
+                Some(paintable): {
+                    const hotX = paintable.GetIntrinsicWidth() / 2
+                    const hotY = paintable.GetIntrinsicHeight() / 2
+                    bodyDrag.SetIcon(.Some(paintable), hotX, hotY)
+                }
+                None: {}
+            }
+            overlayWidget.AddCssClass("dragging")
+        })
+        discard bodyDrag.OnDragEnd(fn(d sit.Drag, deleteData bool) void capture(overlayWidget) {
+            discard d
+            discard deleteData
+            overlayWidget.RemoveCssClass("dragging")
+        })
+        overlay.AddController(bodyDrag)
+        const chrome = widgetChrome { Overlay = overlay Content = content Handle = handle.AsWidget() Badge = badge.AsWidget() }
+        self.change(fn(&state appLauncherGridState) void capture(chrome) { state.widgetChromes.Push(chrome) })
+        self.syncChrome(chrome)
+        const selfKey = "widget:" + iid
+        const drop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+        const selfRef22 = self.share()
+        discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture($selfRef22, $selfKey) {
+            discard x
+            discard y
+            const dragged = value.GetString()
+            if dragged == "" || text.Equal(dragged, selfKey) return false
+            const item = text.Copy(dragged)
+            const anchor = text.Copy(selfKey)
+            const selfRef21 = selfRef22.share()
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($selfRef21, $item, $anchor) {
+                    selfRef21.reorderRelativeTo(item, anchor, .None)
+                    false
+                })
+            true
+        })
+        overlay.AddController(drop)
+        const current = self.state() else { return overlayWidget }
+        var resizeActive = false
+        const modeOpt = copyGridStringOption(current.resizeModeIid)
+        match modeOpt {
+            Some(active): { resizeActive = text.Equal(active, iid) }
+            None: {}
+        }
+        if resizeActive { self.attachResizeChrome(overlay, iid, copyWidgetInstance(inst), provider.Clone()) }
+        overlayWidget
+    }
+
+    fn syncChrome(self, chrome widgetChrome) void {
+        const editing = self.EditMode()
+        chrome.Content.SetCanTarget(!editing)
+        chrome.Badge.SetVisible(editing)
+        if editing {
+            chrome.Handle.SetOpacity(1.0)
+        } else {
+            chrome.Handle.SetOpacity(0.0)
+        }
+        if editing {
+            chrome.Overlay.AddCssClass("editing")
+        } else {
+            chrome.Overlay.RemoveCssClass("editing")
+        }
+    }
+
+    fn attachResizeChrome(
+        self,
+        overlay sit.Overlay,
+        iid String,
+        inst OverviewWidgetInstance,
+        provider sinty.OverviewWidgetProvider
+    ) void {
+        overlay.AddCssClass("overview-widget-resize-active")
+        self.change(fn(&state appLauncherGridState) void capture(overlay) { state.resizeOverlay = .Some(overlay) })
+        self.attachHandle(overlay, iid, inst, provider.Clone(), "right", .End, .Center, true, false)
+        self.attachHandle(overlay, iid, inst, provider.Clone(), "bottom", .Center, .End, false, true)
+        self.attachHandle(overlay, iid, inst, provider.Clone(), "corner", .End, .End, true, true)
+        const current = self.state() else { return }
+        current.resizeFrame.ShowFor(overlay.AsWidget())
+        self.watchResizeScroll()
+    }
+
+    fn watchResizeScroll(self) void {
+        self.unwatchResizeScroll()
+        const adj = self.findVadjustment()
+        self.change(fn(&state appLauncherGridState) void capture(adj) {
+            state.resizeAdj = adj
+            state.resizeScrollSig = .None
+        })
+        match adj {
+            Some(adjustment): {
+                const frameCurrent = self.state() else { return }
+                const frame = frameCurrent.resizeFrame
+                const sig = adjustment.OnValueChanged(fn() void capture(frame) { frame.Refresh() })
+                self.change(fn(&state appLauncherGridState) void capture(sig) { state.resizeScrollSig = .Some(sig) })
+            }
+            None: {}
+        }
+    }
+
+    fn unwatchResizeScroll(self) void {
+        var pending Option<sit.Subscription> = .None
+        self.change(fn(&state appLauncherGridState) void capture(&pending) {
+            pending = replace state.resizeScrollSig with .None
+            state.resizeAdj = .None
+        })
+        match pending {
+            Some(subscription): subscription.Cancel()
+            None: {}
+        }
+    }
+
+    fn clearResizeChrome(self) void {
+        self.unwatchResizeScroll()
+        const current = self.state() else { return }
+        current.resizeFrame.Dismiss()
+        self.dropResizeHandles()
+    }
+
+    fn dropResizeHandles(self) void {
+        const current = self.state() else { return }
+        const overlayOpt = current.resizeOverlay
+        const handles = copyGridWidgetRefVec(current.resizeHandles)
+        handles.Each(fn(index i32, handle sit.WidgetRef) void {
+            discard index
+            const handleKey = sinty.WidgetKey(handle)
+            appLauncherGridResizeHandles.Edit(fn(&table scol.Map<resizeHandleDragState>) void capture(handleKey) {
+                    discard table.Remove(handleKey)
+                })
+        })
+        match overlayOpt {
+            Some(overlay): {
+                overlay.RemoveCssClass("overview-widget-resize-active")
+                handles.Each(fn(index i32, handle sit.WidgetRef) void capture(overlay) {
+                    discard index
+                    overlay.RemoveOverlay(handle)
+                })
+            }
+            None: {}
+        }
+        self.change(fn(&state appLauncherGridState) void {
+            state.resizeHandles.Clear()
+            state.resizeOverlay = .None
+            state.resizeModeIid = .None
+        })
+    }
+
+    fn attachHandle(
+        self,
+        overlay sit.Overlay,
+        iid String,
+        inst OverviewWidgetInstance,
+        provider sinty.OverviewWidgetProvider,
+        cssRole String,
+        halign sit.Align,
+        valign sit.Align,
+        affectsW bool,
+        affectsH bool
+    ) void {
+        const handle = sit.NewBox(.Horizontal, 0)
+        handle.AddCssClass("overview-resize-handle")
+        handle.AddCssClass("overview-resize-handle-" + cssRole)
+        handle.SetHalign(halign)
+        handle.SetValign(valign)
+        var requestW = 56
+        var requestH = 56
+        var cursorName = "ns-resize"
+        if affectsW && affectsH {
+            requestW = 40
+            requestH = 40
+            cursorName = "nwse-resize"
+        } else {
+            if affectsW {
+                requestW = 20
+                cursorName = "ew-resize"
+            }
+            if affectsH {
+                requestH = 20
+                cursorName = "ns-resize"
+            }
+            if !affectsW && !affectsH {
+                requestW = 56
+                requestH = 56
+                cursorName = "ns-resize"
+            }
+        }
+        handle.SetSizeRequest(requestW, requestH)
+        handle.SetCursor(sit.NewCursorFromName(cursorName))
+        overlay.AddOverlay(handle)
+        const handleRef = handle.AsWidget()
+        self.change(fn(&state appLauncherGridState) void capture(handleRef) { state.resizeHandles.Push(handleRef) })
+        const handleKey = sinty.WidgetKey(handleRef)
+        const dragState = resizeHandleDragState {
+            StartW = inst.W
+            StartH = inst.H
+            CandidateW = inst.W
+            CandidateH = inst.H
+            StartRect = emptyWidgetBounds()
+            Provider = provider.Clone()
+        }
+        var pendingDragState Option<resizeHandleDragState> = .Some(dragState)
+        appLauncherGridResizeHandles.Edit(fn(&table scol.Map<resizeHandleDragState>) void capture(handleKey, &pendingDragState) {
+            const taken = replace pendingDragState with .None else { return }
+            table.Set(text.Copy(handleKey), $taken)
+        })
+        const frame = self.state() else { return }
+        const resizeFrame = frame.resizeFrame
+        const drag = sit.NewGestureDrag()
+        const handleKeyBegin = text.Copy(handleKey)
+        discard drag.OnDragBegin(fn(sx f64, sy f64) void capture(overlay, resizeFrame, $handleKeyBegin) {
+            discard sx
+            discard sy
+            resizeHandleChange(handleKeyBegin, fn(&state resizeHandleDragState) void {
+                    state.CandidateW = state.StartW
+                    state.CandidateH = state.StartH
+                })
+            match overlay.ComputeBounds(resizeFrame.Widget) {
+                Some(rect): {
+                    resizeHandleChange(handleKeyBegin, fn(&state resizeHandleDragState) void capture(rect) { state.StartRect = rect })
+                }
+                None: {
+                    resizeHandleChange(handleKeyBegin, fn(&state resizeHandleDragState) void { state.StartRect = emptyWidgetBounds() })
+                }
+            }
+            resizeFrame.BeginDrag()
+        })
+        const selfRef20 = self.share()
+        const handleKeyUpdate = text.Copy(handleKey)
+        discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture($selfRef20, resizeFrame, $handleKeyUpdate, affectsW, affectsH) {
+            const dragInfo = resizeHandleStateFor(handleKeyUpdate) else { return }
+            const current = selfRef20.state() else { return }
+            const colPx = current.cellW + spacingInt(current.grid.GetColumnSpacing())
+            const rowPx = current.cellH + spacingInt(current.grid.GetRowSpacing())
+            var nw = dragInfo.StartW
+            var nh = dragInfo.StartH
+            if affectsW && colPx != 0 { nw += math.RoundInt(dx / f64.From(colPx)) }
+            if affectsH && rowPx != 0 { nh += math.RoundInt(dy / f64.From(rowPx)) }
+            const snap = selfRef20.snapSize(dragInfo.Provider.Clone(), nw, nh)
+            resizeHandleChange(handleKeyUpdate, fn(&state resizeHandleDragState) void capture(snap) {
+                    state.CandidateW = snap.W
+                    state.CandidateH = snap.H
+                })
+            var liveW = dragInfo.StartRect.Width
+            var liveH = dragInfo.StartRect.Height
+            if affectsW { liveW += dx }
+            if affectsH { liveH += dy }
+            liveW = math.Max(f64.From(current.cellW), liveW)
+            liveH = math.Max(f64.From(current.cellH), liveH)
+            const live = sit.WidgetBounds { X = dragInfo.StartRect.X Y = dragInfo.StartRect.Y Width = liveW Height = liveH }
+            const spacingCol = spacingInt(current.grid.GetColumnSpacing())
+            const spacingRow = spacingInt(current.grid.GetRowSpacing())
+            const snapped = sit.WidgetBounds {
+                X = dragInfo.StartRect.X
+                Y = dragInfo.StartRect.Y
+                Width = f64.From(current.cellW * snap.W + spacingCol * (snap.W - 1))
+                Height = f64.From(current.cellH * snap.H + spacingRow * (snap.H - 1))
+            }
+            resizeFrame.Track(live, snapped)
+        })
+        const iidCopy = text.Copy(iid)
+        const handleKeyEnd = text.Copy(handleKey)
+        const selfRef19 = self.share()
+        discard drag.OnDragEnd(fn(dx f64, dy f64) void capture($selfRef19, resizeFrame, $handleKeyEnd, $iidCopy) {
+            discard dx
+            discard dy
+            const dragInfo = resizeHandleStateFor(handleKeyEnd) else { return }
+            const changed = dragInfo.CandidateW != dragInfo.StartW || dragInfo.CandidateH != dragInfo.StartH
+            if changed {
+                const appSystem = AppSystemDefault()
+                appSystem.ResizeOverviewWidget(iidCopy, dragInfo.CandidateW, dragInfo.CandidateH)
+            }
+            selfRef19.unwatchResizeScroll()
+            var anchor Option<sit.Overlay> = .None
+            const before = selfRef19.state() else { return }
+            anchor = before.resizeOverlay
+            selfRef19.dropResizeHandles()
+            if changed { selfRef19.relayout() }
+            const anchorOverlay = anchor else {
+                resizeFrame.Dismiss()
+                return
+            }
+            discard sit.AddIdle(sit.PriorityLow(), fn() bool capture(resizeFrame, anchorOverlay) {
+                    resizeFrame.Settle(.Some(anchorOverlay.AsWidget()))
+                    false
+                })
+        })
+        handle.AddController(drag)
+    }
+
+    fn relayout(self) void {
+        const current = self.state() else { return }
+        const grid = current.grid
+        var byKey = scol.NewMap<sit.WidgetRef>()
+        var c = grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            const next = child.GetNextSibling()
+            match sinty.WidgetData(child, "grid-key") {
+                Some(key): { byKey.Set(text.Copy(key), child) }
+                None: {}
+            }
+            c = next
+        }
+        const adj = self.findVadjustment()
+        var savedScroll = 0.0
+        match adj {
+            Some(adjustment): { savedScroll = adjustment.GetValue() }
+            None: {}
+        }
+        var occ = scol.NewVec<bool>()
+        var occRows = 0
+        const spacingCol = spacingInt(grid.GetColumnSpacing())
+        const spacingRow = spacingInt(grid.GetRowSpacing())
+        const columns = current.columns
+        const cellW = current.cellW
+        const cellH = current.cellH
+        const appSystem = current.appSystem
+        const ordered = appSystem.GetOrderedGridItems()
+        var index = 0
+        while index < ordered.Len() {
+            const key = scol.TextAt(ordered, index)
+            index += 1
+            var foundChild Option<sit.WidgetRef> = .None
+            byKey.Visit(key, fn(child sit.WidgetRef) void capture(&foundChild) { foundChild = .Some(child) })
+            const child = foundChild else { continue }
+            var w = 1
+            var h = 1
+            if text.StartsWith(key, "widget:") {
+                const iid = text.Slice(key, 7, text.ByteLen(key)) else { continue }
+                match appSystem.GetOverviewWidget(iid) {
+                    Some(inst): {
+                        w = math.MaxInt(1, inst.W)
+                        h = math.MaxInt(1, inst.H)
+                    }
+                    None: {}
+                }
+            }
+            if w > columns { w = columns }
+            var row = 0
+            var col = 0
+            var placed = false
+            while !placed {
+                if row + h > occRows {
+                    const newRows = row + h + 4
+                    var next = scol.NewVec<bool>()
+                    var fill = 0
+                    while fill < newRows * columns {
+                        next.Push(false)
+                        fill += 1
+                    }
+                    var i = 0
+                    while i < occRows * columns {
+                        var value = false
+                        occ.Visit(i, fn(item bool) void capture(&value) { value = item })
+                        next.Put(i, value)
+                        i += 1
+                    }
+                    occ = next
+                    occRows = newRows
+                }
+                var foundCol = false
+                var candidate = 0
+                while candidate + w <= columns {
+                    var free = true
+                    var dr = 0
+                    while dr < h && free {
+                        var dc = 0
+                        while dc < w && free {
+                            var occupied = false
+                            occ.Visit((row + dr) * columns + (candidate + dc), fn(item bool) void capture(&occupied) { occupied = item })
+                            if occupied { free = false }
+                            dc += 1
+                        }
+                        dr += 1
+                    }
+                    if free {
+                        col = candidate
+                        foundCol = true
+                        break
+                    }
+                    candidate += 1
+                }
+                if foundCol {
+                    placed = true
+                    continue
+                }
+                row += 1
+            }
+            var dr = 0
+            while dr < h {
+                var dc = 0
+                while dc < w {
+                    occ.Put((row + dr) * columns + (col + dc), true)
+                    dc += 1
+                }
+                dr += 1
+            }
+            child.SetSizeRequest(cellW * w + spacingCol * (w - 1), cellH * h + spacingRow * (h - 1))
+            grid.Remove(child)
+            grid.Attach(child, col, row, w, h)
+        }
+        self.change(fn(&state appLauncherGridState) void capture(occRows, &occ) {
+            state.occ = replace occ with scol.NewVec<bool>()
+            state.occRows = occRows
+        })
+        match adj {
+            Some(adjustment): adjustment.SetValue(savedScroll)
+            None: {}
+        }
+    }
+
+    fn findVadjustment(self) Option<sit.Adjustment> {
+        var parent = self.Box.GetParent()
+        while true {
+            const widget = parent else { return .None }
+            match widget.AsScrolledWindow() {
+                Some(scrolled): { return .Some(scrolled.GetVadjustment()) }
+                None: {}
+            }
+            parent = widget.GetParent()
+        }
+        .None
+    }
+
+    fn paintableFor(self, widget sit.Widget) Option<sit.Paintable> {
+        discard self
+        sinty.SnapshotPaintable(widget)
+    }
+
+    fn snapSize(self, provider sinty.OverviewWidgetProvider, targetW i32, targetH i32) sinty.WidgetSize {
+        const current = self.state() else { return sinty.NewWidgetSize(1, 1) }
+        const wantedW = math.MaxInt(1, math.MinInt(current.columns, targetW))
+        const wantedH = math.MaxInt(1, targetH)
+        const sizes = provider.SupportedSizes()
+        var best = sinty.NewWidgetSize(1, 1)
+        var bestDist = 2147483647
+        var haveBest = false
+        sizes.Each(fn(index i32, size sinty.WidgetSize) void capture(wantedW, wantedH, &best, &bestDist, &haveBest) {
+            discard index
+            if !haveBest {
+                best = size
+                haveBest = true
+            }
+            const dw = size.W - wantedW
+            const dh = size.H - wantedH
+            const dist = dw * dw + dh * dh
+            if dist < bestDist {
+                bestDist = dist
+                best = size
+            }
+        })
+        best
+    }
+
+    fn DropOnEmpty(self, dragged String, x f64) bool {
+        const current = self.state() else { return false }
+        if current.pageRows <= 0 || current.columns <= 0 return false
+        const pagePx = (current.cellW + spacingInt(current.grid.GetColumnSpacing())) * current.columns
+        if pagePx <= 0 return false
+        const page = math.Int(x / f64.From(pagePx))
+        const last = pageLookup(current.pageLastKeys, page) else { return false }
+        if text.Equal(last, dragged) return false
+        const anchor = text.Copy(last)
+        const item = text.Copy(dragged)
+        const selfRef18 = self.share()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($selfRef18, $item, $anchor) {
+            selfRef18.reorderRelativeTo(item, anchor, .Some(true))
+            false
+        })
+        true
+    }
+
+    fn reorderRelativeTo(self, item String, anchorKey String, forceAfter Option<bool>) void {
+        const current = self.state() else { return }
+        const appSystem = current.appSystem
+        const order = appSystem.GetOrderedGridItems()
+        var from = -1
+        var to = -1
+        var i = 0
+        while i < order.Len() {
+            const value = scol.TextAt(order, i)
+            if text.Equal(value, item) { from = i }
+            if text.Equal(value, anchorKey) { to = i }
+            i += 1
+        }
+        var after = from >= 0 && to >= 0 && from < to
+        match forceAfter {
+            Some(forced): { after = forced }
+            None: {}
+        }
+        const itemCopy = text.Copy(item)
+        const anchorCopy = text.Copy(anchorKey)
+        var finalOrder = scol.NewVec<String>()
+        var inserted = false
+        order.Each(fn(index i32, value String) void capture(&finalOrder, &inserted, itemCopy, anchorCopy, after) {
+            discard index
+            if text.Equal(value, itemCopy) return
+            if !after && text.Equal(value, anchorCopy) {
+                finalOrder.Push(text.Copy(itemCopy))
+                inserted = true
+            }
+            finalOrder.Push(text.Copy(value))
+            if after && text.Equal(value, anchorCopy) {
+                finalOrder.Push(text.Copy(itemCopy))
+                inserted = true
+            }
+        })
+        if !inserted { finalOrder.Push(text.Copy(itemCopy)) }
+        appSystem.SetGridOrderQuiet(finalOrder)
+        self.relayout()
+    }
+
+    fn buildWidgetPlaceholder(self, iid String, inst OverviewWidgetInstance) sit.WidgetRef {
+        discard self
+        const box = sit.NewBox(.Vertical, 6)
+        box.SetHalign(.Center)
+        box.SetValign(.Center)
+        box.AddCssClass("overview-widget")
+        box.AddCssClass("overview-widget-missing")
+        const icon = sit.NewImageFromIconName("dialog-warning-symbolic")
+        icon.SetPixelSize(32)
+        box.Append(icon)
+        const label = sit.NewLabel(gio.Gettext("Widget unavailable"))
+        label.AddCssClass("dim-label")
+        box.Append(label)
+        const sub = sit.NewLabel(inst.ProviderId)
+        sub.AddCssClass("caption")
+        box.Append(sub)
+        const rc = sit.NewGestureClick()
+        rc.SetButton(3)
+        const boxWidget = box.AsWidget()
+        const removeIid = text.Copy(iid)
+        discard rc.OnPressed(fn(n i32, x f64, y f64) void capture(boxWidget, $removeIid) {
+            discard n
+            const menu = sinty.NewContextMenu(boxWidget)
+            menu.PointAt(math.Int(x), math.Int(y))
+            const target = text.Copy(removeIid)
+            menu.AddItem(gio.Gettext("Remove"), "edit-delete-symbolic", fn() void capture($target) {
+                    const appSystem = AppSystemDefault()
+                    appSystem.RemoveOverviewWidget(target)
+                })
+            menu.Popup()
+        })
+        box.AddController(rc)
+        boxWidget
+    }
+
+    fn showWidgetContextMenu(
+        self,
+        parent sit.Widget,
+        iid String,
+        inst OverviewWidgetInstance,
+        provider sinty.OverviewWidgetProvider,
+        x f64,
+        y f64
+    ) void {
+        const menu = sinty.NewContextMenu(parent)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const resizeIid = text.Copy(iid)
+        const resizeInst = copyWidgetInstance(inst)
+        const resizeProvider = provider.Clone()
+        const selfRef17 = self.share()
+        const parentRef = parent.AsWidget()
+        menu.AddItem(gio.Gettext("Resize"), "view-fullscreen-symbolic", fn() void capture($selfRef17, $parentRef, $resizeIid, $resizeInst, $resizeProvider) {
+            selfRef17.clearResizeChrome()
+            selfRef17.change(fn(&state appLauncherGridState) void capture(resizeIid) { state.resizeModeIid = .Some(text.Copy(resizeIid)) })
+            match parentRef.AsOverlay() {
+                Some(overlay): { selfRef17.attachResizeChrome(overlay, resizeIid, resizeInst, resizeProvider.Clone()) }
+                None: {}
+            }
+        })
+        const canConfigure = provider.CanConfigure(iid)
+        if canConfigure {
+            const configureIid = text.Copy(iid)
+            const configureProvider = provider.Clone()
+            menu.AddItem(gio.Gettext("Configure…"), "emblem-system-symbolic", fn() void capture($configureProvider, $configureIid) {
+                configureProvider.ConfigureInstance(configureIid)
+            })
+        }
+        menu.AddSeparator()
+        const removeIid = text.Copy(iid)
+        menu.AddItem(gio.Gettext("Remove"), "edit-delete-symbolic", fn() void capture($removeIid) {
+            const appSystem = AppSystemDefault()
+            appSystem.RemoveOverviewWidget(removeIid)
+        })
+        menu.Popup()
+    }
+
+    fn createFolderButton(self, folderId String) AppFolderButton {
+        const current = self.state() else {
+            return NewAppFolderButton(folderId, 0, 0, 0)
+        }
+        const fb = NewAppFolderButton(folderId, current.iconSize, current.cellW, current.cellH)
+        const selfRef16 = self.share()
+        discard fb.OnClicked(fn(fid String) void capture($selfRef16) {
+            const stateNow = selfRef16.state() else { return }
+            var existing Option<AppFolderOverlay> = .None
+            stateNow.folderOverlays.Visit(fid, fn(overlay AppFolderOverlay) void capture(&existing) { existing = .Some(overlay) })
+            var chosen Option<AppFolderOverlay> = existing
+            if chosen.IsNone() {
+                const s = selfRef16.state() else { return }
+                const made = NewAppFolderOverlay(s.gtkApp, fid)
+                const selfRef15 = selfRef16.share()
+                made.SetOnAppLaunched(fn() void capture($selfRef15) { selfRef15.notifyAppLaunched() })
+                const closedFid = text.Copy(fid)
+                const selfRef14 = selfRef16.share()
+                discard made.OnClosed(fn() void capture($selfRef14, $closedFid) {
+                        selfRef14.change(fn(&state appLauncherGridState) void capture(closedFid) {
+                                discard state.folderOverlays.Remove(closedFid)
+                            })
+                        discard selfRef14.Box.GrabFocus()
+                    })
+                selfRef16.change(fn(&state appLauncherGridState) void capture(fid, made) {
+                        state.folderOverlays.Set(text.Copy(fid), made)
+                    })
+                chosen = .Some(made)
+            }
+            const overlay = chosen else { return }
+            overlay.OpenOverlay()
+        })
+        const selfRef13 = self.share()
+        discard fb.OnDropApp(fn(drop AppFolderDrop) void capture($selfRef13) {
+            if text.StartsWith(drop.AppId, "folder:") return
+            if text.StartsWith(drop.AppId, "widget:") return
+            const appSystem = AppSystemDefault()
+            appSystem.AddAppToFolder(drop.FolderId, drop.AppId)
+        })
+        fb
+    }
+
+    fn createAppButton(self, app gio.AppInfo, appId String) sit.Button {
+        const btn = sit.NewButton()
+        const current = self.state() else { return btn }
+        const iconSize = current.iconSize
+        const cellW = current.cellW
+        const cellH = current.cellH
+        const labelLines = current.labelLines
+        btn.AddCssClass("app-grid-item")
+        sinty.SetWidgetData(btn, "app_id", appId)
+        btn.SetHasFrame(false)
+        btn.SetHexpand(true)
+        btn.SetVexpand(true)
+        btn.SetHalign(.Fill)
+        btn.SetValign(.Fill)
+        btn.SetSizeRequest(cellW, cellH)
+        var spacing = 12
+        if iconSize < 64 { spacing = 6 }
+        const box = sit.NewBox(.Vertical, spacing)
+        box.SetHalign(.Center)
+        box.SetValign(.Center)
+        const img = sit.NewImage()
+        img.SetPixelSize(iconSize)
+        img.SetHalign(.Center)
+        img.SetValign(.Center)
+        self.loadAppIcon(img, app.GetIcon())
+        sinty.AttachIconHover(btn, img)
+        const imgBin = sinty.NewMotionBin(img)
+        imgBin.Widget.SetHalign(.Center)
+        imgBin.Widget.SetValign(.Center)
+        sinty.AttachIconPress(btn, fn() Option<sinty.MotionBin> capture(imgBin) {
+            .Some(imgBin)
+        }, fn() Option<sit.Image> capture(img) {
+                .Some(img)
+            })
+        box.Append(imgBin.Widget)
+        const label = sit.NewLabel(app.GetName())
+        label.SetMaxWidthChars(14)
+        label.SetEllipsize(.End)
+        label.SetWrap(labelLines > 1)
+        label.SetWrapMode(.WordChar)
+        label.SetLines(labelLines)
+        label.SetJustify(.Center)
+        label.SetXalign(0.5)
+        box.Append(label)
+        btn.SetChild(box)
+        const appIdCopy = text.Copy(appId)
+        const clickedApp = gio.CloneAppInfo(app)
+        const selfRef12 = self.share()
+        discard btn.OnClicked(fn() void capture($selfRef12, $appIdCopy, $clickedApp) {
+            selfRef12.notifyAppLaunching(.Some(text.Copy(appIdCopy)))
+            AppSystemLaunchApp(gio.CloneAppInfo(clickedApp), scol.NewVec<String>(), false)
+            selfRef12.notifyAppLaunched()
+        })
+        const rightClick = sit.NewGestureClick()
+        rightClick.SetButton(3)
+        const menuApp = gio.CloneAppInfo(app)
+        const selfRef11 = self.share()
+        discard rightClick.OnPressed(fn(n i32, x f64, y f64) void capture($selfRef11, rightClick, btn, $menuApp) {
+            discard n
+            const modifiers = rightClick.GetCurrentEventState()
+            const alt = (modifiers & sit.ModifierTypeAltMask()) != 0
+            discard rightClick.SetState(.Claimed)
+            selfRef11.showAppContextMenu(btn, gio.CloneAppInfo(menuApp), x, y, alt)
+        })
+        btn.AddController(rightClick)
+        const drag = sit.NewDragSource()
+        drag.SetActions(sit.DragActionMove())
+        const dragId = text.Copy(appId)
+        const selfRef10 = self.share()
+        discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture($selfRef10, $dragId) {
+            discard x
+            discard y
+            if !selfRef10.ReorderEnabled() return .None
+            .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(dragId)))
+        })
+        const selfRef9 = self.share()
+        discard drag.OnDragBegin(fn(d sit.Drag) void capture($selfRef9, drag, btn) {
+            discard d
+            match selfRef9.paintableFor(btn) {
+                Some(snap): {
+                    const hotX = snap.GetIntrinsicWidth() / 2
+                    const hotY = snap.GetIntrinsicHeight() / 2
+                    drag.SetIcon(.Some(snap), hotX, hotY)
+                }
+                None: {}
+            }
+            btn.AddCssClass("dragging")
+        })
+        discard drag.OnDragEnd(fn(d sit.Drag, deleteData bool) void capture(btn) {
+            discard d
+            discard deleteData
+            btn.RemoveCssClass("dragging")
+        })
+        btn.AddController(drag)
+        const drop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+        const capturedAppId = text.Copy(appId)
+        const selfRef8 = self.share()
+        discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture($selfRef8, btn, $capturedAppId) {
+            const dragged = value.GetString()
+            btn.RemoveCssClass("drop-target-hover")
+            btn.RemoveCssClass("drop-target-shift")
+            if dragged == "" || text.Equal(dragged, capturedAppId) return false
+            if text.StartsWith(dragged, "widget:") || text.StartsWith(dragged, "folder:") || !folderZone(btn, x, y) {
+                selfRef8.reorderRelativeTo(dragged, capturedAppId, .None)
+                return true
+            }
+            const folderName = selfRef8.generateFolderName(dragged, capturedAppId)
+            const appSystem = AppSystemDefault()
+            discard appSystem.CreateFolder(folderName, capturedAppId, dragged)
+            true
+        })
+        discard drop.OnMotion(fn(x f64, y f64) u32 capture(btn) {
+            const folder = folderZone(btn, x, y)
+            if folder {
+                btn.AddCssClass("drop-target-hover")
+                btn.RemoveCssClass("drop-target-shift")
+            } else {
+                btn.AddCssClass("drop-target-shift")
+                btn.RemoveCssClass("drop-target-hover")
+            }
+            sit.DragActionMove()
+        })
+        discard drop.OnLeave(fn() void capture(btn) {
+            btn.RemoveCssClass("drop-target-hover")
+            btn.RemoveCssClass("drop-target-shift")
+        })
+        btn.AddController(drop)
+        btn
+    }
+
+    fn loadAppIcon(self, img sit.Image, icon Option<gio.Icon>) void {
+        const display = sit.DisplayGetDefault() else {
+            img.SetFromIconName("application-x-executable")
+            return
+        }
+        const theme = sit.IconThemeGetForDisplay(display)
+        const iconSize = self.IconSize()
+        const scale = self.iconScale()
+        var fallback = text.Copy("application-x-executable")
+        var fileOpt Option<String> = .None
+        var isFile = false
+        match icon {
+            Some(given): {
+                match given {
+                    File(path): {
+                        fileOpt = .Some(text.Copy(path))
+                        isFile = true
+                    }
+                    Themed(themed): {
+                        var found = false
+                        themed.Names().Each(fn(index i32, name String) void capture(theme, &fallback, &found) {
+                            discard index
+                            if found return
+                            if theme.HasIcon(name) {
+                                fallback = text.Copy(name)
+                                found = true
+                            }
+                        })
+                    }
+                    Bytes(_): {
+                        match gio.IconCopy(given) {
+                            Some(copied): img.SetFromGicon($copied)
+                            None: {}
+                        }
+                        return
+                    }
+                }
+            }
+            None: {}
+        }
+        if fileOpt.IsNone() && !text.EndsWith(fallback, "-symbolic") {
+            const looked = theme.LookupIcon(fallback, [], iconSize, scale, .None, 0)
+            match looked.GetFile() {
+                Some(path): { fileOpt = .Some(text.Copy(path)) }
+                None: {}
+            }
+        }
+        const path = fileOpt else {
+            img.SetFromIconName(fallback)
+            return
+        }
+        sinty.IconMotionSetSource(img, .Some(text.Copy(path)))
+        var uri = text.Copy(path)
+        match gio.FilePathUri(path) {
+            Some(found): { uri = text.Copy(found) }
+            None: {}
+        }
+        const key = gio.StrdupPrintf("%s@%d", [gio.PrintfS(uri), gio.PrintfD(i64.From(iconSize * scale))])
+        var cached Option<sit.Texture> = .None
+        appLauncherIconTextures.Edit(fn(&table scol.Map<sit.Texture>) void capture(key, &cached) {
+            discard table.Visit(key, fn(found sit.Texture) void capture(&cached) { cached = .Some(found) })
+        })
+        match cached {
+            Some(texture): {
+                img.SetFromPaintable(texture)
+                return
+            }
+            None: {}
+        }
+        if isFile {
+            var fallbackIcon = gio.Icon.File(text.Copy(path))
+            var taken = fallbackIcon
+            match gio.IconToString(&taken) {
+                Some(serialized): { sinty.SetWidgetData(img, "icon-fallback-gicon", serialized) }
+                None: {}
+            }
+        } else {
+            sinty.SetWidgetData(img, "icon-fallback-name", fallback)
+        }
+        var existing = false
+        appLauncherIconWaiters.Edit(fn(&table scol.Map<scol.Vec<sit.Image>>) void capture(key, img, &existing) {
+            if table.Has(key) {
+                discard table.Edit(key, fn(&list scol.Vec<sit.Image>) void capture(img) { list.Push(img) })
+                existing = true
+                return
+            }
+            var list = scol.NewVec<sit.Image>()
+            list.Push(img)
+            table.Set(text.Copy(key), $list)
+        })
+        if existing return
+        const deliverKey = text.Copy(key)
+        const local = iconLocalPath(path) else {
+            deliverIcon(deliverKey, .None)
+            return
+        }
+        ShellLoadScaledTextureAsync(local, iconSize * scale, iconSize * scale, fn(texture Option<sit.Texture>) void capture($deliverKey) {
+            deliverIcon(deliverKey, texture)
+        })
+    }
+
+    fn iconScale(self) i32 {
+        var scale = math.MaxInt(1, self.Box.GetScaleFactor())
+        const display = sit.DisplayGetDefault() else { return scale }
+        var monitors = display.GetMonitors()
+        var index = 0
+        while index < monitors.Len() {
+            match monitors.At(index, fn(m sit.Monitor) sit.Monitor { m }) {
+                Some(monitor): { scale = math.MaxInt(scale, math.CeilInt(monitor.GetScale())) }
+                None: {}
+            }
+            index += 1
+        }
+        scale
+    }
+
+    fn commitDrop(self, item String, x f64, y f64) void {
+        const current = self.state() else { return }
+        const grid = current.grid
+        var targetKey Option<String> = .None
+        var c = grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            var hit = false
+            match child.ComputeBounds(grid) {
+                Some(bounds): {
+                    if x >= bounds.X && x <= bounds.X + bounds.Width && y >= bounds.Y && y <= bounds.Y + bounds.Height {
+                        targetKey = self.keyForWidget(child)
+                        hit = true
+                    }
+                }
+                None: {}
+            }
+            if hit { break }
+            c = child.GetNextSibling()
+        }
+        match targetKey {
+            Some(found): {
+                if !text.Equal(found, item) {
+                    self.reorderRelativeTo(item, found, .None)
+                    return
+                }
+            }
+            None: {}
+        }
+        const appSystem = current.appSystem
+        const order = appSystem.GetOrderedGridItems()
+        var finalOrder = scol.NewVec<String>()
+        order.Each(fn(index i32, value String) void capture(&finalOrder, item) {
+            discard index
+            if text.Equal(value, item) return
+            finalOrder.Push(text.Copy(value))
+        })
+        finalOrder.Push(text.Copy(item))
+        appSystem.SetGridOrderQuiet(finalOrder)
+        self.relayout()
+    }
+
+    fn keyForWidget(self, widget sit.Widget) Option<String> {
+        discard self
+        sinty.WidgetData(widget, "grid-key")
+    }
+
+    fn updateDropIndicator(self, x f64, y f64) void {
+        const current = self.state() else { return }
+        const grid = current.grid
+        var targetKey Option<String> = .None
+        var targetWidget Option<sit.WidgetRef> = .None
+        var c = grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            var hit = false
+            match child.ComputeBounds(grid) {
+                Some(bounds): {
+                    if x >= bounds.X && x <= bounds.X + bounds.Width && y >= bounds.Y && y <= bounds.Y + bounds.Height {
+                        targetKey = self.keyForWidget(child)
+                        targetWidget = .Some(child)
+                        hit = true
+                    }
+                }
+                None: {}
+            }
+            if hit { break }
+            c = child.GetNextSibling()
+        }
+        if sameOptionalText(targetKey, current.dropTargetKey) return
+        self.clearDropIndicator()
+        match targetWidget {
+            Some(found): {
+                match targetKey {
+                    Some(key): {
+                        found.AddCssClass("drop-target-here")
+                        self.change(fn(&state appLauncherGridState) void capture(key) {
+                            state.dropTargetKey = .Some(text.Copy(key))
+                        })
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn clearDropIndicator(self) void {
+        const current = self.state() else { return }
+        const keyOpt = copyGridStringOption(current.dropTargetKey)
+        const key = keyOpt else { return }
+        var c = current.grid.GetFirstChild()
+        while true {
+            const child = c else { break }
+            const childKey = self.keyForWidget(child)
+            var matches = false
+            match childKey {
+                Some(found): { matches = text.Equal(found, key) }
+                None: {}
+            }
+            if matches {
+                child.RemoveCssClass("drop-target-here")
+                break
+            }
+            c = child.GetNextSibling()
+        }
+        self.change(fn(&state appLauncherGridState) void { state.dropTargetKey = .None })
+    }
+
+    fn generateFolderName(self, appId1 String, appId2 String) String {
+        discard self
+        discard appId2
+        const appSystem = AppSystemDefault()
+        const app = appSystem.GetAppInfo(appId1) else { return "Folder" }
+        const categories = app.GetCategories() else { return "Folder" }
+        const parts = gio.StrSplit(categories, ";")
+        var result = "Folder"
+        var done = false
+        parts.Each(fn(index i32, category String) void capture(&result, &done) {
+            discard index
+            if done return
+            if !text.Equal(category, "GNOME") && !text.Equal(category, "GTK") && !text.Equal(category, "Application") && text.ByteLen(category) > 2 {
+                result = text.Copy(category)
+                done = true
+            }
+        })
+        result
+    }
+
+    fn showAppContextMenu(
+        self,
+        parent sit.Widget,
+        app gio.AppInfo,
+        x f64,
+        y f64,
+        altPressed bool
+    ) void {
+        var appIdValue = ""
+        var hasAppId = false
+        match app.GetId() {
+            Some(found): {
+                appIdValue = text.Copy(found)
+                hasAppId = true
+            }
+            None: {}
+        }
+        const menu = sinty.NewContextMenu(parent)
+        menu.PointAt(math.Int(x), math.Int(y))
+        const openApp = gio.CloneAppInfo(app)
+        const openId = text.Copy(appIdValue)
+        const selfRef7 = self.share()
+        menu.AddItem("Open", "system-run-symbolic", fn() void capture($selfRef7, $openApp, hasAppId, $openId) {
+            if hasAppId { selfRef7.notifyAppLaunching(.Some(text.Copy(openId))) }
+            AppSystemLaunchApp(gio.CloneAppInfo(openApp), scol.NewVec<String>(), false)
+            selfRef7.notifyAppLaunched()
+        })
+        const desktopApp = gio.CloneAppInfo(app)
+        menu.AddItem("Add to Desktop", "user-desktop-symbolic", fn() void capture($desktopApp) {
+            discard AppSystemAddAppToDesktop(desktopApp)
+        })
+        const current = self.state() else { return }
+        if current.onEditRequested.IsSome() && !current.editMode {
+            const selfRef6 = self.share()
+            menu.AddItem(gio.Gettext("Edit Home Screen"), "document-edit-symbolic", fn() void capture($selfRef6) {
+                selfRef6.notifyEditRequested()
+            })
+        }
+        menu.AddSeparator()
+        if altPressed {
+            match app.GetFilename() {
+                Some(path): {
+                    const entryPath = text.Copy(path)
+                    menu.AddItem("Go to Desktop Entry", "folder-open-symbolic", fn() void capture($entryPath) {
+                        const parentDir = gio.PathDirname(entryPath)
+                        if text.ByteLen(parentDir) == 0 { return }
+                        const cmd = ResolveCompanionBin("singularity-files") + " " + gio.ShellQuote(parentDir)
+                        gio.SpawnCommandLineAsync(cmd) else problem {
+                            sit.Warning("", "Failed to open desktop entry location: " + problem.Message)
+                            return
+                        }
+                    })
+                    menu.AddSeparator()
+                }
+                None: {}
+            }
+        }
+        if hasAppId {
+            const pinId = text.Copy(appIdValue)
+            const appSystem = AppSystemDefault()
+            if appSystem.IsPinned(pinId) {
+                menu.AddItem("Unpin from Dock", "list-remove-symbolic", fn() void capture(appSystem, $pinId) {
+                    appSystem.UnpinApp(pinId)
+                })
+            } else {
+                menu.AddItem("Pin to Dock", "starred-symbolic", fn() void capture(appSystem, $pinId) {
+                    appSystem.PinApp(pinId)
+                })
+            }
+        }
+        const uninstallOpt = AppSystemUninstallArgv(app)
+        match uninstallOpt {
+            Some(argv): {
+                menu.AddSeparator()
+                const uninstallApp = gio.CloneAppInfo(app)
+                const selfRef5 = self.share()
+                menu.AddItem(gio.Gettext("Uninstall"), "user-trash-symbolic", fn() void capture($selfRef5, $uninstallApp, $argv) {
+                    selfRef5.confirmUninstall(gio.CloneAppInfo(uninstallApp), argv)
+                })
+            }
+            None: {}
+        }
+        menu.Popup()
+    }
+
+    fn confirmUninstall(self, app gio.AppInfo, argv scol.Vec<String>) void {
+        discard self
+        const argvCopy = copyGridStringVec(argv)
+        const displayName = app.GetDisplayName()
+        const title = gio.StrdupPrintf(gio.Gettext("Uninstall %s?"), [gio.PrintfS(displayName)])
+        const activeApp = sit.ApplicationGetDefault() else { return }
+        const dialog = NewPowerConfirmDialog(
+            activeApp,
+            title,
+            "user-trash-symbolic",
+            gio.Gettext("The app and its files will be removed from this device."),
+            gio.Gettext("Uninstall"),
+            fn() void capture($argvCopy) {
+                discard sinty.LaunchSubprocess(argvCopy, 0, scol.NewVec<String>())
+            },
+            false
+        )
+        dialog.Dialog.OpenDialog()
+    }
+
+    fn insertAnchor(self) Option<String> {
+        const current = self.state() else { return .None }
+        if current.insertPage < 0 return .None
+        pageLookup(current.pageFirstKeys, current.insertPage)
+    }
+
+    fn ShowWidgetPicker(self, parent sit.Widget, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(parent)
+        if x >= 0.0 && y >= 0.0 {
+            menu.PointAt(math.Int(x), math.Int(y))
+        }
+        const registry = sinty.OverviewWidgetRegistryDefault()
+        const providers = registry.List()
+        if providers.Len() == 0 {
+            menu.AddItem("No widgets available", "dialog-information-symbolic", fn() void {})
+        } else {
+            const selfRef4 = self.share()
+            providers.Each(fn(index i32, provider sinty.OverviewWidgetProvider) void capture($selfRef4, menu) {
+                discard index
+                const pid = provider.Id()
+                const sizes = provider.SupportedSizes()
+                if sizes.Len() <= 1 {
+                    var only = sinty.NewWidgetSize(2, 2)
+                    if sizes.Len() == 1 {
+                        sizes.Visit(0, fn(size sinty.WidgetSize) void capture(&only) { only = size })
+                    }
+                    const w = only.W
+                    const h = only.H
+                    const displayName = provider.DisplayName()
+                    const iconName = provider.IconName()
+                    const label = gio.StrdupPrintf(gio.Gettext("%s (%dx%d)"), [
+                            gio.PrintfS(displayName),
+                            gio.PrintfD(i64.From(w)),
+                            gio.PrintfD(i64.From(h))
+                        ])
+                    const itemPid = text.Copy(pid)
+                    const selfRef3 = selfRef4.share()
+                    menu.AddItem(label, iconName, fn() void capture($selfRef3, $itemPid, w, h) {
+                            const appSystem = AppSystemDefault()
+                            appSystem.AddOverviewWidget(itemPid, w, h, "", selfRef3.insertAnchor())
+                        })
+                    return
+                }
+                const sizesMenu = menu.AddSubmenu(provider.DisplayName(), provider.IconName())
+                const menuPid = text.Copy(pid)
+                const selfRef2 = selfRef4.share()
+                sizes.Each(fn(index i32, size sinty.WidgetSize) void capture($selfRef2, sizesMenu, menuPid) {
+                        discard index
+                        const w = size.W
+                        const h = size.H
+                        const label = gio.StrdupPrintf(gio.Gettext("%dx%d"), [
+                                gio.PrintfD(i64.From(w)),
+                                gio.PrintfD(i64.From(h))
+                            ])
+                        const itemPid = text.Copy(menuPid)
+                        const selfRef1 = selfRef2.share()
+                        sizesMenu.AddItem(label, "", fn() void capture($selfRef1, $itemPid, w, h) {
+                                const appSystem = AppSystemDefault()
+                                appSystem.AddOverviewWidget(itemPid, w, h, "", selfRef1.insertAnchor())
+                            })
+                    })
+            })
+        }
+        menu.Popup()
+    }
+
+    fn share(self) AppLauncherGrid { AppLauncherGrid { Box = self.Box } }
+
+    /// Returns the underlying widget reference.
+    fn AsWidget(self) sit.WidgetRef { self.Box.AsWidget() }
+}
+
+fn NewAppLauncherGrid(app sit.Application, iconSize i32, columns i32, spacing i32) AppLauncherGrid {
+    const box = sit.NewBox(.Vertical, 0)
+    const grid = sit.NewGrid()
+    const spacingPx = spacingWord(spacing)
+    grid.SetRowSpacing(spacingPx)
+    grid.SetColumnSpacing(spacingPx)
+    grid.SetHalign(.Center)
+    grid.SetValign(.Start)
+    grid.AddCssClass("app-grid")
+    grid.SetRowHomogeneous(true)
+    grid.SetColumnHomogeneous(true)
+    box.SetHalign(.Center)
+    var cellW = iconSize + 136
+    var cellH = iconSize + 136
+    if iconSize < 64 {
+        box.AddCssClass("menu-mode")
+        grid.SetColumnSpacing(8)
+        grid.SetRowSpacing(8)
+        cellW = iconSize + 6
+        cellH = iconSize + 26
+    }
+    const gridOverlay = sit.NewOverlay()
+    gridOverlay.SetHalign(.Center)
+    gridOverlay.SetChild(grid)
+    const resizeFrame = NewResizeFrame()
+    gridOverlay.AddOverlay(resizeFrame.Widget)
+    gridOverlay.SetMeasureOverlay(resizeFrame.Widget, false)
+    gridOverlay.SetClipOverlay(resizeFrame.Widget, false)
+    box.Append(gridOverlay)
+    const launcher = AppLauncherGrid { Box = box }
+    const key = launcher.key()
+    const appSystem = AppSystemDefault()
+    appLauncherGrids.Edit(fn(&table scol.Map<appLauncherGridState>) void capture(key, grid, gridOverlay, resizeFrame, appSystem, app, iconSize, columns, cellW, cellH) {
+        table.Set(text.Copy(key), appLauncherGridState {
+            kindFilter = .All
+            fillHorizontally = false
+            fillHorizontallyNotify = sinty.NewHandlers()
+            pageRows = 0
+            reorderEnabled = true
+            clipCells = true
+            labelLines = 2
+            pageCount = 1
+            lastRow = 0
+            grid = grid
+            gridOverlay = gridOverlay
+            resizeFrame = resizeFrame
+            resizeScrollSig = .None
+            resizeAdj = .None
+            resizeOverlay = .None
+            resizeHandles = scol.NewVec<sit.WidgetRef>()
+            appSystem = appSystem
+            gtkApp = app
+            iconSize = iconSize
+            columns = columns
+            maxColumns = 0
+            columnSlot = 0
+            viewportHint = 0
+            lastAvail = 0
+            cellW = cellW
+            cellH = cellH
+            resizeModeIid = .None
+            dropTargetKey = .None
+            folderOverlays = scol.NewMap<AppFolderOverlay>()
+            onAppLaunched = .None
+            onAppLaunching = .None
+            needsRepopulate = true
+            inPopulate = false
+            pendingWidgets = scol.NewVec<pendingWidget>()
+            pendingSource = 0
+            buildKeys = scol.NewVec<String>()
+            buildIndex = 0
+            occ = scol.NewVec<bool>()
+            pageFirstKeys = scol.NewMap<String>()
+            pageLastKeys = scol.NewMap<String>()
+            insertPage = -1
+            onEditRequested = .None
+            onPageCountChanged = .None
+            widgetChromes = scol.NewVec<widgetChrome>()
+            editMode = false
+            occRows = 0
+            buildSource = 0
+            revealRows = -1
+            revealFirstRow = 0
+            revealCount = 0
+            appsChangedId = 0
+            foldersChangedId = 0
+            registryChangedId = 0
+            themeChanged = .None
+        })
+    })
+    const emptyDrop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+    discard emptyDrop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(launcher, gridOverlay, grid) {
+        const dragged = value.GetString()
+        if dragged == "" || !launcher.ReorderEnabled() return false
+        var gx = x
+        match gridOverlay.ComputePoint(grid, x, y) {
+            Some(point): { gx = point[0] }
+            None: {}
+        }
+        launcher.DropOnEmpty(dragged, gx)
+    })
+    gridOverlay.AddController(emptyDrop)
+    const drop = sit.NewDropTarget("gchararray", sit.DragActionMove())
+    discard drop.OnMotion(fn(x f64, y f64) u32 capture(launcher) {
+        launcher.updateDropIndicator(x, y)
+        sit.DragActionMove()
+    })
+    discard drop.OnLeave(fn() void capture(launcher) { launcher.clearDropIndicator() })
+    discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(launcher) {
+        launcher.clearDropIndicator()
+        const item = value.GetString()
+        if item == "" return false
+        const copy = text.Copy(item)
+        const dx = x
+        const dy = y
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(launcher, $copy, dx, dy) {
+                launcher.commitDrop(copy, dx, dy)
+                false
+            })
+        true
+    })
+    grid.AddController(drop)
+    const bgClick = sit.NewGestureClick()
+    bgClick.SetButton(1)
+    bgClick.SetPropagationPhase(.Bubble)
+    discard bgClick.OnPressed(fn(n i32, x f64, y f64) void capture(launcher, grid) {
+        discard n
+        const current = launcher.state() else { return }
+        const modeOpt = copyGridStringOption(current.resizeModeIid)
+        const mode = modeOpt else { return }
+        const modeKey = "widget:" + mode
+        const gridKey = sinty.WidgetKey(grid)
+        const hit = grid.Pick(x, y, sit.PickFlagsDefault())
+        var walk = hit
+        while true {
+            const widget = walk else { break }
+            if text.Equal(sinty.WidgetKey(widget), gridKey) { break }
+            match sinty.WidgetData(widget, "grid-key") {
+                Some(key): {
+                    if text.Equal(key, modeKey) { return }
+                }
+                None: {}
+            }
+            walk = widget.GetParent()
+        }
+        launcher.clearResizeChrome()
+    })
+    grid.AddController(bgClick)
+    const keyController = sit.NewEventControllerKey()
+    discard keyController.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(launcher) {
+        discard code
+        discard state
+        if keyval == 65307 {
+            const current = launcher.state() else { return false }
+            if current.resizeModeIid.IsSome() {
+                launcher.clearResizeChrome()
+                return true
+            }
+        }
+        false
+    })
+    box.AddController(keyController)
+    const appsId = appSystem.OnAppsChanged(fn() void capture(launcher) { launcher.onAppsChanged() })
+    const foldersId = appSystem.OnFoldersChanged(fn() void capture(launcher) { launcher.onAppsChanged() })
+    launcher.change(fn(&state appLauncherGridState) void capture(appsId, foldersId) {
+        state.appsChangedId = appsId
+        state.foldersChangedId = foldersId
+    })
+    match sit.DisplayGetDefault() {
+        Some(display): {
+            const theme = sit.IconThemeGetForDisplay(display)
+            const subscription = theme.OnChanged(fn() void capture(launcher) {
+                appLauncherIconTextures.Edit(fn(&table scol.Map<sit.Texture>) void { table.Clear() })
+                launcher.onAppsChanged()
+            })
+            launcher.change(fn(&state appLauncherGridState) void capture(subscription) {
+                state.themeChanged = .Some(subscription)
+            })
+        }
+        None: {}
+    }
+    const registry = sinty.OverviewWidgetRegistryDefault()
+    const registryId = registry.OnChanged(fn() void capture(launcher) { launcher.onAppsChanged() })
+    launcher.change(fn(&state appLauncherGridState) void capture(registryId) {
+        state.registryChangedId = registryId
+    })
+    if SafeModeDefault().Allows(.CustomWidgets) { registry.LoadManifests() }
+    discard box.OnDestroy(fn() void capture(launcher, $key) {
+        const current = launcher.state() else { return }
+        if current.buildSource != 0 { discard sit.RemoveSource(current.buildSource) }
+        if current.pendingSource != 0 { discard sit.RemoveSource(current.pendingSource) }
+        current.appSystem.DisconnectAppsChanged(current.appsChangedId)
+        current.appSystem.DisconnectFoldersChanged(current.foldersChangedId)
+        sinty.OverviewWidgetRegistryDefault().DisconnectChanged(current.registryChangedId)
+        match current.themeChanged {
+            Some(subscription): subscription.Cancel()
+            None: {}
+        }
+        current.resizeHandles.Each(fn(index i32, handle sit.WidgetRef) void {
+                discard index
+                const handleKey = sinty.WidgetKey(handle)
+                appLauncherGridResizeHandles.Edit(fn(&table scol.Map<resizeHandleDragState>) void capture(handleKey) {
+                        discard table.Remove(handleKey)
+                    })
+            })
+        appLauncherGrids.Edit(fn(&table scol.Map<appLauncherGridState>) void capture(key) {
+                discard table.Remove(key)
+            })
+    })
+    launcher
+}

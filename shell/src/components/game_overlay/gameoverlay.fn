@@ -1,0 +1,756 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text as text
+import std.shared
+import std.format as format
+
+fn gameOverlayNotificationCount() i32 { 3 }
+
+@threadlocal
+var gameOverlayInstance Option<GameOverlay> = .None
+
+@threadlocal
+var gameOverlayPlayingSince i64 = 0
+
+@threadlocal
+var gameOverlayClockId u32 = 0
+
+@threadlocal
+var gameOverlayClosing bool = false
+
+fn gameOverlayGetPlayingSince() i64 {
+    gameOverlayPlayingSince.Edit(fn(&v i64) i64 { v + 0 })
+}
+fn gameOverlaySetPlayingSince(val i64) void {
+    gameOverlayPlayingSince.Edit(fn(&v i64) void capture(val) { v = val })
+}
+fn gameOverlayGetClockId() u32 {
+    gameOverlayClockId.Edit(fn(&v u32) u32 { v + 0 })
+}
+fn gameOverlaySetClockId(val u32) void {
+    gameOverlayClockId.Edit(fn(&v u32) void capture(val) { v = val })
+}
+fn gameOverlayIsClosing() bool {
+    gameOverlayClosing.Edit(fn(&v bool) bool { if v { return true }
+        false })
+}
+fn gameOverlaySetClosing(val bool) void {
+    gameOverlayClosing.Edit(fn(&v bool) void capture(val) { v = val })
+}
+
+/// GameOverlaySetup registers shortcut and fullscreen hooks for GameOverlay.
+fn gameOverlayCurrent() Option<GameOverlay> {
+    var found Option<GameOverlay> = .None
+    gameOverlayInstance.Edit(fn(&v Option<GameOverlay>) void capture(&found) {
+        match v {
+            Some(ov): { found = .Some(ov.share()) }
+            None: {}
+        }
+    })
+    found
+}
+
+/// GameOverlaySetup registers shortcut and fullscreen hooks for GameOverlay.
+fn GameOverlaySetup(app sit.Application) void {
+    const mon = SystemMonitorDefault()
+    const appCopy = app
+    mon.Shortcuts().OnGameOverlayTriggered(fn() void capture(appCopy) {
+        const inst = gameOverlayInstance.Edit(fn(&v Option<GameOverlay>) Option<GameOverlay> capture(appCopy) {
+            if v.IsSome() {
+                var current Option<GameOverlay> = .None
+                match v {
+                    Some(ov): { current = .Some(ov.share()) }
+                    None: {}
+                }
+                return current
+            }
+            const created = NewGameOverlay(appCopy)
+            v = .Some(created.share())
+            .Some(created)
+        }) else { return }
+        inst.Toggle()
+    })
+    AppSystemDefault().OnAnyFullscreenChanged(fn() void {
+        if AppSystemDefault().IsFocusedWindowFullscreen() {
+            if gameOverlayGetPlayingSince() == 0 {
+                gameOverlaySetPlayingSince(gio.GetMonotonicTime())
+                gameOverlayRemindShortcut()
+            }
+        } else {
+            gameOverlaySetPlayingSince(0)
+        }
+    })
+}
+
+fn gameOverlayRemindShortcut() void {
+    match gameOverlayCurrent() {
+        Some(ov): {
+            if ov.Window.GetVisible() {
+                return
+            }
+        }
+        None: {}
+    }
+    const accel = SystemMonitorDefault().Shortcuts().AcceleratorLabel("toggle_game_overlay")
+    if shellStrLen(accel) == 0 {
+        return
+    }
+    sinty.OsdOverlayDefault().ShowOsd("applications-games-symbolic", -1, shellFormatStr("%s opens the game overlay", accel))
+}
+
+fn gameModeStateText(gm services.GameModeManager) String {
+    if !gm.Available() {
+        return gio.Gettext("Not available")
+    }
+    if gm.Requested() {
+        return gio.Gettext("Active")
+    }
+    var msg = gio.Gettext("Off")
+    if gm.HeldElsewhere() {
+        msg = gio.Gettext("On for the game")
+    }
+    msg
+}
+
+/// NewGameOverlay constructs the GameOverlay layer-shell window.
+fn NewGameOverlay(app sit.Application) GameOverlay {
+    const win = sit.NewWindow()
+    win.SetApplication(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-game-overlay")
+    sit.LayerSetLayer(win, sit.LayerShellLayer.Overlay)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Top, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Bottom, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Left, true)
+    sit.LayerSetAnchor(win, sit.LayerShellEdge.Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, sit.LayerShellKeyboardMode.Exclusive)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("game-overlay")
+
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const root = sit.NewBox(sit.Orientation.Vertical, 0)
+    root.AddCssClass("game-overlay-stage")
+
+    const topRev = sit.NewRevealer()
+    topRev.SetTransitionType(sit.RevealerTransitionType.SlideDown)
+    topRev.SetTransitionDuration(sinty.DurationMs(sinty.Duration.Large()))
+
+    const bottomRev = sit.NewRevealer()
+    bottomRev.SetTransitionType(sit.RevealerTransitionType.SlideUp)
+    bottomRev.SetTransitionDuration(sinty.DurationMs(sinty.Duration.Large()))
+
+    const notesBox = sit.NewBox(sit.Orientation.Vertical, 10)
+    notesBox.AddCssClass("game-overlay-notes")
+
+    const clockLbl = sit.NewLabel("")
+    clockLbl.AddCssClass("game-overlay-clock")
+    clockLbl.SetXalign(1.0)
+
+    const dateLbl = sit.NewLabel("")
+    dateLbl.AddCssClass("game-overlay-sub")
+    dateLbl.SetXalign(1.0)
+
+    const batteryLbl = sit.NewLabel("")
+    batteryLbl.AddCssClass("game-overlay-sub")
+    batteryLbl.SetXalign(1.0)
+
+    const appTitle = sit.NewLabel("")
+    appTitle.AddCssClass("game-overlay-app")
+    appTitle.SetXalign(0.0)
+    appTitle.SetEllipsize(sit.EllipsizeMode.End)
+    appTitle.SetMaxWidthChars(36)
+
+    const appSub = sit.NewLabel("")
+    appSub.AddCssClass("game-overlay-sub")
+    appSub.SetXalign(0.0)
+
+    const appIcon = sit.NewImage()
+    appIcon.SetPixelSize(56)
+
+    const firstTile = sit.NewButton()
+
+    var ov = GameOverlay {
+        Window = win
+        TopRevealer = topRev
+        BottomRevealer = bottomRev
+        NotesBox = notesBox
+        ClockLabel = clockLbl
+        DateLabel = dateLbl
+        BatteryLabel = batteryLbl
+        AppTitleLabel = appTitle
+        AppSubLabel = appSub
+        AppIcon = appIcon
+        FirstTile = firstTile
+        Settings = settings
+    }
+
+    topRev.SetChild(ov.buildTop())
+    root.Append(topRev)
+
+    const spacer = sit.NewBox(sit.Orientation.Vertical, 0)
+    spacer.SetVexpand(true)
+    const dismiss = sit.NewGestureClick()
+    const ovShare12 = ov.share()
+    dismiss.OnReleased(fn(n i32, x f64, y f64) void capture($ovShare12) {
+        discard n
+        discard x
+        discard y
+        ovShare12.closeOverlay()
+    })
+    spacer.AddController(dismiss)
+    root.Append(spacer)
+
+    bottomRev.SetChild(ov.buildBottom())
+    root.Append(bottomRev)
+    win.SetChild(root)
+
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(sit.PropagationPhase.Capture)
+    const ovShare11 = ov.share()
+    keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture($ovShare11) {
+        discard code
+        discard state
+        if keyval == sit.KeyEscape() || keyval == sit.KeyBackSpace() {
+            ovShare11.closeOverlay()
+            return true
+        }
+        false
+    })
+    win.AddController(keys)
+    ov
+}
+
+/// GameOverlay provides the in-game quick settings, clock, notifications and media controls.
+fn gameOverlaySyncTile(b sit.Button, s sit.Label, on shared.Shared<fn() bool>, textSource shared.Shared<fn() String>) void {
+    var label = ""
+    textSource.With(fn(cb fn() String) void capture(&label) { label = cb() })
+    s.SetText(label)
+    var active = false
+    on.With(fn(cb fn() bool) void capture(&active) { active = cb() })
+    if active {
+        b.AddCssClass("on")
+    } else {
+        b.RemoveCssClass("on")
+    }
+}
+
+struct GameOverlay {
+    Window sit.Window
+    TopRevealer sit.Revealer
+    BottomRevealer sit.Revealer
+    NotesBox sit.Box
+    ClockLabel sit.Label
+    DateLabel sit.Label
+    BatteryLabel sit.Label
+    AppTitleLabel sit.Label
+    AppSubLabel sit.Label
+    AppIcon sit.Image
+    FirstTile sit.Button
+    Settings gio.Settings
+
+    fn share(self) GameOverlay {
+        GameOverlay {
+            Window = self.Window
+            TopRevealer = self.TopRevealer
+            BottomRevealer = self.BottomRevealer
+            NotesBox = self.NotesBox
+            ClockLabel = self.ClockLabel
+            DateLabel = self.DateLabel
+            BatteryLabel = self.BatteryLabel
+            AppTitleLabel = self.AppTitleLabel
+            AppSubLabel = self.AppSubLabel
+            AppIcon = self.AppIcon
+            FirstTile = self.FirstTile
+            Settings = self.Settings
+        }
+    }
+
+    /// Toggle opens or closes the GameOverlay.
+    fn Toggle(self) void {
+        if self.Window.GetVisible() && !gameOverlayIsClosing() {
+            self.closeOverlay()
+        } else {
+            self.openOverlay()
+        }
+    }
+
+    fn openOverlay(self) void {
+        gameOverlaySetClosing(false)
+        self.refreshApp()
+        self.refreshClock()
+        self.refreshNotifications()
+        const ov = self.share()
+        if gameOverlayGetClockId() == 0 {
+            const ovShare10 = ov.share()
+            gameOverlaySetClockId(sit.AddTimeoutSeconds(sit.PriorityDefault(), 15, fn() bool capture($ovShare10) {
+                ovShare10.refreshClock()
+                ovShare10.refreshApp()
+                true
+            }))
+        }
+        self.Window.Present()
+        self.TopRevealer.SetRevealChild(true)
+        self.BottomRevealer.SetRevealChild(true)
+        self.Window.AddCssClass("shown")
+        const ovShare9 = ov.share()
+        sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($ovShare9) {
+            ovShare9.FirstTile.GrabFocus()
+            false
+        })
+    }
+
+    fn closeOverlay(self) void {
+        if gameOverlayIsClosing() {
+            return
+        }
+        gameOverlaySetClosing(true)
+        self.Window.RemoveCssClass("shown")
+        self.TopRevealer.SetRevealChild(false)
+        self.BottomRevealer.SetRevealChild(false)
+        if gameOverlayGetClockId() != 0 {
+            sit.RemoveSource(gameOverlayGetClockId())
+            gameOverlaySetClockId(0)
+        }
+        const ov = self.share()
+        const ovShare8 = ov.share()
+        sit.AddTimeout(sit.PriorityDefault(), sinty.DurationMs(sinty.Duration.Large()), fn() bool capture($ovShare8) {
+            if gameOverlayIsClosing() {
+                CloseLayerWindow(ovShare8.Window)
+            }
+            gameOverlaySetClosing(false)
+            false
+        })
+    }
+
+    fn buildTop(self) sit.WidgetRef {
+        const bar = sit.NewBox(sit.Orientation.Horizontal, 24)
+        bar.AddCssClass("game-overlay-top")
+
+        const app = sit.NewBox(sit.Orientation.Horizontal, 16)
+        app.SetValign(sit.Align.Start)
+        app.Append(self.AppIcon)
+
+        const appText = sit.NewBox(sit.Orientation.Vertical, 2)
+        appText.SetValign(sit.Align.Center)
+        appText.Append(self.AppTitleLabel)
+        appText.Append(self.AppSubLabel)
+        app.Append(appText)
+        app.SetHexpand(true)
+        bar.Append(app)
+
+        const right = sit.NewBox(sit.Orientation.Vertical, 14)
+        right.SetHalign(sit.Align.End)
+        const timeBox = sit.NewBox(sit.Orientation.Vertical, 0)
+        timeBox.SetHalign(sit.Align.End)
+        timeBox.Append(self.ClockLabel)
+        timeBox.Append(self.DateLabel)
+        timeBox.Append(self.BatteryLabel)
+        right.Append(timeBox)
+        right.Append(self.NotesBox)
+        bar.Append(right)
+        bar.AsWidget()
+    }
+
+    fn buildBottom(self) sit.WidgetRef {
+        const area = sit.NewBox(sit.Orientation.Vertical, 18)
+        area.AddCssClass("game-overlay-bottom")
+
+        const tiles = sit.NewBox(sit.Orientation.Horizontal, 16)
+        tiles.SetHalign(sit.Align.Center)
+
+        const gm = services.GameModeManagerDefault()
+        self.populateTile(self.FirstTile, "applications-games-symbolic", gio.Gettext("Game Mode"),
+            fn() bool capture(gm) { gm.Active() },
+            fn() String capture(gm) { gameModeStateText(gm) },
+            fn() void capture(gm) {
+                if gm.Requested() {
+                    gm.Deactivate()
+                } else {
+                    gm.Activate("overlay")
+                }
+            })
+        self.FirstTile.SetSensitive(gm.Available())
+        tiles.Append(self.FirstTile)
+
+        const ov = self.share()
+        if shellStrLen(shellFindProgramInPath("mangohud")) > 0 {
+            const ovShare5 = ov.share()
+            const ovShare6 = ov.share()
+            const ovShare7 = ov.share()
+            const mhTile = self.makeTile("utilities-system-monitor-symbolic", gio.Gettext("Performance Overlay"),
+                fn() bool capture($ovShare7) { ovShare7.Settings.GetBoolean("mangohud-auto") },
+                fn() String capture($ovShare6) {
+                    var lbl = gio.Gettext("Off")
+                    if ovShare6.Settings.GetBoolean("mangohud-auto") {
+                        lbl = gio.Gettext("From next launch")
+                    }
+                    lbl
+                },
+                fn() void capture($ovShare5) {
+                    ovShare5.Settings.SetBoolean("mangohud-auto", !ovShare5.Settings.GetBoolean("mangohud-auto"))
+                })
+            tiles.Append(mhTile)
+        }
+
+        const ovShare2 = ov.share()
+        const ovShare3 = ov.share()
+        const ovShare4 = ov.share()
+        const tearTile = self.makeTile("video-display-symbolic", gio.Gettext("Allow Tearing"),
+            fn() bool capture($ovShare4) { ovShare4.Settings.GetBoolean("allow-tearing") },
+            fn() String capture($ovShare3) {
+                var lbl = gio.Gettext("Off")
+                if ovShare3.Settings.GetBoolean("allow-tearing") {
+                    lbl = gio.Gettext("Lower input lag")
+                }
+                lbl
+            },
+            fn() void capture($ovShare2) {
+                ovShare2.Settings.SetBoolean("allow-tearing", !ovShare2.Settings.GetBoolean("allow-tearing"))
+            })
+        tiles.Append(tearTile)
+
+        const focus = FocusManagerDefault()
+        const focusTile = self.makeTile("notifications-disabled-symbolic", gio.Gettext("Focus"),
+            fn() bool capture(focus) { focus.State().Active() },
+            fn() String capture(focus) {
+                var lbl = gio.Gettext("Off")
+                if focus.State().Active() {
+                    lbl = gio.Gettext("Notifications held")
+                }
+                lbl
+            },
+            fn() void capture(focus) { focus.Toggle() })
+        tiles.Append(focusTile)
+
+        const ppm = SystemMonitorDefault().PowerProfiles()
+        if ppm.Available() {
+            const pwrTile = self.makeTile("power-profile-performance-symbolic", gio.Gettext("Power"),
+                fn() bool capture(ppm) { ppm.ActiveProfile() == "performance" },
+                fn() String capture(ppm) {
+                    if ppm.ActiveProfile() == "performance" {
+                        return gio.Gettext("Performance")
+                    }
+                    if ppm.ActiveProfile() == "power-saver" {
+                        return gio.Gettext("Power Saver")
+                    }
+                    gio.Gettext("Balanced")
+                },
+                fn() void capture(ppm) {
+                    var target = "performance"
+                    if ppm.ActiveProfile() == "performance" {
+                        target = "balanced"
+                    }
+                    ppm.SetProfile(target)
+                })
+            tiles.Append(pwrTile)
+        }
+
+        const ovShare1 = ov.share()
+        const shot = self.makeTile("camera-photo-symbolic", gio.Gettext("Screenshot"),
+            fn() bool { false },
+            fn() String { gio.Gettext("Whole screen") },
+            fn() void capture($ovShare1) {
+                ovShare1.closeOverlay()
+                sit.AddTimeout(sit.PriorityDefault(), sinty.DurationMs(sinty.Duration.Large()) + 120, fn() bool {
+                        SystemMonitorDefault().Shortcuts().ExecuteAction("screenshot_tool")
+                        false
+                    })
+            })
+        tiles.Append(shot)
+        area.Append(tiles)
+
+        const sliders = sit.NewBox(sit.Orientation.Horizontal, 28)
+        sliders.AddCssClass("game-overlay-sliders")
+        sliders.SetHalign(sit.Align.Center)
+
+        const audio = SystemMonitorDefault().Audio()
+        const volImg = sit.NewImageFromIconName(audio.IconName())
+        volImg.SetPixelSize(20)
+        const volScale = sit.NewScaleWithRange(sit.Orientation.Horizontal, 0.0, audio.MaxVolume(), 1.0)
+        volScale.SetDrawValue(false)
+        volScale.SetSizeRequest(260, -1)
+        volScale.SetValue(audio.Volume())
+        discard volScale.OnValueChanged(fn() void capture(audio, volScale) {
+            audio.UpdateVolume(volScale.GetValue())
+        })
+        audio.OnStateChanged(fn() void capture(audio, volImg, volScale) {
+            var diff = volScale.GetValue() - audio.Volume()
+            if diff < 0.0 {
+                diff = -diff
+            }
+            if diff > 0.5 {
+                volScale.SetValue(audio.Volume())
+            }
+            volImg.SetFromIconName(audio.IconName())
+        })
+        const volBox = sit.NewBox(sit.Orientation.Horizontal, 12)
+        volBox.AddCssClass("game-overlay-slider")
+        volBox.Append(volImg)
+        volBox.Append(volScale)
+        sliders.Append(volBox)
+
+        const bri = SystemMonitorDefault().Brightness()
+        const briBox = self.makeSlider("display-brightness-symbolic", 1.0, 100.0, bri.Brightness(), fn(v f64) void capture(bri) {
+            bri.SetLevel(v)
+        })
+        const briScaleWidget = briBox.GetLastChild() else { briBox.AsWidget() }
+        const briScaleOpt = sit.ScaleOf(briScaleWidget)
+        bri.OnChanged(fn() void capture(bri, briScaleOpt) {
+            match briScaleOpt {
+                Some(briScale): {
+                    var diff = briScale.GetValue() - bri.Brightness()
+                    if diff < 0.0 {
+                        diff = -diff
+                    }
+                    if diff > 0.5 {
+                        briScale.SetValue(bri.Brightness())
+                    }
+                }
+                None: {}
+            }
+        })
+        sliders.Append(briBox)
+        area.Append(sliders)
+
+        const accel = SystemMonitorDefault().Shortcuts().AcceleratorLabel("toggle_game_overlay")
+        var hintText = gio.Gettext("Esc to get back to the game")
+        if shellStrLen(accel) > 0 {
+            hintText = gio.StrdupPrintf(gio.Gettext("Esc or %s to get back to the game"), [gio.PrintfS(accel)])
+        }
+        const hint = sit.NewLabel(hintText)
+        hint.AddCssClass("game-overlay-hint")
+        area.Append(hint)
+        area.AsWidget()
+    }
+
+    fn makeTile(self, icon String, title String, $on fn() bool, $textSource fn() String, $act fn() void) sit.Button {
+        const b = sit.NewButton()
+        self.populateTile(b, icon, title, $on, $textSource, $act)
+        b
+    }
+
+    fn populateTile(self, b sit.Button, icon String, title String, $on fn() bool, $textSource fn() String, $act fn() void) void {
+        b.AddCssClass("game-overlay-tile")
+        const box = sit.NewBox(sit.Orientation.Vertical, 10)
+        const img = sit.NewImageFromIconName(icon)
+        img.SetPixelSize(28)
+        img.SetHalign(sit.Align.Start)
+        const t = sit.NewLabel(title)
+        t.AddCssClass("game-overlay-tile-title")
+        t.SetXalign(0.0)
+        const s = sit.NewLabel("")
+        s.AddCssClass("game-overlay-tile-sub")
+        s.SetXalign(0.0)
+        s.SetEllipsize(sit.EllipsizeMode.End)
+        box.Append(img)
+        box.Append(t)
+        box.Append(s)
+        b.SetChild(box)
+
+        const onRef = shared.New<fn() bool>($on)
+        const textRef = shared.New<fn() String>($textSource)
+        const actRef = shared.New<fn() void>($act)
+        gameOverlaySyncTile(b, s, onRef.Clone(), textRef.Clone())
+        const onClick = onRef.Clone()
+        const textClick = textRef.Clone()
+        const actClick = actRef.Clone()
+        b.OnClicked(fn() void capture($actClick, $onClick, $textClick, b, s) {
+            actClick.With(fn(cb fn() void) void { cb() })
+            const onLater = onClick.Clone()
+            const textLater = textClick.Clone()
+            sit.AddTimeout(sit.PriorityDefault(), 80, fn() bool capture($onLater, $textLater, b, s) {
+                    gameOverlaySyncTile(b, s, onLater, textLater)
+                    false
+                })
+        })
+        const onMap = onRef.Clone()
+        const textMap = textRef.Clone()
+        discard self.Window.OnMap(fn() void capture($onMap, $textMap, b, s) {
+            gameOverlaySyncTile(b, s, onMap, textMap)
+        })
+        const onSettings = onRef.Clone()
+        const textSettings = textRef.Clone()
+        discard self.Settings.OnChanged("", fn(k String) void capture($onSettings, $textSettings, b, s) {
+            discard k
+            gameOverlaySyncTile(b, s, onSettings, textSettings)
+        })
+        const onPpm = onRef.Clone()
+        const textPpm = textRef.Clone()
+        SystemMonitorDefault().PowerProfiles().OnProfileChanged(fn() void capture($onPpm, $textPpm, b, s) {
+            gameOverlaySyncTile(b, s, onPpm, textPpm)
+        })
+        const onGm = onRef.Clone()
+        const textGm = textRef.Clone()
+        services.GameModeManagerDefault().OnStateChanged(fn() void capture($onGm, $textGm, b, s) {
+            gameOverlaySyncTile(b, s, onGm, textGm)
+        })
+        const onFocus = onRef.Clone()
+        const textFocus = textRef.Clone()
+        FocusManagerDefault().OnChanged(fn() void capture($onFocus, $textFocus, b, s) {
+            gameOverlaySyncTile(b, s, onFocus, textFocus)
+        })
+    }
+
+    fn makeSlider(self, icon String, min f64, max f64, val f64, $apply fn(f64) void) sit.Box {
+        discard self
+        const box = sit.NewBox(sit.Orientation.Horizontal, 12)
+        box.AddCssClass("game-overlay-slider")
+        const img = sit.NewImageFromIconName(icon)
+        img.SetPixelSize(20)
+        box.Append(img)
+        const scale = sit.NewScaleWithRange(sit.Orientation.Horizontal, min, max, 1.0)
+        scale.SetDrawValue(false)
+        scale.SetSizeRequest(260, -1)
+        scale.SetValue(val)
+        discard scale.OnValueChanged(fn() void capture($apply, scale) {
+            apply(scale.GetValue())
+        })
+        box.Append(scale)
+        box
+    }
+
+    fn refreshApp(self) void {
+        const apps = AppSystemDefault()
+        var win Option<AppSystemWindow> = .None
+        match apps.GetFocusedWindowHandle() {
+            Some(handle): { win = apps.GetWindowByHandle(handle) }
+            None: {}
+        }
+        var id = shellUnwrapText(apps.GetFocusedAppId(), "")
+        var windowTitle = ""
+        var windowFullscreen = false
+        match win {
+            Some(w): {
+                id = w.AppId()
+                windowTitle = w.Title()
+                windowFullscreen = w.IsFullscreen()
+            }
+            None: {}
+        }
+        var desktopId = text.Copy(id)
+        if shellStrLen(id) > 0 && !shellStrEndsWith(id, ".desktop") {
+            desktopId = gio.StrdupPrintf("%s.desktop", [gio.PrintfS(id)])
+        }
+        var info Option<gio.AppInfo> = .None
+        if shellStrLen(id) > 0 {
+            info = gio.NewDesktopAppInfo(desktopId)
+        }
+        match info {
+            Some(dai): {
+                self.AppTitleLabel.SetText(dai.GetDisplayName())
+                match dai.GetIcon() {
+                    Some(ic): self.AppIcon.SetFromGicon($ic)
+                    None: self.AppIcon.SetFromIconName("applications-games-symbolic")
+                }
+            }
+            None: {
+                if shellStrLen(windowTitle) > 0 {
+                    self.AppTitleLabel.SetText(windowTitle)
+                } else {
+                    self.AppTitleLabel.SetText(gio.Gettext("Playing"))
+                }
+                self.AppIcon.SetFromIconName("applications-games-symbolic")
+            }
+        }
+        if gameOverlayGetPlayingSince() == 0 && windowFullscreen {
+            gameOverlaySetPlayingSince(gio.GetMonotonicTime())
+        }
+        if gameOverlayGetPlayingSince() > 0 {
+            const min = (gio.GetMonotonicTime() - gameOverlayGetPlayingSince()) / 60000000
+            if min < 1 {
+                self.AppSubLabel.SetText(gio.Gettext("Playing now"))
+            } else {
+                if min < 60 {
+                    self.AppSubLabel.SetText(gio.StrdupPrintf(gio.Gettext("Playing for %d min"), [gio.PrintfD(min)]))
+                } else {
+                    const hrs = min / 60
+                    const rem = min % 60
+                    self.AppSubLabel.SetText(gio.StrdupPrintf(gio.Gettext("Playing for %d h %d min"), [gio.PrintfD(hrs), gio.PrintfD(rem)]))
+                }
+            }
+        } else {
+            self.AppSubLabel.SetText(gio.Gettext("Windowed"))
+        }
+    }
+
+    fn refreshClock(self) void {
+        match gio.NewDateTimeNowLocal() {
+            Some(now): {
+                self.ClockLabel.SetText(shellUnwrapText(now.Format("%H:%M"), ""))
+                self.DateLabel.SetText(shellStrTrim(shellUnwrapText(now.Format("%A %e %B"), "")))
+            }
+            None: {}
+        }
+        const power = SystemMonitorDefault().Power()
+        self.BatteryLabel.SetVisible(power.IsPresent())
+        if power.IsPresent() {
+            const pct = sinty.TruncateToInt(power.Percentage())
+            if power.IsCharging() {
+                self.BatteryLabel.SetText(gio.StrdupPrintf(gio.Gettext("%d%% charging"), [gio.PrintfD(i64.From(pct))]))
+            } else {
+                self.BatteryLabel.SetText(gio.StrdupPrintf(gio.Gettext("%d%% battery"), [gio.PrintfD(i64.From(pct))]))
+            }
+        }
+    }
+
+    fn refreshNotifications(self) void {
+        var c = self.NotesBox.GetFirstChild()
+        while true {
+            const child = c else { break }
+            const nxt = child.GetNextSibling()
+            self.NotesBox.Remove(child)
+            c = nxt
+        }
+        var n i32 = 0
+        const hist = SystemMonitorDefault().Notifications().History()
+        var i i32 = 0
+        while i < hist.Len() {
+            if n == gameOverlayNotificationCount() {
+                break
+            }
+            const note = col.At(hist, i)
+            const card = sit.NewBox(sit.Orientation.Horizontal, 12)
+            card.AddCssClass("game-overlay-note")
+            const img = sit.NewImage()
+            if shellStrStartsWith(note.Icon, "/") {
+                img.SetFromFile(note.Icon)
+            } else {
+                var iconName = "preferences-system-notifications-symbolic"
+                if shellStrLen(note.Icon) > 0 {
+                    iconName = text.Copy(note.Icon)
+                }
+                img.SetFromIconName(iconName)
+            }
+            img.SetPixelSize(32)
+            img.SetValign(sit.Align.Start)
+            card.Append(img)
+
+            const noteBox = sit.NewBox(sit.Orientation.Vertical, 2)
+            const head = sit.NewLabel(note.Summary)
+            head.AddCssClass("game-overlay-note-title")
+            head.SetXalign(0.0)
+            head.SetEllipsize(sit.EllipsizeMode.End)
+            head.SetMaxWidthChars(34)
+            const body = sit.NewLabel(note.MaskedBody())
+            body.AddCssClass("game-overlay-note-body")
+            body.SetXalign(0.0)
+            body.SetEllipsize(sit.EllipsizeMode.End)
+            body.SetMaxWidthChars(40)
+            body.SetVisible(shellStrLen(note.Body) > 0)
+            noteBox.Append(head)
+            noteBox.Append(body)
+            card.Append(noteBox)
+            self.NotesBox.Append(card)
+            n = n + 1
+            i = i + 1
+        }
+        self.NotesBox.SetVisible(n > 0)
+    }
+}
