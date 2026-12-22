@@ -3,9 +3,12 @@ package shell
 import sit
 import sit.gio as gio
 import sinty.collections as col
+import reals
 import std.json as json
+import std.parse
 import std.text as text
 import sinty
+import texts
 
 /// SettingsIndexService exposes settings search, inspection, and control mutation over D-Bus.
 struct SettingsIndexService {
@@ -81,37 +84,52 @@ struct SettingsIndexService {
         const pageCb = text.Copy(page)
         const titleCb = text.Copy(title)
         settingsIndexWithEntries(fn(entries col.Vec<SettingsEntry>) void capture($pageCb, $titleCb, $done) {
-            var found Option<SettingsEntry> = .None
-            var i i32 = 0
-            while i < entries.Len() {
-                entries.Visit(i, fn(e SettingsEntry) void capture(pageCb, titleCb, &found) {
-                    if found.IsNone() && text.Equal(e.PageName, pageCb) && text.Equal(e.Title, titleCb) {
-                        found = .Some(e.Clone())
-                    }
-                })
-                if found.IsSome() { break }
-                i += 1
+            const entry = settingsIndexFind(entries, pageCb, titleCb) else {
+                done(false, "no row with that title on that page")
+                return
             }
-            match found {
-                Some(e): {
-                    var obj = json.NewObject()
-                    discard obj.Set("page", json.Value.Text(text.Copy(pageCb)))
-                    discard obj.Set("title", json.Value.Text(text.Copy(titleCb)))
-                    if settingsIndexHasWidget(e.Widget) {
-                        discard obj.Set("enabled", json.Value.Bool(settingsIndexWidgetSensitive(e.Widget)))
-                        if settingsIndexIsSecretTitle(titleCb) {
-                            discard obj.Set("control", json.Value.Text("password"))
-                        } else {
-                            discard obj.Set("control", json.Value.Text("widget"))
-                        }
-                    } else {
-                        discard obj.Set("control", json.Value.Text(settingsIndexFallbackControl(e.Kind)))
-                    }
-                    done(true, settingsIndexJson(json.Value.Object($obj)))
-                }
-                None: {
-                    done(false, "no row with that title on that page")
-                }
+            var obj = json.NewObject()
+            discard obj.Set("page", json.Value.Text(text.Copy(pageCb)))
+            discard obj.Set("title", json.Value.Text(text.Copy(titleCb)))
+            const control = settingsIndexControl(entry.Widget) else {
+                discard obj.Set("control", json.Value.Text(settingsIndexFallbackControl(entry.Kind)))
+                done(true, settingsIndexJson(json.Value.Object($obj)))
+                return
+            }
+            discard obj.Set("enabled", json.Value.Bool(control.GetSensitive()))
+            if settingsIndexSecret(titleCb, control) {
+                discard obj.Set("control", json.Value.Text("password"))
+            } else {
+                settingsIndexDescribeControl(control, &obj)
+            }
+            done(true, settingsIndexJson(json.Value.Object($obj)))
+        })
+    }
+
+    fn SetValue(self, page String, title String, value String, $done fn(bool, String) void) void {
+        const pageCb = text.Copy(page)
+        const titleCb = text.Copy(title)
+        const valueCb = text.Copy(value)
+        settingsIndexWithEntries(fn(entries col.Vec<SettingsEntry>) void capture($pageCb, $titleCb, $valueCb, $done) {
+            const entry = settingsIndexFind(entries, pageCb, titleCb) else {
+                done(false, "no row with that title on that page")
+                return
+            }
+            const control = settingsIndexControl(entry.Widget) else {
+                done(false, "this row has no control to set; open its page instead")
+                return
+            }
+            if !control.GetSensitive() {
+                done(false, "this control cannot be changed right now")
+                return
+            }
+            if settingsIndexSecret(titleCb, control) {
+                done(false, "passwords are typed by the user, never by Sinty AI")
+                return
+            }
+            match settingsIndexApply(control, valueCb) {
+                Ok(result): done(true, result)
+                Err(problem): done(false, problem)
             }
         })
     }
@@ -166,20 +184,6 @@ fn settingsIndexFallbackControl(kind SettingsEntryKind) String {
     }
 }
 
-fn settingsIndexHasWidget(widget Option<sit.WidgetRef>) bool {
-    match widget {
-        Some(_): true
-        None: false
-    }
-}
-
-fn settingsIndexWidgetSensitive(widget Option<sit.WidgetRef>) bool {
-    match widget {
-        Some(root): root.GetSensitive()
-        None: false
-    }
-}
-
 fn settingsIndexRowSwitch(widget Option<sit.WidgetRef>) Option<sit.Switch> {
     match widget {
         Some(root): sinty.RowSwitch(root)
@@ -197,13 +201,238 @@ fn settingsIndexIsSecretTitle(title String) bool {
     for word in words {
         if shellStrContains(t, word) { return true }
     }
-    const tokens = gio.StrSplit(t, " ")
+    const tokens = gio.StrSplit(texts.Replace(texts.Replace(texts.Replace(texts.Replace(texts.Replace(t, "-", " "), "_", " "), "/", " "), "(", " "), ")", " "), " ")
     var secret = false
     tokens.Each(fn(index i32, token String) void capture(&secret) {
         discard index
         if text.Equal(token, "pin") { secret = true }
     })
     secret
+}
+
+fn settingsIndexFind(entries col.Vec<SettingsEntry>, page String, title String) Option<SettingsEntry> {
+    var found Option<SettingsEntry> = .None
+    entries.Each(fn(index i32, entry SettingsEntry) void capture(page, title, &found) {
+        discard index
+        if found.IsNone() && text.Equal(entry.PageName, page) && text.Equal(entry.Title, title) { found = .Some(entry.Clone()) }
+    })
+    found
+}
+
+fn settingsIndexControl(widget Option<sit.WidgetRef>) Option<sit.WidgetRef> {
+    match widget {
+        Some(root): settingsIndexFindControl(root)
+        None: .None
+    }
+}
+
+/// The first control under a row that holds a value.
+fn settingsIndexFindControl(root sit.Widget) Option<sit.WidgetRef> {
+    if sinty.SelectionRowOf(root).IsSome() || sit.SwitchOf(root).IsSome() || sit.SpinButtonOf(root).IsSome() return .Some(root.AsWidget())
+    if sit.ScaleOf(root).IsSome() || sit.DropDownOf(root).IsSome() || sinty.ChoiceButtonFrom(root).IsSome() return .Some(root.AsWidget())
+    if root.AsEntry().IsSome() || root.IsA(sit.PasswordEntryType()) return .Some(root.AsWidget())
+    var child = root.GetFirstChild()
+    while true {
+        const current = child else { return .None }
+        const hit = settingsIndexFindControl(current)
+        if hit.IsSome() return hit
+        child = current.GetNextSibling()
+    }
+    .None
+}
+
+fn settingsIndexSecret(title String, control sit.WidgetRef) bool {
+    if control.IsA(sit.PasswordEntryType()) return true
+    match control.AsEntry() {
+        Some(entry): { if !entry.GetVisibility() return true }
+        None: {}
+    }
+    settingsIndexIsSecretTitle(title)
+}
+
+fn settingsIndexDropLabels(drop sit.DropDown) texts.List {
+    var labels = texts.NewList()
+    const model = drop.GetModel() else { return labels }
+    var index u32 = 0
+    while index < model.GetNItems() && index < 200 {
+        const item = model.GetItem(index)
+        index += 1
+        var label = ""
+        match item {
+            Some(found): {
+                match found {
+                    Text(value): { label = text.Copy(value) }
+                    _: {}
+                }
+            }
+            None: {}
+        }
+        labels.Append($label)
+    }
+    labels
+}
+
+fn settingsIndexSetOptions(&obj json.Object, value String, labels texts.List) void {
+    discard obj.Set("control", json.Value.Text("choice"))
+    discard obj.Set("value", json.Value.Text(text.Copy(value)))
+    var options = json.NewArray()
+    var index = 0
+    while index < labels.Len() {
+        options.Add(json.Value.Text(text.Copy(labels.At(index))))
+        index += 1
+    }
+    discard obj.Set("options", json.Value.Array($options))
+}
+
+fn settingsIndexSetNumber(&obj json.Object, kind String, adjustment sit.Adjustment) void {
+    discard obj.Set("control", json.Value.Text(text.Copy(kind)))
+    discard obj.Set("value", json.Value.Number(reals.Shortest(adjustment.GetValue())))
+    discard obj.Set("min", json.Value.Number(reals.Shortest(adjustment.GetLower())))
+    discard obj.Set("max", json.Value.Number(reals.Shortest(adjustment.GetUpper())))
+}
+
+fn settingsIndexPicked(labels texts.List, selected u32) String {
+    const index = i32.From(selected) else { return "" }
+    if index < 0 || index >= labels.Len() return ""
+    text.Copy(labels.At(index))
+}
+
+fn settingsIndexDescribeControl(control sit.WidgetRef, &obj json.Object) void {
+    match sit.SwitchOf(control) {
+        Some(found): {
+            discard obj.Set("control", json.Value.Text("switch"))
+            discard obj.Set("value", json.Value.Bool(found.GetActive()))
+            return
+        }
+        None: {}
+    }
+    match sit.SpinButtonOf(control) {
+        Some(found): {
+            settingsIndexSetNumber(&obj, "number", found.GetAdjustment())
+            return
+        }
+        None: {}
+    }
+    match sit.ScaleOf(control) {
+        Some(found): {
+            settingsIndexSetNumber(&obj, "slider", found.GetAdjustment())
+            return
+        }
+        None: {}
+    }
+    match sinty.SelectionRowOf(control) {
+        Some(found): {
+            settingsIndexSetOptions(&obj, found.CurrentValue(), found.Labels())
+            return
+        }
+        None: {}
+    }
+    match sinty.ChoiceButtonFrom(control) {
+        Some(found): {
+            const labels = found.Labels()
+            settingsIndexSetOptions(&obj, settingsIndexPicked(labels, found.Selected()), labels)
+            return
+        }
+        None: {}
+    }
+    match sit.DropDownOf(control) {
+        Some(found): {
+            const labels = settingsIndexDropLabels(found)
+            settingsIndexSetOptions(&obj, settingsIndexPicked(labels, found.GetSelected()), labels)
+            return
+        }
+        None: {}
+    }
+    discard obj.Set("control", json.Value.Text("text"))
+    match control.AsEntry() {
+        Some(found): { discard obj.Set("value", json.Value.Text(found.GetText())) }
+        None: {}
+    }
+}
+
+fn settingsIndexQuoted(value String) String { settingsIndexJson(json.Value.Text(text.Copy(value))) }
+
+fn settingsIndexChange(was String, now String) String { "{\"was\":" + was + ",\"now\":" + now + "}" }
+
+fn settingsIndexPosition(labels texts.List, value String) i32 {
+    var index = 0
+    while index < labels.Len() {
+        if text.Equal(labels.At(index), value) return index
+        index += 1
+    }
+    -1
+}
+
+fn settingsIndexNoOption(labels texts.List) String { "not one of the options: " + texts.Join(labels, ", ") }
+
+fn settingsIndexApplyNumber(adjustment sit.Adjustment, value String) Result<String, String> {
+    const wanted = parse.F64(value) else { return .Err("this control takes a number") }
+    const lower = adjustment.GetLower()
+    const upper = adjustment.GetUpper()
+    if wanted < lower || wanted > upper {
+        return .Err("the number is outside " + reals.General(lower, 6) + " to " + reals.General(upper, 6))
+    }
+    const was = adjustment.GetValue()
+    adjustment.SetValue(wanted)
+    .Ok(settingsIndexChange(settingsIndexQuoted(reals.General(was, 6)), settingsIndexQuoted(reals.General(adjustment.GetValue(), 6))))
+}
+
+/// Gives a control a value written as text and answers what it was and what it is.
+fn settingsIndexApply(control sit.WidgetRef, value String) Result<String, String> {
+    match sit.SwitchOf(control) {
+        Some(found): {
+            if value != "true" && value != "false" return .Err("a switch takes true or false")
+            const was = found.GetActive()
+            found.SetActive(value == "true")
+            const now = found.GetActive()
+            return .Ok(settingsIndexChange(if was { "true" } else { "false" }, if now { "true" } else { "false" }))
+        }
+        None: {}
+    }
+    match sit.SpinButtonOf(control) {
+        Some(found): { return settingsIndexApplyNumber(found.GetAdjustment(), value) }
+        None: {}
+    }
+    match sit.ScaleOf(control) {
+        Some(found): { return settingsIndexApplyNumber(found.GetAdjustment(), value) }
+        None: {}
+    }
+    match sinty.SelectionRowOf(control) {
+        Some(found): {
+            const labels = found.Labels()
+            const at = settingsIndexPosition(labels, value)
+            if at < 0 return .Err(settingsIndexNoOption(labels))
+            const was = found.CurrentValue()
+            found.Choose(at)
+            return .Ok(settingsIndexChange(settingsIndexQuoted(was), settingsIndexQuoted(found.CurrentValue())))
+        }
+        None: {}
+    }
+    match sinty.ChoiceButtonFrom(control) {
+        Some(found): {
+            const labels = found.Labels()
+            const at = u32.From(settingsIndexPosition(labels, value)) else { return .Err(settingsIndexNoOption(labels)) }
+            const was = settingsIndexPicked(labels, found.Selected())
+            found.SetSelected(at)
+            return .Ok(settingsIndexChange(settingsIndexQuoted(was), settingsIndexQuoted(value)))
+        }
+        None: {}
+    }
+    match sit.DropDownOf(control) {
+        Some(found): {
+            const labels = settingsIndexDropLabels(found)
+            const at = u32.From(settingsIndexPosition(labels, value)) else { return .Err(settingsIndexNoOption(labels)) }
+            const was = settingsIndexPicked(labels, found.GetSelected())
+            found.SetSelected(at)
+            return .Ok(settingsIndexChange(settingsIndexQuoted(was), settingsIndexQuoted(value)))
+        }
+        None: {}
+    }
+    const entry = control.AsEntry() else { return .Err("this control cannot be changed right now") }
+    const was = entry.GetText()
+    entry.SetText(value)
+    discard entry.Activate()
+    .Ok(settingsIndexChange(settingsIndexQuoted(was), settingsIndexQuoted(entry.GetText())))
 }
 
 fn settingsIndexInterface() String { "dev.sinty.Shell.SettingsIndex" }
@@ -214,6 +443,7 @@ fn settingsIndexXml() String {
         "<method name=\"Entries\"><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
         "<method name=\"SetSwitch\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"b\" name=\"on\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
         "<method name=\"Describe\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<method name=\"SetValue\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"value\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
         "<method name=\"Open\"><arg type=\"s\" name=\"page\" direction=\"in\"/><arg type=\"s\" name=\"row\" direction=\"in\"/></method>" +
         "</interface>"
 }
@@ -243,6 +473,13 @@ fn settingsIndexAnswer(call sinty.Invocation, parameters sinty.Variant) void {
     if call.Method == "Describe" {
         const reply = call.DeferReply()
         index.Describe(parameters.At(0).Text(), parameters.At(1).Text(), fn(ok bool, result String) void capture($reply) {
+            reply(settingsIndexOutcome(ok, result))
+        })
+        return
+    }
+    if call.Method == "SetValue" {
+        const reply = call.DeferReply()
+        index.SetValue(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Text(), fn(ok bool, result String) void capture($reply) {
             reply(settingsIndexOutcome(ok, result))
         })
         return

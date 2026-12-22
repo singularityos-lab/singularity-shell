@@ -8,6 +8,7 @@ import sit
 import sit.gio as gio
 import std.format
 import std.fs
+import std.parse
 import std.path as stdpath
 import std.text
 import texts
@@ -34,6 +35,8 @@ struct screenshotToolState {
     freezePending i32
     freezeTimeout u32
     regionPicker bool
+    lastRecording Option<ScreenRecordingRequest>
+    regionHandler i32
     pendingRegion bool
     pendingWindow bool
     targetMonitor Option<sit.Monitor>
@@ -50,7 +53,7 @@ var screenshotTool screenshotToolState = screenshotToolState {
     delay = 0 activeMode = "screen" cursorToggle = .None audioToggle = .None captureBtn = .None
     frozenPlain = .None frozenCursor = .None
     frozenGeo = sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 }
-    freezePending = 0 freezeTimeout = 0 regionPicker = false
+    freezePending = 0 freezeTimeout = 0 regionPicker = false lastRecording = .None regionHandler = 0
     pendingRegion = false pendingWindow = false
     targetMonitor = .None targetConnector = .None
     notificationActions = col.NewMap<String>() thumbnailConnected = false
@@ -278,7 +281,10 @@ fn ScreenshotToolDefault(app Option<sit.Application>) ScreenshotTool {
         const d = delays[match usize.From(di) { Ok(_u): _u Err(_): 0 }]
         di += 1
         var label = gio.Gettext("No Timer")
-        if d > 0 { label = format.I32(d) + " " + gio.Gettext("Seconds") }
+        if d > 0 {
+            const amount = u64.From(d) else { 0 }
+            label = gio.StrdupPrintf(gio.Ngettext("%d Second", "%d Seconds", amount), [gio.PrintfD(i64.From(d))])
+        }
         const item = sit.NewButtonWithLabel(label)
         item.AddCssClass("flat")
         match item.GetFirstChild() {
@@ -618,6 +624,7 @@ methods ScreenshotTool {
             s.pendingWindow = s.activeMode == "window"
             true
         })
+        if delaySecs == 0 && self.useFrozen() return
         self.Dialog.Window.SetVisible(false)
         const tool = self.share()
         if delaySecs > 0 {
@@ -635,7 +642,10 @@ methods ScreenshotTool {
         const delaySecs = screenshotToolEdit<i32>(fn(&s screenshotToolState) i32 { s.delay })
         const mode = screenshotToolEdit<String>(fn(&s screenshotToolState) String { text.Copy(s.activeMode) })
         self.Dialog.Window.SetVisible(false)
-        if mode == "region" return
+        if mode == "region" {
+            self.pickRecordingRegion(delaySecs)
+            return
+        }
         var reqOpt Option<ScreenRecordingRequest> = .None
         if mode == "window" {
             reqOpt = self.windowRecordingRequest()
@@ -646,7 +656,12 @@ methods ScreenshotTool {
             self.notifyRecordingFailed(gio.Gettext("Could not find the screen to record."))
             return
         }
-        var request = req
+        self.startRecordingAfter(req, delaySecs)
+    }
+
+    fn startRecordingAfter(self, req ScreenRecordingRequest, delaySecs i32) void {
+        discard self
+        var request = screenshotCopyRecordingRequest(req)
         request.Cursor = screenshotToolEdit<bool>(fn(&s screenshotToolState) bool {
             match s.cursorToggle {
                 Some(t): t.GetActive()
@@ -659,16 +674,194 @@ methods ScreenshotTool {
                 None: false
             }
         })
-        if delaySecs > 0 {
-            const secs = u32.From(delaySecs) else { 0 }
-            const requestCb = screenshotCopyRecordingRequest(request)
-            discard sit.AddTimeoutSeconds(sit.PriorityDefault(), secs, fn() bool capture($requestCb) {
-                ScreenRecorderDefault().Start(requestCb)
-                false
-            })
-        } else {
+        var last Option<ScreenRecordingRequest> = .Some(screenshotCopyRecordingRequest(request))
+        screenshotTool.Edit(fn(&s screenshotToolState) void capture(&last) { s.lastRecording = replace last with .None })
+        if delaySecs <= 0 {
             ScreenRecorderDefault().Start(request)
+            return
         }
+        const secs = u32.From(delaySecs) else { 0 }
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), secs, fn() bool capture($request) {
+            ScreenRecorderDefault().Start(request)
+            false
+        })
+    }
+
+    /// ScreenshotTool.use_frozen: takes the picture made before the tool opened.
+    fn useFrozen(self) bool {
+        const taken = screenshotToolEdit<Option<String>>(fn(&s screenshotToolState) Option<String> {
+            const cursor = match s.cursorToggle {
+                Some(t): t.GetActive()
+                None: false
+            }
+            if cursor return replace s.frozenCursor with .None
+            replace s.frozenPlain with .None
+        })
+        const frozen = taken else { return false }
+        self.Dialog.Window.SetVisible(false)
+        const mode = screenshotToolEdit<String>(fn(&s screenshotToolState) String { text.Copy(s.activeMode) })
+        if mode == "window" {
+            match screenshotToolEdit<Option<String>>(fn(&s screenshotToolState) Option<String> { screenshotCopyOptText(s.focusedHandle) }) {
+                Some(handle): {
+                    match wayland.ReadWindow(handle) {
+                        Some(st): {
+                            if st.Bounds.Width > 0 && st.Bounds.Height > 0 {
+                                self.deliverCrop(frozen, sit.Rectangle { X = st.Bounds.X Y = st.Bounds.Y Width = st.Bounds.Width Height = st.Bounds.Height },
+                                    "Window captured and copied to clipboard")
+                                return true
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        if mode == "region" {
+            self.pickFrozenRegion(frozen)
+            return true
+        }
+        self.deliverCapture(frozen, "Saved and copied to clipboard")
+        true
+    }
+
+    fn deliverCapture(self, filePath String, message String) void {
+        ScreenshotPortalDefault().CopyToClipboard(filePath)
+        sinty.ScreenFlashRun()
+        self.notifyScreenshot(message, filePath)
+        const later = text.Copy(filePath)
+        discard sit.AddTimeout(sit.PriorityDefault(), 3000, fn() bool capture($later) {
+            discard fs.RemoveFile(later)
+            false
+        })
+    }
+
+    fn deliverCrop(self, frozen String, area sit.Rectangle, message String) void {
+        const screen = screenshotToolEdit<sit.Rectangle>(fn(&s screenshotToolState) sit.Rectangle { s.frozenGeo })
+        const source = text.Copy(frozen)
+        const target = gio.BuildFilename(gio.GetTmpDir(), "singularity-screenshot-" + format.U64(sinty.NewStateId()) + ".png")
+        const result = text.Copy(target)
+        const said = text.Copy(message)
+        const tool = self.share()
+        discard sinty.RunWithResult<bool>(fn() bool capture($source, $target, area, screen) { screenshotCropToFile(source, target, area, screen) },
+            fn(done bool) void capture($result, $said, tool) {
+                if done {
+                    tool.deliverCapture(result, said)
+                    return
+                }
+                sit.Warning("", "[ScreenshotTool] crop failed")
+            })
+    }
+
+    /// Asks the region picker for an area; the handler gets nothing when the user leaves it.
+    fn pickRegion(self, $done fn(Option<String>) void) Option<String> {
+        discard self
+        var argv = col.NewVec<String>()
+        argv.Push(ResolveCompanionBin("singularity-region-picker"))
+        const proc = sinty.LaunchSubprocess(argv, 0, gio.ProcessEnvironment()) else problem { return .Some(text.Copy(problem)) }
+        screenshotTool.Edit(fn(&s screenshotToolState) void { s.regionPicker = true })
+        proc.ReadOutput(fn(ok bool, success bool, output String) void capture($done) {
+            screenshotTool.Edit(fn(&s screenshotToolState) void { s.regionPicker = false })
+            done(if ok && success { .Some(text.Copy(output)) } else { .None })
+        })
+        .None
+    }
+
+    fn picking(self) bool {
+        discard self
+        screenshotToolEdit<bool>(fn(&s screenshotToolState) bool { s.regionPicker })
+    }
+
+    fn pickFrozenRegion(self, frozen String) void {
+        if self.picking() {
+            discard fs.RemoveFile(frozen)
+            return
+        }
+        const tool = self.share()
+        const picture = text.Copy(frozen)
+        const failed = self.pickRegion(fn(output Option<String>) void capture(tool, $picture) {
+            match output {
+                Some(line): {
+                    match screenshotParseRegion(line) {
+                        Some(area): {
+                            tool.deliverCrop(picture, area, "Region saved and copied to clipboard")
+                            return
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            discard fs.RemoveFile(picture)
+        })
+        if failed.IsSome() {
+            discard fs.RemoveFile(frozen)
+            self.doRegion()
+        }
+    }
+
+    fn pickRecordingRegion(self, delaySecs i32) void {
+        if self.picking() return
+        const tool = self.share()
+        const failed = self.pickRegion(fn(output Option<String>) void capture(tool, delaySecs) {
+            match output {
+                Some(line): {
+                    match screenshotParseRegion(line) {
+                        Some(area): tool.recordRegion(area, delaySecs)
+                        None: tool.notifyRecordingFailed(gio.Gettext("The selected region is not valid."))
+                    }
+                }
+                None: {}
+            }
+        })
+        match failed {
+            Some(problem): self.notifyRecordingFailed(gio.StrdupPrintf(gio.Gettext("Could not open the region selector: %s"), [gio.PrintfS(problem)]))
+            None: {}
+        }
+    }
+
+    fn recordRegion(self, area sit.Rectangle, delaySecs i32) void {
+        const monitor = self.monitorForGeometry(area.X, area.Y, area.Width, area.Height) else {
+            self.notifyRecordingFailed(gio.Gettext("Could not find the screen to record."))
+            return
+        }
+        const connector = monitor.GetConnector() else {
+            self.notifyRecordingFailed(gio.Gettext("Could not find the screen to record."))
+            return
+        }
+        const geo = monitor.GetGeometry()
+        var request = NewScreenRecordingRequest()
+        request.Output = .Some(connector)
+        request.OutputWidth = geo.Width
+        request.OutputHeight = geo.Height
+        request.CropX = area.X - geo.X
+        request.CropY = area.Y - geo.Y
+        request.CropWidth = area.Width
+        request.CropHeight = area.Height
+        self.startRecordingAfter(request, delaySecs)
+    }
+
+    /// ScreenshotTool._do_region: the portal lets the user choose the area.
+    fn doRegion(self) void {
+        const portal = ScreenshotPortalDefault()
+        self.dropRegionHandler()
+        const tool = self.share()
+        const id = portal.OnScreenshotTaken(fn(uri String) void capture(tool) {
+            tool.dropRegionHandler()
+            const file = gio.FileUriPath(uri) else { return }
+            const taken = ScreenshotPortalDefault()
+            taken.CopyToClipboard(file)
+            sinty.ScreenFlashRun()
+            tool.notifyScreenshot("Region saved and copied to clipboard", file)
+        })
+        screenshotTool.Edit(fn(&s screenshotToolState) void capture(id) { s.regionHandler = id })
+        portal.TakeScreenshot(true)
+    }
+
+    fn dropRegionHandler(self) void {
+        discard self
+        const id = screenshotToolEdit<i32>(fn(&s screenshotToolState) i32 { replace s.regionHandler with 0 })
+        if id != 0 { ScreenshotPortalDefault().DisconnectScreenshotTaken(id) }
     }
 
     fn screenRecordingRequest(self) Option<ScreenRecordingRequest> {
@@ -767,6 +960,17 @@ methods ScreenshotTool {
         discard mgr.Notify(gio.Gettext("Screen Recording"), 0, "dialog-error-symbolic",
             gio.Gettext("Screen Recording Failed"), message, col.NewVec<String>(), hints.End(), -1)
         sit.Warning("", "[ScreenshotTool] recording failed: " + message)
+        if !mgr.DoNotDisturbActive() return
+        const app = sit.ApplicationGetDefault() else { return }
+        NewPowerConfirmDialog(app, gio.Gettext("Screen Recording Failed"), "camera-video-symbolic", message, gio.Gettext("Try Again"), fn() void {
+            const last = screenshotToolEdit<Option<ScreenRecordingRequest>>(fn(&s screenshotToolState) Option<ScreenRecordingRequest> {
+                replace s.lastRecording with .None
+            })
+            const retry = last else { return }
+            var kept Option<ScreenRecordingRequest> = .Some(screenshotCopyRecordingRequest(retry))
+            screenshotTool.Edit(fn(&s screenshotToolState) void capture(&kept) { s.lastRecording = replace kept with .None })
+            ScreenRecorderDefault().Start(retry)
+        }, false).Dialog.OpenDialog()
     }
 
     fn notifyScreenshot(self, msg String, filePath String) void {
@@ -831,6 +1035,10 @@ methods ScreenshotTool {
             if s.pendingWindow return "window"
             "screen"
         })
+        if mode == "region" {
+            self.doRegion()
+            return
+        }
         if mode == "window" {
             self.doWindow()
             return
@@ -952,7 +1160,10 @@ methods ScreenshotTool {
             return
         }
         if actionName == "trash" {
-            discard fs.RemoveFile(pathVal)
+            match gio.FileTrash(pathVal) {
+                Ok: {}
+                Err(problem): sit.Warning("", "[ScreenshotTool] Failed to trash: " + problem.Message)
+            }
             return
         }
         if actionName == "markup" || actionName == "default" {
@@ -1099,9 +1310,43 @@ methods ScreenshotTool {
     }
 }
 
+/// The area a region picker line describes: "x,y widthxheight".
+fn screenshotParseRegion(line String) Option<sit.Rectangle> {
+    const fields = gio.StrSplit(texts.Trim(line), " ")
+    if fields.Len() != 2 return .None
+    const position = gio.StrSplit(col.TextAt(fields, 0), ",")
+    const size = gio.StrSplit(col.TextAt(fields, 1), "x")
+    if position.Len() != 2 || size.Len() != 2 return .None
+    const x = parse.I32(col.TextAt(position, 0)) else { return .None }
+    const y = parse.I32(col.TextAt(position, 1)) else { return .None }
+    const width = parse.I32(col.TextAt(size, 0)) else { return .None }
+    const height = parse.I32(col.TextAt(size, 1)) else { return .None }
+    if width <= 0 || height <= 0 return .None
+    .Some(sit.Rectangle { X = x Y = y Width = width Height = height })
+}
+
+/// Cuts an area of the screen out of the picture of that screen and removes the picture.
+fn screenshotCropToFile(frozen String, target String, area sit.Rectangle, screen sit.Rectangle) bool {
+    const full = sit.NewImageSurfaceFromPng(frozen)
+    discard fs.RemoveFile(frozen)
+    if full.Status() != 0 || full.Width() <= 0 return false
+    const scale = f64.From(full.Width()) / f64.From(math.MaxInt(1, screen.Width))
+    const left = math.MaxInt(0, sinty.RoundToInt(f64.From(area.X - screen.X) * scale))
+    const top = math.MaxInt(0, sinty.RoundToInt(f64.From(area.Y - screen.Y) * scale))
+    const width = math.MinInt(full.Width() - left, sinty.RoundToInt(f64.From(area.Width) * scale))
+    const height = math.MinInt(full.Height() - top, sinty.RoundToInt(f64.From(area.Height) * scale))
+    if width <= 0 || height <= 0 return false
+    const output = sit.NewImageSurface(width, height)
+    if output.Status() != 0 return false
+    const canvas = sit.NewCanvas(output)
+    canvas.SetSourceSurface(full, -f64.From(left), -f64.From(top))
+    canvas.Paint()
+    output.WritePng(target)
+}
+
 fn screenshotFileHasData(filePath String) bool {
-    match shellReadTextSync(text.Copy(filePath)) {
-        Ok(content): shellStrLen(content) > 0
+    match fs.Size(filePath) {
+        Ok(size): size > 0
         Err(_): false
     }
 }
