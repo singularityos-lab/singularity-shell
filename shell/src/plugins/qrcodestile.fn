@@ -1,0 +1,272 @@
+package shell
+
+import sinty
+import sinty.network as network
+import sinty.qr as qr
+import sit
+import sit.gio as gio
+import std.text
+
+struct qrShareReading {
+    ssid String
+    payload String
+    problem String
+}
+
+struct qrSharePage {
+    stack sit.Stack
+    problem sit.Label
+    name sit.Label
+    picture sit.Picture
+    countdown sit.Label
+}
+
+struct qrShareState {
+    tile Option<QuickTile>
+    entry Option<SettingsPageAction>
+    pending String
+    turn u64
+    timer u32
+    remaining i32
+}
+
+@threadlocal
+var qrShare qrShareState = qrShareState { tile = .None entry = .None pending = "" turn = 0 timer = 0 remaining = 0 }
+
+fn qrShareText(message String) String { gio.Dgettext("singularity-qrcodes", message) }
+
+fn qrShareFill(template String, value String) String { gio.StrdupPrintf(qrShareText(template), [gio.PrintfS(value)]) }
+
+fn qrShareFailed(problem String) qrShareReading { qrShareReading { ssid = "" payload = "" problem = text.Copy(problem) } }
+
+fn qrShareFailure(failure network.WifiCredentialsFailure, saved bool) String {
+    match failure.Kind {
+        Unavailable: qrShareText(if saved {
+            "NetworkManager is not running, so QR Codes cannot read the saved Wi-Fi networks."
+        } else { "NetworkManager is not running, so QR Codes cannot read the current Wi-Fi network." })
+        NotConnected: qrShareText("Not connected to Wi-Fi.")
+        NotWireless: qrShareText("The active connection is not a Wi-Fi network.")
+        NotSaved: qrShareFill("%s is not saved on this computer.", failure.Detail)
+        Nameless: qrShareText("The network has no name.")
+        Enterprise: qrShareFill("%s uses a company sign-in, which cannot be shared as a code.", failure.Detail)
+        Denied: qrShareText("Not authorized to add network connections.")
+        Failed: text.Copy(failure.Detail)
+    }
+}
+
+fn qrShareSecret(found network.WifiCredentials) String {
+    match found.SecretProblem {
+        None: ""
+        Cancelled: qrShareText("The password request was cancelled.")
+        NotSaved: qrShareFill("The password of %s is not saved on this computer.", found.Ssid)
+        Denied: qrShareFill("Not authorized to see the password of %s.", found.Ssid)
+        Failed: text.Copy(found.SecretDetail)
+    }
+}
+
+fn qrShareRead(ssid String) qrShareReading {
+    const saved = ssid != ""
+    const read = if saved { network.ReadSavedWifiCredentials(ssid) } else { network.ReadCurrentWifiCredentials() }
+    match read {
+        Ok(found): {
+            const problem = qrShareSecret(found)
+            if problem != "" && found.Security != "nopass" && found.Password == "" return qrShareFailed(problem)
+            qrShareReading {
+                ssid = text.Copy(found.Ssid) payload = qr.WifiPayload(found.Ssid, found.Security, found.Password, found.Hidden) problem = ""
+            }
+        }
+        Err(failure): qrShareFailed(qrShareFailure(failure, saved))
+    }
+}
+
+fn qrShareNextTurn() u64 {
+    qrShare.Edit(fn(&state qrShareState) u64 {
+        state.turn += 1
+        state.turn
+    })
+}
+
+fn qrShareStopTimer() void {
+    const timer = qrShare.Edit(fn(&state qrShareState) u32 { replace state.timer with 0 })
+    if timer != 0 { sit.RemoveSource(timer) }
+}
+
+fn qrShareConceal(page qrSharePage) void {
+    qrShareStopTimer()
+    page.picture.SetPaintable(sit.NewEmptyPaintable(0, 0))
+    page.name.SetLabel("")
+    page.stack.SetVisibleChildName("intro")
+}
+
+fn qrShareFail(page qrSharePage, message String) void {
+    page.problem.SetLabel(message)
+    page.problem.SetVisible(true)
+    page.stack.SetVisibleChildName("intro")
+}
+
+fn qrShareCountdown(page qrSharePage) i32 {
+    const left = qrShare.With(fn(state qrShareState) i32 { state.remaining })
+    page.countdown.SetLabel(gio.StrdupPrintf(gio.Dngettext("singularity-qrcodes", "Hidden in %d second", "Hidden in %d seconds", widgetCount(left)),
+            [gio.PrintfD(i64.From(left))]))
+    left
+}
+
+fn qrShareShow(page qrSharePage, reading qrShareReading) void {
+    const code = match qr.EncodeText(reading.payload, .Medium, -1) {
+        Ok(found): { found }
+        Err(error): {
+            qrShareFail(page, qr.DescribeError(error))
+            return
+        }
+    }
+    var module = 440 / (code.Size + qr.Quiet() * 2)
+    if module < 4 { module = 4 }
+    page.picture.SetPaintable(qr.ToSurface(code, module).Texture())
+    page.name.SetLabel(reading.ssid)
+    page.stack.SetVisibleChildName("shown")
+    qrShare.Edit(fn(&state qrShareState) void { state.remaining = 30 })
+    discard qrShareCountdown(page)
+    qrShareStopTimer()
+    const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(page) {
+        qrShare.Edit(fn(&state qrShareState) void { state.remaining -= 1 })
+        if qrShareCountdown(page) > 0 return true
+        qrShare.Edit(fn(&state qrShareState) void { state.timer = 0 })
+        qrShareConceal(page)
+        false
+    })
+    qrShare.Edit(fn(&state qrShareState) void capture(timer) { state.timer = timer })
+}
+
+fn qrShareReveal(page qrSharePage, ssid String) void {
+    const turn = qrShareNextTurn()
+    page.problem.SetVisible(false)
+    page.stack.SetVisibleChildName("busy")
+    const wanted = text.Copy(ssid)
+    discard sinty.RunWithResult<qrShareReading>(fn() qrShareReading capture($wanted) { qrShareRead(wanted) },
+        fn(reading qrShareReading) void capture(page, turn) {
+            if qrShare.With(fn(state qrShareState) u64 { state.turn }) != turn return
+            if reading.problem != "" {
+                qrShareFail(page, reading.problem)
+                return
+            }
+            qrShareShow(page, reading)
+        })
+}
+
+fn qrShareDetail(ssid String) sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 12)
+    box.SetMarginStart(12)
+    box.SetMarginEnd(12)
+    box.SetMarginBottom(12)
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    stack.SetVhomogeneous(false)
+    box.Append(stack)
+    const intro = sit.NewBox(.Vertical, 12)
+    const hint = widgetLabel(if ssid != "" {
+        qrShareFill("Show a code that a phone camera can scan to join %s. The code contains the network password.", ssid)
+    } else {
+        qrShareText("Show a code that a phone camera can scan to join the Wi-Fi network this computer is using. The code contains the network password.")
+    }, ["dim-label"])
+    hint.SetWrap(true)
+    hint.SetWrapMode(.WordChar)
+    hint.SetJustify(.Center)
+    intro.Append(hint)
+    const problem = sit.NewLabel("")
+    problem.SetWrap(true)
+    problem.SetJustify(.Center)
+    problem.SetVisible(false)
+    intro.Append(problem)
+    const show = sit.NewButtonWithLabel(qrShareText("Show Code"))
+    show.AddCssClass("suggested-action")
+    show.SetHalign(.Center)
+    intro.Append(show)
+    discard stack.AddNamed(intro, "intro")
+    const busy = sit.NewBox(.Vertical, 12)
+    const spinner = sit.NewSpinner()
+    spinner.SetSpinning(true)
+    spinner.SetHalign(.Center)
+    busy.Append(spinner)
+    busy.Append(widgetLabel(qrShareText("Reading the Wi-Fi network…"), ["dim-label"]))
+    discard stack.AddNamed(busy, "busy")
+    const shown = sit.NewBox(.Vertical, 8)
+    const name = widgetLabel("", ["title-4"])
+    name.SetEllipsize(.End)
+    shown.Append(name)
+    const picture = sit.NewPicture()
+    picture.SetCanShrink(true)
+    picture.SetContentFit(.Contain)
+    picture.SetSizeRequest(220, 220)
+    picture.SetHalign(.Center)
+    shown.Append(picture)
+    const countdown = widgetLabel("", ["caption", "dim-label"])
+    shown.Append(countdown)
+    const hide = sit.NewButtonWithLabel(qrShareText("Hide Code"))
+    hide.SetHalign(.Center)
+    shown.Append(hide)
+    discard stack.AddNamed(shown, "shown")
+    const page = qrSharePage { stack = stack problem = problem name = name picture = picture countdown = countdown }
+    const wanted = text.Copy(ssid)
+    discard show.OnClicked(fn() void capture(page, $wanted) { qrShareReveal(page, wanted) })
+    discard hide.OnClicked(fn() void capture(page) { qrShareConceal(page) })
+    discard box.OnUnmap(fn() void capture(page) {
+        discard qrShareNextTurn()
+        qrShareConceal(page)
+    })
+    box.AsWidget()
+}
+
+/// The Wi-Fi network in use as a QR code, from a tile and from the page of a network in Settings.
+fn qrShareActivate(context PluginContext) void {
+    const tile = NewQuickTile("dev.sinty.qrcodes.share-wifi", qrShareText("Share Wi-Fi"), "qrcodes-code-symbolic")
+    tile.SetSubtitle(qrShareText("As a QR code"))
+    tile.SetToggleable(false)
+    tile.SetDetailTitle(qrShareText("Share Wi-Fi"))
+    discard tile.OnEvent(fn(event QuickTileEvent) void {
+        match event {
+            Clicked: {
+                if !sinty.DesktopAppInstalled("dev.sinty.qrcodes") return
+                const problem = sinty.LaunchDesktopAppAction("dev.sinty.qrcodes", "share-wifi")
+                if problem != "" { sit.Warning("", "qrcodes plugin: " + problem) }
+            }
+            _: {}
+        }
+    })
+    tile.SetDetailPage(fn() sit.WidgetRef { qrShareDetail(qrShare.Edit(fn(&state qrShareState) String { replace state.pending with "" })) })
+    const entry = NewSettingsPageAction("dev.sinty.qrcodes.share-network", SettingsPageActionWifiNetwork(), qrShareText("Share Network"),
+        .Some("qrcodes-code-symbolic"))
+    discard entry.OnEvent(fn(event SettingsPageActionEvent) void capture(tile) {
+        match event {
+            ActivatedFor(ssid): {
+                qrShare.Edit(fn(&state qrShareState) void capture(ssid) { state.pending = text.Copy(ssid) })
+                tile.OpenDetailPage()
+            }
+            _: {}
+        }
+    })
+    qrShare.Edit(fn(&state qrShareState) void capture(tile, entry) {
+        state.tile = .Some(tile)
+        state.entry = .Some(entry)
+    })
+    context.AddQuickTile(tile)
+    context.AddSettingsPageAction(entry)
+}
+
+fn qrShareDeactivate() void {
+    qrShareStopTimer()
+    var tile Option<QuickTile> = .None
+    var entry Option<SettingsPageAction> = .None
+    qrShare.Edit(fn(&state qrShareState) void capture(&tile, &entry) {
+        tile = replace state.tile with .None
+        entry = replace state.entry with .None
+        state.turn += 1
+    })
+    match tile {
+        Some(found): PluginContext {}.RemoveQuickTile(found)
+        None: {}
+    }
+    match entry {
+        Some(found): PluginContext {}.RemoveSettingsPageAction(found)
+        None: {}
+    }
+}

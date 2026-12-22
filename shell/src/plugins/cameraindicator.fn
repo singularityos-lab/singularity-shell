@@ -1,0 +1,265 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.format as format
+import std.parse
+import std.text
+import texts
+
+struct cameraUser {
+    pid i32
+    name String
+    icon Option<gio.Icon>
+    known bool
+}
+
+struct cameraIndicatorView {
+    box sit.Box
+    button sit.MenuButton
+    list sit.Box
+}
+
+struct cameraIndicatorState {
+    shown Option<cameraIndicatorView>
+    watch Option<sinty.DeviceUseWatch>
+    timer u32
+    last String
+}
+
+@threadlocal
+var cameraIndicator cameraIndicatorState = cameraIndicatorState { shown = .None watch = .None timer = 0 last = "" }
+
+fn cameraIndicatorDevices() String { "/dev/video" }
+
+fn cameraIndicatorText(message String) String { gio.Dgettext("singularity-camera", message) }
+
+fn cameraIndicatorView() Option<cameraIndicatorView> {
+    var found Option<cameraIndicatorView> = .None
+    cameraIndicator.Edit(fn(&state cameraIndicatorState) void capture(&found) { found = state.shown })
+    found
+}
+
+fn cameraIconCopy(icon Option<gio.Icon>) Option<gio.Icon> {
+    match icon {
+        Some(found): gio.IconCopy(found)
+        None: .None
+    }
+}
+
+fn cameraUserOf(pid i32, app sinty.DesktopApp) cameraUser { cameraUser { pid = pid name = text.Copy(app.Name) icon = cameraIconCopy(app.Icon) known = true } }
+
+fn cameraUserNamed(pid i32, name String) cameraUser {
+    cameraUser { pid = pid name = if name == "" { cameraIndicatorText("Unknown app") } else { name + "" } icon = .None known = false }
+}
+
+fn cameraIndicatorPresent() bool {
+    const names = sinty.FolderNames("/dev")
+    var index = 0
+    while index < names.Len() {
+        if text.StartsWith(names.At(index), "video") return true
+        index += 1
+    }
+    false
+}
+
+fn cameraIndicatorHolds(pid String) bool {
+    const folder = "/proc/" + pid + "/fd"
+    const names = sinty.FolderNames(folder)
+    var index = 0
+    while index < names.Len() {
+        match gio.FileReadLink(folder + "/" + names.At(index)) {
+            Ok(target): { if text.StartsWith(target, cameraIndicatorDevices()) return true }
+            Err(_): {}
+        }
+        index += 1
+    }
+    false
+}
+
+fn cameraUserFor(pid i32) cameraUser {
+    match sinty.DesktopAppForProcess(pid) {
+        Some(app): { return cameraUserOf(pid, app) }
+        None: {}
+    }
+    const command = sinty.ProcessCommandName(pid)
+    cameraUserNamed(pid, if command == "" { sinty.ProcessExecutableName(pid) } else { command })
+}
+
+fn cameraUserForClient(client system.CameraClient) cameraUser {
+    if client.AppId != "" {
+        match sinty.DesktopAppForId(client.AppId + ".desktop") {
+            Some(app): { return cameraUserOf(client.Pid, app) }
+            None: {}
+        }
+    }
+    if client.Pid > 0 && sinty.IsFolder("/proc/" + format.I32(client.Pid)) {
+        const user = cameraUserFor(client.Pid)
+        if user.known || client.Name == "" return user
+    }
+    if client.Binary != "" {
+        match sinty.DesktopAppForExecutable(client.Binary) {
+            Some(app): { return cameraUserOf(client.Pid, app) }
+            None: {}
+        }
+    }
+    cameraUserNamed(client.Pid, client.Name)
+}
+
+/// The programs that hold a camera open, with the clients of the media server in its place.
+fn cameraUsersNow(current i32) col.Vec<cameraUser> {
+    var users = col.NewVec<cameraUser>()
+    const entries = sinty.FolderNames("/proc")
+    var shared = false
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        const pid = parse.I32(entry) else { continue }
+        if pid == current || !cameraIndicatorHolds(entry) { continue }
+        const command = sinty.ProcessCommandName(pid)
+        if command == "pipewire" || command == "wireplumber" || command == "pipewire-media-session" {
+            shared = true
+            continue
+        }
+        users.Push(cameraUserFor(pid))
+    }
+    if !shared return users
+    system.CameraClientsNow().Each(fn(index i32, client system.CameraClient) void capture(&users) {
+        discard index
+        users.Push(cameraUserForClient(client))
+    })
+    users
+}
+
+fn cameraIndicatorFallback() void {
+    const complete = cameraIndicator.Edit(fn(&state cameraIndicatorState) bool {
+            const watch = replace state.watch with .None else { return false }
+            const whole = watch.Complete()
+            state.watch = .Some($watch)
+            whole
+        })
+    const timer = cameraIndicator.With(fn(state cameraIndicatorState) u32 { state.timer })
+    if complete == (timer == 0) return
+    var next u32 = 0
+    if complete { sit.RemoveSource(timer) } else {
+        next = sit.AddTimeout(sit.PriorityDefault(), 3000, fn() bool {
+            cameraIndicatorPoll()
+            true
+        })
+    }
+    const kept = next
+    cameraIndicator.Edit(fn(&state cameraIndicatorState) void capture(kept) { state.timer = kept })
+}
+
+fn cameraIndicatorPoll() void {
+    if !cameraIndicatorPresent() {
+        cameraIndicatorUpdate(col.NewVec<cameraUser>())
+        return
+    }
+    const current = sinty.ProcessId()
+    discard sinty.RunWithResult<col.Vec<cameraUser>>(fn() col.Vec<cameraUser> capture(current) { cameraUsersNow(current) },
+        fn(users col.Vec<cameraUser>) void { cameraIndicatorUpdate(users) })
+}
+
+fn cameraIndicatorUpdate(users col.Vec<cameraUser>) void {
+    const shown = cameraIndicatorView() else { return }
+    var key = ""
+    users.Each(fn(index i32, user cameraUser) void capture(&key) {
+        discard index
+        key += format.I32(user.pid) + ":" + user.name + ","
+    })
+    const fresh = text.Copy(key)
+    const before = cameraIndicator.Edit(fn(&state cameraIndicatorState) String capture(fresh) { replace state.last with text.Copy(fresh) })
+    if before == fresh return
+    shown.box.SetVisible(users.Len() > 0)
+    devtoolsClearBox(shown.list)
+    var seen = texts.NewList()
+    const list = shown.list
+    users.Each(fn(index i32, user cameraUser) void capture(&seen, list) {
+        discard index
+        if seen.Contains(user.name) return
+        seen.Append(text.Copy(user.name))
+        const row = sit.NewBox(.Horizontal, 10)
+        const image = widgetIcon("application-x-executable", 32)
+        match cameraIconCopy(user.icon) {
+            Some(icon): image.SetFromGicon($icon)
+            None: {}
+        }
+        row.Append(image)
+        const label = sit.NewLabel(user.name)
+        label.SetXalign(0.0)
+        label.SetHexpand(true)
+        row.Append(label)
+        list.Append(row)
+    })
+    if users.Len() == 0 return
+    shown.button.SetTooltipText(gio.StrdupPrintf(cameraIndicatorText("Camera in use by %s"), [gio.PrintfS(texts.Join(seen, ", "))]))
+}
+
+/// An orange dot in the panel while a program uses a camera, with the names of the programs.
+fn cameraIndicatorActivate(context PluginContext) void {
+    const box = sit.NewBox(.Horizontal, 0)
+    const button = sit.NewMenuButton()
+    button.AddCssClass("flat")
+    button.AddCssClass("panel-button")
+    box.Append(button)
+    box.SetVisible(false)
+    button.SetTooltipText(cameraIndicatorText("Camera in use"))
+    const dot = sinty.NewDrawingArea(fn(canvas sit.Canvas, width i32, height i32) void {
+        const across = f64.From(width)
+        const down = f64.From(height)
+        canvas.Arc(across / 2.0, down / 2.0, math.Min(across, down) / 2.0, 0.0, 2.0 * math.Pi())
+        canvas.SetSourceRgba(0.96, 0.47, 0.0, 1.0)
+        canvas.Fill()
+    })
+    dot.SetContentWidth(10)
+    dot.SetContentHeight(10)
+    dot.SetValign(.Center)
+    const face = sit.NewBox(.Horizontal, 6)
+    face.Append(dot)
+    face.Append(sit.NewImageFromIconName("camera-web-symbolic"))
+    button.SetChild(face)
+    const content = sit.NewBox(.Vertical, 8)
+    widgetMargins(content, 12, 10)
+    const title = widgetLabel(cameraIndicatorText("Camera in use"), ["heading"])
+    title.SetXalign(0.0)
+    content.Append(title)
+    const list = sit.NewBox(.Vertical, 6)
+    content.Append(list)
+    const popover = sit.NewPopover()
+    popover.SetChild(content)
+    button.SetPopover(popover)
+    cameraIndicator.Edit(fn(&state cameraIndicatorState) void capture(box, button, list) {
+        state.shown = .Some(cameraIndicatorView { box = box button = button list = list })
+        state.last = ""
+    })
+    var watch Option<sinty.DeviceUseWatch> = .Some(sinty.WatchDeviceUse(cameraIndicatorDevices(), fn() void {
+        cameraIndicatorPoll()
+        cameraIndicatorFallback()
+    }))
+    cameraIndicator.Edit(fn(&state cameraIndicatorState) void capture(&watch) { state.watch = replace watch with .None })
+    context.AddPanelWidget(box, .End)
+    cameraIndicatorFallback()
+    cameraIndicatorPoll()
+}
+
+fn cameraIndicatorDeactivate() void {
+    const shown = cameraIndicatorView() else { return }
+    var watch Option<sinty.DeviceUseWatch> = .None
+    const timer = cameraIndicator.Edit(fn(&state cameraIndicatorState) u32 capture(&watch) {
+            state.shown = .None
+            watch = replace state.watch with .None
+            replace state.timer with 0
+        })
+    if timer != 0 { sit.RemoveSource(timer) }
+    match watch {
+        Some(found): found.Stop()
+        None: {}
+    }
+    PluginContext {}.RemovePanelWidget(shown.box)
+}

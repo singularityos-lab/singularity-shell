@@ -1,0 +1,456 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.format as format
+import std.json as tree
+import std.text
+
+fn forecastText(message String) String { gio.Dgettext("singularity-weather", message) }
+
+/// One hour or one day of a forecast.
+struct forecastStep implements col.Cloner<forecastStep> {
+    at i64
+    label String
+    icon String
+    temperature String
+    high String
+    low String
+
+    fn Clone(self) forecastStep {
+        forecastStep {
+            at = self.at label = text.Copy(self.label) icon = text.Copy(self.icon) temperature = text.Copy(self.temperature)
+            high = text.Copy(self.high) low = text.Copy(self.low)
+        }
+    }
+}
+
+struct forecastPlace implements col.Cloner<forecastPlace> {
+    id String
+    name String
+    condition String
+    icon String
+    temperature String
+    high String
+    low String
+    known bool
+    bounded bool
+    fetched i64
+    hours col.Vec<forecastStep>
+    days col.Vec<forecastStep>
+
+    fn Clone(self) forecastPlace {
+        forecastPlace {
+            id = text.Copy(self.id) name = text.Copy(self.name) condition = text.Copy(self.condition) icon = text.Copy(self.icon)
+            temperature = text.Copy(self.temperature) high = text.Copy(self.high) low = text.Copy(self.low)
+            known = self.known bounded = self.bounded fetched = self.fetched
+            hours = forecastStepsCopy(self.hours) days = forecastStepsCopy(self.days)
+        }
+    }
+}
+
+fn forecastStepsCopy(steps col.Vec<forecastStep>) col.Vec<forecastStep> {
+    var list = col.NewVec<forecastStep>()
+    steps.Each(fn(index i32, step forecastStep) void capture(&list) {
+        discard index
+        list.Push(step.Clone())
+    })
+    list
+}
+
+struct forecastState {
+    started bool
+    loaded bool
+    selected String
+    places col.Vec<forecastPlace>
+    watch Option<sinty.FileWatch>
+    requested i64
+    next u64
+    widgets col.Map<forecastWidget>
+}
+
+/// A forecast shown in the overview.
+struct forecastWidget implements col.Cloner<forecastWidget> {
+    size sinty.WidgetSize
+    place String
+    root sit.Box
+    content sit.Box
+
+    fn Clone(self) forecastWidget {
+        forecastWidget { size = self.size place = text.Copy(self.place) root = self.root content = self.content }
+    }
+}
+
+@threadlocal
+var forecast forecastState = forecastState {
+    started = false loaded = false selected = "" places = col.NewVec<forecastPlace>() watch = .None requested = 0 next = 0
+    widgets = col.NewMap<forecastWidget>()
+}
+
+/// The weather the Weather app last fetched for a place.
+fn newForecastWidgetProvider() sinty.OverviewWidgetProvider {
+    sinty.NewOverviewWidgetProvider("weather.forecast", "dev.sinty.weather", forecastText("Weather"), "weather-few-clouds-symbolic",
+        widgetSizes([sinty.NewWidgetSize(1, 1), sinty.NewWidgetSize(2, 1), sinty.NewWidgetSize(4, 2)]),
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            newForecastWidget(size, forecastConfiguredPlace(config))
+        },
+        forecastConfigure,
+        fn(instance String) bool {
+            discard instance
+            forecastStart()
+            forecast.With(fn(state forecastState) bool { state.places.Len() > 1 })
+        })
+}
+
+fn forecastConfiguredPlace(config Option<sinty.Variant>) String {
+    match config {
+        Some(value): if value.Is("s") { value.Text() } else { "" }
+        None: ""
+    }
+}
+
+fn forecastPath() String { gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity-weather", "snapshot.json") }
+
+/// Reads the snapshot and follows it, once for all the forecasts.
+fn forecastStart() void {
+    const begin = forecast.Edit(fn(&state forecastState) bool {
+            const first = !state.started
+            state.started = true
+            first
+        })
+    if !begin return
+    discard gio.MkdirWithParents(gio.PathDirname(forecastPath()), 448)
+    var watch = sinty.WatchPath(forecastPath(), false, fn(name String, other String, event sinty.FileEvent) void {
+        discard name
+        discard other
+        const relevant = match event {
+            ChangesDone: true
+            Created: true
+            Deleted: true
+            _: false
+        }
+        if !relevant return
+        forecastLoad()
+        forecastRebuildAll()
+    })
+    forecast.Edit(fn(&state forecastState) void capture(&watch) { state.watch = replace watch with .None })
+    forecastLoad()
+    discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 600, fn() bool {
+        forecastRefreshIfStale()
+        true
+    })
+}
+
+fn forecastSteps(&object tree.Object, name String) col.Vec<forecastStep> {
+    var steps = col.NewVec<forecastStep>()
+    const found = sjson.TakeArray(&object, name) else { return steps }
+    var entries = found
+    focusEachObject(&entries, fn(&entry tree.Object) void capture(&steps) {
+        steps.Push(forecastStep {
+            at = sjson.TakeInt(&entry, "t", 0) label = sjson.TakeText(&entry, "label", "") icon = sjson.TakeText(&entry, "icon", "")
+            temperature = sjson.TakeText(&entry, "temperature", "") high = sjson.TakeText(&entry, "high", "") low = sjson.TakeText(&entry, "low", "")
+        })
+    })
+    steps
+}
+
+fn forecastLoad() void {
+    var places = col.NewVec<forecastPlace>()
+    var selected = ""
+    const loaded = forecastParse(sinty.ReadTextFile(forecastPath()), &places, &selected)
+    var fresh Option<col.Vec<forecastPlace>> = .Some(places)
+    forecast.Edit(fn(&state forecastState) void capture(&fresh, selected, loaded) {
+        const taken = replace fresh with .None else { return }
+        state.places = taken
+        state.selected = text.Copy(selected)
+        state.loaded = loaded
+    })
+}
+
+fn forecastParse(contents String, &places col.Vec<forecastPlace>, &selected String) bool {
+    if contents == "" return false
+    const parsed = tree.Parse(contents) else { return false }
+    var root = match parsed {
+        Object(found): found
+        _: { return false }
+    }
+    selected = sjson.TakeText(&root, "selected", "")
+    const found = sjson.TakeArray(&root, "places") else { return true }
+    var entries = found
+    focusEachObject(&entries, fn(&entry tree.Object) void capture(&places) {
+        const missing = "\n"
+        const temperature = sjson.TakeText(&entry, "temperature", missing)
+        const high = sjson.TakeText(&entry, "high", missing)
+        places.Push(forecastPlace {
+            id = sjson.TakeText(&entry, "id", "") name = sjson.TakeText(&entry, "name", "") condition = sjson.TakeText(&entry, "condition", "")
+            icon = sjson.TakeText(&entry, "icon", "weather-few-clouds") known = temperature != missing bounded = high != missing
+            temperature = if temperature == missing { "" } else { temperature + "" } high = if high == missing { "" } else { high + "" }
+            low = sjson.TakeText(&entry, "low", "") fetched = sjson.TakeInt(&entry, "fetched_at", 0)
+            hours = forecastSteps(&entry, "hours") days = forecastSteps(&entry, "days")
+        })
+    })
+    true
+}
+
+/// The place with an id, or the one the app shows when the id is empty.
+fn forecastFind(id String) Option<forecastPlace> {
+    const asked = id != ""
+    var wanted = text.Copy(id)
+    if !asked { wanted = forecast.With(fn(state forecastState) String { text.Copy(state.selected) }) }
+    forecast.With(fn(state forecastState) Option<forecastPlace> capture(asked, wanted) {
+        var found Option<forecastPlace> = .None
+        var first Option<forecastPlace> = .None
+        state.places.Each(fn(index i32, place forecastPlace) void capture(wanted, &found, &first) {
+            if index == 0 { first = .Some(place.Clone()) }
+            if found.IsNone() && place.id == wanted { found = .Some(place.Clone()) }
+        })
+        if found.IsSome() return found
+        if asked return .None
+        first
+    })
+}
+
+fn forecastRefreshIfStale() void {
+    const now = gio.GetRealTime() / 1000000
+    const ask = forecast.Edit(fn(&state forecastState) bool capture(now) {
+            var stale = !state.loaded
+            state.places.Each(fn(index i32, place forecastPlace) void capture(now, &stale) {
+                discard index
+                if now - place.fetched > 1800 { stale = true }
+            })
+            if !stale || now - state.requested < 900 return false
+            state.requested = now
+            true
+        })
+    if ask { sinty.ActivateAppAction("dev.sinty.weather", "refresh-snapshot", .None, true) }
+}
+
+fn forecastRebuildAll() void {
+    var widgets = col.NewVec<forecastWidget>()
+    forecast.With(fn(state forecastState) void capture(&widgets) {
+        state.widgets.Each(fn(key String, widget forecastWidget) void capture(&widgets) {
+            discard key
+            widgets.Push(widget.Clone())
+        })
+    })
+    widgets.Each(fn(index i32, widget forecastWidget) void {
+        discard index
+        forecastRebuild(widget)
+    })
+}
+
+fn newForecastWidget(size sinty.WidgetSize, place String) sit.WidgetRef {
+    forecastStart()
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("overview-widget-card")
+    root.AddCssClass("overview-weather")
+    widgetExpand(root)
+    root.SetOverflow(.Hidden)
+    const content = sit.NewBox(.Vertical, 0)
+    widgetExpand(content)
+    root.Append(content)
+    const widget = forecastWidget { size = size place = text.Copy(place) root = root content = content }
+    const kept = widget.Clone()
+    const key = forecast.Edit(fn(&state forecastState) String capture(kept) {
+            state.next += 1
+            const made = format.U64(state.next)
+            state.widgets.Set(made, kept.Clone())
+            made
+        })
+    discard root.OnDestroy(fn() void capture($key) {
+        forecast.Edit(fn(&state forecastState) void capture(key) { discard state.widgets.Remove(key) })
+    })
+    const wanted = text.Copy(place)
+    const target = root.AsWidget()
+    widgetOnClick(root, fn() void capture($wanted, $target) {
+        match forecastFind(wanted) {
+            Some(found): sinty.ActivateAppAction("dev.sinty.weather", "show-place", .Some(sinty.VariantText(found.id)), true)
+            None: sinty.ActivateAppAction("dev.sinty.weather", "add-place", .None, true)
+        }
+        widgetCloseOverviewLater(target)
+    })
+    forecastRebuild(widget)
+    forecastRefreshIfStale()
+    root.AsWidget()
+}
+
+fn forecastLabel(value String, classes [String]) sit.Label {
+    const label = widgetLabel(value, classes)
+    label.SetEllipsize(.End)
+    label
+}
+
+fn forecastRebuild(widget forecastWidget) void {
+    const content = widget.content
+    devtoolsClearBox(content)
+    const place = forecastFind(widget.place) else {
+        forecastBuildMessage(widget, forecastText("Add a place in Weather"))
+        widget.root.SetTooltipText("")
+        return
+    }
+    if !place.known {
+        forecastBuildMessage(widget, forecastText("Loading forecast"))
+        widget.root.SetTooltipText(place.name)
+        return
+    }
+    widget.root.SetTooltipText(place.name + ", " + place.temperature + " " + place.condition)
+    if widget.size.W == 1 {
+        forecastBuildSmall(content, place)
+        return
+    }
+    if widget.size.H == 1 {
+        const row = forecastCurrentRow(place, 64)
+        row.SetValign(.Center)
+        row.SetVexpand(true)
+        row.SetMarginStart(14)
+        row.SetMarginEnd(14)
+        content.Append(row)
+        return
+    }
+    forecastBuildLarge(content, place)
+}
+
+fn forecastBuildMessage(widget forecastWidget, message String) void {
+    const box = sit.NewBox(.Vertical, 6)
+    box.SetValign(.Center)
+    box.SetVexpand(true)
+    box.SetMarginStart(12)
+    box.SetMarginEnd(12)
+    box.Append(widgetIcon("dev.sinty.weather", if widget.size.W > 1 { 48 } else { 40 }))
+    const label = widgetLabel(message, ["caption"])
+    label.SetWrap(true)
+    label.SetJustify(.Center)
+    box.Append(label)
+    widget.content.Append(box)
+}
+
+fn forecastBuildSmall(content sit.Box, place forecastPlace) void {
+    const box = sit.NewBox(.Vertical, 2)
+    box.SetValign(.Center)
+    box.SetVexpand(true)
+    box.SetMarginStart(8)
+    box.SetMarginEnd(8)
+    box.Append(widgetIcon(place.icon, 44))
+    box.Append(forecastLabel(place.temperature, ["title-2"]))
+    box.Append(forecastLabel(place.name, ["caption", "dim-label"]))
+    content.Append(box)
+}
+
+fn forecastCurrentRow(place forecastPlace, pixels i32) sit.Box {
+    const row = sit.NewBox(.Horizontal, 12)
+    row.Append(widgetIcon(place.icon, pixels))
+    const lines = sit.NewBox(.Vertical, 0)
+    lines.SetValign(.Center)
+    lines.SetHexpand(true)
+    lines.Append(widgetLineLabel(place.name, ["caption-heading", "dim-label"]))
+    lines.Append(widgetLineLabel(place.temperature, ["title-1"]))
+    lines.Append(widgetLineLabel(place.condition, []))
+    if place.bounded {
+        const range = gio.StrdupPrintf(forecastText("H %s  L %s"), [gio.PrintfS(place.high), gio.PrintfS(place.low)])
+        lines.Append(widgetLineLabel(range, ["caption", "dim-label"]))
+    }
+    row.Append(lines)
+    row
+}
+
+fn forecastStrip() sit.Box {
+    const strip = sit.NewBox(.Horizontal, 0)
+    strip.SetHomogeneous(true)
+    strip.SetVexpand(true)
+    strip
+}
+
+fn forecastCell(strip sit.Box, title sit.Label, icon String, value sit.Label) void {
+    const cell = sit.NewBox(.Vertical, 2)
+    cell.SetValign(.Center)
+    cell.Append(title)
+    cell.Append(widgetIcon(icon, 32))
+    cell.Append(value)
+    strip.Append(cell)
+}
+
+fn forecastBuildLarge(content sit.Box, place forecastPlace) void {
+    const box = sit.NewBox(.Vertical, 10)
+    widgetMargins(box, 16, 12)
+    box.SetVexpand(true)
+    box.Append(forecastCurrentRow(place, 64))
+    content.Append(box)
+    const now = gio.GetRealTime() / 1000000
+    const hours = forecastStrip()
+    var count = 0
+    place.hours.Each(fn(index i32, hour forecastStep) void capture(hours, now, &count) {
+        discard index
+        if count == 8 || hour.at + 3600 <= now return
+        const title = forecastLabel(if count == 0 { forecastText("Now") } else { hour.label + "" }, ["caption", "dim-label"])
+        forecastCell(hours, title, hour.icon, forecastLabel(hour.temperature, []))
+        count += 1
+    })
+    if count > 0 { box.Append(hours) }
+    var midnight i64 = 0
+    match gio.NewDateTimeNowLocal() {
+        Some(moment): {
+            match sinty.CalendarDayStart(moment) {
+                Some(today): { midnight = today.ToUnix() }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const days = forecastStrip()
+    var shown = 0
+    place.days.Each(fn(index i32, day forecastStep) void capture(days, midnight, &shown) {
+        discard index
+        if shown == 5 || day.at < midnight - 43200 return
+        const title = forecastLabel(if shown == 0 { forecastText("Today") } else { day.label + "" }, ["caption-heading"])
+        forecastCell(days, title, day.icon, forecastLabel(day.high + "  " + day.low, ["caption"]))
+        shown += 1
+    })
+    if shown == 0 return
+    box.Append(sit.NewSeparator(.Horizontal))
+    box.Append(days)
+}
+
+fn forecastConfigure(instance String) void {
+    forecastStart()
+    const current = forecastConfiguredPlace(sinty.OverviewWidgetRegistryDefault().GetInstanceConfig(instance))
+    const dialog = sinty.NewShellDialog(sit.ApplicationGetDefault())
+    dialog.Window.SetDefaultSize(380, -1)
+    const box = sit.NewBox(.Vertical, 16)
+    widgetMargins(box, 24, 24)
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(sinty.AppSettingOption { Id = "" Label = forecastText("Same as Weather") Subtitle = "" })
+    forecast.With(fn(state forecastState) void capture(&options) {
+        state.places.Each(fn(index i32, place forecastPlace) void capture(&options) {
+            discard index
+            options.Push(sinty.AppSettingOption { Id = text.Copy(place.id) Label = text.Copy(place.name) Subtitle = "" })
+        })
+    })
+    const group = sinty.NewPreferencesGroup(forecastText("Weather"))
+    const row = sinty.NewOptionsSelectionRow(forecastText("Place"), options, current)
+    group.AddRow(row.AsWidget())
+    box.Append(group.AsWidget())
+    const chosen = sit.NewLabel(current)
+    row.OnSelected(fn(id String) void capture(chosen) { chosen.SetLabel(id) })
+    const buttons = sit.NewBox(.Horizontal, 8)
+    buttons.SetHalign(.End)
+    const cancel = sit.NewButtonWithLabel(forecastText("Cancel"))
+    discard cancel.OnClicked(fn() void capture(dialog) { dialog.CloseDialog() })
+    buttons.Append(cancel)
+    const save = sit.NewButtonWithLabel(forecastText("Save"))
+    save.AddCssClass("suggested-action")
+    const target = text.Copy(instance)
+    discard save.OnClicked(fn() void capture($target, dialog, chosen) {
+        const place = chosen.GetLabel()
+        const config Option<sinty.Variant> = if place != "" { .Some(sinty.VariantText(place)) } else { .None }
+        discard sinty.OverviewWidgetRegistryDefault().SaveInstanceConfig(target, config)
+        dialog.CloseDialog()
+    })
+    buttons.Append(save)
+    box.Append(buttons)
+    dialog.ContentBox().Append(box)
+    dialog.Window.Present()
+}

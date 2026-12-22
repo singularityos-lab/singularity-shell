@@ -1,0 +1,310 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format as format
+import std.json as tree
+import std.text
+import texts
+
+struct wallpaperPluginsState {
+    bing Option<sinty.WallpaperProvider>
+    ocs Option<sinty.WallpaperProvider>
+    openverse Option<sinty.WallpaperProvider>
+    unsplash Option<sinty.WallpaperProvider>
+}
+
+@threadlocal
+var wallpaperPlugins wallpaperPluginsState = wallpaperPluginsState { bing = .None ocs = .None openverse = .None unsplash = .None }
+
+fn wallpaperArguments(helper String, parts [String]) texts.List {
+    var list = texts.NewList()
+    list.Append(text.Copy(helper))
+    var index usize = 0
+    while index < len(parts) {
+        list.Append(text.Copy(parts[index]))
+        index += 1
+    }
+    list
+}
+
+fn wallpaperRun(helper String, parts [String], cancel Option<concurrent.Cancellation>, limit u32, refresh bool, $done fn(Result<String, String>) void) void {
+    sinty.NewWallpaperHelperProvider(helper).Command(wallpaperArguments(helper, parts), cancel, limit, refresh, .None, $done)
+}
+
+fn bingWallpaperProvider() sinty.WallpaperProvider {
+    sinty.NewWallpaperProvider(sinty.WallpaperBingProviderId(), gio.Gettext("Bing"), false, false,
+        fn(index String, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperChoicesReply) void {
+            const done = reply.Share()
+            discard index
+            wallpaperRun("singularity-wallpaper-bing", ["markets"], cancel, 30, false, fn(answer Result<String, String>) void capture($done) {
+                match answer {
+                    Ok(data): bingWallpaperMarkets(data, done)
+                    Err(message): done.Reject(message)
+                }
+            })
+        },
+        fn(market String, query String, page i32, refresh bool, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperBrowseReply) void {
+            const done = reply.Share()
+            discard query
+            discard page
+            const selector = if market == sinty.WallpaperBingConsolidatedId() { "--consolidated" } else { market + "" }
+            wallpaperRun("singularity-wallpaper-bing", ["list", selector], cancel, 60, refresh, fn(answer Result<String, String>) void capture($done) {
+                match answer {
+                    Ok(data): {
+                        const items = sinty.WallpaperBingItems(data) else problem {
+                            done.Reject(problem.Message)
+                            return
+                        }
+                        var result = sinty.NewWallpaperProviderResult()
+                        result.Items = $items
+                        done.Resolve($result)
+                    }
+                    Err(message): done.Reject(message)
+                }
+            })
+        },
+        fn(item sinty.WallpaperItem, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperImportReply) void {
+            const done = reply.Share()
+            discard item
+            discard cancel
+            done.Reject("Bing wallpapers are already installed locally.")
+        })
+}
+
+fn bingWallpaperMarkets(data String, done sinty.WallpaperChoicesReply) void {
+    const list = sinty.WallpaperBingMarkets(data) else problem {
+        done.Reject(problem.Message)
+        return
+    }
+    match sinty.WallpaperBingCombinedView(list) {
+        Some(only): {
+            done.SetDisplayName(gio.Gettext("Bing (Combined, All Markets)"))
+            done.Resolve($only)
+        }
+        None: {
+            done.SetDisplayName(gio.Gettext("Bing"))
+            sit.Warning("", "wallpapers-bing: helper did not advertise the consolidated view (got " + format.I32(list.Len()) + " raw market choices)")
+            done.Resolve($list)
+        }
+    }
+}
+
+fn ocsWallpaperProvider() sinty.WallpaperProvider {
+    sinty.NewWallpaperProvider("ocs", gio.Gettext("OCS Network"), false, false,
+        fn(index String, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperChoicesReply) void {
+            const done = reply.Share()
+            discard index
+            wallpaperRun("singularity-wallpaper-ocs", ["index"], cancel, 90, false, fn(answer Result<String, String>) void capture($done) {
+                match answer {
+                    Ok(data): {
+                        match sinty.WallpaperOcsCategories(data, "ocs") {
+                            Ok(choices): done.Resolve($choices)
+                            Err(problem): done.Reject(problem.Message)
+                        }
+                    }
+                    Err(message): done.Reject(message)
+                }
+            })
+        },
+        fn(category String, query String, page i32, refresh bool, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperBrowseReply) void {
+            const done = reply.Share()
+            discard query
+            discard page
+            const parts = texts.Cut(category, ":")
+            const network = text.Copy(parts.Before)
+            const id = text.Copy(parts.After)
+            if !parts.Found || !sinty.WallpaperOcsProviderId(network) || !sinty.WallpaperOcsNumericId(id) {
+                done.Reject("Invalid aggregate OCS category identity")
+                return
+            }
+            const source = text.Copy(network)
+            const chosen = text.Copy(id)
+            wallpaperRun("singularity-wallpaper-ocs", ["browse", network, id, "--pages", "1", "--page-size", "100"], cancel, 60, refresh,
+                fn(answer Result<String, String>) void capture($done, $source, $chosen) {
+                    match answer {
+                        Ok(data): ocsWallpaperResult(data, source, chosen, done)
+                        Err(message): done.Reject(message)
+                    }
+                })
+        },
+        fn(item sinty.WallpaperItem, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperImportReply) void {
+            const done = reply.Share()
+            wallpaperRun("singularity-wallpaper-ocs", ["import", text.Copy(item.ProviderId), text.Copy(item.Id)], cancel, 600, false,
+                fn(answer Result<String, String>) void capture($done) { wallpaperImported(answer, done) })
+        })
+}
+
+fn wallpaperImported(answer Result<String, String>, done sinty.WallpaperImportReply) void {
+    match answer {
+        Ok(path): done.Resolve(path)
+        Err(message): done.Reject(message)
+    }
+}
+
+fn wallpaperStale(&document tree.Object) bool {
+    match document.Take("stale") {
+        Some(node): {
+            match node {
+                Bool(flag): flag
+                _: false
+            }
+        }
+        None: false
+    }
+}
+
+fn ocsWallpaperResult(data String, network String, category String, done sinty.WallpaperBrowseReply) void {
+    const items = sinty.WallpaperOcsItems(data, network, category) else problem {
+        done.Reject(problem.Message)
+        return
+    }
+    var result = sinty.NewWallpaperProviderResult()
+    items.Each(fn(index i32, item sinty.WallpaperItem) void capture(&result) {
+        discard index
+        var owned = item.Clone()
+        owned.OwnerId = "ocs"
+        result.Items.Push($owned)
+    })
+    var document = match sinty.WallpaperOcsDocument(data, true) {
+        Ok(value): $value
+        Err(problem): {
+            done.Reject(problem.Message)
+            return
+        }
+    }
+    match document.Take("failed_networks") {
+        Some(node): {
+            match node {
+                Array(list): { if list.Len() > 0 { result.Warning = "Some OCS networks could not be reached." } }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    result.Stale = wallpaperStale(&document)
+    if result.Stale { result.Warning = "Using cached OCS results after refresh failure." }
+    done.Resolve($result)
+}
+
+fn stockWallpaperProvider(id String) sinty.WallpaperProvider {
+    const unsplash = id == "unsplash"
+    const helper = "singularity-wallpaper-" + id
+    const importer = text.Copy(helper)
+    const owner = text.Copy(id)
+    sinty.NewWallpaperProvider(id, gio.Gettext(if unsplash { "Unsplash" } else { "Openverse" }), unsplash, true,
+        fn(index String, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperChoicesReply) void {
+            const done = reply.Share()
+            discard index
+            discard cancel
+            done.Resolve(col.NewVec<sinty.WallpaperProviderChoice>())
+        },
+        fn(choice String, query String, page i32, refresh bool, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperBrowseReply) void capture($helper, $owner) {
+            const done = reply.Share()
+            discard choice
+            const selected = text.Copy(owner)
+            const finished = fn(answer Result<String, String>) void capture($done, $selected) {
+                    match answer {
+                        Ok(data): stockWallpaperResult(data, selected, done)
+                        Err(message): done.Reject(message)
+                    }
+                }
+            const number = format.I32(page)
+            if refresh {
+                wallpaperRun(helper, ["search", text.Copy(query), "--page", number, "--refresh"], cancel, 90, false, $finished)
+                return
+            }
+            wallpaperRun(helper, ["search", text.Copy(query), "--page", number], cancel, 90, false, $finished)
+        },
+        fn(item sinty.WallpaperItem, cancel Option<concurrent.Cancellation>, reply sinty.WallpaperImportReply) void capture($importer) {
+            const done = reply.Share()
+            wallpaperRun(importer, ["import", text.Copy(item.Id)], cancel, 600, false,
+                fn(answer Result<String, String>) void capture($done) { wallpaperImported(answer, done) })
+        })
+}
+
+fn stockWallpaperResult(data String, id String, done sinty.WallpaperBrowseReply) void {
+    var document = match sinty.WallpaperOcsDocument(data, true) {
+        Ok(value): $value
+        Err(problem): {
+            done.Reject(problem.Message)
+            return
+        }
+    }
+    const items = sinty.WallpaperOpenverseItems(data, id) else problem {
+        done.Reject(problem.Message)
+        return
+    }
+    var result = sinty.NewWallpaperProviderResult()
+    result.Items = $items
+    const pages = sjson.TakeInt(&document, "page_count", -1)
+    if pages < 0 {
+        done.Reject("Invalid stock photo page count")
+        return
+    }
+    result.PageCount = match i32.From(pages) {
+        Ok(found): found
+        Err(_): 1
+    }
+    result.Stale = wallpaperStale(&document)
+    done.Resolve($result)
+}
+
+fn wallpaperPluginAdd(context PluginContext, module String) void {
+    if module == "wallpapers-bing" {
+        const provider = bingWallpaperProvider()
+        wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) void capture(provider) { state.bing = .Some(provider.Clone()) })
+        context.AddWallpaperProvider(provider)
+        return
+    }
+    if module == "wallpapers-ocs" {
+        const provider = ocsWallpaperProvider()
+        wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) void capture(provider) { state.ocs = .Some(provider.Clone()) })
+        context.AddWallpaperProvider(provider)
+        return
+    }
+    const openverse = stockWallpaperProvider("openverse")
+    const unsplash = stockWallpaperProvider("unsplash")
+    wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) void capture(openverse, unsplash) {
+        state.openverse = .Some(openverse.Clone())
+        state.unsplash = .Some(unsplash.Clone())
+    })
+    context.AddWallpaperProvider(openverse)
+    context.AddWallpaperProvider(unsplash)
+}
+
+fn wallpaperPluginTake($held Option<sinty.WallpaperProvider>) void {
+    const provider = held else { return }
+    PluginContext {}.RemoveWallpaperProvider(provider)
+}
+
+fn wallpaperPluginRemove(module String) void {
+    if module == "wallpapers-bing" {
+        wallpaperPluginTake(wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) Option<sinty.WallpaperProvider> { replace state.bing with .None }))
+        return
+    }
+    if module == "wallpapers-ocs" {
+        wallpaperPluginTake(wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) Option<sinty.WallpaperProvider> { replace state.ocs with .None }))
+        return
+    }
+    wallpaperPluginTake(wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) Option<sinty.WallpaperProvider> { replace state.openverse with .None }))
+    wallpaperPluginTake(wallpaperPlugins.Edit(fn(&state wallpaperPluginsState) Option<sinty.WallpaperProvider> { replace state.unsplash with .None }))
+}
+
+fn wallpaperPluginSettings(module String) sit.WidgetRef {
+    var message = "Adds searchable Openverse and Unsplash wallpapers to the wallpaper browser. Requires the singularity-wallpaper-openverse and singularity-wallpaper-unsplash helpers."
+    if module == "wallpapers-bing" { message = "Adds Bing's daily wallpaper images to the wallpaper browser. Requires the singularity-wallpaper-bing helper." }
+    if module == "wallpapers-ocs" {
+        message = "Adds OCS network wallpapers (pling.com, opendesktop.org, kde-look.org) to the wallpaper browser. Requires the singularity-wallpaper-ocs helper."
+    }
+    const box = sit.NewBox(.Vertical, 8)
+    const label = sit.NewLabel(gio.Gettext(message))
+    label.SetWrap(true)
+    label.SetXalign(0.0)
+    box.Append(label)
+    box.AsWidget()
+}

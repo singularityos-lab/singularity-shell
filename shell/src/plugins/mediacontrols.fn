@@ -1,0 +1,255 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+struct mediaControlsView {
+    box sit.Box
+    play sit.Button
+    cover sit.Image
+    track sit.Label
+}
+
+struct mediaControlsState {
+    shown Option<mediaControlsView>
+    player String
+    playing bool
+    names u32
+    properties u32
+    turn u64
+}
+
+@threadlocal
+var mediaControls mediaControlsState = mediaControlsState { shown = .None player = "" playing = false names = 0 properties = 0 turn = 0 }
+
+fn mediaControlsView() Option<mediaControlsView> {
+    var found Option<mediaControlsView> = .None
+    mediaControls.Edit(fn(&state mediaControlsState) void capture(&found) { found = state.shown })
+    found
+}
+
+fn mediaControlsPlayer() String { mediaControls.With(fn(state mediaControlsState) String { text.Copy(state.player) }) }
+
+/// Previous, play, next, cover and title of the media player in use, at the end of the panel.
+fn mediaControlsActivate(context PluginContext) void {
+    const box = sit.NewBox(.Horizontal, 4)
+    box.AddCssClass("media-controls")
+    box.SetValign(.Center)
+    const previous = pluginPanelButton("media-skip-backward-symbolic", "Previous")
+    discard previous.OnClicked(fn() void { mediaControlsCall("Previous") })
+    box.Append(previous)
+    const play = pluginPanelButton("media-playback-start-symbolic", "Play/Pause")
+    discard play.OnClicked(fn() void { mediaControlsCall("PlayPause") })
+    box.Append(play)
+    const next = pluginPanelButton("media-skip-forward-symbolic", "Next")
+    discard next.OnClicked(fn() void { mediaControlsCall("Next") })
+    box.Append(next)
+    const cover = sit.NewImage()
+    cover.SetPixelSize(20)
+    cover.AddCssClass("media-cover")
+    box.Append(cover)
+    const track = widgetLabel("", ["caption"])
+    track.SetEllipsize(.End)
+    track.SetMaxWidthChars(30)
+    track.SetHalign(.Start)
+    box.Append(track)
+    box.SetVisible(false)
+    mediaControls.Edit(fn(&state mediaControlsState) void capture(box, play, cover, track) {
+        state.shown = .Some(mediaControlsView { box = box play = play cover = cover track = track })
+    })
+    context.AddPanelWidget(box, .End)
+    const bus = sinty.SessionBus() else { return }
+    const names = bus.SubscribeWith("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+        "org.mpris.MediaPlayer2", sinty.BusMatchArgumentNamespace(),
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            const name = parameters.At(0).Text()
+            if parameters.At(2).Text() != "" {
+                mediaControlsAppeared(name)
+                return
+            }
+            if mediaControlsPlayer() != name return
+            mediaControlsSwitch("")
+            mediaControlsFind()
+        })
+    mediaControls.Edit(fn(&state mediaControlsState) void capture(names) { state.names = names })
+    mediaControlsFind()
+}
+
+fn mediaControlsAppeared(name String) void {
+    if !text.StartsWith(name, mprisDockPrefix()) return
+    const busy = mediaControls.With(fn(state mediaControlsState) bool { state.player != "" && state.playing })
+    if !busy { mediaControlsSwitch(name) }
+}
+
+fn mediaControlsFind() void {
+    const bus = sinty.SessionBus() else { return }
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", sinty.VariantTuple0(), -1,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            var any = false
+            match reply {
+                Some(found): {
+                    const names = found.At(0).Strings()
+                    var index = 0
+                    while index < names.Len() {
+                        const name = names.At(index)
+                        index += 1
+                        if !text.StartsWith(name, mprisDockPrefix()) { continue }
+                        any = true
+                        mediaControlsAppeared(name)
+                    }
+                }
+                None: sit.Warning("", "MediaControls: D-Bus error: " + problem)
+            }
+            if any return
+            const shown = mediaControlsView() else { return }
+            shown.box.SetVisible(false)
+        })
+}
+
+fn mediaControlsSwitch(name String) void {
+    const bus = sinty.SessionBus() else { return }
+    const old = mediaControls.Edit(fn(&state mediaControlsState) u32 capture(name) {
+            state.player = text.Copy(name)
+            state.playing = false
+            state.turn += 1
+            replace state.properties with 0
+        })
+    if old != 0 { bus.Unsubscribe(old) }
+    if name == "" return
+    const properties = bus.Subscribe(name, "org.freedesktop.DBus.Properties", "PropertiesChanged", mprisDockPath(), "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            discard parameters
+            mediaControlsRead()
+        })
+    mediaControls.Edit(fn(&state mediaControlsState) void capture(properties) { state.properties = properties })
+    mediaControlsRead()
+}
+
+fn mediaControlsTurn() u64 { mediaControls.With(fn(state mediaControlsState) u64 { state.turn }) }
+
+fn mediaControlsRead() void {
+    const player = mediaControlsPlayer()
+    if player == "" return
+    const bus = sinty.SessionBus() else { return }
+    const turn = mediaControlsTurn()
+    bus.Call(player, mprisDockPath(), "org.freedesktop.DBus.Properties", "GetAll",
+        sinty.VariantTuple1(sinty.VariantText(mprisDockPlayer())), -1,
+        fn(reply Option<sinty.Variant>, problem String) void capture(turn) {
+            discard problem
+            if mediaControlsTurn() != turn return
+            const shown = mediaControlsView() else { return }
+            match reply {
+                Some(found): mediaControlsShow(shown, found.At(0))
+                None: shown.box.SetVisible(false)
+            }
+        })
+}
+
+fn mediaControlsShow(shown mediaControlsView, properties sinty.Variant) void {
+    const playing = properties.LookupText("PlaybackStatus", "Stopped") == "Playing"
+    mediaControls.Edit(fn(&state mediaControlsState) void capture(playing) { state.playing = playing })
+    shown.play.SetIconName(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+    var title = ""
+    var artist = ""
+    var art = ""
+    match properties.Lookup("Metadata") {
+        Some(metadata): {
+            title = metadata.LookupText("xesam:title", "")
+            art = metadata.LookupText("mpris:artUrl", "")
+            match metadata.Lookup("xesam:artist") {
+                Some(artists): {
+                    if artists.Is("as") && artists.Len() > 0 { artist = artists.At(0).Text() }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    if title == "" {
+        shown.box.SetVisible(false)
+        return
+    }
+    shown.track.SetLabel(if artist != "" { artist + " - " + title } else { title + "" })
+    mediaControlsCover(shown.cover, art)
+    shown.box.SetVisible(true)
+}
+
+fn mediaControlsPicture(cover sit.Image, picture Option<sit.Texture>) void {
+    match picture {
+        Some(found): cover.SetFromPaintable(found)
+        None: {
+            cover.SetFromIconName("audio-x-generic-symbolic")
+            cover.SetPixelSize(20)
+        }
+    }
+}
+
+fn mediaControlsCover(cover sit.Image, url String) void {
+    if text.StartsWith(url, "file://") {
+        const path = gio.UriUnescape(texts.Slice(url, 7, text.ByteLen(url)), "", false) else { "" }
+        ShellLoadScaledTextureAsync(path, 40, 40, fn(picture Option<sit.Texture>) void capture(cover) { mediaControlsPicture(cover, picture) })
+        return
+    }
+    if !text.StartsWith(url, "http://") && !text.StartsWith(url, "https://") {
+        mediaControlsPicture(cover, .None)
+        return
+    }
+    var session = NewShellSoupSession()
+    session.SetTimeout(5)
+    session.FetchBytesAsync(url, 16777216, NewShellCancellable(), fn(data bytes.Bytes, failure String) void capture(cover) {
+        if failure != "" {
+            mediaControlsPicture(cover, .None)
+            return
+        }
+        ShellLoadScaledPixbufFromBytesAsync(data, 40, 40, NewShellCancellable(), fn(image ShellPixbuf, problem String) void capture(cover) {
+                discard problem
+                mediaControlsPicture(cover, image.Tex)
+            })
+    })
+}
+
+fn mediaControlsCall(method String) void {
+    const player = mediaControlsPlayer()
+    if player == "" return
+    const bus = sinty.SessionBus() else { return }
+    bus.Call(player, mprisDockPath(), mprisDockPlayer(), method, sinty.VariantTuple0(), -1,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+fn mediaControlsSettings() sit.WidgetRef {
+    const box = pluginPage()
+    const label = sit.NewLabel("Shows MPRIS2 media player controls in the panel.")
+    label.SetWrap(true)
+    label.SetHalign(.Start)
+    box.Append(label)
+    const player = mediaControlsPlayer()
+    if player != "" {
+        const line = sit.NewLabel("Active: " + player)
+        line.SetHalign(.Start)
+        box.Append(line)
+    }
+    box.AsWidget()
+}
+
+fn mediaControlsDeactivate() void {
+    const shown = mediaControlsView() else { return }
+    mediaControlsSwitch("")
+    const names = mediaControls.Edit(fn(&state mediaControlsState) u32 {
+            state.shown = .None
+            replace state.names with 0
+        })
+    match sinty.SessionBus() {
+        Some(bus): bus.Unsubscribe(names)
+        None: {}
+    }
+    PluginContext {}.RemovePanelWidget(shown.box)
+}

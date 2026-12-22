@@ -1,0 +1,446 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+struct colorPickerState {
+    tile Option<QuickTile>
+    provider Option<sinty.OverviewWidgetProvider>
+    button Option<sit.Button>
+    settings Option<gio.Settings>
+    export Option<own sinty.Export>
+    watch Option<sinty.FileWatch>
+    history String
+    picking bool
+    pages col.Vec<String>
+}
+
+@threadlocal
+var colorPicker colorPickerState = colorPickerState {
+    tile = .None provider = .None button = .None settings = .None export = .None watch = .None history = "" picking = false
+    pages = col.NewVec<String>()
+}
+
+struct colorPickerRecent {
+    grid sit.FlowBox
+    empty sit.Label
+    copied sit.Label
+    rows i32
+    timer sinty.SharedCounter
+}
+
+fn colorPickerApp() String { "dev.sinty.colorpicker" }
+
+fn colorPickerText(message String) String { gio.Dgettext("singularity-colorpicker", message) }
+
+fn colorPickerFolder() String { gio.BuildFilename3(gio.XdgUserDataDir(), "singularity", "colorpicker") }
+
+fn colorPickerFile() String { gio.BuildFilename(colorPickerFolder(), "history.json") }
+
+fn colorPickerHex(color sinty.Color) String { sinty.ColorHexWith(color, color.Alpha < 1.0, false) }
+
+fn colorPickerItems() texts.List {
+    const joined = colorPicker.With(fn(state colorPickerState) String { text.Copy(state.history) })
+    if joined == "" return texts.NewList()
+    texts.Split(joined, 32)
+}
+
+fn colorPickerAt(items texts.List, index i32) sinty.Color {
+    match sinty.ColorFromHex(items.At(index)) {
+        Some(color): color
+        None: sinty.Rgba(0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+fn colorPickerParse($value tree.Value) String {
+    var items = texts.NewList()
+    match value {
+        Array(found): {
+            var list = $found
+            while true {
+                const item = match list.PopFront() {
+                    Some(next): { $next }
+                    None: { break }
+                }
+                const hex = sjson.TextOf(item) else { continue }
+                const color = sinty.ColorFromHex(hex) else { continue }
+                if items.Len() < 50 { items.Append(colorPickerHex(color)) }
+            }
+        }
+        _: {}
+    }
+    texts.Join(items, " ")
+}
+
+fn colorPickerLoad() String {
+    const source = sinty.ReadTextFile(colorPickerFile())
+    if source == "" return ""
+    const parsed = tree.Parse(source) else { return "" }
+    colorPickerParse($parsed)
+}
+
+fn colorPickerKeep(history String) void {
+    colorPicker.Edit(fn(&state colorPickerState) void capture(history) { state.history = text.Copy(history) })
+    colorPickerUpdateTile()
+    var pages = col.NewVec<String>()
+    colorPicker.With(fn(state colorPickerState) void capture(&pages) {
+        state.pages.Each(fn(index i32, key String) void capture(&pages) {
+            discard index
+            pages.Push(text.Copy(key))
+        })
+    })
+    pages.Each(fn(index i32, key String) void {
+        discard index
+        widgetTickRun(key)
+    })
+}
+
+fn colorPickerReload() void {
+    const fresh = colorPickerLoad()
+    const before = colorPicker.With(fn(state colorPickerState) String { text.Copy(state.history) })
+    if fresh != before { colorPickerKeep(fresh) }
+}
+
+fn colorPickerAdd(color sinty.Color) void {
+    const items = colorPickerItems()
+    const wanted = sinty.ColorHexWith(color, true, false)
+    var next = texts.NewList()
+    next.Append(colorPickerHex(color))
+    var index = 0
+    while index < items.Len() {
+        const other = sinty.ColorHexWith(colorPickerAt(items, index), true, false)
+        if other != wanted && next.Len() < 50 { next.Append(text.Copy(items.At(index))) }
+        index += 1
+    }
+    var writer = sjson.NewWriter(true)
+    writer.BeginArray()
+    index = 0
+    while index < next.Len() {
+        writer.AddStringValue(next.At(index))
+        index += 1
+    }
+    writer.EndArray()
+    discard sinty.MakePrivateFolder(colorPickerFolder())
+    if !sinty.WriteTextFile(colorPickerFile(), writer.Text()) { sit.Warning("", "colorpicker plugin: cannot write " + colorPickerFile()) }
+    colorPickerKeep(texts.Join(next, " "))
+}
+
+fn colorPickerFormat(color sinty.Color) String {
+    const id = colorPicker.With(fn(state colorPickerState) String {
+            match state.settings {
+                Some(settings): settings.GetString("copy-format")
+                None: ""
+            }
+        })
+    const notation sinty.ColorFormat = if id == "" { .Hex } else { sinty.ColorFormatFromId(id) }
+    sinty.FormatColor(color, notation, false)
+}
+
+fn colorPickerCopy(color sinty.Color) void {
+    sinty.CopyTextToDisplay(colorPickerFormat(color))
+    colorPickerAdd(color)
+}
+
+fn colorPickerTile() Option<QuickTile> {
+    var found Option<QuickTile> = .None
+    colorPicker.Edit(fn(&state colorPickerState) void capture(&found) { found = state.tile })
+    found
+}
+
+fn colorPickerUpdateTile() void {
+    const tile = colorPickerTile() else { return }
+    const items = colorPickerItems()
+    tile.SetSubtitle(if items.Len() == 0 { "" } else { colorPickerFormat(colorPickerAt(items, 0)) })
+}
+
+fn colorPickerPicking(active bool) void {
+    colorPicker.Edit(fn(&state colorPickerState) void capture(active) { state.picking = active })
+    const tile = colorPickerTile() else { return }
+    tile.SetActive(active)
+}
+
+fn colorPickerFailure(pick sinty.ColorPick) String {
+    match pick.Outcome {
+        Unsupported: colorPickerText("The desktop portal on this system does not support picking colors.")
+        Refused: colorPickerText("The desktop portal failed to pick a color.")
+        Missing: colorPickerText("The desktop portal did not return a color.")
+        Invalid: colorPickerText("The desktop portal returned an invalid color.")
+        _: text.Copy(pick.Detail)
+    }
+}
+
+fn colorPickerPick() void {
+    if colorPicker.With(fn(state colorPickerState) bool { state.picking }) return
+    colorPickerPicking(true)
+    sinty.NewPortalRequest().PickColorOutcome(fn(pick sinty.ColorPick) void {
+        colorPickerPicking(false)
+        match pick.Outcome {
+            Picked: {
+                colorPickerCopy(pick.Color)
+                PluginContext {}.Notify(colorPickerText("Color Copied"), colorPickerFormat(pick.Color))
+            }
+            Cancelled: {}
+            _: PluginContext {}.Notify(colorPickerText("Can't Pick a Color"), colorPickerFailure(pick))
+        }
+    })
+}
+
+fn colorPickerShowCopied(recent colorPickerRecent, value String) void {
+    recent.copied.SetLabel(gio.StrdupPrintf(colorPickerText("Copied %s"), [gio.PrintfS(value)]))
+    const turn = recent.timer.Get() + 1
+    recent.timer.Set(turn)
+    const timer = recent.timer.Clone()
+    const label = recent.copied
+    sit.AddTimeout(sit.PriorityDefault(), 3000, fn() bool capture(label, turn, $timer) {
+        if timer.Get() != turn || !label.AsWidget().IsAlive() return false
+        timer.Set(0)
+        label.SetLabel(colorPickerText("Click a color to copy it"))
+        false
+    })
+}
+
+fn colorPickerRecentCopy(recent colorPickerRecent) colorPickerRecent {
+    colorPickerRecent { grid = recent.grid empty = recent.empty copied = recent.copied rows = recent.rows timer = recent.timer.Clone() }
+}
+
+fn colorPickerSwatch(recent colorPickerRecent, color sinty.Color) sit.Button {
+    const swatch = sinty.NewColorSwatch(30, 30, 8.0)
+    swatch.SetColor(color)
+    const button = sit.NewButton()
+    button.SetChild(swatch.Widget)
+    button.AddCssClass("flat")
+    button.SetTooltipText(colorPickerFormat(color))
+    const page = colorPickerRecentCopy(recent)
+    discard button.OnClicked(fn() void capture($page, color) {
+        const value = colorPickerFormat(color)
+        colorPickerCopy(color)
+        colorPickerShowCopied(page, value)
+    })
+    button
+}
+
+fn colorPickerFill(recent colorPickerRecent) void {
+    while true {
+        const child = recent.grid.GetFirstChild() else { break }
+        recent.grid.Remove(child)
+    }
+    const items = colorPickerItems()
+    var limit = items.Len()
+    if limit > recent.rows * 6 { limit = recent.rows * 6 }
+    var index = 0
+    while index < limit {
+        recent.grid.Append(colorPickerSwatch(recent, colorPickerAt(items, index)))
+        index += 1
+    }
+    recent.grid.SetVisible(limit > 0)
+    recent.empty.SetVisible(limit == 0)
+    if recent.timer.Get() > 0 return
+    recent.copied.SetLabel(if limit > 0 { colorPickerText("Click a color to copy it") } else { "" })
+}
+
+fn colorPickerPage(rows i32, page bool) sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 6)
+    widgetExpand(box)
+    if page {
+        box.SetMarginStart(12)
+        box.SetMarginEnd(12)
+    } else {
+        box.AddCssClass("overview-widget-card")
+        box.SetOverflow(.Hidden)
+        const title = widgetLabel(colorPickerText("Recent Colors"), ["title-4"])
+        title.SetHalign(.Start)
+        title.SetMarginStart(12)
+        title.SetMarginTop(8)
+        box.Append(title)
+    }
+    const grid = sit.NewFlowBox()
+    grid.SetSelectionMode(.None)
+    grid.SetHomogeneous(true)
+    grid.SetMinChildrenPerLine(6)
+    grid.SetMaxChildrenPerLine(6)
+    grid.SetColumnSpacing(6)
+    grid.SetRowSpacing(6)
+    grid.SetMarginStart(12)
+    grid.SetMarginEnd(12)
+    grid.SetValign(.Center)
+    grid.SetVexpand(true)
+    box.Append(grid)
+    const empty = widgetLabel(colorPickerText("No colors picked"), ["dim-label"])
+    empty.SetWrap(true)
+    empty.SetJustify(.Center)
+    empty.SetVexpand(true)
+    box.Append(empty)
+    const copied = widgetLabel("", ["caption", "dim-label"])
+    copied.SetHalign(.Start)
+    copied.SetMarginStart(12)
+    copied.SetMarginBottom(8)
+    box.Append(copied)
+    if page {
+        const open = sit.NewButtonWithLabel(colorPickerText("Open Color Picker"))
+        open.SetHalign(.Center)
+        open.SetMarginTop(6)
+        discard open.OnClicked(fn() void {
+            if !sinty.DesktopAppInstalled(colorPickerApp()) return
+            const problem = sinty.LaunchDesktopApp(colorPickerApp())
+            if problem != "" { sit.Warning("", "colorpicker plugin: " + problem) }
+        })
+        box.Append(open)
+    }
+    const recent = colorPickerRecent { grid = grid empty = empty copied = copied rows = rows timer = sinty.NewSharedCounter(0) }
+    const key = widgetTickAdd(box, 0, false, false, fn() void capture($recent) { colorPickerFill(recent) })
+    widgetTickRun(key)
+    const listed = text.Copy(key)
+    colorPicker.Edit(fn(&state colorPickerState) void capture(listed) { state.pages.Push(text.Copy(listed)) })
+    discard box.OnDestroy(fn() void capture($key) {
+        colorPicker.Edit(fn(&state colorPickerState) void capture(key) {
+            var at = -1
+            state.pages.Each(fn(index i32, entry String) void capture(key, &at) { if text.Equal(entry, key) { at = index } })
+            if at >= 0 { discard state.pages.RemoveAt(at) }
+        })
+    })
+    box.AsWidget()
+}
+
+fn colorPickerUpdateButton() void {
+    const wanted = colorPicker.With(fn(state colorPickerState) bool {
+            match state.settings {
+                Some(settings): settings.GetBoolean("panel-button")
+                None: false
+            }
+        })
+    var held Option<sit.Button> = .None
+    colorPicker.Edit(fn(&state colorPickerState) void capture(&held) { held = state.button })
+    match held {
+        Some(button): {
+            if wanted return
+            colorPicker.Edit(fn(&state colorPickerState) void { state.button = .None })
+            PluginContext {}.RemovePanelWidget(button)
+            return
+        }
+        None: {}
+    }
+    if !wanted return
+    const button = pluginPanelButton("color-select-symbolic", colorPickerText("Pick a Color"))
+    discard button.OnClicked(fn() void { colorPickerPick() })
+    colorPicker.Edit(fn(&state colorPickerState) void capture(button) { state.button = .Some(button) })
+    PluginContext {}.AddPanelWidget(button, .End)
+}
+
+fn colorPickerExport() void {
+    const bus = sinty.SessionBus() else { return }
+    const xml = "<node><interface name=\"dev.sinty.colorpicker.Picker\"><method name=\"Pick\"/></interface></node>"
+    match bus.Export("/dev/sinty/colorpicker/Picker", xml, "dev.sinty.colorpicker.Picker", fn(call sinty.Invocation, parameters sinty.Variant) void {
+        discard parameters
+        if call.Method == "Pick" {
+            colorPickerPick()
+            call.ReturnEmpty()
+            return
+        }
+        call.Fail(sinty.BusErrorUnknownMethod(), "no such method " + call.Method)
+    }) {
+        Ok(export): {
+            var pending Option<own sinty.Export> = .Some(export)
+            colorPicker.Edit(fn(&state colorPickerState) void capture(&pending) { state.export = replace pending with .None })
+        }
+        Err(problem): sit.Warning("", "colorpicker plugin: " + problem)
+    }
+}
+
+/// Picks a color of the screen from a tile, the panel or D-Bus, and keeps the last ones.
+fn colorPickerActivate(context PluginContext) void {
+    match sinty.SafeSettings(colorPickerApp()) {
+        Some(settings): {
+            discard sinty.WatchSetting(settings, "panel-button", fn() void { colorPickerUpdateButton() })
+            discard sinty.WatchSetting(settings, "copy-format", fn() void { colorPickerUpdateTile() })
+            const shared = settings.Share()
+            colorPicker.Edit(fn(&state colorPickerState) void capture(shared) { state.settings = .Some(shared.Share()) })
+        }
+        None: {}
+    }
+    const history = colorPickerLoad()
+    discard sinty.MakePrivateFolder(colorPickerFolder())
+    const tile = NewQuickTile("dev.sinty.colorpicker.pick", colorPickerText("Pick a Color"), "color-select-symbolic")
+    tile.SetToggleable(false)
+    tile.SetDetailTitle(colorPickerText("Recent Colors"))
+    discard tile.OnEvent(fn(event QuickTileEvent) void {
+        match event {
+            Clicked: colorPickerPick()
+            _: {}
+        }
+    })
+    tile.SetDetailPage(fn() sit.WidgetRef { colorPickerPage(2, true) })
+    const provider = widgetProvider("colorpicker.recent", colorPickerApp(), colorPickerText("Recent Colors"), "color-select-symbolic",
+        widgetSizes([sinty.NewWidgetSize(2, 1), sinty.NewWidgetSize(2, 2)]), fn(size sinty.WidgetSize) sit.WidgetRef { colorPickerPage(size.H, false) })
+    var watch Option<sinty.FileWatch> = sinty.WatchPath(colorPickerFile(), false, fn(name String, other String, event sinty.FileEvent) void {
+        discard name
+        discard other
+        match event {
+            ChangesDone: colorPickerReload()
+            Created: colorPickerReload()
+            Deleted: colorPickerReload()
+            _: {}
+        }
+    })
+    const kept = provider.Clone()
+    colorPicker.Edit(fn(&state colorPickerState) void capture(tile, kept, &watch) {
+        state.tile = .Some(tile)
+        state.provider = .Some(kept.Clone())
+        state.watch = replace watch with .None
+    })
+    colorPickerKeep(history)
+    context.AddQuickTile(tile)
+    context.AddOverviewWidget(provider)
+    colorPickerUpdateButton()
+    colorPickerExport()
+}
+
+fn colorPickerDeactivate() void {
+    var tile Option<QuickTile> = .None
+    var provider Option<sinty.OverviewWidgetProvider> = .None
+    var button Option<sit.Button> = .None
+    var watch Option<sinty.FileWatch> = .None
+    var export Option<own sinty.Export> = .None
+    colorPicker.Edit(fn(&state colorPickerState) void capture(&tile, &provider, &button, &watch, &export) {
+        tile = replace state.tile with .None
+        provider = replace state.provider with .None
+        button = replace state.button with .None
+        watch = replace state.watch with .None
+        export = replace state.export with .None
+        state.settings = .None
+        state.picking = false
+    })
+    match tile {
+        Some(found): PluginContext {}.RemoveQuickTile(found)
+        None: {}
+    }
+    match provider {
+        Some(found): PluginContext {}.RemoveOverviewWidget(found)
+        None: {}
+    }
+    match button {
+        Some(found): PluginContext {}.RemovePanelWidget(found)
+        None: {}
+    }
+    match watch {
+        Some(found): found.Stop()
+        None: {}
+    }
+}
+
+fn colorPickerSettings() Option<sit.WidgetRef> {
+    const settings = sinty.SafeSettings(colorPickerApp()) else { return .None }
+    const list = sit.NewListBox()
+    list.SetSelectionMode(.None)
+    list.AddCssClass("preferences-list")
+    const row = sinty.NewSwitchRow(colorPickerText("Button in the Top Bar"), colorPickerText("Pick a color from the top bar of the desktop"),
+        settings.GetBoolean("panel-button"))
+    row.OnActiveChanged(fn() void capture(row, $settings) { discard settings.SetBoolean("panel-button", row.Active()) })
+    list.Append(row.Action.Row)
+    .Some(list.AsWidget())
+}

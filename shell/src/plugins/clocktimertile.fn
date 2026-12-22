@@ -1,0 +1,361 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import std.format as format
+import std.text
+
+struct clockTimerView {
+    tile QuickTile
+    indicator sit.Button
+    icon sit.Image
+    label sit.Label
+}
+
+struct clockTimerPage {
+    time sit.Label
+    phase sit.Label
+    controls sit.Box
+}
+
+struct clockTimerState {
+    shown Option<clockTimerView>
+    page Option<clockTimerPage>
+    style Option<sit.CssProvider>
+    timer String
+    kind String
+    status String
+    end i64
+    left i64
+    tick u32
+    changed u32
+    watch u32
+}
+
+@threadlocal
+var clockTimer clockTimerState = clockTimerState {
+    shown = .None page = .None style = .None timer = "main" kind = "timer" status = "idle" end = 0 left = 0 tick = 0 changed = 0 watch = 0
+}
+
+fn clockTimerBus() String { "dev.sinty.clock" }
+fn clockTimerPath() String { "/dev/sinty/clock" }
+fn clockTimerInterface() String { "dev.sinty.Clock.Timers" }
+
+fn clockTimerText(message String) String { gio.Dgettext("singularity-clock", message) }
+
+fn clockTimerFill(template String, first String, second String) String {
+    gio.StrdupPrintf(clockTimerText(template), [gio.PrintfS(first), gio.PrintfS(second)])
+}
+
+fn clockTimerTwo(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}
+
+fn clockTimerDigits(usec i64, padded bool) String {
+    var total i64 = 0
+    if usec > 0 { total = (usec + 999999) / 1000000 }
+    const hours = total / 3600
+    const minutes = total / 60 % 60
+    const seconds = clockTimerTwo(total % 60)
+    if hours > 0 return format.I64(hours) + ":" + clockTimerTwo(minutes) + ":" + seconds
+    if padded return clockTimerTwo(minutes) + ":" + seconds
+    format.I64(minutes) + ":" + seconds
+}
+
+fn clockTimerView() Option<clockTimerView> {
+    var found Option<clockTimerView> = .None
+    clockTimer.Edit(fn(&state clockTimerState) void capture(&found) { found = state.shown })
+    found
+}
+
+fn clockTimerPage() Option<clockTimerPage> {
+    var found Option<clockTimerPage> = .None
+    clockTimer.Edit(fn(&state clockTimerState) void capture(&found) { found = state.page })
+    found
+}
+
+fn clockTimerStatus() String { clockTimer.With(fn(state clockTimerState) String { text.Copy(state.status) }) }
+
+fn clockTimerLeft() i64 {
+    const now = gio.GetRealTime()
+    const left = clockTimer.With(fn(state clockTimerState) i64 capture(now) {
+            if text.Equal(state.status, "running") { return state.end - now }
+            if text.Equal(state.status, "paused") { return state.left }
+            0
+        })
+    if left < 0 { 0 } else { left }
+}
+
+fn clockTimerPhase(kind String) String {
+    if kind == "focus" return clockTimerText("Focus")
+    if kind == "short-break" return clockTimerText("Short Break")
+    if kind == "long-break" return clockTimerText("Long Break")
+    clockTimerText("Timer")
+}
+
+fn clockTimerIcon(kind String) String {
+    if kind == "focus" return "singularity-pomodoro-symbolic"
+    if kind == "short-break" || kind == "long-break" return "singularity-pomodoro-break-symbolic"
+    "alarm-symbolic"
+}
+
+fn clockTimerCall(method String, parameters sinty.Variant) void {
+    const bus = sinty.SessionBus() else { return }
+    bus.Call(clockTimerBus(), clockTimerPath(), clockTimerInterface(), method, parameters, 20000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            if problem != "" { sit.Warning("", "clock timer tile: " + problem) }
+        })
+}
+
+fn clockTimerCallCurrent(method String) void {
+    const timer = clockTimer.With(fn(state clockTimerState) String { text.Copy(state.timer) })
+    clockTimerCall(method, sinty.VariantTuple1(sinty.VariantText(timer)))
+}
+
+fn clockTimerStart(seconds i32) void { clockTimerCall("Start", sinty.VariantTuple1(sinty.VariantInt32(seconds))) }
+
+fn clockTimerSet(timer String, kind String, status String, end i64, left i64) void {
+    clockTimer.Edit(fn(&state clockTimerState) void capture(timer, kind, status, end, left) {
+        state.timer = text.Copy(timer)
+        state.kind = text.Copy(kind)
+        state.status = text.Copy(status)
+        state.end = end
+        state.left = left
+    })
+    clockTimerTick(status == "running")
+    clockTimerUpdate()
+    clockTimerControls()
+}
+
+fn clockTimerTick(running bool) void {
+    const tick = clockTimer.With(fn(state clockTimerState) u32 { state.tick })
+    if running == (tick != 0) return
+    var next u32 = 0
+    if running {
+        next = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool {
+            clockTimerUpdate()
+            true
+        })
+    } else { sit.RemoveSource(tick) }
+    const kept = next
+    clockTimer.Edit(fn(&state clockTimerState) void capture(kept) { state.tick = kept })
+}
+
+fn clockTimerApply(entry sinty.Variant) void {
+    clockTimerSet(entry.At(0).Text(), entry.At(1).Text(), entry.At(2).Text(), entry.At(3).Int64(), entry.At(4).Int64())
+}
+
+fn clockTimerFetch() void {
+    const bus = sinty.SessionBus() else { return }
+    bus.CallWith(clockTimerBus(), clockTimerPath(), clockTimerInterface(), "ListTimers", sinty.VariantTuple0(),
+        sinty.BusCallNoAutoStart(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard problem
+            if clockTimerView().IsNone() return
+            match reply {
+                Some(found): {
+                    const list = found.At(0)
+                    if list.Len() > 0 {
+                        clockTimerApply(list.At(0))
+                        return
+                    }
+                }
+                None: {}
+            }
+            clockTimerSet("main", "timer", "idle", 0, 0)
+        })
+}
+
+fn clockTimerUpdate() void {
+    const shown = clockTimerView() else { return }
+    const status = clockTimerStatus()
+    const kind = clockTimer.With(fn(state clockTimerState) String { text.Copy(state.kind) })
+    const phase = clockTimerPhase(kind)
+    const remaining = clockTimerLeft()
+    const left = clockTimerDigits(remaining, false)
+    const active = status != "idle"
+    const paused = status == "paused"
+    shown.tile.SetActive(active)
+    var subtitle = clockTimerText("5 minutes")
+    if status == "running" { subtitle = clockTimerFill("%s, %s left", phase, left) }
+    if paused { subtitle = clockTimerFill("%s, paused", left, "") }
+    shown.tile.SetSubtitle(subtitle)
+    shown.indicator.SetVisible(active)
+    shown.label.SetLabel(left)
+    shown.icon.SetFromIconName(clockTimerIcon(kind))
+    if paused { shown.indicator.AddCssClass("paused") } else { shown.indicator.RemoveCssClass("paused") }
+    const spoken = if paused { clockTimerFill("%s paused, %s left", phase, left) } else { clockTimerFill("%s, %s left", phase, left) }
+    shown.indicator.SetTooltipText(spoken)
+    sit.UpdateAccessibleText(shown.indicator, .Label, spoken)
+    const page = clockTimerPage() else { return }
+    page.time.SetLabel(if active { clockTimerDigits(remaining, true) } else { clockTimerText("Choose how long") })
+    page.phase.SetVisible(active)
+    page.phase.SetLabel(if paused { clockTimerFill("%s, paused", phase, "") } else { phase + "" })
+}
+
+fn clockTimerControls() void {
+    const page = clockTimerPage() else { return }
+    devtoolsClearBox(page.controls)
+    const status = clockTimerStatus()
+    page.controls.SetVisible(status != "idle")
+    if status == "idle" return
+    const paused = status == "paused"
+    const pause = sit.NewButtonWithLabel(clockTimerText(if paused { "Resume" } else { "Pause" }))
+    pause.AddCssClass("pill")
+    discard pause.OnClicked(fn() void { clockTimerCallCurrent(if clockTimerStatus() == "paused" { "Resume" } else { "Pause" }) })
+    page.controls.Append(pause)
+    const cancel = sit.NewButtonWithLabel(clockTimerText("Cancel"))
+    cancel.AddCssClass("pill")
+    cancel.AddCssClass("destructive-action")
+    discard cancel.OnClicked(fn() void { clockTimerCallCurrent("Cancel") })
+    page.controls.Append(cancel)
+}
+
+fn clockTimerDetail() sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 16)
+    widgetMargins(box, 12, 12)
+    const phase = widgetLabel("", ["dim-label"])
+    box.Append(phase)
+    const time = widgetLabel("", ["title-1", "numeric"])
+    box.Append(time)
+    const controls = sit.NewBox(.Horizontal, 8)
+    controls.SetHalign(.Center)
+    box.Append(controls)
+    const pomodoro = sit.NewButton()
+    pomodoro.AddCssClass("pill")
+    pomodoro.AddCssClass("suggested-action")
+    pomodoro.SetHalign(.Center)
+    const inner = sit.NewBox(.Horizontal, 8)
+    inner.Append(sit.NewImageFromIconName("singularity-pomodoro-symbolic"))
+    inner.Append(sit.NewLabel(clockTimerText("Start Pomodoro")))
+    pomodoro.SetChild(inner)
+    pomodoro.SetTooltipText(clockTimerText("Focus sessions with short breaks in between"))
+    discard pomodoro.OnClicked(fn() void { clockTimerCall("StartPomodoro", sinty.VariantTuple0()) })
+    box.Append(pomodoro)
+    const presets = sit.NewGrid()
+    presets.SetColumnHomogeneous(true)
+    presets.SetColumnSpacing(6)
+    presets.SetRowSpacing(6)
+    const minutes [8]i32 = [1, 3, 5, 10, 15, 20, 30, 60]
+    var index usize = 0
+    var cell = 0
+    while index < len(minutes) {
+        const button = sit.NewButtonWithLabel(gio.StrdupPrintf(clockTimerText("%d min"), [gio.PrintfD(i64.From(minutes[index]))]))
+        button.AddCssClass("pill")
+        button.SetHexpand(true)
+        const seconds = minutes[index] * 60
+        discard button.OnClicked(fn() void capture(seconds) { clockTimerStart(seconds) })
+        presets.Attach(button, cell % 4, cell / 4, 1, 1)
+        index += 1
+        cell += 1
+    }
+    box.Append(presets)
+    const open = sit.NewButtonWithLabel(clockTimerText("Open Clock"))
+    open.SetHalign(.Center)
+    discard open.OnClicked(fn() void {
+        sinty.ActivateRemoteAction(clockTimerBus(), clockTimerPath(), "open-view", .Some(sinty.VariantText("timer")), 20000, fn(opened bool) void {
+            if !opened { sit.Warning("", "clock timer tile: Clock did not open") }
+        })
+    })
+    box.Append(open)
+    clockTimer.Edit(fn(&state clockTimerState) void capture(time, phase, controls) {
+        state.page = .Some(clockTimerPage { time = time phase = phase controls = controls })
+    })
+    discard box.OnDestroy(fn() void { clockTimer.Edit(fn(&state clockTimerState) void { state.page = .None }) })
+    clockTimerUpdate()
+    clockTimerControls()
+    box.AsWidget()
+}
+
+/// The timer of Clock as a tile, and its remaining time in the panel while it runs.
+fn clockTimerActivate(context PluginContext) void {
+    const tile = NewQuickTile("dev.sinty.clock.timer", clockTimerText("Timer"), "alarm-symbolic")
+    tile.SetToggleable(false)
+    tile.SetDetailTitle(clockTimerText("Timer"))
+    discard tile.OnEvent(fn(event QuickTileEvent) void {
+        match event {
+            Clicked: {
+                if clockTimerStatus() == "idle" {
+                    clockTimerStart(300)
+                    return
+                }
+                clockTimerCallCurrent("Cancel")
+            }
+            _: {}
+        }
+    })
+    tile.SetDetailPage(fn() sit.WidgetRef { clockTimerDetail() })
+    const indicator = sit.NewButton()
+    indicator.SetHasFrame(false)
+    indicator.SetValign(.Center)
+    indicator.SetVisible(false)
+    indicator.AddCssClass("system-pill-button")
+    indicator.AddCssClass("clock-timer-indicator")
+    const box = sit.NewBox(.Horizontal, 6)
+    const icon = sit.NewImageFromIconName("alarm-symbolic")
+    const label = widgetLabel("", ["numeric"])
+    box.Append(icon)
+    box.Append(label)
+    indicator.SetChild(box)
+    discard indicator.OnClicked(fn() void capture(tile) { tile.OpenDetailPage() })
+    const style = pluginStyleAdd(".clock-timer-indicator.paused label { opacity: 0.6; }")
+    clockTimer.Edit(fn(&state clockTimerState) void capture(tile, indicator, icon, label, style) {
+        state.shown = .Some(clockTimerView { tile = tile indicator = indicator icon = icon label = label })
+        state.style = .Some(style)
+        state.timer = "main"
+        state.kind = "timer"
+        state.status = "idle"
+    })
+    context.AddQuickTile(tile)
+    context.AddPanelWidget(indicator, .End)
+    clockTimerUpdate()
+    const bus = sinty.SessionBus() else { return }
+    const changed = bus.Subscribe(clockTimerBus(), clockTimerInterface(), "Changed", clockTimerPath(), "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            if parameters.Is("(sssxxx)") { clockTimerApply(parameters) }
+        })
+    const watch = bus.WatchName(clockTimerBus(), fn(present bool) void {
+        if present {
+            clockTimerFetch()
+            return
+        }
+        clockTimerSet("main", "timer", "idle", 0, 0)
+    })
+    clockTimer.Edit(fn(&state clockTimerState) void capture(changed, watch) {
+        state.changed = changed
+        state.watch = watch
+    })
+    clockTimerFetch()
+}
+
+fn clockTimerDeactivate() void {
+    const shown = clockTimerView() else { return }
+    clockTimerTick(false)
+    var changed u32 = 0
+    var watch u32 = 0
+    var style Option<sit.CssProvider> = .None
+    clockTimer.Edit(fn(&state clockTimerState) void capture(&changed, &watch, &style) {
+        state.shown = .None
+        state.page = .None
+        style = replace state.style with .None
+        changed = replace state.changed with 0
+        watch = replace state.watch with 0
+    })
+    match sinty.SessionBus() {
+        Some(bus): {
+            bus.Unsubscribe(changed)
+            bus.Unsubscribe(watch)
+        }
+        None: {}
+    }
+    match style {
+        Some(found): pluginStyleRemove(found)
+        None: {}
+    }
+    PluginContext {}.RemoveQuickTile(shown.tile)
+    PluginContext {}.RemovePanelWidget(shown.indicator)
+}

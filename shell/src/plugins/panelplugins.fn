@@ -1,0 +1,282 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+
+/// A line of text with the margins of a plugin page.
+fn pluginNote(message String) sit.WidgetRef {
+    const label = sit.NewLabel(message)
+    widgetMargins(label, 12, 12)
+    label.SetWrap(true)
+    label.SetHalign(.Start)
+    label.AsWidget()
+}
+
+fn pluginPage() sit.Box {
+    const box = sit.NewBox(.Vertical, 12)
+    widgetMargins(box, 12, 12)
+    box
+}
+
+fn pluginPanelButton(icon String, tooltip String) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("flat")
+    button.AddCssClass("panel-button")
+    if icon != "" { button.SetIconName(icon) }
+    if tooltip != "" { button.SetTooltipText(tooltip) }
+    button
+}
+
+struct caffeineState {
+    button Option<sit.Button>
+    awake bool
+    cookie u32
+}
+
+@threadlocal
+var caffeine caffeineState = caffeineState { button = .None awake = false cookie = 0 }
+
+fn caffeineActivate(context PluginContext) void {
+    const button = pluginPanelButton("applications-games-symbolic", "Caffeine: Keep screen awake")
+    discard button.OnClicked(fn() void {
+        if caffeine.With(fn(state caffeineState) bool { state.awake }) {
+            caffeineRelease()
+            return
+        }
+        caffeineHold()
+    })
+    caffeine.Edit(fn(&state caffeineState) void capture(button) { state.button = .Some(button) })
+    context.AddPanelWidget(button, .End)
+}
+
+fn caffeineHold() void {
+    const bus = sinty.SessionBus() else {
+        caffeineSet(true, 0)
+        return
+    }
+    var arguments = sinty.NewVariantBuilder("(susu)")
+    arguments.Add(sinty.VariantText("dev.sinty.desktop"))
+    arguments.Add(sinty.VariantUint32(0))
+    arguments.Add(sinty.VariantText("Caffeine mode active"))
+    arguments.Add(sinty.VariantUint32(8))
+    bus.Call("org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager", "Inhibit",
+        arguments.End(), -1, fn(reply Option<sinty.Variant>, problem String) void {
+            match reply {
+                Some(found): caffeineSet(true, found.At(0).Uint32())
+                None: {
+                    sit.Warning("", "Caffeine: Failed to inhibit idle: " + problem)
+                    caffeineSet(true, 0)
+                }
+            }
+        })
+}
+
+fn caffeineRelease() void {
+    const cookie = caffeine.With(fn(state caffeineState) u32 { state.cookie })
+    if cookie == 0 {
+        caffeineSet(false, 0)
+        return
+    }
+    const bus = sinty.SessionBus() else {
+        caffeineSet(false, 0)
+        return
+    }
+    bus.Call("org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager", "Uninhibit",
+        sinty.VariantTuple1(sinty.VariantUint32(cookie)), -1, fn(reply Option<sinty.Variant>, problem String) void {
+            if reply.IsNone() { sit.Warning("", "Caffeine: Failed to uninhibit: " + problem) }
+            caffeineSet(false, 0)
+        })
+}
+
+fn caffeineSet(awake bool, cookie u32) void {
+    var shown Option<sit.Button> = .None
+    caffeine.Edit(fn(&state caffeineState) void capture(awake, cookie, &shown) {
+        state.awake = awake
+        state.cookie = cookie
+        shown = state.button
+    })
+    const button = shown else { return }
+    button.SetIconName(if awake { "emblem-ok-symbolic" } else { "applications-games-symbolic" })
+    button.SetTooltipText(if awake { "Caffeine: Screen awake (click to disable)" } else { "Caffeine: Keep screen awake" })
+    if awake { button.AddCssClass("caffeine-active") } else { button.RemoveCssClass("caffeine-active") }
+}
+
+fn caffeineDeactivate() void {
+    if caffeine.With(fn(state caffeineState) bool { state.awake }) { caffeineRelease() }
+    var shown Option<sit.Button> = .None
+    caffeine.Edit(fn(&state caffeineState) void capture(&shown) { shown = replace state.button with .None })
+    const button = shown else { return }
+    PluginContext {}.RemovePanelWidget(button)
+}
+
+@threadlocal
+var diskUsageBox Option<sit.Box> = .None
+
+fn diskUsageActivate(context PluginContext) void {
+    const box = sit.NewBox(.Vertical, 8)
+    box.AddCssClass("disk-usage-widget")
+    box.SetMarginBottom(12)
+    box.Append(pluginSidebarHeader("drive-harddisk-symbolic", "Disk Usage"))
+    const home = gio.HomeDirectory()
+    const root = freeSpaceDevice("/")
+    var mounts = col.NewVec<String>()
+    mounts.Push("/")
+    if sinty.IsFolder(home) && freeSpaceDevice(home) != root { mounts.Push(text.Copy(home)) }
+    if home != "/home" && sinty.IsFolder("/home") && freeSpaceDevice("/home") != root { mounts.Push("/home") }
+    var rows = col.NewVec<diskUsageRow>()
+    mounts.Each(fn(index i32, mount String) void capture(box, home, &rows) {
+        discard index
+        const row = newDiskUsageRow(mount, home)
+        box.Append(row.root)
+        rows.Push($row)
+    })
+    discard widgetTickAlways(box, 30, fn() void capture($rows) {
+        rows.Each(fn(index i32, row diskUsageRow) void {
+            discard index
+            row.refresh()
+        })
+    })
+    diskUsageBox.Edit(fn(&held Option<sit.Box>) void capture(box) { held = .Some(box) })
+    context.AddSidebarWidget(box)
+}
+
+fn pluginSidebarHeader(icon String, title String) sit.Box {
+    const header = sit.NewBox(.Horizontal, 8)
+    header.Append(widgetIcon(icon, 16))
+    const label = widgetLabel(title, ["caption-heading"])
+    label.SetHalign(.Start)
+    label.SetHexpand(true)
+    header.Append(label)
+    header
+}
+
+struct diskUsageRow implements col.Cloner<diskUsageRow> {
+    mount String
+    root sit.Box
+    size sit.Label
+    bar sit.ProgressBar
+
+    fn Clone(self) diskUsageRow { diskUsageRow { mount = text.Copy(self.mount) root = self.root size = self.size bar = self.bar } }
+
+    fn refresh(self) void {
+        const path = text.Copy(self.mount)
+        const size = self.size
+        const bar = self.bar
+        discard sinty.RunWithResult<Option<gio.FilesystemInfo>>(fn() Option<gio.FilesystemInfo> capture($path) { gio.QueryFilesystemInfo(path) },
+            fn(result Option<gio.FilesystemInfo>) void capture(size, bar) {
+                match result {
+                    Some(found): {
+                        const used = if found.Size > found.Free { found.Size - found.Free } else { 0 }
+                        size.SetLabel(diskUsageBytes(used) + " / " + diskUsageBytes(found.Size))
+                        bar.SetFraction(if found.Size > 0 { reals.OfUnsigned(used) / reals.OfUnsigned(found.Size) } else { 0.0 })
+                    }
+                    None: {}
+                }
+            })
+    }
+}
+
+fn newDiskUsageRow(mount String, home String) diskUsageRow {
+    const root = sit.NewBox(.Vertical, 4)
+    const line = sit.NewBox(.Horizontal, 4)
+    const name = widgetLabel(if text.Equal(mount, home) { "Home" } else { mount + "" }, ["caption"])
+    name.SetHalign(.Start)
+    name.SetHexpand(true)
+    line.Append(name)
+    const size = widgetLabel("…", ["caption", "dim-label"])
+    line.Append(size)
+    root.Append(line)
+    const bar = sit.NewProgressBar()
+    bar.AddCssClass("disk-usage-bar")
+    root.Append(bar)
+    diskUsageRow { mount = text.Copy(mount) root = root size = size bar = bar }
+}
+
+fn diskUsageBytes(bytes u64) String {
+    const value = reals.OfUnsigned(bytes)
+    if bytes >= 1073741824 return gio.StrdupPrintf("%.1f GB", [gio.PrintfF(value / 1073741824.0)])
+    if bytes >= 1048576 return gio.StrdupPrintf("%.1f MB", [gio.PrintfF(value / 1048576.0)])
+    gio.StrdupPrintf("%.0f KB", [gio.PrintfF(value / 1024.0)])
+}
+
+fn diskUsageDeactivate() void {
+    var shown Option<sit.Box> = .None
+    diskUsageBox.Edit(fn(&held Option<sit.Box>) void capture(&shown) {
+        match held {
+            Some(found): { shown = .Some(found) }
+            None: {}
+        }
+        held = .None
+    })
+    const box = shown else { return }
+    PluginContext {}.RemoveSidebarWidget(box)
+}
+
+fn notificationTestSettings() sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 10)
+    box.Append(sit.NewLabel("Notification Test Plugin"))
+    const button = sit.NewButtonWithLabel("Send Test Notification")
+    discard button.OnClicked(fn() void { PluginContext {}.Notify("Manual Trigger", "Button clicked!") })
+    box.Append(button)
+    box.AsWidget()
+}
+
+struct workspaceDotsState {
+    box Option<sit.Box>
+    listener i32
+}
+
+@threadlocal
+var workspaceDots workspaceDotsState = workspaceDotsState { box = .None listener = 0 }
+
+fn workspaceDotsActivate(context PluginContext) void {
+    const box = sit.NewBox(.Horizontal, 4)
+    box.AddCssClass("workspaces-indicator")
+    box.SetValign(.Center)
+    workspaceDotsRebuild(box)
+    const listener = context.OnEvent(fn(event PluginEvent) void capture(box) {
+        match event {
+            WorkspacesChanged: workspaceDotsRebuild(box)
+            _: {}
+        }
+    })
+    workspaceDots.Edit(fn(&state workspaceDotsState) void capture(box, listener) {
+        state.box = .Some(box)
+        state.listener = listener
+    })
+    context.AddPanelWidget(box, .Center)
+}
+
+fn workspaceDotsRebuild(box sit.Box) void {
+    devtoolsClearBox(box)
+    PluginContext {}.Workspaces().Each(fn(index i32, workspace WorkspaceDescriptor) void capture(box) {
+        discard index
+        const button = sit.NewButton()
+        button.AddCssClass("flat")
+        button.AddCssClass("workspace-dot-btn")
+        button.SetTooltipText(workspace.Name)
+        const dot = widgetLabel("●", ["workspace-dot"])
+        if workspace.Active { dot.AddCssClass("workspace-dot-active") }
+        button.SetChild(dot)
+        const target = workspace.Index
+        discard button.OnClicked(fn() void capture(target) { PluginContext {}.SwitchWorkspace(target) })
+        box.Append(button)
+    })
+}
+
+fn workspaceDotsDeactivate() void {
+    var box Option<sit.Box> = .None
+    var listener = 0
+    workspaceDots.Edit(fn(&state workspaceDotsState) void capture(&box, &listener) {
+        box = replace state.box with .None
+        listener = replace state.listener with 0
+    })
+    const held = box else { return }
+    const context = PluginContext {}
+    context.Disconnect(listener)
+    context.RemovePanelWidget(held)
+}

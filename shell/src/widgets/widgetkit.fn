@@ -1,0 +1,280 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format as format
+import std.text
+
+struct widgetTickState {
+    seconds u32
+    aligned bool
+    mappedOnly bool
+    timer u32
+    update Option<fn() void>
+}
+
+struct widgetTickTable {
+    next u64
+    entries col.Map<widgetTickState>
+}
+
+@threadlocal
+var widgetTicks widgetTickTable = widgetTickTable { next = 0 entries = col.NewMap<widgetTickState>() }
+
+fn widgetTickRun(key String) void {
+    var taken Option<fn() void> = .None
+    widgetTicks.Edit(fn(&table widgetTickTable) void capture(key, &taken) {
+        discard table.entries.Edit(key, fn(&state widgetTickState) void capture(&taken) { taken = replace state.update with .None })
+    })
+    const update = taken else { return }
+    update()
+    var back Option<fn() void> = .Some(update)
+    widgetTicks.Edit(fn(&table widgetTickTable) void capture(key, &back) {
+        discard table.entries.Edit(key, fn(&state widgetTickState) void capture(&back) { state.update = replace back with .None })
+    })
+}
+
+fn widgetTickKeep(key String, timer u32) void {
+    widgetTicks.Edit(fn(&table widgetTickTable) void capture(key, timer) {
+        discard table.entries.Edit(key, fn(&state widgetTickState) void capture(timer) { state.timer = timer })
+    })
+}
+
+fn widgetTickRepeat(key String, seconds u32) void {
+    const id = text.Copy(key)
+    widgetTickKeep(key, sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture($id) {
+        widgetTickRun(id)
+        true
+    }))
+}
+
+fn widgetTickStart(key String) void {
+    var seconds u32 = 0
+    var aligned = false
+    var running = true
+    widgetTicks.Edit(fn(&table widgetTickTable) void capture(key, &seconds, &aligned, &running) {
+        discard table.entries.Visit(key, fn(state widgetTickState) void capture(&seconds, &aligned, &running) {
+            seconds = state.seconds
+            aligned = state.aligned
+            running = state.timer != 0
+        })
+    })
+    if running || seconds == 0 return
+    if !aligned {
+        widgetTickRepeat(key, seconds)
+        return
+    }
+    var delay i64 = 60000 - gio.GetRealTime() / 1000 % 60000
+    if delay < 500 { delay = 500 }
+    const id = text.Copy(key)
+    const wait = match u32.From(delay) {
+        Ok(found): found
+        Err(_): 60000
+    }
+    widgetTickKeep(key, sit.AddTimeout(sit.PriorityDefault(), wait, fn() bool capture($id, seconds) {
+        widgetTickRun(id)
+        widgetTickRepeat(id, seconds)
+        false
+    }))
+}
+
+fn widgetTickStop(key String) void {
+    const timer = widgetTicks.Edit(fn(&table widgetTickTable) u32 capture(key) {
+            var held u32 = 0
+            discard table.entries.Edit(key, fn(&state widgetTickState) void capture(&held) {
+                held = state.timer
+                state.timer = 0
+            })
+            held
+        })
+    if timer != 0 { sit.RemoveSource(timer) }
+}
+
+fn widgetTickAdd(widget sit.Widget, seconds u32, aligned bool, mappedOnly bool, $update fn() void) String {
+    var pending Option<fn() void> = .Some(update)
+    const key = widgetTicks.Edit(fn(&table widgetTickTable) String capture(seconds, aligned, mappedOnly, &pending) {
+            table.next += 1
+            const made = format.U64(table.next)
+            table.entries.Set(made, widgetTickState {
+                seconds = seconds aligned = aligned mappedOnly = mappedOnly timer = 0 update = replace pending with .None
+            })
+            made
+        })
+    const gone = text.Copy(key)
+    discard widget.OnDestroy(fn() void capture($gone) {
+        widgetTickStop(gone)
+        widgetTicks.Edit(fn(&table widgetTickTable) void capture(gone) { discard table.entries.Remove(gone) })
+    })
+    key
+}
+
+/// Runs update when the widget is shown, and again every so many seconds while it stays on screen.
+fn widgetTickWhileMapped(widget sit.Widget, seconds u32, $update fn() void) String {
+    const key = widgetTickAdd(widget, seconds, false, true, $update)
+    const shown = text.Copy(key)
+    discard widget.OnMap(fn() void capture($shown) {
+        widgetTickRun(shown)
+        widgetTickStart(shown)
+    })
+    const hidden = text.Copy(key)
+    discard widget.OnUnmap(fn() void capture($hidden) { widgetTickStop(hidden) })
+    key
+}
+
+/// Runs update now and at the start of every minute until the widget goes away.
+fn widgetTickEveryMinute(widget sit.Widget, $update fn() void) String {
+    const key = widgetTickAdd(widget, 60, true, false, $update)
+    widgetTickRun(key)
+    widgetTickStart(key)
+    key
+}
+
+/// Runs update now and every so many seconds until the widget goes away.
+fn widgetTickAlways(widget sit.Widget, seconds u32, $update fn() void) String {
+    const key = widgetTickAdd(widget, seconds, false, false, $update)
+    widgetTickRun(key)
+    widgetTickStart(key)
+    key
+}
+
+fn widgetSizes(sizes [sinty.WidgetSize]) col.Vec<sinty.WidgetSize> {
+    var list = col.NewVec<sinty.WidgetSize>()
+    var index usize = 0
+    while index < len(sizes) {
+        list.Push(sizes[index])
+        index += 1
+    }
+    list
+}
+
+/// A provider whose instances cannot be configured.
+fn widgetProvider(
+    id String, owner String, name String, icon String, sizes col.Vec<sinty.WidgetSize>, $create fn(sinty.WidgetSize) sit.WidgetRef
+) sinty.OverviewWidgetProvider {
+    sinty.NewOverviewWidgetProvider(id, owner, name, icon, sizes,
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef capture($create) {
+            discard instance
+            discard config
+            create(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        })
+}
+
+/// The settings of an app, when the app is installed.
+fn widgetAppSettings(schema String) Option<gio.Settings> {
+    if gio.SettingsSchemaLookup(schema).IsNone() return .None
+    .Some(gio.NewSettings(schema))
+}
+
+fn widgetLabel(value String, classes [String]) sit.Label {
+    const label = sit.NewLabel(value)
+    var index usize = 0
+    while index < len(classes) {
+        label.AddCssClass(classes[index])
+        index += 1
+    }
+    label
+}
+
+/// A label that starts at the left edge and is cut at the end.
+fn widgetLineLabel(value String, classes [String]) sit.Label {
+    const label = widgetLabel(value, classes)
+    label.SetXalign(0.0)
+    label.SetEllipsize(.End)
+    label
+}
+
+fn widgetIcon(name String, pixels i32) sit.Image {
+    const icon = sit.NewImageFromIconName(name)
+    icon.SetPixelSize(pixels)
+    icon
+}
+
+fn widgetMargins(widget sit.Widget, horizontal i32, vertical i32) void {
+    widget.SetMarginStart(horizontal)
+    widget.SetMarginEnd(horizontal)
+    widget.SetMarginTop(vertical)
+    widget.SetMarginBottom(vertical)
+}
+
+fn widgetExpand(widget sit.Widget) void {
+    widget.SetHexpand(true)
+    widget.SetVexpand(true)
+}
+
+fn widgetOnClick(widget sit.Widget, $clicked fn() void) void {
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(count i32, x f64, y f64) void capture($clicked) {
+        discard count
+        discard x
+        discard y
+        clicked()
+    })
+    widget.AddController(click)
+    widget.SetCursor(sit.NewCursorFromName("pointer"))
+}
+
+fn widgetLaunchCommand(owner String, command String) void {
+    const app = gio.AppInfoCreateFromCommandline(command, .None, 0) else problem {
+        sit.Warning("", owner + ": " + problem.Message)
+        return
+    }
+    match app.LaunchUris(col.NewVec<String>(), dockLaunchContext()) {
+        Ok: {}
+        Err(problem): sit.Warning("", owner + ": " + problem.Message)
+    }
+}
+
+/// The program of an app, or a fallback when the app has no desktop entry.
+fn widgetExecutable(desktopId String, fallback String) String {
+    const info = gio.NewDesktopAppInfo(desktopId) else { return text.Copy(fallback) }
+    const program = info.GetExecutable() else { return text.Copy(fallback) }
+    if program == "" return text.Copy(fallback)
+    program
+}
+
+fn widgetCloseOverviewLater(widget sit.Widget) void {
+    const shown = widget.AsWidget()
+    discard sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture($shown) {
+        if shown.GetMapped() { sinty.OverviewWidgetRegistryDefault().CloseOverview() }
+        false
+    })
+}
+
+/// The provider of a widget the shell carries itself, by the symbol its manifest names.
+fn shellOverviewWidget(symbol String) Option<sinty.OverviewWidgetProvider> {
+    if symbol == "singularity_widget_clock_new" return .Some(newClockWidgetProvider())
+    if symbol == "singularity_calculator_widget_new" return .Some(newCalculatorWidgetProvider())
+    if symbol == "singularity_calendar_widget_new" return .Some(newUpcomingWidgetProvider())
+    if symbol == "singularity_characters_widget_new" return .Some(newCharactersWidgetProvider())
+    if symbol == "singularity_clock_widget_new" return .Some(newWorldClockWidgetProvider())
+    if symbol == "singularity_logs_widget_new" return .Some(newErrorsWidgetProvider())
+    if symbol == "singularity_monitor_widget_new" return .Some(newSystemStatsWidgetProvider())
+    if symbol == "singularity_tour_widget_new" return .Some(newTipWidgetProvider())
+    if symbol == "singularity_usage_widget_new" return .Some(newFreeSpaceWidgetProvider())
+    if symbol == "singularity_weather_widget_new" return .Some(newForecastWidgetProvider())
+    .None
+}
+
+/// Serves the manifests of the widgets the shell carries, and opens a module for the others.
+fn RegisterShellOverviewWidgets() void {
+    sinty.RegisterOverviewWidgetModuleLoader(fn(path String, symbol String) Result<sinty.OverviewWidgetProvider, String> {
+        match shellOverviewWidget(symbol) {
+            Some(provider): .Ok(provider)
+            None: sinty.LoadOverviewWidgetModule(path, symbol)
+        }
+    })
+}
+
+fn widgetCount(count i32) u64 {
+    match u64.From(count) {
+        Ok(value): value
+        Err(_): 0
+    }
+}

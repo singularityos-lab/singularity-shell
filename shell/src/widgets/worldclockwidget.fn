@@ -1,0 +1,242 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import gvariant
+import std.text
+import texts
+
+fn worldClockText(message String) String { gio.Dgettext("singularity-clock", message) }
+
+/// The world clocks and the next alarm of the Clock app.
+fn newWorldClockWidgetProvider() sinty.OverviewWidgetProvider {
+    widgetProvider("clock.world", "dev.sinty.clock", worldClockText("World Clocks"), "preferences-system-time-symbolic",
+        widgetSizes([sinty.NewWidgetSize(2, 1), sinty.NewWidgetSize(2, 2)]), newWorldClockWidget)
+}
+
+struct worldClock {
+    settings Option<gio.Settings>
+    cities sit.Box
+    alarm Option<sit.Box>
+
+    fn copy(self) worldClock { worldClock { settings = self.settings cities = self.cities alarm = self.alarm } }
+
+    fn refresh(self) void {
+        devtoolsClearBox(self.cities)
+        const now = gio.NewDateTimeNowLocal() else { return }
+        self.cities.Append(worldClockRow(worldClockText("Local Time"), shellUnwrapText(now.Format(worldClockText("%A %e %B")), ""), now, true))
+        var zones = texts.NewList()
+        match self.settings {
+            Some(settings): { zones = settings.GetStrv("world-clocks") }
+            None: {}
+        }
+        const limit = if self.alarm.IsSome() { 3 } else { 1 }
+        var shown = 0
+        var index = 0
+        while index < zones.Len() && shown < limit {
+            const zone = zones.At(index)
+            index += 1
+            const place = gio.NewTimeZoneIdentifier(.Some(text.Copy(zone))) else { continue }
+            const there = now.ToTimezone(place) else { continue }
+            const offset = worldClockOffset(now, there)
+            const thereDay = worldClockDayNumber(there)
+            const localDay = worldClockDayNumber(now)
+            var detail = text.Copy(offset)
+            if thereDay > localDay { detail = worldClockText("Tomorrow") + ", " + offset }
+            if thereDay < localDay { detail = worldClockText("Yesterday") + ", " + offset }
+            self.cities.Append(worldClockRow(worldClockCity(zone), detail, there, false))
+            shown += 1
+        }
+        const more = zones.Len() - shown
+        if zones.Len() == 0 { self.cities.Append(widgetLineLabel(worldClockText("Add cities in Clock"), ["caption", "dim-label"])) }
+        if more > 0 {
+            const message = gio.Dngettext("singularity-clock", "%d more city", "%d more cities", widgetCount(more))
+            self.cities.Append(widgetLineLabel(gio.StrdupPrintf(message, [gio.PrintfD(i64.From(more))]), ["caption", "dim-label"]))
+        }
+        self.refreshAlarm(now)
+    }
+
+    fn refreshAlarm(self, now gio.DateTime) void {
+        const box = self.alarm else { return }
+        devtoolsClearBox(box)
+        box.Append(widgetIcon("alarm-symbolic", 20))
+        const found = self.nextAlarm(now)
+        const lines = sit.NewBox(.Vertical, 0)
+        lines.SetHexpand(true)
+        lines.SetValign(.Center)
+        const target = self.cities.AsWidget()
+        widgetOnClick(lines, fn() void capture($target) { worldClockOpen(target, "alarms") })
+        const title = widgetLineLabel(worldClockText("No alarms"), ["heading"])
+        const detail = widgetLineLabel(worldClockText("Set one in Clock"), ["caption", "dim-label"])
+        lines.Append(title)
+        lines.Append(detail)
+        box.Append(lines)
+        const next = found else { return }
+        title.SetLabel(shellUnwrapText(next.when.Format("%a"), "") + "  " + shellUnwrapText(next.when.Format("%H:%M"), ""))
+        const status = if next.skipped { worldClockText("Skipped") } else { worldClockText("Next alarm") }
+        detail.SetLabel(if next.label != "" { status + ", " + next.label } else { status })
+        const skip = sit.NewBox(.Vertical, 2)
+        skip.SetValign(.Center)
+        const toggle = sit.NewSwitch()
+        toggle.SetHalign(.Center)
+        toggle.SetActive(next.skipped)
+        toggle.SetTooltipText(worldClockText("Skip this alarm once"))
+        skip.Append(toggle)
+        skip.Append(widgetLabel(worldClockText("Skip"), ["caption"]))
+        box.Append(skip)
+        const settings = self.settings else { return }
+        const id = text.Copy(next.id)
+        const at = next.when.ToUnix()
+        discard toggle.OnActive(fn() void capture($id, at, toggle, settings) { worldClockSkip(settings, id, at, toggle.GetActive()) })
+    }
+
+    fn nextAlarm(self, now gio.DateTime) Option<worldClockAlarm> {
+        const settings = self.settings else { return .None }
+        const alarms = sinty.VariantFromFoundation(settings.GetValue("alarms")) else { return .None }
+        const skips = sinty.VariantFromFoundation(settings.GetValue("skipped-alarms")) else { return .None }
+        if !alarms.Is("a(siiusb)") return .None
+        var best Option<worldClockAlarm> = .None
+        var soonest i64 = 0
+        var index = 0
+        while index < alarms.Len() {
+            const entry = alarms.At(index)
+            index += 1
+            if !entry.At(5).Bool() continue
+            const ring = worldClockOccurrence(entry.At(1).Int32(), entry.At(2).Int32(), entry.At(3).Uint32(), now) else { continue }
+            const at = ring.ToUnix()
+            if best.IsSome() && at >= soonest continue
+            soonest = at
+            const id = entry.At(0).Text()
+            const skipped = match skips.Lookup(id) {
+                Some(value): value.Is("x") && value.Int64() == at
+                None: false
+            }
+            best = .Some(worldClockAlarm { id = id label = entry.At(4).Text() when = ring skipped = skipped })
+        }
+        best
+    }
+}
+
+struct worldClockAlarm {
+    id String
+    label String
+    when gio.DateTime
+    skipped bool
+}
+
+fn newWorldClockWidget(size sinty.WidgetSize) sit.WidgetRef {
+    const root = sit.NewBox(.Vertical, 8)
+    root.AddCssClass("overview-widget-card")
+    root.AddCssClass("overview-world-clocks")
+    widgetExpand(root)
+    root.SetOverflow(.Hidden)
+    const inner = sit.NewBox(.Vertical, 8)
+    widgetMargins(inner, 16, 12)
+    inner.SetVexpand(true)
+    root.Append(inner)
+    const cities = sit.NewBox(.Vertical, 4)
+    cities.SetVexpand(true)
+    cities.SetValign(.Center)
+    const target = root.AsWidget()
+    widgetOnClick(cities, fn() void capture($target) { worldClockOpen(target, "world") })
+    inner.Append(cities)
+    var alarm Option<sit.Box> = .None
+    if size.H >= 2 {
+        inner.Append(sit.NewSeparator(.Horizontal))
+        const box = sit.NewBox(.Horizontal, 12)
+        box.SetValign(.Center)
+        inner.Append(box)
+        alarm = .Some(box)
+    }
+    const settings = widgetAppSettings("dev.sinty.clock")
+    const clock = worldClock { settings = settings cities = cities alarm = alarm }
+    const timed = clock.copy()
+    const key = widgetTickEveryMinute(root, fn() void capture($timed) { timed.refresh() })
+    const watched = settings else { return root.AsWidget() }
+    const listener = watched.OnChanged("", fn(name String) void capture($key) {
+        if name != "world-clocks" && name != "alarms" && name != "skipped-alarms" return
+        const id = text.Copy(key)
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($id) {
+            widgetTickRun(id)
+            false
+        })
+    })
+    discard root.OnDestroy(fn() void capture(watched, listener) { watched.Disconnect(listener) })
+    root.AsWidget()
+}
+
+fn worldClockCity(zone String) String {
+    const parts = texts.Split(zone, 47)
+    texts.Replace(parts.At(parts.Len() - 1), "_", " ")
+}
+
+fn worldClockDayNumber(date gio.DateTime) i32 { date.GetYear() * 10000 + date.GetMonth() * 100 + date.GetDayOfMonth() }
+
+fn worldClockOffset(local gio.DateTime, other gio.DateTime) String {
+    const difference = (other.GetUtcOffset() - local.GetUtcOffset()) / 60000000
+    if difference == 0 return worldClockText("Same time")
+    const minutes = if difference < 0 { -difference } else { difference }
+    var amount = gio.StrdupPrintf(worldClockText("%lld h"), [gio.PrintfD(minutes / 60)])
+    if minutes % 60 != 0 {
+        amount = gio.StrdupPrintf(worldClockText("%lld h %lld min"), [gio.PrintfD(minutes / 60), gio.PrintfD(minutes % 60)])
+    }
+    const message = if difference > 0 { worldClockText("%s ahead") } else { worldClockText("%s behind") }
+    gio.StrdupPrintf(message, [gio.PrintfS(amount)])
+}
+
+fn worldClockRow(name String, detail String, time gio.DateTime, emphasis bool) sit.Box {
+    const row = sit.NewBox(.Horizontal, 8)
+    const lines = sit.NewBox(.Vertical, 0)
+    lines.SetHexpand(true)
+    lines.SetValign(.Center)
+    lines.Append(widgetLineLabel(name, [if emphasis { "heading" } else { "body" }]))
+    lines.Append(widgetLineLabel(detail, ["caption", "dim-label"]))
+    row.Append(lines)
+    const clock = widgetLabel(shellUnwrapText(time.Format("%H:%M"), ""), [if emphasis { "title-2" } else { "title-3" }])
+    clock.SetValign(.Center)
+    row.Append(clock)
+    row
+}
+
+/// The next time an alarm rings after a moment; days has a bit for each weekday from Monday, none for once.
+fn worldClockOccurrence(hour i32, minute i32, days u32, after gio.DateTime) Option<gio.DateTime> {
+    const day = sinty.CalendarDayStart(after) else { return .None }
+    var offset = 0
+    while offset < 8 {
+        const date = day.AddDays(offset) else { return .None }
+        offset += 1
+        const candidate = gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), hour, minute, 0.0) else { continue }
+        if candidate.Compare(after) <= 0 continue
+        var bit u32 = 1
+        var weekday = candidate.GetDayOfWeek()
+        while weekday > 1 {
+            bit *= 2
+            weekday -= 1
+        }
+        if days == 0 || (days & bit) != 0 return .Some(candidate)
+    }
+    day.AddDays(8)
+}
+
+fn worldClockSkip(settings gio.Settings, id String, at i64, skip bool) void {
+    const now = gio.GetRealTime() / 1000000
+    var builder = gvariant.NewArray()
+    const current = settings.GetValue("skipped-alarms")
+    var index u64 = 0
+    while index < current.Len() {
+        const entry = current.Child(index)
+        index += 1
+        const name = entry.Child(0).Text()
+        const time = entry.Child(1).Signed()
+        if !text.Equal(name, id) && time > now { builder.Add(gvariant.Entry(gvariant.String(name), gvariant.Int64(time))) }
+    }
+    if skip { builder.Add(gvariant.Entry(gvariant.String(id), gvariant.Int64(at))) }
+    discard settings.SetValue("skipped-alarms", builder.Array("{sx}"))
+}
+
+fn worldClockOpen(widget sit.Widget, page String) void {
+    widgetCloseOverviewLater(widget)
+    sinty.ActivateAppAction("dev.sinty.clock", "open-view", .Some(sinty.VariantText(page)), true)
+}
