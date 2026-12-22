@@ -1,0 +1,174 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+
+struct tvScreenState {
+    closing bool
+    dismissed Option<fn() void>
+}
+
+@threadlocal
+var tvScreens col.Map<tvScreenState> = col.NewMap<tvScreenState>()
+
+/// TvScreen: a full screen page over the TV home that fades in and out and takes the remote control.
+struct TvScreen {
+    Win sit.ApplicationWindow
+    Stage sinty.MotionBin
+    id u64
+
+    fn share(self) TvScreen { TvScreen { Win = self.Win Stage = self.Stage id = self.id } }
+
+    fn change(self, apply fn(&tvScreenState) void) void {
+        const key = format.U64(self.id)
+        tvScreens.Edit(fn(&table col.Map<tvScreenState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Signal dismissed.
+    fn SetOnDismissed(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        self.change(fn(&state tvScreenState) void capture(&pending) { state.dismissed = replace pending with .None })
+    }
+
+    /// Shows the page with the focus on the first tile of a grid.
+    fn Enter(self, grid sit.FlowBox, cascade bool) void {
+        self.change(fn(&state tvScreenState) void { state.closing = false })
+        self.Win.Present()
+        tvFocusTile(grid, 0)
+        if sinty.MotionReduced() return
+        self.Stage.Widget.SetOpacity(0.0)
+        self.Stage.SetScale(1.04)
+        discard sinty.Tween(self.Stage, "opacity", 1.0, sinty.DurationMs(.Medium), .Enter)
+        discard sinty.SpringTo(self.Stage, "scale", 1.0, .Gentle, .None)
+        if cascade { tvCascade(grid) }
+    }
+
+    fn Dismiss(self) void {
+        var leaving = false
+        self.change(fn(&state tvScreenState) void capture(&leaving) {
+            leaving = !state.closing
+            state.closing = true
+        })
+        if !leaving return
+        const screen = self.share()
+        const fade = sinty.Tween(self.Stage, "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+        fade.OnDone(fn() void capture(screen) { screen.left() })
+    }
+
+    fn left(self) void {
+        match self.Win.AsWindow() {
+            Some(window): CloseLayerWindow(window)
+            None: {}
+        }
+        var handler Option<fn() void> = .None
+        self.change(fn(&state tvScreenState) void capture(&handler) { handler = replace state.dismissed with .None })
+        const callback = replace handler with .None else { return }
+        callback()
+        var back Option<fn() void> = .Some($callback)
+        self.change(fn(&state tvScreenState) void capture(&back) { state.dismissed = replace back with .None })
+    }
+
+    /// Calls a handler for Escape, and for Backspace too when it leaves the page.
+    fn OnBack(self, backspace bool, $handler fn() void) void {
+        const keys = sit.NewEventControllerKey()
+        keys.SetPropagationPhase(.Capture)
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, modifiers u32) bool capture(backspace, $handler) {
+            discard code
+            discard modifiers
+            if keyval != sit.KeyEscape() && !(backspace && keyval == 0xff08) { return false }
+            handler()
+            true
+        })
+        self.Win.AddController(keys)
+    }
+
+    fn Destroy(self) void {
+        const key = format.U64(self.id)
+        const gone = tvScreens.Edit(fn(&table col.Map<tvScreenState>) Option<tvScreenState> capture(key) { table.Remove(key) })
+        if gone.IsSome() { self.Win.Destroy() }
+    }
+}
+
+/// Makes a full screen page over the TV home.
+fn NewTvScreen(app sit.Application, monitor sit.Monitor, surface String, content sit.Widget) TvScreen {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, surface)
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .Exclusive)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("tv-settings")
+    const stage = sinty.NewMotionBin(content)
+    win.SetChild(stage.Widget)
+    const id = nextTvId()
+    const key = format.U64(id)
+    tvScreens.Edit(fn(&table col.Map<tvScreenState>) void capture(key) {
+        table.Set(key, tvScreenState { closing = false dismissed = .None })
+    })
+    TvScreen { Win = win Stage = stage id = id }
+}
+
+/// Makes the column of a TV page, headed by an icon and a title.
+fn tvScreenPage(icon String, title String) sit.Box {
+    const page = sit.NewBox(.Vertical, 0)
+    page.AddCssClass("tv-home-page")
+    const head = sit.NewBox(.Horizontal, 24)
+    head.AddCssClass("tv-home-head")
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(88)
+    const label = sit.NewLabel(title)
+    label.AddCssClass("tv-home-title")
+    label.SetXalign(0.0)
+    label.SetValign(.Center)
+    head.Append(image)
+    head.Append(label)
+    page.Append(head)
+    page
+}
+
+fn tvScroller(child sit.Widget) sit.ScrolledWindow {
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(child)
+    scroll
+}
+
+fn tvFocusTile(grid sit.FlowBox, index i32) void {
+    match grid.GetChildAtIndex(index) {
+        Some(tile): { discard tile.GrabFocus() }
+        None: {}
+    }
+}
+
+fn tvClearTiles(grid sit.FlowBox) void {
+    while true {
+        const child = grid.GetFirstChild() else { return }
+        grid.Remove(child)
+    }
+}
+
+/// Brings the tiles of a grid in one after the other.
+fn tvCascade(grid sit.FlowBox) void {
+    var tiles = col.NewVec<sit.WidgetRef>()
+    var next = grid.GetFirstChild()
+    while true {
+        const child = next else { break }
+        match child.GetFirstChild() {
+            Some(inner): tiles.Push(inner)
+            None: {}
+        }
+        next = child.GetNextSibling()
+    }
+    if tiles.Len() > 0 { discard sinty.Cascade(tiles, .ScaleFade, sinty.StaggerStep(), sinty.StaggerCap()) }
+}

@@ -1,0 +1,303 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn tvNowCover() i32 { 264 }
+fn tvNowBlur() f64 { 48.0 }
+fn tvNowSaturation() f64 { 1.4 }
+
+struct tvNowState {
+    signal i32
+    tick u32
+    coverSerial u32
+}
+
+@threadlocal
+var tvNows col.Map<tvNowState> = col.NewMap<tvNowState>()
+
+/// TvNowPlaying: the music or video that is playing, in place of the featured titles.
+struct TvNowPlaying {
+    Root sit.Box
+    id u64
+    width i32
+    backdrop sit.Picture
+    artwork sinty.MediaArtwork
+    badge sit.Label
+    title sit.Label
+    artist sit.Label
+    progress sit.ProgressBar
+    elapsed sit.Label
+    total sit.Label
+    timeline sit.Box
+    play sit.Button
+    playIcon sit.Image
+    playLabel sit.Label
+
+    fn share(self) TvNowPlaying {
+        TvNowPlaying {
+            Root = self.Root id = self.id width = self.width backdrop = self.backdrop artwork = self.artwork badge = self.badge
+            title = self.title artist = self.artist progress = self.progress elapsed = self.elapsed total = self.total
+            timeline = self.timeline play = self.play playIcon = self.playIcon playLabel = self.playLabel
+        }
+    }
+
+    fn change(self, apply fn(&tvNowState) void) void {
+        const key = format.U64(self.id)
+        tvNows.Edit(fn(&table col.Map<tvNowState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// TvNowPlaying.focus_primary.
+    fn FocusPrimary(self) bool { self.Root.GetVisible() && self.play.GrabFocus() }
+
+    fn update(self) void {
+        const now = services.NowPlayingCacheDefault()
+        const active = now.Active() && (now.Title() != "" || now.Artist() != "")
+        if self.Root.GetVisible() != active { self.Root.SetVisible(active) }
+        if !active {
+            self.stopTicking()
+            return
+        }
+        const title = now.Title()
+        self.title.SetLabel(if title != "" { title } else { gio.Gettext("Unknown Title") })
+        const artist = now.Artist()
+        self.artist.SetLabel(artist)
+        self.artist.SetVisible(artist != "")
+        const app = tvNowAppName(now.AppId())
+        self.badge.SetLabel(if app != "" { gio.StrdupPrintf(gio.Gettext("Now Playing on %s"), [gio.PrintfS(app)]) } else { gio.Gettext("Now Playing") })
+        self.artwork.SetApp(now.AppId())
+        self.updateCover()
+        const playing = now.Playing()
+        self.playIcon.SetFromIconName(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+        const label = if playing { gio.Gettext("Pause") } else { gio.Gettext("Play") }
+        self.playLabel.SetLabel(label)
+        sinty.SetAccessibleLabel(self.play, label)
+        if playing { self.Root.AddCssClass("playing") } else { self.Root.RemoveCssClass("playing") }
+        self.updatePosition()
+        self.updateTicking()
+    }
+
+    fn updateCover(self) void {
+        const now = services.NowPlayingCacheDefault()
+        const serial = now.CoverSerial()
+        var changed = false
+        self.change(fn(&state tvNowState) void capture(serial, &changed) {
+            changed = state.coverSerial != serial
+            state.coverSerial = serial
+        })
+        if !changed return
+        const path = now.CoverPath()
+        if path == "" {
+            self.showCover(.None)
+            return
+        }
+        const player = self.share()
+        const side = tvNowCover() * self.Root.GetScaleFactor()
+        ShellLoadScaledTextureAsync(path, side, side, fn(loaded Option<sit.Texture>) void capture(player, serial) {
+            var current = false
+            player.change(fn(&state tvNowState) void capture(serial, &current) { current = state.coverSerial == serial })
+            if current { player.showCover(loaded) }
+        })
+    }
+
+    fn showCover(self, cover Option<sit.Texture>) void {
+        match cover {
+            Some(texture): {
+                self.artwork.SetCover(.Some(texture.AsPaintable()))
+                match imaging.Backdrop(sinty.ShrinkTexture(texture, 256, 256), self.width, tvNowBlur(), tvNowSaturation()) {
+                    Ok(blurred): self.backdrop.SetPaintable(blurred)
+                    Err(_): self.backdrop.SetPaintable(sit.NewEmptyPaintable(0, 0))
+                }
+                self.Root.RemoveCssClass("no-cover")
+            }
+            None: {
+                self.artwork.SetCover(.None)
+                self.backdrop.SetPaintable(sit.NewEmptyPaintable(0, 0))
+                self.Root.AddCssClass("no-cover")
+            }
+        }
+    }
+
+    fn updatePosition(self) void {
+        const now = services.NowPlayingCacheDefault()
+        const length = now.LengthUs()
+        self.timeline.SetVisible(length > 0)
+        if length <= 0 return
+        const position = now.PositionUs()
+        self.progress.SetFraction(tvTintWithin(sinty.FloatOf(position) / sinty.FloatOf(length), 0.0, 1.0))
+        self.elapsed.SetLabel(tvNowClock(position))
+        self.total.SetLabel(tvNowClock(length))
+    }
+
+    fn updateTicking(self) void {
+        const now = services.NowPlayingCacheDefault()
+        if !self.Root.GetMapped() || !self.Root.GetVisible() || !now.Playing() || now.LengthUs() <= 0 {
+            self.stopTicking()
+            return
+        }
+        var running = true
+        self.change(fn(&state tvNowState) void capture(&running) { running = state.tick != 0 })
+        if running return
+        const player = self.share()
+        const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(player) {
+            player.updatePosition()
+            true
+        })
+        self.change(fn(&state tvNowState) void capture(tick) { state.tick = tick })
+    }
+
+    fn stopTicking(self) void {
+        var tick u32 = 0
+        self.change(fn(&state tvNowState) void capture(&tick) { tick = replace state.tick with 0 })
+        if tick != 0 { discard sit.RemoveSource(tick) }
+    }
+
+    fn Dispose(self) void {
+        self.stopTicking()
+        const key = format.U64(self.id)
+        const gone = tvNows.Edit(fn(&table col.Map<tvNowState>) Option<tvNowState> capture(key) { table.Remove(key) })
+        const state = gone else { return }
+        services.NowPlayingCacheDefault().DisconnectChanged(state.signal)
+    }
+}
+
+fn tvNowClock(us i64) String {
+    const seconds = us / 1000000
+    const hours = seconds / 3600
+    if hours > 0 {
+        return gio.StrdupPrintf("%lld:%02lld:%02lld", [gio.PrintfD(hours), gio.PrintfD((seconds / 60) % 60), gio.PrintfD(seconds % 60)])
+    }
+    gio.StrdupPrintf("%lld:%02lld", [gio.PrintfD(seconds / 60), gio.PrintfD(seconds % 60)])
+}
+
+fn tvNowAppName(appId String) String {
+    if appId == "" return ""
+    const id = if text.EndsWith(appId, ".desktop") { text.Copy(appId) } else { appId + ".desktop" }
+    match gio.NewDesktopAppInfo(id) {
+        Some(info): info.GetDisplayName()
+        None: ""
+    }
+}
+
+fn tvNowRound(icon String, label String) sit.Button {
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(24)
+    const button = sit.NewButton()
+    button.SetChild(image)
+    button.AddCssClass("tv-hero-details")
+    button.AddCssClass("tv-now-round")
+    button.SetTooltipText(label)
+    sinty.SetAccessibleLabel(button, label)
+    button
+}
+
+fn tvNowTime(xalign f32) sit.Label {
+    const label = sit.NewLabel("0:00")
+    label.AddCssClass("tv-now-time")
+    label.SetWidthChars(5)
+    label.SetXalign(xalign)
+    label
+}
+
+/// new TvNowPlaying(width).
+fn NewTvNowPlaying(width i32) TvNowPlaying {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("tv-hero")
+    root.AddCssClass("tv-now")
+    root.SetOverflow(.Hidden)
+    root.SetHexpand(true)
+    root.SetVisible(false)
+    const stage = sit.NewOverlay()
+    stage.SetVexpand(true)
+    const frame = sit.NewBox(.Vertical, 0)
+    frame.SetSizeRequest(-1, tvHeroHeight())
+    frame.SetHexpand(true)
+    stage.SetChild(frame)
+    const backdrop = tvCoverPicture()
+    backdrop.SetCanTarget(false)
+    backdrop.AddCssClass("tv-now-backdrop")
+    stage.AddOverlay(backdrop)
+    stage.AddOverlay(tvScrim("tv-now-scrim"))
+    const row = sit.NewBox(.Horizontal, 56)
+    row.AddCssClass("tv-now-row")
+    row.SetValign(.Center)
+    const artwork = sinty.NewMediaArtwork(tvNowCover(), 64)
+    artwork.Widget.AddCssClass("tv-now-cover")
+    artwork.Widget.SetValign(.Center)
+    row.Append(artwork.Widget)
+
+    const words = sit.NewBox(.Vertical, 0)
+    words.SetValign(.Center)
+    words.SetHexpand(true)
+    const badge = sit.NewLabel(gio.Gettext("Now Playing"))
+    badge.AddCssClass("tv-hero-badge")
+    badge.SetHalign(.Start)
+    words.Append(badge)
+    const title = tvTitleLabel(28)
+    title.SetLines(2)
+    title.SetEllipsize(.End)
+    words.Append(title)
+    const artist = sit.NewLabel("")
+    artist.AddCssClass("tv-hero-overview")
+    artist.SetXalign(0.0)
+    artist.SetEllipsize(.End)
+    artist.SetMaxWidthChars(40)
+    words.Append(artist)
+
+    const timeline = sit.NewBox(.Horizontal, 16)
+    timeline.AddCssClass("tv-now-timeline")
+    const elapsed = tvNowTime(0.0)
+    const progress = sit.NewProgressBar()
+    progress.AddCssClass("tv-now-progress")
+    progress.SetHexpand(true)
+    progress.SetValign(.Center)
+    const total = tvNowTime(1.0)
+    timeline.Append(elapsed)
+    timeline.Append(progress)
+    timeline.Append(total)
+    words.Append(timeline)
+
+    const buttons = sit.NewBox(.Horizontal, 20)
+    buttons.AddCssClass("tv-hero-actions")
+    const previous = tvNowRound("media-skip-backward-symbolic", gio.Gettext("Previous"))
+    discard previous.OnClicked(fn() void { services.NowPlayingCacheDefault().Previous() })
+    const playIcon = sit.NewImageFromIconName("media-playback-pause-symbolic")
+    playIcon.SetPixelSize(22)
+    const playLabel = sit.NewLabel(gio.Gettext("Pause"))
+    const playBox = sit.NewBox(.Horizontal, 12)
+    playBox.Append(playIcon)
+    playBox.Append(playLabel)
+    const play = sit.NewButton()
+    play.SetChild(playBox)
+    play.AddCssClass("tv-hero-watch")
+    discard play.OnClicked(fn() void { services.NowPlayingCacheDefault().PlayPause() })
+    const next = tvNowRound("media-skip-forward-symbolic", gio.Gettext("Next"))
+    discard next.OnClicked(fn() void { services.NowPlayingCacheDefault().Next() })
+    buttons.Append(previous)
+    buttons.Append(play)
+    buttons.Append(next)
+    words.Append(buttons)
+    row.Append(words)
+    stage.AddOverlay(row)
+    root.Append(stage)
+
+    const player = TvNowPlaying {
+        Root = root id = nextTvId() width = width backdrop = backdrop artwork = artwork badge = badge title = title artist = artist
+        progress = progress elapsed = elapsed total = total timeline = timeline play = play playIcon = playIcon playLabel = playLabel
+    }
+    const key = format.U64(player.id)
+    const signal = services.NowPlayingCacheDefault().ConnectChanged(fn() void capture(player) { player.update() })
+    tvNows.Edit(fn(&table col.Map<tvNowState>) void capture(key, signal) {
+        table.Set(key, tvNowState { signal = signal tick = 0 coverSerial = 0xFFFFFFFF })
+    })
+    discard root.OnMap(fn() void capture(player) { player.updateTicking() })
+    discard root.OnUnmap(fn() void capture(player) { player.stopTicking() })
+    player.update()
+    player
+}

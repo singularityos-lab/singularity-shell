@@ -1,0 +1,465 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn tvHeroHeight() i32 { 360 }
+fn tvHeroRotateSeconds() u32 { 12 }
+
+struct tvHeroParts {
+    root sit.Box
+    picture sit.Picture
+    badge sit.Label
+    title sit.Label
+    overview sit.Label
+    watch sit.Button
+    details sit.Button
+    actions sit.Box
+    dots sit.Box
+}
+
+struct tvHeroState {
+    parts tvHeroParts
+    titles col.Vec<services.StreamingTitle>
+    art col.Map<sit.Texture>
+    loading u64
+    index i32
+    rotate u32
+    artWidth i32
+    artHeight i32
+    onWatch Option<fn(services.StreamingTitle) void>
+    onDetails Option<fn(services.StreamingTitle) void>
+}
+
+@threadlocal
+var tvHeroes col.Map<tvHeroState> = col.NewMap<tvHeroState>()
+
+/// TvHero: the featured films and series at the top of the TV home.
+struct TvHero {
+    Root sit.Box
+    id u64
+
+    fn share(self) TvHero { TvHero { Root = self.Root id = self.id } }
+
+    fn change(self, apply fn(&tvHeroState) void) void {
+        const key = format.U64(self.id)
+        tvHeroes.Edit(fn(&table col.Map<tvHeroState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn parts(self) Option<tvHeroParts> {
+        var found Option<tvHeroParts> = .None
+        self.change(fn(&state tvHeroState) void capture(&found) { found = .Some(state.parts) })
+        found
+    }
+
+    /// Signal watch.
+    fn SetOnWatch(self, $handler fn(services.StreamingTitle) void) void {
+        var pending Option<fn(services.StreamingTitle) void> = .Some($handler)
+        self.change(fn(&state tvHeroState) void capture(&pending) { state.onWatch = replace pending with .None })
+    }
+
+    /// Signal details.
+    fn SetOnDetails(self, $handler fn(services.StreamingTitle) void) void {
+        var pending Option<fn(services.StreamingTitle) void> = .Some($handler)
+        self.change(fn(&state tvHeroState) void capture(&pending) { state.onDetails = replace pending with .None })
+    }
+
+    /// TvHero.current.
+    fn Current(self) Option<services.StreamingTitle> {
+        var found Option<services.StreamingTitle> = .None
+        self.change(fn(&state tvHeroState) void capture(&found) {
+            if state.index < state.titles.Len() { found = .Some(col.At(state.titles, state.index)) }
+        })
+        found
+    }
+
+    fn count(self) i32 {
+        var titles = 0
+        self.change(fn(&state tvHeroState) void capture(&titles) { titles = state.titles.Len() })
+        titles
+    }
+
+    /// TvHero.focus_primary.
+    fn FocusPrimary(self) bool {
+        const parts = self.parts() else { return false }
+        parts.actions.GetVisible() && parts.watch.GrabFocus()
+    }
+
+    /// Tells whether the titles start with the ones given.
+    fn Shows(self, titles col.Vec<services.StreamingTitle>) bool {
+        var same = false
+        self.change(fn(&state tvHeroState) void capture(titles, &same) {
+            if state.titles.Len() == 0 || state.titles.Len() != titles.Len() { return }
+            same = true
+            var i = 0
+            while i < titles.Len() {
+                if col.At(state.titles, i).Id != col.At(titles, i).Id { same = false }
+                i += 1
+            }
+        })
+        same
+    }
+
+    /// TvHero.show_titles.
+    fn ShowTitles(self, titles col.Vec<services.StreamingTitle>) void {
+        const parts = self.parts() else { return }
+        var held Option<col.Vec<services.StreamingTitle>> = .Some(col.CloneVec(titles))
+        self.change(fn(&state tvHeroState) void capture(&held) {
+            const next = replace held with .None else { return }
+            var kept = col.NewMap<sit.Texture>()
+            var i = 0
+            while i < next.Len() {
+                const url = tvBackdropAt(next, i)
+                discard state.art.Visit(url, fn(texture sit.Texture) void capture(&kept, url) { kept.Set(url, texture) })
+                i += 1
+            }
+            state.art = kept
+            state.titles = next
+            state.index = 0
+            state.loading += 1
+        })
+        parts.root.RemoveCssClass("empty")
+        parts.badge.SetVisible(true)
+        parts.actions.SetVisible(true)
+        parts.overview.SetLines(2)
+        self.rebuildDots()
+        self.render()
+        self.loadArt(0, self.generation())
+    }
+
+    /// TvHero.show_message.
+    fn ShowMessage(self, title String, message String) void {
+        const parts = self.parts() else { return }
+        self.change(fn(&state tvHeroState) void {
+            state.titles = col.NewVec<services.StreamingTitle>()
+            state.index = 0
+            state.loading += 1
+        })
+        parts.root.AddCssClass("empty")
+        parts.picture.SetPaintable(sit.NewEmptyPaintable(0, 0))
+        parts.badge.SetVisible(false)
+        parts.actions.SetVisible(false)
+        parts.overview.SetLines(3)
+        parts.title.SetLabel(title)
+        parts.overview.SetLabel(message)
+        self.rebuildDots()
+    }
+
+    fn generation(self) u64 {
+        var loading u64 = 0
+        self.change(fn(&state tvHeroState) void capture(&loading) { loading = state.loading })
+        loading
+    }
+
+    fn loadArt(self, step i32, loading u64) void {
+        var url = ""
+        var width = 0
+        var height = 0
+        var next = step
+        self.change(fn(&state tvHeroState) void capture(&url, &width, &height, &next) {
+            width = state.artWidth
+            height = state.artHeight
+            while next < state.titles.Len() && url == "" {
+                const wanted = tvBackdropAt(state.titles, next)
+                next += 1
+                if wanted != "" && !state.art.Has(wanted) { url = wanted }
+            }
+        })
+        if url == "" return
+        const hero = self.share()
+        const shown = text.Copy(url)
+        services.StreamingCatalogDefault().Image(url, width, height, fn(loaded Option<sit.Texture>) void capture(hero, loading, next, $shown) {
+            if hero.generation() != loading { return }
+            match loaded {
+                Some(texture): hero.keepArt(shown, texture)
+                None: {}
+            }
+            hero.loadArt(next, loading)
+        })
+    }
+
+    fn keepArt(self, url String, texture sit.Texture) void {
+        self.change(fn(&state tvHeroState) void capture(url, texture) { state.art.Set(url, texture) })
+        const title = self.Current() else { return }
+        const parts = self.parts() else { return }
+        if title.Backdrop == url { parts.picture.SetPaintable(texture) }
+    }
+
+    fn showIndex(self, index i32) void {
+        const titles = self.count()
+        if titles == 0 return
+        const wanted = (index + titles) % titles
+        self.change(fn(&state tvHeroState) void capture(wanted) { state.index = wanted })
+        self.render()
+        self.restartRotation()
+    }
+
+    fn step(self, by i32) void {
+        var index = 0
+        self.change(fn(&state tvHeroState) void capture(&index) { index = state.index })
+        self.showIndex(index + by)
+    }
+
+    fn render(self) void {
+        const title = self.Current() else { return }
+        const parts = self.parts() else { return }
+        parts.title.SetLabel(title.Name)
+        parts.overview.SetLabel(title.Overview)
+        var texture Option<sit.Texture> = .None
+        var index = 0
+        self.change(fn(&state tvHeroState) void capture(title, &texture, &index) {
+            index = state.index
+            discard state.art.Visit(title.Backdrop, fn(found sit.Texture) void capture(&texture) { texture = .Some(found) })
+        })
+        match texture {
+            Some(found): parts.picture.SetPaintable(found)
+            None: parts.picture.SetPaintable(sit.NewEmptyPaintable(0, 0))
+        }
+        parts.picture.SetAlternativeText(title.Name)
+        var i = 0
+        var next = parts.dots.GetFirstChild()
+        while true {
+            const dot = next else { break }
+            if i == index { dot.AddCssClass("active") } else { dot.RemoveCssClass("active") }
+            i += 1
+            next = dot.GetNextSibling()
+        }
+    }
+
+    fn rebuildDots(self) void {
+        const parts = self.parts() else { return }
+        tvClearChildren(parts.dots)
+        const titles = self.count()
+        parts.dots.SetVisible(titles > 1)
+        var i = 0
+        while i < titles {
+            const dot = sit.NewBox(.Horizontal, 0)
+            dot.AddCssClass("tv-hero-dot")
+            dot.SetValign(.Center)
+            parts.dots.Append(dot)
+            i += 1
+        }
+    }
+
+    fn startRotation(self) void {
+        var running = true
+        self.change(fn(&state tvHeroState) void capture(&running) { running = state.rotate != 0 })
+        if running return
+        const hero = self.share()
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), tvHeroRotateSeconds(), fn() bool capture(hero) {
+            if hero.count() > 1 && !hero.hasFocusWithin() { hero.turn() }
+            true
+        })
+        self.change(fn(&state tvHeroState) void capture(id) { state.rotate = id })
+    }
+
+    /// Shows the next title from the rotation itself, which keeps its pace.
+    fn turn(self) void {
+        self.change(fn(&state tvHeroState) void { state.index = (state.index + 1) % state.titles.Len() })
+        self.render()
+    }
+
+    fn stopRotation(self) void {
+        var rotate u32 = 0
+        self.change(fn(&state tvHeroState) void capture(&rotate) { rotate = replace state.rotate with 0 })
+        if rotate != 0 { discard sit.RemoveSource(rotate) }
+    }
+
+    fn restartRotation(self) void {
+        if !self.Root.GetMapped() return
+        self.stopRotation()
+        self.startRotation()
+    }
+
+    fn hasFocusWithin(self) bool {
+        const root = self.Root.GetRoot() else { return false }
+        const focus = root.GetFocus() else { return false }
+        focus.IsAncestor(self.Root)
+    }
+
+    fn emit(self, details bool) void {
+        const title = self.Current() else { return }
+        var handler Option<fn(services.StreamingTitle) void> = .None
+        self.change(fn(&state tvHeroState) void capture(details, &handler) {
+            if details { handler = replace state.onDetails with .None } else { handler = replace state.onWatch with .None }
+        })
+        const callback = replace handler with .None else { return }
+        callback(title)
+        var back Option<fn(services.StreamingTitle) void> = .Some($callback)
+        self.change(fn(&state tvHeroState) void capture(details, &back) {
+            if details { state.onDetails = replace back with .None } else { state.onWatch = replace back with .None }
+        })
+    }
+
+    fn Dispose(self) void {
+        self.stopRotation()
+        const key = format.U64(self.id)
+        const gone = tvHeroes.Edit(fn(&table col.Map<tvHeroState>) Option<tvHeroState> capture(key) { table.Remove(key) })
+        discard gone
+    }
+}
+
+fn tvBackdropAt(titles col.Vec<services.StreamingTitle>, index i32) String {
+    var url = ""
+    discard titles.Visit(index, fn(title services.StreamingTitle) void capture(&url) { url = text.Copy(title.Backdrop) })
+    url
+}
+
+fn tvClearChildren(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { return }
+        box.Remove(child)
+    }
+}
+
+fn tvHeroButton(icon String, label String, class String) sit.Button {
+    const box = sit.NewBox(.Horizontal, 12)
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(22)
+    box.Append(image)
+    box.Append(sit.NewLabel(label))
+    const button = sit.NewButton()
+    button.SetChild(box)
+    button.AddCssClass(class)
+    sinty.SetAccessibleLabel(button, label)
+    button
+}
+
+/// Stretches a layer over the TV hero stage, painted by its class.
+fn tvScrim(class String) sit.Box {
+    const scrim = sit.NewBox(.Vertical, 0)
+    scrim.AddCssClass(class)
+    scrim.SetCanTarget(false)
+    scrim
+}
+
+fn tvCoverPicture() sit.Picture {
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Cover)
+    picture.SetCanShrink(true)
+    picture
+}
+
+fn tvTitleLabel(chars i32) sit.Label {
+    const title = sit.NewLabel("")
+    title.AddCssClass("tv-hero-title")
+    title.SetXalign(0.0)
+    title.SetWrap(true)
+    title.SetMaxWidthChars(chars)
+    title
+}
+
+/// new TvHero(width, scale).
+fn NewTvHero(width i32, scale i32) TvHero {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("tv-hero")
+    root.SetOverflow(.Hidden)
+    root.SetHexpand(true)
+    const stage = sit.NewOverlay()
+    stage.SetVexpand(true)
+    const picture = tvCoverPicture()
+    picture.AddCssClass("tv-hero-art")
+    const frame = sit.NewBox(.Vertical, 0)
+    frame.SetSizeRequest(-1, tvHeroHeight())
+    frame.SetHexpand(true)
+    stage.SetChild(frame)
+    stage.AddOverlay(picture)
+    stage.AddOverlay(tvScrim("tv-hero-scrim"))
+    const words = sit.NewBox(.Vertical, 0)
+    words.AddCssClass("tv-hero-text")
+    words.SetHalign(.Start)
+    words.SetValign(.Center)
+    const badge = sit.NewLabel(gio.Gettext("Featured"))
+    badge.AddCssClass("tv-hero-badge")
+    badge.SetHalign(.Start)
+    words.Append(badge)
+    const title = tvTitleLabel(30)
+    title.SetLines(2)
+    title.SetEllipsize(.End)
+    words.Append(title)
+    const overview = sit.NewLabel("")
+    overview.AddCssClass("tv-hero-overview")
+    overview.SetXalign(0.0)
+    overview.SetWrap(true)
+    overview.SetWrapMode(.WordChar)
+    overview.SetLines(2)
+    overview.SetEllipsize(.End)
+    overview.SetMaxWidthChars(46)
+    overview.SetWidthChars(46)
+    words.Append(overview)
+    const buttons = sit.NewBox(.Horizontal, 20)
+    buttons.AddCssClass("tv-hero-actions")
+    const watch = tvHeroButton("media-playback-start-symbolic", gio.Gettext("Watch"), "tv-hero-watch")
+    const details = tvHeroButton("dialog-information-symbolic", gio.Gettext("Details"), "tv-hero-details")
+    buttons.Append(watch)
+    buttons.Append(details)
+    words.Append(buttons)
+    stage.AddOverlay(words)
+    const dots = sit.NewBox(.Horizontal, 10)
+    dots.AddCssClass("tv-hero-dots")
+    dots.SetHalign(.End)
+    dots.SetValign(.End)
+    dots.SetCanTarget(false)
+    stage.AddOverlay(dots)
+    root.Append(stage)
+
+    const id = nextTvId()
+    const key = format.U64(id)
+    const hero = TvHero { Root = root id = id }
+    var state Option<tvHeroState> = .Some(tvHeroState {
+        parts = tvHeroParts {
+            root = root picture = picture badge = badge title = title overview = overview
+            watch = watch details = details actions = buttons dots = dots
+        }
+        titles = col.NewVec<services.StreamingTitle>()
+        art = col.NewMap<sit.Texture>()
+        loading = 0
+        index = 0
+        rotate = 0
+        artWidth = width * scale
+        artHeight = tvHeroHeight() * scale
+        onWatch = .None
+        onDetails = .None
+    })
+    tvHeroes.Edit(fn(&table col.Map<tvHeroState>) void capture(key, &state) {
+        const made = replace state with .None else { return }
+        table.Set(key, $made)
+    })
+    discard watch.OnClicked(fn() void capture(hero) { hero.emit(false) })
+    discard details.OnClicked(fn() void capture(hero) { hero.emit(true) })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, modifiers u32) bool capture(hero, watch, details) {
+        discard code
+        discard modifiers
+        if hero.count() < 2 { return false }
+        if keyval == sit.KeyLeft() && watch.HasFocus() {
+            hero.step(-1)
+            return true
+        }
+        if keyval == sit.KeyRight() && details.HasFocus() {
+            hero.step(1)
+            return true
+        }
+        false
+    })
+    root.AddController(keys)
+    discard root.OnMap(fn() void capture(hero) { hero.startRotation() })
+    discard root.OnUnmap(fn() void capture(hero) { hero.stopRotation() })
+    hero
+}
+
+@threadlocal
+var tvIds u64 = 0
+
+fn nextTvId() u64 {
+    tvIds.Edit(fn(&last u64) u64 {
+        const made = last + 1
+        last = made
+        made
+    })
+}
