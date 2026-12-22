@@ -7,6 +7,7 @@ import sit.gio as gio
 import std.bytes as bytes
 import std.text
 import std.format as format
+import std.io as io
 
 /// AtSpiMenuBuildAsync spawns the AT-SPI helper subprocess to build an app sit.Menu.
 fn AtSpiMenuBuildAsync(appId String, group sit.ActionGroup, $onResult fn(Option<sit.Menu>) void) void {
@@ -152,17 +153,173 @@ fn AtSpiRunActivate(appId String, pathCsv String) i32 {
     AtSpiHelperActivate(appId, pathCsv)
 }
 
-/// AtSpiHelperScan currently reports that no menu was captured.
-fn AtSpiHelperScan(appId String) i32 {
-    discard appId
-    1
+/// An object on the accessibility bus, as Atspi.Accessible names it.
+struct atspiNode {
+    name String
+    path String
 }
 
-/// AtSpiHelperActivate currently reports that no menu item was activated.
+fn atspiAccessible() String { "org.a11y.atspi.Accessible" }
+
+fn atspiCall(bus sinty.Bus, node atspiNode, iface String, method String, parameters sinty.Variant) Option<sinty.Variant> {
+    const reply = bus.CallSync(node.name, node.path, iface, method, parameters, 1000) else { return .None }
+    if reply.Len() == 0 return .None
+    .Some(reply.At(0))
+}
+
+fn atspiNodeOf(value sinty.Variant) Option<atspiNode> {
+    if value.Len() < 2 return .None
+    const path = value.At(1).Text()
+    if path == "" || path == "/org/a11y/atspi/null" return .None
+    .Some(atspiNode { name = value.At(0).Text() path = path })
+}
+
+fn atspiChildCount(bus sinty.Bus, node atspiNode) i32 {
+    const boxed = atspiCall(bus, node, "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText(atspiAccessible()), sinty.VariantText("ChildCount"))) else { return 0 }
+    if boxed.Is("v") return boxed.At(0).Int32()
+    boxed.Int32()
+}
+
+fn atspiName(bus sinty.Bus, node atspiNode) String {
+    const boxed = atspiCall(bus, node, "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText(atspiAccessible()), sinty.VariantText("Name"))) else { return "" }
+    if boxed.Is("v") return boxed.At(0).Text()
+    boxed.Text()
+}
+
+fn atspiChild(bus sinty.Bus, node atspiNode, index i32) Option<atspiNode> {
+    const found = atspiCall(bus, node, atspiAccessible(), "GetChildAtIndex", sinty.VariantTuple1(sinty.VariantInt32(index))) else { return .None }
+    atspiNodeOf(found)
+}
+
+fn atspiRole(bus sinty.Bus, node atspiNode) u32 {
+    const found = atspiCall(bus, node, atspiAccessible(), "GetRole", sinty.VariantTuple0()) else { return 0 }
+    found.Uint32()
+}
+
+fn atspiRoleMenuBar() u32 { 34 }
+
+fn atspiRoleSeparator() u32 { 50 }
+
+/// The frame, dialog and window roles.
+fn atspiIsWindow(role u32) bool { role == 23 || role == 16 || role == 69 }
+
+/// The menu, popup menu and menu item roles.
+fn atspiIsMenuEntry(role u32) bool {
+    role == 33 || role == 41 || role == 35 || role == 8 || role == 45 || role == 59
+}
+
+fn atspiFindApp(bus sinty.Bus, appId String) Option<atspiNode> {
+    const desktop = atspiNode { name = "org.a11y.atspi.Registry" path = "/org/a11y/atspi/accessible/root" }
+    const count = atspiChildCount(bus, desktop)
+    var index = 0
+    while index < count {
+        const candidate = atspiChild(bus, desktop, index)
+        index += 1
+        const app = candidate else { continue }
+        const name = atspiName(bus, app)
+        if name != "" && AtSpiMatchesAppId(name, appId) return .Some(app)
+    }
+    .None
+}
+
+fn atspiFindMenuBar(bus sinty.Bus, node atspiNode, depth i32, path String, &foundPath String) Option<atspiNode> {
+    if depth > 6 return .None
+    if atspiRole(bus, node) == atspiRoleMenuBar() {
+        foundPath = text.Copy(path)
+        return .Some(atspiNode { name = text.Copy(node.name) path = text.Copy(node.path) })
+    }
+    const count = atspiChildCount(bus, node)
+    var index = 0
+    while index < count {
+        const here = path + "," + format.I32(index)
+        const candidate = atspiChild(bus, node, index)
+        index += 1
+        const child = candidate else { continue }
+        match atspiFindMenuBar(bus, child, depth + 1, here, &foundPath) {
+            Some(bar): { return .Some(bar) }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn atspiSerializeChildren(bus sinty.Bus, node atspiNode, path String, &out String) i32 {
+    var lines = 0
+    const count = atspiChildCount(bus, node)
+    var index = 0
+    while index < count {
+        const here = path + "," + format.I32(index)
+        const candidate = atspiChild(bus, node, index)
+        index += 1
+        const child = candidate else { continue }
+        const role = atspiRole(bus, child)
+        if role == atspiRoleSeparator() {
+            out += "s\n"
+            lines += 1
+            continue
+        }
+        if !atspiIsMenuEntry(role) continue
+        const label = atspiName(bus, child)
+        var nested = ""
+        const inner = atspiSerializeChildren(bus, child, here, &nested)
+        if inner > 0 && label == "" {
+            out += nested
+            lines += inner
+            continue
+        }
+        if label == "" continue
+        const encoded = bytes.EncodeBase64(bytes.FromText(label)) else { continue }
+        if inner > 0 {
+            out += "m|" + encoded + "|" + format.I32(inner) + "\n" + nested
+        } else {
+            out += "i|" + encoded + "|" + here + "\n"
+        }
+        lines += 1
+    }
+    lines
+}
+
+/// AtSpiHelperScan prints the first menu bar of the app that has entries.
+fn AtSpiHelperScan(appId String) i32 {
+    const bus = sinty.AccessibilityBus() else { return 0 }
+    const app = atspiFindApp(bus, appId) else { return 0 }
+    const count = atspiChildCount(bus, app)
+    var index = 0
+    while index < count {
+        const base = format.I32(index)
+        const candidate = atspiChild(bus, app, index)
+        index += 1
+        const window = candidate else { continue }
+        if !atspiIsWindow(atspiRole(bus, window)) continue
+        var path = ""
+        const bar = atspiFindMenuBar(bus, window, 0, base, &path) else { continue }
+        var out = ""
+        const top = atspiSerializeChildren(bus, bar, path, &out)
+        if top == 0 continue
+        discard io.WriteStdoutText(format.I32(top) + "\n" + out)
+        return 0
+    }
+    0
+}
+
+/// AtSpiHelperActivate walks to the item at a comma separated path of child indexes and activates it.
 fn AtSpiHelperActivate(appId String, pathCsv String) i32 {
-    discard appId
-    discard pathCsv
-    1
+    const bus = sinty.AccessibilityBus() else { return 1 }
+    const app = atspiFindApp(bus, appId) else { return 1 }
+    var node = app
+    const steps = gio.StrSplit(pathCsv, ",")
+    var index = 0
+    while index < steps.Len() {
+        const step = col.TextAt(steps, index)
+        index += 1
+        if step == "" continue
+        const next = atspiChild(bus, node, sinty.ParseInt(step)) else { return 1 }
+        node = next
+    }
+    if atspiCall(bus, node, "org.a11y.atspi.Action", "DoAction", sinty.VariantTuple1(sinty.VariantInt32(0))).IsNone() return 1
+    0
 }
 
 /// AtSpiMatchesAppId checks whether an AT-SPI application name matches an appId.

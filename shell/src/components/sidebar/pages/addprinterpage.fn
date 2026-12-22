@@ -370,12 +370,12 @@ fn addPrinterUpdateDriverState(id u64) void {
     } else {
         if state.TargetDriverless {
             driverRow.SetTitle(gio.Gettext("Driverless"))
-            driverRow.SetSubtitle(gio.Gettext("IPP Everywhere, no driver to install"))
+            driverRow.SetSubtitle(gio.Gettext("IPP Everywhere"))
             driverRow.SetIconName("emblem-ok-symbolic")
             state.ClearDriverBtn.SetVisible(false)
         } else {
             driverRow.SetTitle(gio.Gettext("Choose a Driver"))
-            driverRow.SetSubtitle(gio.Gettext("This printer needs a legacy driver; pick its model below"))
+            driverRow.SetSubtitle(gio.Gettext("This printer requires a legacy driver"))
             driverRow.SetIconName("dialog-warning-symbolic")
             state.ClearDriverBtn.SetVisible(false)
         }
@@ -438,7 +438,7 @@ fn addPrinterFillDrivers(id u64, legacy sinty.SearchableExpanderRow) void {
         shown += 1
     })
     if shown == 0 {
-        const none = addPrinterRow(gio.Gettext("No Matching Drivers"), gio.Gettext("Search for the printer's make and model"), "edit-find-symbolic")
+        const none = addPrinterRow(gio.Gettext("No Matching Drivers"), "", "edit-find-symbolic")
         none.Row.SetActivatable(false)
         legacy.List.Append(none.Row.AsWidget())
     }
@@ -504,7 +504,7 @@ fn addPrinterBuildDriverGroup(id u64) sinty.PreferencesGroup {
     group.AddRow(driverRow.Row)
     if state.Backend.Can(.LegacyDriver) {
         const legacy = sinty.NewSearchableExpanderRow(gio.Gettext("Legacy Driver…"),
-            gio.Gettext("Only for old printers that do not work without a driver"), "application-x-executable-symbolic")
+            gio.Gettext("For old printers without driverless support"), "application-x-executable-symbolic")
         legacy.Expander.SetExpanded(!state.TargetDriverless)
         legacy.Search.Entry.SetPlaceholderText(gio.Gettext("Search by make or model"))
         legacy.Expander.OnExpandedChanged(fn() void capture(id, legacy) {
@@ -579,13 +579,13 @@ fn addPrinterShowConfirm(id u64, name String, location String) void {
     state.ConfirmBox.Append(head.AsWidget())
     match addPrinterKnownNameFor(id, state.TargetUri) {
         Some(already): {
-            const note = sinty.NewBanner(gio.StrdupPrintf(gio.Gettext("This printer is already set up as “%s”. Adding it again creates a second queue."), [gio.PrintfS(already)]), .Warning)
+            const note = sinty.NewBanner(gio.StrdupPrintf(gio.Gettext("Already added as “%s”. Adding it again creates a second queue."), [gio.PrintfS(already)]), .Warning)
             note.Root.SetMarginTop(12)
             state.ConfirmBox.Append(note.Root.AsWidget())
         }
         None: {}
     }
-    const details = sinty.NewDescribedPreferencesGroup(gio.Gettext("Name and Location"), gio.Gettext("How the printer appears in the print dialog of every app."))
+    const details = sinty.NewDescribedPreferencesGroup(gio.Gettext("Name and Location"), "")
     details.Root.SetMarginTop(12)
     const nameRow = sinty.NewEntryRow(gio.Gettext("Name"), "")
     nameRow.SetText(name)
@@ -663,7 +663,7 @@ fn addPrinterCheck(id u64) void {
     }
     if legacyOnly {
         if !state.Backend.Can(.LegacyDriver) {
-            addPrinterShowAddressError(id, gio.Gettext("This kind of address needs a legacy driver, which this print service does not use. Try the printer's ipp:// address."))
+            addPrinterShowAddressError(id, gio.Gettext("This address type requires a legacy driver, which is not supported. Use the printer's ipp:// address."))
             return
         }
         addPrinterStateEdit(id, fn(&s AddPrinterPageState) void capture(uri) {
@@ -678,17 +678,29 @@ fn addPrinterCheck(id u64) void {
         return
     }
     state.CheckBtn.SetSensitive(false)
+    const checkSource = concurrent.NewCancellationSource()
+    const seenToken = checkSource.Token()
+    const ticket = SidebarWaitDefault().Begin(state.Page.AsWidget(), gio.Gettext("Checking the printer"), "printer-symbolic", fn() void capture($checkSource) { checkSource.Cancel() }, true, false)
     const probeUri = text.Copy(uri)
     const doneUri = text.Copy(uri)
     discard sinty.RunWithResult<Result<print.IppGroup, print.PrintError>>(
         fn() Result<print.IppGroup, print.PrintError> capture($probeUri) {
             print.ProbeDevice(probeUri)
         },
-        fn(result Result<print.IppGroup, print.PrintError>) void capture(id, $doneUri) {
+        fn(result Result<print.IppGroup, print.PrintError>) void capture(id, $doneUri, $ticket, $seenToken) {
             const checkState = addPrinterStateGet(id)
             checkState.CheckBtn.SetSensitive(true)
+            if seenToken.IsRequested() {
+                ticket.EndQuietly()
+                return
+            }
+            ticket.End("")
             match result {
                 Err(problem): {
+                    if problem.Kind == .Unreachable {
+                        addPrinterShowAddressError(id, gio.StrdupPrintf(gio.Gettext("No printer answers at %s. Check the address and that the printer is on."), [gio.PrintfS(doneUri)]))
+                        return
+                    }
                     addPrinterShowAddressError(id, PrintersUiErrorText(problem))
                     return
                 }
@@ -710,6 +722,14 @@ fn addPrinterCheck(id u64) void {
                 }
             }
         })
+}
+
+@threadlocal
+var addPrinterSearchTickets col.Map<SidebarWaitTicket> = col.NewMap<SidebarWaitTicket>()
+
+fn addPrinterEndSearchTicket(id u64) void {
+    const held = addPrinterSearchTickets.Edit(fn(&t col.Map<SidebarWaitTicket>) Option<SidebarWaitTicket> capture(id) { t.Remove(format.U64(id)) }) else { return }
+    held.EndQuietly()
 }
 
 fn addPrinterSearch(id u64) void {
@@ -735,7 +755,15 @@ fn addPrinterSearch(id u64) void {
         generation = s.DiscoveryGeneration
     })
     state.SearchBtn.SetSensitive(false)
-    addPrinterShowStatusRow(id, gio.Gettext("Looking for Printers…"), gio.Gettext("This takes a few seconds"), "printer-network-symbolic", true)
+    addPrinterShowStatusRow(id, gio.Gettext("Looking for Printers…"), "", "printer-network-symbolic", true)
+    addPrinterEndSearchTicket(id)
+    const cancelKey = text.Copy(key)
+    const ticket = SidebarWaitDefault().Begin(state.Page.AsWidget(), gio.Gettext("Looking for printers"), "printer-symbolic", fn() void capture($cancelKey) {
+        addPrinterDiscoverySources.Edit(fn(&t col.Map<concurrent.CancellationSource>) void capture(cancelKey) {
+            discard t.Edit(cancelKey, fn(&source concurrent.CancellationSource) void { source.Cancel() })
+        })
+    }, true, false)
+    addPrinterSearchTickets.Edit(fn(&t col.Map<SidebarWaitTicket>) void capture(key, ticket) { t.Set(key, $ticket.copy()) })
     discard sinty.RunWithResult<Result<col.Vec<print.DiscoveredPrinter>, print.PrintError>>(
         fn() Result<col.Vec<print.DiscoveredPrinter>, print.PrintError> capture($token) {
             print.DiscoverCancellable(token)
@@ -743,11 +771,18 @@ fn addPrinterSearch(id u64) void {
         fn(result Result<col.Vec<print.DiscoveredPrinter>, print.PrintError>) void capture(id, generation, $keySearch) {
             const st = addPrinterStateGet(id)
             if st.DiscoveryGeneration != generation { return }
+            addPrinterEndSearchTicket(id)
             const removalKey = text.Copy(keySearch)
-            addPrinterDiscoverySources.Edit(fn(&t col.Map<concurrent.CancellationSource>) void capture(removalKey) {
+            var stopped = false
+            addPrinterDiscoverySources.Edit(fn(&t col.Map<concurrent.CancellationSource>) void capture(removalKey, &stopped) {
+                    discard t.Edit(removalKey, fn(&source concurrent.CancellationSource) void capture(&stopped) { stopped = source.IsCancellationRequested() })
                     discard t.Remove(removalKey)
                 })
             st.SearchBtn.SetSensitive(true)
+            if stopped {
+                addPrinterShowStatusRow(id, gio.Gettext("Search Stopped"), "", "printer-network-symbolic", false)
+                return
+            }
             match result {
                 Err(failure): {
                     addPrinterShowStatusRow(id, gio.Gettext("Cannot Look for Printers"), PrintersUiErrorText(failure), "dialog-warning-symbolic", false)
@@ -786,7 +821,7 @@ fn addPrinterSearch(id u64) void {
                         })
                     if shown == 0 {
                         addPrinterShowStatusRow(id, gio.Gettext("No New Printers Found"),
-                            gio.Gettext("Turn the printer on and connect it to the same network, or add it by its address below."), "printer-network-symbolic", false)
+                            gio.Gettext("Check that the printer is on and on this network, or add it by address."), "printer-network-symbolic", false)
                     }
                 }
             }
@@ -978,7 +1013,7 @@ fn NewAddPrinterPage(settingsView SettingsView, focusAddress bool) AddPrinterPag
     var checkBtn = sit.NewButtonWithLabel(gio.Gettext("Check"))
     var addressError = sit.NewLabel("")
     if backend.Can(.AddDiscovered) {
-        const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Nearby Printers"), gio.Gettext("Printers on your network or connected by cable. Printers that need no driver come first."))
+        const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Nearby Printers"), gio.Gettext("Driverless printers first."))
         searchBtn.SetValign(.Center)
         group.AddHeaderSuffix(searchBtn)
         group.Root.SetMarginTop(12)
@@ -986,8 +1021,8 @@ fn NewAddPrinterPage(settingsView SettingsView, focusAddress bool) AddPrinterPag
         nearbyGroup = .Some(group)
     }
     if backend.Can(.AddUri) {
-        var desc = gio.Gettext("Enter an ipp:// or ipps:// address, or just the host name of the printer.")
-        if backend.Can(.LegacyDriver) { desc = gio.Gettext("Enter an ipp://, ipps://, lpd:// or socket:// address, or just the host name of the printer.") }
+        var desc = gio.Gettext("An ipp:// or ipps:// address, or a host name.")
+        if backend.Can(.LegacyDriver) { desc = gio.Gettext("An ipp://, ipps://, lpd:// or socket:// address, or a host name.") }
         const group = sinty.NewDescribedPreferencesGroup(gio.Gettext("Add by Address"), desc)
         const entry = sinty.NewEntryRow(gio.Gettext("Printer Address or Host Name"), "")
         discard entry.OnEntryActivated(fn() void capture(id) { addPrinterCheck(id) })

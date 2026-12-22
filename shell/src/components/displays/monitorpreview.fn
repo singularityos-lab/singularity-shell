@@ -1,8 +1,9 @@
 package shell
 
 import sinty
-import sit
 import sinty.collections as col
+import sinty.numeric as math
+import sit
 import std.text as text
 import std.format as format
 
@@ -51,9 +52,27 @@ struct MonitorPreviewState {
     OffsetY i32
     IsDragging bool
     ShellMonitorName String
-    RemoteMovedHandlers col.Vec<fn(String, String, String, i32, i32) void>
-    LayoutChangedHandlers col.Vec<fn() void>
-    ShellMonitorChangedHandlers col.Vec<fn(String) void>
+}
+
+struct monitorPreviewSignals {
+    moved sinty.HandlersOf<RemoteTile>
+    layout sinty.Handlers
+    shell sinty.HandlersOf<String>
+}
+
+@threadlocal
+var monitorPreviewHandlers col.Map<monitorPreviewSignals> = col.NewMap<monitorPreviewSignals>()
+
+fn monitorPreviewSignal(id u64, apply fn(&monitorPreviewSignals) void) void {
+    const key = format.U64(id)
+    monitorPreviewHandlers.Edit(fn(&table col.Map<monitorPreviewSignals>) void capture(key, apply) {
+        if !table.Has(key) {
+            table.Set(key, monitorPreviewSignals {
+                moved = sinty.NewHandlersOf<RemoteTile>() layout = sinty.NewHandlers() shell = sinty.NewHandlersOf<String>()
+            })
+        }
+        discard table.Edit(key, fn(&signals monitorPreviewSignals) void capture(apply) { apply(&signals) })
+    })
 }
 
 fn nextMonitorPreviewId() u64 {
@@ -100,9 +119,6 @@ fn cloneMonitorPreviewState(st MonitorPreviewState) MonitorPreviewState {
         OffsetY = st.OffsetY
         IsDragging = st.IsDragging
         ShellMonitorName = text.Copy(st.ShellMonitorName)
-        RemoteMovedHandlers = col.NewVec<fn(String, String, String, i32, i32) void>()
-        LayoutChangedHandlers = col.NewVec<fn() void>()
-        ShellMonitorChangedHandlers = col.NewVec<fn(String) void>()
     }
 }
 
@@ -145,9 +161,6 @@ fn NewMonitorPreview() MonitorPreview {
             OffsetY = 0
             IsDragging = false
             ShellMonitorName = ""
-            RemoteMovedHandlers = col.NewVec<fn(String, String, String, i32, i32) void>()
-            LayoutChangedHandlers = col.NewVec<fn() void>()
-            ShellMonitorChangedHandlers = col.NewVec<fn(String) void>()
         })
     })
 
@@ -162,6 +175,11 @@ fn NewMonitorPreview() MonitorPreview {
         Id = id
     }
     mp.connectSignals()
+    discard area.OnDestroy(fn() void capture(id) {
+        const key = format.U64(id)
+        const handlers = monitorPreviewHandlers.Edit(fn(&table col.Map<monitorPreviewSignals>) Option<monitorPreviewSignals> capture(key) { table.Remove(key) })
+        discard handlers
+    })
     mp
 }
 
@@ -191,7 +209,7 @@ fn mpLogical(m DisplayMonitor, pixels i32) i32 {
     if scale <= 0.0 {
         scale = 1.0
     }
-    match i32.From(f64.From(pixels) / scale + 0.5) { Ok(val): val Err(_): 0 }
+    math.RoundInt(f64.From(pixels) / scale)
 }
 
 fn mpRoundedRect(cr sit.Canvas, x f64, y f64, w f64, h f64, r f64) void {
@@ -280,29 +298,65 @@ struct MonitorPreview {
     }
 
     /// OnRemoteMoved registers a listener for remote tile placement changes.
-    fn OnRemoteMoved(self, $cb fn(String, String, String, i32, i32) void) void {
-        var pending Option<fn(String, String, String, i32, i32) void> = .Some($cb)
-        monitorPreviewChange(self.Id, fn(&st MonitorPreviewState) void capture(&pending) {
+    fn OnRemoteMoved(self, $handler fn(RemoteTile) void) void {
+        var pending Option<fn(RemoteTile) void> = .Some($handler)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&pending) {
             const taken = replace pending with .None else { return }
-            st.RemoteMovedHandlers.Push($taken)
+            discard signals.moved.Add($taken)
         })
     }
 
     /// OnLayoutChanged registers a listener for monitor drag completion.
-    fn OnLayoutChanged(self, $cb fn() void) void {
-        var pending Option<fn() void> = .Some($cb)
-        monitorPreviewChange(self.Id, fn(&st MonitorPreviewState) void capture(&pending) {
+    fn OnLayoutChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&pending) {
             const taken = replace pending with .None else { return }
-            st.LayoutChangedHandlers.Push($taken)
+            discard signals.layout.Add($taken)
         })
     }
 
     /// OnShellMonitorChanged registers a listener for primary shell monitor selection.
-    fn OnShellMonitorChanged(self, $cb fn(String) void) void {
-        var pending Option<fn(String) void> = .Some($cb)
-        monitorPreviewChange(self.Id, fn(&st MonitorPreviewState) void capture(&pending) {
+    fn OnShellMonitorChanged(self, $handler fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($handler)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&pending) {
             const taken = replace pending with .None else { return }
-            st.ShellMonitorChangedHandlers.Push($taken)
+            discard signals.shell.Add($taken)
+        })
+    }
+
+    fn emitRemoteMoved(self, tile RemoteTile) void {
+        var held Option<sinty.HandlerBatchOf<RemoteTile>> = .None
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&held) { held = .Some(signals.moved.Take()) })
+        const batch = held else { return }
+        batch.Call(tile)
+        var back Option<sinty.HandlerBatchOf<RemoteTile>> = .Some($batch)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&back) {
+            const kept = replace back with .None else { return }
+            signals.moved.Restore($kept)
+        })
+    }
+
+    fn emitLayoutChanged(self) void {
+        var held Option<sinty.HandlerBatch> = .None
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&held) { held = .Some(signals.layout.Take()) })
+        const batch = held else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some($batch)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&back) {
+            const kept = replace back with .None else { return }
+            signals.layout.Restore($kept)
+        })
+    }
+
+    fn emitShellMonitorChanged(self, name String) void {
+        var held Option<sinty.HandlerBatchOf<String>> = .None
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&held) { held = .Some(signals.shell.Take()) })
+        const batch = held else { return }
+        batch.Call(name)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some($batch)
+        monitorPreviewSignal(self.Id, fn(&signals monitorPreviewSignals) void capture(&back) {
+            const kept = replace back with .None else { return }
+            signals.shell.Restore($kept)
         })
     }
 
@@ -441,10 +495,11 @@ struct MonitorPreview {
 
     fn drawFunc(self, cr sit.Canvas, width i32, height i32) void {
         self.calculateViewTransform(width, height)
+        const area = self.Area
         const st = monitorPreviewStateOf(self.Id) else { return }
         const mons = self.DisplayMgr.GetMonitors()
         var index i32 = 1
-        mons.Each(fn(idx i32, m DisplayMonitor) void capture(self, cr, st, &index) {
+        mons.Each(fn(idx i32, m DisplayMonitor) void capture(self, area, cr, st, &index) {
             discard idx
             if m.Enabled() {
                 const sz = mpMonitorSize(m)
@@ -483,9 +538,14 @@ struct MonitorPreview {
                 } else {
                     cr.SetSourceRgba(0.1, 0.1, 0.1, 1.0)
                 }
-                cr.MoveTo(badgeCx - 5.0, badgeCy - 8.0)
-                var layout = sit.CreateLayout(cr)
-                layout.SetText(format.I32(index))
+                var layout = area.CreatePangoLayout(format.I32(index))
+                var font = layout.GetFontDescription()
+                font.SetFamily("Inter")
+                font.SetWeight(.Bold)
+                font.SetAbsoluteSize(20.0 * f64.From(sit.PangoScale()))
+                layout.SetFontDescription(font)
+                const ink = layout.PixelExtents().Ink
+                cr.MoveTo(badgeCx - f64.From(ink.Width) / 2.0 - f64.From(ink.X), badgeCy - f64.From(ink.Height) / 2.0 - f64.From(ink.Y))
                 sit.ShowLayout(cr, &layout)
                 index = index + 1
             }
@@ -509,6 +569,16 @@ struct MonitorPreview {
         cr.SetSourceRgba(0.55, 0.55, 0.55, barAlpha)
         cr.Fill()
 
+        const turn = 2.0 * math.Pi()
+        const dotR = math.Max(1.0, topbarH * 0.18)
+        var dot = 0
+        while dot < 3 {
+            cr.Arc(x + dw - 6.0 - f64.From(dot) * (dotR * 2.0 + 2.0), y + 2.0 + topbarH / 2.0, dotR, 0.0, turn)
+            cr.SetSourceRgba(0.75, 0.75, 0.75, barAlpha)
+            cr.Fill()
+            dot += 1
+        }
+
         var dockH = dh * 0.10
         if dockH < 6.0 {
             dockH = 6.0
@@ -519,6 +589,17 @@ struct MonitorPreview {
         mpRoundedRect(cr, dockX, dockY, dockW, dockH, 3.0)
         cr.SetSourceRgba(0.50, 0.50, 0.50, barAlpha)
         cr.Fill()
+
+        const icons = math.MinInt(8, sinty.TruncateToInt(dockW / (dockH * 1.4)))
+        const iconR = math.Max(1.5, dockH * 0.22)
+        const spacing = dockW / f64.From(icons + 1)
+        var icon = 0
+        while icon < icons {
+            icon += 1
+            cr.Arc(dockX + spacing * f64.From(icon), dockY + dockH / 2.0, iconR, 0.0, turn)
+            cr.SetSourceRgba(0.80, 0.80, 0.80, barAlpha)
+            cr.Fill()
+        }
     }
 
     fn drawRemote(self, cr sit.Canvas, r RemoteTile, idx i32) void {
@@ -546,34 +627,93 @@ struct MonitorPreview {
         if monitorPreviewRemoteGap() < gap {
             gap = monitorPreviewRemoteGap()
         }
-        if r.Side == "left" {
-            dw = dw - gap
+        var beadX = x + dw / 2.0
+        var beadY = y + dh / 2.0
+        const vertical = r.Side == "left" || r.Side == "right"
+        if vertical {
+            dw -= gap
+            if r.Side == "right" { x += gap }
+            beadX = if r.Side == "left" { x + dw + gap / 2.0 } else { x - gap / 2.0 }
         } else {
-            if r.Side == "right" {
-                x = x + gap
-                dw = dw - gap
+            dh -= gap
+            if r.Side != "top" { y += gap }
+            beadY = if r.Side == "top" { y + dh + gap / 2.0 } else { y - gap / 2.0 }
+        }
+        const accent = self.Area.GetColor()
+        const turn = 2.0 * math.Pi()
+        for step in [-1.0, 0.0, 1.0] {
+            const shift = step * gap * 0.55
+            const px = if vertical { beadX } else { beadX + shift }
+            const py = if vertical { beadY + shift } else { beadY + 0.0 }
+            cr.Arc(px, py, math.Max(1.6, gap * 0.13), 0.0, turn)
+            if live {
+                cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, if step == 0.0 { 0.95 } else { 0.6 })
             } else {
-                if r.Side == "top" {
-                    dh = dh - gap
-                } else {
-                    y = y + gap
-                    dh = dh - gap
-                }
+                cr.SetSourceRgba(0.6, 0.6, 0.6, 0.6)
             }
+            cr.Fill()
         }
-        var barAlpha = 0.38
-        if active {
-            barAlpha = 0.55
-        }
-        self.drawScreen(cr, x, y, dw, dh, 0.8, barAlpha)
+
+        const veil = if live { 0.9 } else { 0.5 }
+        self.drawScreen(cr, x, y, dw, dh, veil, veil * if active { 0.55 } else { 0.38 })
         mpRoundedRect(cr, x, y, dw, dh, 4.0)
+        cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, if live { 0.10 } else { 0.0 })
+        cr.FillPreserve()
+        cr.SetLineWidth(if isDragged || active { 2.0 } else { 1.2 })
         if live {
-            cr.SetSourceRgba(0.24, 0.54, 0.96, 0.9)
+            cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 0.9)
         } else {
             cr.SetSourceRgba(0.6, 0.6, 0.6, 0.8)
         }
-        cr.SetLineWidth(1.5)
+        cr.SetDash([5.0, 3.0], 0.0)
         cr.Stroke()
+        cr.SetSolid()
+
+        const cx = x + dw / 2.0
+        const cy = y + dh / 2.0
+        cr.Arc(cx, cy, 16.0, 0.0, turn)
+        if live {
+            cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+        } else {
+            cr.SetSourceRgba(0.85, 0.85, 0.85, 0.8)
+        }
+        cr.Fill()
+        if live {
+            cr.SetSourceRgba(1.0, 1.0, 1.0, 1.0)
+        } else {
+            cr.SetSourceRgba(0.1, 0.1, 0.1, 1.0)
+        }
+        cr.SetLineWidth(2.0)
+        cr.SetLineCap(.Round)
+        for radius in [4.5, 9.0] {
+            cr.Arc(cx, cy + 5.0, radius, math.Pi() * 1.25, math.Pi() * 1.75)
+            cr.Stroke()
+        }
+        cr.Arc(cx, cy + 5.0, 1.6, 0.0, turn)
+        cr.Fill()
+        cr.SetLineCap(.Butt)
+
+        const labelWidth = math.Max(dw + 40.0, 80.0)
+        var layout = self.Area.CreatePangoLayout(r.Name)
+        var font = layout.GetFontDescription()
+        font.SetWeight(.Bold)
+        const size = f64.From(font.GetSize()) * 0.85
+        if font.GetSizeIsAbsolute() {
+            font.SetAbsoluteSize(size)
+        } else {
+            font.SetSize(sinty.TruncateToInt(size))
+        }
+        layout.SetFontDescription(font)
+        layout.SetWidth(sinty.TruncateToInt(labelWidth * f64.From(sit.PangoScale())))
+        layout.SetEllipsize(.End)
+        layout.SetAlignment(.Center)
+        if live {
+            cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+        } else {
+            cr.SetSourceRgba(0.75, 0.75, 0.75, 0.9)
+        }
+        cr.MoveTo(cx - labelWidth / 2.0, y + dh + 4.0)
+        sit.ShowLayout(cr, &layout)
     }
 
     fn remoteAt(self, px f64, py f64) i32 {
@@ -590,6 +730,75 @@ struct MonitorPreview {
             }
         })
         found
+    }
+
+    fn sideFree(self, monitor DisplayMonitor, side String) bool {
+        const size = mpMonitorSize(monitor)
+        const left = monitor.X()
+        const top = monitor.Y()
+        const right = left + size.X
+        const bottom = top + size.Y
+        var free = true
+        self.DisplayMgr.GetMonitors().Each(fn(index i32, other DisplayMonitor) void capture(monitor, side, left, top, right, bottom, &free) {
+            discard index
+            if other.Same(monitor) || !other.Enabled() return
+            const extent = mpMonitorSize(other)
+            const besideY = other.Y() < bottom && top < other.Y() + extent.Y
+            const besideX = other.X() < right && left < other.X() + extent.X
+            const taken = (text.Equal(side, "left") && besideY && other.X() + extent.X == left)
+                || (text.Equal(side, "right") && besideY && other.X() == right)
+                || (text.Equal(side, "top") && besideX && other.Y() + extent.Y == top)
+                || (text.Equal(side, "bottom") && besideX && other.Y() == bottom)
+            if taken { free = false }
+        })
+        free
+    }
+
+    fn dropRemote(self, index i32, px f64, py f64) void {
+        const st = monitorPreviewStateOf(self.Id) else { return }
+        const lx = (px - f64.From(st.OffsetX)) / st.ViewScale
+        const ly = (py - f64.From(st.OffsetY)) / st.ViewScale
+        const sides = ["left", "right", "top", "bottom"]
+        var best Option<DisplayMonitor> = .None
+        var bestSide = ""
+        var bestDistance = 1.0e300
+        self.DisplayMgr.GetMonitors().Each(fn(at i32, monitor DisplayMonitor) void capture(self, lx, ly, sides, &best, &bestSide, &bestDistance) {
+            discard at
+            if !monitor.Enabled() return
+            const size = mpMonitorSize(monitor)
+            const left = f64.From(monitor.X())
+            const top = f64.From(monitor.Y())
+            const right = left + f64.From(size.X)
+            const bottom = top + f64.From(size.Y)
+            const offX = math.Abs(lx - math.Clamp(lx, left, right))
+            const offY = math.Abs(ly - math.Clamp(ly, top, bottom))
+            const gaps = [math.Abs(lx - left) + offY, math.Abs(lx - right) + offY, math.Abs(ly - top) + offX, math.Abs(ly - bottom) + offX]
+            var side usize = 0
+            while side < 4 {
+                if gaps[side] < bestDistance && self.sideFree(monitor, sides[side]) {
+                    best = .Some(monitor)
+                    bestSide = text.Copy(sides[side])
+                    bestDistance = gaps[side]
+                }
+                side += 1
+            }
+        })
+        const target = best else { return }
+        const size = mpMonitorSize(target)
+        const length = if bestSide == "left" || bestSide == "right" { mpLogical(target, size.Y) } else { mpLogical(target, size.X) }
+        const output = target.Name()
+        var moved Option<RemoteTile> = .None
+        monitorPreviewChange(self.Id, fn(&state MonitorPreviewState) void capture(index, output, bestSide, length, &moved) {
+            discard state.Remotes.Edit(index, fn(&tile RemoteTile) void capture(output, bestSide, length, &moved) {
+                tile.Output = text.Copy(output)
+                tile.Side = text.Copy(bestSide)
+                tile.Start = 0
+                tile.End = length
+                moved = .Some(cloneRemoteTile(tile))
+            })
+        })
+        const tile = moved else { return }
+        self.emitRemoteMoved(tile)
     }
 
     fn onDragBegin(self, sx f64, sy f64) void {
@@ -679,8 +888,6 @@ struct MonitorPreview {
     }
 
     fn onDragEnd(self, ox f64, oy f64) void {
-        discard ox
-        discard oy
         const st = monitorPreviewStateOf(self.Id) else { return }
         if st.HasDraggingRemote {
             monitorPreviewChange(self.Id, fn(&s MonitorPreviewState) void {
@@ -688,6 +895,7 @@ struct MonitorPreview {
                 s.DraggingRemoteIdx = -1
                 s.IsDragging = false
             })
+            if st.IsDragging { self.dropRemote(st.DraggingRemoteIdx, st.DragStartX + ox, st.DragStartY + oy) }
             self.Area.QueueDraw()
             return
         }
@@ -698,12 +906,7 @@ struct MonitorPreview {
         })
         if wasDragging {
             self.snapToGrid()
-            monitorPreviewChange(self.Id, fn(&s MonitorPreviewState) void {
-                s.LayoutChangedHandlers.Each(fn(idx i32, cb fn() void) void {
-                        discard idx
-                        cb()
-                    })
-            })
+            self.emitLayoutChanged()
         }
         self.Area.QueueDraw()
     }
@@ -731,11 +934,8 @@ struct MonitorPreview {
         if hitName != "" {
             monitorPreviewChange(self.Id, fn(&s MonitorPreviewState) void capture(hitName) {
                 s.ShellMonitorName = text.Copy(hitName)
-                s.ShellMonitorChangedHandlers.Each(fn(idx i32, cb fn(String) void) void capture(hitName) {
-                        discard idx
-                        cb(hitName)
-                    })
             })
+            self.emitShellMonitorChanged(hitName)
             self.Area.QueueDraw()
         }
     }
@@ -760,10 +960,12 @@ struct MonitorPreview {
         var cursor i32 = 0
         enabled.Each(fn(idx i32, m DisplayMonitor) void capture(&cursor) {
             discard idx
-            const sz = mpMonitorSize(m)
             m.SetX(cursor)
             m.SetY(0)
-            cursor = cursor + sz.X
+            cursor += match m.CurrentMode() {
+                Some(mode): mode.Width
+                None: 1920
+            }
         })
     }
 }
