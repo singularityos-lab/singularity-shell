@@ -5,6 +5,7 @@ import sit
 import sit.gio as gio
 import sinty.collections as col
 import sinty.services as services
+import sinty.system as system
 import sinty.wayland as wayland
 import std.fs as fs
 import std.env as env
@@ -1949,12 +1950,13 @@ struct SingularityApp {
         var cursorSize i32 = 24
         match st.InterfaceSettings {
             Some(iface): {
-                antialias = iface.GetString("font-antialiasing")
-                hinting = iface.GetString("font-hinting")
-                rgbaOrder = iface.GetString("font-rgba-order")
-                fontName = iface.GetString("font-name")
-                textScale = iface.GetDouble("text-scaling-factor")
-                cursorSize = iface.GetInt("cursor-size")
+                const schema = iface.GetSettingsSchema()
+                if schema.HasKey("font-antialiasing") { antialias = iface.GetString("font-antialiasing") }
+                if schema.HasKey("font-hinting") { hinting = iface.GetString("font-hinting") }
+                if schema.HasKey("font-rgba-order") { rgbaOrder = iface.GetString("font-rgba-order") }
+                if schema.HasKey("font-name") { fontName = iface.GetString("font-name") }
+                if schema.HasKey("text-scaling-factor") { textScale = iface.GetDouble("text-scaling-factor") }
+                if schema.HasKey("cursor-size") { cursorSize = iface.GetInt("cursor-size") }
             }
             None: {}
         }
@@ -1969,7 +1971,12 @@ struct SingularityApp {
         if antialias == "rgba" { rgba = rgbaOrder }
         const dpi = match i32.From(96.0 * textScale + 0.5) { Ok(val): val Err(_): 0 }
         const xsettingsDpi = dpi * 1024
-        discard cursorSize
+        const resources = "Xft.antialias:\t" + format.I32(aaVal) + "\nXft.hinting:\t" + format.I32(hintVal) + "\nXft.hintstyle:\t" + hintstyle +
+            "\nXft.rgba:\t" + rgba + "\nXft.lcdfilter:\tlcddefault\nXft.dpi:\t" + format.I32(dpi) + "\n"
+        writeXwaylandXinitrc(resources, st.Settings.GetString("cursor-theme"), cursorSize)
+        mergeXresources(resources)
+        const escapedFont = shellStrReplace(shellStrReplace(fontName, "\\", "\\\\"), "\"", "\\\"")
+
         var fontKeys = texts.NewList()
         fontKeys.Append("Gtk/FontName")
         fontKeys.Append("Xft/Antialias")
@@ -1979,7 +1986,7 @@ struct SingularityApp {
         fontKeys.Append("Xft/Lcdfilter")
         fontKeys.Append("Xft/DPI")
         var fontVals = texts.NewList()
-        fontVals.Append("Gtk/FontName \"" + fontName + "\"")
+        fontVals.Append("Gtk/FontName \"" + escapedFont + "\"")
         fontVals.Append("Xft/Antialias " + format.I32(aaVal))
         fontVals.Append("Xft/Hinting " + format.I32(hintVal))
         fontVals.Append("Xft/HintStyle \"" + hintstyle + "\"")
@@ -1995,8 +2002,18 @@ struct SingularityApp {
         if shellStrLen(theme) == 0 {
             return
         }
+        discard env.Set("XCURSOR_PATH", cursorSearchPath())
         match sit.SettingsGetDefault() {
             Some(ss): ss.SetString("sit-cursor-theme-name", theme)
+            None: {}
+        }
+        var cursorSize i32 = 24
+        match st.InterfaceSettings {
+            Some(iface): {
+                if iface.GetString("cursor-theme") != theme { discard iface.SetString("cursor-theme", theme) }
+                const wanted = iface.GetInt("cursor-size")
+                if wanted > 0 { cursorSize = wanted }
+            }
             None: {}
         }
         discard env.Set("XCURSOR_THEME", theme)
@@ -2005,6 +2022,8 @@ struct SingularityApp {
         var cursorVals = texts.NewList()
         cursorVals.Append("Gtk/CursorThemeName \"" + theme + "\"")
         discard XSettingsDaemonDefault().Update(cursorKeys, cursorVals)
+        writeCompositorCursor(theme, cursorSize)
+        mergeXresources("Xcursor.theme: " + theme + "\nXcursor.size: " + format.I32(cursorSize) + "\n")
     }
 
     fn applyIconTheme(self) void {
@@ -2040,20 +2059,186 @@ struct SingularityApp {
 
     fn ensureGlobalMenuSupport(self) void {
         const st = self.state()
-        const enabled = st.Settings.GetBoolean("global-menu-enabled")
-        var val i32 = 0
+        const enabled = st.Settings.GetBoolean("global-menu-enabled") && appmenuGtkModuleAvailable()
+        match st.InterfaceSettings {
+            Some(iface): {
+                if iface.GetSettingsSchema().HasKey("gtk-shell-shows-menubar") {
+                    discard iface.SetBoolean("gtk-shell-shows-menubar", enabled)
+                }
+            }
+            None: {}
+        }
+
+        var shown = "0"
+        if enabled { shown = "1" }
+        var menuKeys = texts.NewList()
+        menuKeys.Append("Gtk/ShellShowsMenubar")
+        var menuVals = texts.NewList()
+        menuVals.Append("Gtk/ShellShowsMenubar " + shown)
+        discard XSettingsDaemonDefault().Update(menuKeys, menuVals)
+
         if enabled {
-            val = 1
             discard env.Set("UBUNTU_MENUPROXY", "1")
         } else {
             gio.Unsetenv("UBUNTU_MENUPROXY")
         }
-        var menuKeys = texts.NewList()
-        menuKeys.Append("Gtk/ShellShowsMenubar")
-        var menuVals = texts.NewList()
-        menuVals.Append("Gtk/ShellShowsMenubar " + format.I32(val))
-        discard XSettingsDaemonDefault().Update(menuKeys, menuVals)
+
+        var modules = texts.NewList()
+        const current = gio.StrSplit(mainEnvGet("GTK_MODULES"), ":")
+        var index = 0
+        while index < current.Len() {
+            const name = shellStrTrim(col.TextAt(current, index))
+            index += 1
+            if name == "" || name == "appmenu-gtk-module" continue
+            modules.Append($name)
+        }
+        if enabled { modules.Append("appmenu-gtk-module") }
+        if modules.Len() == 0 {
+            gio.Unsetenv("GTK_MODULES")
+        } else {
+            discard env.Set("GTK_MODULES", texts.Join(modules, ":"))
+        }
     }
 
     fn share(self) SingularityApp { SingularityApp { App = self.App } }
+}
+
+fn mergeXresources(resources String) void {
+    if mainEnvGet("DISPLAY") == "" return
+    const input = text.Copy(resources)
+    discard sinty.RunWithResult<String>(fn() String capture($input) {
+        var argv = texts.NewList()
+        argv.Append("xrdb")
+        argv.Append("-merge")
+        match sinty.RunCommandWithInput(argv, input, texts.NewList()) {
+            Ok(_): ""
+            Err(problem): problem
+        }
+    }, fn(problem String) void {
+        if problem != "" { sit.Warning("", "X resources: xrdb merge failed: " + problem) }
+    })
+}
+
+fn labwcConfigFile(name String) String {
+    const dir = shellPathBuild2(gio.XdgUserConfigDir(), "labwc")
+    discard gio.MkdirWithParents(dir, 448)
+    shellPathBuild2(dir, name)
+}
+
+fn writeXwaylandXinitrc(fontResources String, cursorTheme String, cursorSize i32) void {
+    const start = "# BEGIN SINGULARITY XRESOURCES"
+    const end = "# END SINGULARITY XRESOURCES"
+    const path = labwcConfigFile("xinitrc")
+    const existing = shellReadTextSync(path) else { "" }
+    var body = ""
+    var skip = false
+    const lines = gio.StrSplit(existing, "\n")
+    var index = 0
+    while index < lines.Len() {
+        const line = col.TextAt(lines, index)
+        const last = index + 1 == lines.Len()
+        index += 1
+        if line == start {
+            skip = true
+            continue
+        }
+        if skip {
+            if line == end { skip = false }
+            continue
+        }
+        if !last || line != "" { body += line + "\n" }
+    }
+    if shellStrTrim(body) == "" { body = "#!/bin/sh\n" }
+    const theme = shellStrReplace(shellStrReplace(cursorTheme, "\n", ""), "\r", "")
+    body += start + "\nxrdb -merge <<'SINGULARITY_XRESOURCES'\n" + fontResources + "Xcursor.theme:\t" + theme + "\nXcursor.size:\t" +
+        format.I32(cursorSize) + "\nSINGULARITY_XRESOURCES\n" + end + "\n"
+    if body != existing && !shellFileSetContents(path, body) {
+        sit.Warning("", "x font settings: failed to update labwc xinitrc")
+        return
+    }
+    discard gio.Chmod(path, 448)
+}
+
+fn cursorSearchPath() String {
+    var dirs = texts.NewList()
+    dirs.Append(shellPathBuild2(gio.XdgUserDataDir(), "icons"))
+    dirs.Append(shellPathBuild2(gio.HomeDirectory(), ".icons"))
+    const shared = gio.XdgSystemDataDirs()
+    var index = 0
+    while index < shared.Len() {
+        dirs.Append(shellPathBuild2(col.TextAt(shared, index), "icons"))
+        index += 1
+    }
+    dirs.Append("/usr/share/icons")
+    dirs.Append("/usr/share/pixmaps")
+    var unique = texts.NewList()
+    index = 0
+    while index < dirs.Len() {
+        const dir = dirs.At(index)
+        index += 1
+        if !unique.Contains(dir) { unique.Append($dir) }
+    }
+    texts.Join(unique, ":")
+}
+
+fn writeCompositorCursor(theme String, cursorSize i32) void {
+    const path = labwcConfigFile("environment")
+    const existing = shellReadTextSync(path) else { "" }
+    var body = ""
+    const lines = gio.StrSplit(existing, "\n")
+    var index = 0
+    while index < lines.Len() {
+        const line = col.TextAt(lines, index)
+        index += 1
+        const trimmed = shellStrTrim(line)
+        if trimmed == "" || shellStrStartsWith(trimmed, "XCURSOR_THEME") || shellStrStartsWith(trimmed, "XCURSOR_SIZE") ||
+            shellStrStartsWith(trimmed, "XCURSOR_PATH") continue
+        body += line + "\n"
+    }
+    body += "XCURSOR_THEME=" + theme + "\nXCURSOR_SIZE=" + format.I32(cursorSize) + "\nXCURSOR_PATH=" + cursorSearchPath() + "\n"
+    if !shellFileSetContents(path, body) {
+        sit.Warning("", "cursor theme: failed to update labwc environment")
+        return
+    }
+    LabwcBackendDefault().Reconfigure()
+}
+
+fn appmenuModuleInDir(dir String) bool {
+    const module = "libappmenu-gtk-module.so"
+    mainFsExists(shellPathBuild2(dir, module)) || mainFsExists(shellPathBuild2(dir, "modules/" + module)) ||
+        mainFsExists(shellPathBuild2(dir, "gtk-3.0/modules/" + module))
+}
+
+fn appmenuGtkModuleAvailable() bool {
+    const extra = gio.StrSplit(mainEnvGet("GTK_PATH"), ":")
+    var index = 0
+    while index < extra.Len() {
+        const dir = col.TextAt(extra, index)
+        index += 1
+        if dir != "" && appmenuModuleInDir(dir) return true
+    }
+    var roots = texts.NewList()
+    roots.Append("/usr/lib")
+    roots.Append("/usr/lib64")
+    roots.Append("/usr/local/lib")
+    roots.Append("/usr/local/lib64")
+    roots.Append("/opt/local/lib")
+    roots.Append("/opt/local/lib64")
+    roots.Append("/app/lib")
+    roots.Append("/app/lib64")
+    roots.Append("/run/host/usr/lib")
+    roots.Append("/run/host/usr/lib64")
+    index = 0
+    while index < roots.Len() {
+        const root = roots.At(index)
+        index += 1
+        if appmenuModuleInDir(root) return true
+        const names = system.DirectoryNames(root)
+        var child = 0
+        while child < names.Len() {
+            if appmenuModuleInDir(shellPathBuild2(root, names.At(child))) return true
+            child += 1
+        }
+    }
+    false
 }

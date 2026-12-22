@@ -4,6 +4,7 @@ import std.text as stdtext
 import std.format as format
 import sinty
 import sit
+import sit.gio as gio
 import sinty.collections as col
 
 struct devtoolsOverlayState {
@@ -130,11 +131,61 @@ fn NewDevtoolsOverlay(app sit.Application) DevtoolsOverlay {
 
     canvas.Put(sidebar, 0.0, 0.0)
 
+    devtoolsInstallLogTap()
+
     win.OnMap(fn() void {
         devtoolsScheduleInputRecompute()
     })
 
     DevtoolsOverlay {}
+}
+
+@threadlocal
+var devtoolsLogTapInstalled bool = false
+@threadlocal
+var devtoolsPendingEvents col.Vec<DebugLogEntry> = col.NewVec<DebugLogEntry>()
+@threadlocal
+var devtoolsFlushPending bool = false
+
+fn devtoolsInstallLogTap() void {
+    const installed = devtoolsLogTapInstalled.Edit(fn(&kept bool) bool {
+        const previous = kept == true
+        kept = true
+        previous
+    })
+    if installed return
+    gio.SetLogWriter(fn(domain String, level String, message String) void {
+        var component = "shell"
+        if stdtext.ByteLen(domain) != 0 { component = stdtext.Copy(domain) }
+        var entry Option<DebugLogEntry> = .Some(DebugLogEntry { Module = component Level = stdtext.Copy(level) Message = stdtext.Copy(message) })
+        devtoolsPendingEvents.Edit(fn(&queue col.Vec<DebugLogEntry>) void capture(&entry) {
+            const value = replace entry with .None else { return }
+            queue.Push($value)
+        })
+        const waiting = devtoolsFlushPending.Edit(fn(&kept bool) bool {
+            const previous = kept == true
+            kept = true
+            previous
+        })
+        if waiting return
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+            devtoolsFlushPending.Edit(fn(&kept bool) void { kept = false })
+            devtoolsFlushEvents()
+            false
+        })
+    })
+}
+
+fn devtoolsFlushEvents() void {
+    const waiting = devtoolsPendingEvents.Edit(fn(&queue col.Vec<DebugLogEntry>) col.Vec<DebugLogEntry> {
+        var taken = col.NewVec<DebugLogEntry>()
+        while queue.Len() > 0 { taken.Push(queue.RemoveAt(0)) }
+        taken
+    })
+    waiting.Each(fn(index i32, entry DebugLogEntry) void {
+        discard index
+        DebugManagerDefault().EmitEvent(entry.Module, entry.Level, entry.Message)
+    })
 }
 
 fn devtoolsAddSection(sidebar sit.Box, text String) void {
@@ -150,6 +201,18 @@ fn devtoolsAddButton(sidebar sit.Box, id String, label String) void {
     btn.AddCssClass("devtools-sidebar-btn")
     btn.SetHasFrame(false)
     btn.SetHalign(.Fill)
+    match btn.GetChild() {
+        Some(child): {
+            match child.AsLabel() {
+                Some(caption): {
+                    caption.SetHalign(.Start)
+                    caption.SetXalign(0.0)
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
     const idCb = stdtext.Copy(id)
     const labelCb = stdtext.Copy(label)
     btn.OnClicked(fn() void capture($idCb, $labelCb) {
@@ -282,6 +345,27 @@ fn devtoolsBuildBackground(content sit.Box) void {
         devtoolsFillBackground(holder)
     })
     content.Append(refresh)
+
+    const thresholdBox = sit.NewBox(.Horizontal, 6)
+    const thresholdLabel = sit.NewLabel("threshold")
+    thresholdLabel.AddCssClass("devtools-note")
+    thresholdLabel.SetValign(.Center)
+    const scale = sit.NewScaleWithRange(.Horizontal, 0.0, 1.0, 0.01)
+    scale.SetValue(PanelTopbarLumThreshold())
+    scale.SetDrawValue(true)
+    scale.SetValuePos(.Right)
+    scale.SetHexpand(true)
+    scale.SetSizeRequest(180, -1)
+    scale.OnValueChanged(fn() void capture(scale, holder) {
+        PanelSetTopbarLumThreshold(scale.GetValue())
+        WallpaperManagerDefault().NotifyWallpaperChanged()
+        devtoolsClearBox(holder)
+        devtoolsFillBackground(holder)
+    })
+    thresholdBox.Append(thresholdLabel)
+    thresholdBox.Append(scale)
+    content.Append(thresholdBox)
+
     content.Append(holder)
     devtoolsFillBackground(holder)
 }
@@ -296,7 +380,50 @@ fn devtoolsFillBackground(dest sit.Box) void {
         dest.Append(note)
         return
     }
+    const monitor = PanelFindPrimaryMonitor()
+    var monitorSize = "0x0"
+    match monitor {
+        Some(found): {
+            const geometry = found.GetGeometry()
+            monitorSize = format.I32(geometry.Width) + "x" + format.I32(geometry.Height)
+        }
+        None: {}
+    }
+    const fraction = PanelTopbarStripFraction(PanelFindPrimaryMonitor(), 40)
+    const luminance = wm.TopBandLuminance(fraction)
+    const threshold = PanelTopbarLumThreshold()
+    var decision = "default (white text)"
+    if luminance > threshold { decision = "light-bg (dark text)" }
+
+    devtoolsDevRow(dest, "monitor", monitorSize)
+    devtoolsDevRow(dest, "panel height", format.I32(AppSystemDefault().ShellPanelHeight()) + " px")
+    devtoolsDevRow(dest, "strip fraction", gio.StrdupPrintf("%.4f", [gio.PrintfF(fraction)]))
     devtoolsDevRow(dest, "display pixbuf", format.I32(dims[0]) + "x" + format.I32(dims[1]))
+    match wm.TopBandRect(fraction) {
+        Some(rect): {
+            devtoolsDevRow(dest, "sampled band", gio.StrdupPrintf("x%d y%d  %dx%d", [
+                gio.PrintfD(i64.From(rect.X)), gio.PrintfD(i64.From(rect.Y)),
+                gio.PrintfD(i64.From(rect.W)), gio.PrintfD(i64.From(rect.H))
+            ]))
+        }
+        None: {}
+    }
+    devtoolsDevRow(dest, "luminance", gio.StrdupPrintf("%.4f", [gio.PrintfF(luminance)]))
+    devtoolsDevRow(dest, "threshold", gio.StrdupPrintf("%.3f", [gio.PrintfF(threshold)]))
+    devtoolsDevRow(dest, "decision", decision)
+
+    const band = wm.TopBandImage(fraction) else { return }
+    const bandTexture = sinty.ScaledImageTexture(band) else { return }
+    const caption = sit.NewLabel("what the algorithm sees:")
+    caption.AddCssClass("devtools-note")
+    caption.SetHalign(.Start)
+    caption.SetMarginTop(6)
+    dest.Append(caption)
+    const picture = sit.NewPictureForPaintable(bandTexture)
+    picture.SetContentFit(.Fill)
+    picture.SetSizeRequest(280, 64)
+    picture.AddCssClass("devtools-band-preview")
+    dest.Append(picture)
 }
 
 fn devtoolsDevRow(dest sit.Box, key String, val String) void {
@@ -370,6 +497,21 @@ fn devtoolsFillDockVars(dest sit.Box) void {
                 }
                 i = i + 1
             }
+
+            const buttons = sit.NewBox(.Horizontal, 6)
+            buttons.SetMarginTop(6)
+            const names = dock.DebugActions()
+            var index = 0
+            while index < names.Len() {
+                const name = col.TextAt(names, index)
+                const btn = sit.NewButtonWithLabel(name)
+                btn.AddCssClass("devtools-sidebar-btn")
+                btn.SetHasFrame(false)
+                discard btn.OnClicked(fn() void capture(dock, $name) { dock.DebugRunAction(name) })
+                buttons.Append(btn)
+                index += 1
+            }
+            dest.Append(buttons)
         }
         None: {
             const note = sit.NewLabel("no dock registered")
@@ -449,17 +591,22 @@ fn devtoolsRebuildEventsVisibility() void {
     devtoolsOverlayOptDo(fn(&st devtoolsOverlayState) void {
         match st.eventsList {
             Some(list): {
-                var childOpt = list.GetFirstChild()
+                const wanted = shellStrLower(st.eventsFilter)
+                var index = 0
                 while true {
-                    match childOpt {
+                    const row = list.GetRowAtIndex(index) else { break }
+                    var shown = true
+                    match row.GetChild() {
                         Some(child): {
-                            child.SetVisible(shellStrLen(st.eventsFilter) == 0)
-                            childOpt = child.GetNextSibling()
+                            match child.AsLabel() {
+                                Some(label): { shown = shellStrLen(wanted) == 0 || shellStrContains(shellStrLower(label.GetText()), wanted) }
+                                None: {}
+                            }
                         }
-                        None: {
-                            break
-                        }
+                        None: {}
                     }
+                    row.SetVisible(shown)
+                    index += 1
                 }
             }
             None: {}
