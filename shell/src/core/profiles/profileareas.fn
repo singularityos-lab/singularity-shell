@@ -1,94 +1,51 @@
 package shell
 
+import reals
 import sinty
-import sinty.network as network
-import sinty.services as services
-import sit
-import sit.gio as gio
 import sinty.collections as col
 import sinty.json as sjson
+import sinty.network as network
+import sinty.print as print
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
 import std.json as json
-import std.text as text
-import std.format as format
+import std.text
 import texts
 
 struct profileAreasState {
+    started bool
     areas col.Vec<sinty.ProfileArea>
     exports col.Vec<own sinty.Export>
-    desktop gio.Settings
-    apps ProfileApps
+    devices texts.List
+    udev Option<system.UeventWatch>
+    key Option<sinty.BusProxy>
     agentMode String
     defaultPrinter String
     awakeCookie u32
-    stateArea Option<sinty.ProfileArea>
 }
 
 @threadlocal
-var profileAreasOpt col.Map<profileAreasState> = col.NewMap<profileAreasState>()
-
-fn profileAreasOptHas() bool {
-    profileAreasOpt.With(fn(table col.Map<profileAreasState>) bool {
-        table.Has("s")
-    })
+var profileAreasShared profileAreasState = profileAreasState {
+    started = false areas = col.NewVec<sinty.ProfileArea>() exports = col.NewVec<own sinty.Export>()
+    devices = texts.NewList() udev = .None key = .None agentMode = "" defaultPrinter = "" awakeCookie = 0
 }
 
-fn profileAreasOptSet($st profileAreasState) void {
-    var held Option<profileAreasState> = .Some(st)
-    profileAreasOpt.Edit(fn(&table col.Map<profileAreasState>) void capture(&held) {
-        const val = replace held with .None else { return }
-        table.Set("s", $val)
-    })
-}
-
-fn profileAreasOptClear() void {
-    profileAreasOpt.Edit(fn(&table col.Map<profileAreasState>) void {
-        discard table.Remove("s")
-    })
-}
-
-fn profileAreasOptDo(apply fn(&profileAreasState) void) void {
-    profileAreasOpt.Edit(fn(&table col.Map<profileAreasState>) void capture(apply) {
-        discard table.Edit("s", apply)
-    })
-}
-
-fn profileAreasOptGet<R>($fallback R, apply fn(&profileAreasState) R) R {
-    var res = $fallback
-    profileAreasOpt.Edit(fn(&table col.Map<profileAreasState>) void capture(apply, &res) {
-        discard table.Edit("s", fn(&st profileAreasState) void capture(apply, &res) {
-                res = apply(&st)
-            })
-    })
-    res
-}
-
-/// ProfileAreasDefault returns the shared ProfileAreas coordinator singleton.
-fn ProfileAreasDefault() ProfileAreas {
-    if !profileAreasOptHas() {
-        profileAreasOptSet(profileAreasState {
-            areas = col.NewVec<sinty.ProfileArea>()
-            exports = col.NewVec<own sinty.Export>()
-            desktop = gio.NewSettings("dev.sinty.desktop")
-            apps = NewProfileApps()
-            agentMode = ""
-            defaultPrinter = ""
-            awakeCookie = 0
-            stateArea = .None
-        })
-    }
-    ProfileAreas {}
-}
-
-/// ProfileAreas: exports shell configuration and live state areas to the profiles daemon.
+/// ProfileAreas: the settings areas the shell offers to profiles.
 struct ProfileAreas {
     fn Start(self) void {
+        discard self
+        const first = profileAreasShared.Edit(fn(&state profileAreasState) bool {
+                if state.started return false
+                state.started = true
+                true
+            })
+        if !first return
         profileAreasBuildState()
         profileAreasBuildNotifications()
-        const profileApps = profileAreasOptGet<ProfileApps>(NewProfileApps(), fn(&st profileAreasState) ProfileApps { st.apps })
-        const builtApps = profileApps.Build()
-        profileAreasOptDo(fn(&st profileAreasState) void capture(builtApps) {
-            st.areas.Push(profileAreaCopy(builtApps))
-        })
+        const apps = NewProfileApps().Build()
+        profileAreasShared.Edit(fn(&state profileAreasState) void capture(apps) { state.areas.Push(profileAreaCopy(apps)) })
         profileAreasBuildAppearance()
         profileAreasBuildDisplay()
         profileAreasBuildEnergy()
@@ -101,437 +58,694 @@ struct ProfileAreas {
         profileAreasBuildLauncher()
         profileAreasBuildWidgets()
         profileAreasBuildAgent()
-        profileAreasExportAll()
+        profileAreasWatchService()
     }
 }
 
-fn profileAreaCopy(area sinty.ProfileArea) sinty.ProfileArea {
-    area.Clone()
+fn ProfileAreasDefault() ProfileAreas { ProfileAreas {} }
+
+fn profileAreaCopy(area sinty.ProfileArea) sinty.ProfileArea { area.Clone() }
+
+/// Registers every area whenever the profiles service gets on the bus, and starts it once.
+fn profileAreasWatchService() void {
+    const bus = sinty.SessionBus() else { return }
+    discard bus.WatchNameWith(sinty.ProfilesServiceName(), fn(name String, owner String) void {
+            discard name
+            discard owner
+            profileAreasRegisterAll()
+        }, fn(name String) void { discard name })
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "StartServiceByName",
+        sinty.VariantTuple2(sinty.VariantText(sinty.ProfilesServiceName()), sinty.VariantUint32(0)), -1,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
 }
 
-fn profileAreasKeys1(a String) texts.List {
-    var list = texts.NewList()
-    list.Append(text.Copy(a))
-    list
-}
-
-fn profileAreasKeys2(a String, b String) texts.List {
-    var list = texts.NewList()
-    list.Append(text.Copy(a))
-    list.Append(text.Copy(b))
-    list
-}
-
-fn profileAreasKeys4(a String, b String, c String, d String) texts.List {
-    var list = texts.NewList()
-    list.Append(text.Copy(a))
-    list.Append(text.Copy(b))
-    list.Append(text.Copy(c))
-    list.Append(text.Copy(d))
-    list
-}
-
-fn profileAreasJsonText($value json.Value) String {
-    match json.Stringify($value) {
-        Ok(encoded): encoded
-        Err(err): {
-            discard err
-            "null"
-        }
-    }
-}
-
-fn profileAreasKeepExport($export own sinty.Export) void {
-    var pending Option<own sinty.Export> = .Some($export)
-    profileAreasOptDo(fn(&st profileAreasState) void capture(&pending) {
-        const stored = replace pending with .None else { return }
-        st.exports.Push($stored)
+fn profileAreasRegisterAll() void {
+    const bus = sinty.SessionBus() else { return }
+    var list = col.NewVec<sinty.ProfileArea>()
+    profileAreasShared.With(fn(state profileAreasState) void capture(&list) {
+        state.areas.Each(fn(index i32, area sinty.ProfileArea) void capture(&list) {
+            discard index
+            list.Push(profileAreaCopy(area))
+        })
+    })
+    list.Each(fn(index i32, area sinty.ProfileArea) void capture(bus) {
+        discard index
+        const id = area.Info().Id + ""
+        bus.Call(sinty.ProfilesServiceName(), sinty.ProfilesServicePath(), sinty.ProfilesServiceInterface(), "RegisterArea",
+            sinty.VariantTuple2(sinty.VariantText(id), sinty.VariantObjectPath(area.ObjectPath())), -1,
+            fn(reply Option<sinty.Variant>, problem String) void capture($id) {
+                if reply.IsNone() { sit.Warning("", "profiles: could not register " + id + ": " + problem) }
+            })
     })
 }
 
-fn profileAreasRegister(area sinty.ProfileArea, $read fn(String) Option<String>, $write fn(String, String) void) void {
-    const registered = sinty.RegisterProfileArea(area, $read, $write, fn(ready bool) void { discard ready })
-    match registered {
-        Some(found): { profileAreasKeepExport($found) }
-        None: {}
+fn profileAreasExport(area sinty.ProfileArea, $read fn(String) Option<String>, $write fn(String, String) void) void {
+    const bus = sinty.SessionBus() else {
+        sit.Warning("", "profiles: no session bus")
+        return
     }
+    var pending Option<own sinty.Export> = area.Export(bus, $read, $write)
+    profileAreasShared.Edit(fn(&state profileAreasState) void capture(&pending) {
+        const made = replace pending with .None else { return }
+        state.exports.Push($made)
+    })
 }
 
-fn profileAreasAddArea(id String, icon String) sinty.ProfileArea {
-    const a = sinty.NewProfileArea(id, sinty.ProfileAreaLabel(id), icon)
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) { st.areas.Push(profileAreaCopy(a)) })
-    a
+fn profileAreasExportBound(area sinty.ProfileArea) void {
+    profileAreasExport(area, fn(key String) Option<String> {
+        discard key
+        .None
+    }, fn(key String, value String) void {
+        discard key
+        discard value
+    })
 }
 
-fn profileAreasJsonNumber(value json.Value, fallback f64) f64 {
-    match value {
-        Number(_): match f64.From(sjson.IntOf(value)) {
-            Ok(found): found
-            Err(err): {
-                discard err
-                fallback
-            }
-        }
-        _: fallback
+fn profileAreasAdd(id String, icon String) sinty.ProfileArea {
+    const area = sinty.NewProfileArea(id, sinty.ProfileAreaLabel(id), icon)
+    profileAreasShared.Edit(fn(&state profileAreasState) void capture(area) { state.areas.Push(profileAreaCopy(area)) })
+    area
+}
+
+fn profileAreasNotify(area sinty.ProfileArea, keys String) void { area.NotifyChanged(texts.Split(keys, 32)) }
+
+fn profileAreasJson($value json.Value) String {
+    const encoded = json.Stringify($value) else { return "null" }
+    encoded
+}
+
+fn profileAreasTextJson(value String) String { profileAreasJson(json.Value.Text(text.Copy(value))) }
+fn profileAreasBoolJson(value bool) String { profileAreasJson(json.Value.Bool(value)) }
+fn profileAreasRoundedJson(value f64) String { gio.StrdupPrintf("%lld", [gio.PrintfD(reals.Whole(reals.Rounded(value)))]) }
+
+fn profileAreasListJson(items texts.List) String {
+    var list = json.NewArray()
+    var index = 0
+    while index < items.Len() {
+        list.Add(json.Value.Text(text.Copy(items.At(index))))
+        index += 1
     }
+    profileAreasJson(json.Value.Array($list))
 }
 
-fn profileAreasJsonBool(value json.Value, fallback bool) bool {
-    match value {
-        Bool(_): sjson.BoolOf(value)
-        _: fallback
-    }
-}
-
-fn profileAreasJsonString(value json.Value) Option<String> {
+fn profileAreasTextOf(source String) Option<String> {
+    const value = json.Parse(source) else { return .None }
     sjson.TextOf(value)
 }
 
-fn profileAreasDefaultRead(key String) Option<String> {
-    discard key
-    .None
-}
-
-fn profileAreasDefaultWrite(key String, jsonText String) void {
-    discard key
-    discard jsonText
-}
-
-fn profileAreasRegisterBound(area sinty.ProfileArea) void {
-    profileAreasRegister(area, profileAreasDefaultRead, profileAreasDefaultWrite)
-}
-
-fn profileAreasListJson(items col.Vec<String>) String {
-    var arr = json.NewArray()
-    var i i32 = 0
-    while i < items.Len() {
-        arr.Add(json.Value.Text(text.Copy(col.TextAt(items, i))))
-        i = i + 1
+fn profileAreasIsBool(value json.Value) bool {
+    match value {
+        Bool(_): true
+        _: false
     }
-    profileAreasJsonText(json.Value.Array($arr))
+}
+
+fn profileAreasIsNumber(value json.Value) bool {
+    match value {
+        Number(_): true
+        _: false
+    }
+}
+
+fn profileAreasBoolOf(source String) bool {
+    const value = json.Parse(source) else { return false }
+    profileAreasIsBool(value) && sjson.BoolOf(value)
+}
+
+fn profileAreasNumberOf(source String, fallback f64, low f64, high f64) f64 {
+    const value = json.Parse(source) else { return reals.Clamped(fallback, low, high) }
+    if !profileAreasIsNumber(value) return reals.Clamped(fallback, low, high)
+    reals.Clamped(sjson.DoubleOf(value), low, high)
 }
 
 fn profileAreasBuildState() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaState(), "preferences-system-symbolic")
+    const area = profileAreasAdd(sinty.ProfileAreaState(), "preferences-system-symbolic")
     const keys = ["wifi", "known-wifi", "screens", "devices", "fullscreen", "game", "presenting", "key", "key-owner", "on-battery", "battery"]
-    var i usize = 0
-    while i < len(keys) {
-        var opt = sinty.NewProfileOption(text.Copy(keys[i]), text.Copy(keys[i]), "structured")
-        opt.ReadOnly = true
-        discard a.Add(opt)
-        i = i + 1
+    var index usize = 0
+    while index < len(keys) {
+        var option = sinty.NewProfileOption(keys[index], keys[index], "structured")
+        option.ReadOnly = true
+        discard area.Add(option)
+        index += 1
     }
+    profileAreasExport(area, fn(key String) Option<String> { profileAreasReadState(key) }, fn(key String, value String) void {
+        discard key
+        discard value
+    })
     const net = SystemMonitorDefault().Network()
     const power = SystemMonitorDefault().Power()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(net, power) {
-            if key == "wifi" { return .Some(profileAreasJsonText(json.Value.Text(shellUnwrapText(net.ActiveWifiSsid(), "")))) }
-            if key == "screens" { return .Some(profileAreasListJson(profileAreasScreenNames())) }
-            if key == "fullscreen" { return .Some(profileAreasJsonText(json.Value.Bool(AppSystemDefault().HasAnyFullscreenWindow()))) }
-            if key == "game" { return .Some(profileAreasJsonText(json.Value.Bool(services.GameModeManagerDefault().Active()))) }
-            if key == "presenting" { return .Some(profileAreasJsonText(json.Value.Bool(FocusManagerDefault().Presenting()))) }
-            if key == "on-battery" { return .Some(profileAreasJsonText(json.Value.Bool(power.IsPresent() && !power.IsCharging()))) }
-            if key == "battery" { return .Some(profileAreasJsonText(json.Value.Number(format.I64(match i64.From(power.Percentage()) { Ok(val): val Err(_): 0 })))) }
-            .None
-        },
-        fn(key String, jsonText String) void {
-            discard key
-            discard jsonText
-        }
-    )
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) { st.stateArea = .Some(profileAreaCopy(a)) })
-    const netWifi = profileAreaCopy(a)
-    discard net.ConnectStateChanged(fn() void capture($netWifi) { netWifi.NotifyChanged(profileAreasKeys1("wifi")) })
-    const netKnown = profileAreaCopy(a)
-    discard net.ConnectWifiConnectionsChanged(fn() void capture($netKnown) { netKnown.NotifyChanged(profileAreasKeys1("known-wifi")) })
-    const powerArea = profileAreaCopy(a)
-    discard power.ConnectStateChanged(fn() void capture($powerArea) { powerArea.NotifyChanged(profileAreasKeys2("on-battery", "battery")) })
-    const fullArea = profileAreaCopy(a)
-    discard AppSystemDefault().OnAnyFullscreenChanged(fn() void capture($fullArea) { fullArea.NotifyChanged(profileAreasKeys1("fullscreen")) })
-    const gameArea = profileAreaCopy(a)
-    services.GameModeManagerDefault().OnStateChanged(fn() void capture($gameArea) { gameArea.NotifyChanged(profileAreasKeys1("game")) })
-    const focusArea = profileAreaCopy(a)
-    discard FocusManagerDefault().OnChanged(fn() void capture($focusArea) { focusArea.NotifyChanged(profileAreasKeys1("presenting")) })
-}
-
-fn profileAreasScreenNames() col.Vec<String> {
-    var names = col.NewVec<String>()
+    const wifi = profileAreaCopy(area)
+    discard net.ConnectStateChanged(fn() void capture($wifi) { profileAreasNotify(wifi, "wifi") })
+    const known = profileAreaCopy(area)
+    discard net.ConnectWifiConnectionsChanged(fn() void capture($known) { profileAreasNotify(known, "known-wifi") })
+    const battery = profileAreaCopy(area)
+    discard power.ConnectStateChanged(fn() void capture($battery) { profileAreasNotify(battery, "on-battery battery") })
+    const fullscreen = profileAreaCopy(area)
+    discard AppSystemDefault().OnAnyFullscreenChanged(fn() void capture($fullscreen) { profileAreasNotify(fullscreen, "fullscreen") })
+    const game = profileAreaCopy(area)
+    services.GameModeManagerDefault().OnStateChanged(fn() void capture($game) { profileAreasNotify(game, "game") })
+    const presenting = profileAreaCopy(area)
+    discard FocusManagerDefault().OnChanged(fn() void capture($presenting) { profileAreasNotify(presenting, "presenting") })
     match sit.DisplayGetDefault() {
-        Some(disp): {
-            var mons = disp.GetMonitors()
-            var i i32 = 0
-            while i < mons.Len() {
-                match mons.At(i, fn(m sit.Monitor) sit.Monitor { m }) {
-                    Some(m): {
-                        const label = shellStrTrim((shellUnwrapText(m.GetConnector(), "") + " " + shellUnwrapText(m.GetModel(), "")))
-                        if shellStrLen(label) > 0 { names.Push($label) }
-                    }
-                    None: {}
-                }
-                i += 1
-            }
+        Some(display): {
+            const screens = profileAreaCopy(area)
+            discard display.OnMonitorsChanged(fn(position u32, removed u32, added u32) void capture($screens) {
+                discard position
+                discard removed
+                discard added
+                profileAreasNotify(screens, "screens")
+            })
         }
         None: {}
+    }
+    const devices = profileAreaCopy(area)
+    const udev = system.WatchUevents(texts.Split("usb thunderbolt", 32), fn(change String, subsystem String, name String) void capture($devices) {
+            discard subsystem
+            discard name
+            if change != "add" && change != "remove" return
+            profileAreasScanDevices()
+            profileAreasNotify(devices, "devices")
+        })
+    var pending = udev
+    profileAreasShared.Edit(fn(&state profileAreasState) void capture(&pending) { state.udev = replace pending with .None })
+    profileAreasScanDevices()
+    profileAreasConnectKey(area)
+}
+
+fn profileAreasReadState(key String) Option<String> {
+    const net = SystemMonitorDefault().Network()
+    const power = SystemMonitorDefault().Power()
+    if key == "wifi" return .Some(profileAreasTextJson(shellUnwrapText(net.ActiveWifiSsid(), "")))
+    if key == "known-wifi" {
+        var names = texts.NewList()
+        net.SavedWifiConnections().Each(fn(index i32, saved network.NmConnection) void capture(&names) {
+            discard index
+            names.Append(saved.Id())
+        })
+        return .Some(profileAreasListJson(names))
+    }
+    if key == "screens" return .Some(profileAreasListJson(profileAreasScreenNames()))
+    if key == "devices" return .Some(profileAreasShared.With(fn(state profileAreasState) String { profileAreasListJson(state.devices) }))
+    if key == "fullscreen" return .Some(profileAreasBoolJson(AppSystemDefault().HasAnyFullscreenWindow()))
+    if key == "game" return .Some(profileAreasBoolJson(services.GameModeManagerDefault().Active()))
+    if key == "presenting" return .Some(profileAreasBoolJson(FocusManagerDefault().Presenting()))
+    if key == "key" return .Some(profileAreasBoolJson(profileAreasKeyOwner().IsSome()))
+    if key == "key-owner" return .Some(profileAreasTextJson(shellUnwrapText(profileAreasKeyOwner(), "")))
+    if key == "on-battery" return .Some(profileAreasBoolJson(power.IsPresent() && !power.IsCharging() && !profileAreasOnAc()))
+    if key == "battery" return .Some(profileAreasRoundedJson(power.Percentage()))
+    .None
+}
+
+fn profileAreasConnectKey(area sinty.ProfileArea) void {
+    const changed = profileAreaCopy(area)
+    sinty.NewBusProxyForBus(true, sinty.BusProxyFlagsDoNotAutoStart(), keyClientName(), keyClientPath(), keyClientName(),
+        fn(result Result<sinty.BusProxy, String>) void capture($changed) {
+            const proxy = match result {
+                Ok(found): found
+                Err(problem): {
+                    sit.Debug("", "profiles: no Sinty Key service: " + problem)
+                    return
+                }
+            }
+            const kept = proxy
+            profileAreasShared.Edit(fn(&state profileAreasState) void capture($kept) { state.key = .Some(kept) })
+            const properties = profileAreaCopy(changed)
+            discard proxy.OnPropertiesChanged(fn(change sinty.BusProxyPropertiesChange) void capture($properties) {
+                discard change
+                profileAreasNotify(properties, "key key-owner")
+            })
+            const owner = profileAreaCopy(changed)
+            discard proxy.OnNameOwnerChanged(fn() void capture($owner) { profileAreasNotify(owner, "key key-owner") })
+            profileAreasNotify(changed, "key key-owner")
+        })
+}
+
+/// The owner of the Key that is plugged in, preferring the current user.
+fn profileAreasKeyOwner() Option<String> {
+    const proxy = profileAreasShared.With(fn(state profileAreasState) Option<sinty.BusProxy> { state.key }) else { return .None }
+    if proxy.GetNameOwner().IsNone() return .None
+    const present = proxy.GetCachedProperty("Present") else { return .None }
+    if !present.Is("a(ssss)") return .None
+    const me = gio.GetUserName()
+    var first Option<String> = .None
+    var index = 0
+    while index < present.Len() {
+        const owner = present.At(index).At(2).Text()
+        index += 1
+        if owner == me return .Some(owner)
+        if first.IsNone() { first = .Some(owner) }
+    }
+    first
+}
+
+fn profileAreasSysfs(path String) String { gio.StrStrip(sinty.ReadTextFile(path)) }
+
+fn profileAreasOnAc() bool {
+    var online = false
+    shellDirList("/sys/class/power_supply").Each(fn(index i32, name String) void capture(&online) {
+        discard index
+        const base = "/sys/class/power_supply/" + name
+        const kind = profileAreasSysfs(base + "/type")
+        if kind != "Mains" && kind != "USB" return
+        if profileAreasSysfs(base + "/online") == "1" { online = true }
+    })
+    online
+}
+
+fn profileAreasScreenNames() texts.List {
+    var names = texts.NewList()
+    const display = sit.DisplayGetDefault() else { return names }
+    var monitors = display.GetMonitors()
+    var index = 0
+    while index < monitors.Len() {
+        const found = monitors.At(index, fn(monitor sit.Monitor) sit.Monitor { monitor })
+        index += 1
+        const monitor = found else { continue }
+        const label = shellUnwrapText(monitor.GetConnector(), "") + " " + shellUnwrapText(monitor.GetManufacturer(), "") + " " +
+            shellUnwrapText(monitor.GetModel(), "")
+        const shown = gio.StrStrip(label)
+        if shown != "" { names.Append($shown) }
     }
     names
 }
 
+fn profileAreasScanDevices() void {
+    var found = texts.NewList()
+    const usb = shellDirList("/sys/bus/usb/devices")
+    usb.Each(fn(index i32, name String) void capture(&found) {
+        discard index
+        if text.Contains(name, ":") return
+        const base = "/sys/bus/usb/devices/" + name
+        const product = profileAreasSysfs(base + "/product")
+        if product == "" || profileAreasSysfs(base + "/bDeviceClass") == "09" return
+        found.Append(gio.StrStrip(profileAreasSysfs(base + "/manufacturer") + " " + product))
+    })
+    const thunderbolt = shellDirList("/sys/bus/thunderbolt/devices")
+    thunderbolt.Each(fn(index i32, name String) void capture(&found) {
+        discard index
+        const base = "/sys/bus/thunderbolt/devices/" + name
+        const device = profileAreasSysfs(base + "/device_name")
+        if device == "" return
+        found.Append(gio.StrStrip(profileAreasSysfs(base + "/vendor_name") + " " + device))
+    })
+    profileAreasShared.Edit(fn(&state profileAreasState) void capture(found) { state.devices = found.Copy() })
+}
+
 fn profileAreasBuildNotifications() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaNotifications(), "preferences-system-notifications-symbolic")
-    discard a.Add(sinty.NewProfileOption("rules", gio.Gettext("Who Can Reach You"), "structured"))
-    const focus = FocusManagerDefault()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(focus) {
-            if key == "rules" { return .Some(focus.ProfileRulesJson()) }
-            .None
-        },
-        fn(key String, jsonText String) void capture(focus) {
-            if key == "rules" { focus.ApplyProfileRules(jsonText) }
-        }
-    )
-    const focusArea = profileAreaCopy(a)
-    discard focus.OnChanged(fn() void capture($focusArea) { focusArea.NotifyChanged(profileAreasKeys1("rules")) })
+    const area = profileAreasAdd(sinty.ProfileAreaNotifications(), "preferences-system-notifications-symbolic")
+    discard area.Add(sinty.NewProfileOption("rules", gio.Gettext("Who Can Reach You"), "structured"))
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "rules" return .None
+        .Some(FocusManagerDefault().ProfileRulesJson())
+    }, fn(key String, value String) void {
+        if key == "rules" { FocusManagerDefault().ApplyProfileRules(value) }
+    })
+    const changed = profileAreaCopy(area)
+    discard FocusManagerDefault().OnChanged(fn() void capture($changed) { profileAreasNotify(changed, "rules") })
 }
 
 fn profileAreasBuildAppearance() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaAppearance(), "preferences-desktop-appearance-symbolic")
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) {
-        discard a.BindSetting(st.desktop, "dark-mode", sinty.NewProfileOption("dark-mode", gio.Gettext("Dark Style"), "boolean"))
-        var accent = sinty.NewProfileOption("accent", gio.Gettext("Accent Colour"), "choice")
-        accent = accent.AddChoice("blue", gio.Gettext("Blue"))
-        accent = accent.AddChoice("teal", gio.Gettext("Teal"))
-        accent = accent.AddChoice("green", gio.Gettext("Green"))
-        accent = accent.AddChoice("yellow", gio.Gettext("Yellow"))
-        accent = accent.AddChoice("orange", gio.Gettext("Orange"))
-        accent = accent.AddChoice("red", gio.Gettext("Red"))
-        accent = accent.AddChoice("pink", gio.Gettext("Pink"))
-        accent = accent.AddChoice("purple", gio.Gettext("Purple"))
-        accent = accent.AddChoice("slate", gio.Gettext("Slate"))
-        accent = accent.AddChoice("wallpaper", gio.Gettext("From the Wallpaper"))
-        discard a.BindSetting(st.desktop, "accent-color", accent)
-        discard a.BindSetting(st.desktop, "background-picture-uri", sinty.NewProfileOption("wallpaper", gio.Gettext("Wallpaper"), "text"))
-        var eff = sinty.NewProfileOption("background-effect", gio.Gettext("Liquid Glass"), "choice")
-        eff = eff.AddChoice("disabled", gio.Gettext("Off"))
-        eff = eff.AddChoice("glass", gio.Gettext("Glass"))
-        eff = eff.AddChoice("liquid", gio.Gettext("Liquid Glass"))
-        eff = eff.AddChoice("blur", gio.Gettext("Blur"))
-        discard a.BindSetting(st.desktop, "background-effect", eff)
-        discard a.BindSetting(st.desktop, "night-light-enabled", sinty.NewProfileOption("night-light", gio.Gettext("Night Light"), "boolean"))
-        discard a.BindSetting(st.desktop, "large-text", sinty.NewProfileOption("large-text", gio.Gettext("Large Text"), "boolean"))
-    })
-    profileAreasRegister(a, fn(key String) Option<String> {
-        discard key
-        .None
-    }, fn(key String, jsonText String) void {
-        discard key
-        discard jsonText
-    })
+    const area = profileAreasAdd(sinty.ProfileAreaAppearance(), "preferences-desktop-appearance-symbolic")
+    const desktop = gio.NewSettings("dev.sinty.desktop")
+    discard area.BindSetting(desktop, "dark-mode", sinty.NewProfileOption("dark-mode", gio.Gettext("Dark Style"), "boolean"))
+    const accent = sinty.NewProfileOption("accent", gio.Gettext("Accent Colour"), "choice")
+        .AddChoice("blue", gio.Gettext("Blue")).AddChoice("teal", gio.Gettext("Teal")).AddChoice("green", gio.Gettext("Green"))
+        .AddChoice("yellow", gio.Gettext("Yellow")).AddChoice("orange", gio.Gettext("Orange")).AddChoice("red", gio.Gettext("Red"))
+        .AddChoice("pink", gio.Gettext("Pink")).AddChoice("purple", gio.Gettext("Purple")).AddChoice("slate", gio.Gettext("Slate"))
+        .AddChoice("wallpaper", gio.Gettext("From the Wallpaper"))
+    discard area.BindSetting(desktop, "accent-color", accent)
+    discard area.BindSetting(desktop, "background-picture-uri", sinty.NewProfileOption("wallpaper", gio.Gettext("Wallpaper"), "text"))
+    const effect = sinty.NewProfileOption("background-effect", gio.Gettext("Liquid Glass"), "choice")
+        .AddChoice("disabled", gio.Gettext("Off")).AddChoice("glass", gio.Gettext("Glass"))
+        .AddChoice("liquid", gio.Gettext("Liquid Glass")).AddChoice("blur", gio.Gettext("Blur"))
+    discard area.BindSetting(desktop, "background-effect", effect)
+    discard area.BindSetting(desktop, "night-light-enabled", sinty.NewProfileOption("night-light", gio.Gettext("Night Light"), "boolean"))
+    discard area.BindSetting(desktop, "large-text", sinty.NewProfileOption("large-text", gio.Gettext("Large Text"), "boolean"))
+    match gio.SettingsSchemaLookup("org.gnome.desktop.interface") {
+        Some(schema): {
+            if schema.HasKey("text-scaling-factor") {
+                discard area.BindSetting(gio.NewSettings("org.gnome.desktop.interface"), "text-scaling-factor",
+                    sinty.NewProfileOption("text-size", gio.Gettext("Text Size"), "number").WithRange(0.8, 2.0))
+            }
+        }
+        None: {}
+    }
+    profileAreasExportBound(area)
 }
 
 fn profileAreasBuildDisplay() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaDisplay(), "display-brightness-symbolic")
-    discard a.Add(sinty.NewProfileOption("brightness", gio.Gettext("Brightness"), "integer"))
-    const br = services.BrightnessManagerDefault()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(br) {
-            if key == "brightness" { return .Some(profileAreasJsonText(json.Value.Number(format.F64(br.Brightness())))) }
-            .None
-        },
-        fn(key String, jsonText String) void capture(br) {
-            if key == "brightness" {
-                match json.Parse(jsonText) {
-                    Ok(v): { br.SetLevel(profileAreasJsonNumber(v, 50.0)) }
-                    Err(e): { discard e }
-                }
-            }
-        }
-    )
-    const brArea = profileAreaCopy(a)
-    br.OnChanged(fn() void capture($brArea) { brArea.NotifyChanged(profileAreasKeys1("brightness")) })
+    const area = profileAreasAdd(sinty.ProfileAreaDisplay(), "display-brightness-symbolic")
+    discard area.Add(sinty.NewProfileOption("brightness", gio.Gettext("Brightness"), "integer").WithRange(0.0, 100.0))
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "brightness" return .None
+        .Some(profileAreasRoundedJson(services.BrightnessManagerDefault().Brightness()))
+    }, fn(key String, value String) void {
+        if key != "brightness" return
+        const brightness = services.BrightnessManagerDefault()
+        brightness.SetLevel(profileAreasNumberOf(value, brightness.Brightness(), 1.0, 100.0))
+    })
+    const changed = profileAreaCopy(area)
+    services.BrightnessManagerDefault().OnChanged(fn() void capture($changed) { profileAreasNotify(changed, "brightness") })
 }
 
 fn profileAreasBuildEnergy() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaEnergy(), "power-profile-balanced-symbolic")
-    var mode = sinty.NewProfileOption("mode", gio.Gettext("Energy Mode"), "choice")
-    mode = mode.AddChoice("power-saver", gio.Gettext("Power Saver"))
-    mode = mode.AddChoice("balanced", gio.Gettext("Balanced"))
-    mode = mode.AddChoice("performance", gio.Gettext("Performance"))
-    discard a.Add(mode)
-    const pp = services.PowerProfilesManagerDefault()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(pp) {
-            if key == "mode" { return .Some(profileAreasJsonText(json.Value.Text(pp.ActiveProfile()))) }
-            .None
-        },
-        fn(key String, jsonText String) void capture(pp) {
-            if key == "mode" {
-                match json.Parse(jsonText) {
-                    Ok(v): {
-                        match profileAreasJsonString(v) {
-                            Some(s): { pp.SetProfile(s) }
-                            None: {}
-                        }
-                    }
-                    Err(e): { discard e }
-                }
-            }
-        }
-    )
-    const ppArea = profileAreaCopy(a)
-    pp.OnProfileChanged(fn() void capture($ppArea) { ppArea.NotifyChanged(profileAreasKeys1("mode")) })
+    const area = profileAreasAdd(sinty.ProfileAreaEnergy(), "power-profile-balanced-symbolic")
+    discard area.Add(sinty.NewProfileOption("mode", gio.Gettext("Energy Mode"), "choice")
+        .AddChoice("power-saver", gio.Gettext("Power Saver")).AddChoice("balanced", gio.Gettext("Balanced"))
+        .AddChoice("performance", gio.Gettext("Performance")))
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "mode" return .None
+        .Some(profileAreasTextJson(services.PowerProfilesManagerDefault().ActiveProfile()))
+    }, fn(key String, value String) void {
+        if key != "mode" return
+        const wanted = profileAreasTextOf(value) else { return }
+        services.PowerProfilesManagerDefault().SetProfile(wanted)
+    })
+    const changed = profileAreaCopy(area)
+    services.PowerProfilesManagerDefault().OnProfileChanged(fn() void capture($changed) { profileAreasNotify(changed, "mode") })
+}
+
+fn profileAreasAudioChoices(devices col.Vec<services.AudioDevice>, key String, label String, inputs bool) sinty.ProfileOption {
+    var option = sinty.NewProfileOption(key, label, "choice")
+    devices.Each(fn(index i32, device services.AudioDevice) void capture(&option, inputs) {
+        discard index
+        if inputs && text.EndsWith(device.Name, ".monitor") return
+        var shown = text.Copy(device.FriendlyName)
+        if shown == "" { shown = text.Copy(device.Description) }
+        option = option.AddChoice(device.Name, shown)
+    })
+    option
+}
+
+fn profileAreasDefaultDevice(devices col.Vec<services.AudioDevice>) String {
+    var name = ""
+    devices.Each(fn(index i32, device services.AudioDevice) void capture(&name) {
+        discard index
+        if name == "" && device.IsDefault { name = text.Copy(device.Name) }
+    })
+    name
 }
 
 fn profileAreasBuildAudio() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaAudio(), "audio-volume-high-symbolic")
-    discard a.Add(sinty.NewProfileOption("volume", gio.Gettext("Volume"), "integer"))
-    discard a.Add(sinty.NewProfileOption("muted", gio.Gettext("Mute Sound"), "boolean"))
-    discard a.Add(sinty.NewProfileOption("microphone-muted", gio.Gettext("Mute Microphone"), "boolean"))
-    discard a.Add(sinty.NewProfileOption("microphone-volume", gio.Gettext("Microphone Volume"), "integer"))
+    const area = profileAreasAdd(sinty.ProfileAreaAudio(), "audio-volume-high-symbolic")
     const audio = services.AudioManagerDefault()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(audio) {
-            if key == "volume" { return .Some(profileAreasJsonText(json.Value.Number(format.F64(audio.Volume())))) }
-            if key == "muted" { return .Some(profileAreasJsonText(json.Value.Bool(audio.IsMuted()))) }
-            if key == "microphone-muted" { return .Some(profileAreasJsonText(json.Value.Bool(audio.InputMuted()))) }
-            if key == "microphone-volume" { return .Some(profileAreasJsonText(json.Value.Number(format.F64(audio.InputVolume())))) }
-            .None
-        },
-        fn(key String, jsonText String) void capture(audio) {
-            match json.Parse(jsonText) {
-                Ok(v): {
-                    if key == "volume" { audio.UpdateVolume(profileAreasJsonNumber(v, 50.0)) }
-                    if key == "muted" && profileAreasJsonBool(v, false) != audio.IsMuted() { audio.ToggleMute() }
-                    if key == "microphone-muted" && profileAreasJsonBool(v, false) != audio.InputMuted() { audio.ToggleInputMute() }
-                    if key == "microphone-volume" { audio.UpdateInputVolume(profileAreasJsonNumber(v, 50.0)) }
-                }
-                Err(e): { discard e }
-            }
-        }
-    )
-    const audioArea = profileAreaCopy(a)
-    audio.OnStateChanged(fn() void capture($audioArea) {
-        audioArea.NotifyChanged(profileAreasKeys4("volume", "muted", "microphone-muted", "microphone-volume"))
+    discard area.Add(profileAreasAudioChoices(audio.Sinks(), "output", gio.Gettext("Sound Output"), false))
+    discard area.Add(sinty.NewProfileOption("volume", gio.Gettext("Volume"), "integer").WithRange(0.0, 100.0))
+    discard area.Add(sinty.NewProfileOption("muted", gio.Gettext("Mute Sound"), "boolean"))
+    discard area.Add(profileAreasAudioChoices(audio.Sources(), "input", gio.Gettext("Microphone"), true))
+    discard area.Add(sinty.NewProfileOption("microphone-muted", gio.Gettext("Mute Microphone"), "boolean"))
+    discard area.Add(sinty.NewProfileOption("microphone-volume", gio.Gettext("Microphone Volume"), "integer").WithRange(0.0, 100.0))
+    const devices = profileAreaCopy(area)
+    discard audio.ConnectDevicesChanged(fn() void capture($devices) {
+        const audio = services.AudioManagerDefault()
+        devices.Replace(profileAreasAudioChoices(audio.Sinks(), "output", gio.Gettext("Sound Output"), false))
+        devices.Replace(profileAreasAudioChoices(audio.Sources(), "input", gio.Gettext("Microphone"), true))
     })
+    profileAreasExport(area, fn(key String) Option<String> { profileAreasReadAudio(key) }, fn(key String, value String) void { profileAreasWriteAudio(key, value) })
+    const changed = profileAreaCopy(area)
+    discard audio.ConnectStateChanged(fn() void capture($changed) {
+        profileAreasNotify(changed, "volume muted microphone-muted microphone-volume output input")
+    })
+}
+
+fn profileAreasReadAudio(key String) Option<String> {
+    const audio = services.AudioManagerDefault()
+    if key == "output" return .Some(profileAreasTextJson(profileAreasDefaultDevice(audio.Sinks())))
+    if key == "input" return .Some(profileAreasTextJson(profileAreasDefaultDevice(audio.Sources())))
+    if key == "volume" return .Some(profileAreasRoundedJson(audio.Volume()))
+    if key == "muted" return .Some(profileAreasBoolJson(audio.IsMuted()))
+    if key == "microphone-muted" return .Some(profileAreasBoolJson(audio.InputMuted()))
+    if key == "microphone-volume" return .Some(profileAreasRoundedJson(audio.InputVolume()))
+    .None
+}
+
+fn profileAreasWriteAudio(key String, value String) void {
+    const audio = services.AudioManagerDefault()
+    if key == "output" || key == "input" {
+        const name = profileAreasTextOf(value) else { return }
+        if name == "" return
+        if key == "output" { audio.SetDefaultSink(name) } else { audio.SetDefaultSource(name) }
+        return
+    }
+    if key == "volume" { audio.UpdateVolume(profileAreasNumberOf(value, audio.Volume(), 0.0, 100.0)) }
+    if key == "muted" && profileAreasBoolOf(value) != audio.IsMuted() { audio.ToggleMute() }
+    if key == "microphone-muted" && profileAreasBoolOf(value) != audio.InputMuted() { audio.ToggleInputMute() }
+    if key == "microphone-volume" { audio.UpdateInputVolume(profileAreasNumberOf(value, audio.InputVolume(), 0.0, 100.0)) }
 }
 
 fn profileAreasBuildBluetooth() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaBluetooth(), "bluetooth-active-symbolic")
-    discard a.Add(sinty.NewProfileOption("enabled", gio.Gettext("Bluetooth"), "boolean"))
-    const bt = SystemMonitorDefault().Bluetooth()
-    profileAreasRegister(a,
-        fn(key String) Option<String> capture(bt) {
-            if key == "enabled" { return .Some(profileAreasJsonText(json.Value.Bool(bt.IsPowered()))) }
-            .None
-        },
-        fn(key String, jsonText String) void capture(bt) {
-            if key == "enabled" && bt.IsAvailable() {
-                match json.Parse(jsonText) {
-                    Ok(v): { bt.SetPower(profileAreasJsonBool(v, false)) }
-                    Err(e): { discard e }
-                }
-            }
-        }
-    )
-    const btArea = profileAreaCopy(a)
-    discard bt.ConnectStateChanged(fn() void capture($btArea) { btArea.NotifyChanged(profileAreasKeys1("enabled")) })
+    const area = profileAreasAdd(sinty.ProfileAreaBluetooth(), "bluetooth-active-symbolic")
+    discard area.Add(sinty.NewProfileOption("enabled", gio.Gettext("Bluetooth"), "boolean"))
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "enabled" return .None
+        .Some(profileAreasBoolJson(SystemMonitorDefault().Bluetooth().IsPowered()))
+    }, fn(key String, value String) void {
+        const bluetooth = SystemMonitorDefault().Bluetooth()
+        if key == "enabled" && bluetooth.IsAvailable() { bluetooth.SetPower(profileAreasBoolOf(value)) }
+    })
+    const changed = profileAreaCopy(area)
+    discard SystemMonitorDefault().Bluetooth().ConnectStateChanged(fn() void capture($changed) { profileAreasNotify(changed, "enabled") })
+}
+
+fn profileAreasVpnOption() sinty.ProfileOption {
+    var option = sinty.NewProfileOption("connection", gio.Gettext("VPN"), "choice").AddChoice("", gio.Gettext("Off"))
+    SystemMonitorDefault().Network().VpnConnections().Each(fn(index i32, connection network.NmConnection) void capture(&option) {
+        discard index
+        const id = connection.Id()
+        option = option.AddChoice(id, id)
+    })
+    option
 }
 
 fn profileAreasBuildVpn() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaVpn(), "network-vpn-symbolic")
-    discard a.Add(sinty.NewProfileOption("connection", gio.Gettext("VPN"), "choice"))
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaVpn(), "network-vpn-symbolic")
     const net = SystemMonitorDefault().Network()
-    const vpnArea = profileAreaCopy(a)
-    discard net.ConnectVpnStateChanged(fn() void capture($vpnArea) { vpnArea.NotifyChanged(profileAreasKeys1("connection")) })
+    discard area.Add(profileAreasVpnOption())
+    const choices = profileAreaCopy(area)
+    discard net.ConnectVpnConnectionsChanged(fn() void capture($choices) { choices.Replace(profileAreasVpnOption()) })
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "connection" return .None
+        const net = SystemMonitorDefault().Network()
+        if !net.VpnActive() return .Some(profileAreasTextJson(""))
+        .Some(profileAreasTextJson(net.VpnName()))
+    }, fn(key String, value String) void {
+        if key == "connection" { profileAreasSwitchVpn(shellUnwrapText(profileAreasTextOf(value), "")) }
+    })
+    const changed = profileAreaCopy(area)
+    discard net.ConnectVpnStateChanged(fn() void capture($changed) { profileAreasNotify(changed, "connection") })
+}
+
+fn profileAreasSwitchVpn(wanted String) void {
+    const net = SystemMonitorDefault().Network()
+    net.VpnConnections().Each(fn(index i32, connection network.NmConnection) void capture(net, wanted) {
+        discard index
+        const on = match net.VpnLinkStateOf(connection) {
+            Disconnected: false
+            _: true
+        }
+        const chosen = text.Equal(connection.Id(), wanted)
+        if chosen && !on { net.ActivateVpn(connection, fn() void {}) }
+        if !chosen && on { net.DeactivateConnection(connection, fn() void {}) }
+    })
+}
+
+struct profilePrinters {
+    reached bool
+    names texts.List
+    labels texts.List
+    chosen String
 }
 
 fn profileAreasBuildPrinter() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaPrinter(), "printer-symbolic")
-    discard a.Add(sinty.NewProfileOption("default", gio.Gettext("Default Printer"), "choice"))
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaPrinter(), "printer-symbolic")
+    discard area.Add(sinty.NewProfileOption("default", gio.Gettext("Default Printer"), "choice"))
+    const chosen = profileAreaCopy(area)
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "default" return .None
+        .Some(profileAreasTextJson(profileAreasShared.With(fn(state profileAreasState) String { text.Copy(state.defaultPrinter) })))
+    }, fn(key String, value String) void capture($chosen) {
+        if key != "default" return
+        const name = profileAreasTextOf(value) else { return }
+        const changed = profileAreasShared.Edit(fn(&state profileAreasState) bool capture(name) {
+                if name == "" || state.defaultPrinter == name return false
+                state.defaultPrinter = text.Copy(name)
+                true
+            })
+        if changed { profileAreasSetPrinter(chosen, name) }
+    })
+    profileAreasRefreshPrinters(area)
+}
+
+fn profileAreasSetPrinter(area sinty.ProfileArea, name String) void {
+    const wanted = text.Copy(name)
+    const refreshed = profileAreaCopy(area)
+    discard sinty.RunWithResult<Result<void, print.PrintError>>(
+        fn() Result<void, print.PrintError> capture($wanted) {
+            const queue = text.Copy(wanted)
+            const running = spawn print.SetDefaultPrinter($queue)
+            $running.wait()
+        },
+        fn(outcome Result<void, print.PrintError>) void capture($refreshed) {
+            match outcome {
+                Ok: {}
+                Err(problem): sit.Warning("", "profiles: default printer not changed: " + problem.Message)
+            }
+            profileAreasRefreshPrinters(refreshed)
+        })
+}
+
+fn profileAreasRefreshPrinters(area sinty.ProfileArea) void {
+    const refreshed = profileAreaCopy(area)
+    discard sinty.RunWithResult<profilePrinters>(
+        fn() profilePrinters {
+            var found = profilePrinters { reached = false names = texts.NewList() labels = texts.NewList() chosen = "" }
+            const listing = spawn print.ListPrinters()
+            match $listing.wait() {
+                Ok(printers): {
+                    found.reached = true
+                    printers.Each(fn(index i32, printer print.Printer) void capture(&found) {
+                        discard index
+                        found.names.Append(text.Copy(printer.Name))
+                        found.labels.Append(printer.DisplayName())
+                    })
+                }
+                Err(_): {}
+            }
+            const preferring = spawn print.DefaultPrinter()
+            found.chosen = $preferring.wait()
+            found
+        },
+        fn(found profilePrinters) void capture($refreshed) {
+            profileAreasShared.Edit(fn(&state profileAreasState) void capture(found) { state.defaultPrinter = text.Copy(found.chosen) })
+            if !found.reached {
+                profileAreasNotify(refreshed, "default")
+                return
+            }
+            var option = sinty.NewProfileOption("default", gio.Gettext("Default Printer"), "choice")
+            var index = 0
+            while index < found.names.Len() {
+                option = option.AddChoice(found.names.At(index), found.labels.At(index))
+                index += 1
+            }
+            refreshed.Replace(option)
+        })
 }
 
 fn profileAreasBuildSystem() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaSystem(), "preferences-system-symbolic")
-    discard a.Add(sinty.NewProfileOption("keep-awake", gio.Gettext("Keep the Screen On"), "boolean"))
-    const notifyArea = profileAreaCopy(a)
-    profileAreasRegister(a,
-        fn(key String) Option<String> {
-            if key == "keep-awake" {
-                const on = profileAreasOptGet<bool>(false, fn(&st profileAreasState) bool { st.awakeCookie != 0 })
-                return .Some(profileAreasJsonText(json.Value.Bool(on)))
-            }
-            .None
-        },
-        fn(key String, jsonText String) void capture($notifyArea) {
-            if key != "keep-awake" { return }
-            var want = false
-            match json.Parse(jsonText) {
-                Ok(v): { want = profileAreasJsonBool(v, false) }
-                Err(e): { discard e }
-            }
-            profileAreasOptDo(fn(&st profileAreasState) void capture(want) {
-                    const inh = IdleInhibitorsDefault()
-                    if want && st.awakeCookie == 0 {
-                        st.awakeCookie = inh.Add("singularity-profiles", "dev.sinty.settings", gio.Gettext("A profile keeps the screen on"), 5)
-                    } else {
-                        if !want && st.awakeCookie != 0 {
-                            inh.Remove(st.awakeCookie, "singularity-profiles")
-                            st.awakeCookie = 0
-                        }
-                    }
-                })
-            notifyArea.NotifyChanged(profileAreasKeys1("keep-awake"))
-        }
-    )
+    const area = profileAreasAdd(sinty.ProfileAreaSystem(), "preferences-system-symbolic")
+    discard area.Add(sinty.NewProfileOption("keep-awake", gio.Gettext("Keep the Screen On"), "boolean")
+        .WithSubtitle(gio.Gettext("The screen does not dim, lock or sleep")))
+    const changed = profileAreaCopy(area)
+    profileAreasExport(area, fn(key String) Option<String> {
+        if key != "keep-awake" return .None
+        .Some(profileAreasBoolJson(profileAreasShared.With(fn(state profileAreasState) bool { state.awakeCookie != 0 })))
+    }, fn(key String, value String) void capture($changed) {
+        if key != "keep-awake" return
+        profileAreasKeepAwake(profileAreasBoolOf(value))
+        profileAreasNotify(changed, "keep-awake")
+    })
+}
+
+fn profileAreasKeepAwake(on bool) void {
+    const held = profileAreasShared.With(fn(state profileAreasState) u32 { state.awakeCookie })
+    if on == (held != 0) return
+    const inhibitors = IdleInhibitorsDefault()
+    var cookie u32 = 0
+    if on {
+        cookie = inhibitors.Add("singularity-profiles", "dev.sinty.settings", gio.Gettext("A profile keeps the screen on"),
+            IdleInhibitorsIdle() | IdleInhibitorsSuspend())
+    } else { inhibitors.Remove(held, "singularity-profiles") }
+    profileAreasShared.Edit(fn(&state profileAreasState) void capture(cookie) { state.awakeCookie = cookie })
 }
 
 fn profileAreasBuildDock() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaDock(), "user-bookmarks-symbolic")
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) {
-        discard a.BindSetting(st.desktop, "dock-enabled", sinty.NewProfileOption("enabled", gio.Gettext("Show the Dock"), "boolean"))
-        var pos = sinty.NewProfileOption("position", gio.Gettext("Position"), "choice")
-        pos = pos.AddChoice("bottom", gio.Gettext("Bottom"))
-        pos = pos.AddChoice("left", gio.Gettext("Left"))
-        pos = pos.AddChoice("right", gio.Gettext("Right"))
-        discard a.BindSetting(st.desktop, "dock-position", pos)
-        discard a.BindSetting(st.desktop, "dock-autohide", sinty.NewProfileOption("autohide", gio.Gettext("Hide Automatically"), "boolean"))
-        discard a.BindSetting(st.desktop, "dock-icon-size", sinty.NewProfileOption("icon-size", gio.Gettext("Icon Size"), "integer"))
-        discard a.BindSetting(st.desktop, "dock-magnification", sinty.NewProfileOption("magnification", gio.Gettext("Magnification"), "boolean"))
-        discard a.BindSetting(st.desktop, "pinned-apps", sinty.NewProfileOption("pinned", gio.Gettext("Pinned Apps"), "structured"))
-    })
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaDock(), "user-bookmarks-symbolic")
+    const desktop = gio.NewSettings("dev.sinty.desktop")
+    discard area.BindSetting(desktop, "dock-enabled", sinty.NewProfileOption("enabled", gio.Gettext("Show the Dock"), "boolean"))
+    discard area.BindSetting(desktop, "dock-position", sinty.NewProfileOption("position", gio.Gettext("Position"), "choice")
+        .AddChoice("bottom", gio.Gettext("Bottom")).AddChoice("left", gio.Gettext("Left")).AddChoice("right", gio.Gettext("Right")))
+    discard area.BindSetting(desktop, "dock-autohide", sinty.NewProfileOption("autohide", gio.Gettext("Hide Automatically"), "boolean"))
+    discard area.BindSetting(desktop, "dock-icon-size", sinty.NewProfileOption("icon-size", gio.Gettext("Icon Size"), "integer").WithRange(24.0, 96.0))
+    discard area.BindSetting(desktop, "dock-magnification", sinty.NewProfileOption("magnification", gio.Gettext("Magnification"), "boolean"))
+    discard area.BindSetting(desktop, "pinned-apps", sinty.NewProfileOption("pinned", gio.Gettext("Pinned Apps"), "structured"))
+    profileAreasExportBound(area)
 }
 
 fn profileAreasBuildLauncher() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaLauncher(), "view-app-grid-symbolic")
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) {
-        var mode = sinty.NewProfileOption("mode", gio.Gettext("Launcher Style"), "choice")
-        mode = mode.AddChoice("fullscreen", gio.Gettext("Full Screen"))
-        mode = mode.AddChoice("menu", gio.Gettext("Menu"))
-        discard a.BindSetting(st.desktop, "app-launcher-mode", mode)
-    })
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaLauncher(), "view-app-grid-symbolic")
+    discard area.BindSetting(gio.NewSettings("dev.sinty.desktop"), "app-launcher-mode", sinty.NewProfileOption("mode", gio.Gettext("Launcher Style"), "choice")
+        .AddChoice("fullscreen", gio.Gettext("Full Screen")).AddChoice("menu", gio.Gettext("Menu")))
+    profileAreasExportBound(area)
 }
 
 fn profileAreasBuildWidgets() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaWidgets(), "view-grid-symbolic")
-    profileAreasOptDo(fn(&st profileAreasState) void capture(a) {
-        discard a.BindSetting(st.desktop, "overview-widgets", sinty.NewProfileOption("layout", gio.Gettext("Widgets"), "structured"))
-    })
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaWidgets(), "view-grid-symbolic")
+    discard area.BindSetting(gio.NewSettings("dev.sinty.desktop"), "overview-widgets", sinty.NewProfileOption("layout", gio.Gettext("Widgets"), "structured"))
+    profileAreasExportBound(area)
 }
 
 fn profileAreasBuildAgent() void {
-    const a = profileAreasAddArea(sinty.ProfileAreaAgent(), "dialog-question-symbolic")
-    var mode = sinty.NewProfileOption("mode", gio.Gettext("What Sinty AI Can Do Alone"), "choice")
-    mode = mode.AddChoice("plan", gio.Gettext("Plan"))
-    mode = mode.AddChoice("ask", gio.Gettext("Ask First"))
-    mode = mode.AddChoice("auto", gio.Gettext("Automatic"))
-    mode = mode.AddChoice("autopilot", gio.Gettext("Autopilot"))
-    discard a.Add(mode)
-    profileAreasRegisterBound(a)
+    const area = profileAreasAdd(sinty.ProfileAreaAgent(), "dialog-question-symbolic")
+    discard area.Add(sinty.NewProfileOption("mode", gio.Gettext("What Sinty AI Can Do Alone"), "choice")
+        .AddChoice("plan", gio.Gettext("Plan")).AddChoice("ask", gio.Gettext("Ask First"))
+        .AddChoice("auto", gio.Gettext("Automatic")).AddChoice("autopilot", gio.Gettext("Autopilot")))
+    const refreshed = profileAreaCopy(area)
+    profileAreasExport(area, fn(key String) Option<String> capture($refreshed) {
+        if key != "mode" return .None
+        profileAreasRefreshAgent(refreshed)
+        const mode = profileAreasShared.With(fn(state profileAreasState) String { text.Copy(state.agentMode) })
+        if mode == "" return .None
+        .Some(profileAreasTextJson(mode))
+    }, fn(key String, value String) void {
+        const mode = profileAreasTextOf(value) else { return }
+        if key == "mode" { profileAreasSetAgentMode(mode) }
+    })
+    profileAreasRefreshAgent(area)
 }
 
-fn profileAreasExportAll() void {
+fn profileAreasSetAgentMode(mode String) void {
+    const bus = sinty.SessionBus() else { return }
+    const wanted = text.Copy(mode)
+    bus.CallWith("dev.sinty.Agent", "/dev/sinty/Agent", "dev.sinty.Agent1", "SetMode", sinty.VariantTuple1(sinty.VariantText(mode)),
+        sinty.BusCallNoAutoStart(), 3000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($wanted) {
+            if reply.IsNone() {
+                sit.Warning("", "profiles: agent mode not changed: " + problem)
+                return
+            }
+            profileAreasShared.Edit(fn(&state profileAreasState) void capture(wanted) { state.agentMode = text.Copy(wanted) })
+        })
+}
+
+fn profileAreasRefreshAgent(area sinty.ProfileArea) void {
+    const bus = sinty.SessionBus() else { return }
+    const changed = profileAreaCopy(area)
+    bus.CallWith("dev.sinty.Agent", "/dev/sinty/Agent", "dev.sinty.Agent1", "GetStatus", sinty.VariantTuple0(),
+        sinty.BusCallNoAutoStart(), 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($changed) {
+            discard problem
+            var mode = ""
+            match reply {
+                Some(found): { mode = profileAreasAgentMode(found.At(0).Text()) }
+                None: {}
+            }
+            const different = profileAreasShared.Edit(fn(&state profileAreasState) bool capture(mode) {
+                    if state.agentMode == mode return false
+                    state.agentMode = text.Copy(mode)
+                    mode != ""
+                })
+            if different { profileAreasNotify(changed, "mode") }
+        })
+}
+
+fn profileAreasAgentMode(status String) String {
+    const parsed = json.Parse(status) else { return "" }
+    var root = match parsed {
+        Object(found): found
+        _: { return "" }
+    }
+    sjson.TakeText(&root, "mode", "")
 }

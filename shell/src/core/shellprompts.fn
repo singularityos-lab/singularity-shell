@@ -1,0 +1,225 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format as format
+import std.text
+
+fn promptTimeoutSeconds() u32 { 290 }
+
+struct shellPromptEntry {
+    dialog sinty.ShellDialog
+    guard u32
+    done Option<fn(String) void>
+}
+
+struct shellPromptTable {
+    next u64
+    entries col.Map<shellPromptEntry>
+}
+
+@threadlocal
+var shellPrompts shellPromptTable = shellPromptTable { next = 0 entries = col.NewMap<shellPromptEntry>() }
+
+/// A question on a card over the whole screen, answered once: by a button, by closing it or by the time limit.
+struct shellPrompt {
+    key String
+    Dialog sinty.ShellDialog
+    Card sit.Box
+
+    fn finish(self, answer String) void { shellPromptFinish(self.key, answer) }
+
+    fn answerOf(self, answer String) fn() void {
+        const key = text.Copy(self.key)
+        const chosen = text.Copy(answer)
+        fn() void capture($key, $chosen) { shellPromptFinish(key, chosen) }
+    }
+
+    /// Shows the card; closing it or waiting too long gives the dismissed answer.
+    fn open(self, dismissed String) void {
+        self.Dialog.ContentBox().Append(self.Card)
+        const closed = self.answerOf(dismissed)
+        discard self.Dialog.Window.OnCloseRequest(fn() bool capture($closed) {
+            closed()
+            false
+        })
+        self.Dialog.OpenDialog()
+        const key = text.Copy(self.key)
+        const late = text.Copy(dismissed)
+        const guard = sit.AddTimeoutSeconds(sit.PriorityDefault(), promptTimeoutSeconds(), fn() bool capture($key, $late) {
+            shellPrompts.Edit(fn(&table shellPromptTable) void capture(key) {
+                discard table.entries.Edit(key, fn(&entry shellPromptEntry) void { entry.guard = 0 })
+            })
+            shellPromptFinish(key, late)
+            false
+        })
+        const id = self.key + ""
+        shellPrompts.Edit(fn(&table shellPromptTable) void capture(id, guard) {
+            discard table.entries.Edit(id, fn(&entry shellPromptEntry) void capture(guard) { entry.guard = guard })
+        })
+    }
+}
+
+fn shellPromptFinish(key String, answer String) void {
+    var dialog Option<sinty.ShellDialog> = .None
+    var guard u32 = 0
+    var pending Option<fn(String) void> = .None
+    shellPrompts.Edit(fn(&table shellPromptTable) void capture(key, &dialog, &guard, &pending) {
+        discard table.entries.Edit(key, fn(&entry shellPromptEntry) void capture(&dialog, &guard, &pending) {
+            dialog = .Some(entry.dialog)
+            guard = entry.guard
+            pending = replace entry.done with .None
+        })
+        discard table.entries.Remove(key)
+    })
+    const shown = dialog else { return }
+    if guard != 0 { sit.RemoveSource(guard) }
+    shown.CloseDialog()
+    const done = pending else { return }
+    const chosen = text.Copy(answer)
+    discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($done, $chosen) {
+        done(text.Copy(chosen))
+        false
+    })
+}
+
+fn newShellPrompt(app sit.Application, $done fn(String) void) shellPrompt {
+    const dialog = sinty.NewAnchoredShellDialog(.Some(app), true, true, true, true)
+    dialog.Window.AddCssClass("permission-dialog")
+    const card = sit.NewBox(.Vertical, 16)
+    card.SetHalign(.Center)
+    card.SetValign(.Center)
+    card.AddCssClass("power-card")
+    card.SetMarginTop(28)
+    card.SetMarginBottom(28)
+    card.SetMarginStart(40)
+    card.SetMarginEnd(40)
+    var pending Option<fn(String) void> = .Some(done)
+    const key = shellPrompts.Edit(fn(&table shellPromptTable) String capture(dialog, &pending) {
+            table.next += 1
+            const key = format.U64(table.next)
+            table.entries.Set(key, shellPromptEntry { dialog = dialog guard = 0 done = replace pending with .None })
+            key
+        })
+    shellPrompt { key = key Dialog = dialog Card = card }
+}
+
+fn promptIcon(card sit.Box, iconName String) void {
+    const icon = sit.NewImageFromIconName(iconName)
+    icon.SetPixelSize(56)
+    card.Append(icon)
+}
+
+fn promptLabel(card sit.Box, value String, classes String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass(classes)
+    label.SetWrap(true)
+    label.SetMaxWidthChars(52)
+    label.SetJustify(.Center)
+    card.Append(label)
+    label
+}
+
+fn promptPermissionIconName(category String) String {
+    if category == "network" { return "network-wired-symbolic" }
+    if category == "device" { return "computer-symbolic" }
+    if category == "filesystem" { return "folder-symbolic" }
+    if category == "dbus.sensitive" { return "dialog-password-symbolic" }
+    if category == "cap.camera" { return "camera-photo-symbolic" }
+    if category == "cap.microphone" { return "audio-input-microphone-symbolic" }
+    if category == "cap.gpu" { return "video-display-symbolic" }
+    if category == "cap.input" { return "input-keyboard-symbolic" }
+    if category == "cap.usb" { return "drive-removable-media-symbolic" }
+    "dialog-question-symbolic"
+}
+
+fn promptPermissionCategoryDisplay(category String) String {
+    if category == "network" { return "Network" }
+    if category == "device" { return "Device" }
+    if category == "filesystem" { return "Filesystem" }
+    if category == "dbus.sensitive" { return "D-Bus" }
+    if category == "cap.camera" { return "Camera" }
+    if category == "cap.microphone" { return "Microphone" }
+    if category == "cap.gpu" { return "Graphics acceleration" }
+    if category == "cap.input" { return "Input devices" }
+    if category == "cap.usb" { return "USB devices" }
+    text.Copy(category)
+}
+
+/// The run_confirm card of main.vala: the answer is "left", "right" or "none" when it is dismissed.
+fn shellPromptConfirm(
+    app sit.Application, title String, body String, iconName String, leftLabel String, rightLabel String, $done fn(String) void
+) void {
+    const prompt = newShellPrompt(app, $done)
+    promptIcon(prompt.Card, iconName)
+    discard promptLabel(prompt.Card, title, "title-1")
+    promptLabel(prompt.Card, body, "dim-label").AddCssClass("body")
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    buttons.SetMarginTop(8)
+    const left = sit.NewButtonWithLabel(leftLabel)
+    left.AddCssClass("pill")
+    left.SetSizeRequest(128, -1)
+    discard left.OnClicked(prompt.answerOf("left"))
+    buttons.Append(left)
+    const right = sit.NewButtonWithLabel(rightLabel)
+    right.AddCssClass("pill")
+    right.AddCssClass("suggested-action")
+    right.SetSizeRequest(128, -1)
+    discard right.OnClicked(prompt.answerOf("right"))
+    buttons.Append(right)
+    prompt.Card.Append(buttons)
+    prompt.open("none")
+}
+
+methods SingularityApp {
+    /// SingularityApp.show_confirm: asks before an action, true when confirmed.
+    fn ShowConfirm(self, title String, body String, $done fn(bool) void) void {
+        shellPromptConfirm(self.App, title, body, "dialog-question-symbolic", gio.Gettext("Cancel"), gio.Gettext("Confirm"),
+            fn(answer String) void capture($done) { done(answer == "right") })
+    }
+
+    /// SingularityApp.show_choice: asks with an allow and a block action, true when allowed.
+    fn ShowChoice(self, title String, body String, allowLabel String, blockLabel String, $done fn(bool) void) void {
+        shellPromptConfirm(self.App, title, body, "dialog-warning-symbolic", allowLabel, blockLabel,
+            fn(answer String) void capture($done) { done(answer == "left") })
+    }
+
+    /// SingularityApp.show_permission: asks for a permission and returns the chosen grant.
+    fn ShowPermission(self, category String, resource String, reason String, $done fn(String) void) void {
+        const isCapability = text.StartsWith(category, "cap.")
+        const shown = promptPermissionCategoryDisplay(category)
+        const prompt = newShellPrompt(self.App, $done)
+        promptIcon(prompt.Card, promptPermissionIconName(category))
+        const title = sit.NewLabel(if isCapability { shown + "" } else { gio.Gettext("Permission Request") })
+        title.AddCssClass("title-1")
+        prompt.Card.Append(title)
+        promptLabel(prompt.Card, reason, "dim-label").AddCssClass("body")
+        if !isCapability {
+            discard promptLabel(prompt.Card, gio.StrdupPrintf(gio.Gettext("%s: %s"), [gio.PrintfS(shown), gio.PrintfS(resource)]), "dim-label")
+        }
+        const group = sinty.NewPreferencesGroup("")
+        const allow = sinty.NewActionRow(gio.Gettext("Allow"), gio.Gettext("Grant this time only"))
+        discard allow.OnActivated(prompt.answerOf("allow"))
+        group.AddRow(allow.AsWidget())
+        const session = sinty.NewActionRow(gio.Gettext("This Session"), gio.Gettext("Grant until you log out"))
+        discard session.OnActivated(prompt.answerOf("allow_session"))
+        group.AddRow(session.AsWidget())
+        const always = sinty.NewActionRow(gio.Gettext("Always"),
+            if isCapability { gio.Gettext("Always allow this app") } else { gio.Gettext("Remember and never ask again") })
+        discard always.OnActivated(prompt.answerOf("allow_always"))
+        group.AddRow(always.AsWidget())
+        prompt.Card.Append(group.Root)
+        const deny = sit.NewButtonWithLabel(gio.Gettext("Deny"))
+        deny.AddCssClass("pill")
+        deny.AddCssClass("destructive-action")
+        deny.SetSizeRequest(128, -1)
+        deny.SetHalign(.Center)
+        deny.SetMarginTop(4)
+        discard deny.OnClicked(prompt.answerOf("deny"))
+        prompt.Card.Append(deny)
+        prompt.open("deny")
+    }
+}
