@@ -5,6 +5,7 @@ import sinty
 import sinty.collections as col
 import sit
 import sit.gio as gio
+import std.concurrent
 import std.env as env
 import std.fs as fs
 import std.parse as parse
@@ -471,95 +472,90 @@ struct ShellGioFile {
     }
 
     /// File.read_async on a text file: the first limit bytes, and whether more follow.
-    fn ReadHeadAsync(self, limit i32, cancel ShellCancellable, $done fn(String, bool, bool) void) void {
-        if cancel.IsCancelled() {
-            done("", false, false)
-            return
-        }
-        var fileSize i64 = 0
-        match gio.Stat(text.Copy(self.Path)) {
-            Ok(info): {
-                const converted = i64.From(info.Size) else { 0 }
-                fileSize = converted
+    fn ReadHeadAsync(self, limit i32, stop concurrent.Cancellation, $done fn(String, bool, bool) void) void {
+        const path = text.Copy(self.Path)
+        discard sinty.RunCancellable<Option<ShellTextHead>>(stop, fn(asked concurrent.Cancellation) Option<ShellTextHead> capture($path, limit) {
+            if asked.IsRequested() return .None
+            const info = gio.Stat(path) else { return .None }
+            const bound = u64.From(limit) else { return .None }
+            const head = gio.FileReadPrefix(path, bound) else { return .None }
+            .Some(ShellTextHead { Content = texts.Lossy(head) More = info.Size > bound })
+        }, fn(result Option<ShellTextHead>) void capture($done) {
+            match result {
+                Some(head): done(text.Copy(head.Content), head.More, true)
+                None: done("", false, false)
             }
-            Err(code): {
-                discard code
-                done("", false, false)
-                return
-            }
-        }
-        const limitBytes = i64.From(limit)
-        const head = shellReadTextSync(text.Copy(self.Path))
-        match head {
-            Ok(body): {
-                const truncated = fileSize > limitBytes
-                var content = text.Copy(body)
-                if truncated {
-                    match text.Slice(body, 0, text.ByteLen(body)) {
-                        Ok(cut): { content = cut }
-                        Err(err): { discard err }
-                    }
-                }
-                done(content, truncated, true)
-            }
-            Err(message): {
-                discard message
-                done("", false, false)
-            }
-        }
+        })
     }
 
     /// Folder scan: number of direct children and total size of the files below, capped at limit.
-    fn ScanFolderAsync(self, limit i32, cancel ShellCancellable, $done fn(i32, i64, bool) void) void {
-        if cancel.IsCancelled() {
-            done(0, 0, false)
-            return
-        }
-        var total i64 = 0
-        var direct i32 = 0
-        var capped = false
-        shellScanFolder(self.Path, limit, cancel, true, &total, &direct, &capped)
-        done(direct, total, capped)
+    fn ScanFolderAsync(self, limit i32, stop concurrent.Cancellation, $done fn(i32, i64, bool) void) void {
+        const folder = text.Copy(self.Path)
+        discard sinty.RunCancellable<ShellFolderSize>(stop, fn(asked concurrent.Cancellation) ShellFolderSize capture($folder, limit) {
+            shellScanFolder(folder, limit, asked, true)
+        }, fn(found ShellFolderSize) void capture($done) { done(found.Direct, found.Total, found.Capped) })
+    }
+
+    /// The names of the first limit entries that are not hidden, in the order the user reads them.
+    fn ChildNamesAsync(self, limit i32, stop concurrent.Cancellation, $done fn(col.Vec<String>) void) void {
+        const folder = text.Copy(self.Path)
+        discard sinty.RunCancellable<col.Vec<String>>(stop, fn(asked concurrent.Cancellation) col.Vec<String> capture($folder, limit) {
+            var names = col.NewVec<String>()
+            const opened = fs.OpenDir(folder) else { return names }
+            var reader = opened
+            var seen = 0
+            while seen < limit && !asked.IsRequested() {
+                const next = reader.Next() else { break }
+                const name = next else { break }
+                seen += 1
+                if !text.StartsWith(name, ".") && !text.EndsWith(name, "~") { names.Push($name) }
+            }
+            names.Sort(fn(a String, b String) i32 { gio.Utf8Collate(a, b) })
+            names
+        }, $done)
     }
 }
 
-/// shellScanFolder: ShellPreview.scan_folder, counting direct children at the top level.
-fn shellScanFolder(folder String, limit i32, cancel ShellCancellable, top bool, &total i64, &direct i32, &capped bool) void {
-    if cancel.IsCancelled() { return }
-    const entries = shellDirList(text.Copy(folder))
-    var seen i32 = 0
-    var i i32 = 0
-    while i < entries.Len() {
-        const name = col.TextAt(entries, i)
-        i += 1
-        if top { direct = direct + 1 }
-        if capped { continue }
-        seen = seen + 1
+struct ShellTextHead {
+    Content String
+    More bool
+}
+
+struct ShellFolderSize {
+    Total i64
+    Direct i32
+    Capped bool
+}
+
+/// ShellPreview.scan_folder: the size below folder without following links, counting its direct children at the top.
+fn shellScanFolder(folder String, limit i32, stop concurrent.Cancellation, top bool) ShellFolderSize {
+    var found = ShellFolderSize { Total = 0 Direct = 0 Capped = false }
+    if stop.IsRequested() return found
+    const opened = fs.OpenDir(folder) else { return found }
+    var reader = opened
+    var seen = 0
+    while !stop.IsRequested() {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        if top { found.Direct += 1 }
+        if found.Capped continue
+        seen += 1
         if seen > limit {
-            capped = true
+            found.Capped = true
             continue
         }
         const child = shellPathBuild2(folder, name)
-        if shellIsDir(text.Copy(child)) {
-            if !cancel.IsCancelled() {
-                var t i64 = 0
-                var d i32 = 0
-                var c bool = false
-                shellScanFolder(child, limit, cancel, false, &t, &d, &c)
-                total = total + t
-                direct = direct + d
-                capped = capped || c
-            }
-        } else {
-            match gio.Stat(text.Copy(child)) {
-                Ok(info): {
-                    const converted = i64.From(info.Size) else { 0 }
-                    total = total + converted
-                }
-                Err(code): { discard code }
-            }
+        const info = gio.Lstat(child) else { continue }
+        if (info.Mode & 0xf000) == 0x4000 {
+            const below = shellScanFolder(child, limit, stop, false)
+            found.Total += below.Total
+            found.Capped = below.Capped
+            continue
         }
+        const size = i64.From(info.Size) else { continue }
+        found.Total += size
     }
+    found
 }
 
 fn ShellGioFileNewForPath(p String) ShellGioFile {

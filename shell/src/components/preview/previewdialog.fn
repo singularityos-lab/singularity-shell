@@ -8,6 +8,7 @@ import sit.gio as gio
 import sinty.collections as col
 import sinty.system as system
 import std.bytes
+import std.concurrent
 import std.text as text
 import sinty.numeric as math
 import std.format as format
@@ -33,6 +34,59 @@ fn previewAttributes() String { "standard::*,time::modified,access::can-read" }
 
 @threadlocal
 var previewCssInstalled bool = false
+
+struct previewWorkState {
+    source Option<concurrent.CancellationSource>
+}
+
+@threadlocal
+var previewWork previewWorkState = previewWorkState { source = .None }
+
+/// The cancellation of the item on show.
+fn previewStop() Option<concurrent.Cancellation> {
+    var token Option<concurrent.Cancellation> = .None
+    previewWork.Edit(fn(&work previewWorkState) void capture(&token) {
+        const held = replace work.source with .None
+        const source = held else { return }
+        token = .Some(source.Token())
+        work.source = .Some(source)
+    })
+    token
+}
+
+fn previewReplaceWork($next Option<concurrent.CancellationSource>) void {
+    var incoming Option<concurrent.CancellationSource> = $next
+    const stale = previewWork.Edit(fn(&work previewWorkState) Option<concurrent.CancellationSource> capture(&incoming) {
+        const fresh = replace incoming with .None
+        replace work.source with fresh
+    })
+    match stale {
+        Some(source): source.Cancel()
+        None: {}
+    }
+}
+
+fn previewSetFileIcon(image sit.Image, path String) void {
+    const info = gio.FileQueryContentInfo(path) else { return }
+    const icon = gio.IconCopy(info.Icon) else { return }
+    image.SetFromGicon($icon)
+}
+
+/// PreviewDialog.folder_child.
+fn previewFolderChild(folder String, name String) sit.Box {
+    const box = sit.NewBox(.Vertical, 6)
+    box.SetSizeRequest(72, -1)
+    const image = sit.NewImage()
+    previewSetFileIcon(image, shellPathBuild2(folder, name))
+    image.SetPixelSize(48)
+    box.Append(image)
+    const label = sit.NewLabel(name)
+    label.AddCssClass("quicklook-child-name")
+    label.SetEllipsize(.Middle)
+    label.SetMaxWidthChars(10)
+    box.Append(label)
+    box
+}
 
 @threadlocal
 var previewDialogSeq u64 = 0
@@ -462,6 +516,7 @@ struct PreviewDialog {
             }
             None: {}
         }
+        previewReplaceWork(.None)
         self.clearStage()
         self.Dialog.CloseDialog()
     }
@@ -517,6 +572,7 @@ struct PreviewDialog {
 
     fn loadCurrent(self) void {
         var gen u32 = 0
+        previewReplaceWork(.Some(concurrent.NewCancellationSource()))
         var prevCancel Option<ShellCancellable> = .None
         const cancel = NewShellCancellable()
         previewDialogChange(self.Id, fn(&st PreviewDialogState) void capture(&gen, &prevCancel, cancel) {
@@ -1093,11 +1149,10 @@ struct PreviewDialog {
         var st = stValue
         const fileOpt = replace st.File with .None
         const file = fileOpt else { return }
-        const cancelOpt = st.Cancellable
-        const cancel = cancelOpt else { return }
+        const stop = previewStop() else { return }
         const pd = self.share()
         const pdShare5 = pd.share()
-        file.ReadHeadAsync(previewTextLimit(), cancel, fn(content String, truncated bool, ok bool) void capture($pdShare5, gen) {
+        file.ReadHeadAsync(previewTextLimit(), stop, fn(content String, truncated bool, ok bool) void capture($pdShare5, gen) {
             const cur = previewDialogStateOf(pdShare5.Id) else { return }
             if cur.Generation != gen {
                 return
@@ -1172,6 +1227,10 @@ struct PreviewDialog {
         page.SetHalign(sit.Align.Center)
 
         const icon = sit.NewImageFromGicon(gio.ContentTypeGetIcon(info.GetContentType()))
+        match previewCopyFileOption(st.File) {
+            Some(folder): previewSetFileIcon(icon, folder.GetPath())
+            None: {}
+        }
         icon.SetPixelSize(96)
         page.Append(icon)
 
@@ -1193,18 +1252,23 @@ struct PreviewDialog {
         const pdShare4 = pd.share()
         const folderOpt = previewCopyFileOption(st.File)
         const folderFile = folderOpt else { return }
-        const cancelOpt = st.Cancellable
-        const cancel = cancelOpt else { return }
-        folderFile.ScanFolderAsync(previewFolderScanLimit(), cancel, fn(direct i32, total i64, capped bool) void capture($pdShare4, gen, countLbl, sizeLbl) {
+        const stop = previewStop() else { return }
+        const lister = self.share()
+        const folderPath = folderFile.GetPath()
+        folderFile.ChildNamesAsync(200, stop.Clone(), fn(names col.Vec<String>) void capture($lister, gen, children, $folderPath) {
+            const cur = previewDialogStateOf(lister.Id) else { return }
+            if cur.Generation != gen return
+            var index = 0
+            while index < names.Len() && index < 6 {
+                children.Append(previewFolderChild(folderPath, col.TextAt(names, index)))
+                index += 1
+            }
+        })
+        folderFile.ScanFolderAsync(previewFolderScanLimit(), stop, fn(direct i32, total i64, capped bool) void capture($pdShare4, gen, countLbl, sizeLbl) {
             const cur = previewDialogStateOf(pdShare4.Id) else { return }
-            if cur.Generation != gen {
-                return
-            }
-            var itemWord = "items"
-            if direct == 1 {
-                itemWord = "item"
-            }
-            countLbl.SetText(format.I32(direct) + " " + itemWord)
+            if cur.Generation != gen return
+            const items = u64.From(direct) else { 0 }
+            countLbl.SetText(gio.StrdupPrintf(gio.Ngettext("%d item", "%d items", items), [gio.PrintfD(i64.From(direct))]))
             const totalU64 = u64.From(total) else { 0 }
             const szStr = gio.FormatSize(totalU64)
             if capped {
@@ -1212,7 +1276,7 @@ struct PreviewDialog {
             } else {
                 sizeLbl.SetText(szStr)
             }
-            pdShare4.FactsLabel.SetText(gio.StrdupPrintf("%s %s, %s", [gio.PrintfS(format.I32(direct)), gio.PrintfS(itemWord), gio.PrintfS(sizeLbl.GetText())]))
+            pdShare4.FactsLabel.SetText(countLbl.GetText() + ", " + sizeLbl.GetText())
         })
     }
 

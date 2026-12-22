@@ -2,17 +2,38 @@ package shell
 
 import gvariant
 import sinty
+import sinty.collections as col
 import sit
 import sit.gio as gio
+import std.format
 import std.text
 
-/// Follows the com.canonical.dbusmenu tree exported by an application as a menu model.
-struct DBusMenuAdapter {
+struct dBusMenuBranch {
     menu sit.Menu
-
-    /// The adapter model as the menu shown by the panel.
-    fn AsMenuModel(self) sit.MenuModel { self.menu.AsModel() }
+    signature String
 }
+
+struct dBusMenuFollowed {
+    client sinty.DbusmenuClient
+    branches col.Map<dBusMenuBranch>
+    asked col.Map<bool>
+    watches [2]u32
+    timer u32
+    loading bool
+    stale bool
+    run u32
+    onTop sinty.Callback<sit.MenuModel>
+}
+
+struct dBusMenuFollowState {
+    held Option<dBusMenuFollowed>
+}
+
+@threadlocal
+var dBusMenuFollowing dBusMenuFollowState = dBusMenuFollowState { held = .None }
+
+@threadlocal
+var dBusMenuRuns u32 = 0
 
 /// Turns a dbusmenu shortcut (aas) into a GTK accelerator, or nothing.
 fn dBusMenuAdapterShortcutToAccel(shortcut Option<sinty.Variant>) Option<String> {
@@ -57,49 +78,187 @@ fn dBusMenuAdapterIsSubmenu(item sinty.DbusmenuMenuitem) bool {
     sinty.DbusmenuMenuitemChildCount(item) > 0
 }
 
-fn dBusMenuAdapterFill(item sinty.DbusmenuMenuitem, menu sit.Menu, root bool) void {
+fn dBusMenuAdapterEdit(change fn(&dBusMenuFollowed) void) void {
+    dBusMenuFollowing.Edit(fn(&state dBusMenuFollowState) void capture(change) {
+        const taken = replace state.held with .None
+        const present = taken else { return }
+        var followed = present
+        change(&followed)
+        state.held = .Some($followed)
+    })
+}
+
+/// The menu of one item, kept across layouts so an open submenu follows its application.
+fn dBusMenuAdapterBranch(id i32) sit.Menu {
+    var found Option<sit.Menu> = .None
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(id, &found) {
+        discard followed.branches.Visit(format.I32(id), fn(branch dBusMenuBranch) void capture(&found) { found = .Some(branch.menu) })
+    })
+    match found {
+        Some(menu): menu
+        None: {
+            const menu = sit.NewMenu()
+            dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(id, menu) {
+                followed.branches.Set(format.I32(id), dBusMenuBranch { menu = menu signature = "" })
+            })
+            menu
+        }
+    }
+}
+
+fn dBusMenuAdapterSignature(item sinty.DbusmenuMenuitem) String {
+    var signature = "#"
     const count = sinty.DbusmenuMenuitemChildCount(item)
-    var childIndex = 0
-    while childIndex < count {
-        const child = sinty.DbusmenuMenuitemChild(item, childIndex) else { childIndex += 1 continue }
-        childIndex += 1
-        const submenu = dBusMenuAdapterIsSubmenu(child)
+    var index = 0
+    while index < count {
+        const child = sinty.DbusmenuMenuitemChild(item, index) else { break }
+        index += 1
+        signature = signature + format.I32(child.GetId()) + (if child.Enabled() { "e" } else { "d" }) + (if child.Visible() { "v" } else { "h" })
+        signature = signature + (if dBusMenuAdapterIsSubmenu(child) { "s" } else { "l" }) + child.Label()
+        match dBusMenuAdapterShortcutToAccel(child.Shortcut()) {
+            Some(accel): { signature = signature + "\t" + accel }
+            None: {}
+        }
+        signature = signature + "\n"
+    }
+    signature
+}
+
+/// Brings the menu of item up to date and returns whether its own entries changed.
+fn dBusMenuAdapterFill(item sinty.DbusmenuMenuitem, root bool) bool {
+    const menu = dBusMenuAdapterBranch(item.GetId())
+    const key = format.I32(item.GetId())
+    const signature = dBusMenuAdapterSignature(item)
+    var changed = true
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(key, signature, &changed) {
+        discard followed.branches.Edit(key, fn(&branch dBusMenuBranch) void capture(signature, &changed) {
+            changed = !text.Equal(branch.signature, signature)
+            branch.signature = text.Copy(signature)
+        })
+    })
+    if changed { menu.RemoveAll() }
+    const count = sinty.DbusmenuMenuitemChildCount(item)
+    var index = 0
+    while index < count {
+        const child = sinty.DbusmenuMenuitemChild(item, index) else { break }
+        index += 1
+        const branches = root || dBusMenuAdapterIsSubmenu(child)
+        if branches {
+            discard dBusMenuAdapterFill(child, false)
+            dBusMenuAdapterAsk(child)
+        }
+        if !changed continue
         const labelText = child.Label()
-        var label Option<String> = .None
-        if labelText != "" { label = .Some(text.Copy(labelText)) }
-        const entry = sit.NewMenuItem(label, .None)
-        var leaf = !root && !submenu
-        if leaf {
+        const entry = sit.NewMenuItem(if labelText == "" { .None } else { .Some(labelText) }, .None)
+        entry.SetAttributeValue("enabled", .Some(gvariant.Bool(child.Enabled())))
+        entry.SetAttributeValue("visible", .Some(gvariant.Bool(child.Visible())))
+        if branches {
+            entry.SetSubmenu(.Some(dBusMenuAdapterBranch(child.GetId()).AsModel()))
+        } else {
             entry.SetActionAndTargetValue(.Some("dbusmenu.activate"), .Some(gvariant.Int32(child.GetId())))
             match dBusMenuAdapterShortcutToAccel(child.Shortcut()) {
                 Some(accel): { entry.SetAttributeValue("accel", .Some(gvariant.String(accel))) }
                 None: {}
             }
         }
-        discard leaf
-        entry.SetAttributeValue("enabled", .Some(gvariant.Bool(child.Enabled())))
-        entry.SetAttributeValue("visible", .Some(gvariant.Bool(child.Visible())))
-        if root || submenu {
-            const sub = sit.NewMenu()
-            dBusMenuAdapterFill(child, sub, false)
-            entry.SetSubmenu(.Some(sub.AsModel()))
-            child.SendAboutToShow()
-        }
         menu.AppendItem(entry)
     }
+    changed
 }
 
-/// Follows the dbusmenu exported by client, starting at item or at its root.
-fn NewDBusMenuAdapter(client sinty.DbusmenuClient, item Option<sinty.DbusmenuMenuitem>, isRoot bool) DBusMenuAdapter {
-    const menu = sit.NewMenu()
-    match item {
-        Some(node): {
-            dBusMenuAdapterFill(node, menu, isRoot)
-            return DBusMenuAdapter { menu = menu }
+/// Tells the application once that the submenu of item is wanted: many fill their menus only then.
+fn dBusMenuAdapterAsk(item sinty.DbusmenuMenuitem) void {
+    const key = format.I32(item.GetId())
+    var first = false
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(key, &first) {
+        if followed.asked.Has(key) return
+        followed.asked.Set(key, true)
+        first = true
+    })
+    if first { item.SendAboutToShow() }
+}
+
+fn dBusMenuAdapterLoad(run u32) void {
+    var client Option<sinty.DbusmenuClient> = .None
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(run, &client) {
+        if followed.run != run return
+        followed.timer = 0
+        if followed.loading {
+            followed.stale = true
+            return
         }
-        None: {}
+        followed.loading = true
+        client = .Some(followed.client.Clone())
+    })
+    const source = client else { return }
+    source.Load(fn(answered bool) void capture(run) { dBusMenuAdapterLoaded(run, answered) })
+}
+
+fn dBusMenuAdapterLoaded(run u32, answered bool) void {
+    var client Option<sinty.DbusmenuClient> = .None
+    var onTop Option<sinty.Callback<sit.MenuModel>> = .None
+    var again = false
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(run, &client, &onTop, &again) {
+        if followed.run != run return
+        followed.loading = false
+        again = followed.stale
+        followed.stale = false
+        client = .Some(followed.client.Clone())
+        onTop = .Some(followed.onTop.Clone())
+    })
+    const source = client else { return }
+    const report = onTop else { return }
+    if answered {
+        match source.GetRoot() {
+            Some(root): {
+                if dBusMenuAdapterFill(root, true) { report.Call(dBusMenuAdapterBranch(root.GetId()).AsModel()) }
+            }
+            None: {}
+        }
+    } else {
+        report.Call(sit.NewMenu().AsModel())
     }
-    const rootItem = client.GetRoot() else { return DBusMenuAdapter { menu = menu } }
-    dBusMenuAdapterFill(rootItem, menu, isRoot)
-    DBusMenuAdapter { menu = menu }
+    if again { dBusMenuAdapterRefresh(run) }
+}
+
+fn dBusMenuAdapterRefresh(run u32) void {
+    dBusMenuAdapterEdit(fn(&followed dBusMenuFollowed) void capture(run) {
+        if followed.run != run || followed.timer != 0 return
+        followed.timer = sit.AddTimeout(sit.PriorityDefault(), 60, fn() bool capture(run) {
+            dBusMenuAdapterLoad(run)
+            false
+        })
+    })
+}
+
+/// Follows the dbusmenu exported by client: onTop gets the model now and again whenever its top level changes.
+fn DBusMenuAdapterFollow(client sinty.DbusmenuClient, $onTop fn(sit.MenuModel) void) void {
+    DBusMenuAdapterStop()
+    const run = dBusMenuRuns.Edit(fn(&runs u32) u32 {
+        const next = runs + 1
+        runs = next
+        next
+    })
+    const watches = client.OnChanged(fn() void capture(run) { dBusMenuAdapterRefresh(run) })
+    const callback = sinty.NewCallback<sit.MenuModel>($onTop)
+    const source = client.Clone()
+    var followed Option<dBusMenuFollowed> = .Some(dBusMenuFollowed {
+        client = source branches = col.NewMap<dBusMenuBranch>() asked = col.NewMap<bool>() watches = watches
+        timer = 0 loading = false stale = false run = run onTop = callback
+    })
+    dBusMenuFollowing.Edit(fn(&state dBusMenuFollowState) void capture(&followed) {
+        const next = replace followed with .None
+        state.held = next
+    })
+    dBusMenuAdapterLoad(run)
+}
+
+/// Releases the application followed last.
+fn DBusMenuAdapterStop() void {
+    const ended = dBusMenuFollowing.Edit(fn(&state dBusMenuFollowState) Option<dBusMenuFollowed> { replace state.held with .None })
+    const followed = ended else { return }
+    if followed.timer != 0 { discard sit.RemoveSource(followed.timer) }
+    const bus = sinty.SessionBus() else { return }
+    if followed.watches[0] != 0 { bus.Unsubscribe(followed.watches[0]) }
+    if followed.watches[1] != 0 { bus.Unsubscribe(followed.watches[1]) }
 }
