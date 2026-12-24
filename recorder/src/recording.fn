@@ -1,68 +1,49 @@
 package recorder
 
+import sit.gio as gio
+import sit
 import linux
 import sinty
 import sinty.collections as col
 import sinty.i18n
-import sit.glib
-import sit.gobject
-import sit.gst
-
-struct busWatch {
-    bus gst.Bus
-    playing u64
-    error u64
-    eos u64
-
-    fn drop(&self) void {
-        self.bus.RemoveSignalWatch()
-        gobject.Disconnect(self.bus.Pointer(), self.playing)
-        gobject.Disconnect(self.bus.Pointer(), self.error)
-        gobject.Disconnect(self.bus.Pointer(), self.eos)
-    }
-}
+import sinty.media
 
 fn watchBus(
-    graph gst.Element,
+    graph media.Element,
     emitter sinty.Emitter,
     code u64
-) Option<busWatch> {
-    const bus = match graph.GetBus() {
-        Some(found): found
-        None: { return .None }
-    }
-    const owner = gst.ElementFrom(graph.Pointer(), false)
-    const playing = gst.ConnectMessageOf(bus, "state-changed",
-        fn(message gst.Message) void capture($owner, emitter, code) {
-            if !gst.PostedBy(message, owner) return
-            match message.ParseStateChanged().Newstate {
-                Playing: emitter.Emit(code)
+) Option<media.BusWatch> {
+    const bus = graph.Bus() else { return .None }
+    const owner = graph.Share()
+    .Some(media.WatchBus($bus,
+        fn(message media.Message) void capture($owner, emitter, code) {
+            match message.Kind() {
+                StateChanged: {
+                    if message.Source() != owner.Name() return
+                    match message.NewState() {
+                        Playing: emitter.Emit(code)
+                        _: {}
+                    }
+                }
+                Error: {
+                    const detail = message.Problem()
+                    gio.Warning("", "pipeline error from " + message.Source() +
+                        ": " + detail.Text + " (" + detail.Debug + ")")
+                    emitter.EmitWith(code + 1, sinty.NewTextItem(detail.Text))
+                }
+                End: emitter.Emit(code + 2)
                 _: {}
             }
-        })
-    const error = gst.ConnectMessageOf(bus, "error",
-        fn(message gst.Message) void capture(emitter, code) {
-            const detail = gst.ErrorDiagnostic(message)
-            glib.Warning("", "pipeline error from " + detail.Source + ": " +
-                detail.Message + " (" + detail.Debug + ")")
-            emitter.EmitWith(code + 1, sinty.NewTextItem(detail.Message))
-        })
-    const eos = gst.ConnectMessageOf(bus, "eos",
-        fn(message gst.Message) void capture(emitter, code) {
-            discard message
-            emitter.Emit(code + 2)
-        })
-    bus.AddSignalWatch()
-    .Some(busWatch { bus = $bus playing = playing error = error eos = eos })
+        }))
 }
 
 fn drain(
-    graph gst.Element,
+    graph media.Element,
     emitter sinty.Emitter,
     code u64
 ) u32 {
-    discard gst.SendEos(graph)
-    glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(emitter, code) {
+    discard graph.SendEnd()
+    sit.AddTimeoutSeconds(0, 15, fn() bool capture(emitter, code) {
         emitter.Emit(code + 3)
         false
     })
@@ -95,7 +76,7 @@ struct attempt {
 
     fn receive(
         &self,
-        graph gst.Element,
+        graph media.Element,
         queue sinty.EventQueue
     ) Option<String> {
         while true {
@@ -109,13 +90,12 @@ struct attempt {
                 emit("recording " + self.path)
             }
             if event.Code == self.code + 1 {
-                const item = gobject.ObjectFrom(event.ItemPointer(), false)
-                return .Some(sinty.ItemText(item))
+                return .Some(eventText(event.Item))
             }
             if event.Code == self.code + 2 break
             if event.Code == self.code + 3 {
                 self.drainTimer = 0
-                glib.Warning("", "pipeline did not drain in time")
+                gio.Warning("", "pipeline did not drain in time")
                 break
             }
         }
@@ -145,7 +125,7 @@ struct attempt {
 
     fn play(
         &self,
-        graph gst.Element,
+        graph media.Element,
         queue sinty.EventQueue,
         encoder String,
         area geometry
@@ -164,15 +144,12 @@ struct attempt {
             Some(found): found
             None: { return .Retry(failed) }
         }
-        match graph.SetState(.Playing) {
-            Failure: {
-                discard graph.SetState(.Null)
-                return .Retry(failed)
-            }
-            _: {}
+        if !graph.SetState(.Playing) {
+            discard graph.SetState(.Null)
+            return .Retry(failed)
         }
         const problem = self.receive(graph, queue)
-        if self.drainTimer != 0 { discard glib.SourceRemove(self.drainTimer) }
+        if self.drainTimer != 0 { discard sit.RemoveSource(self.drainTimer) }
         discard watch
         discard graph.SetState(.Null)
         discard crop
@@ -186,8 +163,8 @@ struct attempt {
         plan EncoderPlan,
         audio bool
     ) outcome {
-        const graph = gst.ParseLaunch(description(plan, audio)) else error {
-            return .Retry(error.Message + "")
+        const graph = media.ParsePipeline(description(plan, audio)) else error {
+            return .Retry(error + "")
         }
         if !configure(graph, plan, self.path, session.node, audio) {
             return .Retry(i18n.Fill1(
@@ -230,7 +207,7 @@ fn runPlans(
             Retry(reason): {
                 discardOutput(path)
                 if audio {
-                    glib.Warning("", "recording with audio failed (" + reason +
+                    gio.Warning("", "recording with audio failed (" + reason +
                         "), retrying without audio")
                     audio = false
                     emit("warning " + i18n.Tr("Couldn't record system audio."))
@@ -241,10 +218,17 @@ fn runPlans(
                     return .Err(i18n.Fill1(
                         i18n.Tr("Couldn't start recording: %s"), reason))
                 }
-                glib.Warning("", "encoder " + plan.Encoder + " failed (" +
+                gio.Warning("", "encoder " + plan.Encoder + " failed (" +
                     reason + "), trying " + col.At(plans, index).Encoder)
             }
         }
     }
     .Err(noEncoder())
+}
+
+fn eventText(item Option<sinty.EventItem>) String {
+    match item {
+        Some(found): sinty.ItemText(found)
+        None: ""
+    }
 }
