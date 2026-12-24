@@ -1,0 +1,276 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.wayland
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+struct settingsIndexState {
+    loaded bool
+    stamp String
+    pages texts.List
+    entries col.Vec<SettingsEntry>
+    away bool
+    building bool
+    handler Option<own wayland.IdleHandler>
+}
+
+@threadlocal
+var settingsIndex settingsIndexState = settingsIndexState {
+    loaded = false
+    stamp = ""
+    pages = texts.NewList()
+    entries = col.NewVec<SettingsEntry>()
+    away = false
+    building = false
+    handler = .None
+}
+
+fn settingsIndexIdleId() i32 { 7 }
+fn settingsIndexIdleMs() u32 { 10000 }
+
+/// Changes with everything that changes the words of the pages: the build, the shell and the language.
+fn settingsIndexStamp() String {
+    var shell = ""
+    match gio.Stat("/proc/self/exe") {
+        Ok(info): { shell = format.U64(info.Size) + "." + format.I64(info.Mtime) }
+        Err(_): {}
+    }
+    const build = gio.GetOsInfo("BUILD_ID") else { "" }
+    const parts = ["1", build, shell, gio.Getenv("LANGUAGE"), gio.Getenv("LC_ALL"), gio.Getenv("LC_MESSAGES"), gio.Getenv("LANG")]
+    var stamp = ""
+    for part in parts { stamp = stamp + part + "|" }
+    stamp
+}
+
+fn settingsIndexPath() String {
+    gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity", "settings-index")
+}
+
+fn settingsIndexPiece(pieces col.Vec<String>, index i32) String {
+    var found = ""
+    pieces.Visit(index, fn(piece String) void capture(&found) { found = text.Copy(piece) })
+    found
+}
+
+fn settingsIndexField(value String) String {
+    texts.Replace(texts.Replace(value, "\t", " "), "\n", " ")
+}
+
+fn settingsIndexLine(entry SettingsEntry) String {
+    const kind = match entry.Kind {
+        Toggle: "toggle"
+        Launch: "launch"
+        Reveal: "reveal"
+    }
+    const hidden = if entry.Hidden { "hidden" } else { "shown" }
+    entry.PageName + "\t" + kind + "\t" + hidden + "\t" + settingsIndexField(entry.PageTitle) + "\t" + settingsIndexField(entry.Title) + "\t" +
+        settingsIndexField(entry.Subtitle) + "\t" + settingsIndexField(entry.Group)
+}
+
+fn settingsIndexEntry(line String) Option<SettingsEntry> {
+    const fields = gio.StrSplit(line, "\t")
+    if fields.Len() != 7 return .None
+    const kind = settingsIndexPiece(fields, 1)
+    var parsed SettingsEntryKind = .Reveal
+    if kind == "toggle" { parsed = .Toggle }
+    if kind == "launch" { parsed = .Launch }
+    const page = settingsIndexPiece(fields, 0)
+    .Some(SettingsEntry {
+        PageName = text.Copy(page) PageTitle = settingsIndexPiece(fields, 3) IconName = settingsGetPageIcon(page)
+        Title = settingsIndexPiece(fields, 4) Subtitle = settingsIndexPiece(fields, 5) Group = settingsIndexPiece(fields, 6)
+        Widget = .None Kind = parsed Hidden = settingsIndexPiece(fields, 2) == "hidden"
+    })
+}
+
+fn settingsIndexLoad() void {
+    if settingsIndex.With(fn(s settingsIndexState) bool { s.loaded }) return
+    const stamp = settingsIndexStamp()
+    var pages = texts.NewList()
+    var entries = col.NewVec<SettingsEntry>()
+    const saved = gio.ReadTextFile(settingsIndexPath(), 1048576) else { "" }
+    const lines = gio.StrSplit(saved, "\n")
+    if lines.Len() > 2 && settingsIndexPiece(lines, 0) == stamp {
+        const names = gio.StrSplit(settingsIndexPiece(lines, 1), "\t")
+        var at = 0
+        while at < names.Len() {
+            pages.Append(settingsIndexPiece(names, at))
+            at += 1
+        }
+        var index = 2
+        while index < lines.Len() {
+            const parsed = settingsIndexEntry(settingsIndexPiece(lines, index))
+            index += 1
+            const entry = parsed else { continue }
+            entries.Push(entry.Clone())
+        }
+    }
+    var filledPages Option<texts.List> = .Some(pages)
+    var filledEntries Option<col.Vec<SettingsEntry>> = .Some(entries)
+    settingsIndex.Edit(fn(&s settingsIndexState) void capture(stamp, &filledPages, &filledEntries) {
+        s.loaded = true
+        s.stamp = text.Copy(stamp)
+        const readPages = replace filledPages with .None
+        const readEntries = replace filledEntries with .None
+        match readPages {
+            Some(found): { s.pages = found }
+            None: {}
+        }
+        match readEntries {
+            Some(found): { s.entries = found }
+            None: {}
+        }
+    })
+}
+
+fn settingsIndexSave() void {
+    const content = settingsIndex.With(fn(s settingsIndexState) String {
+        var pieces = texts.NewList()
+        pieces.Append(text.Copy(s.stamp))
+        pieces.Append(texts.Join(s.pages, "\t"))
+        s.entries.Each(fn(index i32, entry SettingsEntry) void capture(&pieces) {
+            discard index
+            pieces.Append(settingsIndexLine(entry))
+        })
+        texts.Join(pieces, "\n")
+    })
+    const path = settingsIndexPath()
+    discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+    match gio.FileSetContents(path, bytes.FromText(content)) {
+        Ok: {}
+        Err(problem): sit.Warning("", "Settings index: " + problem.Message)
+    }
+}
+
+/// Puts the rows of one page in the index, in the order of the pages, and tells whether they changed.
+fn settingsIndexPut(pageName String, rows col.Vec<SettingsEntry>) bool {
+    settingsIndexLoad()
+    const order = settingsSearchablePages()
+    settingsIndex.Edit(fn(&s settingsIndexState) bool capture(pageName, rows, order) {
+        var before = texts.NewList()
+        s.entries.Each(fn(index i32, entry SettingsEntry) void capture(pageName, &before) {
+            discard index
+            if text.Equal(entry.PageName, pageName) { before.Append(settingsIndexLine(entry)) }
+        })
+        var after = texts.NewList()
+        rows.Each(fn(index i32, entry SettingsEntry) void capture(&after) {
+            discard index
+            after.Append(settingsIndexLine(entry))
+        })
+        const known = s.pages.Contains(pageName)
+        if known && texts.Join(before, "\n") == texts.Join(after, "\n") return false
+        if !known { s.pages.Append(text.Copy(pageName)) }
+        var merged = col.NewVec<SettingsEntry>()
+        var at = 0
+        while at < order.Len() {
+            const page = order.At(at)
+            at += 1
+            if text.Equal(page, pageName) {
+                settingsIndexPick(rows, page, &merged)
+            } else {
+                settingsIndexPick(s.entries, page, &merged)
+            }
+        }
+        s.entries = merged
+        true
+    })
+}
+
+fn settingsIndexPick(source col.Vec<SettingsEntry>, page String, &merged col.Vec<SettingsEntry>) void {
+    source.Each(fn(index i32, entry SettingsEntry) void capture(page, &merged) {
+        discard index
+        if text.Equal(entry.PageName, page) { merged.Push(settingsIndexPlain(entry)) }
+    })
+}
+
+/// The words of an entry without the widgets of its page.
+fn settingsIndexPlain(entry SettingsEntry) SettingsEntry {
+    var plain = entry.Clone()
+    plain.Widget = .None
+    plain.Action = .None
+    plain
+}
+
+/// The first page the index does not hold yet.
+fn settingsIndexMissing() Option<String> {
+    settingsIndexLoad()
+    const order = settingsSearchablePages()
+    settingsIndex.With(fn(s settingsIndexState) Option<String> capture(order) {
+        var at = 0
+        while at < order.Len() {
+            const page = order.At(at)
+            at += 1
+            if !s.pages.Contains(page) return .Some(text.Copy(page))
+        }
+        .None
+    })
+}
+
+/// SettingsSearchEntries lists what the search finds in Settings, without building any page. A page not read yet is found by its name.
+fn SettingsSearchEntries() col.Vec<SettingsEntry> {
+    settingsIndexLoad()
+    const order = settingsSearchablePages()
+    settingsIndex.With(fn(s settingsIndexState) col.Vec<SettingsEntry> capture(order) {
+        var entries = col.CloneVec(s.entries)
+        var at = 0
+        while at < order.Len() {
+            const page = order.At(at)
+            at += 1
+            if s.pages.Contains(page) continue
+            const title = settingsNavTitle(page)
+            if title == "" || title == page continue
+            entries.Push(SettingsEntry {
+                PageName = text.Copy(page) PageTitle = text.Copy(title) IconName = settingsGetPageIcon(page)
+                Title = text.Copy(title) Subtitle = "" Group = "" Widget = .None Kind = .Reveal
+            })
+        }
+        entries
+    })
+}
+
+/// StartSettingsIndex reads the pages the index misses, one at a time and only while nobody uses the computer.
+fn StartSettingsIndex() void {
+    if settingsIndexMissing().IsNone() return
+    if !wayland.IdleNotifyInit() {
+        settingsIndex.Edit(fn(&s settingsIndexState) void { s.away = true })
+        settingsIndexContinue()
+        return
+    }
+    const created = wayland.NewIdleHandler(fn(id i32, idle bool) void {
+        discard id
+        settingsIndex.Edit(fn(&s settingsIndexState) void capture(idle) { s.away = idle })
+        if idle { settingsIndexContinue() }
+    })
+    wayland.IdleWatch(settingsIndexIdleId(), settingsIndexIdleMs(), wayland.IdleInputOnlySupported(), created)
+    var pending Option<own wayland.IdleHandler> = .Some(created)
+    settingsIndex.Edit(fn(&s settingsIndexState) void capture(&pending) { s.handler = replace pending with .None })
+}
+
+fn settingsIndexContinue() void {
+    const busy = settingsIndex.Edit(fn(&s settingsIndexState) bool {
+        const was = s.building
+        s.building = true
+        was
+    })
+    if busy return
+    discard sit.AddTimeout(sit.PriorityLow(), 400, fn() bool {
+        const going = settingsIndex.With(fn(s settingsIndexState) bool { s.away })
+        const missing = settingsIndexMissing()
+        const page = missing else {
+            settingsIndex.Edit(fn(&s settingsIndexState) void { s.building = false })
+            wayland.IdleUnwatch(settingsIndexIdleId())
+            return false
+        }
+        if !going {
+            settingsIndex.Edit(fn(&s settingsIndexState) void { s.building = false })
+            return false
+        }
+        ReadSettingsPageForIndex(page)
+        true
+    })
+}
