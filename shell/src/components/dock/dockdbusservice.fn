@@ -12,12 +12,18 @@ struct DockActionInvoked {
     ActionId String
 }
 
+/// The widgets built from the suffix of an app, one for every dock that shows it.
+struct dockSuffixPlaces {
+    boxes col.Vec<sit.WidgetRef>
+}
+
 struct dockDBusState {
     created bool
     menus col.Map<sinty.Variant>
     connection Option<sinty.Bus>
     export Option<own sinty.Export>
     suffixSpecs col.Map<sinty.Variant>
+    suffixPlaces col.Map<dockSuffixPlaces>
     iconOverrides col.Map<sit.Texture>
     ownerOf col.Map<String>
     watchIds col.Map<u32>
@@ -29,6 +35,7 @@ struct dockDBusState {
 @threadlocal
 var dockDBus dockDBusState = dockDBusState {
     created = false menus = col.NewMap<sinty.Variant>() connection = .None export = .None suffixSpecs = col.NewMap<sinty.Variant>()
+    suffixPlaces = col.NewMap<dockSuffixPlaces>()
     iconOverrides = col.NewMap<sit.Texture>() ownerOf = col.NewMap<String>() watchIds = col.NewMap<u32>() ownId = 0
     changed = sinty.NewHandlersOf<String>() actionInvoked = sinty.NewHandlersOf<DockActionInvoked>()
 }
@@ -45,6 +52,41 @@ fn dockDBusXml() String {
         "<method name=\"ClearMenu\"><arg type=\"s\" name=\"app_id\" direction=\"in\"/></method>" +
         "<signal name=\"ActionInvoked\"><arg type=\"s\" name=\"app_id\"/><arg type=\"s\" name=\"action_id\"/></signal>" +
         "</interface></node>"
+}
+
+/// Whether two suffixes hold the same rings and labels, so that the widgets of one can show the other.
+fn dockSuffixSameShape(old sinty.Variant, next sinty.Variant) bool {
+    if !old.Is("a(sa{sv})") || !next.Is("a(sa{sv})") || old.Len() != next.Len() return false
+    var index = 0
+    while index < next.Len() {
+        const first = old.At(index)
+        const second = next.At(index)
+        index += 1
+        const kind = second.At(0).Text()
+        if !text.Equal(first.At(0).Text(), kind) return false
+        if kind != "circular_progress" && kind != "label" && kind != "badge" return false
+        if dockLookupStringOr(first.At(1), "id", "") != dockLookupStringOr(second.At(1), "id", "") return false
+        if dockLookupDouble(first.At(1), "diameter", 30.0) != dockLookupDouble(second.At(1), "diameter", 30.0) return false
+    }
+    true
+}
+
+fn dockRefreshSuffixPart(widget sit.WidgetRef, kind String, props sinty.Variant) void {
+    if kind == "circular_progress" {
+        dockFillRing(sinty.CircularProgressFrom(widget), props)
+    } else {
+        match widget.AsLabel() {
+            Some(label): label.SetLabel(dockLookupStringOr(props, "label", ""))
+            None: {}
+        }
+    }
+    dockSetTooltip(widget, dockLookupString(props, "tooltip"))
+}
+
+fn dockFillRing(ring sinty.CircularProgress, props sinty.Variant) void {
+    ring.SetFraction(dockLookupDouble(props, "fraction", 0.0))
+    ring.SetLabel(dockLookupStringOr(props, "label", ""))
+    ring.SetColor(dockLookupStringOr(props, "color", ""))
 }
 
 /// The dev.sinty.Dock service: apps put a few widgets in the suffix slot of their own dock item, override its icon
@@ -282,16 +324,64 @@ struct DockDBusService {
     fn CreateSuffixWidget(self, appId String) Option<sit.WidgetRef> {
         const nid = dockNormalizeId(appId)
         const spec = self.suffixSpec(nid) else { return .None }
-        .Some(self.buildWidgetFromSpec(nid, spec))
+        const built = self.buildWidgetFromSpec(nid, spec)
+        self.change(fn(&state dockDBusState) void capture(nid, built) {
+            if !state.suffixPlaces.Has(nid) {
+                state.suffixPlaces.Set(text.Copy(nid), dockSuffixPlaces { boxes = col.NewVec<sit.WidgetRef>() })
+            }
+            discard state.suffixPlaces.Edit(nid, fn(&places dockSuffixPlaces) void capture(built) { places.boxes.Push(built) })
+        })
+        .Some(built)
+    }
+
+    /// Stores the suffix of an app and shows it: in the widgets it has when only their values changed, else in new ones.
+    fn putSuffix(self, nid String, spec sinty.Variant) void {
+        const before = self.suffixSpec(nid)
+        self.change(fn(&state dockDBusState) void capture(nid, spec) { state.suffixSpecs.Set(text.Copy(nid), spec.Copy()) })
+        match before {
+            Some(old): {
+                if dockSuffixSameShape(old, spec) && self.refreshSuffix(nid, spec) return
+            }
+            None: {}
+        }
+        self.emitChanged(nid)
+    }
+
+    fn refreshSuffix(self, nid String, spec sinty.Variant) bool {
+        var live = col.NewVec<sit.WidgetRef>()
+        self.change(fn(&state dockDBusState) void capture(nid, &live) {
+            discard state.suffixPlaces.Edit(nid, fn(&places dockSuffixPlaces) void capture(&live) {
+                var kept = col.NewVec<sit.WidgetRef>()
+                places.boxes.Each(fn(index i32, box sit.WidgetRef) void capture(&kept, &live) {
+                    discard index
+                    if !box.IsAlive() || box.GetParent().IsNone() return
+                    kept.Push(box)
+                    live.Push(box)
+                })
+                places.boxes = kept
+            })
+        })
+        if live.Len() == 0 return false
+        live.Each(fn(at i32, box sit.WidgetRef) void capture(spec) {
+            discard at
+            var child = box.GetFirstChild()
+            var index = 0
+            while index < spec.Len() {
+                const widget = child else { return }
+                const entry = spec.At(index)
+                dockRefreshSuffixPart(widget, entry.At(0).Text(), entry.At(1))
+                child = widget.GetNextSibling()
+                index += 1
+            }
+        })
+        true
     }
 
     /// SetSuffix: widgets is an array of (kind, props) pairs that replaces what the app set before.
     fn SetSuffix(self, appId String, widgets sinty.Variant, sender String) void {
         const nid = dockNormalizeId(appId)
-        const kept = widgets.Copy()
-        self.change(fn(&state dockDBusState) void capture(nid, kept) { state.suffixSpecs.Set(text.Copy(nid), kept.Copy()) })
         self.trackOwner(nid, sender)
-        self.emitChanged(nid)
+        self.putSuffix(nid, widgets)
     }
 
     /// UpdateWidget: merges props into the widget whose id is widgetId.
@@ -332,9 +422,7 @@ struct DockDBusService {
             }
             builder.Add(sinty.VariantTuple2(sinty.VariantText(kind), merged.End()))
         }
-        const updated = builder.End()
-        self.change(fn(&state dockDBusState) void capture(nid, updated) { state.suffixSpecs.Set(text.Copy(nid), updated.Copy()) })
-        self.emitChanged(nid)
+        self.putSuffix(nid, builder.End())
     }
 
     fn ClearSuffix(self, appId String) void {
@@ -508,9 +596,7 @@ struct DockDBusService {
         const tooltip = dockLookupString(props, "tooltip")
         if kind == "circular_progress" {
             const cp = sinty.NewCircularProgress(sinty.TruncateToInt(dockLookupDouble(props, "diameter", 30.0)))
-            cp.SetFraction(dockLookupDouble(props, "fraction", 0.0))
-            cp.SetLabel(dockLookupStringOr(props, "label", ""))
-            cp.SetColor(dockLookupStringOr(props, "color", ""))
+            dockFillRing(cp, props)
             dockSetTooltip(cp.Widget, tooltip)
             return .Some(cp.Widget)
         }
