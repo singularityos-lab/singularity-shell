@@ -104,6 +104,10 @@ static char display_name[256] = "";
 static bool auth_broker = false;
 static bool auth_pin = false;
 
+static LoginUiAccess access_options;
+static LoginUiRect access_hit;
+static bool access_focused = false;
+static char said_status[128] = "";
 static LoginUiKeypad keypad;
 static LoginUiPattern pattern;
 static SintyUnlockState quick = {0};
@@ -111,11 +115,27 @@ static bool pattern_mode = false;
 static int keypad_page = -1;
 static LoginUiGesture gesture;
 static bool keypad_shown = false;
+static bool keypad_docked = false;
 static int surface_h = 0;
 
 static void render_output(struct lock_output *o);
 
+static const char *auth_label(void) {
+    return auth_broker ? (pattern_mode ? "Pattern" : auth_pin ? "PIN" : "Passphrase") : NULL;
+}
+
+static void say_field(void) {
+    char text[600];
+    snprintf(text, sizeof text, "Screen locked. %s. %s, text field.",
+             display_name[0] ? display_name : username, auth_label() ? auth_label() : "Password");
+    loginui_access_say(&access_options, text);
+}
+
 static void render_all(void) {
+    if (strcmp(said_status, status_text) != 0) {
+        snprintf(said_status, sizeof said_status, "%s", status_text);
+        loginui_access_say(&access_options, status_text);
+    }
     for (struct lock_output *o = outputs; o; o = o->next)
         if (o->configured) render_output(o);
 }
@@ -142,10 +162,11 @@ static void load_assets(void) {
         uri = g_settings_get_string(s, "background-picture-uri");
         g_object_unref(s);
     }
-    if (uri && uri[0]) {
-        bg_surface = loginui_load_wallpaper(uri, 960);
+    const char *wallpaper = uri && uri[0] ? uri : loginui_default_wallpaper();
+    if (wallpaper) {
+        bg_surface = loginui_load_wallpaper(wallpaper, 960);
         bg_sharp_surface = loginui_load_image(
-            g_str_has_prefix(uri, "file://") ? uri + 7 : uri, 1920, 1920);
+            g_str_has_prefix(wallpaper, "file://") ? wallpaper + 7 : wallpaper, 1920, 1920);
     }
     g_free(uri);
 
@@ -165,6 +186,7 @@ static void draw_text_ellipsized(cairo_t *cr, const char *desc, const char *text
                                  LoginUiColor color) {
     PangoLayout *layout = pango_cairo_create_layout(cr);
     PangoFontDescription *fd = pango_font_description_from_string(desc);
+    pango_font_description_set_family(fd, loginui_font_family());
     pango_layout_set_font_description(layout, fd);
     pango_font_description_free(fd);
     pango_layout_set_text(layout, text, -1);
@@ -463,7 +485,8 @@ static void render_output(struct lock_output *o) {
     cairo_t *cr;
     struct loginui_buffer *b = loginui_pool_buffer(shm, o->pool, 2, o->width * s, o->height * s, &cr);
     if (!b) return;
-    cairo_scale(cr, s, s);
+    double ui = loginui_access_scale(&access_options);
+    cairo_scale(cr, s * ui, s * ui);
 
     time_t now = time(NULL);
     struct tm tm; localtime_r(&now, &tm);
@@ -472,8 +495,8 @@ static void render_output(struct lock_output *o) {
     strftime(dbuf, sizeof dbuf, "%A, %B %e", &tm);
 
     LoginUiState st = {0};
-    st.width = (int)o->width;
-    st.height = (int)o->height;
+    st.width = (int)(o->width / ui);
+    st.height = (int)(o->height / ui);
     st.username = display_name[0] ? display_name : (username[0] ? username : NULL);
     st.time_str = tbuf;
     st.date_str = dbuf;
@@ -484,7 +507,8 @@ static void render_output(struct lock_output *o) {
     st.status_error = status_error;
     /* On Sinty OS the unlock field takes a PIN, not a password (the recoverd
      * broker socket is the tell that we authenticate via the PIN daemon). */
-    st.auth_label = auth_broker ? (pattern_mode ? "Pattern" : auth_pin ? "PIN" : "Passphrase") : NULL;
+    st.auth_label = auth_label();
+    st.field_unfocused = access_focused || access_options.open;
     if (pattern_mode) {
         st.pattern = &pattern;
         st.pattern_fallback = auth_pin ? "Use PIN" : "Use passphrase";
@@ -493,9 +517,10 @@ static void render_output(struct lock_output *o) {
     }
     bool animating = apply_motion(&st);
 
-    surface_h = (int)o->height;
-    keypad_shown = loginui_compact(st.width, st.height) && (touch || !keyboard || pattern_mode);
-    if (keypad_shown) {
+    surface_h = st.height;
+    keypad_shown = loginui_compact(st.width, st.height) && (touch || !keyboard || pattern_mode || access_options.on[LOGINUI_ACCESS_KEYBOARD]);
+    keypad_docked = !loginui_compact(st.width, st.height) && access_options.on[LOGINUI_ACCESS_KEYBOARD] && !pattern_mode;
+    if (keypad_shown || keypad_docked) {
         LoginUiKeypadPage page = auth_broker && auth_pin ? LOGINUI_KEYPAD_DIGITS : LOGINUI_KEYPAD_LETTERS;
         if ((int)page != keypad_page) {
             keypad_page = (int)page;
@@ -503,7 +528,7 @@ static void render_output(struct lock_output *o) {
         }
     }
     st.cover = keypad_shown ? gesture.cover : 0.0;
-    st.keypad = keypad_shown && !pattern_mode ? &keypad : NULL;
+    st.keypad = (keypad_shown || keypad_docked) && !pattern_mode ? &keypad : NULL;
 
     double card_x, card_y, card_w, card_h;
     loginui_render(cr, &st, &card_x, &card_y, &card_w, &card_h);
@@ -528,6 +553,19 @@ static void render_output(struct lock_output *o) {
             cairo_paint_with_alpha(cr, alpha);
         }
         if (keypad_shown && extras < 0.5) o->mb_valid = false;
+    }
+
+    if (st.content_fade < 1.0) {
+        double r = 18, cx = st.width - 36, cy = 36;
+        cairo_push_group(cr);
+        loginui_surface(cr, cx - r, cy - r, 2 * r, 2 * r, r);
+        loginui_access_glyph(cr, cx, cy, r, loginui_style()->text);
+        if (access_focused && !access_options.open)
+            loginui_access_focus_ring(cr, cx - r, cy - r, 2 * r, 2 * r, r);
+        loginui_access_render(cr, &access_options, st.width - 16, cy + r + 8, st.width, st.height);
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, 1.0 - st.content_fade);
+        access_hit = (LoginUiRect){ cx - r, cy - r, 2 * r, 2 * r };
     }
 
     cairo_destroy(cr);
@@ -775,6 +813,7 @@ static void leave_pattern(void) {
 static void type_text(const char *text, size_t n) {
     if ((unsigned char)text[0] < 0x20 || password_len + n >= sizeof password - 1) return;
     leave_pattern();
+    loginui_access_say(&access_options, "star");
     memcpy(password + password_len, text, n);
     password_len += n;
     status_text[0] = '\0';
@@ -782,6 +821,7 @@ static void type_text(const char *text, size_t n) {
 }
 
 static void erase_last(void) {
+    if (password_len > 0) loginui_access_say(&access_options, "deleted");
     while (password_len > 0 && ((unsigned char)password[password_len - 1] & 0xC0) == 0x80)
         password[--password_len] = '\0';
     if (password_len > 0) password[--password_len] = '\0';
@@ -841,6 +881,63 @@ static void kb_modifiers(void *d, struct wl_keyboard *kb, uint32_t s,
 }
 static void kb_repeat(void *d, struct wl_keyboard *kb, int32_t rate, int32_t delay) {}
 
+static void toggle_access(int option) {
+    if (!loginui_access_toggle(&access_options, option)) return;
+    loginui_access_save_desktop(&access_options, (LoginUiAccessOption)option);
+    load_motion();
+    if (option == LOGINUI_ACCESS_READER && access_options.on[option] && !access_options.open) say_field();
+    render_all();
+}
+
+static bool modifier(const char *name) {
+    return xkb_state_mod_name_is_active(xkb_state, name, XKB_STATE_MODS_EFFECTIVE) > 0;
+}
+
+static bool access_key(xkb_keysym_t sym) {
+    int option = loginui_access_shortcut(sym, modifier(XKB_MOD_NAME_LOGO), modifier(XKB_MOD_NAME_ALT));
+    if (option >= 0) {
+        toggle_access(option);
+        return true;
+    }
+    switch (loginui_access_key(&access_options, sym, modifier(XKB_MOD_NAME_SHIFT), &option)) {
+    case LOGINUI_ACCESS_KEY_TOGGLE: toggle_access(option); return true;
+    case LOGINUI_ACCESS_KEY_CLOSED: say_field(); access_focused = false; render_all(); return true;
+    case LOGINUI_ACCESS_KEY_USED: render_all(); return true;
+    default: break;
+    }
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
+        access_focused = !access_focused;
+        if (access_focused) loginui_access_say(&access_options, "Accessibility, button.");
+        else say_field();
+        render_all();
+        return true;
+    }
+    if (!access_focused) return false;
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
+        loginui_access_open(&access_options, true, true);
+        render_all();
+        return true;
+    }
+    if (xkb_keysym_to_utf32(sym) != 0) access_focused = false;
+    return false;
+}
+
+static bool access_press(double x, double y) {
+    bool on_button = x >= access_hit.x && x <= access_hit.x + access_hit.w &&
+                     y >= access_hit.y && y <= access_hit.y + access_hit.h;
+    if (!access_options.open) {
+        if (!on_button || access_hit.w <= 0) return false;
+        loginui_access_open(&access_options, true, false);
+        render_all();
+        return true;
+    }
+    int option = loginui_access_option_at(&access_options, x, y);
+    if (option >= 0) toggle_access(option);
+    else if (!loginui_access_contains(&access_options, x, y)) loginui_access_open(&access_options, false, false);
+    render_all();
+    return true;
+}
+
 static bool super_draw_key(uint32_t key, uint32_t state);
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
                    uint32_t time, uint32_t key, uint32_t state) {
@@ -859,6 +956,7 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     if (loginui_gesture_covered(&gesture, keypad_shown) && sym != XKB_KEY_XF86AudioPlay && sym != XKB_KEY_XF86AudioPause
             && sym != XKB_KEY_XF86AudioNext && sym != XKB_KEY_XF86AudioPrev)
         set_cover(0.0);
+    if (access_key(sym)) return;
 
     switch (sym) {
     case XKB_KEY_Return:
@@ -895,6 +993,10 @@ static const struct wl_keyboard_listener keyboard_listener = {
 };
 
 /* ── Pointer and touch ───────────────────────────────────────────────────── */
+
+static double to_ui(wl_fixed_t v) {
+    return wl_fixed_to_double(v) / loginui_access_scale(&access_options);
+}
 
 static struct lock_output *output_for(struct wl_surface *sf) {
     for (struct lock_output *o = outputs; o; o = o->next)
@@ -942,6 +1044,17 @@ static bool pattern_reachable(void) {
 
 static void input_press(struct lock_output *o, double x, double y) {
     if (anim_phase == PHASE_LEAVE) return;
+    if (access_press(x, y)) {
+        gesture.last_input = now_s();
+        return;
+    }
+    if (keypad_docked) {
+        gesture.last_input = now_s();
+        keypad.pressed = loginui_keypad_key_at(&keypad, x, y);
+        if (keypad.pressed >= 0) render_all();
+        else media_click(o, x, y);
+        return;
+    }
     if (pattern_reachable()) {
         if (loginui_pattern_link_at(&pattern, x, y)) {
             leave_pattern();
@@ -969,6 +1082,7 @@ static void input_press(struct lock_output *o, double x, double y) {
 }
 
 static void input_motion(double x, double y) {
+    if (keypad_docked || access_options.open) return;
     if (pattern.tracking) {
         int before = pattern.n;
         loginui_pattern_motion(&pattern, x, y);
@@ -997,6 +1111,14 @@ static void input_release(double x, double y) {
         return;
     }
     int key = -1;
+    if (keypad_docked) {
+        key = keypad.pressed;
+        keypad.pressed = -1;
+        if (key < 0) return;
+        if (anim_phase != PHASE_LEAVE && loginui_keypad_key_at(&keypad, x, y) == key) keypad_activate(key);
+        render_all();
+        return;
+    }
     switch (loginui_gesture_release(&gesture, &keypad, keypad_shown, x, y, now_s(), &key)) {
     case LOGINUI_GESTURE_REDRAW: render_all(); break;
     case LOGINUI_GESTURE_KEY: if (anim_phase != PHASE_LEAVE) keypad_activate(key); break;
@@ -1042,15 +1164,15 @@ static bool super_draw_key(uint32_t key, uint32_t state) {
 static void pt_enter(void *d, struct wl_pointer *p, uint32_t serial,
                      struct wl_surface *sf, wl_fixed_t sx, wl_fixed_t sy) {
     ptr_output = output_for(sf);
-    ptr_x = wl_fixed_to_double(sx);
-    ptr_y = wl_fixed_to_double(sy);
+    ptr_x = to_ui(sx);
+    ptr_y = to_ui(sy);
 }
 static void pt_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *sf) {
     ptr_output = NULL;
 }
 static void pt_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
-    ptr_x = wl_fixed_to_double(sx);
-    ptr_y = wl_fixed_to_double(sy);
+    ptr_x = to_ui(sx);
+    ptr_y = to_ui(sy);
     if (super_held && !super_drawing) super_draw_begin();
     input_motion(ptr_x, ptr_y);
 }
@@ -1075,8 +1197,8 @@ static void tc_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time,
                     struct wl_surface *sf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     if (gesture.touch_id >= 0) return;
     gesture.touch_id = id;
-    gesture.touch_x = wl_fixed_to_double(x);
-    gesture.touch_y = wl_fixed_to_double(y);
+    gesture.touch_x = to_ui(x);
+    gesture.touch_y = to_ui(y);
     input_press(output_for(sf), gesture.touch_x, gesture.touch_y);
 }
 static void tc_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id) {
@@ -1086,8 +1208,8 @@ static void tc_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, i
 }
 static void tc_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     if (id != gesture.touch_id) return;
-    gesture.touch_x = wl_fixed_to_double(x);
-    gesture.touch_y = wl_fixed_to_double(y);
+    gesture.touch_x = to_ui(x);
+    gesture.touch_y = to_ui(y);
     input_motion(gesture.touch_x, gesture.touch_y);
 }
 static void tc_frame(void *d, struct wl_touch *t) {}
@@ -1225,7 +1347,9 @@ int main(int argc, char **argv) {
     auth_pin = secret_is_pin();
     quick_refresh();
     load_assets();
+    loginui_access_load_desktop(&access_options);
     load_motion();
+    say_field();
     start_phase(PHASE_ENTER, MOTION_PAGE_MS);
 
     display = wl_display_connect(NULL);
