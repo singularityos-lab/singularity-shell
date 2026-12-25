@@ -435,6 +435,7 @@ elif get_option('binary')
     ['recorder', 'recorder', 'bindir'],
   ]
     name = 'singularity-' + program[1]
+    run_command('foundation', 'package', 'prepare', meson.current_source_dir(), check: true)
     built = custom_target(name,
       output: name,
       command: [foundationc, 'build', meson.current_source_dir() / program[0],
