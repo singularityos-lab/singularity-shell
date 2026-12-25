@@ -1,9 +1,117 @@
 package shell
 
-import sit.gio as gio
+import sinty
+import sinty.collections as col
 import sit
+import sit.gio as gio
+import std.text
 
-/// AccessibilityManager.screen_reader_available: whether orca is installed.
+/// Whether a program that reads the screen aloud is installed.
 fn AccessibilityManagerScreenReaderAvailable() bool {
-    gio.FindProgramInPath("orca") != ""
+    screenReaderBinary() != "" || gio.FindProgramInPath("orca") != ""
+}
+
+fn screenReaderBinary() String {
+    const binary = ResolveCompanionBin("sinty-screen-reader")
+    if gio.PathIsAbsolute(binary) return binary
+    gio.FindProgramInPath(binary)
+}
+
+struct screenReaderState {
+    started bool
+    settings Option<gio.Settings>
+    process Option<sinty.CommandProcess>
+    generation u32
+}
+
+@threadlocal
+var screenReader screenReaderState = screenReaderState {
+    started = false
+    settings = .None
+    process = .None
+    generation = 0
+}
+
+/// Returns the manager of the screen reader, which follows screen-reader-enabled.
+fn ScreenReaderManagerDefault() ScreenReaderManager {
+    const fresh = screenReader.Edit(fn(&s screenReaderState) bool {
+        if s.started return false
+        s.started = true
+        true
+    })
+    const manager = ScreenReaderManager {}
+    if !fresh || gio.SettingsSchemaLookup("org.gnome.desktop.a11y.applications").IsNone() return manager
+    const settings = gio.NewSettings("org.gnome.desktop.a11y.applications")
+    screenReader.Edit(fn(&s screenReaderState) void capture(settings) { s.settings = .Some(settings) })
+    discard settings.OnChanged("screen-reader-enabled", fn(key String) void capture(manager) {
+        discard key
+        manager.sync()
+    })
+    manager.sync()
+    manager
+}
+
+/// ScreenReaderManager: runs sinty-screen-reader while screen-reader-enabled is on.
+struct ScreenReaderManager {
+    fn enabled(self) bool {
+        const settings = screenReader.Edit(fn(&s screenReaderState) Option<gio.Settings> { s.settings }) else { return false }
+        settings.GetBoolean("screen-reader-enabled")
+    }
+
+    fn sync(self) void {
+        if SafeModeDefault().Allows(.ScreenReader) && self.enabled() {
+            self.start()
+            return
+        }
+        self.stop()
+    }
+
+    fn process(self) Option<sinty.CommandProcess> {
+        screenReader.Edit(fn(&s screenReaderState) Option<sinty.CommandProcess> {
+            match handControlCopyProcess(s.process) {
+                Some(found): .Some(found)
+                None: .None
+            }
+        })
+    }
+
+    fn start(self) void {
+        if self.process().IsSome() return
+        const binary = screenReaderBinary()
+        if binary == "" return
+        const generation = screenReader.Edit(fn(&s screenReaderState) u32 {
+            s.generation += 1
+            s.generation
+        })
+        var argv = col.NewVec<String>()
+        argv.Push(text.Copy(binary))
+        const started = sinty.LaunchSubprocess(argv, 8, gio.ProcessEnvironment()) else problem {
+            sit.Warning("", "Could not start the screen reader: " + problem)
+            return
+        }
+        const kept = started.Clone()
+        screenReader.Edit(fn(&s screenReaderState) void capture(kept) { s.process = .Some(kept.Clone()) })
+        const manager = ScreenReaderManager {}
+        started.WaitStatus(fn(code i32, reason String) void capture(manager, generation) {
+            discard code
+            if reason != "" { sit.Warning("", "Screen reader: " + reason) }
+            const current = screenReader.Edit(fn(&s screenReaderState) u32 { s.generation })
+            if current != generation return
+            screenReader.Edit(fn(&s screenReaderState) void { s.process = .None })
+            // FCS4001: the timer ends by itself.
+            discard sit.AddTimeoutSeconds(0, 2, fn() bool capture(manager) {
+                manager.sync()
+                false
+            })
+        })
+    }
+
+    fn stop(self) void {
+        const running = self.process() else { return }
+        screenReader.Edit(fn(&s screenReaderState) void {
+            s.generation += 1
+            s.process = .None
+        })
+        running.Terminate()
+    }
 }
