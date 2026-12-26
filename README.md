@@ -1,10 +1,10 @@
-# Singularity Shell
+# Sinty Shell
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-The desktop shell for the Singularity Desktop Environment: the panel, dock,
+The desktop shell for the Sinty Desktop Environment: the panel, dock,
 overview, sidebar, notifications, run dialog, app switcher, lock screen, and
 the compositor integration that drives `labwc`.
 
