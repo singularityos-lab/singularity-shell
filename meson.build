@@ -566,7 +566,7 @@ if get_option('power-helper')
   )
 endif
 
-install_data('data/icons/singularity-account-secure-mail.svg',
+install_data('data/icons/singularity-account-secure-mail.svg', 'data/icons/singularity-cpak.svg',
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps'
 )
 
