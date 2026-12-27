@@ -7,6 +7,7 @@ import sinty.collections as col
 import sit
 import sit.gio as gio
 import std.bytes
+import std.collections
 import std.concurrent
 import std.text
 import texts
@@ -237,71 +238,159 @@ fn remoteSearch(info RemoteSearchProviderInfo, query String, cancellation Option
     const held = info.Clone()
     const termsKeep = terms.Copy()
     const cancelOwned = remoteSearchCopyCancellation(cancellation)
-    bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), method, parameters, 0, remoteSearchQueryTimeoutMs(),
-        fn(reply Option<sinty.Variant>, problem String) void capture($held, $termsKeep, $cancelOwned, bus, $done) {
-            if remoteSearchCancelled(cancelOwned) {
+    const asked = text.Copy(method)
+    const arguments = parameters.Copy()
+    bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), method, parameters, remoteSearchNoAutoStart(), remoteSearchQueryTimeoutMs(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($held, $termsKeep, $cancelOwned, $asked, $arguments, bus, $done) {
+            if reply.IsSome() || !remoteSearchNotRunning(problem) {
+                remoteSearchAnswer(held, termsKeep, cancelOwned, bus, reply, problem, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+                return
+            }
+            const infoStart = held.Clone()
+            const termsStart = termsKeep.Copy()
+            const cancelStart = remoteSearchCopyCancellation(cancelOwned)
+            const askedStart = text.Copy(asked)
+            const argumentsStart = arguments.Copy()
+            discard sit.AddTimeout(sit.PriorityDefaultIdle(), remoteSearchStartDelayMs(), fn() bool capture($infoStart, $termsStart, $cancelStart, $askedStart, $argumentsStart, bus, $done) {
+                remoteSearchQueue(infoStart, termsStart, cancelStart, bus, askedStart, argumentsStart, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+                false
+            })
+        })
+}
+
+fn remoteSearchNoAutoStart() u32 { 1 }
+
+/// How long the query rests before an app that is not running is started for it.
+fn remoteSearchStartDelayMs() u32 { 300 }
+
+fn remoteSearchStartsAtOnce() i32 { 2 }
+
+fn remoteSearchNotRunning(problem String) bool {
+    text.Contains(problem, "NameHasNoOwner") || text.Contains(problem, "ServiceUnknown")
+}
+
+struct remoteSearchLine {
+    waiting own collections.Queue<fn() void>
+    running i32
+}
+
+@threadlocal
+var remoteSearchStarts remoteSearchLine = remoteSearchLine { waiting = collections.NewQueue<fn() void>() running = 0 }
+
+/// Asks an app that has to start first, in line behind the ones starting now.
+fn remoteSearchQueue(info RemoteSearchProviderInfo, terms texts.List, cancellation Option<concurrent.Cancellation>, bus sinty.Bus, method String, parameters sinty.Variant, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    if remoteSearchCancelled(cancellation) {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    const held = info.Clone()
+    const termsKeep = terms.Copy()
+    const cancelOwned = remoteSearchCopyCancellation(cancellation)
+    const asked = text.Copy(method)
+    const arguments = parameters.Copy()
+    var job Option<fn() void> = .Some(fn() void capture($held, $termsKeep, $cancelOwned, $asked, $arguments, bus, $done) {
+        if remoteSearchCancelled(cancelOwned) {
+            remoteSearchLeave()
+            done(col.NewVec<sinty.SearchResult>())
+            return
+        }
+        const infoReply = held.Clone()
+        const termsReply = termsKeep.Copy()
+        const cancelReply = remoteSearchCopyCancellation(cancelOwned)
+        bus.CallWith(held.BusName, held.ObjectPath, remoteSearchIface(), asked, arguments, 0, remoteSearchQueryTimeoutMs(),
+            fn(reply Option<sinty.Variant>, problem String) void capture($infoReply, $termsReply, $cancelReply, bus, $done) {
+                remoteSearchLeave()
+                remoteSearchAnswer(infoReply, termsReply, cancelReply, bus, reply, problem, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+            })
+    })
+    remoteSearchStarts.Edit(fn(&line remoteSearchLine) void capture(&job) {
+        const moved = replace job with .None
+        const added = moved else { return }
+        line.waiting.Enqueue($added)
+    })
+    remoteSearchAdvance()
+}
+
+fn remoteSearchLeave() void {
+    remoteSearchStarts.Edit(fn(&line remoteSearchLine) void { line.running -= 1 })
+    remoteSearchAdvance()
+}
+
+fn remoteSearchAdvance() void {
+    const next = remoteSearchStarts.Edit(fn(&line remoteSearchLine) Option<fn() void> {
+        if line.running >= remoteSearchStartsAtOnce() return .None
+        const taken = line.waiting.Dequeue()
+        if taken.IsSome() { line.running += 1 }
+        taken
+    })
+    const job = next else { return }
+    job()
+    remoteSearchAdvance()
+}
+
+fn remoteSearchAnswer(info RemoteSearchProviderInfo, terms texts.List, cancellation Option<concurrent.Cancellation>, bus sinty.Bus, reply Option<sinty.Variant>, problem String, $done fn($col.Vec<sinty.SearchResult>) void) void {
+    if remoteSearchCancelled(cancellation) {
+        done(col.NewVec<sinty.SearchResult>())
+        return
+    }
+    match reply {
+        None: {
+            sit.Warning("", "Search provider " + info.Name + " error: " + problem)
+            done(col.NewVec<sinty.SearchResult>())
+        }
+        Some(value): {
+            const ids = value.At(0).Strings()
+            remoteSearchRemember(info.Id, terms, ids)
+            if ids.Len() == 0 {
                 done(col.NewVec<sinty.SearchResult>())
                 return
             }
-            match reply {
-                None: {
-                    sit.Warning("", "Search provider " + held.Name + " error: " + problem)
-                    done(col.NewVec<sinty.SearchResult>())
-                }
-                Some(value): {
-                    const ids = value.At(0).Strings()
-                    remoteSearchRemember(held.Id, termsKeep, ids)
-                    if ids.Len() == 0 {
+            var wanted = texts.NewList()
+            var index = 0
+            while index < ids.Len() && index < remoteSearchMaxResults() {
+                wanted.Append(ids.At(index))
+                index += 1
+            }
+            const heldInner = info.Clone()
+            const termsInner = terms.Copy()
+            const cancelInner = remoteSearchCopyCancellation(cancellation)
+            bus.CallWith(info.BusName, info.ObjectPath, remoteSearchIface(), "GetResultMetas",
+                sinty.VariantTuple1(sinty.VariantStrings(wanted)), 0, remoteSearchQueryTimeoutMs(),
+                fn(metasReply Option<sinty.Variant>, metasProblem String) void capture($heldInner, $termsInner, $cancelInner, $done) {
+                    if remoteSearchCancelled(cancelInner) {
                         done(col.NewVec<sinty.SearchResult>())
                         return
                     }
-                    var wanted = texts.NewList()
-                    var index = 0
-                    while index < ids.Len() && index < remoteSearchMaxResults() {
-                        wanted.Append(ids.At(index))
-                        index += 1
-                    }
-                    const heldInner = held.Clone()
-                    const termsInner = termsKeep.Copy()
-                    const cancelInner = remoteSearchCopyCancellation(cancelOwned)
-                    bus.CallWith(held.BusName, held.ObjectPath, remoteSearchIface(), "GetResultMetas",
-                        sinty.VariantTuple1(sinty.VariantStrings(wanted)), 0, remoteSearchQueryTimeoutMs(),
-                        fn(metasReply Option<sinty.Variant>, metasProblem String) void capture($heldInner, $termsInner, $cancelInner, $done) {
-                            if remoteSearchCancelled(cancelInner) {
-                                done(col.NewVec<sinty.SearchResult>())
-                                return
-                            }
-                            match metasReply {
-                                None: {
-                                    sit.Warning("", "Search provider " + heldInner.Name + " error: " + metasProblem)
-                                    done(col.NewVec<sinty.SearchResult>())
-                                }
-                                Some(metasValue): {
-                                    const metas = metasValue.At(0)
-                                    var results = col.NewVec<sinty.SearchResult>()
-                                    var images = col.NewVec<remotePreviewImage>()
-                                    var position = 0
-                                    while position < metas.Len() {
-                                        match remoteBuildResult(heldInner, metas.At(position), termsInner, position) {
-                                            Some(built): {
-                                                const remoteBuilt { result as builtResult image as builtImage large as builtLarge } = built
-                                                match builtImage {
-                                                    Some(image): images.Push(remotePreviewImage { index = results.Len() path = text.Copy(image) large = builtLarge })
-                                                    None: {}
-                                                }
-                                                results.Push($builtResult)
-                                            }
+                    match metasReply {
+                        None: {
+                            sit.Warning("", "Search provider " + heldInner.Name + " error: " + metasProblem)
+                            done(col.NewVec<sinty.SearchResult>())
+                        }
+                        Some(metasValue): {
+                            const metas = metasValue.At(0)
+                            var results = col.NewVec<sinty.SearchResult>()
+                            var images = col.NewVec<remotePreviewImage>()
+                            var position = 0
+                            while position < metas.Len() {
+                                match remoteBuildResult(heldInner, metas.At(position), termsInner, position) {
+                                    Some(built): {
+                                        const remoteBuilt { result as builtResult image as builtImage large as builtLarge } = built
+                                        match builtImage {
+                                            Some(image): images.Push(remotePreviewImage { index = results.Len() path = text.Copy(image) large = builtLarge })
                                             None: {}
                                         }
-                                        position += 1
+                                        results.Push($builtResult)
                                     }
-                                    remoteLoadPreviews(results, images, 0, cancelInner, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+                                    None: {}
                                 }
+                                position += 1
                             }
-                        })
-                }
-            }
-        })
+                            remoteLoadPreviews(results, images, 0, cancelInner, fn($found col.Vec<sinty.SearchResult>) void capture($done) { done($found) })
+                        }
+                    }
+                })
+        }
+    }
 }
 
 struct remotePreviewImage {
