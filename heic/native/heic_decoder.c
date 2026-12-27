@@ -81,18 +81,18 @@ static int heif_api(HeifApi *api, char **message) {
         put_message(message, "libheif is not installed");
         return 0;
     }
-    api->ctx_alloc = (ContextAlloc) dlsym(lib, "heif_context_alloc");
-    api->ctx_free = (ContextFree) dlsym(lib, "heif_context_free");
-    api->read_file = (ReadFromFile) dlsym(lib, "heif_context_read_from_file");
-    api->image_count = (ImageCount) dlsym(lib, "heif_context_get_number_of_top_level_images");
-    api->image_ids = (ImageIds) dlsym(lib, "heif_context_get_list_of_top_level_image_IDs");
-    api->image_handle = (ImageHandle) dlsym(lib, "heif_context_get_image_handle");
-    api->handle_release = (HandleRelease) dlsym(lib, "heif_image_handle_release");
-    api->decode = (Decode) dlsym(lib, "heif_decode_image");
-    api->plane = (Plane) dlsym(lib, "heif_image_get_plane_readonly");
-    api->get_width = (Dimension) dlsym(lib, "heif_image_get_width");
-    api->get_height = (Dimension) dlsym(lib, "heif_image_get_height");
-    api->image_release = (ImageRelease) dlsym(lib, "heif_image_release");
+    api->ctx_alloc = (ContextAlloc) (uintptr_t) dlsym(lib, "heif_context_alloc");
+    api->ctx_free = (ContextFree) (uintptr_t) dlsym(lib, "heif_context_free");
+    api->read_file = (ReadFromFile) (uintptr_t) dlsym(lib, "heif_context_read_from_file");
+    api->image_count = (ImageCount) (uintptr_t) dlsym(lib, "heif_context_get_number_of_top_level_images");
+    api->image_ids = (ImageIds) (uintptr_t) dlsym(lib, "heif_context_get_list_of_top_level_image_IDs");
+    api->image_handle = (ImageHandle) (uintptr_t) dlsym(lib, "heif_context_get_image_handle");
+    api->handle_release = (HandleRelease) (uintptr_t) dlsym(lib, "heif_image_handle_release");
+    api->decode = (Decode) (uintptr_t) dlsym(lib, "heif_decode_image");
+    api->plane = (Plane) (uintptr_t) dlsym(lib, "heif_image_get_plane_readonly");
+    api->get_width = (Dimension) (uintptr_t) dlsym(lib, "heif_image_get_width");
+    api->get_height = (Dimension) (uintptr_t) dlsym(lib, "heif_image_get_height");
+    api->image_release = (ImageRelease) (uintptr_t) dlsym(lib, "heif_image_release");
     if (!api->ctx_alloc || !api->ctx_free || !api->read_file || !api->image_count || !api->image_ids
         || !api->image_handle || !api->handle_release || !api->decode || !api->plane || !api->get_width
         || !api->get_height || !api->image_release) {
