@@ -1,0 +1,277 @@
+package shell
+
+import gvariant
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.text
+
+/// DisplayColor.SDR_DEFAULT.
+fn DisplayColorSdrDefault() i32 { 203 }
+/// DisplayColor.SDR_MIN.
+fn DisplayColorSdrMin() i32 { 80 }
+/// DisplayColor.SDR_MAX.
+fn DisplayColorSdrMax() i32 { 480 }
+
+/// OutputColorInfo: what the compositor reports about one output's colour support.
+struct OutputColorInfo {
+    HdrSupported bool
+    HdrReason String
+    HdrActive bool
+    SdrBrightnessSupported bool
+    IccSupported bool
+    IccActive bool
+    IccProfile String
+    IccError String
+
+    fn Clone(self) OutputColorInfo {
+        OutputColorInfo {
+            HdrSupported = self.HdrSupported HdrReason = text.Copy(self.HdrReason) HdrActive = self.HdrActive
+            SdrBrightnessSupported = self.SdrBrightnessSupported IccSupported = self.IccSupported
+            IccActive = self.IccActive IccProfile = text.Copy(self.IccProfile) IccError = text.Copy(self.IccError)
+        }
+    }
+}
+
+struct displayColorState {
+    started bool
+    settings Option<gio.Settings>
+    monitor Option<gio.FileMonitor>
+    infos col.Map<OutputColorInfo>
+    compositorReports bool
+    changed sinty.Handlers
+}
+
+@threadlocal
+var displayColor displayColorState = displayColorState {
+    started = false
+    settings = .None
+    monitor = .None
+    infos = col.NewMap<OutputColorInfo>()
+    compositorReports = false
+    changed = sinty.NewHandlers()
+}
+
+/// DisplayColor.get_default.
+fn DisplayColorDefault() DisplayColor {
+    const fresh = displayColor.Edit(fn(&state displayColorState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if fresh { displayColorConstruct() }
+    DisplayColor {}
+}
+
+fn displayColorConstruct() void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    displayColor.Edit(fn(&state displayColorState) void capture(settings) { state.settings = .Some(settings) })
+    const path = DisplayColorStatePath()
+    const target = gio.PathBasename(path)
+    const parent = gio.PathDirname(path)
+    match gio.MonitorPath(parent, true, fn(name String, otherName String, event gio.FileEvent) void capture($target) {
+        discard event
+        if text.Equal(name, target) || text.Equal(otherName, target) { displayColorReload() }
+    }) {
+        Some(monitor): displayColor.Edit(fn(&state displayColorState) void capture(monitor) { state.monitor = .Some(monitor) })
+        None: sit.Warning("", "DisplayColor: cannot watch " + path + ": Unable to find default local directory monitor type")
+    }
+    displayColorReload()
+}
+
+/// The colour state the compositor writes beside its Wayland socket.
+fn DisplayColorStatePath() String {
+    const display = gio.GetenvValue("WAYLAND_DISPLAY") else { "wayland-0" }
+    const folder = if text.StartsWith(display, "/") { gio.PathDirname(display) } else { gio.XdgUserRuntimeDir() }
+    gio.BuildFilename(folder, "labwc-color-" + gio.PathBasename(display) + ".ini")
+}
+
+fn displayColorReadBool(kf keyfile.KeyFile, group String, key String) bool {
+    const value = kf.Boolean(group, key) else { return false }
+    value
+}
+
+fn displayColorReadString(kf keyfile.KeyFile, group String, key String) String {
+    const value = kf.String(group, key) else { return "" }
+    value
+}
+
+fn displayColorReload() void {
+    var infos = col.NewMap<OutputColorInfo>()
+    var reports = false
+    match keyfile.Open(DisplayColorStatePath(), keyfile.NoFlags()) {
+        Ok(kf): {
+            reports = true
+            const groups = kf.Groups()
+            var index = 0
+            while index < groups.Len() {
+                const group = groups.At(index)
+                index += 1
+                infos.Set(group, OutputColorInfo {
+                    HdrSupported = displayColorReadBool(kf, group, "HdrSupported")
+                    HdrReason = displayColorReadString(kf, group, "HdrReason")
+                    HdrActive = displayColorReadBool(kf, group, "HdrActive")
+                    SdrBrightnessSupported = displayColorReadBool(kf, group, "SdrBrightnessSupported")
+                    IccSupported = displayColorReadBool(kf, group, "IccSupported")
+                    IccActive = displayColorReadBool(kf, group, "IccActive")
+                    IccProfile = displayColorReadString(kf, group, "IccProfile")
+                    IccError = displayColorReadString(kf, group, "IccError")
+                })
+            }
+        }
+        Err(_): {}
+    }
+    displayColor.Edit(fn(&state displayColorState) void capture(&infos, reports) {
+        state.infos = replace infos with col.NewMap<OutputColorInfo>()
+        state.compositorReports = reports
+    })
+    const handlers = displayColor.Edit(fn(&state displayColorState) sinty.HandlerBatch { state.changed.Take() })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    displayColor.Edit(fn(&state displayColorState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
+}
+
+/// DisplayColor.key_for: the colour-settings key of a monitor.
+fn DisplayColorKeyFor(monitor DisplayMonitor) String {
+    system.DisplayKey(monitor.Make(), monitor.Model(), monitor.Serial(), monitor.Name())
+}
+
+/// DisplayColor.hdr_reason_text.
+fn DisplayColorHdrReasonText(info Option<OutputColorInfo>, reports bool) String {
+    const reason = match info {
+        Some(found): {
+            if !reports return gio.Gettext("The compositor does not report HDR support")
+            text.Copy(found.HdrReason)
+        }
+        None: { return gio.Gettext("The compositor does not report HDR support") }
+    }
+    if text.Contains(reason, "renderer") return gio.Gettext("The graphics driver cannot show HDR")
+    if text.ByteLen(reason) > 0 return gio.Gettext("This display does not support HDR")
+    gio.Gettext("HDR is unavailable")
+}
+
+fn displayColorClamp(value i32) i32 {
+    if value < DisplayColorSdrMin() return DisplayColorSdrMin()
+    if value > DisplayColorSdrMax() return DisplayColorSdrMax()
+    value
+}
+
+/// DisplayColor: HDR, SDR brightness and ICC choices per display, and what the compositor reports.
+struct DisplayColor {
+    fn settings(self) gio.Settings {
+        const kept = displayColor.Edit(fn(&state displayColorState) Option<gio.Settings> {
+            match state.settings {
+                Some(found): .Some(found)
+                None: .None
+            }
+        })
+        const found = kept else { return gio.NewSettings("dev.sinty.desktop") }
+        found
+    }
+
+    fn CompositorReports(self) bool {
+        displayColor.Edit(fn(&state displayColorState) bool { state.compositorReports })
+    }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        displayColor.Edit(fn(&state displayColorState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            state.changed.Add($callback)
+        })
+    }
+
+    fn DisconnectChanged(self, handlerId i32) void {
+        displayColor.Edit(fn(&state displayColorState) void capture(handlerId) { state.changed.Remove(handlerId) })
+    }
+
+    fn Info(self, connector String) Option<OutputColorInfo> {
+        displayColor.Edit(fn(&state displayColorState) Option<OutputColorInfo> capture(connector) {
+            var found Option<OutputColorInfo> = .None
+            discard state.infos.Visit(connector, fn(info OutputColorInfo) void capture(&found) { found = .Some(info.Clone()) })
+            found
+        })
+    }
+
+    fn HasHdrChoice(self, key String) bool {
+        const value = SettingsGuardValue(self.settings(), "output-hdr", "a{sb}").Lookup(key) else { return false }
+        value.Is("b")
+    }
+
+    fn HdrEnabled(self, key String) bool {
+        const value = SettingsGuardValue(self.settings(), "output-hdr", "a{sb}").Lookup(key) else { return false }
+        value.Is("b") && value.Bool()
+    }
+
+    fn SetHdr(self, key String, enabled bool) void {
+        const settings = self.settings()
+        const current = SettingsGuardValue(settings, "output-hdr", "a{sb}")
+        var builder = gvariant.NewArray()
+        var index u64 = 0
+        while index < current.Len() {
+            const entry = current.Child(index)
+            index += 1
+            const name = entry.Child(0).Text()
+            if !text.Equal(name, key) { builder.Add(gvariant.Entry(gvariant.String(name), gvariant.Bool(entry.Child(1).Bool()))) }
+        }
+        builder.Add(gvariant.Entry(gvariant.String(key), gvariant.Bool(enabled)))
+        SettingsGuardStore(settings, "output-hdr", builder.Array("{sb}"))
+    }
+
+    fn SdrBrightness(self, key String) i32 {
+        const value = SettingsGuardValue(self.settings(), "output-sdr-brightness", "a{si}").Lookup(key) else {
+            return DisplayColorSdrDefault()
+        }
+        if !value.Is("i") return DisplayColorSdrDefault()
+        const nits = i32.From(value.Signed()) else { return DisplayColorSdrDefault() }
+        displayColorClamp(nits)
+    }
+
+    fn SetSdrBrightness(self, key String, nits i32) void {
+        const settings = self.settings()
+        const current = SettingsGuardValue(settings, "output-sdr-brightness", "a{si}")
+        var builder = gvariant.NewArray()
+        var index u64 = 0
+        while index < current.Len() {
+            const entry = current.Child(index)
+            index += 1
+            const name = entry.Child(0).Text()
+            if !text.Equal(name, key) {
+                const stored = i32.From(entry.Child(1).Signed()) else { 0 }
+                builder.Add(gvariant.Entry(gvariant.String(name), gvariant.Int32(stored)))
+            }
+        }
+        builder.Add(gvariant.Entry(gvariant.String(key), gvariant.Int32(displayColorClamp(nits))))
+        SettingsGuardStore(settings, "output-sdr-brightness", builder.Array("{si}"))
+    }
+
+    fn ProfilePath(self, key String) Option<String> {
+        const path = services.StoredColorProfile(key)
+        if text.ByteLen(path) == 0 return .None
+        .Some(path)
+    }
+
+    fn AppendOutputXml(self, &xml String, monitor DisplayMonitor) void {
+        const key = DisplayColorKeyFor(monitor)
+        if self.HasHdrChoice(key) {
+            const hdr = if self.HdrEnabled(key) { "yes" } else { "no" }
+            xml = text.Copy(xml) + "    <hdr>" + hdr + "</hdr>\n"
+            xml = text.Copy(xml) + gio.StrdupPrintf("    <sdrBrightness>%d</sdrBrightness>\n", [gio.PrintfD(i64.From(self.SdrBrightness(key)))])
+        }
+        match self.ProfilePath(key) {
+            Some(icc): {
+                const readable = LabwcBackendDefault().ReadableFile(icc, "profile-", ".icc")
+                xml = text.Copy(xml) + "    <iccProfile>" + gio.MarkupEscapeText(readable) + "</iccProfile>\n"
+            }
+            None: {}
+        }
+    }
+}

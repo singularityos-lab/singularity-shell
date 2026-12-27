@@ -1,0 +1,892 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.text
+import std.format
+
+fn watchFaceIconSize() i32 { 56 }
+fn watchFaceAppsPerRow() u32 { 3 }
+fn watchFaceCardShare() f64 { 0.62 }
+fn watchFaceCardGap() i32 { 18 }
+fn watchFaceCardShrink() f64 { 0.14 }
+fn watchFaceSwipeSlop() f64 { 10.0 }
+fn watchFacePageCommit() f64 { 0.2 }
+fn watchFacePullSlop() f64 { 10.0 }
+fn watchFacePreviewSize() i32 { 132 }
+fn watchFaceSwatchSize() i32 { 30 }
+
+/// A face of the picker.
+struct watchFaceCard {
+    id String
+    shown sit.DrawingArea
+    bin sinty.MotionBin
+}
+
+struct watchFaceState {
+    cards col.Vec<watchFaceCard>
+    apps col.Vec<String>
+    previewId String
+    side i32
+    card i32
+    index i32
+    swipeOrigin f64
+    swiping bool
+    pulling bool
+    suppressTap bool
+    sigWallpaper i32
+    sigPower i32
+    sigHistory i32
+    pullBegin Option<fn() bool>
+    pullUpdate Option<fn(f64) void>
+    pullEnd Option<fn(f64) void>
+}
+
+@threadlocal
+var watchFaces col.Map<watchFaceState> = col.NewMap<watchFaceState>()
+
+/// WatchFace: the round home of a watch with its apps, the face picker and the customization page.
+struct WatchFace implements sinty.Animatable {
+    Win sit.ApplicationWindow
+    id u64
+    monitor sit.Monitor
+    stack sit.Stack
+    face sit.DrawingArea
+    apps sit.FlowBox
+    faceMotion sinty.MotionBin
+    appsMotion sinty.MotionBin
+    pickerMotion sinty.MotionBin
+    pager sit.ScrolledWindow
+    cards sit.Box
+    pickerTitle sit.Label
+    customize sit.Button
+    options sit.Box
+    customTitle sit.Label
+    preview sit.DrawingArea
+
+    fn share(self) WatchFace {
+        WatchFace {
+            Win = self.Win id = self.id monitor = self.monitor stack = self.stack face = self.face apps = self.apps
+            faceMotion = self.faceMotion appsMotion = self.appsMotion pickerMotion = self.pickerMotion pager = self.pager
+            cards = self.cards pickerTitle = self.pickerTitle customize = self.customize options = self.options
+            customTitle = self.customTitle preview = self.preview
+        }
+    }
+
+    fn change(self, apply fn(&watchFaceState) void) void {
+        const key = format.U64(self.id)
+        watchFaces.Edit(fn(&table col.Map<watchFaceState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn MotionKey(self) String { "watch-face-" + format.U64(self.id) }
+
+    fn ClockWidget(self) Option<sit.WidgetRef> { .Some(self.pager.AsWidget()) }
+
+    fn ReadNumber(self, property String) f64 {
+        if property == "picker-x" { return self.pager.GetHadjustment().GetValue() }
+        0.0
+    }
+
+    fn WriteNumber(self, property String, value f64) void {
+        if property == "picker-x" { self.pager.GetHadjustment().SetValue(value) }
+    }
+
+    fn Destroy(self) void {
+        const key = format.U64(self.id)
+        const gone = watchFaces.Edit(fn(&table col.Map<watchFaceState>) Option<watchFaceState> capture(key) { table.Remove(key) })
+        const state = gone else { return }
+        sinty.CancelMotion(self.share(), "picker-x")
+        WallpaperManagerDefault().DisconnectWallpaperChanged(state.sigWallpaper)
+        SystemMonitorDefault().Power().DisconnectStateChanged(state.sigPower)
+        SystemMonitorDefault().Notifications().DisconnectHistoryChanged(state.sigHistory)
+        self.Win.Destroy()
+    }
+
+    fn Present(self) void { self.Win.Present() }
+
+    fn Monitor(self) sit.Monitor { self.monitor }
+
+    /// Signal pull_begin.
+    fn SetOnPullBegin(self, $handler fn() bool) void {
+        var pending Option<fn() bool> = .Some($handler)
+        self.change(fn(&state watchFaceState) void capture(&pending) { state.pullBegin = replace pending with .None })
+    }
+
+    /// Signal pull_update.
+    fn SetOnPullUpdate(self, $handler fn(f64) void) void {
+        var pending Option<fn(f64) void> = .Some($handler)
+        self.change(fn(&state watchFaceState) void capture(&pending) { state.pullUpdate = replace pending with .None })
+    }
+
+    /// Signal pull_end.
+    fn SetOnPullEnd(self, $handler fn(f64) void) void {
+        var pending Option<fn(f64) void> = .Some($handler)
+        self.change(fn(&state watchFaceState) void capture(&pending) { state.pullEnd = replace pending with .None })
+    }
+
+    fn askPull(self) bool {
+        var handler Option<fn() bool> = .None
+        self.change(fn(&state watchFaceState) void capture(&handler) { handler = replace state.pullBegin with .None })
+        const callback = replace handler with .None else { return false }
+        const accepted = callback()
+        var back Option<fn() bool> = .Some($callback)
+        self.change(fn(&state watchFaceState) void capture(&back) { state.pullBegin = replace back with .None })
+        accepted
+    }
+
+    fn emitPull(self, ended bool, travel f64) void {
+        var handler Option<fn(f64) void> = .None
+        self.change(fn(&state watchFaceState) void capture(ended, &handler) {
+            if ended {
+                handler = replace state.pullEnd with .None
+                return
+            }
+            handler = replace state.pullUpdate with .None
+        })
+        const callback = replace handler with .None else { return }
+        callback(travel)
+        var back Option<fn(f64) void> = .Some($callback)
+        self.change(fn(&state watchFaceState) void capture(ended, &back) {
+            if ended {
+                state.pullEnd = replace back with .None
+                return
+            }
+            state.pullUpdate = replace back with .None
+        })
+    }
+
+    fn side(self) i32 {
+        var value = 0
+        self.change(fn(&state watchFaceState) void capture(&value) { value = state.side })
+        value
+    }
+
+    fn cardSize(self) i32 {
+        var value = 0
+        self.change(fn(&state watchFaceState) void capture(&value) { value = state.card })
+        value
+    }
+
+    fn step(self) f64 { f64.From(self.cardSize() + watchFaceCardGap()) }
+
+    fn index(self) i32 {
+        var value = 0
+        self.change(fn(&state watchFaceState) void capture(&value) { value = state.index })
+        value
+    }
+
+    fn cardIds(self) col.Vec<String> {
+        var ids = col.NewVec<String>()
+        self.change(fn(&state watchFaceState) void capture(&ids) {
+            state.cards.Each(fn(index i32, card watchFaceCard) void capture(&ids) {
+                discard index
+                ids.Push(text.Copy(card.id))
+            })
+        })
+        ids
+    }
+
+    fn eachView(self, apply fn(sit.DrawingArea) void) void {
+        var views = col.NewVec<sit.DrawingArea>()
+        self.change(fn(&state watchFaceState) void capture(&views) {
+            state.cards.Each(fn(index i32, card watchFaceCard) void capture(&views) {
+                discard index
+                views.Push(card.shown)
+            })
+        })
+        views.Each(fn(index i32, shown sit.DrawingArea) void capture(apply) {
+            discard index
+            apply(shown)
+        })
+    }
+
+    fn suppress(self, value bool) void {
+        self.change(fn(&state watchFaceState) void capture(value) { state.suppressTap = value })
+    }
+
+    /// WatchFace.size_allocate.
+    fn sized(self, width i32, height i32) void {
+        const side = if width < height { width } else { height }
+        if side <= 0 || side == self.side() return
+        const watch = self.share()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(watch, side) {
+            watch.fit(side)
+            false
+        })
+    }
+
+    /// WatchFace.fit.
+    fn fit(self, side i32) void {
+        const card = sinty.TruncateToInt(f64.From(side) * watchFaceCardShare())
+        self.change(fn(&state watchFaceState) void capture(side, card) {
+            state.side = side
+            state.card = card
+        })
+        self.cards.SetMarginStart((side - card) / 2)
+        self.cards.SetMarginEnd((side - card) / 2)
+        self.pickerTitle.SetMarginTop(sinty.TruncateToInt(f64.From(side) * 0.06))
+        self.customize.SetMarginBottom(sinty.TruncateToInt(f64.From(side) * 0.07))
+        self.eachView(fn(shown sit.DrawingArea) void capture(card) { shown.SetSizeRequest(card, card) })
+        if self.stack.GetVisibleChildName() == "picker" {
+            self.WriteNumber("picker-x", f64.From(self.index()) * self.step())
+        }
+    }
+
+    /// WatchFace.sync_wallpaper, sync_power and sync_notifications.
+    fn sync(self) void {
+        const power = SystemMonitorDefault().Power()
+        const battery = if power.IsPresent() { power.Percentage() } else { -1.0 }
+        const count = SystemMonitorDefault().Notifications().History().Len()
+        const notifications = u32.From(count) else { 0 }
+        sinty.SetWatchFaceInputs(self.face, battery, power.IsCharging(), notifications, WallpaperManagerDefault().DisplayTexture())
+    }
+
+    fn syncWallpaper(self) void {
+        self.sync()
+        sinty.SetWatchFaceInputs(self.preview, -1.0, false, 0, WallpaperManagerDefault().DisplayTexture())
+        self.eachView(fn(shown sit.DrawingArea) void {
+            sinty.SetWatchFaceInputs(shown, -1.0, false, 0, WallpaperManagerDefault().DisplayTexture())
+        })
+    }
+
+    /// Shows a stored option on every view of its face, on screen or not.
+    fn restyle(self, id String) void {
+        const face = watchFaceFind(id) else { return }
+        if sinty.CurrentWatchFace(sinty.WatchFaces()) == id { sinty.ConfigureWatchFace(self.face, face) }
+        var views = col.NewVec<sit.DrawingArea>()
+        self.change(fn(&state watchFaceState) void capture(id, &views) {
+            state.cards.Each(fn(index i32, card watchFaceCard) void capture(id, &views) {
+                discard index
+                if text.Equal(card.id, id) { views.Push(card.shown) }
+            })
+        })
+        views.Each(fn(index i32, shown sit.DrawingArea) void capture(face) {
+            discard index
+            sinty.ConfigureWatchFace(shown, face)
+        })
+    }
+
+    fn setOption(self, id String, key String, value String) void {
+        const face = watchFaceFind(id) else { return }
+        sinty.SetWatchFaceValue(face, key, value)
+        self.restyle(id)
+    }
+
+    /// WatchFace.fill_cards.
+    fn fillCards(self) void {
+        tvClearChildren(self.cards)
+        const size = self.cardSize()
+        const faces = sinty.WatchFaces()
+        var i = 0
+        while i < faces.Len() {
+            const provider = col.At(faces, i)
+            const shown = sinty.NewWatchFaceView(provider)
+            shown.SetSizeRequest(size, size)
+            shown.AddCssClass("watch-picker-card")
+            sinty.SetWatchFaceInputs(shown, -1.0, false, 0, WallpaperManagerDefault().DisplayTexture())
+            const bin = sinty.NewMotionBin(shown)
+            sinty.SetAccessibleLabel(bin.Widget, provider.Name)
+            const pick = sit.NewGestureClick()
+            const watch = self.share()
+            const target = i
+            const id = text.Copy(provider.Id)
+            discard pick.OnReleased(fn(presses i32, x f64, y f64) void capture(watch, target, $id) {
+                discard presses
+                discard x
+                discard y
+                if target == watch.index() {
+                    watch.choose(id)
+                    return
+                }
+                watch.goToCard(target)
+            })
+            bin.Widget.AddController(pick)
+            self.cards.Append(bin.Widget)
+            var made Option<watchFaceCard> = .Some(watchFaceCard { id = text.Copy(provider.Id) shown = shown bin = bin })
+            self.change(fn(&state watchFaceState) void capture(&made) {
+                const card = replace made with .None else { return }
+                state.cards.Push($card)
+            })
+            i += 1
+        }
+    }
+
+    /// WatchFace.update_cards.
+    fn updateCards(self) void {
+        const position = self.pager.GetHadjustment().GetValue() / self.step()
+        var bins = col.NewVec<sinty.MotionBin>()
+        self.change(fn(&state watchFaceState) void capture(&bins) {
+            state.cards.Each(fn(index i32, card watchFaceCard) void capture(&bins) {
+                discard index
+                bins.Push(card.bin)
+            })
+        })
+        if bins.Len() == 0 return
+        bins.Each(fn(index i32, bin sinty.MotionBin) void capture(position) {
+            var away = position - f64.From(index)
+            if away < 0.0 { away = -away }
+            if away > 1.0 { away = 1.0 }
+            bin.SetScale(1.0 - watchFaceCardShrink() * away)
+            bin.Widget.SetOpacity(1.0 - 0.45 * away)
+        })
+        const nearest = watchFaceClamp(sinty.TruncateToInt(position + 0.5), bins.Len())
+        const ids = self.cardIds()
+        const face = watchFaceFind(col.TextAt(ids, nearest)) else { return }
+        self.pickerTitle.SetLabel(face.Name)
+        self.customize.SetVisible(face.Options.Len() > 0)
+    }
+
+    /// WatchFace.go_to_card.
+    fn goToCard(self, index i32) void {
+        const target = watchFaceClamp(index, self.cardIds().Len())
+        self.change(fn(&state watchFaceState) void capture(target) { state.index = target })
+        discard sinty.SpringTo(self.share(), "picker-x", f64.From(target) * self.step(), .Snappy, .None)
+    }
+
+    fn choose(self, id String) void {
+        const face = watchFaceFind(id) else { return }
+        sinty.ChooseWatchFace(face)
+        sinty.ConfigureWatchFace(self.face, face)
+        self.sync()
+        self.ShowFace()
+    }
+
+    /// WatchFace.fill_apps.
+    fn fillApps(self) void {
+        tvClearTiles(self.apps)
+        var ids = col.NewVec<String>()
+        const pinned = gio.NewSettings("dev.sinty.desktop").GetStrv("pinned-apps")
+        var i = 0
+        while i < pinned.Len() {
+            const id = pinned.At(i)
+            i += 1
+            const info = gio.NewDesktopAppInfo(id) else { continue }
+            if info.GetNodisplay() continue
+            const image = match info.GetIcon() {
+                Some(icon): sit.NewImageFromGicon($icon)
+                None: sit.NewImageFromIconName("application-x-executable")
+            }
+            image.SetPixelSize(watchFaceIconSize())
+            image.AddCssClass("watch-app-icon")
+            const child = sit.NewFlowBoxChild()
+            child.SetChild(sinty.NewMotionBin(image).Widget)
+            child.SetFocusable(true)
+            sinty.SetAccessibleLabel(child, info.GetDisplayName())
+            child.SetTooltipText(info.GetDisplayName())
+            self.apps.Append(child)
+            ids.Push($id)
+        }
+        self.change(fn(&state watchFaceState) void capture(ids) { state.apps = col.CloneTexts(ids) })
+    }
+
+    fn launch(self, index i32) void {
+        var id = ""
+        self.change(fn(&state watchFaceState) void capture(index, &id) {
+            if index >= 0 && index < state.apps.Len() { id = col.TextAt(state.apps, index) }
+        })
+        match gio.NewDesktopAppInfo(id) {
+            Some(info): AppSystemLaunchApp(info, col.NewVec<String>(), false)
+            None: {}
+        }
+        self.ShowFace()
+    }
+
+    /// WatchFace.show_apps.
+    fn showApps(self) void {
+        self.fillApps()
+        self.stack.SetVisibleChildName("apps")
+        if sinty.MotionReduced() return
+        self.appsMotion.SetScale(1.12)
+        discard sinty.SpringTo(self.appsMotion, "scale", 1.0, .Snappy, .None)
+        tvCascade(self.apps)
+    }
+
+    /// WatchFace.show_picker.
+    fn ShowPicker(self) void {
+        const from = self.stack.GetVisibleChildName()
+        if self.cardIds().Len() == 0 { self.fillCards() }
+        const current = sinty.CurrentWatchFace(sinty.WatchFaces())
+        const ids = self.cardIds()
+        var chosen = 0
+        var i = 0
+        while i < ids.Len() {
+            if col.TextAt(ids, i) == current { chosen = i }
+            i += 1
+        }
+        self.change(fn(&state watchFaceState) void capture(chosen) { state.index = chosen })
+        if from != "customize" {
+            sinty.CancelMotion(self.share(), "picker-x")
+            const watch = self.share()
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(watch) {
+                watch.WriteNumber("picker-x", f64.From(watch.index()) * watch.step())
+                watch.updateCards()
+                false
+            })
+        }
+        self.stack.SetVisibleChildName("picker")
+        self.updateCards()
+        if from != "face" || sinty.MotionReduced() return
+        self.pickerMotion.SetScale(f64.From(self.side()) / f64.From(self.cardSize()))
+        discard sinty.SpringTo(self.pickerMotion, "scale", 1.0, .Snappy, .None)
+    }
+
+    /// WatchFace.show_customize.
+    fn showCustomize(self) void {
+        const ids = self.cardIds()
+        if ids.Len() == 0 return
+        const face = watchFaceFind(col.TextAt(ids, self.index())) else { return }
+        self.customTitle.SetLabel(face.Name)
+        const id = text.Copy(face.Id)
+        self.change(fn(&state watchFaceState) void capture(id) { state.previewId = text.Copy(id) })
+        sinty.ConfigureWatchFace(self.preview, face)
+        self.fillOptions(face)
+        self.stack.SetVisibleChildName("customize")
+    }
+
+    fn chooseShown(self) void {
+        var id = ""
+        self.change(fn(&state watchFaceState) void capture(&id) { id = text.Copy(state.previewId) })
+        self.choose(id)
+    }
+
+    /// WatchFace.show_face.
+    fn ShowFace(self) void {
+        const from = self.stack.GetVisibleChildName()
+        const picking = from == "picker" || from == "customize"
+        self.stack.SetVisibleChildName("face")
+        if sinty.MotionReduced() return
+        self.faceMotion.SetScale(if picking { f64.From(self.cardSize()) / f64.From(self.side()) } else { 0.9 })
+        discard sinty.SpringTo(self.faceMotion, "scale", 1.0, if picking { sinty.Spring.Snappy } else { sinty.Spring.Bouncy }, .None)
+    }
+
+    /// WatchFace.fill_options.
+    fn fillOptions(self, face sinty.WatchFaceProvider) void {
+        tvClearChildren(self.options)
+        const watch = self.share()
+        const id = text.Copy(face.Id)
+        face.Options.Each(fn(index i32, option sinty.WatchFaceOption) void capture(watch, id) {
+            discard index
+            const value = sinty.WatchFaceValue(id, option)
+            if option.Kind == "toggle" {
+                watch.addToggle(id, option, value)
+                return
+            }
+            const group = sit.NewBox(.Vertical, 8)
+            const caption = sit.NewLabel(option.Label)
+            caption.AddCssClass("watch-option-caption")
+            caption.SetXalign(0.0)
+            group.Append(caption)
+            if option.Kind == "color" {
+                group.Append(watch.swatches(id, option, value))
+            } else {
+                group.Append(watch.choices(id, option, value))
+            }
+            watch.options.Append(group)
+        })
+    }
+
+    fn addToggle(self, id String, option sinty.WatchFaceOption, value String) void {
+        const row = sit.NewBox(.Horizontal, 10)
+        row.AddCssClass("watch-option-row")
+        const label = sit.NewLabel(option.Label)
+        label.SetHexpand(true)
+        label.SetXalign(0.0)
+        const toggle = sit.NewSwitch()
+        toggle.SetActive(value == "true")
+        toggle.SetValign(.Center)
+        sinty.SetAccessibleLabel(toggle, option.Label)
+        const watch = self.share()
+        const face = text.Copy(id)
+        const key = text.Copy(option.Key)
+        discard toggle.OnActive(fn() void capture(watch, toggle, $face, $key) {
+            watch.setOption(face, key, if toggle.GetActive() { "true" } else { "false" })
+        })
+        row.Append(label)
+        row.Append(toggle)
+        self.options.Append(row)
+    }
+
+    /// WatchFace.choices.
+    fn choices(self, id String, option sinty.WatchFaceOption, value String) sit.WidgetRef {
+        const bubbles = sinty.NewBubbleSwitcher()
+        var i = 0
+        while i < option.Values.Len() {
+            const name = option.Values.At(i)
+            bubbles.AddOption(name, if i < option.Labels.Len() { option.Labels.At(i) } else { text.Copy(name) })
+            i += 1
+        }
+        bubbles.SetActive(value)
+        bubbles.Root.SetHalign(.Start)
+        const watch = self.share()
+        const face = text.Copy(id)
+        const key = text.Copy(option.Key)
+        bubbles.OnSelected(fn(name String) void capture(watch, $face, $key) { watch.setOption(face, key, name) })
+        bubbles.Root
+    }
+
+    /// WatchFace.swatches.
+    fn swatches(self, id String, option sinty.WatchFaceOption, value String) sit.WidgetRef {
+        const row = sit.NewBox(.Horizontal, 10)
+        var i = 0
+        while i < option.Values.Len() {
+            const spec = option.Values.At(i)
+            const label = if i < option.Labels.Len() { option.Labels.At(i) } else { text.Copy(spec) }
+            i += 1
+            const color = sinty.ParseColor(spec) else { sinty.Rgba(1.0, 1.0, 1.0, 1.0) }
+            const button = sit.NewButton()
+            const area = sit.NewDrawingArea()
+            area.SetSizeRequest(watchFaceSwatchSize(), watchFaceSwatchSize())
+            area.SetDrawFunc(fn(shown sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(button, color) {
+                discard shown
+                watchFaceDrawSwatch(canvas, color, button.HasCssClass("active"), width, height)
+            })
+            button.AddCssClass("flat")
+            button.AddCssClass("circular")
+            button.AddCssClass("watch-swatch")
+            button.SetChild(area)
+            button.SetTooltipText(label)
+            sinty.SetAccessibleLabel(button, label)
+            if spec == value { button.AddCssClass("active") }
+            const watch = self.share()
+            const face = text.Copy(id)
+            const key = text.Copy(option.Key)
+            discard button.OnClicked(fn() void capture(watch, row, button, $face, $key, $spec) {
+                var next = row.GetFirstChild()
+                while true {
+                    const other = next else { break }
+                    other.RemoveCssClass("active")
+                    match other.GetFirstChild() {
+                        Some(inner): inner.QueueDraw()
+                        None: {}
+                    }
+                    next = other.GetNextSibling()
+                }
+                button.AddCssClass("active")
+                watch.setOption(face, key, spec)
+            })
+            row.Append(button)
+        }
+        row.AsWidget()
+    }
+
+    fn connectFace(self) void {
+        const root = self.faceMotion.Widget
+        const watch = self.share()
+        const tap = sit.NewGestureClick()
+        discard tap.OnPressed(fn(presses i32, x f64, y f64) void capture(watch) {
+            discard presses
+            discard x
+            discard y
+            watch.suppress(false)
+        })
+        discard tap.OnReleased(fn(presses i32, x f64, y f64) void capture(watch) {
+            discard presses
+            discard x
+            discard y
+            var suppressed = false
+            watch.change(fn(&state watchFaceState) void capture(&suppressed) { suppressed = state.suppressTap })
+            if !suppressed { watch.showApps() }
+        })
+        root.AddController(tap)
+        const hold = sit.NewGestureLongPress()
+        discard hold.OnPressed(fn(x f64, y f64) void capture(watch) {
+            discard x
+            discard y
+            watch.suppress(true)
+            watch.ShowPicker()
+        })
+        root.AddController(hold)
+        const context = sit.NewGestureClick()
+        context.SetButton(3)
+        discard context.OnPressed(fn(presses i32, x f64, y f64) void capture(watch) {
+            discard presses
+            discard x
+            discard y
+            watch.suppress(true)
+            watch.ShowPicker()
+        })
+        root.AddController(context)
+        const pull = sit.NewGestureDrag()
+        discard pull.OnDragBegin(fn(x f64, y f64) void capture(watch) {
+            discard x
+            discard y
+            watch.change(fn(&state watchFaceState) void { state.pulling = false })
+        })
+        discard pull.OnDragUpdate(fn(dx f64, dy f64) void capture(watch, hold, pull) {
+            if !watch.pulling() {
+                const across = if dx < 0.0 { -dx } else { dx }
+                if dy < watchFacePullSlop() || across > dy return
+                if !watch.askPull() return
+                watch.change(fn(&state watchFaceState) void {
+                    state.pulling = true
+                    state.suppressTap = true
+                })
+                hold.Reset()
+                discard pull.SetState(.Claimed)
+            }
+            watch.emitPull(false, dy)
+        })
+        discard pull.OnDragEnd(fn(dx f64, dy f64) void capture(watch) {
+            discard dx
+            if watch.pulling() { watch.emitPull(true, dy) }
+            watch.change(fn(&state watchFaceState) void { state.pulling = false })
+        })
+        root.AddController(pull)
+    }
+
+    fn pulling(self) bool {
+        var value = false
+        self.change(fn(&state watchFaceState) void capture(&value) { value = state.pulling })
+        value
+    }
+
+    fn swiping(self) bool {
+        var value = false
+        self.change(fn(&state watchFaceState) void capture(&value) { value = state.swiping })
+        value
+    }
+
+    fn connectPager(self) void {
+        const watch = self.share()
+        discard self.pager.GetHadjustment().OnValueChanged(fn() void capture(watch) { watch.updateCards() })
+        const swipe = sit.NewGestureDrag()
+        swipe.SetPropagationPhase(.Capture)
+        discard swipe.OnDragBegin(fn(x f64, y f64) void capture(watch) {
+            discard x
+            discard y
+            watch.change(fn(&state watchFaceState) void { state.swiping = false })
+        })
+        discard swipe.OnDragUpdate(fn(dx f64, dy f64) void capture(watch, swipe) {
+            if !watch.swiping() {
+                const across = if dx < 0.0 { -dx } else { dx }
+                const down = if dy < 0.0 { -dy } else { dy }
+                if across < watchFaceSwipeSlop() || across < down return
+                discard swipe.SetState(.Claimed)
+                sinty.CancelMotion(watch.share(), "picker-x")
+                const start = watch.ReadNumber("picker-x")
+                watch.change(fn(&state watchFaceState) void capture(start) {
+                    state.swiping = true
+                    state.swipeOrigin = start
+                })
+            }
+            var origin = 0.0
+            var count = 0
+            watch.change(fn(&state watchFaceState) void capture(&origin, &count) {
+                origin = state.swipeOrigin
+                count = state.cards.Len()
+            })
+            const limit = f64.From(count - 1) * watch.step()
+            var target = origin - dx
+            if target > limit { target = limit }
+            if target < 0.0 { target = 0.0 }
+            watch.WriteNumber("picker-x", target)
+        })
+        discard swipe.OnDragEnd(fn(dx f64, dy f64) void capture(watch) {
+            discard dy
+            if !watch.swiping() return
+            watch.change(fn(&state watchFaceState) void { state.swiping = false })
+            const commit = f64.From(watch.cardSize()) * watchFacePageCommit()
+            var target = watch.index()
+            if dx < -commit { target += 1 }
+            if dx > commit { target -= 1 }
+            watch.goToCard(target)
+        })
+        self.pager.AddController(swipe)
+    }
+}
+
+fn watchFaceClamp(index i32, count i32) i32 {
+    if index >= count { return if count > 0 { count - 1 } else { 0 } }
+    if index < 0 return 0
+    index
+}
+
+/// WatchFaceRegistry.find.
+fn watchFaceFind(id String) Option<sinty.WatchFaceProvider> {
+    const faces = sinty.WatchFaces()
+    var i = 0
+    while i < faces.Len() {
+        const face = col.At(faces, i)
+        if face.Id == id { return .Some(face) }
+        i += 1
+    }
+    .None
+}
+
+fn watchFaceDrawSwatch(canvas sit.Canvas, color sinty.Color, active bool, width i32, height i32) void {
+    const turn = 6.283185307179586
+    const x = f64.From(width) / 2.0
+    const y = f64.From(height) / 2.0
+    const radius = if x < y { x } else { y }
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, color.Alpha)
+    if active {
+        canvas.SetLineWidth(2.0)
+        canvas.NewSubPath()
+        canvas.Arc(x, y, radius - 1.0, 0.0, turn)
+        canvas.Stroke()
+    }
+    canvas.NewSubPath()
+    canvas.Arc(x, y, radius - (if active { 5.0 } else { 2.0 }), 0.0, turn)
+    canvas.FillPreserve()
+    canvas.SetSourceRgba(1.0, 1.0, 1.0, 0.25)
+    canvas.SetLineWidth(1.0)
+    canvas.Stroke()
+}
+
+fn watchFaceBackButton(tooltip String) sit.Button {
+    const back = sit.NewButtonFromIconName("go-previous-symbolic")
+    back.AddCssClass("watch-back")
+    back.SetHalign(.Center)
+    back.SetTooltipText(tooltip)
+    back
+}
+
+/// new WatchFace(app, monitor).
+fn NewWatchFace(app sit.Application, monitor sit.Monitor) WatchFace {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.UpdateAccessibleText(win, .Label, gio.Gettext("Watch Face"))
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, "singularity-watch-face")
+    sit.LayerSetLayer(win, .Bottom)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("watch-face")
+    const area = monitor.GetGeometry()
+    const side = if area.Width < area.Height { area.Width } else { area.Height }
+
+    const faces = sinty.WatchFaces()
+    const chosen = watchFaceFind(sinty.CurrentWatchFace(faces)) else { col.At(faces, 0) }
+    const face = sinty.NewWatchFaceView(chosen)
+    face.SetHexpand(true)
+    face.SetVexpand(true)
+    const faceMotion = sinty.NewMotionBin(face)
+    sinty.SetAccessibleLabel(faceMotion.Widget, gio.Gettext("Watch Face"))
+
+    const apps = sit.NewFlowBox()
+    apps.AddCssClass("watch-apps")
+    apps.SetSelectionMode(.None)
+    apps.SetHomogeneous(true)
+    apps.SetMinChildrenPerLine(watchFaceAppsPerRow())
+    apps.SetMaxChildrenPerLine(watchFaceAppsPerRow())
+    apps.SetColumnSpacing(10)
+    apps.SetRowSpacing(10)
+    apps.SetHalign(.Center)
+    apps.SetValign(.Center)
+    apps.SetActivateOnSingleClick(true)
+    const leaveApps = watchFaceBackButton(gio.Gettext("Watch Face"))
+    const appsColumn = sit.NewBox(.Vertical, 8)
+    appsColumn.SetValign(.Center)
+    appsColumn.Append(leaveApps)
+    appsColumn.Append(apps)
+    const appsScroll = sit.NewScrolledWindow()
+    appsScroll.SetPolicy(.Never, .Automatic)
+    appsScroll.SetChild(appsColumn)
+
+    const pickerTitle = sit.NewLabel("")
+    pickerTitle.AddCssClass("watch-picker-title")
+    const cards = sit.NewBox(.Horizontal, watchFaceCardGap())
+    cards.SetValign(.Center)
+    const pager = sit.NewScrolledWindow()
+    pager.SetPolicy(.External, .Never)
+    pager.SetKineticScrolling(false)
+    pager.SetVexpand(true)
+    pager.SetChild(cards)
+    const customize = sit.NewButtonWithLabel(gio.Gettext("Customize"))
+    customize.AddCssClass("pill")
+    customize.SetHalign(.Center)
+    const pickerColumn = sit.NewBox(.Vertical, 6)
+    pickerColumn.Append(pickerTitle)
+    pickerColumn.Append(pager)
+    pickerColumn.Append(customize)
+
+    const customTitle = sit.NewLabel("")
+    customTitle.AddCssClass("watch-picker-title")
+    customTitle.SetHexpand(true)
+    customTitle.SetXalign(0.0)
+    const leaveCustomize = watchFaceBackButton(gio.Gettext("Watch Faces"))
+    const head = sit.NewBox(.Horizontal, 10)
+    head.Append(leaveCustomize)
+    head.Append(customTitle)
+    const preview = sinty.NewWatchFaceView(col.At(faces, 0))
+    preview.SetSizeRequest(watchFacePreviewSize(), watchFacePreviewSize())
+    preview.SetHalign(.Center)
+    preview.AddCssClass("watch-picker-card")
+    const options = sit.NewBox(.Vertical, 14)
+    const done = sit.NewButtonWithLabel(gio.Gettext("Done"))
+    done.AddCssClass("pill")
+    done.AddCssClass("suggested-action")
+    done.SetHalign(.Center)
+    const customColumn = sit.NewBox(.Vertical, 14)
+    customColumn.AddCssClass("watch-customize")
+    customColumn.Append(head)
+    customColumn.Append(preview)
+    customColumn.Append(options)
+    customColumn.Append(done)
+    const customScroll = sit.NewScrolledWindow()
+    customScroll.SetPolicy(.Never, .Automatic)
+    customScroll.SetChild(customColumn)
+
+    const appsMotion = sinty.NewMotionBin(appsScroll)
+    const pickerMotion = sinty.NewMotionBin(pickerColumn)
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    stack.SetTransitionDuration(sinty.DurationMs(.Medium))
+    stack.AddNamed(faceMotion.Widget, "face")
+    stack.AddNamed(appsMotion.Widget, "apps")
+    stack.AddNamed(pickerMotion.Widget, "picker")
+    stack.AddNamed(customScroll, "customize")
+
+    const watch = WatchFace {
+        Win = win id = nextTvId() monitor = monitor stack = stack face = face apps = apps faceMotion = faceMotion
+        appsMotion = appsMotion pickerMotion = pickerMotion pager = pager cards = cards pickerTitle = pickerTitle
+        customize = customize options = options customTitle = customTitle preview = preview
+    }
+    const sigWallpaper = WallpaperManagerDefault().OnWallpaperChanged(fn() void capture(watch) { watch.syncWallpaper() })
+    const sigPower = SystemMonitorDefault().Power().ConnectStateChanged(fn() void capture(watch) { watch.sync() })
+    const sigHistory = SystemMonitorDefault().Notifications().OnHistoryChanged(fn() void capture(watch) { watch.sync() })
+    const key = format.U64(watch.id)
+    var state Option<watchFaceState> = .Some(watchFaceState {
+        cards = col.NewVec<watchFaceCard>() apps = col.NewVec<String>() previewId = "" side = 0 card = 0 index = 0
+        swipeOrigin = 0.0 swiping = false pulling = false suppressTap = false sigWallpaper = sigWallpaper
+        sigPower = sigPower sigHistory = sigHistory pullBegin = .None pullUpdate = .None pullEnd = .None
+    })
+    watchFaces.Edit(fn(&table col.Map<watchFaceState>) void capture(key, &state) {
+        const made = replace state with .None else { return }
+        table.Set(key, $made)
+    })
+    watch.fit(side)
+    win.SetChild(newSizedBin(stack, fn(width i32, height i32) void capture(watch) { watch.sized(width, height) }))
+    watch.connectFace()
+    watch.connectPager()
+    discard apps.OnChildActivated(fn(child sit.FlowBoxChild) void capture(watch) { watch.launch(child.GetIndex()) })
+    discard leaveApps.OnClicked(fn() void capture(watch) { watch.ShowFace() })
+    discard leaveCustomize.OnClicked(fn() void capture(watch) { watch.ShowPicker() })
+    discard customize.OnClicked(fn() void capture(watch) { watch.showCustomize() })
+    discard done.OnClicked(fn() void capture(watch) { watch.chooseShown() })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, modifiers u32) bool capture(watch) {
+        discard code
+        discard modifiers
+        if keyval != sit.KeyEscape() { return false }
+        const shown = watch.stack.GetVisibleChildName()
+        if shown == "face" { return false }
+        if shown == "customize" {
+            watch.ShowPicker()
+            return true
+        }
+        watch.ShowFace()
+        true
+    })
+    win.AddController(keys)
+    watch.syncWallpaper()
+    watch
+}

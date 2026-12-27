@@ -1,0 +1,816 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.wayland as wayland
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+
+/// IdleManager.DIM_OPACITY.
+fn IdleManagerDimOpacity() String { "0.55" }
+/// IdleManager.DIM_BACKLIGHT_PERCENT.
+fn IdleManagerDimBacklightPercent() f64 { 30.0 }
+
+fn idleDim() i32 { 1 }
+fn idleBlank() i32 { 2 }
+fn idleLock() i32 { 3 }
+fn idleSuspend() i32 { 4 }
+fn idleProbe() i32 { 5 }
+fn idlePresence() i32 { 6 }
+fn idlePresenceMs() u32 { 60000 }
+
+struct idleManagerState {
+    created bool
+    settings Option<gio.Settings>
+    lockSettings Option<gio.Settings>
+    upower bool
+    handler Option<own wayland.IdleHandler>
+    dimWindows col.Vec<DimWindow>
+    fired col.Vec<i32>
+    probeTarget i32
+    probeCheck u32
+    idleSince i64
+    blankedSince i64
+    savedBacklight f64
+    dbusInhibited bool
+    sessionPath Option<String>
+    postpone u32
+    available bool
+    onBattery bool
+    dimmed bool
+    blanked bool
+    heldOff bool
+    present bool
+    notifyAvailable sinty.Handlers
+    notifyOnBattery sinty.Handlers
+    notifyDimmed sinty.Handlers
+    notifyBlanked sinty.Handlers
+    notifyHeldOff sinty.Handlers
+    notifyPresent sinty.Handlers
+    actionTaken sinty.HandlersOf<String>
+}
+
+@threadlocal
+var idleManager idleManagerState = idleManagerState {
+    created = false
+    settings = .None
+    lockSettings = .None
+    upower = false
+    handler = .None
+    dimWindows = col.NewVec<DimWindow>()
+    fired = col.NewVec<i32>()
+    probeTarget = 0
+    probeCheck = 0
+    idleSince = 0
+    blankedSince = 0
+    savedBacklight = -1.0
+    dbusInhibited = false
+    sessionPath = .None
+    postpone = 0
+    available = false
+    onBattery = false
+    dimmed = false
+    blanked = false
+    heldOff = false
+    present = true
+    notifyAvailable = sinty.NewHandlers()
+    notifyOnBattery = sinty.NewHandlers()
+    notifyDimmed = sinty.NewHandlers()
+    notifyBlanked = sinty.NewHandlers()
+    notifyHeldOff = sinty.NewHandlers()
+    notifyPresent = sinty.NewHandlers()
+    actionTaken = sinty.NewHandlersOf<String>()
+}
+
+fn idleFiredHas(fired col.Vec<i32>, id i32) bool {
+    var found = false
+    fired.Each(fn(index i32, value i32) void capture(id, &found) {
+        discard index
+        if value == id { found = true }
+    })
+    found
+}
+
+fn idleFiredRemove(&fired col.Vec<i32>, id i32) void {
+    var index = 0
+    while index < fired.Len() {
+        var value = 0
+        fired.Visit(index, fn(item i32) void capture(&value) { value = item })
+        if value == id {
+            discard fired.RemoveAt(index)
+            return
+        }
+        index += 1
+    }
+}
+
+/// IdleManager.get_default.
+fn IdleManagerDefault() IdleManager {
+    const fresh = idleManager.Edit(fn(&s idleManagerState) bool {
+        if s.created return false
+        s.created = true
+        true
+    })
+    if fresh { idleManagerConstruct() }
+    IdleManager {}
+}
+
+fn idleManagerConstruct() void {
+    const manager = IdleManager {}
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    idleManager.Edit(fn(&s idleManagerState) void capture(settings) { s.settings = .Some(settings) })
+    match gio.SettingsSchemaLookup("dev.sinty.lockscreen") {
+        Some(schema): {
+            discard schema
+            const lockSettings = gio.NewSettings("dev.sinty.lockscreen")
+            idleManager.Edit(fn(&s idleManagerState) void capture(lockSettings) { s.lockSettings = .Some(lockSettings) })
+            discard lockSettings.OnChanged("", fn(key String) void capture(manager) {
+                discard key
+                manager.Rearm()
+            })
+        }
+        None: {}
+    }
+    discard settings.OnChanged("", fn(key String) void capture(manager) {
+        if text.StartsWith(key, "idle-") || text.StartsWith(key, "screen-blank-") || text.StartsWith(key, "suspend-idle-") {
+            manager.Rearm()
+        }
+    })
+    var reachable = false
+    match sinty.SystemBus() {
+        Some(bus): {
+            match services.ReadOnBatteryNow(bus) {
+                Ok(value): {
+                    reachable = true
+                    manager.setOnBattery(value)
+                    discard services.WatchOnBattery(bus, fn(value bool) void capture(manager) {
+                        manager.setOnBattery(value)
+                        manager.Rearm()
+                    })
+                }
+                Err(problem): sit.Debug("", "IdleManager: UPower unavailable: " + problem)
+            }
+        }
+        None: sit.Debug("", "IdleManager: UPower unavailable: Cannot connect to the system bus")
+    }
+    idleManager.Edit(fn(&s idleManagerState) void capture(reachable) { s.upower = reachable })
+    discard IdleInhibitorsDefault().OnChanged(fn() void capture(manager) { manager.onInhibitorsChanged() })
+    services.ManagedPolicyDefault().OnChanged(fn() void capture(manager) { manager.Rearm() })
+}
+
+fn idleNotify(name String) void {
+    const handlers = idleManager.Edit(fn(&s idleManagerState) sinty.HandlerBatch capture(name) {
+        if text.Equal(name, "available") return s.notifyAvailable.Take()
+        if text.Equal(name, "on-battery") return s.notifyOnBattery.Take()
+        if text.Equal(name, "dimmed") return s.notifyDimmed.Take()
+        if text.Equal(name, "blanked") return s.notifyBlanked.Take()
+        if text.Equal(name, "held-off") return s.notifyHeldOff.Take()
+        s.notifyPresent.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    idleManager.Edit(fn(&s idleManagerState) void capture(name, &restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        if text.Equal(name, "available") {
+            s.notifyAvailable.Restore($found)
+            return
+        }
+        if text.Equal(name, "on-battery") {
+            s.notifyOnBattery.Restore($found)
+            return
+        }
+        if text.Equal(name, "dimmed") {
+            s.notifyDimmed.Restore($found)
+            return
+        }
+        if text.Equal(name, "blanked") {
+            s.notifyBlanked.Restore($found)
+            return
+        }
+        if text.Equal(name, "held-off") {
+            s.notifyHeldOff.Restore($found)
+            return
+        }
+        s.notifyPresent.Restore($found)
+    })
+}
+
+fn idleSetFlag(name String, value bool) void {
+    const differs = idleManager.Edit(fn(&s idleManagerState) bool capture(name, value) {
+        var current = s.present
+        if text.Equal(name, "available") { current = s.available }
+        if text.Equal(name, "on-battery") { current = s.onBattery }
+        if text.Equal(name, "dimmed") { current = s.dimmed }
+        if text.Equal(name, "blanked") { current = s.blanked }
+        if text.Equal(name, "held-off") { current = s.heldOff }
+        if current == value return false
+        if text.Equal(name, "available") { s.available = value }
+        if text.Equal(name, "on-battery") { s.onBattery = value }
+        if text.Equal(name, "dimmed") { s.dimmed = value }
+        if text.Equal(name, "blanked") { s.blanked = value }
+        if text.Equal(name, "held-off") { s.heldOff = value }
+        if text.Equal(name, "present") { s.present = value }
+        true
+    })
+    if differs { idleNotify(name) }
+}
+
+fn idleSettings() gio.Settings {
+    const stored = idleManager.Edit(fn(&s idleManagerState) Option<gio.Settings> { s.settings })
+    match stored {
+        Some(settings): settings
+        None: gio.NewSettings("dev.sinty.desktop")
+    }
+}
+
+/// IdleManager: dims, blanks, locks and suspends after the idle delays the settings choose, through
+/// ext-idle-notify-v1.
+struct IdleManager {
+    fn Available(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.available }) }
+    fn OnBattery(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.onBattery }) }
+    fn Dimmed(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.dimmed }) }
+    fn Blanked(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.blanked }) }
+    fn HeldOff(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.heldOff }) }
+    fn Present(self) bool { idleManager.Edit(fn(&s idleManagerState) bool { s.present }) }
+
+    fn setOnBattery(self, value bool) void { idleSetFlag("on-battery", value) }
+
+    /// notify["name"]: available, on-battery, dimmed, blanked, held-off or present.
+    fn OnNotify(self, name String, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        idleManager.Edit(fn(&s idleManagerState) i32 capture(name, &pending) {
+            const callback = replace pending with .None else { return -1 }
+            if text.Equal(name, "available") return s.notifyAvailable.Add($callback)
+            if text.Equal(name, "on-battery") return s.notifyOnBattery.Add($callback)
+            if text.Equal(name, "dimmed") return s.notifyDimmed.Add($callback)
+            if text.Equal(name, "blanked") return s.notifyBlanked.Add($callback)
+            if text.Equal(name, "held-off") return s.notifyHeldOff.Add($callback)
+            if text.Equal(name, "present") return s.notifyPresent.Add($callback)
+            - 1
+        })
+    }
+
+    fn DisconnectNotify(self, name String, id i32) void {
+        idleManager.Edit(fn(&s idleManagerState) void capture(name, id) {
+            if text.Equal(name, "available") {
+                s.notifyAvailable.Remove(id)
+                return
+            }
+            if text.Equal(name, "on-battery") {
+                s.notifyOnBattery.Remove(id)
+                return
+            }
+            if text.Equal(name, "dimmed") {
+                s.notifyDimmed.Remove(id)
+                return
+            }
+            if text.Equal(name, "blanked") {
+                s.notifyBlanked.Remove(id)
+                return
+            }
+            if text.Equal(name, "held-off") {
+                s.notifyHeldOff.Remove(id)
+                return
+            }
+            if text.Equal(name, "present") { s.notifyPresent.Remove(id) }
+        })
+    }
+
+    /// action_taken.
+    fn OnActionTaken(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        idleManager.Edit(fn(&s idleManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.actionTaken.Add($callback)
+        })
+    }
+
+    fn DisconnectActionTaken(self, id i32) void {
+        idleManager.Edit(fn(&s idleManagerState) void capture(id) { s.actionTaken.Remove(id) })
+    }
+
+    fn emitActionTaken(self, taken String) void {
+        const handlers = idleManager.Edit(fn(&s idleManagerState) sinty.HandlerBatchOf<String> { s.actionTaken.Take() })
+        handlers.Call(taken)
+        var restored Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        idleManager.Edit(fn(&s idleManagerState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            s.actionTaken.Restore($found)
+        })
+    }
+
+    fn Start(self) void {
+        const available = wayland.IdleNotifyInit()
+        idleSetFlag("available", available)
+        if !available {
+            sit.Warning("", "IdleManager: the compositor does not offer ext-idle-notify-v1")
+            return
+        }
+        self.Rearm()
+    }
+
+    fn BlankSeconds(self) i32 {
+        const settings = idleSettings()
+        if self.OnBattery() return settings.GetInt("screen-blank-battery")
+        settings.GetInt("screen-blank-ac")
+    }
+
+    fn SuspendSeconds(self) i32 {
+        const settings = idleSettings()
+        if self.OnBattery() return settings.GetInt("suspend-idle-battery")
+        settings.GetInt("suspend-idle-ac")
+    }
+
+    fn LockSeconds(self) i32 {
+        var chosen = 0
+        const lockSettings = idleManager.Edit(fn(&s idleManagerState) Option<gio.Settings> { s.lockSettings })
+        match lockSettings {
+            Some(settings): {
+                if settings.GetBoolean("lock-enabled") { chosen = settings.GetInt("idle-delay") }
+            }
+            None: {}
+        }
+        const limit = services.ManagedPolicyDefault().Int(services.PolicyScreenLockAfter(), 0)
+        if limit <= 0 return chosen
+        if chosen > 0 {
+            if chosen < limit return chosen
+            return limit
+        }
+        limit
+    }
+
+    fn DimSeconds(self) i32 {
+        const blank = self.BlankSeconds()
+        if !idleSettings().GetBoolean("idle-dim-screen") || blank <= 0 return 0
+        var margin = blank / 2
+        if margin > 30 { margin = 30 }
+        const delay = blank - margin
+        if delay < 1 return 1
+        delay
+    }
+
+    fn handlerReady(self) void {
+        const missing = idleManager.Edit(fn(&s idleManagerState) bool { s.handler.IsNone() })
+        if !missing return
+        const manager = IdleManager {}
+        const created = wayland.NewIdleHandler(fn(id i32, idle bool) void capture(manager) { manager.onIdleEvent(id, idle) })
+        var pending Option<own wayland.IdleHandler> = .Some(created)
+        idleManager.Edit(fn(&s idleManagerState) void capture(&pending) { s.handler = replace pending with .None })
+    }
+
+    fn watch(self, id i32, timeoutMs u32, inputOnly bool) void {
+        self.handlerReady()
+        idleManager.Edit(fn(&s idleManagerState) void capture(id, timeoutMs, inputOnly) {
+            const held = replace s.handler with .None
+            match held {
+                Some(handler): {
+                    wayland.IdleWatch(id, timeoutMs, inputOnly, handler)
+                    s.handler = .Some(handler)
+                }
+                None: {}
+            }
+        })
+    }
+
+    fn Rearm(self) void {
+        if !self.Available() return
+        self.undim()
+        if self.Blanked() { self.BlankScreens(false) }
+        wayland.IdleUnwatch(idleDim())
+        wayland.IdleUnwatch(idleBlank())
+        wayland.IdleUnwatch(idleLock())
+        wayland.IdleUnwatch(idleSuspend())
+        wayland.IdleUnwatch(idleProbe())
+        wayland.IdleUnwatch(idlePresence())
+        self.watch(idlePresence(), idlePresenceMs(), wayland.IdleInputOnlySupported())
+        idleManager.Edit(fn(&s idleManagerState) void {
+            s.fired.Clear()
+            s.probeTarget = 0
+        })
+        const ids = [idleDim(), idleBlank(), idleLock(), idleSuspend()]
+        const delays = [self.DimSeconds(), self.BlankSeconds(), self.LockSeconds(), self.SuspendSeconds()]
+        var shortest = 0
+        var probeTarget = 0
+        var i = 0
+        while i < 4 {
+            const delay = delays[match usize.From(i) { Ok(_u): _u Err(_): 0 }]
+            if delay > 0 {
+                const ms = u32.From(delay) else { 0 }
+                self.watch(ids[match usize.From(i) { Ok(_u): _u Err(_): 0 }], ms * 1000, false)
+                if shortest == 0 || delay < shortest {
+                    shortest = delay
+                    probeTarget = ids[match usize.From(i) { Ok(_u): _u Err(_): 0 }]
+                }
+            }
+            i += 1
+        }
+        idleManager.Edit(fn(&s idleManagerState) void capture(probeTarget) { s.probeTarget = probeTarget })
+        if shortest > 0 && wayland.IdleInputOnlySupported() {
+            const ms = u32.From(shortest) else { 0 }
+            self.watch(idleProbe(), ms * 1000, true)
+        }
+        const power = if self.OnBattery() { "battery" } else { "ac" }
+        sit.Message("", gio.StrdupPrintf("IdleManager: armed dim %d blank %d lock %d suspend %d (%s)", [
+                    gio.PrintfD(i64.From(delays[0])), gio.PrintfD(i64.From(delays[1])), gio.PrintfD(i64.From(delays[2])),
+                    gio.PrintfD(i64.From(delays[3])), gio.PrintfS(power)
+                ]))
+    }
+
+    fn onIdleEvent(self, id i32, idle bool) void {
+        if idle {
+            self.handleIdle(id)
+            return
+        }
+        self.handleResume(id)
+    }
+
+    fn markIdleSince(self) void {
+        idleManager.Edit(fn(&s idleManagerState) void {
+            if s.idleSince == 0 { s.idleSince = gio.GetMonotonicTime() }
+        })
+    }
+
+    fn handleIdle(self, id i32) void {
+        if id == idlePresence() {
+            self.updatePresence(false)
+            return
+        }
+        if id == idleProbe() {
+            self.markIdleSince()
+            const previous = idleManager.Edit(fn(&s idleManagerState) u32 { s.probeCheck })
+            if previous != 0 { discard sit.RemoveSource(previous) }
+            const check = sit.AddTimeout(sit.PriorityDefault(), 1000, fn() bool {
+                const silent = idleManager.Edit(fn(&s idleManagerState) bool {
+                        s.probeCheck = 0
+                        !idleFiredHas(s.fired, s.probeTarget)
+                    })
+                if silent {
+                    sit.Debug("", "IdleManager: a window keeps the session awake")
+                    IdleInhibitorsDefault().MarkWindowInhibit(true)
+                }
+                false
+            })
+            idleManager.Edit(fn(&s idleManagerState) void capture(check) { s.probeCheck = check })
+            return
+        }
+        idleManager.Edit(fn(&s idleManagerState) void capture(id) {
+            if !idleFiredHas(s.fired, id) { s.fired.Push(id) }
+        })
+        self.markIdleSince()
+        const inhibitors = IdleInhibitorsDefault()
+        inhibitors.MarkWindowInhibit(false)
+        var blocked = false
+        if id == idleSuspend() {
+            blocked = inhibitors.Inhibits(IdleInhibitorsIdle() | IdleInhibitorsSuspend())
+        } else {
+            blocked = inhibitors.Inhibits(IdleInhibitorsIdle())
+        }
+        if blocked {
+            sit.Message("", gio.StrdupPrintf("IdleManager: idle action %d held back by an inhibitor", [gio.PrintfD(i64.From(id))]))
+            return
+        }
+        if id == idleDim() {
+            self.dim()
+            return
+        }
+        if id == idleBlank() {
+            self.BlankScreens(true)
+            return
+        }
+        if id == idleLock() {
+            sit.Message("", "IdleManager: locking the session")
+            self.emitActionTaken("lock")
+            services.PowerActionsDefault().LockScreen()
+            return
+        }
+        if id == idleSuspend() { self.suspendNow() }
+    }
+
+    fn suspendNow(self) void {
+        match AppLifecycleDefault().ContinuousWork() {
+            Some(work): {
+                sit.Message("", "IdleManager: suspend postponed, " + work)
+                const previous = idleManager.Edit(fn(&s idleManagerState) u32 { s.postpone })
+                if previous != 0 { discard sit.RemoveSource(previous) }
+                const manager = IdleManager {}
+                const postpone = sit.AddTimeoutSeconds(sit.PriorityDefault(), 300, fn() bool capture(manager) {
+                    const again = idleManager.Edit(fn(&s idleManagerState) bool {
+                            s.postpone = 0
+                            if !idleFiredHas(s.fired, idleSuspend()) return false
+                            idleFiredRemove(&s.fired, idleSuspend())
+                            true
+                        })
+                    if again { manager.handleIdle(idleSuspend()) }
+                    false
+                })
+                idleManager.Edit(fn(&s idleManagerState) void capture(postpone) { s.postpone = postpone })
+                return
+            }
+            None: {}
+        }
+        sit.Message("", "IdleManager: suspending")
+        self.emitActionTaken("suspend")
+        services.PowerActionsDefault().Suspend(fn(problem String) void {
+            if text.ByteLen(problem) > 0 { sit.Warning("", "IdleManager: suspend failed: " + problem) }
+        })
+    }
+
+    fn updatePresence(self, value bool) void {
+        if self.Present() == value return
+        idleSetFlag("present", value)
+        services.NearbyClientDefault().SetActive(value)
+    }
+
+    fn handleResume(self, id i32) void {
+        if id == idlePresence() {
+            self.updatePresence(true)
+            return
+        }
+        const postpone = idleManager.Edit(fn(&s idleManagerState) u32 capture(id) {
+            idleFiredRemove(&s.fired, id)
+            const pending = s.postpone
+            s.postpone = 0
+            pending
+        })
+        if postpone != 0 { discard sit.RemoveSource(postpone) }
+        if id == idleProbe() {
+            const check = idleManager.Edit(fn(&s idleManagerState) u32 {
+                const pending = s.probeCheck
+                s.probeCheck = 0
+                pending
+            })
+            if check != 0 { discard sit.RemoveSource(check) }
+            IdleInhibitorsDefault().MarkWindowInhibit(false)
+        }
+        idleManager.Edit(fn(&s idleManagerState) void { s.idleSince = 0 })
+        if self.HeldOff() return
+        self.undim()
+        if self.Blanked() { self.BlankScreens(false) }
+    }
+
+    fn onInhibitorsChanged(self) void {
+        const now = IdleInhibitorsDefault().InhibitsWith(IdleInhibitorsIdle(), false)
+        const states = idleManager.Edit(fn(&s idleManagerState) col.Vec<bool> capture(now) {
+            var out = col.NewVec<bool>()
+            out.Push(s.dbusInhibited)
+            out.Push(s.fired.Len() > 0)
+            s.dbusInhibited = now
+            out
+        })
+        var was = false
+        var anyFired = false
+        states.Visit(0, fn(value bool) void capture(&was) { was = value })
+        states.Visit(1, fn(value bool) void capture(&anyFired) { anyFired = value })
+        if !was && now && !self.HeldOff() {
+            self.undim()
+            if self.Blanked() { self.BlankScreens(false) }
+        }
+        if was && !now && anyFired { self.Rearm() }
+    }
+
+    fn Wake(self) void {
+        idleSetFlag("held-off", false)
+        self.undim()
+        if self.Blanked() { self.BlankScreens(false) }
+        self.Rearm()
+    }
+
+    fn IdleSeconds(self) u32 {
+        const since = idleManager.Edit(fn(&s idleManagerState) i64 { s.idleSince })
+        if since == 0 return 0
+        const seconds = u32.From((gio.GetMonotonicTime() - since) / 1000000) else { return 0 }
+        seconds
+    }
+
+    fn BlankedSeconds(self) u32 {
+        if !self.Blanked() return 0
+        const since = idleManager.Edit(fn(&s idleManagerState) i64 { s.blankedSince })
+        const seconds = u32.From((gio.GetMonotonicTime() - since) / 1000000) else { return 0 }
+        seconds
+    }
+
+    fn HoldScreensOff(self) void {
+        self.BlankScreens(true)
+        idleSetFlag("held-off", true)
+    }
+
+    fn BlankScreens(self, value bool) void {
+        if self.Blanked() == value return
+        if value {
+            sit.Message("", "IdleManager: turning the screens off")
+            self.emitActionTaken("blank")
+            idleManager.Edit(fn(&s idleManagerState) void { s.blankedSince = gio.GetMonotonicTime() })
+            wayland.OutputPowerSetOn(false)
+        } else {
+            idleSetFlag("held-off", false)
+            sit.Message("", "IdleManager: turning the screens on")
+            wayland.OutputPowerSetOn(true)
+            self.undim()
+        }
+        idleSetFlag("blanked", value)
+        self.setIdleHint(value)
+    }
+
+    fn setIdleHint(self, idle bool) void {
+        const bus = sinty.SystemBus() else {
+            sit.Debug("", "IdleManager: idle hint not set: Cannot connect to the system bus")
+            return
+        }
+        const known = idleManager.Edit(fn(&s idleManagerState) Option<String> {
+            const held = replace s.sessionPath with .None
+            match held {
+                Some(path): {
+                    const copy = text.Copy(path)
+                    s.sessionPath = .Some(path)
+                    .Some(copy)
+                }
+                None: .None
+            }
+        })
+        match known {
+            Some(path): {
+                idleSendHint(bus, path, idle)
+                return
+            }
+            None: {}
+        }
+        bus.CallWith("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+            "GetSessionByPID", sinty.VariantTuple1(sinty.VariantUint32(0)), 0, 2000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(bus, idle) {
+                const value = match reply {
+                    Some(found): found.Copy()
+                    None: {
+                        sit.Debug("", "IdleManager: idle hint not set: " + problem)
+                        return
+                    }
+                }
+                if !value.Is("(o)") {
+                    sit.Debug("", "IdleManager: idle hint not set: Method “GetSessionByPID” returned type “" + value.TypeString() + "”, but expected “(o)”")
+                    return
+                }
+                const path = value.At(0).Text()
+                idleManager.Edit(fn(&s idleManagerState) void capture(path) { s.sessionPath = .Some(text.Copy(path)) })
+                idleSendHint(bus, path, idle)
+            })
+    }
+
+    fn backlightConnector(self) Option<String> {
+        var found Option<String> = .None
+        services.BrightnessManagerDefault().Displays().Each(fn(index i32, display services.DisplayBrightness) void capture(&found) {
+            discard index
+            if found.IsSome() return
+            if display.InternalPanel() { found = .Some(display.Connector()) }
+        })
+        found
+    }
+
+    fn dim(self) void {
+        if self.Dimmed() return
+        idleSetFlag("dimmed", true)
+        sit.Message("", "IdleManager: dimming the screens")
+        self.emitActionTaken("dim")
+        const panel = self.backlightConnector()
+        var hasPanel = false
+        var connector = ""
+        match panel {
+            Some(found): {
+                hasPanel = true
+                connector = text.Copy(found)
+            }
+            None: {}
+        }
+        if hasPanel {
+            const brightness = services.BrightnessManagerDefault()
+            const saved = brightness.Brightness()
+            idleManager.Edit(fn(&s idleManagerState) void capture(saved) { s.savedBacklight = saved })
+            if saved > IdleManagerDimBacklightPercent() { brightness.SetLevel(IdleManagerDimBacklightPercent()) }
+        }
+        const app = sit.ApplicationGetDefault()
+        const display = sit.DisplayGetDefault() else { return }
+        var monitors = display.GetMonitors()
+        var i = 0
+        while i < monitors.Len() {
+            const monOpt = monitors.At(i, fn(m sit.Monitor) sit.Monitor { m })
+            match monOpt {
+                Some(monitor): {
+                    var skip = false
+                    if hasPanel {
+                        match monitor.GetConnector() {
+                            Some(name): { skip = text.Equal(name, connector) }
+                            None: {}
+                        }
+                    }
+                    if !skip {
+                        const window = NewDimWindow(app, monitor)
+                        idleManager.Edit(fn(&s idleManagerState) void capture(window) { s.dimWindows.Push(window) })
+                        window.FadeIn()
+                    }
+                }
+                None: {}
+            }
+            i += 1
+        }
+    }
+
+    fn undim(self) void {
+        if !self.Dimmed() return
+        idleSetFlag("dimmed", false)
+        const saved = idleManager.Edit(fn(&s idleManagerState) f64 { s.savedBacklight })
+        if saved > 0.0 {
+            services.BrightnessManagerDefault().SetLevel(saved)
+            idleManager.Edit(fn(&s idleManagerState) void { s.savedBacklight = -1.0 })
+        }
+        const windows = idleManager.Edit(fn(&s idleManagerState) col.Vec<DimWindow> {
+            const taken = replace s.dimWindows with col.NewVec<DimWindow>()
+            taken
+        })
+        windows.Each(fn(index i32, window DimWindow) void {
+            discard index
+            window.FadeOut()
+        })
+    }
+}
+
+fn idleSendHint(bus sinty.Bus, path String, idle bool) void {
+    bus.CallWith("org.freedesktop.login1", path, "org.freedesktop.login1.Session", "SetIdleHint",
+        sinty.VariantTuple1(sinty.VariantBool(idle)), 0, 2000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            if reply.IsSome() return
+            sit.Debug("", "IdleManager: idle hint not set: " + problem)
+        })
+}
+
+@threadlocal
+var dimWindowProvider bool = false
+
+fn dimWindowFadeMs() u32 {
+    if sinty.MotionReduced() return 0
+    sinty.MotionScale(sinty.DurationMs(.Scene))
+}
+
+/// DimWindow: the black overlay that dims one monitor.
+struct DimWindow {
+    Window sit.Window
+
+    fn FadeIn(self) void {
+        self.Window.Present()
+        const window = self.Window
+        discard sit.AddTimeout(sit.PriorityDefault(), 30, fn() bool capture(window) {
+            window.AddCssClass("dimmed")
+            false
+        })
+    }
+
+    fn FadeOut(self) void {
+        self.Window.RemoveCssClass("dimmed")
+        const window = self.Window
+        discard sit.AddTimeout(sit.PriorityDefault(), dimWindowFadeMs(), fn() bool capture(window) {
+            CloseLayerWindow(window)
+            window.Destroy()
+            false
+        })
+    }
+}
+
+fn NewDimWindow(app Option<sit.Application>, monitor sit.Monitor) DimWindow {
+    const window = sit.NewWindow()
+    match app {
+        Some(found): window.SetApplication(found)
+        None: {}
+    }
+    const fresh = dimWindowProvider.Edit(fn(&created bool) bool {
+        if created return false
+        created = true
+        true
+    })
+    if fresh {
+        const provider = sit.NewCssProvider()
+        provider.LoadFromString(
+            gio.StrdupPrintf("window.idle-dim { background: black; opacity: 0; transition: opacity %ums %s; }\n", [
+                    gio.PrintfU(u64.From(dimWindowFadeMs())), gio.PrintfS(sinty.CurveCss(.Enter))
+                ]) + gio.StrdupPrintf("window.idle-dim.dimmed { opacity: %s; }", [gio.PrintfS(IdleManagerDimOpacity())]))
+        match sit.DisplayGetDefault() {
+            Some(display): sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityApplication() + 10)
+            None: {}
+        }
+    }
+    sit.LayerInitForWindow(window)
+    sit.LayerSetNamespace(window, "singularity-idle-dim")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .None)
+    sit.LayerSetMonitor(window, monitor)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    window.AddCssClass("idle-dim")
+    window.SetCanTarget(false)
+    discard window.OnMap(fn() void capture(window) { wayland.SurfaceSetInputPassthrough(window.AsWidget()) })
+    DimWindow { Window = window }
+}

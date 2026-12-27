@@ -1,0 +1,973 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+struct notificationCenterState {
+    rows col.Map<sinty.MotionBin>
+    signatures col.Map<String>
+    expanded col.Map<bool>
+}
+
+@threadlocal
+var notificationCenters col.Map<notificationCenterState> = col.NewMap<notificationCenterState>()
+
+/// NotificationCenter.
+struct NotificationCenter {
+    Root sit.Box
+    listBox sit.Box
+    emptyLabel sinty.StatusPage
+    animator sinty.ListAnimator
+    focusBanner FocusBanner
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    fn share(self) NotificationCenter {
+        NotificationCenter { Root = self.Root listBox = self.listBox emptyLabel = self.emptyLabel animator = self.animator focusBanner = self.focusBanner }
+    }
+
+    fn change(self, apply fn(&notificationCenterState) void) void {
+        const key = self.key()
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state notificationCenterState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn isExpanded(self, group String) bool {
+        const key = self.key()
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) bool capture(key, group) {
+            var found = false
+            discard table.Visit(key, fn(state notificationCenterState) void capture(group, &found) { found = state.expanded.Has(group) })
+            found
+        })
+    }
+
+    fn row(self, group String) Option<sinty.MotionBin> {
+        const key = self.key()
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) Option<sinty.MotionBin> capture(key, group) {
+            var found Option<sinty.MotionBin> = .None
+            discard table.Visit(key, fn(state notificationCenterState) void capture(group, &found) {
+                    discard state.rows.Visit(group, fn(bin sinty.MotionBin) void capture(&found) { found = .Some(bin) })
+                })
+            found
+        })
+    }
+
+    fn signatureOf(self, group String) String {
+        const key = self.key()
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) String capture(key, group) {
+            var found = ""
+            discard table.Visit(key, fn(state notificationCenterState) void capture(group, &found) {
+                    discard state.signatures.Visit(group, fn(sig String) void capture(&found) { found = text.Copy(sig) })
+                })
+            found
+        })
+    }
+
+    fn rowKeys(self) col.Vec<String> {
+        const key = self.key()
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) col.Vec<String> capture(key) {
+            var keys = col.NewVec<String>()
+            discard table.Visit(key, fn(state notificationCenterState) void capture(&keys) {
+                    state.rows.Each(fn(name String, bin sinty.MotionBin) void capture(&keys) {
+                            discard bin
+                            keys.Push(text.Copy(name))
+                        })
+                })
+            keys
+        })
+    }
+
+    fn updateList(self) void {
+        const history = SystemMonitorDefault().Notifications().History()
+        var order = col.NewVec<String>()
+        var groups = col.NewMap<col.Vec<Notification>>()
+        history.Each(fn(index i32, notif Notification) void capture(&order, &groups) {
+            discard index
+            const key = notif.GroupKey()
+            if !groups.Has(key) {
+                groups.Set(text.Copy(key), col.NewVec<Notification>())
+                order.Push(text.Copy(key))
+            }
+            const copy = notif.Clone()
+            var pending Option<Notification> = .Some($copy)
+            discard groups.Edit(key, fn(&items col.Vec<Notification>) void capture(&pending) {
+                    const taken = replace pending with .None
+                    match taken {
+                        Some(value): items.Push($value)
+                        None: {}
+                    }
+                })
+        })
+        const empty = order.Len() == 0
+        self.emptyLabel.Root.SetVisible(empty)
+        self.listBox.SetVisible(true)
+        self.listBox.SetMarginTop(if empty { 0 } else { 10 })
+        self.listBox.SetMarginBottom(if empty { 0 } else { 20 })
+        const center = self.share()
+        self.rowKeys().Each(fn(index i32, name String) void capture(center, groups) {
+            discard index
+            if groups.Has(name) return
+            const found = center.row(name) else { return }
+            const group = text.Copy(name)
+            center.change(fn(&state notificationCenterState) void capture(group) {
+                    discard state.rows.Remove(group)
+                    discard state.signatures.Remove(group)
+                    discard state.expanded.Remove(group)
+                })
+            const listBox = center.listBox
+            center.animator.Remove(found.Widget, fn() void capture(found, listBox) {
+                    match found.Widget.GetParent() {
+                        Some(parent): {
+                            if parent.Id().Slot == listBox.Id().Slot && parent.Id().Generation == listBox.Id().Generation {
+                                listBox.Remove(found.Widget)
+                                sit.ReleaseWidget(found.Widget)
+                            }
+                        }
+                        None: {}
+                    }
+                })
+        })
+        var previous Option<sit.WidgetRef> = .None
+        order.Each(fn(index i32, name String) void capture(center, groups, &previous) {
+            discard index
+            var items = col.NewVec<Notification>()
+            discard groups.Visit(name, fn(found col.Vec<Notification>) void capture(&items) {
+                    found.Each(fn(i i32, n Notification) void capture(&items) {
+                            discard i
+                            items.Push(n.Clone())
+                        })
+                })
+            const sig = notificationSignature(items, center.isExpanded(name))
+            match center.row(name) {
+                Some(existing): {
+                    if center.signatureOf(name) != sig {
+                        existing.SetChild(center.buildGroup(name, items))
+                        const group = text.Copy(name)
+                        const stored = text.Copy(sig)
+                        center.change(fn(&state notificationCenterState) void capture(group, stored) { state.signatures.Set(group, text.Copy(stored)) })
+                    }
+                    const before = existing.Widget.GetPrevSibling()
+                    var same = false
+                    match before {
+                        Some(b): {
+                            match previous {
+                                Some(p): { same = b.Id().Slot == p.Id().Slot && b.Id().Generation == p.Id().Generation }
+                                None: {}
+                            }
+                        }
+                        None: { same = previous.IsNone() }
+                    }
+                    if !same {
+                        const after = previous
+                        const listBox = center.listBox
+                        const moved = existing
+                        center.animator.Move(fn() void capture(after, listBox, moved) {
+                                match after {
+                                    Some(sibling): listBox.ReorderChildAfter(moved.Widget, sibling)
+                                    None: listBox.Prepend(moved.Widget)
+                                }
+                            })
+                    }
+                    previous = .Some(existing.Widget.AsWidget())
+                    return
+                }
+                None: {}
+            }
+            const made = sinty.WrapListRow(center.buildGroup(name, items))
+            const swipe = NewSwipeDismiss(made)
+            const groupKey = text.Copy(name)
+            const forDismiss = center.share()
+            discard swipe.OnDismissed(fn() void capture($forDismiss, $groupKey) { forDismiss.dismissGroup(groupKey) })
+            const group = text.Copy(name)
+            const stored = text.Copy(sig)
+            center.change(fn(&state notificationCenterState) void capture(group, stored, made) {
+                    state.rows.Set(text.Copy(group), made)
+                    state.signatures.Set(text.Copy(group), text.Copy(stored))
+                })
+            const after = previous
+            const listBox = center.listBox
+            center.animator.Insert(made.Widget, fn() void capture(after, listBox, made) {
+                    match after {
+                        Some(sibling): listBox.InsertChildAfter(made.Widget, sibling)
+                        None: listBox.Prepend(made.Widget)
+                    }
+                })
+            previous = .Some(made.Widget.AsWidget())
+        })
+    }
+
+    fn dismissGroup(self, key String) void {
+        const manager = SystemMonitorDefault().Notifications()
+        var ids = col.NewVec<u32>()
+        manager.History().Each(fn(index i32, notif Notification) void capture(key, &ids) {
+            discard index
+            if text.Equal(notif.GroupKey(), key) { ids.Push(notif.Id) }
+        })
+        ids.Each(fn(index i32, id u32) void capture(manager) {
+            discard index
+            manager.RemoveFromHistory(id)
+        })
+    }
+
+    fn buildGroup(self, key String, items col.Vec<Notification>) sit.WidgetRef {
+        if items.Len() == 1 {
+            var first Option<NotificationItem> = .None
+            items.Visit(0, fn(n Notification) void capture(&first) { first = .Some(NewNotificationItem(n, true)) })
+            match first {
+                Some(item): { return item.Root.AsWidget() }
+                None: {}
+            }
+        }
+        const group = NewNotificationStack(items, self.isExpanded(key))
+        const center = self.share()
+        const groupKey = text.Copy(key)
+        const kept = notificationCopyList(items)
+        discard group.OnToggled(fn(expanded bool) void capture($center, $groupKey, $kept) {
+            const name = text.Copy(groupKey)
+            const sig = notificationSignature(kept, expanded)
+            center.change(fn(&state notificationCenterState) void capture(name, expanded, sig) {
+                    if expanded {
+                        state.expanded.Set(text.Copy(name), true)
+                    } else {
+                        discard state.expanded.Remove(name)
+                    }
+                    state.signatures.Set(text.Copy(name), text.Copy(sig))
+                })
+        })
+        group.Root.AsWidget()
+    }
+}
+
+fn notificationCopyList(items col.Vec<Notification>) col.Vec<Notification> {
+    var copy = col.NewVec<Notification>()
+    items.Each(fn(index i32, n Notification) void capture(&copy) {
+        discard index
+        copy.Push(n.Clone())
+    })
+    copy
+}
+
+/// NotificationCenter.signature.
+fn notificationSignature(items col.Vec<Notification>, expanded bool) String {
+    var sb = if expanded { "e" } else { "c" }
+    items.Each(fn(index i32, n Notification) void capture(&sb) {
+        discard index
+        sb = sb + ":" + format.U64(u64.From(n.Id))
+    })
+    sb
+}
+
+/// new NotificationCenter().
+fn NewNotificationCenter() NotificationCenter {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("notification-center")
+    const focusBanner = NewFocusBanner()
+    focusBanner.Root.SetMarginStart(16)
+    focusBanner.Root.SetMarginEnd(16)
+    focusBanner.Root.SetMarginTop(10)
+    root.Append(focusBanner.Root)
+    const listBox = sit.NewBox(.Vertical, 10)
+    listBox.SetMarginStart(16)
+    listBox.SetMarginEnd(16)
+    listBox.SetMarginBottom(20)
+    listBox.SetMarginTop(10)
+    root.Append(listBox)
+    const animator = sinty.NewListAnimator(listBox)
+    const emptyLabel = sinty.NewStatusPage("preferences-system-notifications-symbolic", gio.Gettext("No New Notifications"), "")
+    emptyLabel.SetCompact(true)
+    emptyLabel.Root.SetVexpand(true)
+    root.Append(emptyLabel.Root)
+    const center = NotificationCenter { Root = root listBox = listBox emptyLabel = emptyLabel animator = animator focusBanner = focusBanner }
+    const key = center.key()
+    notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) void capture(key) {
+        table.Set(key, notificationCenterState { rows = col.NewMap<sinty.MotionBin>() signatures = col.NewMap<String>() expanded = col.NewMap<bool>() })
+    })
+    const manager = SystemMonitorDefault().Notifications()
+    const forHistory = center.share()
+    const handler = manager.OnHistoryChanged(fn() void capture($forHistory) { forHistory.updateList() })
+    const forget = text.Copy(key)
+    discard root.OnDestroy(fn() void capture(manager, handler, $forget) {
+        manager.DisconnectHistoryChanged(handler)
+        notificationCenters.Edit(fn(&table col.Map<notificationCenterState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    center.updateList()
+    center
+}
+
+/// FocusBanner.
+struct FocusBanner {
+    Root sit.Box
+    icon sit.Image
+    title sit.Label
+    subtitle sit.Label
+
+    fn sync(self) void {
+        var state = FocusManagerDefault().State()
+        self.Root.SetVisible(state.Active())
+        const modeOpt = replace state.Mode with .None
+        const mode = modeOpt else { return }
+        self.icon.SetFromIconName(mode.IconName)
+        self.title.SetLabel(gio.StrdupPrintf(gio.Gettext("%s Is On"), [gio.PrintfS(FocusManagerDisplayName(mode))]))
+        const why = if state.Reason == .Manual { "" } else { FocusManagerReasonLabel(state.Reason) + ". " }
+        self.subtitle.SetLabel(why + gio.Gettext("Notifications arrive quietly and wait here."))
+    }
+}
+
+/// new FocusBanner().
+fn NewFocusBanner() FocusBanner {
+    const root = sit.NewBox(.Horizontal, 10)
+    root.AddCssClass("focus-banner")
+    const icon = sit.NewImage()
+    icon.SetPixelSize(20)
+    icon.SetValign(.Center)
+    root.Append(icon)
+    const labels = sit.NewBox(.Vertical, 2)
+    labels.SetHexpand(true)
+    labels.SetValign(.Center)
+    const title = sit.NewLabel("")
+    title.AddCssClass("focus-banner-title")
+    title.SetHalign(.Start)
+    title.SetEllipsize(.End)
+    labels.Append(title)
+    const subtitle = sit.NewLabel("")
+    subtitle.AddCssClass("dim-label")
+    subtitle.AddCssClass("caption")
+    subtitle.SetHalign(.Start)
+    subtitle.SetWrap(true)
+    subtitle.SetXalign(0.0)
+    labels.Append(subtitle)
+    root.Append(labels)
+    const off = sit.NewButtonWithLabel(gio.Gettext("Turn Off"))
+    off.SetValign(.Center)
+    discard off.OnClicked(fn() void { FocusManagerDefault().Deactivate() })
+    root.Append(off)
+    const banner = FocusBanner { Root = root icon = icon title = title subtitle = subtitle }
+    const focus = FocusManagerDefault()
+    const handler = focus.OnChanged(fn() void capture(banner) { banner.sync() })
+    discard root.OnDestroy(fn() void capture(focus, handler) { focus.DisconnectChanged(handler) })
+    banner.sync()
+    banner
+}
+
+struct notificationStackState {
+    expanded bool
+    toggled sinty.HandlersOf<bool>
+    fanItems col.Vec<sit.WidgetRef>
+}
+
+@threadlocal
+var notificationStacks col.Map<notificationStackState> = col.NewMap<notificationStackState>()
+
+/// NotificationStack.
+struct NotificationStack {
+    Root sit.Box
+    revealer sit.Revealer
+    expandIcon sit.Image
+    expandButton sit.Button
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    /// Signal toggled.
+    fn OnToggled(self, $handler fn(bool) void) i32 {
+        const key = self.key()
+        var pending Option<fn(bool) void> = .Some($handler)
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state notificationStackState) void capture(&pending, &id) {
+                    const taken = replace pending with .None
+                    match taken {
+                        Some(handler): { id = state.toggled.Add($handler) }
+                        None: {}
+                    }
+                })
+            id
+        })
+    }
+
+    fn DisconnectToggled(self, id i32) void {
+        const key = self.key()
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state notificationStackState) void capture(id) { state.toggled.Remove(id) })
+        })
+    }
+
+    fn emitToggled(self, expanded bool) void {
+        const key = self.key()
+        var taken Option<sinty.HandlerBatchOf<bool>> = .None
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state notificationStackState) void capture(&taken) { taken = .Some(state.toggled.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(expanded)
+        var pending Option<sinty.HandlerBatchOf<bool>> = .Some($batch)
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state notificationStackState) void capture(&pending) {
+                    const back = replace pending with .None
+                    match back {
+                        Some(value): state.toggled.Restore($value)
+                        None: {}
+                    }
+                })
+        })
+    }
+
+    fn toggleExpand(self) void {
+        const key = self.key()
+        var expanded = false
+        var fan = col.NewVec<sit.WidgetRef>()
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, &expanded, &fan) {
+            discard table.Edit(key, fn(&state notificationStackState) void capture(&expanded, &fan) {
+                    state.expanded = !state.expanded
+                    expanded = state.expanded
+                    state.fanItems.Each(fn(index i32, w sit.WidgetRef) void capture(&fan) {
+                            discard index
+                            fan.Push(w)
+                        })
+                })
+        })
+        self.revealer.SetRevealChild(expanded)
+        if expanded && fan.Len() > 0 {
+            discard sinty.Cascade(fan, .FadeSlide, sinty.StaggerStep(), sinty.StaggerCap())
+        }
+        self.expandIcon.SetFromIconName(if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" })
+        self.emitToggled(expanded)
+    }
+}
+
+/// NotificationStack.stack_summary.
+fn NotificationStackSummary(notifications col.Vec<Notification>) String {
+    var names = col.NewVec<String>()
+    var quiet = 0
+    notifications.Each(fn(index i32, n Notification) void capture(&names, &quiet) {
+        discard index
+        if n.Silenced { quiet += 1 }
+        const s = gio.StrStrip(n.Summary)
+        if s == "" return
+        var seen = false
+        names.Each(fn(i i32, name String) void capture(s, &seen) {
+                discard i
+                if name == s { seen = true }
+            })
+        if !seen { names.Push(text.Copy(s)) }
+    })
+    var summary = ""
+    if names.Len() == 0 {
+        const total = notifications.Len()
+        const plural = u64.From(total) else { 0 }
+        summary = gio.StrdupPrintf(gio.Ngettext("%d notification", "%d notifications", plural), [gio.PrintfD(i64.From(total))])
+    } else {
+        if names.Len() <= 2 {
+            var joined = ""
+            names.Each(fn(index i32, name String) void capture(&joined) {
+                if index > 0 { joined = joined + ", " }
+                joined = joined + name
+            })
+            summary = joined
+        } else {
+            var first = ""
+            var second = ""
+            names.Visit(0, fn(name String) void capture(&first) { first = text.Copy(name) })
+            names.Visit(1, fn(name String) void capture(&second) { second = text.Copy(name) })
+            summary = gio.StrdupPrintf(gio.Gettext("%s, %s and %d more"), [gio.PrintfS(first), gio.PrintfS(second), gio.PrintfD(i64.From(names.Len() - 2))])
+        }
+    }
+    if quiet > 0 {
+        const count = u64.From(quiet) else { 0 }
+        summary = summary + ", " + gio.StrdupPrintf(gio.Ngettext("%d delivered quietly", "%d delivered quietly", count), [gio.PrintfD(i64.From(quiet))])
+    }
+    summary
+}
+
+/// new NotificationStack(notifications, expanded).
+fn NewNotificationStack(notifications col.Vec<Notification>, expanded bool) NotificationStack {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("notification-group")
+    root.AddCssClass("notification-stack")
+    var newest = NewNotification(0, "", "", "", "", col.NewVec<String>())
+    notifications.Visit(0, fn(n Notification) void capture(&newest) { newest = n.Clone() })
+    const header = sit.NewBox(.Horizontal, 8)
+    header.AddCssClass("notification-group-header")
+    header.SetMarginTop(10)
+    header.SetMarginBottom(4)
+    header.SetMarginStart(12)
+    header.SetMarginEnd(10)
+    const iconImg = sit.NewImage()
+    iconImg.SetPixelSize(16)
+    LoadNotificationIcon(iconImg, newest.Icon, newest.AppName)
+    header.Append(iconImg)
+    const appLabel = sit.NewLabel(newest.AppName)
+    appLabel.AddCssClass("notification-group-appname")
+    appLabel.SetHalign(.Start)
+    appLabel.SetHexpand(true)
+    appLabel.SetEllipsize(.End)
+    header.Append(appLabel)
+    const countLabel = sit.NewLabel(format.I64(i64.From(notifications.Len())))
+    countLabel.AddCssClass("notification-group-badge")
+    countLabel.SetSizeRequest(20, 20)
+    countLabel.SetValign(.Center)
+    header.Append(countLabel)
+    const clearBtn = sit.NewButtonFromIconName("edit-clear-all-symbolic")
+    clearBtn.AddCssClass("flat")
+    clearBtn.AddCssClass("circular")
+    clearBtn.SetTooltipText(gio.Gettext("Clear Stack"))
+    var ids = col.NewVec<u32>()
+    notifications.Each(fn(index i32, n Notification) void capture(&ids) {
+        discard index
+        ids.Push(n.Id)
+    })
+    discard clearBtn.OnClicked(fn() void capture($ids) {
+        const mgr = SystemMonitorDefault().Notifications()
+        ids.Each(fn(index i32, id u32) void capture(mgr) {
+                discard index
+                mgr.RemoveFromHistory(id)
+            })
+    })
+    header.Append(clearBtn)
+    const expandIcon = sit.NewImageFromIconName(if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" })
+    expandIcon.SetPixelSize(12)
+    const expandBtn = sit.NewButton()
+    expandBtn.AddCssClass("flat")
+    expandBtn.AddCssClass("circular")
+    expandBtn.SetTooltipText(if expanded { gio.Gettext("Show Less") } else { gio.Gettext("Show All") })
+    expandBtn.SetChild(expandIcon)
+    header.Append(expandBtn)
+    root.Append(header)
+    const summary = sit.NewLabel(NotificationStackSummary(notifications))
+    summary.AddCssClass("notification-stack-summary")
+    summary.AddCssClass("caption")
+    summary.SetHalign(.Start)
+    summary.SetXalign(0.0)
+    summary.SetWrap(true)
+    summary.SetMarginStart(36)
+    summary.SetMarginEnd(12)
+    summary.SetMarginBottom(6)
+    root.Append(summary)
+    const top = NewNotificationItem(newest, false)
+    top.Root.AddCssClass("notification-stack-top")
+    root.Append(top.Root)
+    const revealer = sit.NewRevealer()
+    revealer.SetTransitionType(.SlideDown)
+    revealer.SetTransitionDuration(sinty.DurationMs(.Medium))
+    revealer.SetRevealChild(expanded)
+    const itemsBox = sit.NewBox(.Vertical, 0)
+    var fan = col.NewVec<sit.WidgetRef>()
+    var i = 1
+    while i < notifications.Len() {
+        const at = i
+        i += 1
+        notifications.Visit(at, fn(n Notification) void capture(itemsBox, &fan) {
+            const item = NewNotificationItem(n, false)
+            item.Root.AddCssClass("notification-group-item")
+            itemsBox.Append(sinty.NewMotionBin(item.Root).Widget)
+            fan.Push(item.Root.AsWidget())
+        })
+    }
+    revealer.SetChild(itemsBox)
+    root.Append(revealer)
+    if !expanded {
+        const edge = sit.NewBox(.Vertical, 0)
+        edge.AddCssClass("notification-stack-edge")
+        root.Append(edge)
+    }
+    const stack = NotificationStack { Root = root revealer = revealer expandIcon = expandIcon expandButton = expandBtn }
+    const key = stack.key()
+    var pending Option<col.Vec<sit.WidgetRef>> = .Some($fan)
+    notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, expanded, &pending) {
+        const taken = replace pending with .None
+        const items = taken else { return }
+        table.Set(key, notificationStackState { expanded = expanded toggled = sinty.NewHandlersOf<bool>() fanItems = items })
+    })
+    const forget = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forget) {
+        notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    discard expandBtn.OnClicked(fn() void capture(stack) { stack.toggleExpand() })
+    const click = sit.NewGestureClick()
+    click.SetButton(1)
+    discard click.OnReleased(fn(n i32, x f64, y f64) void capture(stack, header) {
+        discard n
+        const picked = header.Pick(x, y, sit.PickFlagsDefault())
+        match picked {
+            Some(widget): {
+                if widget.IsA(sit.ButtonType()) return
+                if widget.GetAncestor(sit.ButtonType()).IsSome() return
+            }
+            None: {}
+        }
+        stack.toggleExpand()
+    })
+    header.AddController(click)
+    stack
+}
+
+struct notificationItemState {
+    replyRevealer Option<sit.Revealer>
+    replyEntry Option<sit.Entry>
+}
+
+@threadlocal
+var notificationItems col.Map<notificationItemState> = col.NewMap<notificationItemState>()
+
+/// NotificationItem.
+struct NotificationItem {
+    Root sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    fn parts(self) notificationItemState {
+        const key = self.key()
+        notificationItems.Edit(fn(&table col.Map<notificationItemState>) notificationItemState capture(key) {
+            var found = notificationItemState { replyRevealer = .None replyEntry = .None }
+            discard table.Visit(key, fn(state notificationItemState) void capture(&found) {
+                    found = notificationItemState { replyRevealer = state.replyRevealer replyEntry = state.replyEntry }
+                })
+            found
+        })
+    }
+
+    fn toggleReply(self) void {
+        const parts = self.parts()
+        const revealer = parts.replyRevealer else { return }
+        revealer.SetRevealChild(!revealer.GetRevealChild())
+        if revealer.GetRevealChild() {
+            match parts.replyEntry {
+                Some(entry): { discard entry.GrabFocus() }
+                None: {}
+            }
+        }
+    }
+
+    fn sendReply(self, id u32) void {
+        const entry = self.parts().replyEntry else { return }
+        const value = gio.StrStrip(entry.GetText())
+        if value == "" return
+        SystemMonitorDefault().Notifications().Reply(id, value, true)
+    }
+}
+
+/// NotificationItem.quiet_label.
+fn notificationQuietLabel(notif Notification) String {
+    if notif.QuietReason == "summary" {
+        if notif.Held return gio.Gettext("Waiting for the summary")
+        return gio.Gettext("From the summary")
+    }
+    if notif.QuietReason == "thread" return gio.Gettext("Conversation muted")
+    if notif.QuietReason == "rules" return gio.Gettext("No matching words")
+    gio.Gettext("Delivered quietly")
+}
+
+/// NotificationItem.thread_menu.
+fn notificationThreadMenu(notif Notification, anchor sit.Widget, x f64, y f64) void {
+    const store = AppNotificationSettingsDefault()
+    const muted = store.ThreadMuted(notif.AppKey, notif.Thread)
+    const pop = sit.NewPopover()
+    pop.SetHasArrow(false)
+    pop.SetParent(anchor)
+    pop.SetPointingTo(.Some(sit.Rectangle { X = TruncateCoordinate(x) Y = TruncateCoordinate(y) Width = 1 Height = 1 }))
+    const button = sit.NewButtonWithLabel(if muted { gio.Gettext("Unmute This Conversation") } else { gio.Gettext("Mute This Conversation") })
+    button.AddCssClass("flat")
+    const target = notif.Clone()
+    discard button.OnClicked(fn() void capture($target, muted, pop) {
+        SystemMonitorDefault().Notifications().MuteThread(target, !muted)
+        pop.Popdown()
+    })
+    pop.SetChild(button)
+    discard pop.OnClosed(fn() void capture(pop) {
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture(pop) {
+                pop.Unparent()
+                sit.ReleaseWidget(pop)
+                false
+            })
+    })
+    pop.Popup()
+}
+
+fn TruncateCoordinate(value f64) i32 { sinty.TruncateToInt(value) }
+
+/// new NotificationItem(notif, card).
+fn NewNotificationItem(notif Notification, card bool) NotificationItem {
+    const root = sit.NewBox(.Vertical, 0)
+    if card {
+        root.AddCssClass("notification-item-card")
+    } else {
+        root.AddCssClass("notification-item-plain")
+    }
+    if notif.Silenced { root.AddCssClass("notification-quiet") }
+    const item = NotificationItem { Root = root }
+    const key = item.key()
+    notificationItems.Edit(fn(&table col.Map<notificationItemState>) void capture(key) {
+        table.Set(key, notificationItemState { replyRevealer = .None replyEntry = .None })
+    })
+    const forget = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forget) {
+        notificationItems.Edit(fn(&table col.Map<notificationItemState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    const header = sit.NewBox(.Horizontal, 8)
+    header.SetMarginTop(10)
+    header.SetMarginStart(12)
+    header.SetMarginEnd(10)
+    const iconImg = sit.NewImage()
+    iconImg.SetPixelSize(16)
+    LoadNotificationIcon(iconImg, notif.Icon, notif.AppName)
+    header.Append(iconImg)
+    const appLabel = sit.NewLabel(notif.AppName)
+    appLabel.AddCssClass("caption")
+    appLabel.AddCssClass("dim-label")
+    appLabel.SetHexpand(true)
+    appLabel.SetHalign(.Start)
+    appLabel.SetEllipsize(.End)
+    header.Append(appLabel)
+    const timeLabel = sit.NewLabel(NotificationItemFormatTime(notif.Timestamp))
+    timeLabel.AddCssClass("caption")
+    timeLabel.AddCssClass("dim-label")
+    header.Append(timeLabel)
+    const closeBtn = sit.NewButtonFromIconName("window-close-symbolic")
+    closeBtn.AddCssClass("flat")
+    closeBtn.AddCssClass("circular")
+    closeBtn.SetTooltipText(gio.Gettext("Dismiss"))
+    const nid = notif.Id
+    const restored = notif.Restored
+    discard closeBtn.OnClicked(fn() void capture(nid, restored) {
+        const mgr = SystemMonitorDefault().Notifications()
+        mgr.RemoveFromHistory(nid)
+        if !restored { mgr.ReportClosed(nid, 2) }
+    })
+    header.Append(closeBtn)
+    root.Append(header)
+    const contentBox = sit.NewBox(.Vertical, 2)
+    contentBox.SetMarginStart(12)
+    contentBox.SetMarginEnd(12)
+    contentBox.SetMarginBottom(12)
+    contentBox.SetMarginTop(4)
+    if notif.Summary != "" {
+        const summary = sit.NewLabel(notif.Summary)
+        summary.AddCssClass("bold")
+        summary.SetHalign(.Start)
+        summary.SetWrap(true)
+        summary.SetWrapMode(.WordChar)
+        summary.SetXalign(0.0)
+        contentBox.Append(summary)
+    }
+    if notif.Body != "" {
+        const body = sit.NewLabel(notif.Body)
+        body.AddCssClass("caption")
+        body.SetHalign(.Start)
+        body.SetWrap(true)
+        body.SetWrapMode(.WordChar)
+        body.SetXalign(0.0)
+        body.SetLines(6)
+        body.SetEllipsize(.End)
+        contentBox.Append(body)
+    }
+    if notif.Silenced || notif.TimeSensitive {
+        const tag = sit.NewLabel(if notif.Silenced { notificationQuietLabel(notif) } else { gio.Gettext("Time-sensitive") })
+        tag.AddCssClass("caption")
+        tag.AddCssClass(if notif.Silenced { "notification-quiet-tag" } else { "notification-urgent-tag" })
+        tag.SetHalign(.Start)
+        tag.SetMarginTop(4)
+        contentBox.Append(tag)
+    }
+    root.Append(contentBox)
+    const open = sit.NewGestureClick()
+    const forOpen = notif.Clone()
+    discard open.OnReleased(fn(n i32, x f64, y f64) void capture($forOpen) {
+        discard n
+        discard x
+        discard y
+        NotificationItemOpenNotification(forOpen)
+    })
+    contentBox.AddController(open)
+    if notif.Thread != "" && notif.AppKey != "" {
+        const secondary = sit.NewGestureClick()
+        secondary.SetButton(3)
+        const forMenu = notif.Clone()
+        discard secondary.OnPressed(fn(n i32, x f64, y f64) void capture($forMenu, contentBox) {
+            discard n
+            notificationThreadMenu(forMenu, contentBox, x, y)
+        })
+        contentBox.AddController(secondary)
+        const hold = sit.NewGestureLongPress()
+        const forHold = notif.Clone()
+        discard hold.OnPressed(fn(x f64, y f64) void capture($forHold, contentBox) { notificationThreadMenu(forHold, contentBox, x, y) })
+        contentBox.AddController(hold)
+    }
+    if !notif.Restored && notif.Actions.Len() > 0 {
+        const actionsBox = sit.NewBox(.Horizontal, 4)
+        actionsBox.SetHomogeneous(true)
+        actionsBox.SetMarginBottom(8)
+        actionsBox.SetMarginStart(8)
+        actionsBox.SetMarginEnd(8)
+        var i = 0
+        while i + 1 < notif.Actions.Len() {
+            var actionKey = ""
+            var label = ""
+            notif.Actions.Visit(i, fn(value String) void capture(&actionKey) { actionKey = text.Copy(value) })
+            notif.Actions.Visit(i + 1, fn(value String) void capture(&label) { label = text.Copy(value) })
+            i += 2
+            if actionKey == "default" continue
+            const btn = sit.NewButtonWithLabel(if label != "" { label } else { gio.Gettext("Reply") })
+            btn.AddCssClass("flat")
+            if actionKey == "inline-reply" {
+                discard btn.OnClicked(fn() void capture(item) { item.toggleReply() })
+            } else {
+                const invoked = text.Copy(actionKey)
+                discard btn.OnClicked(fn() void capture(nid, $invoked) { SystemMonitorDefault().Notifications().InvokeAction(nid, invoked) })
+            }
+            actionsBox.Append(btn)
+        }
+        if actionsBox.GetFirstChild().IsSome() { root.Append(actionsBox) }
+    }
+    if notif.HasInlineReply() {
+        const replyRevealer = sit.NewRevealer()
+        replyRevealer.SetTransitionType(.SlideDown)
+        replyRevealer.SetTransitionDuration(sinty.DurationMs(.Small))
+        const replyBox = sit.NewBox(.Horizontal, 6)
+        replyBox.AddCssClass("notification-reply")
+        replyBox.SetMarginStart(10)
+        replyBox.SetMarginEnd(10)
+        replyBox.SetMarginBottom(10)
+        const replyEntry = sit.NewEntry()
+        replyEntry.SetHexpand(true)
+        var placeholder = gio.Gettext("Reply")
+        if notif.ReplyPlaceholder != "" { placeholder = text.Copy(notif.ReplyPlaceholder) }
+        replyEntry.SetPlaceholderText(placeholder)
+        const send = sit.NewButtonFromIconName("mail-send-symbolic")
+        send.AddCssClass("suggested-action")
+        send.AddCssClass("circular")
+        var submit = gio.Gettext("Send")
+        if notif.ReplySubmit != "" { submit = text.Copy(notif.ReplySubmit) }
+        send.SetTooltipText(submit)
+        send.SetSensitive(false)
+        discard replyEntry.OnChanged(fn() void capture(send, replyEntry) { send.SetSensitive(gio.StrStrip(replyEntry.GetText()) != "") })
+        discard replyEntry.OnActivate(fn() void capture(item, nid) { item.sendReply(nid) })
+        discard send.OnClicked(fn() void capture(item, nid) { item.sendReply(nid) })
+        replyBox.Append(replyEntry)
+        replyBox.Append(send)
+        replyRevealer.SetChild(replyBox)
+        root.Append(replyRevealer)
+        notificationItems.Edit(fn(&table col.Map<notificationItemState>) void capture(key, replyRevealer, replyEntry) {
+            discard table.Edit(key, fn(&state notificationItemState) void capture(replyRevealer, replyEntry) {
+                    state.replyRevealer = .Some(replyRevealer)
+                    state.replyEntry = .Some(replyEntry)
+                })
+        })
+    }
+    item
+}
+
+/// NotificationItem.open_notification.
+fn NotificationItemOpenNotification(notif Notification) void {
+    const mgr = SystemMonitorDefault().Notifications()
+    if !notif.Restored {
+        var i = 0
+        while i + 1 < notif.Actions.Len() {
+            var actionKey = ""
+            notif.Actions.Visit(i, fn(value String) void capture(&actionKey) { actionKey = text.Copy(value) })
+            if actionKey == "default" {
+                mgr.InvokeAction(notif.Id, "default")
+                return
+            }
+            i += 2
+        }
+    }
+    var info Option<gio.AppInfo> = .None
+    if notif.DesktopEntry != "" {
+        const id = if text.EndsWith(notif.DesktopEntry, ".desktop") { text.Copy(notif.DesktopEntry) } else { notif.DesktopEntry + ".desktop" }
+        info = gio.NewDesktopAppInfo(id)
+    }
+    if info.IsNone() { info = AppNotificationSettingsAppInfo(notif.AppKey) }
+    const found = info else { return }
+    const display = sit.DisplayGetDefault() else { return }
+    match found.LaunchUris(col.NewVec<String>(), display.GetAppLaunchContext()) {
+        Ok: {}
+        Err(problem): gio.Warning("Singularity", "notification: could not open " + shellUnwrapText(found.GetId(), "") + ": " + problem.Message)
+    }
+}
+
+/// NotificationItem.format_time.
+fn NotificationItemFormatTime(timestamp i64) String {
+    const now = gio.GetRealTime()
+    const diff = (now - timestamp) / 1000000
+    if diff < 60 return gio.Gettext("Just now")
+    if diff < 3600 return gio.StrdupPrintf(gio.Gettext("%dm ago"), [gio.PrintfD(diff / 60)])
+    if diff < 86400 return gio.StrdupPrintf(gio.Gettext("%dh ago"), [gio.PrintfD(diff / 3600)])
+    const dt = gio.NewDateTimeFromUnixLocal(timestamp / 1000000) else { return "" }
+    const shown = dt.Format("%x") else { "" }
+    shown
+}
+fn notificationCompact(value String) String {
+    texts.Replace(texts.Replace(texts.Replace(value, " ", ""), "-", ""), "_", "")
+}
+
+/// NotificationCenter.load_notification_icon.
+fn LoadNotificationIcon(img sit.Image, iconStr String, appName String) void {
+    if text.StartsWith(iconStr, "/") {
+        match sinty.LoadScaledTexture(iconStr, 48, 48, true) {
+            Ok(texture): {
+                img.SetFromPaintable(texture.AsPaintable())
+                sit.ReleasePaintable(texture)
+                return
+            }
+            Err(error): { discard error }
+        }
+    } else {
+        if text.StartsWith(iconStr, "file://") {
+            match gio.FilenameFromUri(iconStr) {
+                Some(found): {
+                    match sinty.LoadScaledTexture(found.Filename, 48, 48, true) {
+                        Ok(texture): {
+                            img.SetFromPaintable(texture.AsPaintable())
+                            sit.ReleasePaintable(texture)
+                            return
+                        }
+                        Err(error): { discard error }
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+    if iconStr != "" {
+        match sit.DisplayGetDefault() {
+            Some(display): {
+                if sit.IconThemeGetForDisplay(display).HasIcon(iconStr) {
+                    img.SetFromIconName(iconStr)
+                    return
+                }
+            }
+            None: {}
+        }
+    }
+    if appName != "" {
+        const needle = gio.Utf8Strdown(appName)
+        const needleCompact = notificationCompact(needle)
+        var found = false
+        gio.AppInfoGetAll().Each(fn(index i32, info gio.AppInfo) void capture(img, needle, needleCompact, &found) {
+            discard index
+            if found return
+            const nm = gio.Utf8Strdown(info.GetName())
+            const nmCompact = notificationCompact(nm)
+            var aid = gio.Utf8Strdown(shellUnwrapText(info.GetId(), ""))
+            if text.EndsWith(aid, ".desktop") { aid = texts.Slice(aid, 0, text.ByteLen(aid) - 8) }
+            const aidCompact = texts.Replace(texts.Replace(texts.Replace(aid, ".", ""), "-", ""), "_", "")
+            const matches = text.Contains(nm, needle) || text.Contains(needle, nm) || text.Contains(nmCompact, needleCompact) ||
+                text.Contains(needleCompact, nmCompact) || text.Contains(aidCompact, needleCompact) || text.Contains(needleCompact, aidCompact)
+            if !matches return
+            match info.GetIcon() {
+                Some(gicon): {
+                    img.SetFromGicon($gicon)
+                    found = true
+                }
+                None: {}
+            }
+        })
+        if found return
+    }
+    img.SetFromIconName("dialog-information-symbolic")
+}

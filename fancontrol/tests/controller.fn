@@ -1,0 +1,256 @@
+package fancontrol
+
+import linux
+import sinty
+import sit.glib
+import std.format
+import std.text
+
+fn fixtureWrite(path String, value String) void {
+    discard sinty.MakeFolder(glib.PathGetDirname(path))
+    if !sinty.WriteTextFile(path, value + "\n") {
+        panic("cannot write fixture " + path)
+    }
+}
+
+fn cleanup(path String) void {
+    const status = linux.LinkStatus(path) else { return }
+    if status.IsDirectory() {
+        const children = sinty.FolderNames(path)
+        var i = 0
+        while i < children.Len() {
+            cleanup(path + "/" + children.At(i))
+            i += 1
+        }
+    }
+    discard sinty.RemoveFile(path)
+}
+
+fn fixture() controller {
+    const root = glib.GetTmpDir() + "/fan-control-" + glib.UuidStringRandom()
+    if !sinty.MakePrivateFolder(root) { panic("cannot create fixture") }
+    const cpu = root + "/sys/class/hwmon/hwmon9/"
+    fixtureWrite(cpu + "name", "coretemp")
+    fixtureWrite(cpu + "temp1_input", "50000")
+    fixtureWrite(cpu + "temp1_label", "Package id 0")
+    fixtureWrite(cpu + "temp1_crit", "100000")
+    newController(root, root + "/var", root + "/run/manual.conf")
+}
+
+fn chip(root String, name String, driver String, device String) String {
+    const deviceDir = root + "/sys/devices/platform/" + device
+    const driverDir = root + "/sys/bus/platform/drivers/" + driver
+    discard sinty.MakeFolder(deviceDir)
+    discard sinty.MakeFolder(driverDir)
+    linux.SymbolicLink(driverDir,
+        deviceDir + "/driver") else { panic("cannot link driver") }
+    const hw = root + "/sys/class/hwmon/hwmon0"
+    fixtureWrite(hw + "/name", name)
+    linux.SymbolicLink(deviceDir,
+        hw + "/device") else { panic("cannot link device") }
+    fixtureWrite(hw + "/pwm1", "128")
+    fixtureWrite(hw + "/pwm1_enable", "2")
+    hw
+}
+
+fn nct(root String) String {
+    const hw = chip(root, "nct6798", "nct6775", "nct6775.656")
+    fixtureWrite(hw + "/fan1_input", "900")
+    fixtureWrite(hw + "/pwm1", "80")
+    fixtureWrite(hw + "/pwm1_enable", "5")
+    var i = 1
+    while i <= 5 {
+        const point = hw + "/pwm1_auto_point" + format.I32(i)
+        fixtureWrite(point + "_temp", format.I32(20000 + i * 10000))
+        fixtureWrite(point + "_pwm", format.I32(i * 40))
+        i += 1
+    }
+    hw
+}
+
+fn defaults() curve {
+    var settings = emptyCurve()
+    for temp in [40000, 55000, 70000, 85000] { settings.temps.Push(temp) }
+    for percent in [25, 40, 70, 100] { settings.percents.Push(percent) }
+    settings
+}
+
+fn softwareFixture(&control controller) String {
+    const hw = chip(control.root, "it8686", "it87", "it87.2624")
+    control.scan()
+    control.apply("it87.2624-pwm1",
+        defaults()) else error { panic(error.message) }
+    hw
+}
+
+test "fan curve interpolates and clamps outside its endpoints" {
+    const settings = defaults()
+    expect(settings.percentAt(30000) == 25)
+    expect(settings.percentAt(47500) == 33)
+    expect(settings.percentAt(70000) == 70)
+    expect(settings.percentAt(99000) == 100)
+}
+
+test "fan speed keeps a minimum, ramps down and rises near critical" {
+    var settings = defaults()
+    settings.percents.Clear()
+    for percent in [20, 20, 50, 60] { settings.percents.Push(percent) }
+    expect(settings.next(30000, 100000, 20) == 20)
+    expect(settings.next(96000, 100000, 20) == 100)
+    expect(settings.next(30000, 100000, 80) == 75)
+    expect(settings.next(70000, 100000, 20) == 50)
+}
+
+test "ThinkPad reports the kernel fan control restriction" {
+    var control = fixture()
+    const hw = chip(control.root, "thinkpad", "thinkpad_hwmon",
+        "thinkpad_hwmon")
+    fixtureWrite(hw + "/fan1_input", "0")
+    fixtureWrite(control.root +
+        "/sys/module/thinkpad_acpi/parameters/fan_control", "N")
+    control.scan()
+    const index = control.find("thinkpad_hwmon-pwm1")
+    const ch = control.channels.Take(index)
+    expect(ch.method == "")
+    expect(text.Contains(ch.reason, "fan_control"))
+    cleanup(control.root)
+}
+
+test "ThinkPad uses software control when the kernel permits it" {
+    var control = fixture()
+    discard chip(control.root, "thinkpad", "thinkpad_hwmon", "thinkpad_hwmon")
+    fixtureWrite(control.root +
+        "/sys/module/thinkpad_acpi/parameters/fan_control", "Y")
+    control.scan()
+    const index = control.find("thinkpad_hwmon-pwm1")
+    const ch = control.channels.Take(index)
+    expect(ch.method == "software")
+    cleanup(control.root)
+}
+
+test "unknown drivers stay under firmware control" {
+    var control = fixture()
+    discard chip(control.root, "asusec", "asus_ec_sensors", "asus-ec-sensors")
+    control.scan()
+    match control.apply("asus-ec-sensors-pwm1", defaults()) {
+        Ok: expect(false)
+        Err(error): expect(error.code == "Unsupported")
+    }
+    const index = control.find("asus-ec-sensors-pwm1")
+    const ch = control.channels.Take(index)
+    expect(ch.method == "")
+    expect(text.Contains(ch.reason, "asus_ec_sensors"))
+    cleanup(control.root)
+}
+
+test "reject short, unsafe and nonmonotone curves" {
+    var control = fixture()
+    discard chip(control.root, "it8686", "it87", "it87.2624")
+    control.scan()
+    var i = 0
+    while i < 6 {
+        var settings = defaults()
+        if i == 0 {
+            settings.temps.Truncate(3)
+            settings.percents.Truncate(3)
+        }
+        if i == 1 { settings.temps.Put(1, 35000) }
+        if i == 2 { settings.temps.Put(3, 97000) }
+        if i == 3 { settings.temps.Put(0, 10000) }
+        if i == 4 { settings.percents.Put(0, 10) }
+        if i == 5 {
+            settings.percents.Put(0, 40)
+            settings.percents.Put(1, 30)
+        }
+        match control.apply("it87.2624-pwm1", $settings) {
+            Ok: expect(false)
+            Err(error): expect(error.code == "InvalidCurve")
+        }
+        i += 1
+    }
+    cleanup(control.root)
+}
+
+test "hardware fills unused points and reset restores firmware" {
+    var control = fixture()
+    const hw = nct(control.root)
+    control.scan()
+    const id = "nct6775.656-pwm1"
+    const index = control.find(id)
+    control.apply(id, defaults()) else error { panic(error.message) }
+    const ch = control.channels.Take(index)
+    expect(ch.method == "hardware" && ch.limit == 5)
+    expect(ch.active == "hardware")
+    control.channels.Put(index, $ch)
+    expect(readInt(hw + "/pwm1_enable", -1) == 5)
+    expect(readInt(hw + "/pwm1_auto_point2_temp", -1) == 55000)
+    expect(readInt(hw + "/pwm1_auto_point2_pwm", -1) == 102)
+    expect(readInt(hw + "/pwm1_auto_point5_temp", -1) == 86000)
+    expect(readInt(hw + "/pwm1_auto_point5_pwm", -1) == 255)
+    control.reset(id) else error { panic(error.message) }
+    expect(readInt(hw + "/pwm1_auto_point2_temp", -1) == 40000)
+    expect(readInt(hw + "/pwm1_auto_point2_pwm", -1) == 80)
+    expect(readInt(hw + "/pwm1_enable", -1) == 5)
+    expect(control.channels.Take(index).active == "firmware")
+    expect(!text.Contains(sinty.ReadTextFile(control.config + "/curves.conf"),
+        id))
+    cleanup(control.root)
+}
+
+test "read only curve points fall back to software" {
+    var control = fixture()
+    const hw = nct(control.root)
+    linux.ChangeMode(hw + "/pwm1_auto_point3_pwm",
+        292) else { panic("cannot set mode") }
+    control.scan()
+    const index = control.find("nct6775.656-pwm1")
+    const ch = control.channels.Take(index)
+    expect(ch.method == "software")
+    cleanup(control.root)
+}
+
+test "manual state restores firmware after a crash" {
+    var control = fixture()
+    const hw = softwareFixture(&control)
+    expect(readInt(hw + "/pwm1_enable", -1) == 1)
+    expect(readInt(hw + "/pwm1", -1) == 242)
+    expect(text.Contains(sinty.ReadTextFile(control.state), "pwm1_enable"))
+    expect(restoreState(control.state) == 1)
+    expect(readInt(hw + "/pwm1_enable", -1) == 2)
+    expect(!sinty.FileExists(control.state))
+    cleanup(control.root)
+}
+
+test "missing temperature hands software control back to firmware" {
+    var control = fixture()
+    const hw = softwareFixture(&control)
+    discard sinty.RemoveFile(control.root +
+        "/sys/class/hwmon/hwmon9/temp1_input")
+    expect(control.tick())
+    expect(readInt(hw + "/pwm1_enable", -1) == 2)
+    expect(control.channels.Take(0).active == "firmware")
+    cleanup(control.root)
+}
+
+test "external takeover leaves the new PWM untouched" {
+    var control = fixture()
+    const hw = softwareFixture(&control)
+    fixtureWrite(hw + "/pwm1_enable", "2")
+    fixtureWrite(hw + "/pwm1", "50")
+    expect(control.tick())
+    expect(readInt(hw + "/pwm1", -1) == 50)
+    expect(control.channels.Take(0).active == "firmware")
+    expect(!text.Contains(sinty.ReadTextFile(control.state), "it87"))
+    cleanup(control.root)
+}
+
+test "release and resume preserve saved curves" {
+    var control = fixture()
+    const hw = softwareFixture(&control)
+    expect(control.releaseAll())
+    expect(readInt(hw + "/pwm1_enable", -1) == 2)
+    expect(!control.software())
+    expect(control.reapply() == 1)
+    expect(readInt(hw + "/pwm1_enable", -1) == 1)
+    cleanup(control.root)
+}

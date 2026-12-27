@@ -1,0 +1,597 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn ibusBusName() String { "org.freedesktop.IBus" }
+fn ibusBusPath() String { "/org/freedesktop/IBus" }
+fn ibusContextIface() String { "org.freedesktop.IBus.InputContext" }
+fn ibusCaps() u32 { 1 | 2 | 4 | 8 | 32 }
+
+@threadlocal
+var ibusDaemon Option<sinty.CommandProcess> = .None
+
+struct ibusEngineState {
+    bus sinty.Bus
+    path String
+    subscription u32
+    auxiliary String
+    table Option<InputCandidates>
+    tableVisible bool
+}
+
+@threadlocal
+var ibusEngines col.Map<ibusEngineState> = col.NewMap<ibusEngineState>()
+
+/// IBusFramework.daemon_binary.
+fn IBusDaemonBinary() Option<String> {
+    const found = gio.FindProgramInPath("ibus-daemon")
+    if found == "" return .None
+    .Some(found)
+}
+
+fn IBusFrameworkInstalled() bool { IBusDaemonBinary().IsSome() }
+
+/// IBusFramework.component_dirs: IBUS_COMPONENT_PATH, then ibus/component in each data directory.
+fn IBusComponentDirs() col.Vec<String> {
+    var dirs = col.NewVec<String>()
+    const custom = gio.Getenv("IBUS_COMPONENT_PATH")
+    if custom != "" {
+        gio.StrSplit(custom, ":").Each(fn(index i32, dir String) void capture(&dirs) {
+            discard index
+            dirs.Push(text.Copy(dir))
+        })
+    }
+    InputFrameworkDataDirs().Each(fn(index i32, dir String) void capture(&dirs) {
+        discard index
+        dirs.Push(gio.BuildFilename3(dir, "ibus", "component"))
+    })
+    dirs
+}
+
+/// IBusFramework.engines.
+fn IBusFrameworkEngines() col.Vec<InputEngineInfo> {
+    var result = col.NewVec<InputEngineInfo>()
+    var seen = texts.NewList()
+    IBusComponentDirs().Each(fn(index i32, dir String) void capture(&result, &seen) {
+        discard index
+        const opened = fs.OpenDir(dir) else { return }
+        var reader = opened
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if !text.EndsWith(name, ".xml") continue
+            const data = gio.FileGetContents(gio.BuildFilename(dir, name)) else { continue }
+            const contents = data.Text() else { continue }
+            InputSerialParseIBusComponent(contents).Each(fn(at i32, info InputEngineInfo) void capture(&result, &seen) {
+                    discard at
+                    if seen.Contains(info.Name) return
+                    seen.Append(text.Copy(info.Name))
+                    result.Push(info.Clone())
+                })
+        }
+        discard reader.Close()
+    })
+    result
+}
+
+/// IBusFramework.find_address: IBUS_ADDRESS, else the newest bus file of a live daemon.
+fn IBusFindAddress() Option<String> {
+    const env = gio.Getenv("IBUS_ADDRESS")
+    if env != "" return .Some(env)
+    const dir = gio.BuildFilename3(gio.XdgUserConfigDir(), "ibus", "bus")
+    const opened = fs.OpenDir(dir) else { return .None }
+    var reader = opened
+    var best Option<String> = .None
+    var bestTime i64 = 0
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        const path = gio.BuildFilename(dir, name)
+        const data = gio.FileGetContents(path) else { continue }
+        const contents = data.Text() else { continue }
+        var address = ""
+        var pid i64 = 0
+        gio.StrSplit(contents, "\n").Each(fn(index i32, line String) void capture(&address, &pid) {
+            discard index
+            if text.StartsWith(line, "IBUS_ADDRESS=") {
+                address = gio.StrStrip(texts.Slice(line, 13, text.ByteLen(line)))
+                return
+            }
+            if text.StartsWith(line, "IBUS_DAEMON_PID=") {
+                match sinty.TryParseInt64(texts.Slice(line, 16, text.ByteLen(line))) {
+                    Some(parsed): { pid = parsed }
+                    None: { pid = 0 }
+                }
+            }
+        })
+        if address == "" || pid <= 0 || !gio.FileTest("/proc/" + format.I64(pid), gio.FileTestExists()) continue
+        const status = gio.Stat(path) else { continue }
+        if best.IsNone() || status.Mtime > bestTime {
+            best = .Some(text.Copy(address))
+            bestTime = status.Mtime
+        }
+    }
+    discard reader.Close()
+    best
+}
+
+fn ibusLaunch() Result<void, String> {
+    const running = ibusDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) bool { daemon.IsSome() })
+    if running return .Ok
+    const binary = IBusDaemonBinary() else { return .Err("ibus-daemon is not installed") }
+    var argv = col.NewVec<String>()
+    argv.Push($binary)
+    argv.Push("--panel=disable")
+    if gio.Getenv("DISPLAY") != "" { argv.Push("--xim") }
+    const process = sinty.LaunchSubprocess(argv, 40, gio.ProcessEnvironment()) else error { return .Err(error) }
+    ibusDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) void capture(process) { daemon = .Some(process.Clone()) })
+    process.WaitStatus(fn(code i32, reason String) void {
+        discard code
+        discard reason
+        ibusDaemon.Edit(fn(&daemon Option<sinty.CommandProcess>) void { daemon = .None })
+    })
+    .Ok
+}
+
+@threadlocal
+var ibusWaitCallback col.Map<fn(Option<String>) void> = col.NewMap<fn(Option<String>) void>()
+@threadlocal
+var ibusDialCallbacks col.Map<fn(Option<sinty.Bus>) void> = col.NewMap<fn(Option<sinty.Bus>) void>()
+@threadlocal
+var ibusPendingConnect col.Map<fn(Result<InputEngine, String>) void> = col.NewMap<fn(Result<InputEngine, String>) void>()
+@threadlocal
+var ibusConnectCallbacks col.Map<fn(Result<InputEngine, String>) void> = col.NewMap<fn(Result<InputEngine, String>) void>()
+@threadlocal
+var ibusSelectCallbacks col.Map<fn(Result<void, String>) void> = col.NewMap<fn(Result<void, String>) void>()
+
+fn ibusCopyOptText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn ibusWaitStore($callback fn(Option<String>) void) void {
+    var pending Option<fn(Option<String>) void> = .Some($callback)
+    ibusWaitCallback.Edit(fn(&table col.Map<fn(Option<String>) void>) void capture(&pending) {
+        const stored = replace pending with .None else { return }
+        table.Set("wait", $stored)
+    })
+}
+
+fn ibusWaitTake() Option<fn(Option<String>) void> {
+    var found Option<fn(Option<String>) void> = .None
+    ibusWaitCallback.Edit(fn(&table col.Map<fn(Option<String>) void>) void capture(&found) {
+        found = table.Remove("wait")
+    })
+    found
+}
+
+fn ibusWaitStart($done fn(Option<String>) void) void {
+    ibusWaitStore($done)
+    ibusWaitAttempt(0)
+}
+
+fn ibusWaitAttempt(attempt i32) void {
+    if attempt >= 50 {
+        const cbOpt = ibusWaitTake()
+        match cbOpt {
+            Some(cb): { cb(.None) }
+            None: {}
+        }
+        return
+    }
+    InputFrameworkWaitMs(100, fn() void capture(attempt) {
+        match IBusFindAddress() {
+            Some(found): {
+                const cbOpt = ibusWaitTake()
+                match cbOpt {
+                    Some(cb): { cb(.Some(found)) }
+                    None: {}
+                }
+            }
+            None: { ibusWaitAttempt(attempt + 1) }
+        }
+    })
+}
+
+fn ibusDialStore(key String, $callback fn(Option<sinty.Bus>) void) void {
+    var pending Option<fn(Option<sinty.Bus>) void> = .Some($callback)
+    ibusDialCallbacks.Edit(fn(&table col.Map<fn(Option<sinty.Bus>) void>) void capture(key, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(text.Copy(key), $stored)
+    })
+}
+
+fn ibusDialTake(key String) Option<fn(Option<sinty.Bus>) void> {
+    var found Option<fn(Option<sinty.Bus>) void> = .None
+    ibusDialCallbacks.Edit(fn(&table col.Map<fn(Option<sinty.Bus>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    found
+}
+
+fn ibusDialStart(address String, $done fn(Option<sinty.Bus>) void) void {
+    ibusDialStore(address, $done)
+    ibusDialAttempt(address, 0)
+}
+
+fn ibusDialAttempt(address String, attempt i32) void {
+    if attempt >= 20 {
+        const cbOpt = ibusDialTake(address)
+        match cbOpt {
+            Some(cb): { cb(.None) }
+            None: {}
+        }
+        return
+    }
+    const target = text.Copy(address)
+    sinty.OpenAddressBus(address, fn($result Result<sinty.Bus, String>) void capture($target, attempt) {
+        match result {
+            Ok(bus): {
+                const cbOpt = ibusDialTake(target)
+                match cbOpt {
+                    Some(cb): { cb(.Some(bus)) }
+                    None: {}
+                }
+            }
+            Err(problem): {
+                discard problem
+                InputFrameworkWaitMs(100, fn() void capture($target, attempt) { ibusDialAttempt(target, attempt + 1) })
+            }
+        }
+    })
+}
+
+fn ibusCopyCandidatesOpt(value Option<InputCandidates>) Option<InputCandidates> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// IBusFramework.connect_engine: finds or starts ibus-daemon, connects to its bus and creates a context.
+fn IBusFrameworkConnectEngine($done fn(Result<InputEngine, String>) void) void {
+    match IBusFindAddress() {
+        Some(address): {
+            ibusConnect(text.Copy(address), $done)
+            return
+        }
+        None: {}
+    }
+    match ibusLaunch() {
+        Ok: {}
+        Err(problem): {
+            done(.Err(problem))
+            return
+        }
+    }
+    var pending Option<fn(Result<InputEngine, String>) void> = .Some($done)
+    ibusPendingConnect.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(&pending) {
+        const stored = replace pending with .None else { return }
+        table.Set("connect", $stored)
+    })
+    ibusWaitStart(fn(found Option<String>) void {
+        const addrOpt = ibusCopyOptText(found)
+        var cbOpt Option<fn(Result<InputEngine, String>) void> = .None
+        ibusPendingConnect.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(&cbOpt) {
+            cbOpt = table.Remove("connect")
+        })
+        const cb = cbOpt else { return }
+        const address = addrOpt else {
+            cb(.Err("IBus did not start"))
+            return
+        }
+        ibusConnect(address, $cb)
+    })
+}
+
+fn ibusConnectStore(key String, $callback fn(Result<InputEngine, String>) void) void {
+    var pending Option<fn(Result<InputEngine, String>) void> = .Some($callback)
+    ibusConnectCallbacks.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(key, &pending) {
+        const stored = replace pending with .None else { return }
+        table.Set(text.Copy(key), $stored)
+    })
+}
+
+fn ibusConnectTake(key String) Option<fn(Result<InputEngine, String>) void> {
+    var found Option<fn(Result<InputEngine, String>) void> = .None
+    ibusConnectCallbacks.Edit(fn(&table col.Map<fn(Result<InputEngine, String>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    found
+}
+
+fn ibusConnect(address String, $done fn(Result<InputEngine, String>) void) void {
+    const addressKey = text.Copy(address)
+    ibusConnectStore(addressKey, $done)
+    ibusDialStart(address, fn(connected Option<sinty.Bus>) void capture($addressKey) {
+        const busOpt Option<sinty.Bus> = match connected {
+            Some(found): .Some(found)
+            None: .None
+        }
+        const bus = busOpt else {
+            const cbOpt = ibusConnectTake(addressKey)
+            match cbOpt {
+                Some(cb): { cb(.Err("Cannot reach IBus")) }
+                None: {}
+            }
+            return
+        }
+        bus.Call(ibusBusName(), ibusBusPath(), ibusBusName(), "CreateInputContext", sinty.VariantTuple1(sinty.VariantText("singularity-desktop")), 2000, fn(reply Option<sinty.Variant>, problem String) void capture(bus, $addressKey) {
+                var ownedReply Option<sinty.Variant> = .None
+                match reply {
+                    Some(found): { ownedReply = .Some(found.Copy()) }
+                    None: {}
+                }
+                const found = ownedReply else {
+                    const cbOpt = ibusConnectTake(addressKey)
+                    match cbOpt {
+                        Some(cb): { cb(.Err(text.Copy(problem))) }
+                        None: {}
+                    }
+                    return
+                }
+                const path = text.Copy(found.At(0).Text())
+                const engine = NewInputEngine(.IBus)
+                const key = text.Copy(engine.key)
+                ibusEngines.Edit(fn(&table col.Map<ibusEngineState>) void capture(key, bus, path) {
+                        table.Set(text.Copy(key), ibusEngineState { bus = bus.Share() path = text.Copy(path) subscription = 0 auxiliary = "" table = .None tableVisible = false })
+                    })
+                ibusSetup(engine, bus, path, addressKey)
+            })
+    })
+}
+
+fn ibusSetup(engine InputEngine, bus sinty.Bus, path String, callbackKey String) void {
+    const engineCb = engine.Copy()
+    const subscription = bus.SubscribeSignal("", ibusContextIface(), "", path, "", 0, fn(origin sinty.BusSignal, parameters sinty.Variant) void capture($engineCb) {
+        ibusOnSignal(engineCb, origin.Member, parameters)
+    })
+    const key = text.Copy(engine.key)
+    ibusEngines.Edit(fn(&table col.Map<ibusEngineState>) void capture(key, subscription) {
+        discard table.Edit(key, fn(&state ibusEngineState) void capture(subscription) { state.subscription = subscription })
+    })
+    const engineOwner = engine.Copy()
+    discard bus.OnClosed(fn() void capture($engineOwner) { engineOwner.EmitLost() })
+    const engineReady = engine.Copy()
+    const readyKey = text.Copy(callbackKey)
+    const engineCall = engineReady.Copy()
+    bus.Call("", path, ibusContextIface(), "SetCapabilities", sinty.VariantTuple1(sinty.VariantUint32(ibusCaps())), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($engineReady, $readyKey, $engineCall) {
+        const cbOpt = ibusConnectTake(readyKey)
+        match cbOpt {
+            Some(cb): {
+                if reply.IsNone() {
+                    cb(.Err(text.Copy(problem)))
+                    return
+                }
+                cb(.Ok(engineCall.Copy()))
+            }
+            None: {}
+        }
+    })
+}
+
+fn ibusEdit(key String, apply fn(&ibusEngineState) void) void {
+    ibusEngines.Edit(fn(&table col.Map<ibusEngineState>) void capture(key, apply) {
+        discard table.Edit(key, fn(&state ibusEngineState) void capture(apply) { apply(&state) })
+    })
+}
+
+fn ibusOnSignal(engine InputEngine, member String, parameters sinty.Variant) void {
+    if member == "CommitText" {
+        engine.EmitCommit(InputSerialIBusText(parameters.At(0)))
+        return
+    }
+    if member == "UpdatePreeditText" || member == "UpdatePreeditTextWithMode" {
+        const visible = parameters.At(2).Bool()
+        const cursor = i32.From(parameters.At(1).Uint32()) else { 0 }
+        engine.EmitPreedit(if visible { InputSerialIBusText(parameters.At(0)) } else { "" }, cursor)
+        return
+    }
+    if member == "HidePreeditText" {
+        engine.EmitPreedit("", 0)
+        return
+    }
+    if member == "UpdateAuxiliaryText" {
+        const aux = if parameters.At(1).Bool() { InputSerialIBusText(parameters.At(0)) } else { "" }
+        ibusEdit(engine.key, fn(&state ibusEngineState) void capture(aux) { state.auxiliary = text.Copy(aux) })
+        ibusPublish(engine)
+        return
+    }
+    if member == "HideAuxiliaryText" {
+        ibusEdit(engine.key, fn(&state ibusEngineState) void { state.auxiliary = "" })
+        ibusPublish(engine)
+        return
+    }
+    if member == "UpdateLookupTable" {
+        const table = InputSerialIBusTable(parameters.At(0))
+        const visible = parameters.At(1).Bool()
+        ibusEdit(engine.key, fn(&state ibusEngineState) void capture(table, visible) {
+            state.table = ibusCopyCandidatesOpt(table)
+            state.tableVisible = visible
+        })
+        ibusPublish(engine)
+        return
+    }
+    if member == "ShowLookupTable" || member == "HideLookupTable" {
+        const visible = member == "ShowLookupTable"
+        ibusEdit(engine.key, fn(&state ibusEngineState) void capture(visible) { state.tableVisible = visible })
+        ibusPublish(engine)
+        return
+    }
+    if member == "ForwardKeyEvent" {
+        engine.EmitForwardKey(parameters.At(0).Uint32(), parameters.At(1).Uint32(), parameters.At(2).Uint32())
+        return
+    }
+    if member == "DeleteSurroundingText" {
+        engine.EmitDeleteSurrounding(parameters.At(0).Int32(), parameters.At(1).Uint32())
+    }
+}
+
+fn ibusPublish(engine InputEngine) void {
+    var shown Option<InputCandidates> = .None
+    ibusEdit(engine.key, fn(&state ibusEngineState) void capture(&shown) {
+        if !state.tableVisible return
+        match ibusCopyCandidatesOpt(state.table) {
+            Some(found): {
+                if found.Empty() return
+                var copy = found.Clone()
+                copy.Auxiliary = text.Copy(state.auxiliary)
+                shown = .Some(copy)
+            }
+            None: {}
+        }
+    })
+    engine.EmitCandidates(shown)
+}
+
+fn ibusTarget(key String) Option<ibusEngineState> {
+    var found Option<ibusEngineState> = .None
+    ibusEngines.Edit(fn(&table col.Map<ibusEngineState>) void capture(key, &found) {
+        discard table.Visit(key, fn(state ibusEngineState) void capture(&found) {
+                found = .Some(ibusEngineState { bus = state.bus.Share() path = text.Copy(state.path) subscription = state.subscription auxiliary = "" table = .None tableVisible = false })
+            })
+    })
+    found
+}
+
+fn ibusCall(key String, method String, args sinty.Variant) void {
+    const target = ibusTarget(key) else { return }
+    target.bus.Call("", target.path, ibusContextIface(), method, args, 2000, fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        discard problem
+    })
+}
+
+/// IBusEngine.process_key.
+fn IBusEngineProcessKey(key String, keysym u32, keycode u32, state u32, release bool, $done fn(bool) void) void {
+    const target = ibusTarget(key) else {
+        done(false)
+        return
+    }
+    const flags = state | (if release { InputIBusRelease() } else { 0 })
+    const args = sinty.VariantTuple3(sinty.VariantUint32(keysym), sinty.VariantUint32(keycode), sinty.VariantUint32(flags))
+    target.bus.Call("", target.path, ibusContextIface(), "ProcessKeyEvent", args, 1000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        discard problem
+        match reply {
+            Some(found): done(found.At(0).Is("b") && found.At(0).Bool())
+            None: done(false)
+        }
+    })
+}
+
+/// IBusEngine.select_engine: FocusIn, then SetGlobalEngine, else SetEngine on the context.
+fn IBusEngineSelectEngine(key String, name String, $done fn(Result<void, String>) void) void {
+    const target = ibusTarget(key) else {
+        done(.Err("D-Bus connection closed"))
+        return
+    }
+    const bus = target.bus.Share()
+    const path = text.Copy(target.path)
+    const engineName = text.Copy(name)
+    const slotKey = text.Copy(key) + "\n" + engineName
+    var pendingSelect Option<fn(Result<void, String>) void> = .Some($done)
+    ibusSelectCallbacks.Edit(fn(&table col.Map<fn(Result<void, String>) void>) void capture(slotKey, &pendingSelect) {
+        const stored = replace pendingSelect with .None else { return }
+        table.Set(text.Copy(slotKey), $stored)
+    })
+    const busNext = bus.Share()
+    const pathNext = text.Copy(path)
+    const nameNext = text.Copy(engineName)
+    const slotNext = text.Copy(slotKey)
+    bus.Call("", path, ibusContextIface(), "FocusIn", sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void capture($busNext, $pathNext, $nameNext, $slotNext) {
+        if reply.IsNone() {
+            const cb = ibusSelectTake(slotNext)
+            cb(.Err(text.Copy(problem)))
+            return
+        }
+        const busInner = busNext.Share()
+        const pathInner = text.Copy(pathNext)
+        const nameInner = text.Copy(nameNext)
+        const slotInner = text.Copy(slotNext)
+        busNext.Call(ibusBusName(), ibusBusPath(), ibusBusName(), "SetGlobalEngine", sinty.VariantTuple1(sinty.VariantText(nameNext)), 5000, fn(global Option<sinty.Variant>, globalProblem String) void capture($busInner, $pathInner, $nameInner, $slotInner) {
+                discard globalProblem
+                if global.IsSome() {
+                    const cb = ibusSelectTake(slotInner)
+                    cb(.Ok)
+                    return
+                }
+                const slotFinal = text.Copy(slotInner)
+                busInner.Call("", pathInner, ibusContextIface(), "SetEngine", sinty.VariantTuple1(sinty.VariantText(nameInner)), 5000, fn(setOption Option<sinty.Variant>, setProblem String) void capture($slotFinal) {
+                        const cb = ibusSelectTake(slotFinal)
+                        if setOption.IsNone() {
+                            cb(.Err(text.Copy(setProblem)))
+                            return
+                        }
+                        cb(.Ok)
+                    })
+            })
+    })
+}
+
+fn ibusSelectTake(key String) fn(Result<void, String>) void {
+    var found Option<fn(Result<void, String>) void> = .None
+    ibusSelectCallbacks.Edit(fn(&table col.Map<fn(Result<void, String>) void>) void capture(key, &found) {
+        found = table.Remove(key)
+    })
+    const callback = found else {
+        return fn(ignored Result<void, String>) void { discard ignored }
+    }
+    callback
+}
+
+fn IBusEngineFocusCall(key String, operation String) void {
+    if operation == "focus-in" { ibusCall(key, "FocusIn", sinty.VariantTuple0()) }
+    if operation == "focus-out" { ibusCall(key, "FocusOut", sinty.VariantTuple0()) }
+    if operation == "reset" { ibusCall(key, "Reset", sinty.VariantTuple0()) }
+}
+
+fn IBusEngineSetSurrounding(key String, value String, cursor u32) void {
+    const args = sinty.VariantTuple3(InputSerialIBusTextVariant(value).Unboxed(), sinty.VariantUint32(cursor), sinty.VariantUint32(cursor))
+    ibusCall(key, "SetSurroundingText", args)
+}
+
+fn ibusTapKey(key String, keysym u32) void {
+    IBusEngineProcessKey(key, keysym, 0, 0, false, fn(handled bool) void { discard handled })
+    IBusEngineProcessKey(key, keysym, 0, 0, true, fn(handled bool) void { discard handled })
+}
+
+/// IBusEngine.select_candidate: presses the candidate's digit.
+fn IBusEngineSelectCandidate(key String, index i32) void {
+    if index < 0 || index > 9 return
+    const digit = u32.From(index) else { return }
+    var keysym u32 = 49 + digit
+    if index == 9 { keysym = 48 }
+    ibusTapKey(key, keysym)
+}
+
+/// IBusEngine.change_page: Page_Down or Page_Up.
+fn IBusEngineChangePage(key String, next bool) void {
+    var code u32 = 65365
+    if next { code = 65366 }
+    ibusTapKey(key, code)
+}
+
+/// IBusFramework.shutdown.
+fn IBusFrameworkShutdown() void {
+    var daemon Option<sinty.CommandProcess> = .None
+    ibusDaemon.Edit(fn(&slot Option<sinty.CommandProcess>) void capture(&daemon) {
+        match slot {
+            Some(proc): { daemon = .Some(proc.Clone()) }
+            None: {}
+        }
+        slot = .None
+    })
+    match daemon {
+        Some(process): process.Terminate()
+        None: {}
+    }
+}

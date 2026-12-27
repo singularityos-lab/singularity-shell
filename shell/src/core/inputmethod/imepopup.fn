@@ -1,0 +1,457 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn imeCeilInt(value f64) i32 {
+    const rounded = i32.From(math.Ceil(value)) else { return 0 }
+    rounded
+}
+
+fn imeCopyAreas(areas col.Vec<imeArea>) col.Vec<imeArea> {
+    var copy = col.NewVec<imeArea>()
+    areas.Each(fn(index i32, area imeArea) void capture(&copy) {
+        discard index
+        copy.Push(imeArea { x = area.x y = area.y w = area.w h = area.h act = area.act })
+    })
+    copy
+}
+
+/// ImePopup.HIT_NONE.
+fn ImePopupHitNone() i32 { -1 }
+/// ImePopup.HIT_PREVIOUS.
+fn ImePopupHitPrevious() i32 { -2 }
+/// ImePopup.HIT_NEXT.
+fn ImePopupHitNext() i32 { -3 }
+/// ImePopup.HIT_DICTATION.
+fn ImePopupHitDictation() i32 { -4 }
+
+fn imePad() f64 { 6.0 }
+fn imeGap() f64 { 4.0 }
+fn imeAccentsPerRow() i32 { 10 }
+
+struct imeArea {
+    x f64
+    y f64
+    w f64
+    h f64
+    act i32
+}
+
+struct imePalette {
+    bgR f64
+    bgG f64
+    bgB f64
+    fg f64
+    border f64
+    accent sit.Rgba
+    accentFg sit.Rgba
+}
+
+struct imePopupState {
+    visible bool
+    areas col.Vec<imeArea>
+}
+
+@threadlocal
+var imePopupStates col.Map<imePopupState> = col.NewMap<imePopupState>()
+
+fn imePalette() imePalette {
+    const dark = sit.ThemeAppDark()
+    const black = sit.Rgba { Red = 0.0 Green = 0.0 Blue = 0.0 Alpha = 1.0 }
+    const accent = sit.ParseRgba(sit.ThemeAccent()) else { black }
+    const accentFg = sit.ParseRgba(sit.ThemeAccentForeground()) else { black }
+    imePalette {
+        bgR = if dark { 0.13 } else { 0.98 } bgG = if dark { 0.13 } else { 0.98 } bgB = if dark { 0.14 } else { 0.98 }
+        fg = if dark { 1.0 } else { 0.1 } border = if dark { 0.12 } else { 0.14 } accent = accent accentFg = accentFg
+    }
+}
+
+fn imeFontFamily() String {
+    const settings = sit.SettingsGetDefault() else { return "Sans" }
+    const name = settings.GetString("sit-font-name")
+    if name == "" return "Sans"
+    const family = sit.ParseFontDescription(name).GetFamily()
+    if family == "" return "Sans"
+    family
+}
+
+fn imeFont(size f64, bold bool) sit.FontDescription {
+    var desc = sit.ParseFontDescription(gio.StrdupPrintf("%s %.1f", [gio.PrintfS(imeFontFamily()), gio.PrintfF(size)]))
+    if bold { desc.SetWeight(.Semibold) }
+    desc
+}
+
+fn imeOutputScale() i32 {
+    var scale = 1
+    const display = sit.DisplayGetDefault() else { return scale }
+    var monitors = display.GetMonitors()
+    while true {
+        const monitor = monitors.PopFront() else { break }
+        scale = math.MaxInt(scale, imeCeilInt(monitor.GetScale()))
+    }
+    scale
+}
+
+fn imeRounded(cr sit.Canvas, x f64, y f64, w f64, h f64, radius f64) void {
+    const r = math.Min(radius, math.Min(w, h) / 2.0)
+    const pi = math.Pi()
+    cr.NewSubPath()
+    cr.Arc(x + w - r, y + r, r, -pi / 2.0, 0.0)
+    cr.Arc(x + w - r, y + h - r, r, 0.0, pi / 2.0)
+    cr.Arc(x + r, y + h - r, r, pi / 2.0, pi)
+    cr.Arc(x + r, y + r, r, pi, 3.0 * pi / 2.0)
+    cr.ClosePath()
+}
+
+fn imeMeasure(desc sit.FontDescription, value String) sit.LayoutSize {
+    const surface = sit.NewImageSurface(1, 1)
+    const cr = sit.NewCanvas(surface)
+    var layout = sit.CreateLayout(cr)
+    layout.SetFontDescription(desc)
+    layout.SetText(value)
+    layout.PixelSize()
+}
+
+fn imeSetTextColor(cr sit.Canvas, p imePalette, onAccent bool, alpha f64) void {
+    if onAccent {
+        cr.SetSourceRgba(p.accentFg.Red, p.accentFg.Green, p.accentFg.Blue, alpha)
+        return
+    }
+    cr.SetSourceRgba(p.fg, p.fg, p.fg, alpha)
+}
+
+struct imeFrame {
+    surface own sit.ImageSurface
+    cr own sit.Canvas
+    scale i32
+}
+
+fn imeBeginFrame(width f64, height f64, p imePalette) imeFrame {
+    const scale = imeOutputScale()
+    const pixelW = imeCeilInt(width) * scale
+    const pixelH = imeCeilInt(height) * scale
+    const surface = sit.NewImageSurface(pixelW, pixelH)
+    const cr = sit.NewCanvas(surface)
+    cr.Scale(f64.From(scale), f64.From(scale))
+    imeRounded(cr, 0.5, 0.5, math.Ceil(width) - 1.0, math.Ceil(height) - 1.0, 12.0)
+    cr.SetSourceRgba(p.bgR, p.bgG, p.bgB, 0.97)
+    cr.FillPreserve()
+    cr.SetSourceRgba(p.fg, p.fg, p.fg, p.border)
+    cr.SetLineWidth(1.0)
+    cr.Stroke()
+    imeFrame { surface = surface cr = cr scale = scale }
+}
+
+fn imeDrawChevron(cr sit.Canvas, p imePalette, a imeArea, left bool, enabled bool) void {
+    const cx = a.x + f64.From(a.w) / 2.0
+    const cy = a.y + f64.From(a.h) / 2.0
+    const d = if left { 3.0 } else { -3.0 }
+    cr.MoveTo(cx + d, cy - 6.0)
+    cr.LineTo(cx - d, cy)
+    cr.LineTo(cx + d, cy + 6.0)
+    cr.SetLineWidth(2.0)
+    cr.SetLineCap(.Round)
+    cr.SetLineJoin(.Round)
+    cr.SetSourceRgba(p.fg, p.fg, p.fg, if enabled { 0.8 } else { 0.25 })
+    cr.Stroke()
+}
+
+fn imeAreaAt(areas col.Vec<imeArea>, index i32) imeArea {
+    var found = imeArea { x = 0.0 y = 0.0 w = 0.0 h = 0.0 act = ImePopupHitNone() }
+    areas.Visit(index, fn(area imeArea) void capture(&found) { found = area })
+    found
+}
+
+/// Singularity.InputMethods.ImePopup: the candidate, accent and dictation strip drawn into the input method popup.
+struct ImePopup {
+    key String
+
+    fn change(self, apply fn(&imePopupState) void) void {
+        const key = text.Copy(self.key)
+        imePopupStates.Edit(fn(&table col.Map<imePopupState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state imePopupState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    /// ImePopup.visible.
+    fn Visible(self) bool {
+        var found = false
+        self.change(fn(&state imePopupState) void capture(&found) { found = state.visible })
+        found
+    }
+
+    fn present(self, frame imeFrame, areas col.Vec<imeArea>) void {
+        frame.surface.Flush()
+        wayland.ShowInputPopup(frame.surface, frame.scale)
+        self.change(fn(&state imePopupState) void capture(areas) {
+            state.areas = imeCopyAreas(areas)
+            state.visible = true
+        })
+    }
+
+    /// ImePopup.hide.
+    fn Hide(self) void {
+        var shown = false
+        self.change(fn(&state imePopupState) void capture(&shown) {
+            state.areas = col.NewVec<imeArea>()
+            shown = state.visible
+            state.visible = false
+        })
+        if shown { wayland.HideInputPopup() }
+    }
+
+    /// ImePopup.hit: the action under a popup-local point.
+    fn Hit(self, x f64, y f64) i32 {
+        var act = ImePopupHitNone()
+        self.change(fn(&state imePopupState) void capture(x, y, &act) {
+            state.areas.Each(fn(index i32, area imeArea) void capture(x, y, &act) {
+                    discard index
+                    if act != ImePopupHitNone() return
+                    if x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h { act = area.act }
+                })
+        })
+        act
+    }
+
+    /// ImePopup.show_chips: spelling suggestions, or press-and-hold accents numbered 1 to 9.
+    fn ShowChips(self, items texts.List, accents bool, selected i32) void {
+        if items.Len() == 0 {
+            self.Hide()
+            return
+        }
+        const p = imePalette()
+        const chipPadX = if accents { 8.0 } else { 12.0 }
+        const chipHeight = if accents { 40.0 } else { 30.0 }
+        const desc = imeFont(if accents { 15.0 } else { 11.0 }, false)
+        var next = col.NewVec<imeArea>()
+        var x = imePad()
+        var y = imePad()
+        var width = 0.0
+        var i = 0
+        while i < items.Len() {
+            if accents && i > 0 && i % imeAccentsPerRow() == 0 {
+                x = imePad()
+                y += chipHeight + imeGap()
+            }
+            const size = imeMeasure(desc, items.At(i))
+            const w = math.Max(f64.From(size.Width) + chipPadX * 2.0, if accents { 34.0 } else { 0.0 })
+            next.Push(imeArea { x = x y = y w = w h = chipHeight act = i })
+            x += w + imeGap()
+            width = math.Max(width, x - imeGap() + imePad())
+            i += 1
+        }
+        const height = y + chipHeight + imePad()
+        const frame = imeBeginFrame(width, height, p)
+                var draw = sit.CreateLayout(frame.cr)
+        draw.SetFontDescription(desc)
+        var number = sit.CreateLayout(frame.cr)
+        number.SetFontDescription(imeFont(7.0, false))
+        var j = 0
+        while j < items.Len() {
+            const a = imeAreaAt(next, j)
+            const chosen = j == selected
+            if chosen {
+                imeRounded(frame.cr, a.x, a.y, a.w, a.h, 8.0)
+                frame.cr.SetSourceRgba(p.accent.Red, p.accent.Green, p.accent.Blue, 0.9)
+                frame.cr.Fill()
+            }
+            draw.SetText(items.At(j))
+            const size = draw.PixelSize()
+            frame.cr.MoveTo(a.x + (a.w - f64.From(size.Width)) / 2.0, a.y + (a.h - f64.From(size.Height)) / 2.0 - (if accents { 4.0 } else { 0.0 }))
+            imeSetTextColor(frame.cr, p, chosen, 0.95)
+            sit.ShowLayout(frame.cr, &draw)
+            if accents && j < 9 {
+                number.SetText(format.I64(i64.From(j + 1)))
+                const digit = number.PixelSize()
+                frame.cr.MoveTo(a.x + (a.w - f64.From(digit.Width)) / 2.0, a.y + a.h - f64.From(digit.Height) - 2.0)
+                imeSetTextColor(frame.cr, p, chosen, 0.55)
+                sit.ShowLayout(frame.cr, &number)
+            }
+            j += 1
+        }
+        self.present(frame, next)
+    }
+
+    /// ImePopup.show_candidates: an engine's candidate page with labels and page arrows.
+    fn ShowCandidates(self, list InputCandidates, preedit String) void {
+        if list.Empty() {
+            self.Hide()
+            return
+        }
+        const p = imePalette()
+        const itemFont = imeFont(13.0, false)
+        const labelFont = imeFont(8.0, true)
+        const auxFont = imeFont(10.0, false)
+        const header = if list.Auxiliary != "" { text.Copy(list.Auxiliary) } else { text.Copy(preedit) }
+        const row = 32.0
+        var y = imePad()
+        var width = 0.0
+        if header != "" {
+            const aux = imeMeasure(auxFont, header)
+            width = f64.From(aux.Width) + 12.0 + imePad() * 2.0
+            y += f64.From(aux.Height) + 4.0
+        }
+        var next = col.NewVec<imeArea>()
+        var x = imePad()
+        var labelWidths = col.NewVec<f64>()
+        var i = 0
+        while i < list.Items.Len() {
+            const item = imeMeasure(itemFont, list.Items.At(i))
+            const label = imeMeasure(labelFont, list.Labels.At(i))
+            labelWidths.Push(f64.From(label.Width))
+            const w = 10.0 + f64.From(label.Width) + 6.0 + f64.From(item.Width) + 10.0
+            if list.Vertical {
+                next.Push(imeArea { x = imePad() y = y w = w h = row act = i })
+                y += row + 2.0
+                width = math.Max(width, w + imePad() * 2.0)
+            } else {
+                next.Push(imeArea { x = x y = y w = w h = row act = i })
+                x += w + imeGap()
+            }
+            i += 1
+        }
+        if list.Vertical {
+            const full = width - imePad() * 2.0
+            var k = 0
+            while k < next.Len() {
+                next.Edit(k, fn(&area imeArea) void capture(full) { area.w = full })
+                k += 1
+            }
+            y -= 2.0
+        }
+        const arrowsX = if list.Vertical { imePad() } else { x }
+        const arrowsY = if list.Vertical { y + 2.0 } else { y }
+        const paged = list.HasPrevious || list.HasNext
+        if paged {
+            next.Push(imeArea { x = arrowsX y = arrowsY w = 26.0 h = row act = ImePopupHitPrevious() })
+            next.Push(imeArea { x = arrowsX + 28.0 y = arrowsY w = 26.0 h = row act = ImePopupHitNext() })
+            if list.Vertical {
+                y += row + 2.0
+            } else {
+                x += 56.0
+            }
+        }
+        if !list.Vertical {
+            width = math.Max(width, x - imeGap() + imePad())
+            y += row
+        }
+        const height = y + imePad()
+        const frame = imeBeginFrame(width, height, p)
+        if header != "" {
+            var aux = sit.CreateLayout(frame.cr)
+            aux.SetFontDescription(auxFont)
+            aux.SetText(header)
+            frame.cr.MoveTo(imePad() + 6.0, imePad())
+            frame.cr.SetSourceRgba(p.fg, p.fg, p.fg, 0.7)
+            sit.ShowLayout(frame.cr, &aux)
+        }
+        var itemLayout = sit.CreateLayout(frame.cr)
+        itemLayout.SetFontDescription(itemFont)
+        var badge = sit.CreateLayout(frame.cr)
+        badge.SetFontDescription(labelFont)
+        var j = 0
+        while j < list.Items.Len() {
+            const a = imeAreaAt(next, j)
+            const chosen = j == list.Selected
+            if chosen {
+                imeRounded(frame.cr, a.x, a.y, a.w, a.h, 8.0)
+                frame.cr.SetSourceRgba(p.accent.Red, p.accent.Green, p.accent.Blue, 0.9)
+                frame.cr.Fill()
+            }
+            badge.SetText(list.Labels.At(j))
+            const label = badge.PixelSize()
+            itemLayout.SetText(list.Items.At(j))
+            const item = itemLayout.PixelSize()
+            frame.cr.MoveTo(a.x + 10.0, a.y + (a.h - f64.From(label.Height)) / 2.0)
+            imeSetTextColor(frame.cr, p, chosen, 0.6)
+            sit.ShowLayout(frame.cr, &badge)
+            frame.cr.MoveTo(a.x + 10.0 + col.RealAt(labelWidths, j) + 6.0, a.y + (a.h - f64.From(item.Height)) / 2.0)
+            imeSetTextColor(frame.cr, p, chosen, 0.95)
+            sit.ShowLayout(frame.cr, &itemLayout)
+            j += 1
+        }
+        if paged {
+            imeDrawChevron(frame.cr, p, imeAreaAt(next, next.Len() - 2), true, list.HasPrevious)
+            imeDrawChevron(frame.cr, p, imeAreaAt(next, next.Len() - 1), false, list.HasNext)
+        }
+        self.present(frame, next)
+    }
+
+    /// ImePopup.show_dictation: the pulsing microphone, the level bars and the live text.
+    fn ShowDictation(self, levels col.Vec<f64>, phase f64, caption String, placeholder bool) void {
+        const p = imePalette()
+        const desc = imeFont(12.0, false)
+        const surfaceProbe = sit.NewImageSurface(1, 1)
+        const probe = sit.NewCanvas(surfaceProbe)
+        var measure = sit.CreateLayout(probe)
+        measure.SetFontDescription(desc)
+        measure.SetWidth(360 * sit.PangoScale())
+        measure.SetEllipsize(.Start)
+        measure.SetText(caption)
+        const size = measure.PixelSize()
+        const icon = 32.0
+        const barsW = f64.From(levels.Len()) * 5.0
+        const width = imePad() + icon + 10.0 + barsW + 12.0 + f64.From(size.Width) + 14.0
+        const height = math.Max(icon, f64.From(size.Height)) + imePad() * 2.0
+        const frame = imeBeginFrame(width, height, p)
+        const pi = math.Pi()
+        const cx = imePad() + icon / 2.0
+        const cy = height / 2.0
+        const ring = sinty.CurveEase(.Enter, phase)
+        if !sinty.MotionReduced() {
+            frame.cr.Arc(cx, cy, icon / 2.0 * (0.7 + 0.3 * ring), 0.0, 2.0 * pi)
+            frame.cr.SetSourceRgba(p.accent.Red, p.accent.Green, p.accent.Blue, 0.35 * (1.0 - ring))
+            frame.cr.Fill()
+        }
+        frame.cr.Arc(cx, cy, icon / 2.0 * 0.7, 0.0, 2.0 * pi)
+        frame.cr.SetSourceRgba(p.accent.Red, p.accent.Green, p.accent.Blue, 1.0)
+        frame.cr.Fill()
+        frame.cr.SetSourceRgba(p.accentFg.Red, p.accentFg.Green, p.accentFg.Blue, 1.0)
+        imeRounded(frame.cr, cx - 3.0, cy - 7.0, 6.0, 10.0, 3.0)
+        frame.cr.Fill()
+        frame.cr.SetLineWidth(1.6)
+        frame.cr.SetLineCap(.Round)
+        frame.cr.Arc(cx, cy - 1.0, 5.5, 0.0, pi)
+        frame.cr.Stroke()
+        frame.cr.MoveTo(cx, cy + 4.5)
+        frame.cr.LineTo(cx, cy + 7.0)
+        frame.cr.Stroke()
+        const bx = imePad() + icon + 10.0
+        var i = 0
+        while i < levels.Len() {
+            const h = 4.0 + col.RealAt(levels, i) * (height - imePad() * 2.0 - 8.0)
+            imeRounded(frame.cr, bx + f64.From(i) * 5.0, cy - f64.From(h) / 2.0, 3.0, h, 1.5)
+            frame.cr.SetSourceRgba(p.accent.Red, p.accent.Green, p.accent.Blue, 0.85)
+            frame.cr.Fill()
+            i += 1
+        }
+        var draw = sit.CreateLayout(frame.cr)
+        draw.SetFontDescription(desc)
+        draw.SetWidth(360 * sit.PangoScale())
+        draw.SetEllipsize(.Start)
+        draw.SetText(caption)
+        frame.cr.MoveTo(bx + barsW + 12.0, (height - f64.From(size.Height)) / 2.0)
+        frame.cr.SetSourceRgba(p.fg, p.fg, p.fg, if placeholder { 0.6 } else { 0.95 })
+        sit.ShowLayout(frame.cr, &draw)
+        var areas = col.NewVec<imeArea>()
+        areas.Push(imeArea { x = 0.0 y = 0.0 w = width h = height act = ImePopupHitDictation() })
+        self.present(frame, areas)
+    }
+}
+
+/// new ImePopup().
+fn NewImePopup() ImePopup {
+    const key = format.U64(sinty.NewStateId())
+    imePopupStates.Edit(fn(&table col.Map<imePopupState>) void capture(key) {
+        table.Set(text.Copy(key), imePopupState { visible = false areas = col.NewVec<imeArea>() })
+    })
+    ImePopup { key = key }
+}

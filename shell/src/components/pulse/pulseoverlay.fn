@@ -1,0 +1,282 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.format as format
+import reals
+
+fn pulseOverlayCardSize() i32 { 320 }
+fn pulseOverlayShadowSpace() i32 { 32 }
+fn pulseOverlaySettleMs() i32 { 420 }
+fn pulseOverlayCancelHoldMs() u32 { 650 }
+
+@threadlocal
+var pulseOverlaySeq u64 = 0
+
+@threadlocal
+var pulseOverlayStates col.Map<PulseOverlayState> = col.NewMap<PulseOverlayState>()
+
+struct PulseOverlayState {
+    DismissTimerId u32
+    TickId u32
+    StartUs i64
+}
+
+fn nextPulseOverlayId() u64 {
+    pulseOverlaySeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn pulseOverlayStateOf(id u64) Option<PulseOverlayState> {
+    var out Option<PulseOverlayState> = .None
+    pulseOverlayStates.Edit(fn(&table col.Map<PulseOverlayState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st PulseOverlayState) void capture(&out) {
+                out = .Some(st)
+            })
+    })
+    out
+}
+
+fn pulseOverlayChange(id u64, apply fn(&PulseOverlayState) void) void {
+    pulseOverlayStates.Edit(fn(&table col.Map<PulseOverlayState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), fn(&st PulseOverlayState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+/// NewPulseOverlay creates a PulseOverlay bound to the active PulseService.
+fn NewPulseOverlay(app sit.Application, pulseSvc PulseService) PulseOverlay {
+    const id = nextPulseOverlayId()
+    pulseOverlayStates.Edit(fn(&table col.Map<PulseOverlayState>) void capture(id) {
+        table.Set(format.U64(id), PulseOverlayState {
+            DismissTimerId = 0
+            TickId = 0
+            StartUs = 0
+        })
+    })
+
+    const win = sit.NewWindow()
+    win.SetApplication(app)
+    sit.LayerInitForWindow(win)
+    sit.LayerSetNamespace(win, "singularity-pulse")
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .None)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("pulse-overlay-window")
+
+    const card = sit.NewBox(sit.Orientation.Vertical, 10)
+    card.AddCssClass("pulse-overlay")
+    card.SetSizeRequest(pulseOverlayCardSize(), -1)
+
+    const trail = NewPulseTrailView()
+    trail.SetStroke(pulseSvc.Stroke())
+    trail.AsWidget().SetSizeRequest(pulseOverlayCardSize() - 36, pulseOverlayCardSize() - 80)
+    trail.SetHexpand(true)
+    card.Append(trail.AsWidget())
+
+    const lbl = sit.NewLabel("")
+    lbl.AddCssClass("pulse-overlay-label")
+    lbl.SetEllipsize(sit.EllipsizeMode.End)
+    lbl.SetMaxWidthChars(28)
+    lbl.SetHalign(sit.Align.Center)
+    card.Append(lbl)
+
+    const holder = sit.NewBox(sit.Orientation.Vertical, 0)
+    holder.SetMarginTop(pulseOverlayShadowSpace())
+    holder.SetMarginBottom(pulseOverlayShadowSpace())
+    holder.SetMarginStart(pulseOverlayShadowSpace())
+    holder.SetMarginEnd(pulseOverlayShadowSpace())
+    holder.Append(card)
+    win.SetChild(holder)
+    discard win.OnMap(fn() void capture(win) {
+        const surface = shellWidgetSurface(win.AsWidget()) else { return }
+        var region = sit.NewRegion()
+        surface.SetInputRegion(&region)
+    })
+    sinty.TrackBackgroundEffect(win, fn() col.Vec<sit.WidgetRef> capture(card) {
+        var shapes = col.NewVec<sit.WidgetRef>()
+        shapes.Push(card.AsWidget())
+        shapes
+    })
+
+    PulseOverlay {
+        Window = win
+        CardBox = card
+        TrailView = trail
+        StatusLabel = lbl
+        PulseSvc = pulseSvc
+        Id = id
+    }
+}
+
+/// PulseOverlay renders the centered floating voice/pulse trail overlay window.
+struct PulseOverlay {
+    Window sit.Window
+    CardBox sit.Box
+    TrailView PulseTrailView
+    StatusLabel sit.Label
+    PulseSvc PulseService
+    Id u64
+
+    fn share(self) PulseOverlay { PulseOverlay { Window = self.Window CardBox = self.CardBox TrailView = self.TrailView StatusLabel = self.StatusLabel PulseSvc = self.PulseSvc Id = self.Id } }
+
+    /// PulseOverlay.begin.
+    fn Begin(self) void {
+        if self.PulseSvc.Recording() return
+        self.cancelHide()
+        self.TrailView.StopFade()
+        self.StatusLabel.RemoveCssClass("cancelled")
+        self.Refresh()
+        if !self.Window.GetVisible() {
+            self.CardBox.SetOpacity(0.0)
+            self.Window.Present()
+        }
+        self.animateCard(1.0, 140, false)
+    }
+
+    /// PulseOverlay.refresh.
+    fn Refresh(self) void {
+        if self.PulseSvc.Recording() return
+        if self.PulseSvc.Stroke().Cancelled() {
+            self.StatusLabel.SetText(gio.Gettext("Gesture Cancelled"))
+            self.StatusLabel.AddCssClass("cancelled")
+            return
+        }
+        self.StatusLabel.RemoveCssClass("cancelled")
+        match self.PulseSvc.Stroke().Match() {
+            Some(found): self.StatusLabel.SetText(PulseServiceActionTitle(found.Gesture))
+            None: self.StatusLabel.SetText("")
+        }
+    }
+
+    /// PulseOverlay.end.
+    fn End(self, matched bool, cancelled bool) void {
+        if self.PulseSvc.Recording() return
+        self.cancelHide()
+        if cancelled {
+            self.StatusLabel.SetText(gio.Gettext("Gesture Cancelled"))
+            self.StatusLabel.AddCssClass("cancelled")
+            const held = self.share()
+            const timer = sit.AddTimeout(sit.PriorityDefault(), pulseOverlayCancelHoldMs(), fn() bool capture($held) {
+                pulseOverlayChange(held.Id, fn(&st PulseOverlayState) void { st.DismissTimerId = 0 })
+                held.settle(pulseOverlaySettleMs())
+                false
+            })
+            pulseOverlayChange(self.Id, fn(&st PulseOverlayState) void capture(timer) { st.DismissTimerId = timer })
+            return
+        }
+        if matched {
+            self.settle(pulseOverlaySettleMs())
+            return
+        }
+        self.settle(pulseOverlaySettleMs() / 2)
+    }
+
+    fn settle(self, durationMs i32) void {
+        self.TrailView.FadeOut(durationMs)
+        self.animateCard(0.0, durationMs, true)
+    }
+
+    fn animateCard(self, target f64, durationMs i32, hides bool) void {
+        var oldTick u32 = 0
+        pulseOverlayChange(self.Id, fn(&st PulseOverlayState) void capture(&oldTick) {
+            oldTick = st.TickId
+            st.TickId = 0
+            st.StartUs = gio.GetMonotonicTime()
+        })
+        if oldTick != 0 { self.CardBox.RemoveTickCallback(oldTick) }
+
+        const from = self.CardBox.GetOpacity()
+        const held = self.share()
+        const tickId = self.CardBox.AddTickCallback(fn(frameClock sit.FrameClock) bool capture($held, from, target, durationMs, hides) {
+            const cur = pulseOverlayStateOf(held.Id) else { return false }
+            const elapsedMs = sinty.FloatOf(frameClock.GetFrameTime() - cur.StartUs) / 1000.0
+            const t = reals.Clamped(elapsedMs / f64.From(durationMs), 0.0, 1.0)
+            const inv = 1.0 - t
+            held.CardBox.SetOpacity(from + (target - from) * (1.0 - inv * inv * inv))
+            if t < 1.0 return true
+            pulseOverlayChange(held.Id, fn(&s PulseOverlayState) void { s.TickId = 0 })
+            if hides {
+                held.Window.SetVisible(false)
+                held.PulseSvc.Stroke().Reset()
+            }
+            false
+        })
+        pulseOverlayChange(self.Id, fn(&st PulseOverlayState) void capture(tickId) { st.TickId = tickId })
+    }
+
+    fn cancelHide(self) void {
+        var dismissId u32 = 0
+        pulseOverlayChange(self.Id, fn(&st PulseOverlayState) void capture(&dismissId) {
+            dismissId = st.DismissTimerId
+            st.DismissTimerId = 0
+        })
+        if dismissId != 0 { discard sit.RemoveSource(dismissId) }
+    }
+}
+
+
+struct pulseOverlayRuntimeState {
+    created bool
+    overlay Option<PulseOverlay>
+    beganId i32
+    endedId i32
+    updatedId u64
+}
+
+@threadlocal
+var pulseOverlayRuntime pulseOverlayRuntimeState = pulseOverlayRuntimeState {
+    created = false
+    overlay = .None
+    beganId = 0
+    endedId = 0
+    updatedId = 0
+}
+
+fn pulseOverlayRuntimeGet() Option<PulseOverlay> {
+    pulseOverlayRuntime.Edit(fn(&st pulseOverlayRuntimeState) Option<PulseOverlay> { st.overlay })
+}
+
+/// PulseOverlay.setup.
+fn PulseOverlaySetup(app sit.Application) void {
+    const already = pulseOverlayRuntime.Edit(fn(&st pulseOverlayRuntimeState) bool {
+        if st.created { return true }
+        st.created = true
+        return false
+    })
+    if already { return }
+    const pulseSvc = PulseServiceDefault()
+    const overlay = NewPulseOverlay(app, pulseSvc)
+    pulseOverlayRuntime.Edit(fn(&st pulseOverlayRuntimeState) void capture(overlay) { st.overlay = .Some(overlay) })
+    const beganId = pulseSvc.OnStrokeBegan(fn() void { pulseOverlayBegin() })
+    const endedId = pulseSvc.OnStrokeEnded(fn(matched Option<PulseMatch>, cancelled bool) void { pulseOverlayEnd(matched, cancelled) })
+    const updatedId = pulseSvc.Stroke().OnUpdated(fn() void { pulseOverlayRefresh() })
+    pulseOverlayRuntime.Edit(fn(&st pulseOverlayRuntimeState) void capture(beganId, endedId, updatedId) {
+        st.beganId = beganId
+        st.endedId = endedId
+        st.updatedId = updatedId
+    })
+}
+
+fn pulseOverlayBegin() void {
+    const overlay = pulseOverlayRuntimeGet() else { return }
+    overlay.Begin()
+}
+
+fn pulseOverlayRefresh() void {
+    const overlay = pulseOverlayRuntimeGet() else { return }
+    overlay.Refresh()
+}
+
+fn pulseOverlayEnd(matched Option<PulseMatch>, cancelled bool) void {
+    const overlay = pulseOverlayRuntimeGet() else { return }
+    const found = match matched { Some(_): true None: false }
+    overlay.End(found, cancelled)
+}

@@ -1,0 +1,246 @@
+package shell
+
+import sinty
+import sinty.i18n as i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+
+struct showOnState {
+    dialog sinty.ShellConfirmDialog
+    group sinty.PreferencesGroup
+    waiting sit.Box
+    spinner sit.Spinner
+    status sit.Label
+    changeId u32
+    failureId u32
+}
+
+@threadlocal
+var showOnCurrent Option<showOnState> = .None
+
+@threadlocal
+var showOnWatching bool = false
+
+struct ShowOnDialog {
+    app Option<sit.Application>
+
+    fn Present(self) void {
+        const active = showOnCurrent.With(fn(cur Option<showOnState>) bool {
+            const state = cur else { return false }
+            state.dialog.Dialog.Window.Present()
+            true
+        })
+        if !active { showOnDialogOpen(self.app) }
+    }
+}
+
+fn NewShowOnDialog(app Option<sit.Application>) ShowOnDialog {
+    ShowOnDialog { app = app }
+}
+
+fn showOnStatus(message String, busy bool) void {
+    showOnCurrent.With(fn(cur Option<showOnState>) void capture(message, busy) {
+        const state = cur else { return }
+        state.spinner.SetSpinning(busy)
+        state.spinner.SetVisible(busy)
+        state.status.SetLabel(message)
+        state.waiting.SetVisible(text.ByteLen(message) > 0)
+    })
+}
+
+fn showOnFailed(reason String) void {
+    showOnStatus(i18n.Fill1(i18n.Tr("Could not show the screen: %s"), reason), false)
+}
+
+fn showOnCommand(method String, id String, nearby bool) void {
+    const parameters = if id == "" {
+        sinty.VariantTuple0()
+    } else {
+        sinty.VariantTuple1(sinty.VariantText(id))
+    }
+    const done = fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        const open = showOnCurrent.With(fn(cur Option<showOnState>) bool { return cur.IsSome() })
+        if !open return
+        if problem != "" {
+            showOnFailed(problem)
+            return
+        }
+        showOnRefresh()
+    }
+    if nearby {
+        services.NearbyClientDefault().Call(method, parameters, "", $done)
+        return
+    }
+    const bus = sinty.SystemBus() else {
+        showOnFailed(i18n.Tr("No system bus"))
+        return
+    }
+    var limit i32 = 10000
+    if method == "ShowOnRenderer" { limit = 60000 }
+    bus.Call(coreClientName(), coreClientPath(), coreClientName(), method, parameters, limit, $done)
+}
+
+fn showOnRow(name String, id String, icon String, nearby bool, shown bool) void {
+    showOnCurrent.With(fn(cur Option<showOnState>) void capture(name, id, icon, nearby, shown) {
+        const state = cur else { return }
+        const detail = if nearby {
+            i18n.Tr("Shows this desktop there after it accepts")
+        } else {
+            i18n.Tr("Shows the whole screen there")
+        }
+        var subtitle = text.Copy(detail)
+        if shown { subtitle = i18n.Tr("Showing your screen") }
+        const row = sinty.NewActionRow(name, subtitle)
+        row.SetIconName(icon)
+        var buttonLabel = i18n.Tr("Show")
+        if shown { buttonLabel = i18n.Tr("Stop") }
+        const button = sit.NewButtonWithLabel(buttonLabel)
+        button.SetValign(.Center)
+        const target = text.Copy(id)
+        const label = text.Copy(name)
+        discard button.OnClicked(fn() void capture($target, $label, nearby, shown) {
+                if shown {
+                    showOnCommand("StopRenderer", "", false)
+                    return
+                }
+                showOnStatus(i18n.Fill1(i18n.Tr("Connecting to %s…"), label), false)
+                var method = "ShowOnRenderer"
+                if nearby { method = "ShowDesktopOn" }
+                showOnCommand(method, target, nearby)
+            })
+        row.AddSuffix(button)
+        state.group.AddRow(row.Row)
+    })
+}
+
+fn showOnRows(core Option<sinty.Variant>) void {
+    showOnCurrent.With(fn(cur Option<showOnState>) void capture(core) {
+        const state = cur else { return }
+        state.group.Clear()
+        services.NearbyClientDefault().UsableDevices().Each(fn(index i32, device services.NearbyDevice) void {
+                discard index
+                if device.CanShowDesktopOn { showOnRow(device.Name, device.Id, device.IconName, true, false) }
+            })
+        var busy = false
+        match core {
+            Some(reply): {
+                if reply.Is("(a{sv})") {
+                    const properties = reply.At(0)
+                    busy = properties.LookupBool("Searching", false)
+                    const showing = properties.LookupText("RendererShowing", "")
+                    match properties.Lookup("Renderers") {
+                        Some(renderers): {
+                            var i = 0
+                            while renderers.Is("a(ss)") && i < renderers.Len() {
+                                const item = renderers.At(i)
+                                i += 1
+                                const id = item.At(0).Text()
+                                showOnRow(item.At(1).Text(), id, "video-display-symbolic", false, showing == id)
+                            }
+                        }
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+        state.group.Root.SetVisible(state.group.RowCount() > 0)
+        if busy {
+            showOnStatus(i18n.Tr("Looking for screens nearby…"), true)
+            return
+        }
+        if state.group.RowCount() == 0 {
+            showOnStatus(i18n.Tr("No screens found. TVs and receivers need to be on the same network, or in Wi-Fi Direct range."), false)
+            return
+        }
+        showOnStatus("", false)
+    })
+}
+
+fn showOnRefresh() void {
+    const bus = sinty.SystemBus() else {
+        showOnRows(.None)
+        return
+    }
+    bus.Call(coreClientName(), coreClientPath(), "org.freedesktop.DBus.Properties", "GetAll",
+        sinty.VariantTuple1(sinty.VariantText(coreClientName())), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard problem
+            showOnRows(reply)
+        })
+}
+
+fn showOnNearbyChanged() void {
+    const open = showOnCurrent.With(fn(cur Option<showOnState>) bool { return cur.IsSome() })
+    if !open return
+    showOnRefresh()
+}
+
+fn showOnDialogOpen(app Option<sit.Application>) void {
+    const dialog = sinty.NewShellConfirmDialog(app, i18n.Tr("Show on Another Screen"), "video-display-symbolic",
+        i18n.Tr("Your screen appears on the one you pick, as it is here."), i18n.Tr("Done"), .Default)
+    dialog.SetHasCancel(false)
+    const group = sinty.NewPreferencesGroup("")
+    group.Root.SetSizeRequest(360, -1)
+    dialog.CustomArea().Append(group.Root)
+    const waiting = sit.NewBox(.Horizontal, 8)
+    waiting.SetHalign(.Center)
+    const spinner = sit.NewSpinner()
+    const status = sit.NewLabel("")
+    status.SetWrap(true)
+    status.SetMaxWidthChars(40)
+    status.SetJustify(.Center)
+    waiting.Append(spinner)
+    waiting.Append(status)
+    dialog.CustomArea().Append(waiting)
+    var changeId u32 = 0
+    var failureId u32 = 0
+    const bus = sinty.SystemBus()
+    match bus {
+        Some(found): {
+            changeId = found.Subscribe(coreClientName(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                coreClientPath(), "", fn(sender String, arguments sinty.Variant) void {
+                    discard sender
+                    discard arguments
+                    showOnRefresh()
+                })
+            failureId = found.Subscribe(coreClientName(), coreClientName(), "RendererFailed", coreClientPath(), "",
+                fn(sender String, arguments sinty.Variant) void {
+                    discard sender
+                    if arguments.Len() > 0 { showOnFailed(arguments.At(0).Text()) }
+                })
+        }
+        None: {}
+    }
+    showOnCurrent.Edit(fn(&cur Option<showOnState>) void capture(dialog, group, waiting, spinner, status, changeId, failureId) {
+        cur = .Some(showOnState {
+            dialog = dialog group = group waiting = waiting spinner = spinner status = status
+            changeId = changeId failureId = failureId
+        })
+    })
+    const nearby = services.NearbyClientDefault()
+    const alreadyWatching = showOnWatching.With(fn(v bool) bool { v })
+    showOnWatching.Edit(fn(&flag bool) void { flag = true })
+    if !alreadyWatching {
+        nearby.OnChanged(fn() void { showOnNearbyChanged() })
+        nearby.OnDeviceChanged(fn(id String) void { discard id showOnNearbyChanged() })
+    }
+    nearby.Start()
+    discard dialog.Dialog.Window.OnDestroy(fn() void capture(changeId, failureId) {
+        showOnCurrent.Edit(fn(&cur Option<showOnState>) void { cur = .None })
+        const systemBus = sinty.SystemBus()
+        match systemBus {
+            Some(found): {
+                found.Unsubscribe(changeId)
+                found.Unsubscribe(failureId)
+            }
+            None: {}
+        }
+    })
+    showOnRefresh()
+    showOnCommand("FindRenderers", "", false)
+    dialog.Dialog.Window.Present()
+}

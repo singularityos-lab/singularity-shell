@@ -1,0 +1,1785 @@
+package shell
+
+import std.text as text
+import sinty
+import sinty.wayland as wl
+import sit
+import sit.gio as gio
+import sinty.collections as scol
+import sinty.numeric as math
+
+struct scrollingPositionEvent {
+    Monitor Option<sit.Monitor>
+    Pos f64
+    Frac f64
+    Active bool
+}
+
+struct scrollingDragEvent {
+    Window String
+    Monitor Option<sit.Monitor>
+    Phase u32
+    X i32
+    Y i32
+}
+
+fn tilingMinColumnWidth() i32 { 240 }
+fn tilingStackTargetSize() i32 { 30 }
+fn tilingGestureAdvanceDistance() f64 { 48.0 }
+fn tilingCloseHintDistance() f64 { 36.0 }
+fn tilingCloseThreshold() f64 { 72.0 }
+fn tilingCloseArmDistance() f64 { 40.0 }
+fn tilingCloseResistance() f64 { 0.28 }
+
+struct scrollingWorkarea implements scol.Cloner<scrollingWorkarea> {
+    x i32
+    y i32
+    width i32
+    height i32
+
+    fn Clone(self) scrollingWorkarea {
+        scrollingWorkarea { x = self.x y = self.y width = self.width height = self.height }
+    }
+}
+
+struct scrollingRect {
+    x i32
+    y i32
+    width i32
+    height i32
+}
+
+struct scrollingColumn implements scol.Cloner<scrollingColumn> {
+    id i32
+    windows scol.Vec<String>
+    width i32
+
+    fn Clone(self) scrollingColumn {
+        scrollingColumn { id = self.id windows = scol.CloneTexts(self.windows) width = self.width }
+    }
+}
+
+struct stackTarget implements scol.Cloner<stackTarget> {
+    columnId i32
+    index i32
+
+    fn Clone(self) stackTarget { stackTarget { columnId = self.columnId index = self.index } }
+}
+
+struct scrollingGroup implements scol.Cloner<scrollingGroup> {
+    area scrollingWorkarea
+    outputAreas scol.Vec<scrollingWorkarea>
+    referenceWidth i32
+    monitor Option<sit.Monitor>
+    columns scol.Vec<scrollingColumn>
+    focused String
+    interaction String
+    stack Option<stackTarget>
+    offset f64
+    initialized bool
+    focusRevealPending bool
+    gap i32
+    columnPercent i32
+
+    fn Clone(self) scrollingGroup {
+        const stack Option<stackTarget> = match self.stack {
+            Some(target): .Some(target.Clone())
+            None: .None
+        }
+        scrollingGroup {
+            area = self.area.Clone()
+            outputAreas = scol.CloneVec(self.outputAreas)
+            referenceWidth = self.referenceWidth
+            monitor = self.monitor
+            columns = scol.CloneVec(self.columns)
+            focused = text.Copy(self.focused)
+            interaction = text.Copy(self.interaction)
+            stack = stack
+            offset = self.offset
+            initialized = self.initialized
+            focusRevealPending = self.focusRevealPending
+            gap = self.gap
+            columnPercent = self.columnPercent
+        }
+    }
+}
+
+struct tilingManagerState {
+    settings gio.Settings
+    enabled bool
+    shellOverviewActive bool
+    applyTimeoutId u32
+    group Option<scrollingGroup>
+    insertionAnchors scol.Map<String>
+    startupWindows scol.Map<bool>
+    lastScrollingFocus String
+    observedFocusKey String
+    pointerFocusWindow String
+    pointerFocusRequestPending bool
+    pointerFocusX i32
+    pointerFocusY i32
+    gestureActive bool
+    gestureStartWindow String
+    gestureStartOffset f64
+    gestureLastDx f64
+    closeGestureWindow String
+    closeGestureRect scrollingRect
+    closeGestureLastDy f64
+    closeGestureIndicator Option<sit.Window>
+    closeGestureDanger Option<sit.Box>
+    closeGestureIcon Option<sit.Image>
+    organizerHoverWindow String
+    organizerWindow String
+    nextColId i32
+    onScrollingPositionChanged sinty.HandlersOf<scrollingPositionEvent>
+    onScrollingDragChanged sinty.HandlersOf<scrollingDragEvent>
+}
+
+@threadlocal
+var tilingManagerOpt scol.Map<tilingManagerState> = scol.NewMap<tilingManagerState>()
+
+fn tilingManagerOptHas() bool {
+    tilingManagerOpt.With(fn(table scol.Map<tilingManagerState>) bool {
+        table.Has("s")
+    })
+}
+
+fn tilingManagerOptSet($st tilingManagerState) void {
+    var held Option<tilingManagerState> = .Some(st)
+    tilingManagerOpt.Edit(fn(&table scol.Map<tilingManagerState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn tilingManagerOptDo(apply fn(&tilingManagerState) void) void {
+    tilingManagerOpt.Edit(fn(&table scol.Map<tilingManagerState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn tilingManagerOptGet<R>($fallback R, apply fn(&tilingManagerState) R) R {
+    var res = $fallback
+    tilingManagerOpt.Edit(fn(&table scol.Map<tilingManagerState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st tilingManagerState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// TilingManagerDefault returns the active TilingManager if initialized.
+fn TilingManagerDefault() Option<TilingManager> {
+    if tilingManagerOptHas() {
+        return .Some(TilingManager {})
+    }
+    .None
+}
+
+/// NewTilingManager initializes the TilingManager singleton and attaches shell signals.
+fn NewTilingManager(appSystem AppSystem) TilingManager {
+    const safeMode = SafeModeDefault()
+    const allowTiling = safeMode.Allows(.Tiling)
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const enabled = settings.GetBoolean("tiling-enabled") && allowTiling
+
+    tilingManagerOptSet($tilingManagerState {
+        settings = settings
+        enabled = enabled
+        shellOverviewActive = false
+        applyTimeoutId = 0
+        group = .None
+        insertionAnchors = scol.NewMap<String>()
+        startupWindows = scol.NewMap<bool>()
+        lastScrollingFocus = ""
+        observedFocusKey = ""
+        pointerFocusWindow = ""
+        pointerFocusRequestPending = false
+        pointerFocusX = 0
+        pointerFocusY = 0
+        gestureActive = false
+        gestureStartWindow = ""
+        gestureStartOffset = 0.0
+        gestureLastDx = 0.0
+        closeGestureWindow = ""
+        closeGestureRect = scrollingRect { x = 0 y = 0 width = 0 height = 0 }
+        closeGestureLastDy = 0.0
+        closeGestureIndicator = .None
+        closeGestureDanger = .None
+        closeGestureIcon = .None
+        organizerHoverWindow = ""
+        organizerWindow = ""
+        nextColId = 0
+        onScrollingPositionChanged = sinty.NewHandlersOf<scrollingPositionEvent>()
+        onScrollingDragChanged = sinty.NewHandlersOf<scrollingDragEvent>()
+    })
+
+    tilingSetupCloseGestureIndicator()
+    if tilingScrollingActive() {
+        appSystem.GetWindows().Each(fn(index i32, w AppSystemWindow) void {
+            discard index
+            const key = w.Handle()
+            tilingManagerOptDo(fn(&st tilingManagerState) void capture(key) { st.startupWindows.Set(key, true) })
+        })
+    }
+
+    discard settings.OnChanged("tiling-enabled", fn(k String) void {
+        discard k
+        tilingOnModeChanged()
+    })
+    discard settings.OnChanged("tiling-layout", fn(k String) void {
+        discard k
+        tilingOnModeChanged()
+    })
+    discard settings.OnChanged("tiling-column-width", fn(k String) void {
+        discard k
+        tilingResetGroup(true)
+    })
+    discard settings.OnChanged("tiling-gap", fn(k String) void {
+        discard k
+        tilingResetGroup(false)
+    })
+
+    appSystem.OnConfigChanged(fn(key String) void {
+        if key == "dock-position" || key == "dock-enabled" || key == "dock-autohide" || key == "dock-intellihide" || key == "dock-reservation" {
+            if tilingScrollingActive() { tilingScheduleApplyLayout() }
+        }
+    })
+    appSystem.OnAppOpened(fn(handleKey String, appId String) void {
+        discard appId
+        tilingOnAppOpened(handleKey)
+    })
+    appSystem.OnAppClosed(fn(handleKey String) void {
+        tilingOnAppClosed(handleKey)
+    })
+    appSystem.OnWorkspacesChanged(fn() void {
+        if tilingIsEnabled() { tilingScheduleApplyLayout() }
+    })
+    appSystem.OnWindowFocused(fn(handleKeyOpt Option<String>) void {
+        match handleKeyOpt {
+            Some(handleKey): tilingOnWindowFocused(handleKey)
+            None: tilingOnFocusCleared()
+        }
+    })
+    appSystem.OnWindowOutputChanged(fn(handleKey String) void {
+        discard handleKey
+        if tilingScrollingActive() { return }
+        if tilingIsEnabled() { tilingScheduleApplyLayout() }
+    })
+    appSystem.OnAnyMaximizedChanged(fn() void {
+        if tilingIsEnabled() { tilingScheduleApplyLayout() }
+    })
+    appSystem.OnAnyFullscreenChanged(fn() void {
+        if tilingIsEnabled() { tilingScheduleApplyLayout() }
+    })
+
+    const wlSession = wl.NewSession()
+    wl.TrackTiling(wlSession, fn(ev wl.TilingInteraction) void {
+        tilingHandleInteraction(ev)
+    })
+    wl.WatchCursorPosition(wlSession, fn(cx i32, cy i32) void {
+        tilingOnCursorPosition(cx, cy)
+    })
+
+    if allowTiling { tilingSyncCompositorMode() }
+    if enabled { tilingScheduleApplyLayout() }
+    TilingManager {}
+}
+
+/// TilingManager: manages grid and scrolling window tiling layouts and gestures.
+struct TilingManager {
+    fn OnScrollingPositionChanged(self, $cb fn(Option<sit.Monitor>, f64, f64, bool) void) void {
+        var pending Option<fn(scrollingPositionEvent) void> = .Some(fn(event scrollingPositionEvent) void capture($cb) {
+            cb(event.Monitor, event.Pos, event.Frac, event.Active)
+        })
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(&pending) {
+            const h = replace pending with .None else { return }
+            st.onScrollingPositionChanged.Add($h)
+        })
+    }
+
+    fn OnScrollingDragChanged(self, $cb fn(String, Option<sit.Monitor>, u32, i32, i32) void) void {
+        var pending Option<fn(scrollingDragEvent) void> = .Some(fn(event scrollingDragEvent) void capture($cb) {
+            cb(text.Copy(event.Window), event.Monitor, event.Phase, event.X, event.Y)
+        })
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(&pending) {
+            const h = replace pending with .None else { return }
+            st.onScrollingDragChanged.Add($h)
+        })
+    }
+
+    fn SetShellOverviewActive(self, active bool) void {
+        const changed = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool capture(active) {
+            if st.shellOverviewActive == active { return false }
+            st.shellOverviewActive = active
+            return true
+        })
+        if changed && !active && tilingScrollingActive() {
+            tilingScheduleApplyLayout()
+        }
+    }
+
+    fn RefreshScrollingPosition(self) void {
+        match tilingLoad() {
+            Some(group): {
+                tilingEmitPosition(group)
+                return
+            }
+            None: {}
+        }
+        if tilingScrollingActive() {
+            tilingScheduleApplyLayout()
+            return
+        }
+        tilingBroadcastPosition(.None, 0.0, 1.0, false)
+    }
+
+    fn WorkareaChanged(self) void {
+        if tilingScrollingActive() { tilingScheduleApplyLayout() }
+    }
+
+    fn MoveFocusedSlot(self, direction i32) bool {
+        if !tilingScrollingActive() { return false }
+        self.ApplyLayout()
+        tilingMoveFocusedSlot(direction)
+        true
+    }
+
+    fn SetSlotOrganizerHover(self, winKey String, hovering bool) void {
+        if !tilingScrollingActive() { return }
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(winKey, hovering) {
+            if hovering {
+                st.organizerHoverWindow = text.Copy(winKey)
+                return
+            }
+            if text.Equal(st.organizerHoverWindow, winKey) { st.organizerHoverWindow = "" }
+        })
+    }
+
+    fn BeginSlotOrganizer(self, winKey String) bool {
+        if !tilingScrollingActive() || !tilingGroupHas(winKey) { return false }
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(winKey) {
+            st.organizerHoverWindow = text.Copy(winKey)
+            st.organizerWindow = text.Copy(winKey)
+        })
+        true
+    }
+
+    fn SlotOrganizerWindows(self, winKey String) scol.Vec<String> {
+        var out = scol.NewVec<String>()
+        const group = tilingLoad() else { return out }
+        if tilingColumnOf(group, winKey) < 0 return out
+        group.columns.Each(fn(index i32, column scrollingColumn) void capture(&out) {
+            discard index
+            column.windows.Each(fn(row i32, key String) void capture(&out) {
+                discard row
+                out.Push(text.Copy(key))
+            })
+        })
+        out
+    }
+
+    fn MoveSlotOrganizerWindow(self, winKey String, target i32) void {
+        tilingMoveSlotOrganizerWindow(winKey, target)
+    }
+
+    fn ScrollOnMonitor(self, monitor Option<sit.Monitor>, direction i32) bool {
+        if !tilingScrollingActive() || direction == 0 { return false }
+        self.ApplyLayout()
+        tilingScrollOnMonitor(monitor, direction)
+    }
+
+    fn HandleScrollingGesture(self, phase u32, dx f64, cancelled bool) bool {
+        if !tilingScrollingActive() || tilingIsOverviewActive() { return false }
+        tilingHandleScrollingGesture(phase, dx, cancelled)
+    }
+
+    fn HandleCloseGesture(self, phase u32, dy f64, cancelled bool, committed bool) bool {
+        if !tilingScrollingActive() || tilingIsOverviewActive() { return false }
+        tilingHandleCloseGesture(phase, dy, cancelled, committed)
+    }
+
+    fn ApplyLayout(self) void {
+        tilingApplyLayout()
+    }
+}
+
+fn tilingSetupCloseGestureIndicator() void {
+    const win = sit.NewWindow()
+    sit.LayerInitForWindow(win)
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .None)
+
+    const overlay = sit.NewOverlay()
+    const danger = sit.NewBox(.Horizontal, 0)
+    danger.AddCssClass("tiling-close-danger")
+    danger.SetOpacity(0.0)
+    overlay.SetChild(danger)
+
+    const icon = sit.NewImageFromIconName("user-trash-symbolic")
+    icon.SetPixelSize(42)
+    icon.AddCssClass("accent")
+    icon.SetHalign(.Center)
+    icon.SetValign(.Center)
+    icon.SetOpacity(0.0)
+    overlay.AddOverlay(icon)
+
+    win.SetChild(overlay)
+    win.AddCssClass("singularity")
+    win.AddCssClass("tiling-close-indicator")
+
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(".tiling-close-danger { background-color: alpha(@destructive_color, 0.16); }\n.tiling-close-indicator { background-color: transparent; }\n.tiling-close-indicator image.armed { color: @destructive_color; }\n")
+    match sit.DisplayGetDefault() {
+        Some(disp): {
+            sit.StyleContextAddProviderForDisplay(disp, provider, 802)
+        }
+        None: {}
+    }
+    win.SetVisible(false)
+
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(win, danger, icon) {
+        st.closeGestureIndicator = .Some(win)
+        st.closeGestureDanger = .Some(danger)
+        st.closeGestureIcon = .Some(icon)
+    })
+}
+
+fn tilingIsEnabled() bool {
+    tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool {
+        st.enabled
+    })
+}
+
+fn tilingIsOverviewActive() bool {
+    tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool {
+        st.shellOverviewActive
+    })
+}
+
+fn tilingScrollingActive() bool {
+    tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool {
+        st.enabled && st.settings.GetString("tiling-layout") == "scrolling"
+    })
+}
+
+fn tilingSyncCompositorMode() void {
+    if !SafeModeDefault().Allows(.Tiling) return
+    wl.SetScrolling(tilingScrollingActive())
+}
+
+fn tilingResetGroup(widths bool) void {
+    match tilingLoad() {
+        Some(loaded): {
+            var group = loaded
+            var index = 0
+            while widths && index < group.columns.Len() {
+                discard group.columns.Edit(index, fn(&column scrollingColumn) void { column.width = 0 })
+                index += 1
+            }
+            group.initialized = false
+            tilingSave(group)
+        }
+        None: {}
+    }
+    if tilingScrollingActive() { tilingScheduleApplyLayout() }
+}
+
+fn tilingOnModeChanged() void {
+    const allowed = SafeModeDefault().Allows(.Tiling)
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(allowed) {
+        st.enabled = st.settings.GetBoolean("tiling-enabled") && allowed
+    })
+    if !allowed return
+    tilingSyncCompositorMode()
+    tilingHideDropPreview()
+    if !tilingScrollingActive() {
+        tilingManagerOptDo(fn(&st tilingManagerState) void {
+            st.insertionAnchors.Clear()
+            st.lastScrollingFocus = ""
+        })
+        if tilingLoad().IsSome() { tilingReleaseScrollingWindows() }
+    }
+    if tilingIsEnabled() { tilingScheduleApplyLayout() }
+}
+
+fn tilingScheduleApplyLayout() void {
+    const oldTid = tilingManagerOptGet<u32>(0, fn(&st tilingManagerState) u32 {
+        const tid = st.applyTimeoutId
+        st.applyTimeoutId = 0
+        return tid
+    })
+    if oldTid != 0 { sit.RemoveSource(oldTid) }
+    const newTid = sit.AddTimeout(sit.PriorityDefaultIdle(), 70, fn() bool {
+        tilingManagerOptDo(fn(&st tilingManagerState) void {
+                st.applyTimeoutId = 0
+            })
+        tilingApplyLayout()
+        false
+    })
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(newTid) {
+        st.applyTimeoutId = newTid
+    })
+}
+
+fn tilingOnAppOpened(handleKey String) void {
+    if tilingScrollingActive() {
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(handleKey) {
+            if st.lastScrollingFocus == "" || text.Equal(st.lastScrollingFocus, handleKey) return
+            const anchor = text.Copy(st.lastScrollingFocus)
+            st.insertionAnchors.Set(handleKey, $anchor)
+        })
+    }
+    if tilingIsEnabled() { tilingScheduleApplyLayout() }
+}
+
+fn tilingOnAppClosed(handleKey String) void {
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(handleKey) { discard st.insertionAnchors.Remove(handleKey) })
+    if tilingIsEnabled() { tilingScheduleApplyLayout() }
+}
+
+fn tilingOnFocusCleared() void {
+    tilingManagerOptDo(fn(&st tilingManagerState) void {
+        st.pointerFocusWindow = ""
+        st.observedFocusKey = ""
+    })
+}
+
+fn tilingOnWindowFocused(handleKey String) void {
+    const changed = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool capture(handleKey) {
+        st.pointerFocusWindow = ""
+        const moved = !text.Equal(st.observedFocusKey, handleKey)
+        st.observedFocusKey = text.Copy(handleKey)
+        moved
+    })
+    if !tilingIsEnabled() || handleKey == "" return
+    if tilingGroupHas(handleKey) {
+        if changed {
+            match tilingLoad() {
+                Some(loaded): {
+                    var group = loaded
+                    group.focusRevealPending = true
+                    tilingSave(group)
+                }
+                None: {}
+            }
+        }
+        tilingRemember(handleKey)
+        if tilingScrollingActive() {
+            const waiting = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool { st.pointerFocusRequestPending && true })
+            const pending = waiting || wl.RequestCursorPosition()
+            tilingManagerOptDo(fn(&st tilingManagerState) void capture(pending) { st.pointerFocusRequestPending = pending })
+            if pending return
+        }
+    }
+    tilingScheduleApplyLayout()
+}
+
+fn tilingOnCursorPosition(cx i32, cy i32) void {
+    if CursorPositionRequestDefault().Deliver(cx, cy) { return }
+    tilingManagerOptDo(fn(&st tilingManagerState) void { st.pointerFocusRequestPending = false })
+    tilingUpdatePointerFocus(cx, cy)
+    if tilingIsEnabled() { tilingScheduleApplyLayout() }
+}
+
+fn tilingUpdatePointerFocus(cx i32, cy i32) void {
+    const observed = tilingManagerOptGet<String>("", fn(&st tilingManagerState) String {
+        st.pointerFocusWindow = ""
+        text.Copy(st.observedFocusKey)
+    })
+    if observed == "" || !tilingScrollingActive() return
+    const group = tilingLoad() else { return }
+    const rect = tilingRectForWindow(group, observed) else { return }
+    if cx < rect.x || cx >= rect.x + rect.width || cy < rect.y || cy >= rect.y + rect.height return
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(observed, cx, cy) {
+        st.pointerFocusWindow = text.Copy(observed)
+        st.pointerFocusX = cx
+        st.pointerFocusY = cy
+    })
+}
+
+struct tilingCursor {
+    known bool
+    x i32
+    y i32
+}
+
+fn tilingNoCursor() tilingCursor { tilingCursor { known = false x = 0 y = 0 } }
+
+fn tilingLoad() Option<scrollingGroup> {
+    var found Option<scrollingGroup> = .None
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&found) {
+        const gap = math.ClampInt(st.settings.GetInt("tiling-gap"), 0, 64)
+        const percent = st.settings.GetInt("tiling-column-width")
+        const held = replace st.group with .None else { return }
+        var copy = held.Clone()
+        st.group = .Some(held)
+        copy.gap = gap
+        copy.columnPercent = percent
+        found = .Some(copy)
+    })
+    found
+}
+
+fn tilingSave(group scrollingGroup) void {
+    var kept Option<scrollingGroup> = .Some(group.Clone())
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&kept) {
+        const next = replace kept with .None else { return }
+        st.group = .Some(next)
+    })
+}
+
+fn tilingRemember(key String) void {
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(key) { st.lastScrollingFocus = text.Copy(key) })
+}
+
+fn tilingGroupHas(key String) bool {
+    const group = tilingLoad() else { return false }
+    tilingColumnOf(group, key) >= 0
+}
+
+fn tilingBroadcastPosition(monitor Option<sit.Monitor>, pos f64, frac f64, active bool) void {
+    var batch Option<sinty.HandlerBatchOf<scrollingPositionEvent>> = .None
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&batch) { batch = .Some(st.onScrollingPositionChanged.Take()) })
+    const handlers = batch else { return }
+    handlers.Call(scrollingPositionEvent { Monitor = monitor Pos = pos Frac = frac Active = active })
+    var back Option<sinty.HandlerBatchOf<scrollingPositionEvent>> = .Some(handlers)
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        st.onScrollingPositionChanged.Restore($restored)
+    })
+}
+
+fn tilingBroadcastDrag(winKey String, monitor Option<sit.Monitor>, phase u32, cx i32, cy i32) void {
+    var batch Option<sinty.HandlerBatchOf<scrollingDragEvent>> = .None
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&batch) { batch = .Some(st.onScrollingDragChanged.Take()) })
+    const handlers = batch else { return }
+    handlers.Call(scrollingDragEvent { Window = text.Copy(winKey) Monitor = monitor Phase = phase X = cx Y = cy })
+    var back Option<sinty.HandlerBatchOf<scrollingDragEvent>> = .Some(handlers)
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        st.onScrollingDragChanged.Restore($restored)
+    })
+}
+
+fn tilingHideDropPreview() void {
+    if !SafeModeDefault().Allows(.Tiling) return
+    wl.ClearDropTarget()
+}
+
+fn tilingShowRect(rect scrollingRect) void {
+    wl.ShowDropTarget(sit.Rectangle { X = rect.x Y = rect.y Width = rect.width Height = rect.height })
+}
+
+fn tilingReleaseScrollingWindows() void {
+    tilingHideDropPreview()
+    AppSystemDefault().GetWindows().Each(fn(index i32, w AppSystemWindow) void {
+        discard index
+        if w.ScrollingTiled() {
+            wl.SetTiled(w.Handle(), false)
+            w.SetScrollingTiled(false)
+        }
+        w.SetScrollingFloating(false)
+    })
+    tilingManagerOptDo(fn(&st tilingManagerState) void {
+        st.group = .None
+        st.gestureActive = false
+    })
+    tilingBroadcastPosition(.None, 0.0, 1.0, false)
+}
+
+fn tilingTileableWindows(scrolling bool) scol.Vec<String> {
+    var tileable = scol.NewVec<String>()
+    AppSystemDefault().GetActiveWorkspaceWindows().Each(fn(index i32, w AppSystemWindow) void capture(scrolling, &tileable) {
+        discard index
+        const id = w.AppId()
+        if id == "" || id == "unknown-wayland-surface" return
+        if text.StartsWith(id, "chrome-") || text.Contains(id, ".flextop.chrome-") return
+        if !wl.CanTile(w.Handle()) return
+        if scrolling && w.ScrollingFloating() return
+        tileable.Push(w.Handle())
+    })
+    tileable
+}
+
+fn tilingAdjustForDock(monitor sit.Rectangle) scrollingWorkarea {
+    var area = scrollingWorkarea { x = monitor.X y = monitor.Y width = monitor.Width height = monitor.Height }
+    const dock = AppSystemDefault().ShellDockHeight()
+    if dock <= 0 return area
+    const position = tilingManagerOptGet<String>("", fn(&st tilingManagerState) String { st.settings.GetString("dock-position") })
+    if position == "bottom" {
+        area.height -= dock
+        return area
+    }
+    if position == "left" {
+        area.x += dock
+        area.width -= dock
+        return area
+    }
+    if position == "right" { area.width -= dock }
+    area
+}
+
+fn tilingMonitors() scol.Vec<sit.Monitor> {
+    var list = scol.NewVec<sit.Monitor>()
+    const display = sit.DisplayGetDefault() else { return list }
+    var monitors = display.GetMonitors()
+    var index = 0
+    while index < monitors.Len() {
+        match monitors.At(index, fn(m sit.Monitor) sit.Monitor { m }) {
+            Some(monitor): list.Push(monitor)
+            None: {}
+        }
+        index += 1
+    }
+    list
+}
+
+fn tilingLayoutWorkarea(&outputs scol.Vec<scrollingWorkarea>) Option<scrollingWorkarea> {
+    match wl.LayoutArea() {
+        Some(area): {
+            const count = wl.OutputCount()
+            var index = 0
+            while index < count {
+                match wl.OutputArea(index) {
+                    Some(o): outputs.Push(scrollingWorkarea { x = o.X y = o.Y width = o.Width height = o.Height })
+                    None: {}
+                }
+                index += 1
+            }
+            const whole = scrollingWorkarea { x = area.X y = area.Y width = area.Width height = area.Height }
+            if outputs.Len() == 0 { outputs.Push(whole.Clone()) }
+            return .Some(whole)
+        }
+        None: {}
+    }
+    var found = false
+    var left = 0
+    var top = 0
+    var right = 0
+    var bottom = 0
+    tilingMonitors().Each(fn(index i32, monitor sit.Monitor) void capture(&outputs, &found, &left, &top, &right, &bottom) {
+        discard index
+        const area = tilingAdjustForDock(monitor.GetGeometry())
+        const areaRight = area.x + area.width
+        const areaBottom = area.y + area.height
+        left = if found { math.MinInt(left, area.x) } else { area.x }
+        top = if found { math.MinInt(top, area.y) } else { area.y }
+        right = if found { math.MaxInt(right, areaRight) } else { areaRight }
+        bottom = if found { math.MaxInt(bottom, areaBottom) } else { areaBottom }
+        found = true
+        outputs.Push(area.Clone())
+    })
+    if !found || right <= left || bottom <= top return .None
+    .Some(scrollingWorkarea { x = left y = top width = right - left height = bottom - top })
+}
+
+fn tilingReferenceWidth() i32 {
+    const monitor = PanelFindPrimaryMonitor() else { return tilingMinColumnWidth() }
+    monitor.GetGeometry().Width
+}
+
+fn tilingDefaultColumnWidth(g scrollingGroup) i32 {
+    math.MinInt(math.MaxInt(1, g.referenceWidth), math.MaxInt(tilingMinColumnWidth(), g.referenceWidth * g.columnPercent / 100))
+}
+
+fn tilingInitialColumnWidth(g scrollingGroup, key String) i32 {
+    const fallback = tilingDefaultColumnWidth(g)
+    var tiled = false
+    match AppSystemDefault().GetWindowByHandle(key) {
+        Some(w): { tiled = w.ScrollingTiled() }
+        None: {}
+    }
+    const startup = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool capture(key) { st.startupWindows.Has(key) })
+    if !tiled && !startup return fallback
+    const state = wl.ReadWindow(key) else { return fallback }
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(key) { discard st.startupWindows.Remove(key) })
+    if state.Bounds.Width <= 0 || state.Bounds.Height <= 0 || state.Maximized || state.Fullscreen return fallback
+    if state.Bounds.X + state.Bounds.Width <= g.area.x || state.Bounds.X >= g.area.x + g.area.width return fallback
+    if state.Bounds.Y + state.Bounds.Height <= g.area.y || state.Bounds.Y >= g.area.y + g.area.height return fallback
+    tilingClampColumn(g, state.Bounds.Width)
+}
+
+fn tilingClampColumn(g scrollingGroup, width i32) i32 {
+    math.MinInt(math.MaxInt(tilingMinColumnWidth(), g.referenceWidth), math.MaxInt(tilingMinColumnWidth(), width))
+}
+
+fn tilingColumnWidth(g scrollingGroup, index i32) i32 {
+    var width = 0
+    discard g.columns.Visit(index, fn(column scrollingColumn) void capture(&width) { width = column.width })
+    if width <= 0 return tilingClampColumn(g, tilingDefaultColumnWidth(g))
+    tilingClampColumn(g, width)
+}
+
+fn tilingColumnOf(g scrollingGroup, key String) i32 {
+    var found = -1
+    if key == "" return found
+    g.columns.Each(fn(index i32, column scrollingColumn) void capture(key, &found) {
+        if found < 0 && scol.HasText(column.windows, key) { found = index }
+    })
+    found
+}
+
+fn tilingColumnWithId(g scrollingGroup, id i32) i32 {
+    var found = -1
+    g.columns.Each(fn(index i32, column scrollingColumn) void capture(id, &found) { if column.id == id { found = index } })
+    found
+}
+
+fn tilingRowOf(g scrollingGroup, column i32, key String) i32 {
+    var found = -1
+    const windows = tilingColumnWindows(g, column)
+    windows.Each(fn(index i32, name String) void capture(key, &found) { if text.Equal(name, key) { found = index } })
+    found
+}
+
+fn tilingColumnWindows(g scrollingGroup, column i32) scol.Vec<String> {
+    var windows = scol.NewVec<String>()
+    discard g.columns.Visit(column, fn(c scrollingColumn) void capture(&windows) { windows = scol.CloneTexts(c.windows) })
+    windows
+}
+
+fn tilingRowCount(g scrollingGroup, column i32) i32 {
+    var count = 0
+    discard g.columns.Visit(column, fn(c scrollingColumn) void capture(&count) { count = c.windows.Len() })
+    count
+}
+
+fn tilingLogicalX(g scrollingGroup, column i32) f64 {
+    var x = 0
+    var index = 0
+    while index < column && index < g.columns.Len() {
+        x += tilingColumnWidth(g, index) + g.gap
+        index += 1
+    }
+    f64.From(x)
+}
+
+fn tilingContentWidth(g scrollingGroup) f64 {
+    const count = g.columns.Len()
+    if count == 0 return 0.0
+    tilingLogicalX(g, count) - f64.From(g.gap)
+}
+
+fn tilingOverlap(aStart i32, aLength i32, bStart i32, bLength i32) i32 {
+    math.MaxInt(0, math.MinInt(aStart + aLength, bStart + bLength) - math.MaxInt(aStart, bStart))
+}
+
+fn tilingOverlapArea(area scrollingWorkarea, geometry sit.Rectangle) f64 {
+    f64.From(tilingOverlap(area.x, area.width, geometry.X, geometry.Width)) * f64.From(tilingOverlap(area.y, area.height, geometry.Y, geometry.Height))
+}
+
+fn tilingOutputOf(g scrollingGroup, monitor sit.Monitor) i32 {
+    const geometry = monitor.GetGeometry()
+    var target = -1
+    var best = 0.0
+    g.outputAreas.Each(fn(index i32, area scrollingWorkarea) void capture(geometry, &target, &best) {
+        const overlap = tilingOverlapArea(area, geometry)
+        if overlap > best {
+            target = index
+            best = overlap
+        }
+    })
+    target
+}
+
+fn tilingMonitorOf(g scrollingGroup, monitors scol.Vec<sit.Monitor>, output i32) Option<sit.Monitor> {
+    var target Option<sit.Monitor> = .None
+    var best = 0.0
+    const area = scol.At(g.outputAreas, output)
+    monitors.Each(fn(index i32, monitor sit.Monitor) void capture(g, area, output, &target, &best) {
+        discard index
+        if tilingOutputOf(g, monitor) != output return
+        const overlap = tilingOverlapArea(area, monitor.GetGeometry())
+        if overlap > best {
+            target = .Some(monitor)
+            best = overlap
+        }
+    })
+    target
+}
+
+struct tilingLimits {
+    minimum f64
+    maximum f64
+}
+
+fn tilingOffsetLimits(g scrollingGroup) tilingLimits {
+    const count = g.columns.Len()
+    if count == 0 || g.outputAreas.Len() == 0 return tilingLimits { minimum = 0.0 maximum = 0.0 }
+    var leftArea = scol.At(g.outputAreas, 0)
+    var rightArea = scol.At(g.outputAreas, 0)
+    g.outputAreas.Each(fn(index i32, area scrollingWorkarea) void capture(&leftArea, &rightArea) {
+        discard index
+        if area.x < leftArea.x { leftArea = area.Clone() }
+        if area.x + area.width > rightArea.x + rightArea.width { rightArea = area.Clone() }
+    })
+    const origin = f64.From(g.area.x)
+    const first = origin + f64.From(tilingColumnWidth(g, 0)) / 2.0 - (f64.From(rightArea.x) + f64.From(rightArea.width) / 2.0)
+    const last = origin + tilingLogicalX(g, count - 1) + f64.From(tilingColumnWidth(g, count - 1)) / 2.0 - (f64.From(leftArea.x) + f64.From(leftArea.width) / 2.0)
+    tilingLimits { minimum = math.Min(0.0, math.Min(first, last)) maximum = math.Max(0.0, math.Max(first, last)) }
+}
+
+fn tilingClampOffset(g scrollingGroup, offset f64) f64 {
+    const limits = tilingOffsetLimits(g)
+    math.Max(limits.minimum, math.Min(limits.maximum, offset))
+}
+
+fn tilingRectForCount(g scrollingGroup, column i32, row i32, count i32) scrollingRect {
+    const x = g.area.x + math.RoundInt(tilingLogicalX(g, column) - g.offset)
+    const width = tilingColumnWidth(g, column)
+    var weightedTop = 0.0
+    var weightedBottom = 0.0
+    var total = 0.0
+    g.outputAreas.Each(fn(index i32, area scrollingWorkarea) void capture(x, width, &weightedTop, &weightedBottom, &total) {
+        discard index
+        const overlap = f64.From(tilingOverlap(x, width, area.x, area.width))
+        weightedTop += f64.From(area.y) * overlap
+        weightedBottom += f64.From(area.y + area.height) * overlap
+        total += overlap
+    })
+    var top = g.area.y + 0
+    var available = g.area.height + 0
+    if total > 0.0 {
+        top = math.RoundInt(weightedTop / total)
+        available = math.MaxInt(1, math.RoundInt(weightedBottom / total) - top)
+    }
+    const height = math.MaxInt(count, available - (count - 1) * g.gap)
+    const base = height / count
+    const extra = height % count
+    const y = top + row * (base + g.gap) + math.MinInt(row, extra)
+    scrollingRect { x = x y = y width = width height = if row < extra { base + 1 } else { base } }
+}
+
+fn tilingRectForRow(g scrollingGroup, column i32, row i32) scrollingRect {
+    tilingRectForCount(g, column, row, math.MaxInt(1, tilingRowCount(g, column)))
+}
+
+fn tilingRectForWindow(g scrollingGroup, key String) Option<scrollingRect> {
+    const column = tilingColumnOf(g, key)
+    if column < 0 return .None
+    const row = tilingRowOf(g, column, key)
+    if row < 0 return .None
+    .Some(tilingRectForRow(g, column, row))
+}
+
+fn tilingCurrentRect(key String) Option<scrollingRect> {
+    const state = wl.ReadWindow(key) else { return .None }
+    if state.Bounds.Width < 1 || state.Bounds.Height < 1 return .None
+    .Some(scrollingRect { x = state.Bounds.X y = state.Bounds.Y width = state.Bounds.Width height = state.Bounds.Height })
+}
+
+fn tilingOffsetRect(g scrollingGroup, key String, live bool) Option<scrollingRect> {
+    if live {
+        match tilingCurrentRect(key) {
+            Some(rect): { return .Some(rect) }
+            None: {}
+        }
+    }
+    tilingRectForWindow(g, key)
+}
+
+fn tilingAreaForRect(g scrollingGroup, rect scrollingRect, cursor tilingCursor) i32 {
+    var under = -1
+    var target = -1
+    var bestOverlap = -1
+    var bestDistance = 0.0
+    const center = f64.From(rect.x) + f64.From(rect.width) / 2.0
+    g.outputAreas.Each(fn(index i32, area scrollingWorkarea) void capture(rect, cursor, center, &under, &target, &bestOverlap, &bestDistance) {
+        const inside = cursor.known && cursor.x >= area.x && cursor.x < area.x + area.width && cursor.y >= area.y && cursor.y < area.y + area.height
+        if under < 0 && inside { under = index }
+        const overlap = tilingOverlap(rect.x, rect.width, area.x, area.width)
+        const distance = math.Abs(center - (f64.From(area.x) + f64.From(area.width) / 2.0))
+        if overlap > bestOverlap || (overlap == bestOverlap && distance < bestDistance) {
+            target = index
+            bestOverlap = overlap
+            bestDistance = distance
+        }
+    })
+    if under >= 0 return under
+    target
+}
+
+fn tilingVisibleOffset(g scrollingGroup, key String) f64 {
+    const rect = tilingRectForWindow(g, key) else { return g.offset }
+    const index = tilingAreaForRect(g, rect, tilingNoCursor())
+    if index < 0 return g.offset
+    const target = scol.At(g.outputAreas, index)
+    if rect.x >= target.x && rect.x + rect.width <= target.x + target.width return g.offset
+    g.offset + f64.From(rect.x) + f64.From(rect.width) / 2.0 - (f64.From(target.x) + f64.From(target.width) / 2.0)
+}
+
+fn tilingRevealOffset(g scrollingGroup, key String, cursor tilingCursor, live bool) f64 {
+    const rect = tilingOffsetRect(g, key, live) else { return g.offset }
+    const index = tilingAreaForRect(g, rect, cursor)
+    if index < 0 return g.offset
+    const target = scol.At(g.outputAreas, index)
+    if rect.width >= target.width || rect.x < target.x return g.offset + f64.From(rect.x - target.x)
+    const right = target.x + target.width
+    if rect.x + rect.width > right return g.offset + f64.From(rect.x + rect.width - right)
+    g.offset
+}
+
+fn tilingSnapOffset(g scrollingGroup, key String) f64 {
+    if g.outputAreas.Len() > 1 return tilingRevealOffset(g, key, tilingNoCursor(), false)
+    tilingVisibleOffset(g, key)
+}
+
+fn tilingScrollDragViewport(&g scrollingGroup, cursorX i32) void {
+    const edge = math.MinInt(180, g.area.width / 5)
+    if edge <= 0 return
+    const left = g.area.x + edge
+    const right = g.area.x + g.area.width - edge
+    var delta = 0.0
+    if cursorX < left { delta = -24.0 * math.Min(1.0, f64.From(left - cursorX) / f64.From(edge)) }
+    if cursorX > right { delta = 24.0 * math.Min(1.0, f64.From(cursorX - right) / f64.From(edge)) }
+    if math.Abs(delta) > 0.01 { g.offset = tilingClampOffset(g, g.offset + delta) }
+}
+
+fn tilingEmitPosition(g scrollingGroup) void {
+    const content = tilingContentWidth(g)
+    const active = g.columns.Len() > 0 && tilingScrollingActive()
+    const monitors = tilingMonitors()
+    var emitted = false
+    var index = 0
+    while index < g.outputAreas.Len() {
+        const area = scol.At(g.outputAreas, index)
+        const monitor = tilingMonitorOf(g, monitors, index)
+        index += 1
+        if monitor.IsNone() continue
+        const viewport = f64.From(math.MaxInt(1, area.width))
+        const range = math.Max(0.0, content - viewport)
+        const start = g.offset + f64.From(area.x - g.area.x)
+        const position = if range > 0.5 { start / range } else { 0.5 }
+        const fraction = if content > 0.0 { math.Min(1.0, viewport / content) } else { 1.0 }
+        tilingBroadcastPosition(monitor, math.Clamp(position, 0.0, 1.0), fraction, active)
+        emitted = true
+    }
+    if emitted return
+    const limits = tilingOffsetLimits(g)
+    const range = limits.maximum - limits.minimum
+    const position = if range > 0.5 { (g.offset - limits.minimum) / range } else { 0.5 }
+    const fraction = if content > 0.0 { math.Min(1.0, f64.From(math.MaxInt(1, g.area.width)) / content) } else { 1.0 }
+    tilingBroadcastPosition(g.monitor, math.Clamp(position, 0.0, 1.0), fraction, active)
+}
+
+/// Keeps the group and gives every window its rectangle, except the skipped one.
+fn tilingPlace(&g scrollingGroup, skip String, animated bool) void {
+    const fallback = tilingDefaultColumnWidth(g)
+    var index = 0
+    while index < g.columns.Len() {
+        discard g.columns.Edit(index, fn(&column scrollingColumn) void capture(fallback) { if column.width <= 0 { column.width = fallback } })
+        index += 1
+    }
+    tilingSave(g)
+    const appSystem = AppSystemDefault()
+    index = 0
+    while index < g.columns.Len() {
+        const windows = tilingColumnWindows(g, index)
+        var row = 0
+        while row < windows.Len() {
+            const key = scol.TextAt(windows, row)
+            const rect = tilingRectForRow(g, index, row)
+            row += 1
+            if text.Equal(key, skip) continue
+            match appSystem.GetWindowByHandle(key) {
+                Some(w): {
+                    if !w.ScrollingTiled() {
+                        wl.SetTiled(key, true)
+                        w.SetScrollingTiled(true)
+                    }
+                    w.SetSnapType(0)
+                }
+                None: {}
+            }
+            wl.PlaceWindow(key, sit.Rectangle { X = rect.x Y = rect.y Width = rect.width Height = rect.height }, animated)
+        }
+        index += 1
+    }
+    tilingEmitPosition(g)
+}
+
+fn tilingAnimateOffset(&g scrollingGroup, wanted f64) bool {
+    const target = tilingClampOffset(g, wanted)
+    if math.Abs(target - g.offset) < 0.5 {
+        g.offset = target
+        return false
+    }
+    if sinty.MotionReduced() || !wl.CanAnimate() return false
+    g.offset = target
+    tilingPlace(&g, "", true)
+    true
+}
+
+fn tilingRemoveWindow(&g scrollingGroup, column i32, key String) void {
+    const row = tilingRowOf(g, column, key)
+    if row < 0 return
+    discard g.columns.Edit(column, fn(&c scrollingColumn) void capture(row) { discard c.windows.RemoveAt(row) })
+}
+
+fn tilingRemoveEmptyColumns(&g scrollingGroup) void {
+    var index = g.columns.Len() - 1
+    while index >= 0 {
+        if tilingRowCount(g, index) == 0 { discard g.columns.RemoveAt(index) }
+        index -= 1
+    }
+}
+
+fn tilingNewColumn(key String, width i32) scrollingColumn {
+    var windows = scol.NewVec<String>()
+    windows.Push(text.Copy(key))
+    const id = tilingManagerOptGet<i32>(0, fn(&st tilingManagerState) i32 {
+        st.nextColId += 1
+        st.nextColId + 0
+    })
+    scrollingColumn { id = id windows = windows width = width }
+}
+
+fn tilingSyncGroup(&g scrollingGroup, candidates scol.Vec<String>) void {
+    var anchor = ""
+    if scol.HasText(candidates, g.focused) { anchor = text.Copy(g.focused) }
+    var stale = scol.NewVec<String>()
+    g.columns.Each(fn(index i32, column scrollingColumn) void capture(candidates, &anchor, &stale) {
+        discard index
+        column.windows.Each(fn(row i32, key String) void capture(candidates, &anchor, &stale) {
+            discard row
+            if !scol.HasText(candidates, key) {
+                stale.Push(text.Copy(key))
+                return
+            }
+            if anchor == "" { anchor = text.Copy(key) }
+        })
+    })
+    const anchorRect = tilingRectForWindow(g, anchor)
+    var index = 0
+    while index < stale.Len() {
+        const key = scol.TextAt(stale, index)
+        index += 1
+        const column = tilingColumnOf(g, key)
+        if column >= 0 { tilingRemoveWindow(&g, column, key) }
+        if text.Equal(g.focused, key) { g.focused = "" }
+        if text.Equal(g.interaction, key) { g.interaction = "" }
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(key) {
+            discard st.insertionAnchors.Remove(key)
+            if text.Equal(st.lastScrollingFocus, key) { st.lastScrollingFocus = "" }
+        })
+    }
+    tilingRemoveEmptyColumns(&g)
+    index = 0
+    while index < candidates.Len() {
+        const key = scol.TextAt(candidates, index)
+        index += 1
+        if tilingColumnOf(g, key) >= 0 continue
+        const after = tilingManagerOptGet<String>("", fn(&st tilingManagerState) String capture(key) {
+            const anchored = st.insertionAnchors.Remove(key) else { return "" }
+            anchored
+        })
+        const column = tilingNewColumn(key, tilingInitialColumnWidth(g, key))
+        const beside = tilingColumnOf(g, after)
+        if beside < 0 {
+            g.columns.Push($column)
+            continue
+        }
+        g.columns.Insert(beside + 1, $column)
+    }
+    const kept = anchorRect else { return }
+    const column = tilingColumnOf(g, anchor)
+    if column >= 0 { g.offset = f64.From(g.area.x) + tilingLogicalX(g, column) - f64.From(kept.x) }
+}
+
+fn tilingFocusedIn(g scrollingGroup) String {
+    const focused = AppSystemDefault().GetFocusedWindowHandle() else { return "" }
+    if tilingColumnOf(g, focused) < 0 return ""
+    text.Copy(focused)
+}
+
+fn tilingFirstWindow(g scrollingGroup, column i32) String {
+    const windows = tilingColumnWindows(g, column)
+    if windows.Len() == 0 return ""
+    scol.TextAt(windows, 0)
+}
+
+fn tilingApplyScrollingLayout(tileable scol.Vec<String>) void {
+    var outputs = scol.NewVec<scrollingWorkarea>()
+    const area = tilingLayoutWorkarea(&outputs) else { return }
+    const reference = tilingReferenceWidth()
+    if tilingLoad().IsNone() {
+        tilingSave(scrollingGroup {
+            area = area.Clone() outputAreas = scol.NewVec<scrollingWorkarea>() referenceWidth = reference monitor = .None
+            columns = scol.NewVec<scrollingColumn>() focused = "" interaction = "" stack = .None offset = 0.0
+            initialized = false focusRevealPending = false gap = 0 columnPercent = 0
+        })
+    }
+    const loaded = tilingLoad() else { return }
+    var g = loaded
+    g.area = area
+    g.outputAreas = outputs
+    g.referenceWidth = reference
+    const appSystem = AppSystemDefault()
+    var candidates = scol.NewVec<String>()
+    tileable.Each(fn(index i32, key String) void capture(appSystem, &candidates) {
+        discard index
+        match appSystem.GetWindowByHandle(key) {
+            Some(w): { if !w.IsFullscreen() && !w.IsMinimized() { candidates.Push(text.Copy(key)) } }
+            None: {}
+        }
+    })
+    tilingSyncGroup(&g, candidates)
+    if g.columns.Len() == 0 {
+        tilingSave(g)
+        tilingEmitPosition(g)
+        return
+    }
+    const gesturing = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool { st.gestureActive && true })
+    if gesturing {
+        g.offset = tilingClampOffset(g, g.offset)
+        tilingPlace(&g, "", false)
+        return
+    }
+    if tilingColumnOf(g, g.interaction) >= 0 {
+        g.offset = tilingClampOffset(g, g.offset)
+        const held = text.Copy(g.interaction)
+        tilingPlace(&g, held, false)
+        return
+    }
+    const focused = tilingFocusedIn(g)
+    const focusChanged = focused != "" && (!text.Equal(focused, g.focused) || g.focusRevealPending)
+    if focused != "" {
+        g.focused = text.Copy(focused)
+        g.focusRevealPending = false
+        tilingRemember(focused)
+    }
+    if tilingColumnOf(g, g.focused) < 0 { g.focused = tilingFirstWindow(g, 0) }
+    if g.initialized && !focusChanged {
+        g.offset = tilingClampOffset(g, g.offset)
+        tilingPlace(&g, "", false)
+        return
+    }
+    const key = text.Copy(g.focused)
+    const column = tilingColumnOf(g, key)
+    match tilingCurrentRect(key) {
+        Some(rect): { if focusChanged && column >= 0 { g.offset = f64.From(g.area.x) + tilingLogicalX(g, column) - f64.From(rect.x) } }
+        None: {}
+    }
+    const cursor = tilingManagerOptGet<tilingCursor>(tilingNoCursor(), fn(&st tilingManagerState) tilingCursor capture(key) {
+        const known = text.Equal(st.pointerFocusWindow, key)
+        st.pointerFocusWindow = ""
+        tilingCursor { known = known x = st.pointerFocusX y = st.pointerFocusY }
+    })
+    const target = tilingRevealOffset(g, key, cursor, true)
+    const wasReady = g.initialized && true
+    g.initialized = true
+    if wasReady && tilingAnimateOffset(&g, target) return
+    g.offset = target
+    tilingPlace(&g, "", false)
+}
+
+fn tilingApplyLayout() void {
+    if !SafeModeDefault().Allows(.Tiling) return
+    const scrolling = tilingScrollingActive()
+    if scrolling && tilingIsOverviewActive() return
+    const tileable = tilingTileableWindows(scrolling)
+    if scrolling {
+        AppSystemDefault().GetActiveWorkspaceWindows().Each(fn(index i32, w AppSystemWindow) void capture(tileable) {
+            discard index
+            const key = w.Handle()
+            if !w.ScrollingTiled() || scol.HasText(tileable, key) return
+            wl.SetTiled(key, false)
+            w.SetScrollingTiled(false)
+        })
+        tilingApplyScrollingLayout(tileable)
+        return
+    }
+    tilingReleaseScrollingWindows()
+    if !tilingIsEnabled() return
+    const appSystem = AppSystemDefault()
+    const count = tileable.Len()
+    tileable.Each(fn(index i32, key String) void capture(appSystem, count) {
+        const slot = sinty.TilingLayoutSnapFor(count, index)
+        wl.Snap(key, slot)
+        match appSystem.GetWindowByHandle(key) {
+            Some(w): w.SetSnapType(slot)
+            None: {}
+        }
+    })
+}
+
+fn tilingFocusedGroup() Option<scrollingGroup> {
+    const focused = AppSystemDefault().GetFocusedWindowHandle() else { return .None }
+    const g = tilingLoad() else { return .None }
+    if tilingColumnOf(g, focused) < 0 return .None
+    .Some(g)
+}
+
+fn tilingFilledGroup() Option<scrollingGroup> {
+    const g = tilingLoad() else { return .None }
+    if g.columns.Len() == 0 return .None
+    .Some(g)
+}
+
+fn tilingMoveColumn(&g scrollingGroup, from i32, to i32) void {
+    const column = g.columns.RemoveAt(from)
+    g.columns.Insert(to, $column)
+}
+
+fn tilingMoveFocusedSlot(direction i32) void {
+    const loaded = tilingFocusedGroup() else { return }
+    var g = loaded
+    const key = tilingFocusedIn(g)
+    const index = tilingColumnOf(g, key)
+    if index < 0 return
+    const target = math.ClampInt(index + direction, 0, g.columns.Len() - 1)
+    if target == index return
+    tilingMoveColumn(&g, index, target)
+    g.focused = text.Copy(key)
+    const offset = tilingSnapOffset(g, key)
+    if tilingAnimateOffset(&g, offset) return
+    tilingPlace(&g, "", false)
+}
+
+fn tilingMoveSlotOrganizerWindow(key String, wanted i32) void {
+    const organizing = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool capture(key) { text.Equal(st.organizerWindow, key) })
+    if !organizing return
+    const loaded = tilingLoad() else { return }
+    var g = loaded
+    const index = tilingColumnOf(g, key)
+    if index < 0 return
+    const target = math.ClampInt(wanted, 0, g.columns.Len() - 1)
+    if index == target return
+    tilingMoveColumn(&g, index, target)
+    tilingPlace(&g, key, false)
+}
+
+fn tilingNearestColumn(g scrollingGroup, center f64) i32 {
+    var nearest = -1
+    var best = 0.0
+    var index = 0
+    while index < g.columns.Len() {
+        const distance = math.Abs(tilingLogicalX(g, index) + f64.From(tilingColumnWidth(g, index)) / 2.0 - center)
+        if nearest < 0 || distance < best {
+            best = distance
+            nearest = index
+        }
+        index += 1
+    }
+    nearest
+}
+
+fn tilingViewportCenter(g scrollingGroup) f64 { g.offset + f64.From(math.MaxInt(1, g.area.width)) / 2.0 }
+
+fn tilingNearestWindow(g scrollingGroup) String {
+    const nearest = tilingNearestColumn(g, tilingViewportCenter(g))
+    if nearest < 0 return ""
+    if tilingRowOf(g, nearest, g.focused) >= 0 return text.Copy(g.focused)
+    tilingFirstWindow(g, nearest)
+}
+
+fn tilingScrollOnMonitor(monitor Option<sit.Monitor>, direction i32) bool {
+    const loaded = tilingFilledGroup() else { return false }
+    var g = loaded
+    const wanted = monitor else { return false }
+    const output = tilingOutputOf(g, wanted)
+    if output < 0 return false
+    const area = scol.At(g.outputAreas, output)
+    const center = f64.From(area.x) + f64.From(area.width) / 2.0
+    const index = tilingNearestColumn(g, center - f64.From(g.area.x) + g.offset)
+    if index < 0 return false
+    const step = if direction > 0 { 1 } else { -1 }
+    const target = math.ClampInt(index + step, 0, g.columns.Len() - 1)
+    if target == index return true
+    const key = tilingFirstWindow(g, target)
+    g.focused = text.Copy(key)
+    tilingRemember(key)
+    const offset = f64.From(g.area.x) + tilingLogicalX(g, target) + f64.From(tilingColumnWidth(g, target)) / 2.0 - center
+    tilingSave(g)
+    wl.ActivateWindow(key)
+    if tilingAnimateOffset(&g, offset) return true
+    g.offset = tilingClampOffset(g, offset)
+    tilingPlace(&g, "", false)
+    true
+}
+
+fn tilingBeginScrollingGesture() bool {
+    tilingApplyLayout()
+    const g = tilingFocusedGroup() else { return false }
+    const start = tilingFocusedIn(g)
+    const offset = g.offset
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(start, offset) {
+        st.gestureActive = true
+        st.gestureStartOffset = offset
+        st.gestureStartWindow = text.Copy(start)
+        st.gestureLastDx = 0.0
+    })
+    true
+}
+
+fn tilingHandleScrollingGesture(phase u32, dx f64, cancelled bool) bool {
+    if phase == 0 return tilingBeginScrollingGesture()
+    const active = tilingManagerOptGet<bool>(false, fn(&st tilingManagerState) bool { st.gestureActive && true })
+    if !active return false
+    const loaded = tilingLoad() else { return false }
+    var g = loaded
+    const startOffset = tilingManagerOptGet<f64>(0.0, fn(&st tilingManagerState) f64 { st.gestureStartOffset + 0.0 })
+    if phase == 1 {
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(dx) { st.gestureLastDx = dx })
+        g.offset = tilingClampOffset(g, startOffset - dx)
+        tilingPlace(&g, "", false)
+        return true
+    }
+    if phase != 2 return true
+    const start = tilingManagerOptGet<String>("", fn(&st tilingManagerState) String { text.Copy(st.gestureStartWindow) })
+    const travelled = tilingManagerOptGet<f64>(0.0, fn(&st tilingManagerState) f64 { st.gestureLastDx + 0.0 })
+    var target = text.Copy(start)
+    var offset = startOffset
+    if !cancelled {
+        const nearest = tilingNearestColumn(g, tilingViewportCenter(g))
+        const startColumn = tilingColumnOf(g, start)
+        if nearest >= 0 && startColumn >= 0 && math.Abs(travelled) >= tilingGestureAdvanceDistance() {
+            const forward = math.MaxInt(nearest, math.MinInt(g.columns.Len() - 1, startColumn + 1))
+            const backward = math.MinInt(nearest, math.MaxInt(0, startColumn - 1))
+            const column = if travelled < 0.0 { forward } else { backward }
+            if tilingRowOf(g, column, start) < 0 { target = tilingFirstWindow(g, column) }
+        }
+        if nearest >= 0 && start == "" { target = tilingFirstWindow(g, nearest) }
+        if target != "" {
+            g.focused = text.Copy(target)
+            offset = tilingSnapOffset(g, target)
+        }
+    }
+    tilingManagerOptDo(fn(&st tilingManagerState) void {
+        st.gestureActive = false
+        st.gestureStartWindow = ""
+        st.gestureLastDx = 0.0
+    })
+    tilingSave(g)
+    if !cancelled && target != "" { wl.ActivateWindow(target) }
+    if tilingAnimateOffset(&g, offset) return true
+    tilingPlace(&g, "", false)
+    true
+}
+
+fn tilingCloseParts(use fn(sit.Window, sit.Box, sit.Image) void) void {
+    var indicator Option<sit.Window> = .None
+    var danger Option<sit.Box> = .None
+    var icon Option<sit.Image> = .None
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(&indicator, &danger, &icon) {
+        indicator = st.closeGestureIndicator
+        danger = st.closeGestureDanger
+        icon = st.closeGestureIcon
+    })
+    const window = indicator else { return }
+    const veil = danger else { return }
+    const image = icon else { return }
+    use(window, veil, image)
+}
+
+fn tilingBeginCloseGesture() bool {
+    tilingApplyLayout()
+    const g = tilingFilledGroup() else { return false }
+    var key = tilingFocusedIn(g)
+    if key == "" { key = text.Copy(g.focused) }
+    if key == "" { key = tilingNearestWindow(g) }
+    if key == "" return false
+    const rect = tilingRectForWindow(g, key) else { return false }
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(key, rect) {
+        st.closeGestureWindow = text.Copy(key)
+        st.closeGestureRect = scrollingRect { x = rect.x y = rect.y width = rect.width height = rect.height }
+        st.closeGestureLastDy = 0.0
+    })
+    tilingCloseParts(fn(window sit.Window, veil sit.Box, image sit.Image) void {
+        veil.SetOpacity(0.0)
+        image.SetOpacity(0.0)
+        image.RemoveCssClass("armed")
+        window.SetVisible(false)
+    })
+    true
+}
+
+fn tilingHandleCloseGesture(phase u32, dy f64, cancelled bool, committed bool) bool {
+    if phase == 0 return tilingBeginCloseGesture()
+    const key = tilingManagerOptGet<String>("", fn(&st tilingManagerState) String { text.Copy(st.closeGestureWindow) })
+    if key == "" return false
+    if phase == 1 {
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(dy) { st.closeGestureLastDy = dy })
+        const distance = math.Max(0.0, dy)
+        const threshold = tilingCloseThreshold()
+        const hint = math.Clamp((distance - tilingCloseHintDistance()) / (threshold - tilingCloseHintDistance()), 0.0, 1.0)
+        const warning = math.Clamp((distance - threshold) / tilingCloseArmDistance(), 0.0, 1.0)
+        const resisted = if distance > threshold { threshold + (distance - threshold) * tilingCloseResistance() } else { distance }
+        tilingCloseParts(fn(window sit.Window, veil sit.Box, image sit.Image) void capture(hint, warning) {
+            image.SetOpacity(hint)
+            if warning >= 1.0 {
+                image.AddCssClass("armed")
+            } else {
+                image.RemoveCssClass("armed")
+            }
+            veil.SetOpacity(warning * 0.7)
+            if hint > 0.0 {
+                if !window.GetVisible() { window.Present() }
+            } else {
+                window.SetVisible(false)
+            }
+        })
+        var bounds = sit.Rectangle { X = 0 Y = 0 Width = 0 Height = 0 }
+        tilingManagerOptDo(fn(&st tilingManagerState) void capture(resisted, &bounds) {
+            bounds = sit.Rectangle {
+                X = st.closeGestureRect.x Y = st.closeGestureRect.y + math.RoundInt(resisted)
+                Width = st.closeGestureRect.width Height = st.closeGestureRect.height
+            }
+        })
+        wl.PlaceWindow(key, bounds, false)
+        wl.CloseProgress(key, warning)
+        return true
+    }
+    if phase != 2 return true
+    const travelled = tilingManagerOptGet<f64>(0.0, fn(&st tilingManagerState) f64 {
+        const last = st.closeGestureLastDy
+        st.closeGestureWindow = ""
+        st.closeGestureLastDy = 0.0
+        last
+    })
+    tilingCloseParts(fn(window sit.Window, veil sit.Box, image sit.Image) void {
+        discard veil
+        discard image
+        window.SetVisible(false)
+    })
+    wl.CloseProgress(key, 0.0)
+    if !cancelled && committed && travelled >= tilingCloseThreshold() + tilingCloseArmDistance() {
+        wl.CloseWindow(key)
+        tilingScheduleApplyLayout()
+        return true
+    }
+    const loaded = tilingLoad() else { return true }
+    var g = loaded
+    tilingPlace(&g, "", false)
+    true
+}
+
+fn tilingPrepareDrag(&g scrollingGroup, key String) void {
+    g.stack = .None
+    const source = tilingColumnOf(g, key)
+    if source < 0 || tilingRowCount(g, source) == 1 return
+    const width = tilingColumnWidth(g, source)
+    tilingRemoveWindow(&g, source, key)
+    const column = tilingNewColumn(key, width)
+    g.columns.Insert(source + 1, $column)
+}
+
+fn tilingStackTargetAt(g scrollingGroup, key String, cursorX i32, cursorY i32) Option<stackTarget> {
+    var best Option<stackTarget> = .None
+    var distance = -1
+    var index = 0
+    while index < g.columns.Len() {
+        const windows = tilingColumnWindows(g, index)
+        var id = 0
+        discard g.columns.Visit(index, fn(c scrollingColumn) void capture(&id) { id = c.id })
+        var row = 0
+        while row < windows.Len() {
+            const rect = tilingRectForRow(g, index, row)
+            const current = row + 0
+            const dragged = text.Equal(scol.TextAt(windows, row), key)
+            row += 1
+            if dragged || cursorX < rect.x || cursorX >= rect.x + rect.width continue
+            const size = math.MaxInt(tilingStackTargetSize(), rect.height * 2 / 5)
+            const top = cursorY - rect.y
+            if top >= 0 && top <= size && (distance < 0 || top < distance) {
+                distance = top
+                best = .Some(stackTarget { columnId = id index = current })
+            }
+            const bottom = rect.y + rect.height - cursorY
+            if bottom >= 0 && bottom <= size && (distance < 0 || bottom < distance) {
+                distance = bottom
+                best = .Some(stackTarget { columnId = id index = current + 1 })
+            }
+        }
+        index += 1
+    }
+    best
+}
+
+fn tilingCursorOverOtherColumn(g scrollingGroup, key String, cursorX i32) bool {
+    var index = 0
+    while index < g.columns.Len() {
+        const alone = tilingRowCount(g, index) == 1 && tilingRowOf(g, index, key) == 0
+        const rect = tilingRectForRow(g, index, 0)
+        index += 1
+        if !alone && cursorX >= rect.x && cursorX < rect.x + rect.width return true
+    }
+    false
+}
+
+fn tilingMoveToStack(&g scrollingGroup, key String, target stackTarget) void {
+    const source = tilingColumnOf(g, key)
+    const column = tilingColumnWithId(g, target.columnId)
+    if source < 0 || column < 0 return
+    const left = tilingRectForRow(g, column, 0).x
+    const row = tilingRowOf(g, source, key)
+    var wanted = target.index + 0
+    if source == column && row < wanted { wanted -= 1 }
+    wanted = math.ClampInt(wanted, 0, tilingRowCount(g, column))
+    if source == column && row == wanted return
+    tilingRemoveWindow(&g, source, key)
+    tilingRemoveEmptyColumns(&g)
+    const place = tilingColumnWithId(g, target.columnId)
+    if place < 0 return
+    const slot = math.MinInt(wanted, tilingRowCount(g, place))
+    discard g.columns.Edit(place, fn(&c scrollingColumn) void capture(key, slot) { c.windows.Insert(slot, $text.Copy(key)) })
+    g.offset = f64.From(g.area.x) + tilingLogicalX(g, place) - f64.From(left)
+}
+
+fn tilingIndexForCenter(g scrollingGroup, center f64) i32 {
+    var index = 0
+    while index < g.columns.Len() {
+        const middle = f64.From(g.area.x) + tilingLogicalX(g, index) - g.offset + f64.From(tilingColumnWidth(g, index)) / 2.0
+        if center < middle return index
+        index += 1
+    }
+    index
+}
+
+fn tilingPlaceDraggedColumn(&g scrollingGroup, key String, center f64) void {
+    const source = tilingColumnOf(g, key)
+    var width = tilingDefaultColumnWidth(g)
+    if source >= 0 {
+        if tilingRowCount(g, source) == 1 {
+            const column = g.columns.RemoveAt(source)
+            g.columns.Insert(tilingIndexForCenter(g, center), $column)
+            return
+        }
+        width = tilingColumnWidth(g, source)
+        tilingRemoveWindow(&g, source, key)
+    }
+    const column = tilingNewColumn(key, width)
+    g.columns.Insert(tilingIndexForCenter(g, center), $column)
+}
+
+fn tilingUpdateDrag(&g scrollingGroup, key String, center f64, cursorX i32, cursorY i32, floats bool) void {
+    if floats {
+        tilingHideDropPreview()
+        tilingPlace(&g, key, false)
+        return
+    }
+    tilingScrollDragViewport(&g, cursorX)
+    match tilingStackTargetAt(g, key, cursorX, cursorY) {
+        Some(target): {
+            g.stack = .Some(target.Clone())
+            tilingPlace(&g, key, false)
+            const column = tilingColumnWithId(g, target.columnId)
+            tilingShowRect(tilingRectForCount(g, column, target.index, tilingRowCount(g, column) + 1))
+            return
+        }
+        None: {}
+    }
+    g.stack = .None
+    if tilingCursorOverOtherColumn(g, key, cursorX) {
+        tilingHideDropPreview()
+        tilingPlace(&g, key, false)
+        return
+    }
+    tilingPlaceDraggedColumn(&g, key, center)
+    g.offset = tilingClampOffset(g, g.offset)
+    tilingPlace(&g, key, false)
+    tilingShowDropPreview(g, key)
+}
+
+fn tilingShowDropPreview(g scrollingGroup, key String) void {
+    match tilingRectForWindow(g, key) {
+        Some(rect): tilingShowRect(rect)
+        None: tilingHideDropPreview()
+    }
+}
+
+fn tilingDetachFloating(&g scrollingGroup, win AppSystemWindow) void {
+    const key = win.Handle()
+    const column = tilingColumnOf(g, key)
+    if column >= 0 { tilingRemoveWindow(&g, column, key) }
+    tilingRemoveEmptyColumns(&g)
+    win.SetScrollingTiled(false)
+    win.SetScrollingFloating(true)
+    wl.DetachTiled(key)
+    if g.columns.Len() == 0 {
+        g.focused = ""
+        tilingSave(g)
+        tilingBroadcastPosition(g.monitor, 0.0, 1.0, false)
+        return
+    }
+    g.offset = tilingClampOffset(g, g.offset)
+    g.focused = tilingNearestWindow(g)
+    tilingPlace(&g, "", false)
+}
+
+fn tilingSettle(&g scrollingGroup, key String) void {
+    g.focused = text.Copy(key)
+    const offset = tilingSnapOffset(g, key)
+    if tilingAnimateOffset(&g, offset) return
+    tilingPlace(&g, "", false)
+}
+
+fn tilingHandleInteraction(event wl.TilingInteraction) void {
+    if !tilingScrollingActive() || tilingIsOverviewActive() return
+    const key = text.Copy(event.Window)
+    const win = AppSystemDefault().GetWindowByHandle(key) else { return }
+    if !tilingGroupHas(key) { tilingApplyLayout() }
+    if !tilingGroupHas(key) return
+    const loaded = tilingLoad() else { return }
+    var g = loaded
+    if event.Phase == 0 {
+        g.interaction = text.Copy(key)
+        g.focused = text.Copy(key)
+        if event.Kind != 0 {
+            tilingSave(g)
+            return
+        }
+        tilingPrepareDrag(&g, key)
+        g.offset = tilingClampOffset(g, g.offset)
+        tilingPlace(&g, key, false)
+        tilingShowDropPreview(g, key)
+        tilingBroadcastDrag(key, g.monitor, event.Phase, event.CursorX, event.CursorY)
+        return
+    }
+    if event.Kind == 1 {
+        const column = tilingColumnOf(g, key)
+        const width = tilingClampColumn(g, event.Width)
+        discard g.columns.Edit(column, fn(&c scrollingColumn) void capture(width) { c.width = width })
+        g.offset = tilingClampOffset(g, f64.From(g.area.x) + tilingLogicalX(g, column) - f64.From(event.X))
+        if event.Phase == 2 { g.interaction = "" }
+        tilingPlace(&g, if event.Phase == 1 { key } else { "" }, false)
+        return
+    }
+    if event.Kind == 0 { tilingBroadcastDrag(key, g.monitor, event.Phase, event.CursorX, event.CursorY) }
+    var organized = false
+    var hovered = false
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(key, &organized, &hovered) {
+        organized = text.Equal(st.organizerWindow, key)
+        hovered = text.Equal(st.organizerHoverWindow, key)
+    })
+    const latest = tilingLoad() else { return }
+    var current = latest
+    if event.Phase == 1 {
+        if organized || hovered return
+        tilingUpdateDrag(&current, key, f64.From(event.X) + f64.From(event.Width) / 2.0, event.CursorX, event.CursorY, event.Floats)
+        return
+    }
+    if event.Phase != 2 return
+    tilingHideDropPreview()
+    tilingManagerOptDo(fn(&st tilingManagerState) void capture(organized, hovered) {
+        if hovered { st.organizerHoverWindow = "" }
+        if organized { st.organizerWindow = "" }
+    })
+    const stack = replace current.stack with .None
+    current.interaction = ""
+    if event.Floats && !organized {
+        tilingDetachFloating(&current, win)
+        return
+    }
+    match stack {
+        Some(target): { if !organized { tilingMoveToStack(&current, key, target) } }
+        None: {}
+    }
+    tilingSettle(&current, key)
+}

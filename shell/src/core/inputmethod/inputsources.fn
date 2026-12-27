@@ -1,0 +1,350 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct inputSourcesState {
+    constructed bool
+    settings Option<gio.Settings>
+    current String
+    engine Option<InputEngine>
+    connecting bool
+    engineFramework String
+    generation u32
+    changed sinty.Handlers
+    engineReady sinty.HandlersOf<Option<InputEngine>>
+}
+
+@threadlocal
+var inputSources inputSourcesState = inputSourcesState {
+    constructed = false settings = .None current = "" engine = .None connecting = false engineFramework = ""
+    generation = 0 changed = sinty.NewHandlers() engineReady = sinty.NewHandlersOf<Option<InputEngine>>()
+}
+
+fn inputFrameworks() col.Vec<InputFramework> {
+    var list = col.NewVec<InputFramework>()
+    list.Push(InputFramework { Kind = .Sinty })
+    list.Push(InputFramework { Kind = .Fcitx })
+    list.Push(InputFramework { Kind = .IBus })
+    list
+}
+
+/// Singularity.InputMethods.InputSources: the configured engines and the active one.
+struct InputSources {}
+
+fn inputSourcesCopyEngineOpt(value Option<InputEngine>) Option<InputEngine> {
+    match value {
+        Some(found): .Some(found.Copy())
+        None: .None
+    }
+}
+
+/// InputSources.get_default.
+fn InputSourcesDefault() InputSources {
+    const constructed = inputSources.Edit(fn(&s inputSourcesState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { inputSourcesConstruct() }
+    InputSources {}
+}
+
+fn inputSourcesConstruct() void {
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    inputSources.Edit(fn(&s inputSourcesState) void capture(settings) { s.settings = .Some(settings) })
+    discard settings.OnChanged("input-method-engines", fn(key String) void {
+        discard key
+        const sources = InputSourcesDefault()
+        const current = sources.Current()
+        if current != "" && !sources.Configured().Contains(current) { sources.Activate("") }
+        sources.emitChanged()
+    })
+    discard settings.OnChanged("input-method-framework", fn(key String) void {
+        discard key
+        InputSourcesDefault().emitChanged()
+    })
+}
+
+methods InputSources {
+    /// InputSources.settings.
+    fn Settings(self) gio.Settings {
+        const found = inputSources.Edit(fn(&s inputSourcesState) Option<gio.Settings> { s.settings })
+        match found {
+            Some(settings): settings
+            None: gio.NewSettings("dev.sinty.desktop")
+        }
+    }
+
+    fn Current(self) String { inputSources.Edit(fn(&s inputSourcesState) String { text.Copy(s.current) }) }
+
+    fn Engine(self) Option<InputEngine> {
+        inputSources.Edit(fn(&s inputSourcesState) Option<InputEngine> {
+            inputSourcesCopyEngineOpt(s.engine)
+        })
+    }
+
+    fn Connecting(self) bool { inputSources.Edit(fn(&s inputSourcesState) bool { s.connecting }) }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        inputSources.Edit(fn(&s inputSourcesState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn DisconnectChanged(self, id i32) void { inputSources.Edit(fn(&s inputSourcesState) void capture(id) { s.changed.Remove(id) }) }
+
+    fn OnEngineReady(self, $handler fn(Option<InputEngine>) void) i32 {
+        var pending Option<fn(Option<InputEngine>) void> = .Some($handler)
+        inputSources.Edit(fn(&s inputSourcesState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.engineReady.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        const batch = inputSources.Edit(fn(&s inputSourcesState) sinty.HandlerBatch { s.changed.Take() })
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some($batch)
+        inputSources.Edit(fn(&s inputSourcesState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.changed.Restore($kept)
+        })
+    }
+
+    fn emitEngineReady(self, engine Option<InputEngine>) void {
+        const batch = inputSources.Edit(fn(&s inputSourcesState) sinty.HandlerBatchOf<Option<InputEngine>> { s.engineReady.Take() })
+        batch.Call(engine)
+        var back Option<sinty.HandlerBatchOf<Option<InputEngine>>> = .Some($batch)
+        inputSources.Edit(fn(&s inputSourcesState) void capture(&back) {
+            const kept = replace back with .None else { return }
+            s.engineReady.Restore($kept)
+        })
+    }
+
+    /// InputSources.installed_frameworks: installed ones, limited to input-method-framework unless auto.
+    fn InstalledFrameworks(self) col.Vec<InputFramework> {
+        var result = col.NewVec<InputFramework>()
+        const wanted = self.Settings().GetString("input-method-framework")
+        inputFrameworks().Each(fn(index i32, framework InputFramework) void capture(wanted, &result) {
+            discard index
+            if wanted != "auto" && wanted != "" && framework.Id() != wanted return
+            if framework.Installed() { result.Push(framework) }
+        })
+        result
+    }
+
+    fn FrameworkFor(self, id String) Option<InputFramework> {
+        var found Option<InputFramework> = .None
+        self.InstalledFrameworks().Each(fn(index i32, framework InputFramework) void capture(id, &found) {
+            discard index
+            if found.IsNone() && text.Equal(framework.Id(), id) { found = .Some(framework) }
+        })
+        found
+    }
+
+    fn Available(self) col.Vec<InputEngineInfo> {
+        var result = col.NewVec<InputEngineInfo>()
+        self.InstalledFrameworks().Each(fn(index i32, framework InputFramework) void capture(&result) {
+            discard index
+            framework.Engines().Each(fn(at i32, info InputEngineInfo) void capture(&result) {
+                    discard at
+                    result.Push(info.Clone())
+                })
+        })
+        result
+    }
+
+    fn InfoFor(self, id String) Option<InputEngineInfo> {
+        var found Option<InputEngineInfo> = .None
+        self.Available().Each(fn(index i32, info InputEngineInfo) void capture(id, &found) {
+            discard index
+            if found.IsNone() && text.Equal(info.Id(), id) { found = .Some(info.Clone()) }
+        })
+        found
+    }
+
+    /// InputSources.configured: input-method-engines without duplicates.
+    fn Configured(self) texts.List {
+        var result = texts.NewList()
+        const list = self.Settings().GetStrv("input-method-engines")
+        var i = 0
+        while i < list.Len() {
+            const id = list.At(i)
+            if !result.Contains(id) { result.Append($id) }
+            i += 1
+        }
+        result
+    }
+
+    fn Add(self, id String) void {
+        var list = self.Configured()
+        if list.Contains(id) return
+        list.Append(text.Copy(id))
+        discard self.Settings().SetStrv("input-method-engines", list)
+    }
+
+    /// InputSources.reload: forgets the cached Sinty engine list.
+    fn Reload(self) void {
+        SintyFrameworkForget()
+        self.emitChanged()
+    }
+
+    fn Remove(self, id String) void {
+        discard self.Settings().SetStrv("input-method-engines", self.Configured().Without(id))
+    }
+
+    /// InputSources.label_for: the two-letter label shown in the panel.
+    fn LabelFor(self, id String) String {
+        if id == "" {
+            const layoutInfo = services.LocaleManagerEffectiveKeyboardLayout(self.Settings())
+            const layout = text.Copy(layoutInfo.Before)
+            if layout == "" return "EN"
+            const end = if text.ByteLen(layout) < 2 { text.ByteLen(layout) } else { 2 }
+            return gio.Utf8Strup(texts.Slice(layout, 0, end))
+        }
+        match self.InfoFor(id) {
+            Some(info): info.ShortLabel()
+            None: "?"
+        }
+    }
+
+    fn NameFor(self, id String) String {
+        if id == "" return gio.Gettext("Keyboard Layout")
+        match self.InfoFor(id) {
+            Some(info): text.Copy(info.Label)
+            None: text.Copy(id)
+        }
+    }
+
+    /// InputSources.cycle: the keyboard layout, then each configured engine.
+    fn Cycle(self) void {
+        var order = texts.NewList()
+        order.Append("")
+        const configured = self.Configured()
+        var i = 0
+        while i < configured.Len() {
+            order.Append(configured.At(i))
+            i += 1
+        }
+        const current = self.Current()
+        var index = 0
+        var j = 0
+        while j < order.Len() {
+            if order.At(j) == current { index = j }
+            j += 1
+        }
+        self.Activate(order.At((index + 1) % order.Len()))
+    }
+
+    /// InputSources.activate.
+    fn Activate(self, id String) void {
+        const myGeneration = inputSources.Edit(fn(&s inputSourcesState) u32 {
+            s.generation += 1
+            s.generation
+        })
+        if id == "" {
+            inputSources.Edit(fn(&s inputSourcesState) void { s.current = "" })
+            self.emitChanged()
+            self.emitEngineReady(.None)
+            return
+        }
+        const colon = text.Find(id, ":") else { return }
+        if colon == 0 return
+        const frameworkId = texts.Slice(id, 0, colon)
+        const name = texts.Slice(id, colon + 1, text.ByteLen(id))
+        const framework = self.FrameworkFor(frameworkId) else {
+            sit.Warning("", "Input method: " + frameworkId + " is not installed")
+            return
+        }
+        inputSources.Edit(fn(&s inputSourcesState) void { s.connecting = true })
+        const target = text.Copy(id)
+        const existing = inputSources.Edit(fn(&s inputSourcesState) Option<InputEngine> capture(frameworkId) {
+            if s.engineFramework != frameworkId return .None
+            inputSourcesCopyEngineOpt(s.engine)
+        })
+        match existing {
+            Some(engine): {
+                inputSourcesSelect(engine, name, target, myGeneration)
+                return
+            }
+            None: {}
+        }
+        const frameworkIdCb = text.Copy(frameworkId)
+        const nameCb = text.Copy(name)
+        const targetCb = text.Copy(target)
+        framework.ConnectEngine(fn(result Result<InputEngine, String>) void capture($frameworkIdCb, $nameCb, $targetCb, myGeneration) {
+            const connected = match result {
+                Ok(found): found.Copy()
+                Err(problem): {
+                    sit.Warning("", "Input method: cannot switch to " + text.Copy(targetCb) + ": " + problem)
+                    inputSources.Edit(fn(&s inputSourcesState) void { s.connecting = false })
+                    return
+                }
+            }
+            const stale = inputSources.Edit(fn(&s inputSourcesState) bool capture(myGeneration) { s.generation != myGeneration })
+            if stale {
+                inputSources.Edit(fn(&s inputSourcesState) void { s.connecting = false })
+                return
+            }
+            inputSources.Edit(fn(&s inputSourcesState) void capture(connected, frameworkIdCb) {
+                    s.engine = .Some(connected.Copy())
+                    s.engineFramework = text.Copy(frameworkIdCb)
+                })
+            const watched = connected.Copy()
+            discard connected.OnLost(fn() void capture($watched) {
+                    const current = inputSources.Edit(fn(&s inputSourcesState) bool capture(watched) {
+                            const engineOpt = inputSourcesCopyEngineOpt(s.engine)
+                            match engineOpt {
+                                Some(found): found.SameAs(watched)
+                                None: false
+                            }
+                        })
+                    if !current return
+                    const again = inputSources.Edit(fn(&s inputSourcesState) String {
+                            s.engine = .None
+                            s.engineFramework = ""
+                            text.Copy(s.current)
+                        })
+                    if again != "" { InputSourcesDefault().Activate(again) }
+                })
+            inputSourcesSelect(connected, nameCb, targetCb, myGeneration)
+        })
+    }
+
+    /// InputSources.shutdown.
+    fn Shutdown(self) void {
+        inputFrameworks().Each(fn(index i32, framework InputFramework) void {
+            discard index
+            framework.Shutdown()
+        })
+    }
+}
+
+fn inputSourcesSelect(engine InputEngine, name String, target String, myGeneration u32) void {
+    const selected = engine.Copy()
+    const targetCb = text.Copy(target)
+    engine.SelectEngine(name, fn(result Result<void, String>) void capture($selected, $targetCb, myGeneration) {
+        inputSources.Edit(fn(&s inputSourcesState) void { s.connecting = false })
+        match result {
+            Ok: {}
+            Err(problem): {
+                sit.Warning("", "Input method: cannot switch to " + text.Copy(targetCb) + ": " + problem)
+                return
+            }
+        }
+        const stale = inputSources.Edit(fn(&s inputSourcesState) bool capture(myGeneration) { s.generation != myGeneration })
+        if stale return
+        inputSources.Edit(fn(&s inputSourcesState) void capture(targetCb) { s.current = text.Copy(targetCb) })
+        const sources = InputSourcesDefault()
+        sources.emitChanged()
+        sources.emitEngineReady(.Some(selected.Copy()))
+    })
+}

@@ -1,0 +1,193 @@
+package recorder
+
+import sit.gio as gio
+import sit
+import sinty
+import sinty.cells
+import sinty.i18n
+import sinty.json
+import std.json as tree
+import std.text
+import texts
+
+fn portalName() String {
+    "org.freedesktop.impl.portal.desktop.singularity"
+}
+
+fn portalPath() String { "/dev/sinty/portal/ScreenRecorder" }
+
+fn portalInterface() String { "dev.sinty.portal.ScreenRecorder" }
+
+fn portalError(message String) String {
+    if text.Contains(message, ".ServiceUnknown") ||
+        text.Contains(message, ".NameHasNoOwner") {
+        return i18n.Tr("The Sinty portal is not running.")
+    }
+    if text.Contains(message, ".UnknownMethod") ||
+        text.Contains(message, ".UnknownObject") ||
+        text.Contains(message, ".UnknownInterface") {
+        return i18n.Tr("xdg-desktop-portal-singularity is too old for " +
+            "screen recording.")
+    }
+    if text.StartsWith(message, "GDBus.Error:") {
+        const parts = texts.Cut(message, ": ")
+        if parts.Found return parts.After + ""
+    }
+    message + ""
+}
+
+fn windowId(data String, args options) String {
+    const parsed = tree.Parse(data) else {
+        gio.Warning("", "invalid window list")
+        return ""
+    }
+    var object = match parsed {
+        Object(fields): fields
+        _: { return "" }
+    }
+    var sources = match json.TakeArray(&object, "sources") {
+        Some(found): found
+        None: { return "" }
+    }
+    var byApp = ""
+    var byTitle = ""
+    var apps = 0
+    var titles = 0
+    while true {
+        const source = match sources.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        var item = match source {
+            Object(fields): fields
+            _: { continue }
+        }
+        if json.TakeText(&item, "app_id", "") != args.app continue
+        byApp = json.TakeText(&item, "id", "")
+        apps += 1
+        if args.hasTitle && json.TakeText(&item, "label", "") == args.title {
+            titles += 1
+            byTitle = byApp + ""
+        }
+    }
+    if titles == 1 return byTitle
+    if titles == 0 && apps == 1 return byApp
+    ""
+}
+
+fn findWindow(bus sinty.Bus, args options) String {
+    const reply = bus.CallSync(portalName(), portalPath(),
+            portalInterface(),
+        "ListWindows", sinty.VariantTuple0(), -1) else error {
+        gio.Warning("", "listing windows failed: " + error)
+        return ""
+    }
+    if !reply.Is("(s)") return ""
+    windowId(reply.At(0).Text(), args)
+}
+
+struct captureSession {
+    handle u32
+    node u32
+    cancelled bool
+    area geometry
+
+    fn release(self, bus sinty.Bus) void {
+        if self.handle == 0 return
+        const args = sinty.VariantTuple1(sinty.VariantUint32(self.handle))
+        const reply = bus.CallSync(portalName(), portalPath(),
+            portalInterface(),
+            "StopCapture", args, -1) else error {
+            gio.Warning("", "stopping capture failed: " + error)
+            return
+        }
+        discard reply
+    }
+}
+
+fn nextEvent(queue sinty.EventQueue) sinty.Event {
+    while true {
+        match queue.Next() {
+            Some(found): { return found }
+            None: { discard sit.Iterate(true) }
+        }
+    }
+    panic("event loop returned")
+}
+
+fn copied(value Option<sinty.Variant>) Option<sinty.Variant> {
+    match value {
+        Some(found): .Some(found.Copy())
+        None: .None
+    }
+}
+
+/// What the portal answered to the request for a stream.
+struct reply {
+    value Option<sinty.Variant>
+    problem String
+}
+
+fn waitForCapture(
+    queue sinty.EventQueue,
+    held cells.Cell<reply>,
+    area geometry
+) Result<captureSession, String> {
+    var cancelled = false
+    while true {
+        const event = nextEvent(queue)
+        if event.Code == 1 { cancelled = true }
+        if event.Code != 2 continue
+        const result = cells.Read<reply, Option<sinty.Variant>>(held,
+            fn(now reply) Option<sinty.Variant> { copied(now.value) }) else {
+            return .Err(portalError(cells.Read<reply, String>(held,
+                fn(now reply) String { text.Copy(now.problem) })))
+        }
+        if !result.Is("(uu)") {
+            return .Err(portalError("org.freedesktop.DBus.Error.UnknownMethod"))
+        }
+        return .Ok(captureSession {
+            handle = result.At(0).Uint32()
+            node = result.At(1).Uint32()
+            cancelled = cancelled
+            area = area
+        })
+    }
+    .Err("Capture did not start")
+}
+
+fn startCapture(
+    bus sinty.Bus,
+    args options,
+    queue sinty.EventQueue
+) Result<captureSession, String> {
+    var source = args.screen + ""
+    var kind u32 = 1
+    var area = args.area
+    if args.hasApp {
+        const window = findWindow(bus, args)
+        if window != "" {
+            source = window + ""
+            kind = 2
+            area.w = 0
+            area.h = 0
+        }
+    }
+    if source == "" {
+        return .Err(i18n.Tr("Couldn't find the screen or window to record."))
+    }
+    const params = sinty.VariantTuple3(sinty.VariantUint32(kind),
+        sinty.VariantText(source), sinty.VariantBool(args.cursor))
+    const emitter = queue.Emitter()
+    const held = cells.NewCell<reply>(reply { value = .None problem = "" })
+    const answered = held.Clone()
+    bus.CallWith(portalName(), portalPath(), portalInterface(), "StartCapture",
+        params, 0, -1,
+        fn(found Option<sinty.Variant>, error String) void capture(emitter, $answered) {
+            answered.Edit(fn(&now reply) void capture(found, error) {
+                now = reply { value = copied(found) problem = text.Copy(error) }
+            })
+            emitter.Emit(2)
+        })
+    waitForCapture(queue, held, area)
+}

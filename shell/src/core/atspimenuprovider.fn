@@ -1,0 +1,342 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes as bytes
+import std.text
+import std.format as format
+import std.io as io
+
+/// AtSpiMenuBuildAsync spawns the AT-SPI helper subprocess to build an app sit.Menu.
+fn AtSpiMenuBuildAsync(appId String, group sit.ActionGroup, $onResult fn(Option<sit.Menu>) void) void {
+    const selfExe = match gio.FileReadLink("/proc/self/exe") { Ok(_v): _v Err(_): "" }
+    if shellStrLen(selfExe) == 0 {
+        onResult(.None)
+        return
+    }
+    var argv = col.NewVec<String>()
+    argv.Push(text.Copy(selfExe))
+    argv.Push("--atspi-menu")
+    argv.Push(text.Copy(appId))
+    var cancel = NewShellCancellable()
+    const tid = sit.AddTimeout(sit.PriorityDefault(), 2500, fn() bool capture(var cancel) {
+        cancel.Cancel()
+        false
+    })
+    const appIdCopy = text.Copy(appId)
+    ShellSubprocessRunAsync(argv, cancel, fn(ok bool, stdout String) void capture(tid, group, $selfExe, $appIdCopy, $onResult) {
+        sit.RemoveSource(tid)
+        if !ok || shellStrLen(stdout) == 0 {
+            onResult(.None)
+            return
+        }
+        onResult(atspiParseSerialized(stdout, group, appIdCopy, selfExe))
+    })
+}
+
+fn atspiParseSerialized(data String, group sit.ActionGroup, appId String, selfExe String) Option<sit.Menu> {
+    const lines = gio.StrSplit(data, "\n")
+    if lines.Len() < 1 { return .None }
+    const top = sinty.ParseInt(shellStrTrim(col.TextAt(lines, 0)))
+    if top <= 0 { return .None }
+    var pos i32 = 1
+    var counter i32 = 0
+    const menu = atspiParseLevel(lines, &pos, top, group, &counter, appId, selfExe, true)
+    if menu.GetNItems() > 0 {
+        return .Some(menu)
+    }
+    .None
+}
+
+fn atspiParseLevel(
+    lines col.Vec<String>,
+    &pos i32,
+    count i32,
+    group sit.ActionGroup,
+    &counter i32,
+    appId String,
+    selfExe String,
+    isTop bool
+) sit.Menu {
+    const menu = sit.NewMenu()
+    var section = sit.NewMenu()
+    var k i32 = 0
+    while k < count && pos < lines.Len() {
+        const line = col.TextAt(lines, pos)
+        pos = pos + 1
+        if line == "s" {
+            if !isTop && section.GetNItems() > 0 {
+                menu.AppendSection(.None, section)
+                section = sit.NewMenu()
+            }
+        } else {
+            const parts = gio.StrSplit(line, "|")
+            if parts.Len() >= 3 && col.TextAt(parts, 0) == "m" {
+                const label = atspiDecodeB64(col.TextAt(parts, 1))
+                const cc = sinty.ParseInt(shellStrTrim(col.TextAt(parts, 2)))
+                const sub = atspiParseLevel(lines, &pos, cc, group, &counter, appId, selfExe, false)
+                if sub.GetNItems() > 0 {
+                    if isTop {
+                        menu.AppendSubmenu(.Some(label), sub)
+                    } else {
+                        section.AppendSubmenu(.Some(label), sub)
+                    }
+                }
+            } else {
+                if parts.Len() >= 3 && col.TextAt(parts, 0) == "i" {
+                    const label = atspiDecodeB64(col.TextAt(parts, 1))
+                    const idxPath = col.TextAt(parts, 2)
+                    const exeCopy = text.Copy(selfExe)
+                    const appCopy = text.Copy(appId)
+                    counter = counter + 1
+                    const actId = "atspi-" + format.I32(counter)
+                    const act = sit.NewSimpleAction(actId, .None)
+                    discard act.OnActivate(fn(parameter) void capture($exeCopy, $appCopy, $idxPath) {
+                        discard parameter
+                        var cmd = col.NewVec<String>()
+                        cmd.Push(text.Copy(exeCopy))
+                        cmd.Push("--atspi-activate")
+                        cmd.Push(text.Copy(appCopy))
+                        cmd.Push(text.Copy(idxPath))
+                        discard sinty.LaunchSubprocess(cmd, 0, gio.ProcessEnvironment())
+                    })
+                    group.AddAction(act)
+                    const detailed = "dbusmenu." + actId
+                    if isTop {
+                        menu.Append(.Some(label), .Some(detailed))
+                    } else {
+                        section.Append(.Some(label), .Some(detailed))
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    if !isTop && section.GetNItems() > 0 {
+        menu.AppendSection(.None, section)
+    }
+    menu
+}
+
+fn atspiDecodeB64(s String) String {
+    match bytes.DecodeBase64(s) {
+        Ok(b): {
+            const decoded = b.Text() else { return "" }
+            decoded
+        }
+        Err(e): {
+            discard e
+            ""
+        }
+    }
+}
+
+/// AtSpiMenuProvider.run_scan: runs the scan as a child of this process.
+fn AtSpiMenuProviderRunScan(appId String) i32 {
+    AtSpiRunScan(appId)
+}
+
+/// AtSpiMenuProvider.run_activate: activates a menu item in a child of this process.
+fn AtSpiMenuProviderRunActivate(appId String, pathCsv String) i32 {
+    AtSpiRunActivate(appId, pathCsv)
+}
+
+/// AtSpiRunScan runs the isolated AT-SPI menu scan for appId and prints serialized lines.
+fn AtSpiRunScan(appId String) i32 {
+    AtSpiHelperScan(appId)
+}
+
+/// AtSpiRunActivate runs the isolated AT-SPI menu item activation for appId and pathCsv.
+fn AtSpiRunActivate(appId String, pathCsv String) i32 {
+    AtSpiHelperActivate(appId, pathCsv)
+}
+
+/// An object on the accessibility bus, as Atspi.Accessible names it.
+struct atspiNode {
+    name String
+    path String
+}
+
+fn atspiAccessible() String { "org.a11y.atspi.Accessible" }
+
+fn atspiCall(bus sinty.Bus, node atspiNode, iface String, method String, parameters sinty.Variant) Option<sinty.Variant> {
+    const reply = bus.CallSync(node.name, node.path, iface, method, parameters, 1000) else { return .None }
+    if reply.Len() == 0 return .None
+    .Some(reply.At(0))
+}
+
+fn atspiNodeOf(value sinty.Variant) Option<atspiNode> {
+    if value.Len() < 2 return .None
+    const path = value.At(1).Text()
+    if path == "" || path == "/org/a11y/atspi/null" return .None
+    .Some(atspiNode { name = value.At(0).Text() path = path })
+}
+
+fn atspiChildCount(bus sinty.Bus, node atspiNode) i32 {
+    const boxed = atspiCall(bus, node, "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText(atspiAccessible()), sinty.VariantText("ChildCount"))) else { return 0 }
+    if boxed.Is("v") return boxed.At(0).Int32()
+    boxed.Int32()
+}
+
+fn atspiName(bus sinty.Bus, node atspiNode) String {
+    const boxed = atspiCall(bus, node, "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText(atspiAccessible()), sinty.VariantText("Name"))) else { return "" }
+    if boxed.Is("v") return boxed.At(0).Text()
+    boxed.Text()
+}
+
+fn atspiChild(bus sinty.Bus, node atspiNode, index i32) Option<atspiNode> {
+    const found = atspiCall(bus, node, atspiAccessible(), "GetChildAtIndex", sinty.VariantTuple1(sinty.VariantInt32(index))) else { return .None }
+    atspiNodeOf(found)
+}
+
+fn atspiRole(bus sinty.Bus, node atspiNode) u32 {
+    const found = atspiCall(bus, node, atspiAccessible(), "GetRole", sinty.VariantTuple0()) else { return 0 }
+    found.Uint32()
+}
+
+fn atspiRoleMenuBar() u32 { 34 }
+
+fn atspiRoleSeparator() u32 { 50 }
+
+/// The frame, dialog and window roles.
+fn atspiIsWindow(role u32) bool { role == 23 || role == 16 || role == 69 }
+
+/// The menu, popup menu and menu item roles.
+fn atspiIsMenuEntry(role u32) bool {
+    role == 33 || role == 41 || role == 35 || role == 8 || role == 45 || role == 59
+}
+
+fn atspiFindApp(bus sinty.Bus, appId String) Option<atspiNode> {
+    const desktop = atspiNode { name = "org.a11y.atspi.Registry" path = "/org/a11y/atspi/accessible/root" }
+    const count = atspiChildCount(bus, desktop)
+    var index = 0
+    while index < count {
+        const candidate = atspiChild(bus, desktop, index)
+        index += 1
+        const app = candidate else { continue }
+        const name = atspiName(bus, app)
+        if name != "" && AtSpiMatchesAppId(name, appId) return .Some(app)
+    }
+    .None
+}
+
+fn atspiFindMenuBar(bus sinty.Bus, node atspiNode, depth i32, path String, &foundPath String) Option<atspiNode> {
+    if depth > 6 return .None
+    if atspiRole(bus, node) == atspiRoleMenuBar() {
+        foundPath = text.Copy(path)
+        return .Some(atspiNode { name = text.Copy(node.name) path = text.Copy(node.path) })
+    }
+    const count = atspiChildCount(bus, node)
+    var index = 0
+    while index < count {
+        const here = path + "," + format.I32(index)
+        const candidate = atspiChild(bus, node, index)
+        index += 1
+        const child = candidate else { continue }
+        match atspiFindMenuBar(bus, child, depth + 1, here, &foundPath) {
+            Some(bar): { return .Some(bar) }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn atspiSerializeChildren(bus sinty.Bus, node atspiNode, path String, &out String) i32 {
+    var lines = 0
+    const count = atspiChildCount(bus, node)
+    var index = 0
+    while index < count {
+        const here = path + "," + format.I32(index)
+        const candidate = atspiChild(bus, node, index)
+        index += 1
+        const child = candidate else { continue }
+        const role = atspiRole(bus, child)
+        if role == atspiRoleSeparator() {
+            out += "s\n"
+            lines += 1
+            continue
+        }
+        if !atspiIsMenuEntry(role) continue
+        const label = atspiName(bus, child)
+        var nested = ""
+        const inner = atspiSerializeChildren(bus, child, here, &nested)
+        if inner > 0 && label == "" {
+            out += nested
+            lines += inner
+            continue
+        }
+        if label == "" continue
+        const encoded = bytes.EncodeBase64(bytes.FromText(label)) else { continue }
+        if inner > 0 {
+            out += "m|" + encoded + "|" + format.I32(inner) + "\n" + nested
+        } else {
+            out += "i|" + encoded + "|" + here + "\n"
+        }
+        lines += 1
+    }
+    lines
+}
+
+/// AtSpiHelperScan prints the first menu bar of the app that has entries.
+fn AtSpiHelperScan(appId String) i32 {
+    const bus = sinty.AccessibilityBus() else { return 0 }
+    const app = atspiFindApp(bus, appId) else { return 0 }
+    const count = atspiChildCount(bus, app)
+    var index = 0
+    while index < count {
+        const base = format.I32(index)
+        const candidate = atspiChild(bus, app, index)
+        index += 1
+        const window = candidate else { continue }
+        if !atspiIsWindow(atspiRole(bus, window)) continue
+        var path = ""
+        const bar = atspiFindMenuBar(bus, window, 0, base, &path) else { continue }
+        var out = ""
+        const top = atspiSerializeChildren(bus, bar, path, &out)
+        if top == 0 continue
+        discard io.WriteStdoutText(format.I32(top) + "\n" + out)
+        return 0
+    }
+    0
+}
+
+/// AtSpiHelperActivate walks to the item at a comma separated path of child indexes and activates it.
+fn AtSpiHelperActivate(appId String, pathCsv String) i32 {
+    const bus = sinty.AccessibilityBus() else { return 1 }
+    const app = atspiFindApp(bus, appId) else { return 1 }
+    var node = app
+    const steps = gio.StrSplit(pathCsv, ",")
+    var index = 0
+    while index < steps.Len() {
+        const step = col.TextAt(steps, index)
+        index += 1
+        if step == "" continue
+        const next = atspiChild(bus, node, sinty.ParseInt(step)) else { return 1 }
+        node = next
+    }
+    if atspiCall(bus, node, "org.a11y.atspi.Action", "DoAction", sinty.VariantTuple1(sinty.VariantInt32(0))).IsNone() return 1
+    0
+}
+
+/// AtSpiMatchesAppId checks whether an AT-SPI application name matches an appId.
+fn AtSpiMatchesAppId(appName String, appId String) bool {
+    const ln = shellStrTrim(shellStrLower(appName))
+    const lid = shellStrLower(appId)
+    if ln == lid { return true }
+    const parts = gio.StrSplit(lid, ".")
+    if parts.Len() > 0 {
+        const last = col.TextAt(parts, parts.Len() - 1)
+        if ln == last || shellStrStartsWith(ln, last) || shellStrStartsWith(last, ln) { return true }
+    }
+    if shellStrContains(lid, ln) && shellStrLen(ln) >= 3 { return true }
+    const lnNoSpace = shellStrReplace(ln, " ", "")
+    const lidNoDot = shellStrReplace(lid, ".", "")
+    if shellStrLen(lnNoSpace) >= 4 && (shellStrContains(lidNoDot, lnNoSpace) || shellStrContains(lid, lnNoSpace)) {
+        return true
+    }
+    false
+}

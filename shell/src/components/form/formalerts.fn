@@ -1,0 +1,195 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+
+/// The code a radio last showed, so that one request asks once.
+@threadlocal
+var formCarCode String = ""
+
+methods FormShell {
+    fn update(self, change fn(&formShellState) void) void {
+        const key = text.Copy(self.id)
+        formShells.Edit(fn(&table col.Map<formShellState>) void capture(key, change) { discard table.Edit(key, change) })
+    }
+
+    /// Follows the doorbell, the car link and the answers to their notifications.
+    fn watchAlerts(self) void {
+        const bellShell = self.share()
+        discard services.HomeHubOnDoorbell(services.HomeHubDefault(), fn(camera Option<services.HomeDevice>, snapshot String) void capture($bellShell) {
+            bellShell.onDoorbell(camera, snapshot)
+        })
+        const answerShell = self.share()
+        const mgr = SystemMonitor {}.Notifications()
+        discard mgr.OnActionInvoked(fn(answer NotificationAnswer) void capture($answerShell) {
+            answerShell.onDoorbellAnswer(answer.Id, answer.Value)
+            answerShell.onCarAnswer(answer.Id, answer.Value)
+        })
+        const bus = sinty.SessionBus() else { return }
+        const linkShell = self.share()
+        const linkBus = bus.Share()
+        discard services.WatchCarLink(bus, fn(changed Option<sinty.Variant>) void capture($linkShell) {
+            match changed {
+                Some(values): linkShell.onCarLink(services.TextOf(values, "PairingCode", formCarCode.With(fn(code String) String { text.Copy(code) })), services.TextOf(values, "PairingName", ""))
+                None: {}
+            }
+        })
+        const kitShell = self.share()
+        discard services.WatchCarKit(bus, fn(name String, address String, who String, kind String) void capture($kitShell) {
+            if name == "AccessRequested" { kitShell.onCarAccess(address, who, kind) }
+        })
+        const seenShell = self.share()
+        discard bus.WatchNameWith(services.CarLinkRemote().Name, fn(name String, owner String) void capture($seenShell, $linkBus) {
+            discard name
+            discard owner
+            const shell = seenShell.share()
+            services.ReadCarLink(linkBus, fn(found Option<services.CarLinkState>) void capture($shell) {
+                match found {
+                    Some(link): shell.onCarLink(link.PairingCode, link.PairingName)
+                    None: {}
+                }
+            })
+        }, fn(name String) void {
+            discard name
+            formCarCode.Edit(fn(&code String) void { code = "" })
+        })
+    }
+
+    fn hasSmartHome(self) bool {
+        var found = false
+        self.update(fn(&state formShellState) void capture(&found) {
+            state.screens.Each(fn(index i32, screen formScreen) void capture(&found) {
+                discard index
+                if screen.smart.IsSome() { found = true }
+            })
+        })
+        found
+    }
+
+    fn onDoorbell(self, camera Option<services.HomeDevice>, snapshot String) void {
+        if self.hasSmartHome() return
+        var picture = text.Copy(snapshot)
+        var cameraId = ""
+        var cameraName = ""
+        match camera {
+            Some(found): {
+                if picture == "" { picture = text.Copy(found.Snapshot) }
+                cameraId = text.Copy(found.Id)
+                cameraName = text.Copy(found.Name)
+            }
+            None: {}
+        }
+        var hints = sinty.NewVariantBuilder("a{sv}")
+        if picture != "" { hints.AddEntry("image-path", sinty.VariantText(picture)) }
+        hints.AddEntry("urgency", sinty.VariantByte(2))
+        hints.AddEntry("category", sinty.VariantText("call.incoming"))
+        var answers = col.NewVec<String>()
+        match services.HomeHubDoorFor(services.HomeHubDefault(), camera) {
+            Some(door): {
+                answers.Push("unlock")
+                answers.Push(gio.StrdupPrintf(gio.Gettext("Unlock %s"), [gio.PrintfS(door.Name)]))
+            }
+            None: {}
+        }
+        var note u32 = 0
+        self.update(fn(&state formShellState) void capture(cameraId, &note) {
+            state.doorbellCamera = text.Copy(cameraId)
+            note = state.doorbellNote
+        })
+        const mgr = SystemMonitor {}.Notifications()
+        const shown = mgr.Notify(gio.Gettext("Home"), note, "go-home-symbolic", gio.Gettext("Someone is at the door"), cameraName, answers, hints.End(), 60000)
+        self.update(fn(&state formShellState) void capture(shown) { state.doorbellNote = shown })
+    }
+
+    fn onDoorbellAnswer(self, id u32, answer String) void {
+        var note u32 = 0
+        var cameraId = ""
+        self.update(fn(&state formShellState) void capture(&note, &cameraId) {
+            note = state.doorbellNote
+            cameraId = text.Copy(state.doorbellCamera)
+        })
+        if id != note || answer != "unlock" return
+        const hub = services.HomeHubDefault()
+        const camera = if cameraId != "" { services.HomeHubDevice(hub, cameraId) } else { .None }
+        const door = services.HomeHubDoorFor(hub, camera) else { return }
+        smartHomeUnlock(door)
+    }
+
+    fn onCarLink(self, code String, name String) void {
+        const before = formCarCode.With(fn(held String) String { text.Copy(held) })
+        formCarCode.Edit(fn(&held String) void capture(code) { held = text.Copy(code) })
+        if code == "" || text.Equal(code, before) return
+        const spaced = if shellStrLen(code) == 6 { shellStrSlice(code, 0, 3) + " " + shellStrSlice(code, 3, 6) } else { text.Copy(code) }
+        var answers = col.NewVec<String>()
+        answers.Push("car-pair")
+        answers.Push(gio.Gettext("Pair"))
+        answers.Push("car-refuse")
+        answers.Push(gio.Gettext("Refuse"))
+        var note u32 = 0
+        self.update(fn(&state formShellState) void capture(code, &note) {
+            state.carCode = text.Copy(code)
+            note = state.carPairingNote
+        })
+        const shown = formCarNotify(note, gio.StrdupPrintf(gio.Gettext("Pair with %s?"), [gio.PrintfS(name)]),
+            gio.StrdupPrintf(gio.Gettext("Code %s. Confirm only if the radio shows the same code."), [gio.PrintfS(spaced)]), $answers, 2, 120000)
+        self.update(fn(&state formShellState) void capture(shown) { state.carPairingNote = shown })
+    }
+
+    fn onCarAccess(self, address String, name String, kind String) void {
+        const who = if name != "" { text.Copy(name) } else { text.Copy(address) }
+        var note u32 = 0
+        self.update(fn(&state formShellState) void capture(address, kind, &note) {
+            state.carAddress = text.Copy(address)
+            state.carKind = text.Copy(kind)
+            note = state.carAccessNote
+        })
+        var answers = col.NewVec<String>()
+        answers.Push("car-allow")
+        answers.Push(gio.Gettext("Allow"))
+        answers.Push("car-deny")
+        answers.Push(gio.Gettext("Don't Allow"))
+        const asks = if kind == "messages" { gio.Gettext("%s asks for your messages") } else { gio.Gettext("%s asks for your contacts and calls") }
+        const shown = formCarNotify(note, gio.StrdupPrintf(asks, [gio.PrintfS(who)]), gio.Gettext("The car asks again after you allow it."), $answers, 1, 60000)
+        self.update(fn(&state formShellState) void capture(shown) { state.carAccessNote = shown })
+    }
+
+    fn onCarAnswer(self, id u32, answer String) void {
+        var pairing u32 = 0
+        var access u32 = 0
+        var code = ""
+        var address = ""
+        var kind = ""
+        self.update(fn(&state formShellState) void capture(&pairing, &access, &code, &address, &kind) {
+            pairing = state.carPairingNote
+            access = state.carAccessNote
+            code = text.Copy(state.carCode)
+            address = text.Copy(state.carAddress)
+            kind = text.Copy(state.carKind)
+        })
+        if id == pairing && answer == "car-pair" { formCarCall(services.CarLinkRemote(), "ConfirmPairing", sinty.VariantTuple1(sinty.VariantText(code))) }
+        if id == pairing && answer == "car-refuse" { formCarCall(services.CarLinkRemote(), "RejectPairing", sinty.VariantTuple0()) }
+        if id == access && (answer == "car-allow" || answer == "car-deny") {
+            formCarCall(services.CarKitRemote(), "SetAccess", sinty.VariantTuple3(sinty.VariantText(address), sinty.VariantText(kind),
+                sinty.VariantText(if answer == "car-allow" { "allow" } else { "deny" })))
+        }
+    }
+}
+
+fn formCarNotify(replaces u32, title String, body String, $answers col.Vec<String>, urgency u8, patience i32) u32 {
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    hints.AddEntry("urgency", sinty.VariantByte(urgency))
+    const mgr = SystemMonitor {}.Notifications()
+    mgr.Notify(gio.Gettext("Car"), replaces, "sinty-car-symbolic", title, body, answers, hints.End(), patience)
+}
+
+fn formCarCall(remote services.Remote, method String, parameters sinty.Variant) void {
+    const bus = sinty.SessionBus() else { return }
+    bus.CallWith(remote.Name, remote.Path, remote.Interface, method, parameters, 0, 10000, fn(reply Option<sinty.Variant>, failure String) void {
+        discard reply
+        if failure != "" { sit.Warning("", "Car link: " + failure) }
+    })
+}

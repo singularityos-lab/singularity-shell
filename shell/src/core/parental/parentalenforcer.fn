@@ -1,0 +1,302 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.parental as parental
+import sinty.services as services
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.text
+
+fn parentalCheckSeconds() u32 { 20 }
+fn parentalRelockSeconds() i64 { 60 }
+
+struct parentalEnforcerState {
+    constructed bool
+    store parental.FilePolicyStore
+    policy parental.Policy
+    policyData String
+    checkId u32
+    warnedKey String
+    stoppedKey String
+    lastLock i64
+    policyChanged sinty.Handlers
+}
+
+@threadlocal
+var parentalEnforcer parentalEnforcerState = parentalEnforcerState {
+    constructed = false
+    store = parental.FilePolicyStore { Directory = "" Command = "" }
+    policy = parental.NewPolicy("")
+    policyData = ""
+    checkId = 0
+    warnedKey = ""
+    stoppedKey = ""
+    lastLock = 0
+    policyChanged = sinty.NewHandlers()
+}
+
+/// ParentalEnforcer.
+struct ParentalEnforcer {}
+
+/// ParentalEnforcer.get_default.
+fn ParentalEnforcerDefault() ParentalEnforcer {
+    const constructed = parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed {
+        const config = parental.ConfigDefault()
+        const store = parental.FilePolicyStore { Directory = config.PolicyDirectory() Command = "" }
+        const policy = store.Load(gio.GetUserName())
+        const data = policy.ToData()
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) void capture($store, $policy, $data) {
+            s.store = parental.FilePolicyStore { Directory = text.Copy(store.Directory) Command = text.Copy(store.Command) }
+            s.policy = policy.Copy()
+            s.policyData = text.Copy(data)
+        })
+    }
+    ParentalEnforcer {}
+}
+
+fn parentalSend(summary String, body String) void {
+    var hints = col.NewMap<sinty.Variant>()
+    hints.Set("urgency", sinty.VariantByte(1))
+    discard SystemMonitorDefault().Notifications().Notify(gio.Gettext("Parental Controls"), 0,
+        "preferences-system-time-symbolic", summary, body, col.NewVec<String>(), NotificationHints(hints), -1)
+}
+
+fn parentalNotifyDenied(appName String) void {
+    sit.Message("", "ParentalEnforcer: launch of " + appName + " denied by parental controls")
+    parentalSend(gio.Gettext("App Not Allowed"),
+        gio.StrdupPrintf(gio.Gettext("Parental controls block %s on this account."), [gio.PrintfS(appName)]))
+}
+
+fn parentalNotifyKiosk(appName String) void {
+    const kioskName = KioskModeDefault().AppName()
+    sit.Message("", "ParentalEnforcer: launch of " + appName + " denied, this device runs " + kioskName + " only")
+    var hints = col.NewMap<sinty.Variant>()
+    hints.Set("urgency", sinty.VariantByte(1))
+    discard SystemMonitorDefault().Notifications().Notify(gio.Gettext("Your Organization"), 0,
+        "system-lock-screen-symbolic", gio.Gettext("App Not Available"),
+        gio.StrdupPrintf(gio.Gettext("This device runs only %s."), [gio.PrintfS(kioskName)]),
+        col.NewVec<String>(), NotificationHints(hints), -1)
+}
+
+fn parentalOptionText(value Option<String>, fallback String) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: text.Copy(fallback)
+    }
+}
+
+methods ParentalEnforcer {
+    /// ParentalEnforcer.policy_changed.
+    fn OnPolicyChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.policyChanged.Add($callback)
+        })
+    }
+
+    fn emitPolicyChanged(self) void {
+        const handlers = parentalEnforcer.Edit(fn(&s parentalEnforcerState) sinty.HandlerBatch { s.policyChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.policyChanged.Restore($restored)
+        })
+    }
+
+    /// ParentalEnforcer.policy.
+    fn Policy(self) parental.Policy {
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) parental.Policy { s.policy.Copy() })
+    }
+
+    /// ParentalEnforcer.hides.
+    fn Hides(self, appId Option<String>) bool {
+        if !KioskModeDefault().Permits(appId) return true
+        const id = match appId {
+            Some(found): text.Copy(found)
+            None: { return self.blocks("") }
+        }
+        self.blocks(id)
+    }
+
+    fn blocks(self, appId String) bool {
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool capture(appId) { s.policy.BlocksApp(appId) })
+    }
+
+    /// ParentalEnforcer.allows.
+    fn Allows(self, info Option<gio.AppInfo>) bool {
+        const app = match info {
+            Some(found): gio.CloneAppInfo(found)
+            None: { return true }
+        }
+        if !KioskModeDefault().Permits(app.GetId()) {
+            parentalNotifyKiosk(app.GetDisplayName())
+            return false
+        }
+        const id = parentalOptionText(app.GetId(), "")
+        if !self.blocks(id) return true
+        parentalNotifyDenied(app.GetDisplayName())
+        false
+    }
+
+    /// ParentalEnforcer.allows_command.
+    fn AllowsCommand(self, command String) bool {
+        if KioskModeDefault().Active() {
+            parentalNotifyKiosk(command)
+            return false
+        }
+        const policy = self.Policy()
+        if policy.BlockedApps.Len() == 0 return true
+        const argv = gio.ShellParseArgv(command) else { return true }
+        if argv.Len() == 0 return true
+        const name = gio.PathBasename(col.TextAt(argv, 0))
+        var index = 0
+        while index < policy.BlockedApps.Len() {
+            const id = policy.BlockedApps.At(index)
+            index += 1
+            const info = gio.NewDesktopAppInfo(id + ".desktop") else { continue }
+            const exe = info.GetExecutable() else { continue }
+            if gio.PathBasename(exe) == name {
+                parentalNotifyDenied(info.GetDisplayName())
+                return false
+            }
+        }
+        true
+    }
+
+    /// ParentalEnforcer.start.
+    fn Start(self) void {
+        if parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool { s.checkId != 0 }) return
+        const enforcer = ParentalEnforcer {}
+        discard AppSystemDefault().OnAppOpened(fn(handle String, appId String) void capture(enforcer) {
+            const info = AppSystemDefault().ResolveAppForId(appId)
+            var id = text.Copy(appId)
+            var displayName = text.Copy(appId)
+            match info {
+                Some(found): {
+                    match found.GetId() {
+                        Some(resolved): { id = resolved }
+                        None: {}
+                    }
+                    displayName = found.GetDisplayName()
+                }
+                None: {}
+            }
+            if !KioskModeDefault().Permits(.Some(text.Copy(appId))) {
+                sit.Message("", "ParentalEnforcer: closing a window of " + appId + ", this device runs " + KioskModeDefault().AppName() + " only")
+                wayland.CloseWindow(handle)
+                return
+            }
+            const policy = enforcer.Policy()
+            if !policy.BlocksApp(id) && !policy.BlocksApp(appId) return
+            sit.Message("", "ParentalEnforcer: closing a window of blocked app " + appId)
+            wayland.CloseWindow(handle)
+            parentalNotifyDenied(displayName)
+        })
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), parentalCheckSeconds(), fn() bool capture(enforcer) {
+            enforcer.check()
+            true
+        })
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) void capture(id) { s.checkId = id })
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(enforcer) {
+            enforcer.check()
+            false
+        })
+        var state = "not set"
+        if self.Policy().IsActive() { state = "active" }
+        sit.Message("", "ParentalEnforcer: policy for " + gio.GetUserName() + " is " + state)
+    }
+
+    /// ParentalEnforcer.reload.
+    fn Reload(self) void {
+        const store = parentalEnforcer.Edit(fn(&s parentalEnforcerState) parental.FilePolicyStore {
+            parental.FilePolicyStore { Directory = text.Copy(s.store.Directory) Command = text.Copy(s.store.Command) }
+        })
+        const fresh = store.Load(gio.GetUserName())
+        const data = fresh.ToData()
+        const same = parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool capture(data) { text.Equal(s.policyData, data) })
+        if same return
+        const blocked = fresh.BlockedApps.Len()
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) void capture($data, $fresh) {
+            s.policyData = text.Copy(data)
+            s.policy = fresh.Copy()
+        })
+        sit.Message("", gio.StrdupPrintf("ParentalEnforcer: policy reloaded, %d blocked apps", [gio.PrintfD(i64.From(blocked))]))
+        self.emitPolicyChanged()
+    }
+
+    fn check(self) void {
+        self.Reload()
+        const policy = self.Policy()
+        if policy.DailyLimitMinutes <= 0 && !policy.BedtimeEnabled return
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const minute = now.GetHour() * 60 + now.GetMinute()
+        const used = ScreenTimeTrackerDefault().TodaySeconds()
+        const verdict = policy.Evaluate(minute, used)
+        const day = parental.DayKey(now)
+        match verdict {
+            Warning: self.warn(policy, minute, used, day)
+            LimitReached: self.stop(verdict, day)
+            Bedtime: self.stop(verdict, day)
+            Allowed: {}
+        }
+    }
+
+    fn warn(self, policy parental.Policy, minute i32, used i64, day String) void {
+        var suffix = "-limit"
+        if policy.InBedtime(minute + policy.WarningMinutes) { suffix = "-bed" }
+        const key = day + suffix
+        const already = parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool capture(key) {
+            if text.Equal(s.warnedKey, key) return true
+            s.warnedKey = text.Copy(key)
+            false
+        })
+        if already return
+        const left = policy.SecondsLeft(used)
+        const bed = policy.MinutesUntilBedtime(minute)
+        var minutes = bed
+        if left >= 0 { minutes = parentalMinutes(left) }
+        if bed > 0 && (minutes < 0 || bed < minutes) { minutes = bed }
+        sit.Message("", gio.StrdupPrintf("ParentalEnforcer: %d minutes of screen time left", [gio.PrintfD(i64.From(minutes))]))
+        const count = u64.From(minutes) else { 0 }
+        parentalSend(gio.Gettext("Screen Time Almost Up"),
+            gio.StrdupPrintf(gio.Ngettext("%d minute left. Save your work.", "%d minutes left. Save your work.", count), [gio.PrintfD(i64.From(minutes))]))
+    }
+
+    fn stop(self, verdict parental.Verdict, day String) void {
+        const bedtime = verdict == .Bedtime
+        var reason = "limit"
+        if bedtime { reason = "bedtime" }
+        const key = day + reason
+        const fresh = parentalEnforcer.Edit(fn(&s parentalEnforcerState) bool capture(key) {
+            if text.Equal(s.stoppedKey, key) return false
+            s.stoppedKey = text.Copy(key)
+            true
+        })
+        if fresh {
+            var summary = gio.Gettext("Screen Time Is Up")
+            if bedtime { summary = gio.Gettext("It's Bedtime") }
+            parentalSend(summary, gio.Gettext("The screen locks now. Administrators can change limits in Settings."))
+        }
+        const mono = gio.GetMonotonicTime() / 1000000
+        const lastLock = parentalEnforcer.Edit(fn(&s parentalEnforcerState) i64 { s.lastLock })
+        if lastLock != 0 && mono - lastLock < parentalRelockSeconds() return
+        if ScreenTimeTrackerSessionLocked() return
+        parentalEnforcer.Edit(fn(&s parentalEnforcerState) void capture(mono) { s.lastLock = mono })
+        sit.Message("", "ParentalEnforcer: locking the session (" + reason + ")")
+        services.SessionManagerDefault().LockScreen()
+    }
+}
+
+fn parentalMinutes(seconds i64) i32 {
+    const rounded = i32.From((seconds + 59) / 60) else { return 2147483647 }
+    rounded
+}

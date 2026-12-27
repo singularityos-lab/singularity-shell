@@ -1,0 +1,560 @@
+package shell
+
+import sit.gio as gio
+import sinty
+import sinty.numeric as numeric
+import sinty.wayland as wl
+import sit
+import sinty.collections as col
+import std.text as text
+
+fn recentsCloseSwipe() f64 { 120.0 }
+fn recentsSwipeDecide() f64 { 4.0 }
+fn recentsCardRatio() f64 { 0.62 }
+fn recentsCardMaxWidth() i32 { 420 }
+fn recentsTvCardWidth() i32 { 440 }
+fn recentsShotRadius() f64 { 16.0 }
+
+/// RecentsShot: a preview that covers its card from the top and keeps the corners round.
+struct recentsShot {
+    widget sit.CustomWidget
+
+    fn show(self, texture sit.Texture) void {
+        const key = sinty.WidgetKey(self.widget)
+        recentsForgetShot(key)
+        recentsShots.Edit(fn(&table col.Map<sit.Texture>) void capture(key, texture) { table.Set(key, texture) })
+        self.widget.QueueDraw()
+    }
+
+    fn texture(self) Option<sit.Texture> {
+        const key = sinty.WidgetKey(self.widget)
+        recentsShots.Edit(fn(&table col.Map<sit.Texture>) Option<sit.Texture> capture(key) {
+            var held Option<sit.Texture> = .None
+            discard table.Visit(key, fn(texture sit.Texture) void capture(&held) { held = .Some(texture) })
+            held
+        })
+    }
+
+    fn draw(self, snapshot sit.Snapshot, width i32, height i32) void {
+        const texture = self.texture() else { return }
+        const naturalWidth = f64.From(texture.GetWidth())
+        const naturalHeight = f64.From(texture.GetHeight())
+        if naturalWidth <= 0.0 || naturalHeight <= 0.0 return
+        const w = f64.From(width)
+        const h = f64.From(height)
+        const across = w / naturalWidth
+        const down = h / naturalHeight
+        const scale = if across > down { across } else { down }
+        snapshot.PushRoundedClip(0.0, 0.0, w, h, recentsShotRadius())
+        snapshot.Save()
+        snapshot.Translate((w - naturalWidth * scale) / 2.0, 0.0)
+        snapshot.AppendPaintable(texture, naturalWidth * scale, naturalHeight * scale)
+        snapshot.Restore()
+        snapshot.Pop()
+    }
+}
+
+@threadlocal
+var recentsShots col.Map<sit.Texture> = col.NewMap<sit.Texture>()
+
+fn recentsForgetShot(key String) void {
+    const old = recentsShots.Edit(fn(&table col.Map<sit.Texture>) Option<sit.Texture> capture(key) { table.Remove(key) })
+    const shot = old else { return }
+    sit.ReleasePaintable(shot)
+}
+
+/// new RecentsShot(width, height).
+fn newRecentsShot(width i32, height i32) recentsShot {
+    const widget = sit.NewCustomWidget("widget")
+    widget.SetOverflow(.Hidden)
+    widget.SetRequestMode(.ConstantSize)
+    widget.OnMeasure(fn(orientation sit.Orientation, forSize i32) sit.CustomMeasure capture(width, height) {
+        discard forSize
+        const size = if orientation == .Horizontal { width } else { height }
+        sit.CustomMeasure { Minimum = size Natural = size MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    const shot = recentsShot { widget = widget }
+    widget.OnDraw(fn(snapshot sit.Snapshot, w i32, h i32) void capture(shot) { shot.draw(snapshot, w, h) })
+    const key = sinty.WidgetKey(widget)
+    discard widget.OnDestroy(fn() void capture($key) {
+        recentsForgetShot(key)
+    })
+    shot
+}
+
+struct recentsSwitcherState {
+    page sit.Box
+    cards sit.Box
+    scroll sit.ScrolledWindow
+    empty sit.Label
+    closeAll sit.Button
+    stage sinty.MotionBin
+    cardWidth i32
+    cardHeight i32
+    closing bool
+    claimed bool
+    swiping Option<sinty.MotionBin>
+    monitor Option<sit.Monitor>
+    handles col.Map<String>
+    dismissed sinty.Handlers
+}
+
+@threadlocal
+var recentsSwitchers col.Map<recentsSwitcherState> = col.NewMap<recentsSwitcherState>()
+
+/// The widgets and measures of a switcher.
+struct recentsParts {
+    page sit.Box
+    cards sit.Box
+    scroll sit.ScrolledWindow
+    empty sit.Label
+    closeAll sit.Button
+    stage sinty.MotionBin
+    cardWidth i32
+    cardHeight i32
+    monitor Option<sit.Monitor>
+}
+
+/// RecentsSwitcher: the cards of the open apps, most recent first.
+struct RecentsSwitcher {
+    Window sit.ApplicationWindow
+
+    fn key(self) String { sinty.WidgetKey(self.Window) }
+
+    fn share(self) RecentsSwitcher { RecentsSwitcher { Window = self.Window } }
+
+    fn change(self, apply fn(&recentsSwitcherState) void) void {
+        const key = self.key()
+        recentsSwitchers.Edit(fn(&table col.Map<recentsSwitcherState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn parts(self) Option<recentsParts> {
+        var held Option<recentsParts> = .None
+        self.change(fn(&s recentsSwitcherState) void capture(&held) {
+            held = .Some(recentsParts {
+                page = s.page cards = s.cards scroll = s.scroll empty = s.empty closeAll = s.closeAll stage = s.stage
+                cardWidth = s.cardWidth cardHeight = s.cardHeight monitor = s.monitor
+            })
+        })
+        held
+    }
+
+    fn Destroy(self) void {
+        const key = self.key()
+        recentsSwitchers.Edit(fn(&table col.Map<recentsSwitcherState>) void capture(key) { discard table.Remove(key) })
+        const window = self.Window.AsWindow() else { return }
+        ReleaseWindowTree(window)
+    }
+
+    /// Signal dismissed.
+    fn OnDismissed(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some(handler)
+        self.change(fn(&s recentsSwitcherState) void capture(&pending) {
+            const callback = replace pending with .None else { return }
+            discard s.dismissed.Add($callback)
+        })
+    }
+
+    /// RecentsSwitcher.open.
+    fn Open(self, monitor Option<sit.Monitor>) void {
+        match monitor {
+            Some(target): sit.LayerSetMonitor(self.Window, target)
+            None: {}
+        }
+        self.change(fn(&s recentsSwitcherState) void capture(monitor) { s.monitor = monitor })
+        self.measureCards()
+        self.fill()
+        self.change(fn(&s recentsSwitcherState) void { s.closing = false })
+        self.Window.Present()
+        const parts = self.parts() else { return }
+        parts.stage.Widget.SetOpacity(0.0)
+        discard sinty.Tween(parts.stage, "opacity", 1.0, sinty.DurationMs(.Small), .Enter)
+        var shown = col.NewVec<sit.WidgetRef>()
+        var child = parts.cards.GetFirstChild()
+        while true {
+            const card = child else { break }
+            shown.Push(card)
+            child = card.GetNextSibling()
+        }
+        discard sinty.Cascade(shown, .ScaleFade, sinty.StaggerStep(), sinty.StaggerCap())
+        match parts.cards.GetFirstChild() {
+            Some(first): { discard first.GrabFocus() }
+            None: {}
+        }
+    }
+
+    /// RecentsSwitcher.dismiss.
+    fn Dismiss(self) void {
+        if !self.Window.GetVisible() return
+        var stage Option<sinty.MotionBin> = .None
+        self.change(fn(&s recentsSwitcherState) void capture(&stage) {
+            if s.closing return
+            s.closing = true
+            stage = .Some(s.stage)
+        })
+        const fading = stage else { return }
+        const fade = sinty.Tween(fading, "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+        const switcher = self.share()
+        fade.OnDone(fn() void capture(switcher, fading) {
+            var closing = false
+            switcher.change(fn(&s recentsSwitcherState) void capture(&closing) { closing = s.closing })
+            if !closing return
+            match switcher.Window.AsWindow() {
+                Some(window): CloseLayerWindow(window)
+                None: {}
+            }
+            fading.Widget.SetOpacity(1.0)
+            switcher.emitDismissed()
+        })
+    }
+
+    fn emitDismissed(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&s recentsSwitcherState) void capture(&batch) { batch = .Some(s.dismissed.Take()) })
+        const handlers = batch else { return }
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some($handlers)
+        self.change(fn(&s recentsSwitcherState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.dismissed.Restore($restored)
+        })
+    }
+
+    fn measureCards(self) void {
+        const display = sit.DisplayGetDefault() else { return }
+        var monitors = display.GetMonitors()
+        if monitors.Len() == 0 return
+        const parts = self.parts() else { return }
+        var target = parts.monitor
+        if target.IsNone() { target = monitors.At(0, fn(first sit.Monitor) sit.Monitor { first }) }
+        const monitor = target else { return }
+        const area = monitor.GetGeometry()
+        if area.Width <= 0 return
+        var width = sinty.TruncateToInt(f64.From(area.Width) * recentsCardRatio())
+        if width > recentsCardMaxWidth() { width = recentsCardMaxWidth() }
+        if sinty.FormFactorAt(.Some(monitor)) == .Tv { width = recentsTvCardWidth() }
+        const height = sinty.TruncateToInt(f64.From(width) * f64.From(area.Height) / f64.From(area.Width))
+        self.change(fn(&s recentsSwitcherState) void capture(width, height) {
+            s.cardWidth = width
+            s.cardHeight = height
+        })
+    }
+
+    fn fill(self) void {
+        const parts = self.parts() else { return }
+        sit.ReleaseChildren(parts.cards)
+        while true {
+            const old = parts.cards.GetFirstChild() else { break }
+            parts.cards.Remove(old)
+        }
+        self.change(fn(&s recentsSwitcherState) void { s.handles = col.NewMap<String>() })
+        var many = false
+        match sit.DisplayGetDefault() {
+            Some(display): {
+                var monitors = display.GetMonitors()
+                many = monitors.Len() > 1
+            }
+            None: {}
+        }
+        const windows = AppSystemDefault().GetMruWindows()
+        var count = 0
+        var index = 0
+        while index < windows.Len() {
+            var held Option<AppSystemWindow> = .None
+            windows.Visit(index, fn(window AppSystemWindow) void capture(&held) {
+                held = .Some(AppSystemWindow { key = text.Copy(window.key) })
+            })
+            index += 1
+            const window = held else { continue }
+            if many && !recentsShownOn(window.Handle(), parts.monitor) { continue }
+            parts.cards.Append(self.cardFor(window, parts.cardWidth, parts.cardHeight))
+            count += 1
+        }
+        parts.scroll.SetVisible(count > 0)
+        parts.closeAll.SetVisible(count > 0)
+        parts.empty.SetVisible(count == 0)
+    }
+
+    fn cardFor(self, window AppSystemWindow, width i32, height i32) sit.WidgetRef {
+        const box = sit.NewBox(.Vertical, 10)
+        box.AddCssClass("recents-card")
+        const head = sit.NewBox(.Horizontal, 8)
+        const icon = match window.Gicon() {
+            Some(found): sit.NewImageFromGicon($found)
+            None: sit.NewImageFromIconName(window.IconName())
+        }
+        icon.SetPixelSize(24)
+        const title = sit.NewLabel(window.Title())
+        title.SetEllipsize(.End)
+        title.SetXalign(0.0)
+        title.SetHexpand(true)
+        title.AddCssClass("recents-title")
+        head.Append(icon)
+        head.Append(title)
+        const shot = newRecentsShot(width, height)
+        shot.widget.AddCssClass("recents-shot")
+        PreviewCacheDefault().RequestKept(.Some(window.Handle()), width, height, fn(ready Option<sit.Texture>) void capture(shot) {
+            const texture = ready else { return }
+            if !shot.widget.AsWidget().IsAlive() {
+                sit.ReleasePaintable(texture)
+                return
+            }
+            shot.show(texture)
+        })
+        box.Append(head)
+        box.Append(shot.widget)
+        const motion = sinty.NewMotionBin(box)
+        motion.Widget.SetFocusable(true)
+        sinty.SetAccessibleLabel(motion.Widget, window.Title())
+        const key = sinty.WidgetKey(motion.Widget)
+        const handle = window.Handle()
+        self.change(fn(&s recentsSwitcherState) void capture(key, handle) { s.handles.Set(key, text.Copy(handle)) })
+
+        const switcher = self.share()
+        const click = sit.NewGestureClick()
+        discard click.OnReleased(fn(presses i32, x f64, y f64) void capture(switcher, motion) {
+            discard presses
+            discard x
+            discard y
+            switcher.openWindow(motion)
+        })
+        motion.Widget.AddController(click)
+        const keys = sit.NewEventControllerKey()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(switcher, motion) {
+            discard code
+            discard state
+            if keyval != 0xFF0D && keyval != 0xFF8D && keyval != 0x0020 return false
+            switcher.openWindow(motion)
+            true
+        })
+        motion.Widget.AddController(keys)
+        motion.Widget.AsWidget()
+    }
+
+    fn handleOf(self, card sinty.MotionBin) String {
+        const key = sinty.WidgetKey(card.Widget)
+        var found = ""
+        self.change(fn(&s recentsSwitcherState) void capture(key, &found) {
+            discard s.handles.Visit(key, fn(handle String) void capture(&found) { found = text.Copy(handle) })
+        })
+        found
+    }
+
+    fn openWindow(self, card sinty.MotionBin) void {
+        const handle = self.handleOf(card)
+        if handle != "" { wl.ActivateWindow(handle) }
+        self.Dismiss()
+    }
+
+    fn findCard(self, widget sit.WidgetRef) Option<sinty.MotionBin> {
+        const parts = self.parts() else { return .None }
+        var current = widget
+        while true {
+            const parent = current.GetParent() else { return .None }
+            if shellSameWidgetId(parent.Id(), parts.cards.Id()) return sinty.MotionBinFor(current)
+            current = parent
+        }
+        .None
+    }
+
+    fn swipeBegin(self, swipe sit.GestureDrag, x f64, y f64) void {
+        const parts = self.parts() else { return }
+        const card = match parts.page.Pick(x, y, 0) {
+            Some(picked): self.findCard(picked)
+            None: .None
+        }
+        self.change(fn(&s recentsSwitcherState) void capture(card) {
+            s.swiping = card
+            s.claimed = false
+        })
+        if card.IsNone() { swipe.SetState(.Denied) }
+    }
+
+    fn swiping(self) Option<sinty.MotionBin> {
+        var held Option<sinty.MotionBin> = .None
+        self.change(fn(&s recentsSwitcherState) void capture(&held) { held = s.swiping })
+        held
+    }
+
+    fn swipeUpdate(self, swipe sit.GestureDrag, dx f64, dy f64) void {
+        const card = self.swiping() else { return }
+        var claimed = false
+        var height = 0
+        self.change(fn(&s recentsSwitcherState) void capture(&claimed, &height) {
+            claimed = s.claimed
+            height = s.cardHeight
+        })
+        if !claimed {
+            const across = numeric.Abs(dx)
+            const along = numeric.Abs(dy)
+            if across < recentsSwipeDecide() && along < recentsSwipeDecide() return
+            if dy >= 0.0 || along < across {
+                self.change(fn(&s recentsSwitcherState) void { s.swiping = .None })
+                swipe.SetState(.Denied)
+                return
+            }
+            self.change(fn(&s recentsSwitcherState) void { s.claimed = true })
+            swipe.SetState(.Claimed)
+        }
+        const lifted = if dy < 0.0 { dy } else { 0.0 }
+        card.SetTranslateY(lifted)
+        var fade = -lifted / (f64.From(height) * 1.5)
+        if fade > 0.6 { fade = 0.6 }
+        card.Widget.SetOpacity(1.0 - fade)
+    }
+
+    fn swipeEnd(self, dy f64) void {
+        const card = self.swiping() else { return }
+        self.change(fn(&s recentsSwitcherState) void { s.swiping = .None })
+        if dy < -recentsCloseSwipe() {
+            self.fling(card)
+            return
+        }
+        discard sinty.SpringTo(card, "translate-y", 0.0, .Bouncy, .None)
+        discard sinty.Tween(card, "opacity", 1.0, sinty.DurationMs(.Small), .Enter)
+    }
+
+    fn fling(self, card sinty.MotionBin) void {
+        const parts = self.parts() else { return }
+        const handle = self.handleOf(card)
+        const out = sinty.Tween(card, "translate-y", -f64.From(parts.cardHeight + 200), sinty.DurationMs(.Medium), .Exit)
+        discard sinty.Tween(card, "opacity", 0.0, sinty.DurationMs(.Medium), .Exit)
+        const cards = parts.cards
+        const switcher = self.share()
+        out.OnDone(fn() void capture(switcher, card, cards, $handle) {
+            if handle != "" { wl.CloseWindow(handle) }
+            const widget = card.Widget.AsWidget()
+            const parent = widget.GetParent() else { return }
+            if !shellSameWidgetId(parent.Id(), cards.Id()) return
+            var next = widget.GetNextSibling()
+            if next.IsNone() { next = widget.GetPrevSibling() }
+            cards.Remove(widget)
+            match next {
+                Some(other): { discard other.GrabFocus() }
+                None: {}
+            }
+            if cards.GetFirstChild().IsNone() { switcher.Dismiss() }
+        })
+    }
+
+    fn flingAll(self) void {
+        const parts = self.parts() else { return }
+        const cards = parts.cards
+        const switcher = self.share()
+        var position u32 = 0
+        var child = cards.GetFirstChild()
+        while true {
+            const widget = child else { break }
+            child = widget.GetNextSibling()
+            const card = sinty.MotionBinFor(widget) else { continue }
+            const delay = sinty.StaggerDelay(position, sinty.StaggerStep(), sinty.StaggerCap())
+            position += 1
+            discard sit.AddTimeout(sit.PriorityDefault(), delay + 1, fn() bool capture(switcher, card, cards) {
+                match card.Widget.AsWidget().GetParent() {
+                    Some(parent): { if shellSameWidgetId(parent.Id(), cards.Id()) { switcher.fling(card) } }
+                    None: {}
+                }
+                false
+            })
+        }
+    }
+
+    fn keyPressed(self, keyval u32) bool {
+        if keyval == 0xFF1B || keyval == 0xFF08 {
+            self.Dismiss()
+            return true
+        }
+        if keyval != 0xFF52 return false
+        const focus = self.Window.GetFocus() else { return false }
+        const card = self.findCard(focus) else { return false }
+        self.fling(card)
+        true
+    }
+}
+
+fn recentsShownOn(handle String, monitor Option<sit.Monitor>) bool {
+    const wanted = monitor else { return true }
+    const shown = wl.WindowMonitor(handle) else { return false }
+    shown.Id() == wanted.Id()
+}
+
+/// new RecentsSwitcher(app).
+fn NewRecentsSwitcher(app sit.Application) RecentsSwitcher {
+    const window = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(window)
+    sit.UpdateAccessibleText(window, .Label, gio.Gettext("Recent Apps"))
+    sit.LayerSetNamespace(window, "singularity-recents")
+    sit.LayerSetLayer(window, .Overlay)
+    sit.LayerSetAnchor(window, .Top, true)
+    sit.LayerSetAnchor(window, .Bottom, true)
+    sit.LayerSetAnchor(window, .Left, true)
+    sit.LayerSetAnchor(window, .Right, true)
+    sit.LayerSetExclusiveZone(window, -1)
+    sit.LayerSetKeyboardMode(window, .Exclusive)
+    window.AddCssClass("singularity")
+    window.AddCssClass("singularity-shell")
+    window.AddCssClass("recents")
+
+    const page = sit.NewBox(.Vertical, 0)
+    page.AddCssClass("recents-page")
+    const cards = sit.NewBox(.Horizontal, 18)
+    cards.AddCssClass("recents-cards")
+    cards.SetValign(.Center)
+    cards.SetHalign(.Center)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.External, .Never)
+    scroll.SetVexpand(true)
+    scroll.SetChild(cards)
+    const empty = sit.NewLabel(gio.Gettext("No Recent Apps"))
+    empty.AddCssClass("recents-empty")
+    empty.SetVexpand(true)
+    const closeAll = sit.NewButtonWithLabel(gio.Gettext("Close All"))
+    closeAll.AddCssClass("recents-close-all")
+    closeAll.SetHalign(.Center)
+    page.Append(scroll)
+    page.Append(empty)
+    page.Append(closeAll)
+    const stage = sinty.NewMotionBin(page)
+    window.SetChild(stage.Widget)
+
+    const switcher = RecentsSwitcher { Window = window }
+    const key = switcher.key()
+    recentsSwitchers.Edit(fn(&table col.Map<recentsSwitcherState>) void capture(key, page, cards, scroll, empty, closeAll, stage) {
+        table.Set(key, recentsSwitcherState {
+            page = page cards = cards scroll = scroll empty = empty closeAll = closeAll stage = stage
+            cardWidth = 260 cardHeight = 460 closing = false claimed = false
+            swiping = .None monitor = .None handles = col.NewMap<String>() dismissed = sinty.NewHandlers()
+        })
+    })
+    discard closeAll.OnClicked(fn() void capture(switcher) { switcher.flingAll() })
+
+    const tap = sit.NewGestureClick()
+    discard tap.OnReleased(fn(presses i32, x f64, y f64) void capture(switcher, page, scroll, cards, empty) {
+        discard presses
+        const picked = page.Pick(x, y, 0) else { return }
+        const id = picked.Id()
+        if shellSameWidgetId(id, page.Id()) || shellSameWidgetId(id, scroll.Id()) || shellSameWidgetId(id, cards.Id()) || shellSameWidgetId(id, empty.Id()) {
+            switcher.Dismiss()
+        }
+    })
+    page.AddController(tap)
+
+    const swipe = sit.NewGestureDrag()
+    swipe.SetPropagationPhase(.Capture)
+    discard swipe.OnDragBegin(fn(x f64, y f64) void capture(switcher, swipe) { switcher.swipeBegin(swipe, x, y) })
+    discard swipe.OnDragUpdate(fn(dx f64, dy f64) void capture(switcher, swipe) { switcher.swipeUpdate(swipe, dx, dy) })
+    discard swipe.OnDragEnd(fn(dx f64, dy f64) void capture(switcher) {
+        discard dx
+        switcher.swipeEnd(dy)
+    })
+    page.AddController(swipe)
+
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(switcher) {
+        discard code
+        discard state
+        switcher.keyPressed(keyval)
+    })
+    window.AddController(keys)
+    switcher
+}

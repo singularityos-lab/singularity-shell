@@ -1,0 +1,403 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import sinty.wayland as wl
+import std.text as text
+
+/// PulseService.SCHEMA.
+fn PulseServiceSchema() String { "dev.sinty.desktop.pulse" }
+
+/// PulseService.KIND_APP.
+fn PulseServiceKindApp() String { "app" }
+
+/// PulseService.KIND_SHORTCUT.
+fn PulseServiceKindShortcut() String { "shortcut" }
+
+/// PulseService.KIND_MODE.
+fn PulseServiceKindMode() String { "mode" }
+
+struct pulseServiceStrokeEndedEvent {
+    Match Option<PulseMatch>
+    Cancelled bool
+}
+
+struct pulseServiceState {
+    constructed bool
+    supported bool
+    enabled bool
+    recording bool
+    settings Option<gio.Settings>
+    recognizer PulseRecognizer
+    store PulseStore
+    stroke PulseStroke
+    began sinty.Handlers
+    ended sinty.HandlersOf<pulseServiceStrokeEndedEvent>
+    recorded sinty.HandlersOf<col.Vec<PulsePoint>>
+}
+
+@threadlocal
+var pulseService pulseServiceState = pulseServiceState {
+    constructed = false
+    supported = false
+    enabled = false
+    recording = false
+    settings = .None
+    recognizer = PulseRecognizer { key = "" }
+    store = PulseStore { key = "" }
+    stroke = PulseStroke { key = "" }
+    began = sinty.NewHandlers()
+    ended = sinty.NewHandlersOf<pulseServiceStrokeEndedEvent>()
+    recorded = sinty.NewHandlersOf<col.Vec<PulsePoint>>()
+}
+
+fn pulseServiceCopyPoints(points col.Vec<PulsePoint>) col.Vec<PulsePoint> {
+    var copy = col.NewVec<PulsePoint>()
+    points.Each(fn(index i32, point PulsePoint) void capture(&copy) {
+        discard index
+        copy.Push(PulsePoint { X = point.X Y = point.Y })
+    })
+    copy
+}
+
+fn pulseServiceCopyGesture(gesture PulseGesture) PulseGesture {
+    var samples = col.NewVec<PulseSample>()
+    gesture.Samples.Each(fn(index i32, sample PulseSample) void capture(&samples) {
+        discard index
+        samples.Push(PulseSample { Points = pulseServiceCopyPoints(sample.Points) })
+    })
+    PulseGesture {
+        Id = text.Copy(gesture.Id)
+        Name = text.Copy(gesture.Name)
+        ActionKind = text.Copy(gesture.ActionKind)
+        ActionTarget = text.Copy(gesture.ActionTarget)
+        ActionLabel = text.Copy(gesture.ActionLabel)
+        Samples = samples
+    }
+}
+
+fn pulseServiceCopyMatch(matched PulseMatch) PulseMatch {
+    PulseMatch { Gesture = pulseServiceCopyGesture(matched.Gesture) Score = matched.Score }
+}
+
+fn pulseServiceCopyMatchOpt(matched Option<PulseMatch>) Option<PulseMatch> {
+    match matched {
+        Some(found): .Some(pulseServiceCopyMatch(found))
+        None: .None
+    }
+}
+
+fn pulseServiceStoreHandle() PulseStore {
+    pulseService.Edit(fn(&st pulseServiceState) PulseStore { st.store.share() })
+}
+
+fn pulseServiceRecognizerHandle() PulseRecognizer {
+    pulseService.Edit(fn(&st pulseServiceState) PulseRecognizer { st.recognizer.share() })
+}
+
+fn pulseServiceStrokeHandle() PulseStroke {
+    pulseService.Edit(fn(&st pulseServiceState) PulseStroke { st.stroke.share() })
+}
+
+fn pulseServiceReloadGestures() void {
+    pulseServiceStrokeHandle().SetGestures(pulseServiceStoreHandle().Gestures())
+}
+
+fn pulseServiceApplyTolerance() void {
+    var settingsOpt Option<gio.Settings> = .None
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&settingsOpt) {
+        settingsOpt = st.settings
+    })
+    match settingsOpt {
+        Some(settings): { pulseServiceRecognizerHandle().SetTolerance(settings.GetDouble("tolerance")) }
+        None: {}
+    }
+}
+
+fn pulseServiceConstruct() void {
+    pulseServiceReloadGestures()
+    discard pulseServiceStoreHandle().OnChanged(fn() void { pulseServiceReloadGestures() })
+    match gio.SettingsSchemaLookup(PulseServiceSchema()) {
+        Some(_): {
+            const settings = gio.NewSettings(PulseServiceSchema())
+            pulseService.Edit(fn(&st pulseServiceState) void capture(settings) { st.settings = .Some(settings) })
+            pulseServiceApplyTolerance()
+            discard settings.OnChanged("tolerance", fn(key String) void {
+                discard key
+                pulseServiceApplyTolerance()
+            })
+            discard settings.OnChanged("*", fn(key String) void {
+                discard key
+                pulseServiceApply()
+            })
+        }
+        None: {}
+    }
+}
+
+/// PulseService.get_default.
+fn PulseServiceDefault() PulseService {
+    const fresh = pulseService.Edit(fn(&st pulseServiceState) bool {
+        if st.constructed { return false }
+        st.constructed = true
+        const recognizer = NewPulseRecognizer()
+        const store = PulseStoreDefault()
+        const stroke = NewPulseStroke(recognizer)
+        st.recognizer = recognizer
+        st.store = store
+        st.stroke = stroke
+        true
+    })
+    if fresh { pulseServiceConstruct() }
+    PulseService {}
+}
+
+fn pulseServiceApply() void {
+    var settingsOpt Option<gio.Settings> = .None
+    var supported = false
+    var recording = false
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&settingsOpt, &supported, &recording) {
+        settingsOpt = st.settings
+        supported = st.supported
+        recording = st.recording
+    })
+    var on = false
+    var trigger u32 = 0
+    var sources u32 = 1
+    match settingsOpt {
+        Some(settings): {
+            on = settings.GetBoolean("enabled")
+            const parsedTrigger = u32.From(settings.GetEnum("trigger")) else { 0 }
+            trigger = parsedTrigger
+            if settings.GetBoolean("mouse") { sources = sources | 2 }
+        }
+        None: { sources = sources | 2 }
+    }
+    pulseService.Edit(fn(&st pulseServiceState) void capture(on) { st.enabled = on })
+    if supported { wl.ConfigurePulse(on || recording, trigger, sources) }
+}
+
+fn pulseServiceEmitBegan() void {
+    const handlers = pulseService.Edit(fn(&st pulseServiceState) sinty.HandlerBatch { st.began.Take() })
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        st.began.Restore($restored)
+    })
+}
+
+fn pulseServiceEmitEnded(matched Option<PulseMatch>, cancelled bool) void {
+    const handlers = pulseService.Edit(fn(&st pulseServiceState) sinty.HandlerBatchOf<pulseServiceStrokeEndedEvent> { st.ended.Take() })
+    handlers.Call(pulseServiceStrokeEndedEvent { Match = pulseServiceCopyMatchOpt(matched) Cancelled = cancelled })
+    var back Option<sinty.HandlerBatchOf<pulseServiceStrokeEndedEvent>> = .Some(handlers)
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        st.ended.Restore($restored)
+    })
+}
+
+fn pulseServiceEmitRecorded(points col.Vec<PulsePoint>) void {
+    const handlers = pulseService.Edit(fn(&st pulseServiceState) sinty.HandlerBatchOf<col.Vec<PulsePoint>> { st.recorded.Take() })
+    const copy = pulseServiceCopyPoints(points)
+    handlers.Call(copy)
+    var back Option<sinty.HandlerBatchOf<col.Vec<PulsePoint>>> = .Some(handlers)
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        st.recorded.Restore($restored)
+    })
+}
+
+fn pulseServiceOnBegin(source u32) void {
+    discard source
+    var recording = false
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&recording) { recording = st.recording })
+    const stroke = pulseServiceStrokeHandle()
+    stroke.SetDetectScribble(!recording)
+    if recording {
+        stroke.SetGestures(col.NewVec<PulseGesture>())
+    } else {
+        stroke.SetGestures(pulseServiceStoreHandle().Gestures())
+    }
+    stroke.Begin()
+    pulseServiceEmitBegan()
+}
+
+fn pulseServiceOnMotion(dx f64, dy f64) void {
+    pulseServiceStrokeHandle().MoveBy(dx, dy)
+}
+
+fn pulseServiceOnEnd(reason u32) void {
+    const aborted = reason == 2
+    var recording = false
+    pulseService.Edit(fn(&st pulseServiceState) void capture(&recording) { recording = st.recording })
+    const stroke = pulseServiceStrokeHandle()
+    if recording {
+        const points = stroke.GetPoints()
+        discard stroke.Finish()
+        pulseServiceEmitEnded(.None, aborted)
+        if !aborted { pulseServiceEmitRecorded(points) }
+        return
+    }
+    const cancelled = aborted || stroke.Cancelled()
+    var matched Option<PulseMatch> = .None
+    if cancelled {
+        discard stroke.Finish()
+    } else {
+        matched = stroke.Finish()
+    }
+    pulseServiceEmitEnded(matched, cancelled)
+    match matched {
+        Some(found): {
+            const gesture = pulseServiceCopyGesture(found.Gesture)
+            PulseServiceDefault().Run(gesture)
+        }
+        None: {}
+    }
+}
+
+/// PulseService.setup.
+fn PulseServiceSetup(app sit.Application) void {
+    discard PulseServiceDefault()
+    const session = wl.NewSession()
+    const supported = wl.WatchPulse(session, pulseServiceOnBegin, pulseServiceOnMotion, pulseServiceOnEnd)
+    pulseService.Edit(fn(&st pulseServiceState) void capture(supported) { st.supported = supported })
+    if !supported {
+        sit.Message("", "Pulse: compositor has no stroke support")
+        return
+    }
+    pulseServiceApply()
+    PulseOverlaySetup(app)
+    sit.Message("", "Pulse: ready")
+}
+
+/// PulseService.action_title.
+fn PulseServiceActionTitle(gesture PulseGesture) String {
+    if !text.Equal(gesture.ActionLabel, "") { return text.Copy(gesture.ActionLabel) }
+    text.Copy(gesture.Name)
+}
+
+/// Singularity.PulseService.
+struct PulseService {
+    fn GetSettings(self) Option<gio.Settings> {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) Option<gio.Settings> { st.settings })
+    }
+
+    fn Supported(self) bool {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) bool { st.supported })
+    }
+
+    fn Enabled(self) bool {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) bool { st.enabled })
+    }
+
+    fn Recording(self) bool {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) bool { st.recording })
+    }
+
+    fn Store(self) PulseStore {
+        discard self
+        pulseServiceStoreHandle()
+    }
+
+    fn Recognizer(self) PulseRecognizer {
+        discard self
+        pulseServiceRecognizerHandle()
+    }
+
+    fn Stroke(self) PulseStroke {
+        discard self
+        pulseServiceStrokeHandle()
+    }
+
+    fn StartRecording(self) void {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) void { st.recording = true })
+        pulseServiceApply()
+    }
+
+    fn StopRecording(self) void {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) void { st.recording = false })
+        pulseServiceApply()
+    }
+
+    fn OnStrokeBegan(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        pulseService.Edit(fn(&st pulseServiceState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = st.began.Add($callback)
+        })
+        id
+    }
+
+    fn DisconnectStrokeBegan(self, handlerId i32) void {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) void capture(handlerId) { st.began.Remove(handlerId) })
+    }
+
+    fn OnStrokeEnded(self, $handler fn(Option<PulseMatch>, bool) void) i32 {
+        discard self
+        var pending Option<fn(Option<PulseMatch>, bool) void> = .Some($handler)
+        var id = -1
+        pulseService.Edit(fn(&st pulseServiceState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = st.ended.Add(fn(event pulseServiceStrokeEndedEvent) void capture($callback) {
+                callback(event.Match, event.Cancelled)
+            })
+        })
+        id
+    }
+
+    fn DisconnectStrokeEnded(self, handlerId i32) void {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) void capture(handlerId) { st.ended.Remove(handlerId) })
+    }
+
+    fn OnRecorded(self, $handler fn(col.Vec<PulsePoint>) void) i32 {
+        discard self
+        var pending Option<fn(col.Vec<PulsePoint>) void> = .Some($handler)
+        var id = -1
+        pulseService.Edit(fn(&st pulseServiceState) void capture(&pending, &id) {
+            const callback = replace pending with .None else { return }
+            id = st.recorded.Add($callback)
+        })
+        id
+    }
+
+    fn DisconnectRecorded(self, handlerId i32) void {
+        discard self
+        pulseService.Edit(fn(&st pulseServiceState) void capture(handlerId) { st.recorded.Remove(handlerId) })
+    }
+
+    fn Run(self, gesture PulseGesture) void {
+        discard self
+        const kind = text.Copy(gesture.ActionKind)
+        if text.Equal(kind, PulseServiceKindApp()) {
+            const infoOpt = gio.NewDesktopAppInfo(gesture.ActionTarget)
+            match infoOpt {
+                Some(info): { AppSystemLaunchApp(info, col.NewVec<String>(), false) }
+                None: {}
+            }
+            return
+        }
+        if text.Equal(kind, PulseServiceKindShortcut()) {
+            SystemMonitorDefault().Shortcuts().ExecuteAction(gesture.ActionTarget)
+            return
+        }
+        if text.Equal(kind, PulseServiceKindMode()) {
+            const actionName = "profile:" + text.Copy(gesture.ActionTarget)
+            SystemMonitorDefault().Shortcuts().ExecuteAction(actionName)
+            return
+        }
+        sit.Warning("", "Pulse: unknown action kind " + kind)
+    }
+}

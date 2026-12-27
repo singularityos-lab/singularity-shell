@@ -1,0 +1,223 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+
+/// LoginScreenSync.SERVICE.
+fn LoginScreenSyncService() String { "dev.sinty.LoginScreen1" }
+
+fn loginScreenSyncServicePath() String { "/dev/sinty/LoginScreen1" }
+
+fn loginScreenSyncBackgroundDir() String { "/var/lib/singularity/login-screen" }
+
+struct loginScreenSyncFlags {
+    displays bool
+    keyboard bool
+    pointer bool
+    cursor bool
+}
+
+struct loginScreenSyncTable {
+    next u64
+    entries col.Map<loginScreenSyncFlags>
+}
+
+@threadlocal
+var loginScreenSyncs loginScreenSyncTable = loginScreenSyncTable { next = 0 entries = col.NewMap<loginScreenSyncFlags>() }
+
+/// LoginScreenSync.available.
+fn LoginScreenSyncAvailable() bool {
+    SystemServiceActivatable(LoginScreenSyncService())
+}
+
+fn loginScreenSyncLabwcFile(name String) String {
+    gio.BuildFilename3(gio.XdgUserConfigDir(), "labwc", name)
+}
+
+fn loginScreenSyncRead(path String) Option<String> {
+    sinty.TryReadTextFile(path)
+}
+
+fn loginScreenSyncSection(source String, tag String) Option<String> {
+    const start = text.Find(source, "<" + tag + ">") else { return .None }
+    const end = text.Find(source, "</" + tag + ">") else { return .None }
+    if end < start return .None
+    const piece = text.Slice(source, start, end + text.ByteLen(tag) + 3) else { return .None }
+    .Some(text.Copy(piece))
+}
+
+/// LoginScreenSync.background_image.
+fn LoginScreenSyncBackgroundImage() Option<String> {
+    const path = gio.BuildFilename(loginScreenSyncBackgroundDir(), "background")
+    if gio.FileTest(path, gio.FileTestExists()) return .Some(path)
+    .None
+}
+
+/// LoginScreenSync.background_color.
+fn LoginScreenSyncBackgroundColor() Option<String> {
+    const stored = loginScreenSyncRead(gio.BuildFilename(loginScreenSyncBackgroundDir(), "background-color")) else { return .None }
+    const stripped = gio.StrStrip(stored)
+    if stripped == "" return .None
+    .Some(stripped)
+}
+
+fn loginScreenSyncRun(method String, parameters sinty.Variant, $done fn(Option<gio.GioError>) void) void {
+    SystemServiceCall(LoginScreenSyncService(), loginScreenSyncServicePath(), method, parameters,
+        gio.Gettext("The login screen service is not installed"), $done)
+}
+
+/// LoginScreenSync: copies the session's display, input and cursor setup to the login screen.
+struct LoginScreenSync {
+    key String
+
+    fn share(self) LoginScreenSync {
+        LoginScreenSync { key = text.Copy(self.key) }
+    }
+
+    fn flags(self) loginScreenSyncFlags {
+        const key = text.Copy(self.key)
+        loginScreenSyncs.Edit(fn(&t loginScreenSyncTable) loginScreenSyncFlags capture(key) {
+            var found = loginScreenSyncFlags { displays = true keyboard = true pointer = true cursor = true }
+            discard t.entries.Visit(key, fn(value loginScreenSyncFlags) void capture(&found) { found = value })
+            found
+        })
+    }
+
+    fn change(self, apply fn(&loginScreenSyncFlags) void) void {
+        const key = text.Copy(self.key)
+        loginScreenSyncs.Edit(fn(&t loginScreenSyncTable) void capture(key, apply) {
+            discard t.entries.Edit(key, fn(&value loginScreenSyncFlags) void capture(apply) { apply(&value) })
+        })
+    }
+
+    /// LoginScreenSync.displays.
+    fn Displays(self) bool { self.flags().displays }
+    fn SetDisplays(self, value bool) void { self.change(fn(&f loginScreenSyncFlags) void capture(value) { f.displays = value }) }
+
+    /// LoginScreenSync.keyboard.
+    fn Keyboard(self) bool { self.flags().keyboard }
+    fn SetKeyboard(self, value bool) void { self.change(fn(&f loginScreenSyncFlags) void capture(value) { f.keyboard = value }) }
+
+    /// LoginScreenSync.pointer.
+    fn Pointer(self) bool { self.flags().pointer }
+    fn SetPointer(self, value bool) void { self.change(fn(&f loginScreenSyncFlags) void capture(value) { f.pointer = value }) }
+
+    /// LoginScreenSync.cursor.
+    fn Cursor(self) bool { self.flags().cursor }
+    fn SetCursor(self, value bool) void { self.change(fn(&f loginScreenSyncFlags) void capture(value) { f.cursor = value }) }
+
+    /// LoginScreenSync.build_payload.
+    fn BuildPayload(self) String {
+        const flags = self.flags()
+        var payload = ""
+        const rc = loginScreenSyncRead(loginScreenSyncLabwcFile("rc.xml"))
+        var xkb Option<String> = .None
+        var libinput Option<String> = .None
+        match rc {
+            Some(found): {
+                if flags.keyboard { xkb = loginScreenSyncSection(found, "xkb") }
+                if flags.pointer { libinput = loginScreenSyncSection(found, "libinput") }
+            }
+            None: {}
+        }
+        if xkb.IsSome() || libinput.IsSome() {
+            payload = payload + "%FILE rc.xml\n<?xml version=\"1.0\"?>\n<labwc_config>\n"
+            match xkb {
+                Some(found): { payload = payload + "  <keyboard>\n    " + found + "\n  </keyboard>\n" }
+                None: {}
+            }
+            match libinput {
+                Some(found): { payload = payload + "  " + found + "\n" }
+                None: {}
+            }
+            payload = payload + "</labwc_config>\n"
+        }
+        if flags.displays {
+            match loginScreenSyncRead(loginScreenSyncLabwcFile("output.xml")) {
+                Some(outputs): {
+                    payload = payload + "%FILE output.xml\n"
+                    if text.EndsWith(outputs, "\n") {
+                        payload = payload + outputs
+                    } else {
+                        payload = payload + outputs + "\n"
+                    }
+                }
+                None: {}
+            }
+        }
+        if flags.cursor {
+            var env = ""
+            match loginScreenSyncRead(loginScreenSyncLabwcFile("environment")) {
+                Some(existing): {
+                    const lines = gio.StrSplit(existing, "\n")
+                    lines.Each(fn(index i32, line String) void capture(&env) {
+                        discard index
+                        if text.StartsWith(line, "XCURSOR_THEME=") || text.StartsWith(line, "XCURSOR_SIZE=") { env = env + line + "\n" }
+                    })
+                }
+                None: {}
+            }
+            if env != "" { payload = payload + "%FILE environment\n" + env }
+        }
+        payload
+    }
+
+    /// LoginScreenSync.set_background_image.
+    fn SetBackgroundImage(self, image String, $done fn(Option<gio.GioError>) void) void {
+        const path = text.Copy(image)
+        sinty.RunWithResult<Result<own bytes.Bytes, gio.GioError>>(fn() Result<own bytes.Bytes, gio.GioError> capture($path) {
+            gio.FileGetContents(path)
+        }, fn(loaded Result<own bytes.Bytes, gio.GioError>) void capture($done) {
+                match loaded {
+                    Ok(found): {
+                        loginScreenSyncRun("SetBackgroundImage", sinty.VariantTuple1(sinty.VariantByteString(found)), fn(failure Option<gio.GioError>) void capture($done) { done(failure) })
+                    }
+                    Err(failure): {
+                        done(.Some(gio.GioError { Domain = failure.Domain Code = failure.Code Message = text.Copy(failure.Message) }))
+                    }
+                }
+            })
+    }
+
+    /// LoginScreenSync.set_background_color.
+    fn SetBackgroundColor(self, hex String, $done fn(Option<gio.GioError>) void) void {
+        loginScreenSyncRun("SetBackgroundColor", sinty.VariantTuple1(sinty.VariantText(hex)), $done)
+    }
+
+    /// LoginScreenSync.reset_background.
+    fn ResetBackground(self, $done fn(Option<gio.GioError>) void) void {
+        loginScreenSyncRun("ResetBackground", sinty.VariantTuple0(), $done)
+    }
+
+    /// LoginScreenSync.apply.
+    fn Apply(self, $done fn(Option<gio.GioError>) void) void {
+        loginScreenSyncRun("Apply", sinty.VariantTuple1(sinty.VariantText(self.BuildPayload())), $done)
+    }
+
+    /// LoginScreenSync.reset.
+    fn Reset(self, $done fn(Option<gio.GioError>) void) void {
+        loginScreenSyncRun("Reset", sinty.VariantTuple0(), $done)
+    }
+
+    /// Drops the settings this sync holds.
+    fn Dispose(self) void {
+        const key = text.Copy(self.key)
+        loginScreenSyncs.Edit(fn(&t loginScreenSyncTable) void capture(key) { discard t.entries.Remove(key) })
+    }
+}
+
+/// new LoginScreenSync().
+fn NewLoginScreenSync() LoginScreenSync {
+    const key = loginScreenSyncs.Edit(fn(&t loginScreenSyncTable) String {
+        t.next += 1
+        const id = format.U64(t.next)
+        t.entries.Set(text.Copy(id), loginScreenSyncFlags { displays = true keyboard = true pointer = true cursor = true })
+        id
+    })
+    LoginScreenSync { key = key }
+}

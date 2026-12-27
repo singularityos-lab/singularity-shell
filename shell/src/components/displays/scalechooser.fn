@@ -1,0 +1,342 @@
+package shell
+
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import std.format as format
+
+fn scaleCandidates() [9]f64 { [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0] }
+
+struct scalePreset {
+    button sit.ToggleButton
+    value f64
+}
+
+struct scaleChooserState {
+    width i32
+    height i32
+    applied f64
+    current f64
+    syncing bool
+    presets col.Vec<scalePreset>
+}
+
+@threadlocal
+var scaleChooserSeq u64 = 0
+
+@threadlocal
+var scaleChooserStates col.Map<scaleChooserState> = col.NewMap<scaleChooserState>()
+
+@threadlocal
+var scaleChooserChanged col.Map<sinty.HandlersOf<f64>> = col.NewMap<sinty.HandlersOf<f64>>()
+
+/// ScaleChooser lets the user pick a display scale: sizes for the monitor, the recommended one marked, and a live preview.
+struct ScaleChooser {
+    Root sit.Box
+    valueLabel sit.Label
+    looksLike sit.Label
+    presets sit.FlowBox
+    customButton sit.ToggleButton
+    customRevealer sit.Revealer
+    customScale sit.Scale
+    preview sit.DrawingArea
+    id u64
+
+    fn share(self) ScaleChooser {
+        ScaleChooser {
+            Root = self.Root valueLabel = self.valueLabel looksLike = self.looksLike presets = self.presets
+            customButton = self.customButton customRevealer = self.customRevealer customScale = self.customScale
+            preview = self.preview id = self.id
+        }
+    }
+
+    fn change(self, apply fn(&scaleChooserState) void) void {
+        const key = format.U64(self.id)
+        scaleChooserStates.Edit(fn(&table col.Map<scaleChooserState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state scaleChooserState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn syncing(self) bool {
+        var on = false
+        self.change(fn(&state scaleChooserState) void capture(&on) { on = state.syncing })
+        on
+    }
+
+    fn setSyncing(self, on bool) void { self.change(fn(&state scaleChooserState) void capture(on) { state.syncing = on }) }
+
+    fn current(self) f64 {
+        var value = 1.0
+        self.change(fn(&state scaleChooserState) void capture(&value) { value = state.current })
+        value
+    }
+
+    /// OnChanged registers a handler invoked when the user selects a new scale.
+    fn OnChanged(self, $handler fn(f64) void) void {
+        const key = format.U64(self.id)
+        var pending Option<fn(f64) void> = .Some($handler)
+        scaleChooserChanged.Edit(fn(&table col.Map<sinty.HandlersOf<f64>>) void capture(key, &pending) {
+            if !table.Has(key) { table.Set(key, sinty.NewHandlersOf<f64>()) }
+            discard table.Edit(key, fn(&list sinty.HandlersOf<f64>) void capture(&pending) {
+                const taken = replace pending with .None else { return }
+                discard list.Add($taken)
+            })
+        })
+    }
+
+    /// SetMonitor offers the scales that suit a monitor and shows the one in use.
+    fn SetMonitor(self, width i32, height i32, physicalWidth i32, physicalHeight i32, applied f64, scale f64) void {
+        self.change(fn(&state scaleChooserState) void capture(width, height, applied) {
+            state.width = width
+            state.height = height
+            state.applied = if applied > 0.0 { applied } else { 1.0 }
+        })
+        const recommended = DisplayManagerDpiDefaultScale(physicalWidth, physicalHeight, width, height)
+        self.setSyncing(true)
+        self.rebuildPresets(width, height, recommended)
+        self.setSyncing(false)
+        self.SetScale(scale)
+    }
+
+    /// SetScale updates the displayed scale without emitting changed.
+    fn SetScale(self, scale f64) void {
+        var shown = col.NewVec<scalePreset>()
+        self.change(fn(&state scaleChooserState) void capture(scale, &shown) {
+            state.current = scale
+            state.syncing = true
+            state.presets.Each(fn(index i32, preset scalePreset) void capture(&shown) {
+                discard index
+                shown.Push(scalePreset { button = preset.button value = preset.value })
+            })
+        })
+        var matched = false
+        shown.Each(fn(index i32, preset scalePreset) void capture(scale, &matched) {
+            discard index
+            const on = math.Abs(preset.value - scale) < 0.001
+            preset.button.SetActive(on)
+            if on { matched = true }
+        })
+        self.customButton.SetActive(!matched)
+        self.customRevealer.SetRevealChild(!matched)
+        self.customScale.SetValue(scale)
+        self.setSyncing(false)
+        self.updateLabels()
+    }
+
+    fn rebuildPresets(self, width i32, height i32, recommended f64) void {
+        sit.ReleaseChildren(self.presets)
+        var child = self.presets.GetFirstChild()
+        while true {
+            const found = child else { break }
+            self.presets.Remove(found)
+            child = self.presets.GetFirstChild()
+        }
+        var made = col.NewVec<scalePreset>()
+        var group Option<sit.ToggleButton> = .None
+        for value in scaleCandidates() {
+            const usable = width <= 0 || (f64.From(width) / value >= 1024.0 && f64.From(height) / value >= 600.0)
+            if value > 1.0 && !usable && value != recommended continue
+            const button = sit.NewToggleButtonWithLabel(format.I32(math.RoundInt(value * 100.0)) + "%")
+            button.AddCssClass("scale-chooser-preset")
+            if math.Abs(value - recommended) < 0.001 {
+                button.AddCssClass("recommended")
+                button.SetTooltipText(gio.Gettext("Recommended for this display"))
+            }
+            match group {
+                Some(first): button.SetGroup(first)
+                None: { group = .Some(button) }
+            }
+            const chooser = self.share()
+            discard button.OnToggled(fn() void capture($chooser, button, value) {
+                if !chooser.syncing() && button.GetActive() { chooser.choose(value) }
+            })
+            self.presets.Append(button)
+            made.Push(scalePreset { button = button value = value })
+        }
+        const first = group else { return }
+        self.customButton.SetGroup(first)
+        self.presets.Append(self.customButton)
+        var kept Option<col.Vec<scalePreset>> = .Some($made)
+        self.change(fn(&state scaleChooserState) void capture(&kept) {
+            const taken = replace kept with .None else { return }
+            state.presets = taken
+        })
+    }
+
+    fn choose(self, scale f64) void {
+        if math.Abs(scale - self.current()) < 0.001 return
+        self.change(fn(&state scaleChooserState) void capture(scale) {
+            state.current = scale
+            state.syncing = true
+        })
+        self.customScale.SetValue(scale)
+        self.setSyncing(false)
+        self.updateLabels()
+        const key = format.U64(self.id)
+        var held Option<sinty.HandlerBatchOf<f64>> = .None
+        scaleChooserChanged.Edit(fn(&table col.Map<sinty.HandlersOf<f64>>) void capture(key, &held) {
+            discard table.Edit(key, fn(&list sinty.HandlersOf<f64>) void capture(&held) { held = .Some(list.Take()) })
+        })
+        const batch = held else { return }
+        batch.Call(scale)
+        var back Option<sinty.HandlerBatchOf<f64>> = .Some($batch)
+        scaleChooserChanged.Edit(fn(&table col.Map<sinty.HandlersOf<f64>>) void capture(key, &back) {
+            discard table.Edit(key, fn(&list sinty.HandlersOf<f64>) void capture(&back) {
+                const kept = replace back with .None else { return }
+                list.Restore($kept)
+            })
+        })
+    }
+
+    fn updateLabels(self) void {
+        var width = 0
+        var height = 0
+        var applied = 1.0
+        var current = 1.0
+        self.change(fn(&state scaleChooserState) void capture(&width, &height, &applied, &current) {
+            width = state.width
+            height = state.height
+            applied = state.applied
+            current = state.current
+        })
+        self.valueLabel.SetLabel(format.I32(math.RoundInt(current * 100.0)) + "%")
+        if width > 0 {
+            self.looksLike.SetLabel(gio.StrdupPrintf(gio.Gettext("Looks like %d × %d"),
+                [gio.PrintfD(i64.From(math.RoundInt(f64.From(width) / current))), gio.PrintfD(i64.From(math.RoundInt(f64.From(height) / current)))]))
+        }
+        self.preview.SetContentHeight(sinty.TruncateToInt(math.Clamp(172.0 * current / applied, 110.0, 360.0)))
+        self.preview.QueueDraw()
+    }
+
+    fn drawPreview(self, area sit.DrawingArea, cr sit.Canvas) void {
+        const fg = area.GetColor()
+        var ratio = 1.0
+        self.change(fn(&state scaleChooserState) void capture(&ratio) { ratio = state.current / state.applied })
+        const x = 12.0
+        const y = 10.0
+        const width = 300.0 * ratio
+        sinty.RoundedRectangle(cr, x, y, width, 150.0 * ratio, 10.0 * ratio)
+        cr.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.07)
+        cr.Fill()
+        sinty.RoundedRectangle(cr, x, y, width, 30.0 * ratio, 10.0 * ratio)
+        cr.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.08)
+        cr.Fill()
+
+        const unit = f64.From(sit.PangoScale())
+        var layout = area.CreatePangoLayout(gio.Gettext("Documents"))
+        var font = layout.GetFontDescription()
+        font.SetAbsoluteSize(11.0 * ratio * unit)
+        font.SetWeight(.Bold)
+        layout.SetFontDescription(font)
+        cr.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.9)
+        cr.MoveTo(x + 14.0 * ratio, y + 8.0 * ratio)
+        sit.ShowLayout(cr, &layout)
+        font.SetWeight(.Normal)
+        layout.SetFontDescription(font)
+        layout.SetWidth(sinty.TruncateToInt((width - 28.0 * ratio) * unit))
+        layout.SetText(gio.Gettext("The quick brown fox jumps over the lazy dog."))
+        cr.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.75)
+        cr.MoveTo(x + 14.0 * ratio, y + 42.0 * ratio)
+        sit.ShowLayout(cr, &layout)
+
+        const accent = sit.ParseRgba(StyleManagerDefault().AccentHex()) else { return }
+        sinty.RoundedRectangle(cr, x + 14.0 * ratio, y + 104.0 * ratio, 90.0 * ratio, 28.0 * ratio, 14.0 * ratio)
+        cr.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+        cr.Fill()
+    }
+}
+
+/// NewScaleChooser creates a ScaleChooser widget.
+fn NewScaleChooser() ScaleChooser {
+    const id = scaleChooserSeq.Edit(fn(&next u64) u64 {
+        next += 1
+        next + 0
+    })
+    const root = sit.NewBox(.Vertical, 10)
+    root.AddCssClass("scale-chooser")
+    root.SetMarginTop(12)
+    root.SetMarginBottom(12)
+    root.SetMarginStart(12)
+    root.SetMarginEnd(12)
+
+    const header = sit.NewBox(.Horizontal, 8)
+    const titles = sit.NewBox(.Vertical, 2)
+    titles.SetHexpand(true)
+    const title = sit.NewLabel(gio.Gettext("Scale"))
+    title.AddCssClass("title")
+    title.SetHalign(.Start)
+    titles.Append(title)
+    const looksLike = sit.NewLabel("")
+    looksLike.AddCssClass("dim-label")
+    looksLike.AddCssClass("caption")
+    looksLike.SetHalign(.Start)
+    titles.Append(looksLike)
+    const valueLabel = sit.NewLabel("")
+    valueLabel.AddCssClass("scale-chooser-value")
+    valueLabel.SetValign(.Center)
+    header.Append(titles)
+    header.Append(valueLabel)
+    root.Append(header)
+
+    const presets = sit.NewFlowBox()
+    presets.SetSelectionMode(.None)
+    presets.SetMaxChildrenPerLine(5)
+    presets.SetMinChildrenPerLine(3)
+    presets.SetColumnSpacing(6)
+    presets.SetRowSpacing(6)
+    presets.SetHomogeneous(true)
+    root.Append(presets)
+
+    const customScale = sit.NewScaleWithRange(.Horizontal, 1.0, 3.0, 0.05)
+    customScale.SetDrawValue(false)
+    customScale.SetHexpand(true)
+    for value in scaleCandidates() { customScale.AddMark(value, .Bottom, .None) }
+    const customRevealer = sit.NewRevealer()
+    customRevealer.SetChild(customScale)
+    root.Append(customRevealer)
+
+    const preview = sit.NewDrawingArea()
+    preview.SetContentHeight(96)
+    preview.SetHexpand(true)
+    preview.AddCssClass("scale-chooser-preview")
+    root.Append(preview)
+
+    const customButton = sit.NewToggleButtonWithLabel(gio.Gettext("Custom"))
+    customButton.AddCssClass("scale-chooser-preset")
+
+    scaleChooserStates.Edit(fn(&table col.Map<scaleChooserState>) void capture(id) {
+        table.Set(format.U64(id), scaleChooserState {
+            width = 0 height = 0 applied = 1.0 current = 1.0 syncing = false presets = col.NewVec<scalePreset>()
+        })
+    })
+    const chooser = ScaleChooser {
+        Root = root valueLabel = valueLabel looksLike = looksLike presets = presets customButton = customButton
+        customRevealer = customRevealer customScale = customScale preview = preview id = id
+    }
+    const pressed = chooser.share()
+    discard customButton.OnToggled(fn() void capture($pressed) {
+        if pressed.syncing() || !pressed.customButton.GetActive() return
+        pressed.customRevealer.SetRevealChild(true)
+    })
+    const slid = chooser.share()
+    discard customScale.OnValueChanged(fn() void capture($slid) {
+        if slid.syncing() return
+        slid.choose(math.Round(slid.customScale.GetValue() * 20.0) / 20.0)
+    })
+    const drawn = chooser.share()
+    preview.SetDrawFunc(fn(area sit.DrawingArea, cr sit.Canvas, width i32, height i32) void capture($drawn) {
+        discard width
+        discard height
+        drawn.drawPreview(area, cr)
+    })
+    discard root.OnDestroy(fn() void capture(id) {
+        const key = format.U64(id)
+        const state = scaleChooserStates.Edit(fn(&table col.Map<scaleChooserState>) Option<scaleChooserState> capture(key) { table.Remove(key) })
+        discard state
+        const handlers = scaleChooserChanged.Edit(fn(&table col.Map<sinty.HandlersOf<f64>>) Option<sinty.HandlersOf<f64>> capture(key) { table.Remove(key) })
+        discard handlers
+    })
+    chooser
+}

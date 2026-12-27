@@ -1,0 +1,207 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as numeric
+import sinty.shellplugins as shellplugins
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn eventRemindersGrace() i64 { 600000000 }
+fn eventRemindersMinute() i64 { 60000000 }
+
+struct snoozedReminder {
+    event sinty.CalendarEvent
+    until i64
+}
+
+struct eventRemindersState {
+    started bool
+    statePath String
+    fired col.Map<i64>
+    shown col.Map<sinty.CalendarEvent>
+    snoozed col.Vec<snoozedReminder>
+    checking bool
+}
+
+@threadlocal
+var eventReminders eventRemindersState = eventRemindersState {
+    started = false statePath = "" fired = col.NewMap<i64>() shown = col.NewMap<sinty.CalendarEvent>()
+    snoozed = col.NewVec<snoozedReminder>() checking = false
+}
+
+/// EventReminders: shows a notification for each alarm of the calendar events.
+struct EventReminders {
+    fn Start(self) void {
+        discard self
+        const path = gio.BuildFilename3(gio.XdgUserStateDir(), "singularity", "calendar-reminders")
+        const first = eventReminders.Edit(fn(&state eventRemindersState) bool capture(path) {
+                if state.started return false
+                state.started = true
+                state.statePath = text.Copy(path)
+                true
+            })
+        if !first return
+        eventRemindersLoad(path)
+        const notifications = SystemMonitorDefault().Notifications()
+        discard notifications.OnActionInvoked(fn(answer NotificationAnswer) void { eventRemindersAnswer(answer.Id, answer.Value) })
+        discard notifications.OnNotificationClosed(fn(closure shellplugins.NotificationClosure) void { discard eventRemindersTake(closure.Id) })
+        discard sinty.CalendarManagerDefault().OnEventsChanged(fn() void { eventRemindersCheck() })
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 5, fn() bool {
+            eventRemindersCheck()
+            false
+        })
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 30, fn() bool {
+            eventRemindersCheck()
+            true
+        })
+    }
+}
+
+fn NewEventReminders() EventReminders { EventReminders {} }
+
+fn eventRemindersHorizon() i64 {
+    const now = gio.NewDateTimeNowUtc() else { return 0 }
+    now.ToUnix() - 259200
+}
+
+fn eventRemindersLoad(path String) void {
+    const horizon = eventRemindersHorizon()
+    const lines = gio.StrSplit(sinty.ReadTextFile(path), "\n")
+    eventReminders.Edit(fn(&state eventRemindersState) void capture(lines, horizon) {
+        var index = 0
+        while index < lines.Len() {
+            const parts = gio.StrSplit(col.TextAt(lines, index), "\t")
+            index += 1
+            if parts.Len() != 2 continue
+            const time = numeric.ParseInt64(col.TextAt(parts, 1))
+            if time > horizon { state.fired.Set(col.TextAt(parts, 0), time) }
+        }
+    })
+}
+
+fn eventRemindersSave() void {
+    const horizon = eventRemindersHorizon()
+    var path = ""
+    var contents = ""
+    eventReminders.With(fn(state eventRemindersState) void capture(horizon, &path, &contents) {
+        path = text.Copy(state.statePath)
+        state.fired.Each(fn(key String, time i64) void capture(horizon, &contents) {
+            if time > horizon { contents = contents + key + "\t" + format.I64(time) + "\n" }
+        })
+    })
+    if !sinty.MakePrivateFolder(gio.PathDirname(path)) || !sinty.WriteTextFile(path, contents) {
+        sit.Warning("", "Failed to save reminder state: " + path)
+    }
+}
+
+fn eventRemindersCheck() void {
+    const now = gio.NewDateTimeNowLocal() else { return }
+    const from = now.AddHours(-1) else { return }
+    const until = now.AddDays(8) else { return }
+    const start = eventReminders.Edit(fn(&state eventRemindersState) bool {
+            if state.checking return false
+            state.checking = true
+            true
+        })
+    if !start return
+    sinty.CalendarManagerDefault().GetEvents(from, until, fn($events col.Vec<sinty.CalendarEvent>) void { eventRemindersFire(events) })
+}
+
+fn eventRemindersFire(events col.Vec<sinty.CalendarEvent>) void {
+    const now = gio.NewDateTimeNowLocal() else {
+        eventReminders.Edit(fn(&state eventRemindersState) void { state.checking = false })
+        return
+    }
+    var due = col.NewVec<sinty.CalendarEvent>()
+    var changed = false
+    const time = now.ToUnix()
+    eventReminders.Edit(fn(&state eventRemindersState) void capture(events, now, time, &due, &changed) {
+        events.Each(fn(index i32, event sinty.CalendarEvent) void capture(&state, now, time, &due, &changed) {
+            discard index
+            event.Alarms.Each(fn(position i32, minutes i32) void capture(&state, event, now, time, &due, &changed) {
+                discard position
+                const at = event.StartTime.AddMinutes(-minutes) else { return }
+                const late = now.Difference(at)
+                if late < 0 || late > eventRemindersGrace() return
+                const key = event.SeriesKey() + "#" + format.I32(minutes)
+                if state.fired.Has(key) return
+                state.fired.Set(key, time)
+                changed = true
+                due.Push(event.Clone())
+            })
+        })
+        var index = state.snoozed.Len() - 1
+        while index >= 0 {
+            var ready = false
+            discard state.snoozed.Visit(index, fn(reminder snoozedReminder) void capture(time, &ready) { ready = reminder.until <= time })
+            if ready {
+                const reminder = state.snoozed.RemoveAt(index)
+                due.Push(reminder.event.Clone())
+            }
+            index -= 1
+        }
+        state.checking = false
+    })
+    due.Each(fn(index i32, event sinty.CalendarEvent) void {
+        discard index
+        eventRemindersShow(event)
+    })
+    if changed { eventRemindersSave() }
+}
+
+fn eventRemindersBody(event sinty.CalendarEvent) String {
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    const until = event.StartTime.Difference(now)
+    if event.AllDay return gio.Gettext("All day")
+    if until <= eventRemindersMinute() return gio.Gettext("Starting now")
+    if until < 60 * eventRemindersMinute() {
+        const minutes = (until + eventRemindersMinute() - 1) / eventRemindersMinute()
+        const count = u64.From(minutes) else { 0 }
+        const hour = event.StartTime.Format("%H:%M") else { "" }
+        return gio.StrdupPrintf(gio.Ngettext("In %d minute, at %s", "In %d minutes, at %s", count), [gio.PrintfD(minutes), gio.PrintfS(hour)])
+    }
+    const day = event.StartTime.Format("%a %H:%M") else { "" }
+    gio.StrdupPrintf(gio.Gettext("At %s"), [gio.PrintfS(day)])
+}
+
+fn eventRemindersShow(event sinty.CalendarEvent) void {
+    var body = eventRemindersBody(event)
+    if event.Location != "" { body = body + "\n" + event.Location }
+    var title = text.Copy(event.Title)
+    if title == "" { title = gio.Gettext("Event") }
+    var hints = sinty.NewVariantBuilder("a{sv}")
+    hints.AddEntry("desktop-entry", sinty.VariantText("dev.sinty.calendar"))
+    hints.AddEntry("urgency", sinty.VariantByte(1))
+    hints.AddEntry("category", sinty.VariantText("x-singularity.calendar"))
+    var choices = col.NewVec<String>()
+    choices.Push("default")
+    choices.Push(gio.Gettext("Open"))
+    choices.Push("snooze")
+    choices.Push(gio.Gettext("Snooze 5 Minutes"))
+    const id = SystemMonitorDefault().Notifications().Notify(gio.Gettext("Calendar"), 0, "x-office-calendar", title, body, choices, hints.End(), -1)
+    eventReminders.Edit(fn(&state eventRemindersState) void capture(id, event) { state.shown.Set(format.U32(id), event.Clone()) })
+}
+
+fn eventRemindersTake(id u32) Option<sinty.CalendarEvent> {
+    eventReminders.Edit(fn(&state eventRemindersState) Option<sinty.CalendarEvent> capture(id) { state.shown.Remove(format.U32(id)) })
+}
+
+fn eventRemindersAnswer(id u32, choice String) void {
+    const event = eventRemindersTake(id) else { return }
+    if choice == "snooze" {
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const until = now.ToUnix() + 300
+        eventReminders.Edit(fn(&state eventRemindersState) void capture(event, until) {
+            state.snoozed.Push(snoozedReminder { event = event.Clone() until = until })
+        })
+        return
+    }
+    const info = gio.NewDesktopAppInfo("dev.sinty.calendar.desktop") else { return }
+    match info.Launch(col.NewVec<String>()) {
+        Ok: {}
+        Err(problem): sit.Warning("", "Failed to open Calendar: " + problem.Message)
+    }
+}

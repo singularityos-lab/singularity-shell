@@ -1,0 +1,88 @@
+package fancontrol
+
+import sit.gio as gio
+import sit
+import linux
+import sinty
+import std.bytes
+import texts
+
+fn notifyWatchdog(path String) bool {
+    const socket = linux.BindLocal("@fan-control-" +
+        gio.UuidStringRandom()) else {
+        return false
+    }
+    const sent = match linux.SendLocalTo(socket, path,
+        bytes.FromText("WATCHDOG=1")) {
+        Ok: true
+        Err(_): false
+    }
+    linux.CloseDescriptor(socket)
+    sent
+}
+
+fn watchdog() u32 {
+    const usec = texts.ParseUnsigned(gio.Getenv("WATCHDOG_USEC"), 10,
+        64) else { return 0 }
+    if usec == 0 return 0
+    const delay = u32.From(usec / 2000) else { return 0 }
+    sit.AddTimeout(0, delay, fn() bool {
+        const path = gio.Getenv("NOTIFY_SOCKET")
+        if path != "" && !notifyWatchdog(path) {
+            gio.Warning("",
+                "fan control: sd_notify failed: cannot send watchdog " +
+                "notification")
+        }
+        true
+    })
+}
+
+fn periodic(emitter sinty.Emitter, seconds u32, code u64) u32 {
+    sit.AddTimeoutSeconds(0, seconds, fn() bool capture(emitter, code) {
+        emitter.Emit(code)
+        true
+    })
+}
+
+fn serve(&control controller, bus sinty.Bus) void {
+    const queue = sinty.NewEventQueue()
+    const emitter = queue.Emitter()
+    const exported = sinty.ExportCalls(bus, objectPath(), interfaceXml(),
+        interfaceName(),
+        emitter, 7) else error {
+        gio.Warning("", "fan control: cannot export the service: " + error)
+        return
+    }
+    const owner = bus.OwnNameWith("dev.sinty.FanControl", 0, emitter.Handler(1))
+    const sleep = sleepWatch(bus, emitter)
+    const term = sinty.WatchUnixSignal(15, emitter.Handler(1))
+    const interrupt = sinty.WatchUnixSignal(2, emitter.Handler(1))
+    const dog = watchdog()
+    const tick = periodic(emitter, 2, 2)
+    const idle = periodic(emitter, 30, 3)
+    dispatch(&control, bus, queue)
+    if control.releaseAll() { changed(bus) }
+    if dog != 0 { discard sit.RemoveSource(dog) }
+    discard sit.RemoveSource(term)
+    discard sit.RemoveSource(interrupt)
+    discard sit.RemoveSource(tick)
+    discard sit.RemoveSource(idle)
+    bus.Unsubscribe(sleep)
+    sinty.UnownBusName(owner)
+    discard exported
+}
+
+fn main(args [String]) i32 {
+    const state = "/run/singularity-fan-control/manual.conf"
+    discard restoreState(state)
+    if len(args) > 0 && args[0] == "--restore" return 0
+    var control = newController("", "/var/lib/singularity-fan-control", state)
+    control.scan()
+    discard control.reapply()
+    match sinty.SystemBus() {
+        Some(bus): serve(&control, bus)
+        None: gio.Warning("", "fan control: cannot open the system bus")
+    }
+    discard control.releaseAll()
+    0
+}

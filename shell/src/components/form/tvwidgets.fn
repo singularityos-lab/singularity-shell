@@ -1,0 +1,442 @@
+package shell
+
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+import sinty.collections as col
+import std.format
+
+fn tvWidgetUnit() i32 { 150 }
+fn tvWidgetGap() i32 { 24 }
+fn tvWidgetMaxW() i32 { 4 }
+fn tvWidgetMaxH() i32 { 2 }
+
+fn tvWidgetSizeAt(sizes col.Vec<sinty.WidgetSize>, index i32) sinty.WidgetSize {
+    var found = sinty.WidgetSize { W = 0 H = 0 }
+    sizes.Visit(index, fn(size sinty.WidgetSize) void capture(&found) { found = size })
+    found
+}
+
+/// TvWidgetRowSpan computes the pixel width or height for a given unit span.
+fn TvWidgetRowSpan(units i32) i32 {
+    tvWidgetUnit() * units + tvWidgetGap() * (units - 1)
+}
+
+/// TvWidgetRowFit fits a requested widget size to the TV widget row bounds.
+fn TvWidgetRowFit(provider sinty.OverviewWidgetProvider, w i32, h i32) sinty.WidgetSize {
+    const sizes = provider.SupportedSizes()
+    if w >= 1 && h >= 1 && w <= tvWidgetMaxW() && h <= tvWidgetMaxH() {
+        var i i32 = 0
+        while i < sizes.Len() {
+            const s = tvWidgetSizeAt(sizes, i)
+            if s.W == w && s.H == h { return s }
+            i = i + 1
+        }
+    }
+    var best = sinty.WidgetSize { W = 0 H = 0 }
+    var i i32 = 0
+    while i < sizes.Len() {
+        const s = tvWidgetSizeAt(sizes, i)
+        if s.W <= tvWidgetMaxW() && s.H <= tvWidgetMaxH() {
+            const area = s.W * s.H
+            const bestArea = best.W * best.H
+            if area > bestArea || (area == bestArea && s.H > best.H) {
+                best = s
+            }
+        }
+        i = i + 1
+    }
+    if best.W == 0 {
+        i = 0
+        while i < sizes.Len() {
+            const s = tvWidgetSizeAt(sizes, i)
+            if best.W == 0 || (s.W * s.H) < (best.W * best.H) {
+                best = s
+            }
+            i = i + 1
+        }
+    }
+    if best.W == 0 { best = sinty.WidgetSize { W = 2 H = 2 } }
+    var rw = best.W
+    if rw > tvWidgetMaxW() { rw = tvWidgetMaxW() }
+    var rh = best.H
+    if rh > tvWidgetMaxH() { rh = tvWidgetMaxH() }
+    sinty.WidgetSize { W = rw H = rh }
+}
+
+/// A card of the strip waiting for its widget.
+struct tvWidgetCard {
+    instance String
+    provider String
+    size sinty.WidgetSize
+    config String
+    root sit.Box
+    frame sit.Overlay
+    skeleton sit.Box
+
+    /// TvWidgetCard.build.
+    fn build(self) void {
+        const provider = sinty.OverviewWidgetRegistryDefault().Find(self.provider) else { return }
+        var config Option<sinty.Variant> = .None
+        if self.config != "" { config = sinty.ParseVariant("", self.config) }
+        const content = provider.CreateInstance(self.instance, self.size, $config)
+        if !content.IsAlive() return
+        content.SetHexpand(true)
+        content.SetVexpand(true)
+        self.frame.AddOverlay(content)
+        if self.root.GetMapped() { discard sinty.Crossfade(self.skeleton, content) } else { self.skeleton.SetVisible(false) }
+    }
+}
+
+struct tvWidgetRowState {
+    settings gio.Settings
+    sigSettings u64
+    sigRegistry i32
+    buildSource u32
+    pending col.Vec<tvWidgetCard>
+    onEdit Option<fn() void>
+}
+
+@threadlocal
+var tvWidgetRows col.Map<tvWidgetRowState> = col.NewMap<tvWidgetRowState>()
+
+/// TvWidgetRow: the widgets of the TV home in one strip, ending with a tile to choose them.
+struct TvWidgetRow {
+    root sit.Box
+    cards sit.Box
+    editRow sit.FlowBox
+
+    fn share(self) TvWidgetRow { TvWidgetRow { root = self.root cards = self.cards editRow = self.editRow } }
+
+    fn AsWidget(self) sit.WidgetRef { self.root.AsWidget() }
+
+    fn change(self, apply fn(&tvWidgetRowState) void) void {
+        const key = sinty.WidgetKey(self.root)
+        tvWidgetRows.Edit(fn(&table col.Map<tvWidgetRowState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Signal edit.
+    fn SetOnEdit(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        self.change(fn(&state tvWidgetRowState) void capture(&pending) { state.onEdit = replace pending with .None })
+    }
+
+    fn emitEdit(self) void {
+        var handler Option<fn() void> = .None
+        self.change(fn(&state tvWidgetRowState) void capture(&handler) { handler = replace state.onEdit with .None })
+        const callback = replace handler with .None else { return }
+        callback()
+        var back Option<fn() void> = .Some($callback)
+        self.change(fn(&state tvWidgetRowState) void capture(&back) { state.onEdit = replace back with .None })
+    }
+
+    /// TvWidgetRow.focus_first.
+    fn FocusFirst(self) bool {
+        match self.cards.GetFirstChild() {
+            Some(first): { return first.GrabFocus() }
+            None: {}
+        }
+        const tile = self.editRow.GetChildAtIndex(0) else { return false }
+        tile.GrabFocus()
+    }
+
+    fn Dispose(self) void {
+        const key = sinty.WidgetKey(self.root)
+        const gone = tvWidgetRows.Edit(fn(&table col.Map<tvWidgetRowState>) Option<tvWidgetRowState> capture(key) { table.Remove(key) })
+        const state = gone else { return }
+        if state.buildSource != 0 { discard sit.RemoveSource(state.buildSource) }
+        state.settings.Disconnect(state.sigSettings)
+        sinty.OverviewWidgetRegistryDefault().DisconnectChanged(state.sigRegistry)
+    }
+
+    /// TvWidgetRow.fill.
+    fn fill(self) void {
+        self.change(fn(&state tvWidgetRowState) void { state.pending.Clear() })
+        tvClearChildren(self.cards)
+        const row = self.share()
+        AppSystemDefault().GetOverviewWidgets().Each(fn(index i32, placed OverviewWidgetInstance) void capture(row) {
+            discard index
+            row.addCard(placed)
+        })
+        self.scheduleBuilds()
+    }
+
+    fn addCard(self, placed OverviewWidgetInstance) void {
+        const provider = sinty.OverviewWidgetRegistryDefault().Find(placed.ProviderId) else { return }
+        const size = TvWidgetRowFit(provider, placed.W, placed.H)
+        const card = sit.NewBox(.Vertical, 0)
+        card.AddCssClass("tv-widget")
+        card.SetFocusable(true)
+        card.SetOverflow(.Hidden)
+        card.SetHexpand(false)
+        card.SetVexpand(false)
+        card.SetHalign(.Start)
+        card.SetValign(.Start)
+        card.SetSizeRequest(TvWidgetRowSpan(size.W), TvWidgetRowSpan(size.H))
+        const skeleton = sit.NewBox(.Vertical, 0)
+        skeleton.AddCssClass("overview-widget-loading")
+        const frame = sit.NewOverlay()
+        frame.SetChild(skeleton)
+        frame.SetCanFocus(false)
+        frame.SetHexpand(true)
+        frame.SetVexpand(true)
+        card.Append(frame)
+        sinty.SetAccessibleLabel(card, provider.DisplayName())
+        const opened = text.Copy(placed.ProviderId)
+        const keys = sit.NewEventControllerKey()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, modifiers u32) bool capture($opened) {
+            discard code
+            discard modifiers
+            if keyval != 0xff0d && keyval != 0xff8d && keyval != 0x20 && keyval != 0xfe34 { return false }
+            tvWidgetOpenApp(opened)
+            true
+        })
+        card.AddController(keys)
+        self.cards.Append(card)
+        var made Option<tvWidgetCard> = .Some(tvWidgetCard {
+            instance = text.Copy(placed.InstanceId)
+            provider = text.Copy(placed.ProviderId)
+            size = size
+            config = text.Copy(placed.ConfigJson)
+            root = card
+            frame = frame
+            skeleton = skeleton
+        })
+        self.change(fn(&state tvWidgetRowState) void capture(&made) {
+            const waiting = replace made with .None else { return }
+            state.pending.Push($waiting)
+        })
+    }
+
+    /// TvWidgetRow.schedule_builds: one widget for every idle turn while the strip is on screen.
+    fn scheduleBuilds(self) void {
+        if !self.root.GetMapped() return
+        var idle = false
+        self.change(fn(&state tvWidgetRowState) void capture(&idle) { idle = state.buildSource == 0 && state.pending.Len() > 0 })
+        if !idle return
+        const row = self.share()
+        const id = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(row) { row.buildNext() })
+        self.change(fn(&state tvWidgetRowState) void capture(id) { state.buildSource = id })
+    }
+
+    fn buildNext(self) bool {
+        var next Option<tvWidgetCard> = .None
+        self.change(fn(&state tvWidgetRowState) void capture(&next) {
+            if state.pending.Len() > 0 { next = .Some(state.pending.RemoveAt(0)) }
+        })
+        match next {
+            Some(card): { if card.root.GetParent().IsSome() { card.build() } }
+            None: {}
+        }
+        const mapped = self.root.GetMapped()
+        var more = false
+        self.change(fn(&state tvWidgetRowState) void capture(mapped, &more) {
+            more = mapped && state.pending.Len() > 0
+            if !more { state.buildSource = 0 }
+        })
+        more
+    }
+}
+
+/// new TvWidgetRow(gutter).
+fn NewTvWidgetRow(gutter i32) TvWidgetRow {
+    const root = sit.NewBox(.Horizontal, tvWidgetGap())
+    root.AddCssClass("tv-widget-row")
+    const cards = sit.NewBox(.Horizontal, tvWidgetGap())
+    cards.SetValign(.Start)
+    const editRow = TvHomeNewRow()
+    editRow.SetValign(.Start)
+    editRow.SetMinChildrenPerLine(1)
+    editRow.SetMaxChildrenPerLine(1)
+    editRow.Append(TvHomeTile(.None, "list-add-symbolic", gio.Gettext("Edit Widgets"), true))
+    editRow.SetKeynavFailedHandled(.Right)
+    const strip = sit.NewBox(.Horizontal, tvWidgetGap())
+    strip.SetMarginStart(gutter)
+    strip.SetMarginEnd(gutter)
+    strip.Append(cards)
+    strip.Append(editRow)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.External, .Never)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetHexpand(true)
+    scroll.SetChild(strip)
+    root.Append(scroll)
+
+    const row = TvWidgetRow { root = root cards = cards editRow = editRow }
+    const editing = row.share()
+    discard editRow.OnChildActivated(fn(child sit.FlowBoxChild) void capture(editing) {
+        discard child
+        editing.emitEdit()
+    })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const placed = row.share()
+    const sigSettings = settings.OnChanged("overview-widgets", fn(key String) void capture(placed) {
+        discard key
+        placed.fill()
+    })
+    const registry = sinty.OverviewWidgetRegistryDefault()
+    registry.LoadManifests()
+    const known = row.share()
+    const sigRegistry = registry.OnChanged(fn() void capture(known) { known.fill() })
+    var state Option<tvWidgetRowState> = .Some(tvWidgetRowState {
+        settings = settings sigSettings = sigSettings sigRegistry = sigRegistry buildSource = 0
+        pending = col.NewVec<tvWidgetCard>() onEdit = .None
+    })
+    const key = sinty.WidgetKey(root)
+    tvWidgetRows.Edit(fn(&table col.Map<tvWidgetRowState>) void capture(key, &state) {
+        const made = replace state with .None else { return }
+        table.Set(key, $made)
+    })
+    const shown = row.share()
+    discard root.OnMap(fn() void capture(shown) { shown.scheduleBuilds() })
+    row.fill()
+    row
+}
+
+fn tvWidgetOpenApp(providerId String) void {
+    const provider = sinty.OverviewWidgetRegistryDefault().Find(providerId) else { return }
+    var id = provider.ProviderId()
+    if !text.EndsWith(id, ".desktop") { id += ".desktop" }
+    const info = gio.NewDesktopAppInfo(id) else { return }
+    AppSystemLaunchApp(info, col.NewVec<String>(), false)
+}
+
+struct tvWidgetPickerState {
+    settings gio.Settings
+    sigSettings u64
+    providers col.Vec<String>
+}
+
+@threadlocal
+var tvWidgetPickers col.Map<tvWidgetPickerState> = col.NewMap<tvWidgetPickerState>()
+
+/// TvWidgetPicker: the page that chooses the widgets of the TV home.
+struct TvWidgetPicker {
+    screen TvScreen
+    grid sit.FlowBox
+
+    fn share(self) TvWidgetPicker { TvWidgetPicker { screen = self.screen.share() grid = self.grid } }
+
+    fn key(self) String { format.U64(self.screen.id) }
+
+    fn SetOnDismissed(self, $handler fn() void) void { self.screen.SetOnDismissed($handler) }
+
+    /// TvWidgetPicker.open.
+    fn Open(self) void { self.screen.Enter(self.grid, false) }
+
+    /// TvWidgetPicker.dismiss.
+    fn Dismiss(self) void { self.screen.Dismiss() }
+
+    fn Destroy(self) void {
+        const key = self.key()
+        const gone = tvWidgetPickers.Edit(fn(&table col.Map<tvWidgetPickerState>) Option<tvWidgetPickerState> capture(key) { table.Remove(key) })
+        const state = gone else { return }
+        state.settings.Disconnect(state.sigSettings)
+        self.screen.Destroy()
+    }
+
+    fn providerAt(self, index i32) String {
+        const key = self.key()
+        var id = ""
+        tvWidgetPickers.With(fn(table col.Map<tvWidgetPickerState>) void capture(key, index, &id) {
+            discard table.Visit(key, fn(state tvWidgetPickerState) void capture(index, &id) {
+                if index >= 0 && index < state.providers.Len() { id = col.TextAt(state.providers, index) }
+            })
+        })
+        id
+    }
+
+    fn fill(self) void {
+        tvClearTiles(self.grid)
+        var providers = sinty.OverviewWidgetRegistryDefault().List()
+        providers.Sort(fn(a sinty.OverviewWidgetProvider, b sinty.OverviewWidgetProvider) i32 {
+            gio.Utf8Collate(a.DisplayName(), b.DisplayName())
+        })
+        var ids = col.NewVec<String>()
+        const grid = self.grid
+        providers.Each(fn(index i32, provider sinty.OverviewWidgetProvider) void capture(grid, &ids) {
+            discard index
+            grid.Append(TvHomeTile(.None, provider.IconName(), provider.DisplayName(), false))
+            ids.Push(provider.Id())
+        })
+        const key = self.key()
+        tvWidgetPickers.Edit(fn(&table col.Map<tvWidgetPickerState>) void capture(key, ids) {
+            discard table.Edit(key, fn(&state tvWidgetPickerState) void capture(ids) { state.providers = col.CloneTexts(ids) })
+        })
+        self.mark()
+    }
+
+    /// TvWidgetPicker.mark.
+    fn mark(self) void {
+        var index = 0
+        while true {
+            const tile = self.grid.GetChildAtIndex(index) else { return }
+            const id = self.providerAt(index)
+            index += 1
+            if id == "" continue
+            const added = tvWidgetPickerInstanceOf(id).IsSome()
+            TvHomeSetTileChecked(tile, added)
+            const name = match sinty.OverviewWidgetRegistryDefault().Find(id) {
+                Some(provider): provider.DisplayName()
+                None: id
+            }
+            sinty.SetAccessibleLabel(tile, if added { gio.StrdupPrintf(gio.Gettext("%s, on the home screen"), [gio.PrintfS(name)]) } else { name })
+        }
+    }
+
+    fn toggle(self, index i32) void {
+        const id = self.providerAt(index)
+        if id == "" return
+        const apps = AppSystemDefault()
+        match tvWidgetPickerInstanceOf(id) {
+            Some(existing): {
+                apps.RemoveOverviewWidget(existing)
+                return
+            }
+            None: {}
+        }
+        const provider = sinty.OverviewWidgetRegistryDefault().Find(id) else { return }
+        const size = TvWidgetRowFit(provider, 0, 0)
+        discard apps.AddOverviewWidget(id, size.W, size.H, "", .None)
+    }
+}
+
+/// TvWidgetPicker.instance_of.
+fn tvWidgetPickerInstanceOf(providerId String) Option<String> {
+    var found Option<String> = .None
+    AppSystemDefault().GetOverviewWidgets().Each(fn(index i32, placed OverviewWidgetInstance) void capture(providerId, &found) {
+        discard index
+        if found.IsNone() && text.Equal(placed.ProviderId, providerId) { found = .Some(text.Copy(placed.InstanceId)) }
+    })
+    found
+}
+
+/// new TvWidgetPicker(app, monitor).
+fn NewTvWidgetPicker(app sit.Application, monitor sit.Monitor) TvWidgetPicker {
+    const page = tvScreenPage("dev.sinty.widgets", gio.Gettext("Widgets"))
+    const grid = TvHomeNewRow()
+    grid.SetValign(.Start)
+    page.Append(tvScroller(grid))
+    const picker = TvWidgetPicker { screen = NewTvScreen(app, monitor, "singularity-tv-widgets", page) grid = grid }
+    const choosing = picker.share()
+    discard grid.OnChildActivated(fn(child sit.FlowBoxChild) void capture(choosing) { choosing.toggle(child.GetIndex()) })
+    const leaving = picker.share()
+    picker.screen.OnBack(true, fn() void capture(leaving) { leaving.Dismiss() })
+    const settings = gio.NewSettings("dev.sinty.desktop")
+    const marked = picker.share()
+    const sigSettings = settings.OnChanged("overview-widgets", fn(key String) void capture(marked) {
+        discard key
+        marked.mark()
+    })
+    const key = picker.key()
+    var state Option<tvWidgetPickerState> = .Some(tvWidgetPickerState {
+        settings = settings sigSettings = sigSettings providers = col.NewVec<String>()
+    })
+    tvWidgetPickers.Edit(fn(&table col.Map<tvWidgetPickerState>) void capture(key, &state) {
+        const made = replace state with .None else { return }
+        table.Set(key, $made)
+    })
+    picker.fill()
+    picker
+}

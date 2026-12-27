@@ -1,0 +1,317 @@
+package shell
+
+import sinty
+import std.text
+import sit
+import sit.gio as gio
+import sinty.collections as col
+
+fn screenChooserLifetimeMs() f64 { 15000.0 }
+fn screenChooserTickMs() u32 { 50 }
+fn screenChooserTileIcon() i32 { 64 }
+fn screenChooserCompactTileIcon() i32 { 40 }
+fn screenChooserCompactWidth() i32 { 600 }
+fn screenChooserEdge() i32 { 8 }
+
+struct screenChooserState {
+    win sit.ApplicationWindow
+    screen sit.Monitor
+    countdown sit.ProgressBar
+    card sinty.MotionBin
+    tick u32
+    startedUs i64
+    closing bool
+    compact bool
+    outputsId i32
+    onFinished Option<fn() void>
+}
+
+@threadlocal
+var screenChooserOpt col.Map<screenChooserState> = col.NewMap<screenChooserState>()
+
+fn screenChooserOptSet($st screenChooserState) void {
+    var held Option<screenChooserState> = .Some(st)
+    screenChooserOpt.Edit(fn(&table col.Map<screenChooserState>) void capture(&held) {
+        const val = replace held with .None else { return }
+        table.Set("s", $val)
+    })
+}
+
+fn screenChooserOptClear() void {
+    screenChooserOpt.Edit(fn(&table col.Map<screenChooserState>) void {
+        discard table.Remove("s")
+    })
+}
+
+fn screenChooserOptDo(apply fn(&screenChooserState) void) void {
+    screenChooserOpt.Edit(fn(&table col.Map<screenChooserState>) void capture(apply) {
+        discard table.Edit("s", apply)
+    })
+}
+
+fn screenChooserOptGet<R>($fallback R, apply fn(&screenChooserState) R) R {
+    var res = $fallback
+    screenChooserOpt.Edit(fn(&table col.Map<screenChooserState>) void capture(apply, &res) {
+        discard table.Edit("s", fn(&st screenChooserState) void capture(apply, &res) {
+                res = apply(&st)
+            })
+    })
+    res
+}
+
+/// Moves the countdown; false once the time is over and the chooser leaves.
+fn screenChooserCountDown() bool {
+    const started = screenChooserOptGet<i64>(-1, fn(&st screenChooserState) i64 { st.startedUs })
+    if started < 0 { return false }
+    const countdown = screenChooserOptGet<Option<sit.ProgressBar>>(.None, fn(&st screenChooserState) Option<sit.ProgressBar> { .Some(st.countdown) }) else { return false }
+    const elapsed = sinty.FloatOf(gio.GetMonotonicTime() - started) / 1000.0
+    const left = 1.0 - elapsed / screenChooserLifetimeMs()
+    countdown.SetFraction(if left > 0.0 { left } else { 0.0 })
+    if elapsed < screenChooserLifetimeMs() { return true }
+    screenChooserOptDo(fn(&st screenChooserState) void { st.tick = 0 })
+    (ScreenChooser {}).Dismiss()
+    false
+}
+
+/// ScreenChooser: overlay prompt allowing the user to pick form-factor for a newly connected monitor.
+struct ScreenChooser {
+    fn Destroy(self) void {
+        discard self
+        self.Dispose()
+        screenChooserOptDo(fn(&st screenChooserState) void {
+            st.win.Close()
+        })
+        screenChooserOptClear()
+    }
+
+    fn SetOnFinished(self, $cb fn() void) void {
+        var _pending Option<fn() void> = .Some(cb)
+        screenChooserOptDo(fn(&st screenChooserState) void capture(&_pending) {
+            st.onFinished = replace _pending with .None
+        })
+    }
+
+    fn Open(self) void {
+        discard self
+        const win = screenChooserOptGet<Option<sit.ApplicationWindow>>(.None, fn(&st screenChooserState) Option<sit.ApplicationWindow> { .Some(st.win) }) else { return }
+        const card = screenChooserOptGet<Option<sinty.MotionBin>>(.None, fn(&st screenChooserState) Option<sinty.MotionBin> { .Some(st.card) }) else { return }
+        win.Present()
+        const tick = sit.AddTimeout(sit.PriorityDefault(), screenChooserTickMs(), fn() bool { screenChooserCountDown() })
+        screenChooserOptDo(fn(&st screenChooserState) void capture(tick) {
+            st.startedUs = gio.GetMonotonicTime()
+            st.tick = tick
+        })
+        if sinty.MotionReduced() { return }
+        card.Widget.AsWidget().SetOpacity(0.0)
+        card.SetTranslateY(-32.0)
+        discard sinty.Tween(card, "opacity", 1.0, sinty.DurationMs(.Medium), .Enter)
+        discard sinty.SpringTo(card, "translate-y", 0.0, .Snappy, .None)
+    }
+
+    fn Dismiss(self) void {
+        discard self
+        const canClose = screenChooserOptGet<bool>(false, fn(&st screenChooserState) bool {
+            if st.closing { return false }
+            st.closing = true
+            if st.tick != 0 {
+                discard sit.RemoveSource(st.tick)
+                st.tick = 0
+            }
+            return true
+        })
+        if !canClose { return }
+        const win = screenChooserOptGet<Option<sit.ApplicationWindow>>(.None, fn(&st screenChooserState) Option<sit.ApplicationWindow> { .Some(st.win) }) else { return }
+        const card = screenChooserOptGet<Option<sinty.MotionBin>>(.None, fn(&st screenChooserState) Option<sinty.MotionBin> { .Some(st.card) }) else { return }
+        const fade = sinty.Tween(card, "opacity", 0.0, sinty.DurationExitMs(.Small), .Exit)
+        fade.OnDone(fn() void capture(win) {
+            match win.AsWindow() {
+                Some(window): CloseLayerWindow(window)
+                None: {}
+            }
+            var pending Option<fn() void> = .None
+            screenChooserOptDo(fn(&cur screenChooserState) void capture(&pending) { pending = replace cur.onFinished with .None })
+            match pending {
+                Some(cb): { cb() }
+                None: {}
+            }
+        })
+    }
+
+    fn Dispose(self) void {
+        screenChooserOptDo(fn(&st screenChooserState) void {
+            if st.outputsId != 0 {
+                sinty.FormFactorDefault().DisconnectOutputsChanged(st.outputsId)
+                st.outputsId = 0
+            }
+            if st.tick != 0 {
+                sit.RemoveSource(st.tick)
+                st.tick = 0
+            }
+        })
+    }
+}
+
+/// NewScreenChooser constructs the ScreenChooser window for a newly connected monitor.
+fn NewScreenChooser(app sit.Application, host Option<sit.Monitor>, screen sit.Monitor) ScreenChooser {
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.UpdateAccessibleText(win, .Label, gio.Gettext("Displays"))
+    match host {
+        Some(hm): {
+            sit.LayerSetMonitor(win, hm)
+        }
+        None: {}
+    }
+    sit.LayerSetNamespace(win, "singularity-screen-chooser")
+    sit.LayerSetLayer(win, .Overlay)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetMargin(win, .Top, 56)
+
+    var compact = false
+    match host {
+        Some(hm): {
+            compact = hm.GetGeometry().Width < screenChooserCompactWidth()
+        }
+        None: {}
+    }
+    if compact {
+        sit.LayerSetAnchor(win, .Left, true)
+        sit.LayerSetAnchor(win, .Right, true)
+        sit.LayerSetMargin(win, .Left, screenChooserEdge())
+        sit.LayerSetMargin(win, .Right, screenChooserEdge())
+    }
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("screen-chooser")
+
+    const card = sit.NewBox(.Vertical, 14)
+    card.AddCssClass("screen-chooser-card")
+    if compact { card.AddCssClass("compact") }
+
+    const head = sit.NewBox(.Horizontal, 12)
+    const textBox = sit.NewBox(.Vertical, 2)
+    textBox.SetHexpand(true)
+    const title = sit.NewLabel(gio.StrdupPrintf(gio.Gettext("%s Connected"), [gio.PrintfS(screenChooserName(screen))]))
+    title.AddCssClass("title-3")
+    title.SetXalign(0.0)
+    const subtitle = sit.NewLabel(gio.Gettext("Also in Settings, Displays."))
+    subtitle.AddCssClass("dim-label")
+    subtitle.SetWrap(true)
+    subtitle.SetXalign(0.0)
+    var maxChars i32 = 44
+    if compact { maxChars = 20 }
+    subtitle.SetMaxWidthChars(maxChars)
+    textBox.Append(title)
+    textBox.Append(subtitle)
+
+    const closeBtn = sit.NewButtonFromIconName("window-close-symbolic")
+    closeBtn.AddCssClass("circular")
+    closeBtn.SetValign(.Start)
+    closeBtn.SetTooltipText(gio.Gettext("Keep Suggested"))
+    closeBtn.OnClicked(fn() void {
+        (ScreenChooser {}).Dismiss()
+    })
+    head.Append(textBox)
+    head.Append(closeBtn)
+    card.Append(head)
+
+    const suggested = sinty.FormFactorDetect(screen)
+    const current = sinty.FormFactorAt(.Some(screen))
+    var tilesGap i32 = 10
+    if compact { tilesGap = 4 }
+    const tiles = sit.NewBox(.Horizontal, tilesGap)
+    tiles.SetHomogeneous(true)
+    const kinds = FormShellOfferedKinds()
+    var i i32 = 0
+    while i < kinds.Len() {
+        var k = sinty.FormFactorKind.Desktop
+        kinds.Visit(i, fn(value sinty.FormFactorKind) void capture(&k) { k = value })
+        tiles.Append(screenChooserTile(screen, k, k == current, k == suggested, compact))
+        i = i + 1
+    }
+    card.Append(tiles)
+
+    const countdown = sit.NewProgressBar()
+    countdown.AddCssClass("screen-chooser-countdown")
+    countdown.SetFraction(1.0)
+    card.Append(countdown)
+
+    const motionCard = sinty.NewMotionBin(card)
+    win.SetChild(motionCard.Widget)
+
+    const keys = sit.NewEventControllerKey()
+    keys.OnKeyPressed(fn(keyval u32, keycode u32, state u32) bool {
+        discard keycode
+        discard state
+        if keyval != 0xFF1B { return false }
+        (ScreenChooser {}).Dismiss()
+        true
+    })
+    win.AddController(keys)
+
+    const ff = sinty.FormFactorDefault()
+    const connector = shellStrTrim(match screen.GetConnector() { Some(_v): text.Copy(_v) None: "" })
+    const initial = ff.OutputPreference(connector)
+    const connectorWatch = text.Copy(connector)
+    const initialWatch = text.Copy(initial)
+    const outputsId = ff.OnOutputsChanged(fn() void capture($connectorWatch, $initialWatch) {
+        if sinty.FormFactorDefault().OutputPreference(connectorWatch) != initialWatch {
+            (ScreenChooser {}).Dismiss()
+        }
+    })
+
+    screenChooserOptSet(screenChooserState {
+        win = win
+        screen = screen
+        countdown = countdown
+        card = motionCard
+        tick = 0
+        startedUs = 0
+        closing = false
+        compact = compact
+        outputsId = outputsId
+        onFinished = .None
+    })
+    ScreenChooser {}
+}
+
+fn screenChooserName(monitor sit.Monitor) String {
+    const model = shellStrTrim(match monitor.GetModel() { Some(_v): _v None: "" })
+    if shellStrLen(model) > 0 && model != "Unknown" { return model }
+    match monitor.GetConnector() { Some(_v): _v None: gio.Gettext("Screen") }
+}
+
+fn screenChooserTile(screen sit.Monitor, kind sinty.FormFactorKind, active bool, suggested bool, compact bool) sit.Button {
+    const box = sit.NewBox(.Vertical, 6)
+    const icon = sit.NewImageFromIconName(FormShellKindIcon(kind))
+    var px = screenChooserTileIcon()
+    if compact { px = screenChooserCompactTileIcon() }
+    icon.SetPixelSize(px)
+    const label = sit.NewLabel(FormShellKindLabel(kind))
+    label.AddCssClass("screen-chooser-label")
+    var hintText = ""
+    if suggested { hintText = gio.Gettext("Suggested") }
+    const hint = sit.NewLabel(hintText)
+    hint.AddCssClass("caption")
+    hint.AddCssClass("dim-label")
+    box.Append(icon)
+    box.Append(label)
+    box.Append(hint)
+
+    const b = sit.NewButton()
+    b.AddCssClass("screen-chooser-tile")
+    if active { b.AddCssClass("active") }
+    b.SetChild(box)
+    b.OnClicked(fn() void capture(screen, kind) {
+        const ff = sinty.FormFactorDefault()
+        const conn = match screen.GetConnector() { Some(_v): _v None: "" }
+        var choice = sinty.FormFactorKindId(kind)
+        if kind == sinty.FormFactorDetect(screen) {
+            choice = sinty.FormFactorAuto()
+        }
+        ff.ChooseForOutput(conn, choice)
+        (ScreenChooser {}).Dismiss()
+    })
+    b
+}

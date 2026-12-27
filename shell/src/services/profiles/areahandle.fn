@@ -1,0 +1,443 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text as text
+import texts
+
+@threadlocal
+var areaHandleSeq u64 = 0
+
+@threadlocal
+var areaHandleStates col.Map<areaHandleState> = col.NewMap<areaHandleState>()
+
+struct areaHandleState {
+    Info sinty.ProfileAreaInfo
+    Local Option<sinty.ProfileArea>
+    Proxy Option<sinty.BusProxy>
+    Changed sinty.HandlersOf<texts.List>
+}
+
+fn areaHandleEdit<R>(refId u64, $fallback R, apply fn(&areaHandleState) R) R {
+    const key = format.U64(refId)
+    var result = $fallback
+    areaHandleStates.Edit(fn(&table col.Map<areaHandleState>) void capture(key, apply, &result) {
+        discard table.Edit(key, fn(&st areaHandleState) void capture(apply, &result) {
+                result = apply(&st)
+            })
+    })
+    result
+}
+
+fn areaHandleProxy(refId u64) Option<sinty.BusProxy> {
+    var found Option<sinty.BusProxy> = .None
+    discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(&found) {
+        match st.Proxy {
+            Some(proxy): { found = .Some(proxy) }
+            None: {}
+        }
+        true
+    })
+    found
+}
+
+fn areaHandleEmitChanged(refId u64, keys texts.List) void {
+    var batch Option<sinty.HandlerBatchOf<texts.List>> = .None
+    discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(&batch) {
+        batch = .Some(st.Changed.Take())
+        true
+    })
+    const handlers = batch else { return }
+    handlers.Call(keys)
+    var back Option<sinty.HandlerBatchOf<texts.List>> = .Some(handlers)
+    discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(&back) {
+        const restored = replace back with .None else { return false }
+        st.Changed.Restore($restored)
+        true
+    })
+}
+
+fn areaHandleNewId() u64 {
+    areaHandleSeq.Edit(fn(&value u64) u64 {
+        value = value + 1
+        value + 0
+    })
+}
+
+fn areaHandleLocalCopy(local Option<sinty.ProfileArea>) Option<sinty.ProfileArea> {
+    match local {
+        Some(area): .Some(area.Clone())
+        None: .None
+    }
+}
+
+/// Singularity.ProfilesService.AreaHandle (remote constructor).
+fn NewAreaHandleRemote(id String, proxy sinty.BusProxy, owner String, systemBus bool, rank i32) AreaHandle {
+    const refId = areaHandleNewId()
+    const stateKey = format.U64(refId)
+    areaHandleStates.Edit(fn(&table col.Map<areaHandleState>) void capture(stateKey, id, proxy) {
+        table.Set(text.Copy(stateKey), areaHandleState {
+            Info = sinty.NewProfileAreaInfo(text.Copy(id), text.Copy(id), "")
+            Local = .None
+            Proxy = .Some(proxy)
+            Changed = sinty.NewHandlersOf<texts.List>()
+        })
+    })
+    discard proxy.OnSignal(fn(event sinty.BusProxySignal) void capture(refId) {
+        if event.Name != "Changed" { return }
+        if event.Parameters.Len() == 0 { return }
+        areaHandleEmitChanged(refId, event.Parameters.At(0).Strings())
+    })
+    AreaHandle { Id = text.Copy(id) Owner = text.Copy(owner) SystemBus = systemBus Rank = rank Ref = refId }
+}
+
+/// Singularity.ProfilesService.AreaHandle (local constructor).
+fn NewAreaHandleLocal(area sinty.ProfileArea) AreaHandle {
+    const refId = areaHandleNewId()
+    const info = area.Info()
+    const localId = area.Id()
+    const stateKey = format.U64(refId)
+    areaHandleStates.Edit(fn(&table col.Map<areaHandleState>) void capture(stateKey, info, localId) {
+        table.Set(text.Copy(stateKey), areaHandleState {
+            Info = info.Clone()
+            Local = .Some(sinty.ProfileAreaOf(localId))
+            Proxy = .None
+            Changed = sinty.NewHandlersOf<texts.List>()
+        })
+    })
+    area.OnChanged(fn(keys texts.List) void capture(refId) { areaHandleEmitChanged(refId, keys) })
+    AreaHandle { Id = text.Copy(info.Id) Owner = "" SystemBus = false Rank = 1 Ref = refId }
+}
+
+/// AreaHandle.connect_remote.
+fn AreaHandleConnectRemote(id String, systemBus bool, busName String, path String, owner String, rank i32, $done fn(Option<AreaHandle>) void) void {
+    const idCopy = text.Copy(id)
+    const ownerCopy = text.Copy(owner)
+    const busNameCopy = text.Copy(busName)
+    const busNameArg = text.Copy(busNameCopy)
+    const pathArg = text.Copy(path)
+    sinty.NewBusProxyForBus(systemBus, sinty.BusProxyFlagsDoNotAutoStart(), busNameArg, pathArg, "dev.sinty.ProfileArea1",
+        fn(result Result<sinty.BusProxy, String>) void capture($done, $idCopy, $ownerCopy, systemBus, rank) {
+            var proxyOpt Option<sinty.BusProxy> = .None
+            match result {
+                Ok(found): { proxyOpt = .Some(found) }
+                Err(_): {}
+            }
+            const proxy = match proxyOpt {
+                Some(found): found
+                None: {
+                    done(.None)
+                    return
+                }
+            }
+            const handle = NewAreaHandleRemote(idCopy, proxy, ownerCopy, systemBus, rank)
+            const refId = handle.Ref
+            const idOut = text.Copy(handle.Id)
+            const ownerOut = text.Copy(handle.Owner)
+            handle.Refresh(fn(refreshed bool) void capture($done, refId, $idOut, $ownerOut, systemBus, rank) {
+                    if !refreshed {
+                        done(.None)
+                        return
+                    }
+                    done(.Some(AreaHandle { Id = text.Copy(idOut) Owner = text.Copy(ownerOut) SystemBus = systemBus Rank = rank Ref = refId }))
+                })
+        })
+}
+
+/// Singularity.ProfilesService.AreaHandle.
+struct AreaHandle implements col.Cloner<AreaHandle> {
+    Id String
+    Owner String
+    SystemBus bool
+    Rank i32
+    Ref u64
+
+    fn Clone(self) AreaHandle {
+        AreaHandle { Id = text.Copy(self.Id) Owner = text.Copy(self.Owner) SystemBus = self.SystemBus Rank = self.Rank Ref = self.Ref }
+    }
+
+    fn Info(self) sinty.ProfileAreaInfo {
+        areaHandleEdit<sinty.ProfileAreaInfo>(self.Ref, sinty.NewProfileAreaInfo("", "", ""), fn(&st areaHandleState) sinty.ProfileAreaInfo {
+            st.Info.Clone()
+        })
+    }
+
+    fn SetInfo(self, info sinty.ProfileAreaInfo) void {
+        discard areaHandleEdit<bool>(self.Ref, false, fn(&st areaHandleState) bool capture(info) {
+            st.Info = info.Clone()
+            true
+        })
+    }
+
+    fn OnChanged(self, $handler fn(texts.List) void) void {
+        var pending Option<fn(texts.List) void> = .Some($handler)
+        discard areaHandleEdit<bool>(self.Ref, false, fn(&st areaHandleState) bool capture(&pending) {
+            const callback = replace pending with .None else { return false }
+            st.Changed.Add($callback)
+            true
+        })
+    }
+
+    fn Refresh(self, $done fn(bool) void) void {
+        const refId = self.Ref
+        const hasLocal = areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool {
+            st.Local.IsSome()
+        })
+        if hasLocal {
+            done(true)
+            return
+        }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else {
+            done(false)
+            return
+        }
+        const id = text.Copy(self.Id)
+        proxy.Call("Describe", sinty.VariantTuple0(), 0, 10000, fn(reply Option<sinty.Variant>, problem String) void capture(refId, $done, $id) {
+            var valueOpt Option<sinty.Variant> = .None
+            match reply {
+                Some(found): { valueOpt = .Some(found.Copy()) }
+                None: {}
+            }
+            const value = match valueOpt {
+                Some(found): found
+                None: {
+                    sit.Warning("", "profiles: area " + id + " does not describe itself: " + sinty.StripRemoteError(problem))
+                    done(false)
+                    return
+                }
+            }
+            var data = ""
+            if value.Len() > 0 { data = text.Copy(value.At(0).Text()) }
+            const parsed = sinty.ProfileAreaInfoFromData(data) else {
+                done(false)
+                return
+            }
+            discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(parsed) {
+                    st.Info = parsed.Clone()
+                    true
+                })
+            done(true)
+        })
+    }
+
+    fn Snapshot(self, keys texts.List, $done fn(col.Map<String>) void) void {
+        const refId = self.Ref
+        const hasLocal = areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool {
+            st.Local.IsSome()
+        })
+        if hasLocal {
+            var result Option<col.Map<String>> = .None
+            discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(keys, &result) {
+                const localOpt = areaHandleLocalCopy(st.Local)
+                match localOpt {
+                    Some(area): { result = .Some(area.Snapshot(keys)) }
+                    None: {}
+                }
+                true
+            })
+            match result {
+                Some(snapshot): {
+                    done(snapshot)
+                    return
+                }
+                None: {}
+            }
+        }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else {
+            done(col.NewMap<String>())
+            return
+        }
+        var wanted = texts.NewList()
+        var index = 0
+        while index < keys.Len() {
+            wanted.Append(text.Copy(keys.At(index)))
+            index = index + 1
+        }
+        const id = text.Copy(self.Id)
+        proxy.Call("Snapshot", sinty.VariantTuple1(sinty.VariantStrings(wanted)), 0, 10000, fn(reply Option<sinty.Variant>, problem String) void capture($done, $id) {
+            var valueOpt Option<sinty.Variant> = .None
+            match reply {
+                Some(found): { valueOpt = .Some(found.Copy()) }
+                None: {}
+            }
+            const value = match valueOpt {
+                Some(found): found
+                None: {
+                    sit.Warning("", "profiles: snapshot of " + id + " failed: " + sinty.StripRemoteError(problem))
+                    done(col.NewMap<String>())
+                    return
+                }
+            }
+            var out = col.NewMap<String>()
+            if value.Len() == 0 {
+                done(out)
+                return
+            }
+            const entries = value.At(0)
+            var i = 0
+            while i < entries.Len() {
+                const entry = entries.At(i)
+                const key = text.Copy(entry.At(0).Text())
+                const item = text.Copy(entry.At(1).Text())
+                out.Set(key, $item)
+                i = i + 1
+            }
+            done(out)
+        })
+    }
+
+    fn RefreshSync(self) bool {
+        const refId = self.Ref
+        const hasLocal = areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool {
+            st.Local.IsSome()
+        })
+        if hasLocal { return true }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else { return false }
+        const reply = match proxy.CallSync("Describe", sinty.VariantTuple0(), 0, 10000) {
+            Ok(value): value
+            Err(problem): {
+                sit.Warning("", "profiles: area " + self.Id + " does not describe itself: " + sinty.StripRemoteError(problem))
+                return false
+            }
+        }
+        var data = ""
+        if reply.Len() > 0 { data = text.Copy(reply.At(0).Text()) }
+        const parsed = sinty.ProfileAreaInfoFromData(data) else { return false }
+        discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(parsed) {
+            st.Info = parsed.Clone()
+            true
+        })
+        true
+    }
+
+    fn SnapshotSync(self, keys texts.List) col.Map<String> {
+        const refId = self.Ref
+        var localArea Option<sinty.ProfileArea> = .None
+        discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(&localArea) {
+            localArea = areaHandleLocalCopy(st.Local)
+            true
+        })
+        match localArea {
+            Some(area): { return area.Snapshot(keys) }
+            None: {}
+        }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else { return col.NewMap<String>() }
+        var wanted = texts.NewList()
+        var index = 0
+        while index < keys.Len() {
+            wanted.Append(text.Copy(keys.At(index)))
+            index = index + 1
+        }
+        const reply = match proxy.CallSync("Snapshot", sinty.VariantTuple1(sinty.VariantStrings(wanted)), 0, 10000) {
+            Ok(value): value
+            Err(problem): {
+                sit.Warning("", "profiles: snapshot of " + self.Id + " failed: " + sinty.StripRemoteError(problem))
+                return col.NewMap<String>()
+            }
+        }
+        var out = col.NewMap<String>()
+        if reply.Len() == 0 { return out }
+        const entries = reply.At(0)
+        var i = 0
+        while i < entries.Len() {
+            const entry = entries.At(i)
+            const key = text.Copy(entry.At(0).Text())
+            const item = text.Copy(entry.At(1).Text())
+            out.Set(key, $item)
+            i = i + 1
+        }
+        out
+    }
+
+    fn ApplySync(self, values col.Map<String>) bool {
+        if values.Len() == 0 { return true }
+        const refId = self.Ref
+        var localArea Option<sinty.ProfileArea> = .None
+        discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(&localArea) {
+            localArea = areaHandleLocalCopy(st.Local)
+            true
+        })
+        match localArea {
+            Some(area): {
+                var copied = col.NewMap<String>()
+                values.Each(fn(key String, value String) void capture(&copied) {
+                    copied.Set(text.Copy(key), text.Copy(value))
+                })
+                area.Apply(copied)
+                return true
+            }
+            None: {}
+        }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else { return false }
+        var builder = sinty.NewVariantBuilder("a{ss}")
+        values.Each(fn(key String, value String) void capture(&builder) {
+            var entry = sinty.NewVariantBuilder("{ss}")
+            entry.Add(sinty.VariantText(text.Copy(key)))
+            entry.Add(sinty.VariantText(text.Copy(value)))
+            builder.Add(entry.End())
+        })
+        match proxy.CallSync("Apply", sinty.VariantTuple1(builder.End()), 0, 10000) {
+            Ok(_): true
+            Err(problem): {
+                sit.Warning("", "profiles: apply on " + self.Id + " failed: " + sinty.StripRemoteError(problem))
+                false
+            }
+        }
+    }
+
+    fn Apply(self, values col.Map<String>, $done fn(bool) void) void {
+        if values.Len() == 0 {
+            done(true)
+            return
+        }
+        const refId = self.Ref
+        const hasLocal = areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool {
+            st.Local.IsSome()
+        })
+        if hasLocal {
+            var copied = col.NewMap<String>()
+            values.Each(fn(key String, value String) void capture(&copied) {
+                copied.Set(text.Copy(key), text.Copy(value))
+            })
+            discard areaHandleEdit<bool>(refId, false, fn(&st areaHandleState) bool capture(copied) {
+                const localOpt = areaHandleLocalCopy(st.Local)
+                match localOpt {
+                    Some(area): { area.Apply(copied) }
+                    None: {}
+                }
+                true
+            })
+            done(true)
+            return
+        }
+        const proxyOpt = areaHandleProxy(refId)
+        const proxy = proxyOpt else {
+            done(false)
+            return
+        }
+        var builder = sinty.NewVariantBuilder("a{ss}")
+        values.Each(fn(key String, value String) void capture(&builder) {
+            var entry = sinty.NewVariantBuilder("{ss}")
+            entry.Add(sinty.VariantText(text.Copy(key)))
+            entry.Add(sinty.VariantText(text.Copy(value)))
+            builder.Add(entry.End())
+        })
+        const id = text.Copy(self.Id)
+        proxy.Call("Apply", sinty.VariantTuple1(builder.End()), 0, 10000, fn(reply Option<sinty.Variant>, problem String) void capture($done, $id) {
+            match reply {
+                Some(_): { done(true) }
+                None: {
+                    sit.Warning("", "profiles: apply on " + id + " failed: " + sinty.StripRemoteError(problem))
+                    done(false)
+                }
+            }
+        })
+    }
+}

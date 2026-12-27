@@ -1,0 +1,289 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.wayland as wayland
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn snapControllerEnabledKey() String { "snap-layouts" }
+fn snapControllerAssistKey() String { "snap-assist" }
+
+struct snapControllerState {
+    app Option<sit.Application>
+    settings Option<gio.Settings>
+    picker Option<SnapPicker>
+    assist Option<SnapAssist>
+    toplevel String
+    area SnapRect
+    started bool
+    session Option<wayland.Session>
+}
+
+@threadlocal
+var snapController snapControllerState = snapControllerState {
+    app = .None settings = .None picker = .None assist = .None toplevel = "" area = SnapRect { X = 0 Y = 0 Width = 0 Height = 0 }
+    started = false session = .None
+}
+
+fn snapMonitorFor(area SnapRect) Option<sit.Monitor> {
+    const display = sit.DisplayGetDefault() else { return .None }
+    var monitors = display.GetMonitors()
+    const cx = area.X + area.Width / 2
+    const cy = area.Y + area.Height / 2
+    var i = 0
+    while i < monitors.Len() {
+        const monOpt = monitors.At(i, fn(m sit.Monitor) sit.Monitor { m })
+        i += 1
+        match monOpt {
+            Some(monitor): {
+                const g = monitor.GetGeometry()
+                if cx >= g.X && cx < g.X + g.Width && cy >= g.Y && cy < g.Y + g.Height return .Some(monitor)
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+/// Singularity.SnapController: drives the snap picker from the compositor's snap bridge and offers snap assist after
+/// a window snaps.
+struct SnapController {
+    /// SnapController.start.
+    fn Start(self, app sit.Application) void {
+        const already = snapController.Edit(fn(&state snapControllerState) bool capture(app) {
+            if state.started return true
+            state.started = true
+            state.app = .Some(app)
+            false
+        })
+        if already return
+        discard AppSystemDefault()
+        if gio.SchemaHasKey("dev.sinty.desktop", snapControllerEnabledKey()) {
+            const settings = gio.NewSettings("dev.sinty.desktop")
+            const controller = self.share()
+            discard settings.OnChanged(snapControllerEnabledKey(), fn(key String) void capture(controller) {
+                discard key
+                controller.applyEnabled()
+            })
+            discard settings.OnChanged("tiling-enabled", fn(key String) void capture(controller) {
+                discard key
+                controller.applyEnabled()
+            })
+            snapController.Edit(fn(&state snapControllerState) void capture(settings) { state.settings = .Some(settings) })
+        }
+        const session = wayland.NewSession()
+        snapController.Edit(fn(&state snapControllerState) void capture(session) { state.session = .Some(session) })
+        const controller = self.share()
+        if !wayland.ListenSnap(session, fn(event wayland.SnapEvent) void capture(controller) { controller.onEvent(event) }) {
+            sit.Message("", "Snap layouts: compositor has no snap protocol, picker unavailable")
+            return
+        }
+        self.applyEnabled()
+    }
+
+    fn settings(self) Option<gio.Settings> {
+        snapController.Edit(fn(&state snapControllerState) Option<gio.Settings> { state.settings })
+    }
+
+    fn assistEnabled(self) bool {
+        const settings = self.settings() else { return true }
+        !gio.SchemaHasKey("dev.sinty.desktop", snapControllerAssistKey()) || settings.GetBoolean(snapControllerAssistKey())
+    }
+
+    fn applyEnabled(self) void {
+        var enabled = true
+        match self.settings() {
+            Some(settings): { enabled = settings.GetBoolean(snapControllerEnabledKey()) && !settings.GetBoolean("tiling-enabled") }
+            None: {}
+        }
+        wayland.EnableSnapping(enabled)
+        sit.Message("", "Snap layouts: picker " + if enabled { "enabled" } else { "disabled" })
+        if enabled return
+        match self.picker() {
+            Some(picker): picker.Dismiss()
+            None: {}
+        }
+    }
+
+    fn picker(self) Option<SnapPicker> {
+        snapController.Edit(fn(&state snapControllerState) Option<SnapPicker> { state.picker })
+    }
+
+    fn assist(self) Option<SnapAssist> {
+        snapController.Edit(fn(&state snapControllerState) Option<SnapAssist> { state.assist })
+    }
+
+    fn app(self) Option<sit.Application> {
+        snapController.Edit(fn(&state snapControllerState) Option<sit.Application> { state.app })
+    }
+
+    fn ensurePicker(self) Option<SnapPicker> {
+        match self.picker() {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        const app = self.app() else { return .None }
+        const picker = NewSnapPicker(app)
+        const controller = self.share()
+        discard picker.OnZoneChosen(fn(choice SnapChoice) void capture(controller, picker) { controller.onZoneChosen(picker, choice) })
+        discard picker.OnClosed(fn() void capture(controller, picker) { controller.onPickerClosed(picker) })
+        snapController.Edit(fn(&state snapControllerState) void capture(picker) { state.picker = .Some(picker) })
+        .Some(picker)
+    }
+
+    fn onZoneChosen(self, picker SnapPicker, choice SnapChoice) void {
+        const area = picker.Area()
+        picker.Dismiss()
+        const toplevel = snapController.Edit(fn(&state snapControllerState) String { text.Copy(state.toplevel) })
+        self.snap(toplevel, area, choice.Layout, choice.Zone)
+    }
+
+    fn onPickerClosed(self, picker SnapPicker) void {
+        const current = self.picker() else { return }
+        if !text.Equal(current.key(), picker.key()) return
+        snapController.Edit(fn(&state snapControllerState) void { state.picker = .None })
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(picker) {
+            picker.Destroy()
+            false
+        })
+    }
+
+    fn ensureAssist(self) Option<SnapAssist> {
+        match self.assist() {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        const app = self.app() else { return .None }
+        const assist = NewSnapAssist(app)
+        const controller = self.share()
+        discard assist.OnWindowChosen(fn(choice SnapAssistChoice) void capture(controller) {
+            const area = snapController.Edit(fn(&state snapControllerState) SnapRect { state.area })
+            controller.sendZone(choice.Handle, area, choice.Zone)
+            wayland.ActivateWindow(choice.Handle)
+        })
+        snapController.Edit(fn(&state snapControllerState) void capture(assist) { state.assist = .Some(assist) })
+        .Some(assist)
+    }
+
+    fn onEvent(self, event wayland.SnapEvent) void {
+        if event.Kind == 0 {
+            self.onShow(event)
+            return
+        }
+        if event.Kind == 1 {
+            self.onMotion(event)
+            return
+        }
+        if event.Kind == 2 {
+            self.onHide(event)
+            return
+        }
+        if event.Kind == 3 { self.onDrop(event) }
+    }
+
+    fn onShow(self, event wayland.SnapEvent) void {
+        match self.assist() {
+            Some(assist): { if assist.IsOpen() return }
+            None: {}
+        }
+        const area = SnapRect { X = event.AreaX Y = event.AreaY Width = event.AreaWidth Height = event.AreaHeight }
+        const toplevel = text.Copy(event.Window)
+        snapController.Edit(fn(&state snapControllerState) void capture(toplevel, area) {
+            state.toplevel = text.Copy(toplevel)
+            state.area = area
+        })
+        const picker = self.ensurePicker() else { return }
+        picker.Open(event.Source, SnapRect { X = event.X Y = event.Y Width = event.Width Height = event.Height }, area)
+        if event.Source == 1 {
+            const s = picker.Surface()
+            wayland.PickerArea(s.X, s.Y, s.Width, s.Height)
+        }
+    }
+
+    fn onMotion(self, event wayland.SnapEvent) void {
+        const picker = self.picker() else { return }
+        if !picker.IsOpen() return
+        match picker.HoverLayoutPoint(event.X, event.Y) {
+            Some(choice): {
+                const area = snapController.Edit(fn(&state snapControllerState) SnapRect { state.area })
+                const r = choice.Zone.RectIn(area)
+                wayland.PreviewZone(r.X, r.Y, r.Width, r.Height, true)
+            }
+            None: wayland.PreviewZone(0, 0, 0, 0, false)
+        }
+    }
+
+    fn onHide(self, event wayland.SnapEvent) void {
+        const picker = self.picker() else { return }
+        if event.Source == 0 {
+            picker.ButtonLeft()
+            return
+        }
+        wayland.PickerArea(0, 0, 0, 0)
+        picker.Dismiss()
+    }
+
+    fn onDrop(self, event wayland.SnapEvent) void {
+        wayland.PickerArea(0, 0, 0, 0)
+        wayland.PreviewZone(0, 0, 0, 0, false)
+        const picker = self.picker() else { return }
+        const hit = picker.HoverLayoutPoint(event.X, event.Y)
+        const area = picker.Area()
+        picker.Dismiss()
+        match hit {
+            Some(choice): self.snap(event.Window, area, choice.Layout, choice.Zone)
+            None: {}
+        }
+    }
+
+    /// SnapController.dismiss_assist.
+    fn DismissAssist(self) void {
+        const assist = self.assist() else { return }
+        if assist.IsOpen() { assist.Dismiss() }
+    }
+
+    /// SnapController.assist_split: snaps toplevel to the first zone of the first layout for area.
+    fn AssistSplit(self, toplevel String, area SnapRect) bool {
+        if toplevel == "" || area.Width <= 0 || area.Height <= 0 return false
+        const layouts = SnapLayoutsFor(area.Width, area.Height)
+        var first Option<SnapLayout> = .None
+        layouts.Each(fn(index i32, layout SnapLayout) void capture(&first) {
+            if index == 0 { first = .Some(layout.Clone()) }
+        })
+        const layout = first else { return false }
+        var zone Option<SnapZone> = .None
+        layout.Zones.Each(fn(index i32, candidate SnapZone) void capture(&zone) {
+            if index == 0 { zone = .Some(candidate) }
+        })
+        const target = zone else { return false }
+        self.snap(toplevel, area, layout, target)
+        true
+    }
+
+    fn sendZone(self, handle String, area SnapRect, zone SnapZone) void {
+        wayland.SnapZone(handle, area.X + area.Width / 2, area.Y + area.Height / 2, zone.X, zone.Y, zone.Width, zone.Height)
+    }
+
+    fn snap(self, toplevel String, area SnapRect, layout SnapLayout, zone SnapZone) void {
+        if toplevel == "" return
+        snapController.Edit(fn(&state snapControllerState) void capture(area) { state.area = area })
+        self.sendZone(toplevel, area, zone)
+        const size = format.I32(zone.Width) + "x" + format.I32(zone.Height)
+        sit.Message("", "Snap layouts: snapped to " + layout.Id + " zone " + format.I32(zone.X) + "," + format.I32(zone.Y) + " " + size)
+        if !self.assistEnabled() return
+        const rest = layout.Remaining(zone)
+        if rest.Len() == 0 return
+        const assist = self.ensureAssist() else { return }
+        if !assist.Open(snapMonitorFor(area), area, rest, toplevel) { sit.Message("", "Snap layouts: no other windows to suggest") }
+    }
+    fn share(self) SnapController {
+        discard self
+        SnapController {}
+    }
+}
+
+/// SnapController.get_default.
+fn SnapControllerDefault() SnapController { SnapController {} }

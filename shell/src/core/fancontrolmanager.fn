@@ -1,0 +1,234 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import std.collections
+import std.text as text
+
+/// FanControlManager state: the channels reported by dev.sinty.FanControl and its handlers.
+struct fanControlManagerState {
+    Channels col.Vec<services.FanControlChannel>
+    Available bool
+    Watched bool
+    WatchedBus i32
+    Changed sinty.Handlers
+}
+
+@threadlocal
+var fanControlManager fanControlManagerState = fanControlManagerState {
+    Channels = col.NewVec<services.FanControlChannel>()
+    Available = false
+    Watched = false
+    WatchedBus = 0
+    Changed = sinty.NewHandlers()
+}
+
+/// Singularity.FanControlManager: the fan control service on the system bus.
+struct FanControlManager {}
+
+/// FanControlManager.get_default.
+fn FanControlManagerDefault() FanControlManager {
+    FanControlManager {}
+}
+
+fn fanControlEdit(apply fn(&fanControlManagerState) void) void {
+    fanControlManager.Edit(fn(&st fanControlManagerState) void capture(apply) { apply(&st) })
+}
+
+fn fanControlRead<R>(read fn(fanControlManagerState) R) R {
+    var box Option<R> = .None
+    fanControlManager.With(fn(st fanControlManagerState) void capture(read, &box) {
+        const value = read(st)
+        box = .Some(value)
+    })
+    match box {
+        Some(value): value
+        None: panic("missing fan control state")
+    }
+}
+
+fn fanControlCopyInts(src services.Ints) services.Ints {
+    var out = services.NewInts()
+    var i = 0
+    while i < src.Len() {
+        out.Append(src.At(i))
+        i += 1
+    }
+    out
+}
+
+fn fanControlCopyChannels(source col.Vec<services.FanControlChannel>) col.Vec<services.FanControlChannel> {
+    var out = col.NewVec<services.FanControlChannel>()
+    source.Each(fn(index i32, channel services.FanControlChannel) void capture(&out) {
+        discard index
+        out.Push(fanControlCopyChannel(channel))
+    })
+    out
+}
+
+fn fanControlEmitChanged(&st fanControlManagerState) void {
+    const batch = st.Changed.Take()
+    batch.Call()
+    st.Changed.Restore($batch)
+}
+
+fn fanControlCopyChannel(ch services.FanControlChannel) services.FanControlChannel {
+    services.FanControlChannel {
+        Id = text.Copy(ch.Id)
+        Hwmon = text.Copy(ch.Hwmon)
+        PwmChannel = ch.PwmChannel
+        Label = text.Copy(ch.Label)
+        Method = text.Copy(ch.Method)
+        Active = text.Copy(ch.Active)
+        Reason = text.Copy(ch.Reason)
+        CritMillidegrees = ch.CritMillidegrees
+        MinPercent = ch.MinPercent
+        MaxPoints = ch.MaxPoints
+        Temps = fanControlCopyInts(ch.Temps)
+        Percents = fanControlCopyInts(ch.Percents)
+    }
+}
+
+methods FanControlManager {
+    /// FanControlManager.available.
+    fn Available(self) bool {
+        discard self
+        fanControlRead<bool>(fn(st fanControlManagerState) bool { st.Available })
+    }
+
+    /// FanControlManager.channels.
+    fn Channels(self) col.Vec<services.FanControlChannel> {
+        discard self
+        fanControlRead<col.Vec<services.FanControlChannel>>(fn(st fanControlManagerState) col.Vec<services.FanControlChannel> {
+            var out = col.NewVec<services.FanControlChannel>()
+            st.Channels.Each(fn(index i32, channel services.FanControlChannel) void capture(&out) {
+                discard index
+                out.Push(fanControlCopyChannel(channel))
+            })
+            out
+        })
+    }
+
+    /// FanControlManager.find: the channel of one hwmon pwm output.
+    fn Find(self, hwmon String, pwmChannel i32) Option<services.FanControlChannel> {
+        discard self
+        const wanted = text.Copy(hwmon)
+        fanControlRead<Option<services.FanControlChannel>>(fn(st fanControlManagerState) Option<services.FanControlChannel> capture($wanted, pwmChannel) {
+            var found Option<services.FanControlChannel> = .None
+            st.Channels.Each(fn(index i32, channel services.FanControlChannel) void capture(wanted, pwmChannel, &found) {
+                discard index
+                if found.IsSome() { return }
+                if text.Equal(channel.Hwmon, wanted) && channel.PwmChannel == pwmChannel {
+                    found = .Some(fanControlCopyChannel(channel))
+                }
+            })
+            found
+        })
+    }
+
+    /// FanControlManager.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        var added i32 = -1
+        fanControlEdit(fn(&st fanControlManagerState) void capture(&pending, &added) {
+            const callback = replace pending with .None else { return }
+            added = st.Changed.Add($callback)
+        })
+        added
+    }
+
+    fn DisconnectChanged(self, id i32) void {
+        discard self
+        fanControlEdit(fn(&st fanControlManagerState) void capture(id) { st.Changed.Remove(id) })
+    }
+
+    /// FanControlManager.refresh.
+    fn Refresh(self, $done fn() void) void {
+        discard self
+        const bus = sinty.SystemBus() else {
+            fanControlEdit(fn(&st fanControlManagerState) void {
+                st.Available = false
+                st.Channels = col.NewVec<services.FanControlChannel>()
+                fanControlEmitChanged(&st)
+            })
+            done()
+            return
+        }
+        const alreadyWatched = fanControlRead<bool>(fn(st fanControlManagerState) bool { st.Watched })
+        if !alreadyWatched {
+            const watched = services.WatchFanChannels(bus, fn() void { FanControlManagerDefault().Refresh(fn() void {}) })
+            fanControlEdit(fn(&st fanControlManagerState) void capture(watched) {
+                st.Watched = true
+                const watchedNumber = i32.From(watched) else { 0 }
+                st.WatchedBus = watchedNumber
+            })
+        }
+        services.ReadFanChannels(bus, fn($found Option<own collections.Queue<services.FanControlChannel>>) void capture($done) {
+            var channels = col.NewVec<services.FanControlChannel>()
+            const queue = found else {
+                fanControlEdit(fn(&st fanControlManagerState) void capture(channels) {
+                    st.Channels = fanControlCopyChannels(channels)
+                    st.Available = false
+                    fanControlEmitChanged(&st)
+                })
+                done()
+                return
+            }
+            var held = queue
+            while true {
+                const next = held.Dequeue() else { break }
+                channels.Push(fanControlCopyChannel(next))
+            }
+            fanControlEdit(fn(&st fanControlManagerState) void capture(channels) {
+                st.Channels = fanControlCopyChannels(channels)
+                st.Available = true
+                fanControlEmitChanged(&st)
+            })
+            done()
+        })
+    }
+
+    /// FanControlManager.set_curve: applies a duty curve, done gets the error text.
+    fn SetCurve(self, id String, temps col.Vec<i32>, percents col.Vec<i32>, $done fn(String) void) void {
+        discard self
+        const bus = sinty.SystemBus() else {
+            done("The fan control service is not running")
+            return
+        }
+        var tempsInts = services.NewInts()
+        temps.Each(fn(index i32, value i32) void capture(&tempsInts) {
+            discard index
+            tempsInts.Append(value)
+        })
+        var percentsInts = services.NewInts()
+        percents.Each(fn(index i32, value i32) void capture(&percentsInts) {
+            discard index
+            percentsInts.Append(value)
+        })
+        services.SetFanCurve(bus, text.Copy(id), tempsInts, percentsInts, fn(problem String) void capture($done) {
+            if text.ByteLen(problem) > 0 {
+                done(problem)
+                return
+            }
+            FanControlManagerDefault().Refresh(fn() void capture($done) { done("") })
+        })
+    }
+
+    /// FanControlManager.reset_firmware: hands a fan back to the firmware.
+    fn ResetFirmware(self, id String, $done fn(String) void) void {
+        discard self
+        const bus = sinty.SystemBus() else {
+            done("The fan control service is not running")
+            return
+        }
+        services.ResetFanFirmware(bus, text.Copy(id), fn(problem String) void capture($done) {
+            if text.ByteLen(problem) > 0 {
+                done(problem)
+                return
+            }
+            FanControlManagerDefault().Refresh(fn() void capture($done) { done("") })
+        })
+    }
+}

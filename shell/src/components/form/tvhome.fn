@@ -1,0 +1,826 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn tvHomeAppSlots() i32 { 6 }
+fn tvHomeTileWidth() i32 { 222 }
+fn tvHomeTileHeight() i32 { 126 }
+fn tvHomeFolderWidth() i32 { 150 }
+fn tvHomeTileIcon() i32 { 72 }
+fn tvHomeGutter() i32 { 88 }
+fn tvHomeFolderKey() String { "::apps" }
+fn tvHomeReleaseHoldSec() i64 { 5 }
+fn tvHomeCategories() String {
+    "AudioVideo;Audio;Video;Music;TV;Player;Game;WebBrowser;Photography;PackageManager;" +
+        "Maps;Calculator;Documentation;News;Feed;Viewer;Weather;Clock;Education"
+}
+fn tvHomeEditorCategories() String { "AudioVideoEditing;Sequencer;Mixer" }
+fn tvHomeFormFactorsKey() String { "X-Sinty-FormFactors" }
+
+/// TvHomeNewRow creates the standard TV home FlowBox row.
+fn TvHomeNewRow() sit.FlowBox {
+    const row = sit.NewFlowBox()
+    row.AddCssClass("tv-home-row")
+    row.AddCssClass("tv-app-row")
+    row.SetSelectionMode(.None)
+    row.SetHomogeneous(true)
+    row.SetMinChildrenPerLine(3)
+    row.SetMaxChildrenPerLine(6)
+    row.SetColumnSpacing(32)
+    row.SetRowSpacing(24)
+    row.SetActivateOnSingleClick(true)
+    row
+}
+
+/// TvHomeTile builds a focusable TV tile with artwork background and label.
+fn TvHomeTile(iconOpt Option<gio.Icon>, iconName String, label String, folder bool) sit.FlowBoxChild {
+    const box = sit.NewBox(.Vertical, 12)
+    box.AddCssClass("tv-app-tile")
+    const art = sit.NewBox(.Vertical, 6)
+    art.AddCssClass("tv-app-art")
+    var w = tvHomeTileWidth()
+    if folder { w = tvHomeFolderWidth() }
+    art.SetSizeRequest(w, tvHomeTileHeight())
+    art.SetHalign(.Center)
+
+    var image = sit.NewImageFromIconName(iconName)
+    match iconOpt {
+        Some(gicon): {
+            match gio.IconCopy(gicon) {
+                Some(copied): { image = sit.NewImageFromGicon($copied) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    var px = tvHomeTileIcon()
+    if folder { px = 40 }
+    image.SetPixelSize(px)
+    image.SetVexpand(true)
+    image.SetValign(.Center)
+    art.Append(image)
+
+    const name = sit.NewLabel(label)
+    name.AddCssClass("tv-tile-label")
+    name.SetEllipsize(.End)
+    name.SetMaxWidthChars(18)
+    if folder {
+        art.AddCssClass("folder")
+        image.SetVexpand(false)
+        image.SetValign(.End)
+        image.SetMarginTop(22)
+        name.AddCssClass("tv-folder-label")
+        art.Append(name)
+    } else {
+        var tinted = gio.Icon.Themed(gio.NewThemedIcon(iconName))
+        match iconOpt {
+            Some(gicon): {
+                match gio.IconCopy(gicon) {
+                    Some(copied): { tinted = $copied }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        art.AddCssClass(tvTintClass($tinted))
+    }
+    box.Append(art)
+    if !folder { box.Append(name) }
+    const motion = sinty.NewMotionBin(box)
+    const child = sit.NewFlowBoxChild()
+    child.SetChild(motion.Widget)
+    child.SetFocusable(true)
+    sinty.SetAccessibleLabel(child, label)
+    child
+}
+
+/// TvHome.set_tile_checked: the checkmark in the corner of a tile, made when first needed.
+fn TvHomeSetTileChecked(child sit.Widget, on bool) void {
+    const motion = child.GetFirstChild() else { return }
+    const inner = motion.GetFirstChild() else { return }
+    const box = inner.AsBox() else { return }
+    const art = box.GetFirstChild() else { return }
+    if art.IsA(sit.OverlayType()) {
+        const check = art.GetLastChild() else { return }
+        check.SetVisible(on)
+        return
+    }
+    if !on return
+    const stack = sit.NewOverlay()
+    box.Remove(art)
+    stack.SetChild(art)
+    const check = sit.NewImageFromIconName("object-select-symbolic")
+    check.AddCssClass("tv-tile-check")
+    check.SetPixelSize(20)
+    check.SetHalign(.End)
+    check.SetValign(.Start)
+    check.SetCanTarget(false)
+    stack.AddOverlay(check)
+    box.Prepend(stack)
+}
+
+struct tvHomeParts {
+    win sit.ApplicationWindow
+    app sit.Application
+    monitor sit.Monitor
+    apps sit.FlowBox
+    watching sit.Box
+    watchingTitle sit.Label
+    watchingScroll sit.ScrolledWindow
+    scroll sit.ScrolledWindow
+    page sit.Box
+    body sit.Box
+    greeting sit.Label
+    clock sit.Label
+    hero TvHero
+    now TvNowPlaying
+    sheet TvTitleSheet
+}
+
+struct tvHomeState {
+    parts tvHomeParts
+    widgets TvWidgetRow
+    settingsScreen Option<TvSettings>
+    folder Option<TvAppsFolder>
+    widgetPicker Option<TvWidgetPicker>
+    appActions col.Vec<String>
+    sheetReturn Option<sit.WidgetRef>
+    sigClock i32
+    sigApps i32
+    sigPinned i32
+    sigFeatured i32
+    sigHistory i32
+    ownsKeyboard bool
+    releasedAtUs i64
+}
+
+@threadlocal
+var tvHomes col.Map<tvHomeState> = col.NewMap<tvHomeState>()
+
+/// TvHome: the home of a television, with featured titles, what is playing, apps, history and widgets.
+struct TvHome {
+    id u64
+
+    fn share(self) TvHome { TvHome { id = self.id } }
+
+    fn change(self, apply fn(&tvHomeState) void) void {
+        const key = format.U64(self.id)
+        tvHomes.Edit(fn(&table col.Map<tvHomeState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn parts(self) Option<tvHomeParts> {
+        var found Option<tvHomeParts> = .None
+        self.change(fn(&state tvHomeState) void capture(&found) { found = .Some(state.parts) })
+        found
+    }
+
+    /// TvHome.dispose, then closes the window.
+    fn Destroy(self) void {
+        const key = format.U64(self.id)
+        const gone = tvHomes.Edit(fn(&table col.Map<tvHomeState>) Option<tvHomeState> capture(key) { table.Remove(key) })
+        const state = gone else { return }
+        const system = AppSystemDefault()
+        system.DisconnectAppsChanged(state.sigApps)
+        system.DisconnectConfigChanged(state.sigPinned)
+        sinty.SharedClockDefault().Disconnect(state.sigClock)
+        const catalog = services.StreamingCatalogDefault()
+        catalog.DisconnectFeaturedChanged(state.sigFeatured)
+        catalog.DisconnectHistoryChanged(state.sigHistory)
+        match state.settingsScreen {
+            Some(screen): screen.Destroy()
+            None: {}
+        }
+        match state.folder {
+            Some(folder): folder.Destroy()
+            None: {}
+        }
+        match state.widgetPicker {
+            Some(picker): picker.Destroy()
+            None: {}
+        }
+        state.widgets.Dispose()
+        state.parts.hero.Dispose()
+        state.parts.now.Dispose()
+        state.parts.sheet.Dispose()
+        state.parts.win.Destroy()
+    }
+
+    fn Present(self) void {
+        const parts = self.parts() else { return }
+        parts.win.Present()
+    }
+
+    /// TvHome.play_enter.
+    fn PlayEnter(self) void {
+        const parts = self.parts() else { return }
+        tvCascade(parts.apps)
+    }
+
+    /// TvHome.open_settings.
+    fn OpenSettings(self) void {
+        const parts = self.parts() else { return }
+        var screen Option<TvSettings> = .None
+        self.change(fn(&state tvHomeState) void capture(&screen) {
+            match state.settingsScreen {
+                Some(known): { screen = .Some(known.share()) }
+                None: {}
+            }
+        })
+        match screen {
+            Some(open): {
+                open.Open()
+                return
+            }
+            None: {}
+        }
+        const made = NewTvSettings(parts.app, parts.monitor)
+        const home = self.share()
+        made.SetOnDismissed(fn() void capture(home) {
+            home.reclaimKeyboard()
+            home.FocusFirst()
+        })
+        self.change(fn(&state tvHomeState) void capture(made) { state.settingsScreen = .Some(made.share()) })
+        made.Open()
+    }
+
+    /// TvHome.open_folder.
+    fn OpenFolder(self) void {
+        const parts = self.parts() else { return }
+        var folder Option<TvAppsFolder> = .None
+        self.change(fn(&state tvHomeState) void capture(&folder) {
+            match state.folder {
+                Some(known): { folder = .Some(known.share()) }
+                None: {}
+            }
+        })
+        match folder {
+            Some(open): {
+                open.Open()
+                return
+            }
+            None: {}
+        }
+        const made = NewTvAppsFolder(parts.app, parts.monitor)
+        const home = self.share()
+        made.SetOnDismissed(fn() void capture(parts, home) {
+            home.reclaimKeyboard()
+            const last = parts.apps.GetLastChild() else { return }
+            discard last.GrabFocus()
+        })
+        self.change(fn(&state tvHomeState) void capture(made) { state.folder = .Some(made.share()) })
+        made.Open()
+    }
+
+    /// TvHome.open_widget_picker.
+    fn OpenWidgetPicker(self) void {
+        const parts = self.parts() else { return }
+        var picker Option<TvWidgetPicker> = .None
+        self.change(fn(&state tvHomeState) void capture(&picker) {
+            match state.widgetPicker {
+                Some(known): { picker = .Some(known.share()) }
+                None: {}
+            }
+        })
+        match picker {
+            Some(open): {
+                open.Open()
+                return
+            }
+            None: {}
+        }
+        const made = NewTvWidgetPicker(parts.app, parts.monitor)
+        const home = self.share()
+        made.SetOnDismissed(fn() void capture(home) {
+            home.reclaimKeyboard()
+            var row Option<TvWidgetRow> = .None
+            home.change(fn(&state tvHomeState) void capture(&row) { row = .Some(state.widgets.share()) })
+            const widgets = row else { return }
+            discard widgets.FocusFirst()
+        })
+        self.change(fn(&state tvHomeState) void capture(made) { state.widgetPicker = .Some(made.share()) })
+        made.Open()
+    }
+
+    /// TvHome.recently_released.
+    fn RecentlyReleased(self) bool {
+        var released i64 = 0
+        self.change(fn(&state tvHomeState) void capture(&released) { released = state.releasedAtUs })
+        released != 0 && gio.GetMonotonicTime() - released < tvHomeReleaseHoldSec() * 1000000
+    }
+
+    fn releaseKeyboard(self) void {
+        const now = gio.GetMonotonicTime()
+        self.change(fn(&state tvHomeState) void capture(now) { state.releasedAtUs = now })
+        self.OwnKeyboard(false)
+    }
+
+    /// TvHome.focus_first.
+    fn FocusFirst(self) void {
+        const parts = self.parts() else { return }
+        match parts.apps.GetChildAtIndex(0) {
+            Some(first): { discard first.GrabFocus() }
+            None: {}
+        }
+        parts.win.SetFocusVisible(true)
+    }
+
+    /// TvHome.own_keyboard.
+    fn OwnKeyboard(self, owned bool) void {
+        const parts = self.parts() else { return }
+        var changed = false
+        self.change(fn(&state tvHomeState) void capture(owned, &changed) {
+            changed = state.ownsKeyboard != owned
+            state.ownsKeyboard = owned
+        })
+        if changed { sit.LayerSetKeyboardMode(parts.win, if owned { sit.LayerShellKeyboardMode.Exclusive } else { sit.LayerShellKeyboardMode.OnDemand }) }
+    }
+
+    /// Asks for the keyboard again once the screen that held it is gone: the compositor refuses it
+    /// while that screen is mapped, and hands it back by itself only to the layers above the windows.
+    fn reclaimKeyboard(self) void {
+        const home = self.share()
+        discard sit.AddTimeout(sit.PriorityDefault(), 50, fn() bool capture(home) {
+            const parts = home.parts() else { return false }
+            var owned = false
+            home.change(fn(&state tvHomeState) void capture(&owned) { owned = state.ownsKeyboard })
+            if owned {
+                sit.LayerSetKeyboardMode(parts.win, .OnDemand)
+                sit.LayerSetKeyboardMode(parts.win, .Exclusive)
+            }
+            false
+        })
+    }
+
+    fn activateTile(self, index i32) void {
+        var chosen = ""
+        self.change(fn(&state tvHomeState) void capture(index, &chosen) {
+            if index >= 0 && index < state.appActions.Len() { chosen = col.TextAt(state.appActions, index) }
+        })
+        if chosen == tvHomeFolderKey() {
+            self.OpenFolder()
+            return
+        }
+        if chosen == "" return
+        const info = gio.NewDesktopAppInfo(chosen) else { return }
+        self.releaseKeyboard()
+        AppSystemLaunchApp(info, col.NewVec<String>(), false)
+    }
+
+    /// TvHome.open_title.
+    fn openTitle(self, title services.StreamingTitle, chosen Option<services.StreamingOffer>) void {
+        const parts = self.parts() else { return }
+        const wanted = match chosen {
+            Some(offer): offer.Clone()
+            None: {
+                match title.Offer("") {
+                    Some(offer): offer
+                    None: {
+                        self.showDetails(title)
+                        return
+                    }
+                }
+            }
+        }
+        const platform = services.StreamingPlatformFor(wanted.Platform) else {
+            self.showDetails(title)
+            return
+        }
+        const link = sinty.ResolveAppLink(platform.AppId(), wanted.Link()) else {
+            self.showDetails(title)
+            return
+        }
+        if !link.InStore { services.StreamingCatalogDefault().Record(title, wanted.Platform) }
+        parts.sheet.Dismiss()
+        self.releaseKeyboard()
+        var files = col.NewVec<String>()
+        if link.Uri != "" { files.Push(text.Copy(link.Uri)) }
+        AppSystemLaunchApp(link.App, files, false)
+    }
+
+    /// TvHome.show_details.
+    fn showDetails(self, title services.StreamingTitle) void {
+        const parts = self.parts() else { return }
+        const focus = parts.win.GetFocus()
+        self.change(fn(&state tvHomeState) void capture(focus) { state.sheetReturn = focus })
+        parts.page.SetVisible(false)
+        parts.sheet.ShowTitle(title)
+    }
+
+    fn sheetClosed(self) void {
+        const parts = self.parts() else { return }
+        parts.page.SetVisible(true)
+        var back Option<sit.WidgetRef> = .None
+        self.change(fn(&state tvHomeState) void capture(&back) { back = replace state.sheetReturn with .None })
+        match back {
+            Some(widget): {
+                if widget.GetMapped() {
+                    discard widget.GrabFocus()
+                    return
+                }
+            }
+            None: {}
+        }
+        self.FocusFirst()
+    }
+
+    fn updateClock(self) void {
+        const parts = self.parts() else { return }
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const shown = now.Format("%H:%M") else { return }
+        parts.clock.SetLabel(shown)
+        parts.greeting.SetLabel(tvHomeGreeting())
+    }
+
+    /// TvHome.fill_apps.
+    fn fillApps(self) void {
+        const parts = self.parts() else { return }
+        tvClearTiles(parts.apps)
+        const pinned = gio.NewSettings("dev.sinty.desktop").GetStrv("pinned-apps")
+        var shown = col.NewMap<bool>()
+        var picks = col.NewVec<gio.AppInfo>()
+        var i = 0
+        while i < pinned.Len() {
+            const id = pinned.At(i)
+            i += 1
+            const info = gio.NewDesktopAppInfo(id) else { continue }
+            if !info.ShouldShow() || !tvHomePinnedFits(info) continue
+            shown.Set(id, true)
+            picks.Push($info)
+        }
+        var rest = col.NewVec<gio.AppInfo>()
+        gio.AppInfoGetAll().Each(fn(index i32, info gio.AppInfo) void capture(shown, &rest) {
+            discard index
+            const id = info.GetId() else { return }
+            if shown.Has(id) || !info.ShouldShow() || !tvHomeFits(info) { return }
+            rest.Push(gio.CloneAppInfo(info))
+        })
+        rest.Sort(fn(a gio.AppInfo, b gio.AppInfo) i32 { gio.Utf8Collate(a.GetDisplayName(), b.GetDisplayName()) })
+        while rest.Len() > 0 { picks.Push(rest.RemoveAt(0)) }
+        var chosen = col.NewVec<String>()
+        picks.Each(fn(index i32, info gio.AppInfo) void capture(parts, &chosen) {
+            if index >= tvHomeAppSlots() { return }
+            const id = info.GetId() else { return }
+            chosen.Push($id)
+            parts.apps.Append(TvHomeTile(info.GetIcon(), "application-x-executable", info.GetDisplayName(), false))
+        })
+        chosen.Push(tvHomeFolderKey())
+        parts.apps.Append(TvHomeTile(.None, "view-app-grid-symbolic", gio.Gettext("All Apps"), true))
+        self.change(fn(&state tvHomeState) void capture(chosen) { state.appActions = col.CloneTexts(chosen) })
+    }
+
+    /// TvHome.fill_hero.
+    fn fillHero(self) void {
+        const parts = self.parts() else { return }
+        const catalog = services.StreamingCatalogDefault()
+        const titles = catalog.Featured()
+        if titles.Len() > 0 {
+            if !parts.hero.Shows(titles) { parts.hero.ShowTitles(titles) }
+            return
+        }
+        match catalog.State() {
+            Offline: parts.hero.ShowMessage(gio.Gettext("Films and series are not available right now"),
+                gio.Gettext("Check the internet connection."))
+            _: parts.hero.ShowMessage("", "")
+        }
+    }
+
+    /// TvHome.fill_watching.
+    fn fillWatching(self) void {
+        const parts = self.parts() else { return }
+        tvClearChildren(parts.watching)
+        const history = services.StreamingCatalogDefault().History()
+        const scale = parts.monitor.GetScaleFactor()
+        var i = 0
+        while i < history.Len() {
+            const entry = col.At(history, i)
+            const card = NewTvWatchCard(entry, scale)
+            const home = self.share()
+            discard card.OnClicked(fn() void capture(home, $entry) { home.openTitle(entry, tvWatchOffer(entry)) })
+            parts.watching.Append(card)
+            i += 1
+        }
+        parts.watchingTitle.SetVisible(i > 0)
+        parts.watchingScroll.SetVisible(i > 0)
+    }
+
+    fn focusMoved(self) void {
+        const parts = self.parts() else { return }
+        const focus = parts.win.GetFocus() else { return }
+        if !focus.IsAncestor(parts.body) return
+        const adjustment = parts.scroll.GetVadjustment()
+        var target = 0.0
+        if !focus.IsAncestor(parts.hero.Root) && !focus.IsAncestor(parts.now.Root) && !focus.IsAncestor(parts.apps) {
+            target = tvHomeSectionOffset(parts.body, focus, adjustment)
+        }
+        if focus.IsAncestor(parts.watching) { tvHomeKeepInRow(parts.watchingScroll, parts.watching, focus) }
+        if target != adjustment.GetValue() { adjustment.SetValue(target) }
+    }
+}
+
+fn tvHomeIn(list String, wanted String) bool {
+    texts.Split(list, 59).Contains(wanted)
+}
+
+/// TvHome.pinned_for_tv.
+fn tvHomePinnedFits(info gio.AppInfo) bool {
+    if !info.HasKey(tvHomeFormFactorsKey()) return true
+    tvHomeFits(info)
+}
+
+/// TvHome.for_tv: a declared television app, or one that plays, reads or browses.
+fn tvHomeFits(info gio.AppInfo) bool {
+    if info.HasKey(tvHomeFormFactorsKey()) {
+        const declared = info.GetString(tvHomeFormFactorsKey()) else { return false }
+        const factors = texts.Split(declared, 59)
+        var i = 0
+        while i < factors.Len() {
+            if texts.Lower(texts.Trim(factors.At(i))) == "tv" return true
+            i += 1
+        }
+        return false
+    }
+    const known = info.GetCategories() else { return false }
+    const categories = texts.Split(known, 59)
+    var media = false
+    var i = 0
+    while i < categories.Len() {
+        const category = categories.At(i)
+        i += 1
+        if category == "" continue
+        if tvHomeIn(tvHomeEditorCategories(), category) return false
+        if tvHomeIn(tvHomeCategories(), category) { media = true }
+    }
+    media
+}
+
+/// TvHome.keep_in_row.
+fn tvHomeKeepInRow(scroll sit.ScrolledWindow, row sit.Box, focus sit.WidgetRef) void {
+    const adjustment = scroll.GetHadjustment()
+    const bounds = focus.ComputeBounds(row) else { return }
+    const gutter = sinty.FloatOfInt(tvHomeGutter())
+    const value = adjustment.GetValue()
+    const left = bounds.X
+    const right = bounds.X + bounds.Width + 2.0 * gutter
+    var target = value
+    const page = adjustment.GetPageSize()
+    if right > target + page { target = right - page }
+    if left < value { target = left }
+    target = tvHomeScrollWithin(adjustment, target)
+    if target != value { adjustment.SetValue(target) }
+}
+
+fn tvHomeScrollWithin(adjustment sit.Adjustment, value f64) f64 {
+    const lower = adjustment.GetLower()
+    const limit = adjustment.GetUpper() - adjustment.GetPageSize()
+    tvTintWithin(value, lower, if limit > lower { limit } else { lower })
+}
+
+/// TvHome.section_offset: where to scroll to show the focused row with its heading.
+fn tvHomeSectionOffset(body sit.Box, focus sit.WidgetRef, adjustment sit.Adjustment) f64 {
+    const value = adjustment.GetValue()
+    const page = adjustment.GetPageSize()
+    var row = focus
+    while true {
+        const parent = row.GetParent() else { return value }
+        if tvSameWidget(parent, body) break
+        row = parent
+    }
+    const bounds = row.ComputeBounds(body) else { return value }
+    var top = bounds.Y
+    match row.GetPrevSibling() {
+        Some(before): {
+            if before.IsA(sit.LabelType()) && before.GetVisible() {
+                match before.ComputeBounds(body) {
+                    Some(heading): { top = heading.Y }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    const bottom = bounds.Y + bounds.Height + sinty.FloatOfInt(tvHomeGutter())
+    if top >= value && bottom <= value + page return value
+    if top < value return tvHomeScrollWithin(adjustment, top)
+    const needed = bottom - page
+    var snap = top
+    var next = body.GetFirstChild()
+    while true {
+        const child = next else { break }
+        next = child.GetNextSibling()
+        if !child.IsA(sit.LabelType()) || !child.GetVisible() continue
+        const heading = child.ComputeBounds(body) else { continue }
+        if heading.Y >= needed && heading.Y < snap { snap = heading.Y }
+    }
+    tvHomeScrollWithin(adjustment, snap)
+}
+
+fn tvSameWidget(left sit.Widget, right sit.Widget) bool {
+    left.Id().Slot == right.Id().Slot && left.Id().Generation == right.Id().Generation
+}
+
+fn tvKeepScroll(scroll sit.ScrolledWindow) void {
+    const inner = scroll.GetChild() else { return }
+    match sit.ViewportOf(inner) {
+        Some(viewport): viewport.SetScrollToFocus(false)
+        None: {}
+    }
+}
+
+fn tvHomeGreeting() String {
+    const now = gio.NewDateTimeNowLocal() else { return gio.Gettext("Good evening") }
+    const hour = now.GetHour()
+    if hour < 12 return gio.Gettext("Good morning")
+    if hour < 18 return gio.Gettext("Good afternoon")
+    gio.Gettext("Good evening")
+}
+
+fn tvHomeSectionLabel(title String) sit.Label {
+    const label = sit.NewLabel(title)
+    label.AddCssClass("tv-home-section")
+    label.SetXalign(0.0)
+    label.SetMarginStart(tvHomeGutter())
+    label.SetMarginEnd(tvHomeGutter())
+    label
+}
+
+/// new TvHome(app, monitor).
+fn NewTvHome(app sit.Application, monitor sit.Monitor) TvHome {
+    const home = TvHome { id = nextTvId() }
+    const win = sit.NewApplicationWindow(app)
+    sit.LayerInitForWindow(win)
+    sit.UpdateAccessibleText(win, .Label, gio.Gettext("Home Screen"))
+    sit.LayerSetMonitor(win, monitor)
+    sit.LayerSetNamespace(win, "singularity-tv-home")
+    sit.LayerSetLayer(win, .Bottom)
+    sit.LayerSetAnchor(win, .Top, true)
+    sit.LayerSetAnchor(win, .Bottom, true)
+    sit.LayerSetAnchor(win, .Left, true)
+    sit.LayerSetAnchor(win, .Right, true)
+    sit.LayerSetExclusiveZone(win, -1)
+    sit.LayerSetKeyboardMode(win, .OnDemand)
+    win.AddCssClass("singularity")
+    win.AddCssClass("singularity-shell")
+    win.AddCssClass("tv-home")
+    discard win.OnNotify("focus-visible", fn() void capture(win) {
+        if !win.GetFocusVisible() { win.SetFocusVisible(true) }
+    })
+
+    const page = sit.NewBox(.Vertical, 0)
+    page.AddCssClass("tv-home-main")
+    const head = sit.NewBox(.Horizontal, 0)
+    head.AddCssClass("tv-home-head")
+    head.SetMarginStart(tvHomeGutter())
+    head.SetMarginEnd(tvHomeGutter())
+    const greeting = sit.NewLabel(tvHomeGreeting())
+    greeting.AddCssClass("tv-home-title")
+    greeting.SetHexpand(true)
+    greeting.SetXalign(0.0)
+    const clock = sit.NewLabel("")
+    clock.AddCssClass("tv-home-clock")
+    const gearIcon = sit.NewImageFromIconName(TvSettingsIcon())
+    gearIcon.SetPixelSize(48)
+    const gear = sit.NewButton()
+    gear.SetChild(gearIcon)
+    gear.AddCssClass("tv-home-gear")
+    gear.SetTooltipText(gio.Gettext("Settings"))
+    sinty.SetAccessibleLabel(gear, gio.Gettext("Settings"))
+    gear.SetValign(.Center)
+    discard gear.OnClicked(fn() void capture(home) { home.OpenSettings() })
+    head.Append(greeting)
+    head.Append(clock)
+    head.Append(gear)
+    page.Append(head)
+
+    const body = sit.NewBox(.Vertical, 0)
+    body.SetValign(.Start)
+    const area = monitor.GetGeometry()
+    const scale = monitor.GetScaleFactor()
+    body.SetMarginBottom(area.Height / 3)
+    const hero = NewTvHero(area.Width - 2 * tvHomeGutter(), scale)
+    hero.Root.SetMarginStart(tvHomeGutter())
+    hero.Root.SetMarginEnd(tvHomeGutter())
+    hero.SetOnWatch(fn(title services.StreamingTitle) void capture(home) { home.openTitle(title, .None) })
+    hero.SetOnDetails(fn(title services.StreamingTitle) void capture(home) { home.showDetails(title) })
+    const now = NewTvNowPlaying(area.Width - 2 * tvHomeGutter())
+    now.Root.SetMarginStart(tvHomeGutter())
+    now.Root.SetMarginEnd(tvHomeGutter())
+    discard now.Root.OnNotify("visible", fn() void capture(hero, now) { hero.Root.SetVisible(!now.Root.GetVisible()) })
+    hero.Root.SetVisible(!now.Root.GetVisible())
+    body.Append(now.Root)
+    body.Append(hero.Root)
+
+    body.Append(tvHomeSectionLabel(gio.Gettext("Apps")))
+    const slots = u32.From(tvHomeAppSlots() + 1) else { 7 }
+    const apps = sit.NewFlowBox()
+    apps.AddCssClass("tv-app-row")
+    apps.SetSelectionMode(.None)
+    apps.SetHomogeneous(false)
+    apps.SetMinChildrenPerLine(slots)
+    apps.SetMaxChildrenPerLine(slots)
+    apps.SetColumnSpacing(24)
+    apps.SetActivateOnSingleClick(true)
+    apps.SetHalign(.Start)
+    apps.SetMarginStart(tvHomeGutter() - 8)
+    apps.SetMarginEnd(tvHomeGutter() - 8)
+    discard apps.OnChildActivated(fn(child sit.FlowBoxChild) void capture(home) { home.activateTile(child.GetIndex()) })
+    apps.SetKeynavFailedHandled(.Left)
+    apps.SetKeynavFailedHandled(.Right)
+    body.Append(apps)
+
+    const watchingTitle = tvHomeSectionLabel(gio.Gettext("Continue watching"))
+    body.Append(watchingTitle)
+    const watching = sit.NewBox(.Horizontal, 32)
+    watching.AddCssClass("tv-watch-row")
+    watching.SetMarginStart(tvHomeGutter())
+    watching.SetMarginEnd(tvHomeGutter())
+    const watchingScroll = sit.NewScrolledWindow()
+    watchingScroll.SetPolicy(.External, .Never)
+    watchingScroll.SetPropagateNaturalHeight(true)
+    watchingScroll.SetChild(watching)
+    tvKeepScroll(watchingScroll)
+    body.Append(watchingScroll)
+
+    body.Append(tvHomeSectionLabel(gio.Gettext("Widgets")))
+    const widgets = NewTvWidgetRow(tvHomeGutter())
+    widgets.SetOnEdit(fn() void capture(home) { home.OpenWidgetPicker() })
+    body.Append(widgets.AsWidget())
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .External)
+    scroll.SetVexpand(true)
+    scroll.SetChild(body)
+    tvKeepScroll(scroll)
+    page.Append(scroll)
+
+    const sheet = NewTvTitleSheet(area.Width, area.Height, scale)
+    sheet.SetOnOpenOffer(fn(title services.StreamingTitle, offer services.StreamingOffer) void capture(home) {
+        home.openTitle(title, .Some(offer.Clone()))
+    })
+    sheet.SetOnClosed(fn() void capture(home) { home.sheetClosed() })
+    const root = sit.NewOverlay()
+    root.SetChild(page)
+    root.AddOverlay(sheet.Root)
+    win.SetChild(root)
+    discard sinty.AttachSpatialFocus(root)
+
+    const keys = sit.NewEventControllerKey()
+    keys.SetPropagationPhase(.Capture)
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, modifiers u32) bool capture(sheet) {
+        discard code
+        discard modifiers
+        if !sheet.Root.GetVisible() { return false }
+        if keyval != sit.KeyEscape() && keyval != 0xff08 { return false }
+        sheet.Dismiss()
+        true
+    })
+    win.AddController(keys)
+    discard win.OnNotify("focus-widget", fn() void capture(home) { home.focusMoved() })
+
+    const system = AppSystemDefault()
+    const sigApps = system.OnAppsChanged(fn() void capture(home) { home.fillApps() })
+    const sigPinned = system.OnConfigChanged(fn(key String) void capture(home) {
+        if key == "pinned-apps" { home.fillApps() }
+    })
+    const sigClock = sinty.SharedClockDefault().ConnectMinuteChanged(fn() void capture(home) { home.updateClock() })
+    const catalog = services.StreamingCatalogDefault()
+    const sigFeatured = catalog.OnFeaturedChanged(fn() void capture(home) { home.fillHero() })
+    const sigHistory = catalog.OnHistoryChanged(fn() void capture(home) { home.fillWatching() })
+    var state Option<tvHomeState> = .Some(tvHomeState {
+        parts = tvHomeParts {
+            win = win app = app monitor = monitor apps = apps watching = watching watchingTitle = watchingTitle
+            watchingScroll = watchingScroll scroll = scroll page = page body = body greeting = greeting clock = clock
+            hero = hero now = now sheet = sheet
+        }
+        widgets = widgets
+        settingsScreen = .None
+        folder = .None
+        widgetPicker = .None
+        appActions = col.NewVec<String>()
+        sheetReturn = .None
+        sigClock = sigClock
+        sigApps = sigApps
+        sigPinned = sigPinned
+        sigFeatured = sigFeatured
+        sigHistory = sigHistory
+        ownsKeyboard = false
+        releasedAtUs = 0
+    })
+    const key = format.U64(home.id)
+    tvHomes.Edit(fn(&table col.Map<tvHomeState>) void capture(key, &state) {
+        const made = replace state with .None else { return }
+        table.Set(key, $made)
+    })
+    home.updateClock()
+    home.fillApps()
+    home.fillHero()
+    home.fillWatching()
+    catalog.Refresh()
+    home
+}

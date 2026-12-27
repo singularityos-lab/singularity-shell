@@ -1,0 +1,489 @@
+package shell
+
+import sinty
+import sinty.services as services
+
+import sit
+import sit.gio as gio
+import sinty.collections as col
+import std.env as env
+import std.text as text
+import std.format as format
+
+/// AgentVoiceMode selects single-message dictation or continuous voice call mode.
+enum AgentVoiceMode {
+    Message
+    Call
+}
+
+fn agentVoiceTurnPauseMs() u32 { 1300 }
+fn agentVoiceNoSpeechMs() u32 { 10000 }
+fn agentVoiceClientId() String { "sinty-ai-voice" }
+
+@threadlocal
+var agentVoiceSeq u64 = 0
+
+@threadlocal
+var agentVoiceStates col.Map<AgentVoiceState> = col.NewMap<AgentVoiceState>()
+
+struct AgentVoiceState {
+    Mode AgentVoiceMode
+    Active bool
+    Listening bool
+    Speaking bool
+    Preview String
+    Language String
+    Collected String
+    ElapsedMs u32
+    FinishTimerId u32
+    HasEngine bool
+    HasCapture bool
+    HeardHandlers sinty.HandlersOf<String>
+    FailedHandlers sinty.HandlersOf<String>
+    EndedHandlers sinty.Handlers
+}
+
+fn nextAgentVoiceId() u64 {
+    agentVoiceSeq.Edit(fn(&v u64) u64 {
+        v = v + 1
+        v + 0
+    })
+}
+
+fn agentVoiceStateCopy(st AgentVoiceState) AgentVoiceState {
+    AgentVoiceState {
+        Mode = st.Mode
+        Active = st.Active
+        Listening = st.Listening
+        Speaking = st.Speaking
+        Preview = text.Copy(st.Preview)
+        Language = text.Copy(st.Language)
+        Collected = text.Copy(st.Collected)
+        ElapsedMs = st.ElapsedMs
+        FinishTimerId = st.FinishTimerId
+        HasEngine = st.HasEngine
+        HasCapture = st.HasCapture
+        HeardHandlers = sinty.NewHandlersOf<String>()
+        FailedHandlers = sinty.NewHandlersOf<String>()
+        EndedHandlers = sinty.NewHandlers()
+    }
+}
+
+fn agentVoiceStateOf(id u64) Option<AgentVoiceState> {
+    var out Option<AgentVoiceState> = .None
+    agentVoiceStates.Edit(fn(&table col.Map<AgentVoiceState>) void capture(id, &out) {
+        discard table.Visit(format.U64(id), fn(st AgentVoiceState) void capture(&out) {
+                out = .Some(agentVoiceStateCopy(st))
+            })
+    })
+    out
+}
+
+fn agentVoiceChange(id u64, apply fn(&AgentVoiceState) void) void {
+    agentVoiceStates.Edit(fn(&table col.Map<AgentVoiceState>) void capture(id, apply) {
+        discard table.Edit(format.U64(id), fn(&st AgentVoiceState) void capture(apply) {
+                apply(&st)
+            })
+    })
+}
+
+/// NewAgentVoice creates an AgentVoice session controller.
+fn NewAgentVoice() AgentVoice {
+    const id = nextAgentVoiceId()
+    agentVoiceStates.Edit(fn(&table col.Map<AgentVoiceState>) void capture(id) {
+        table.Set(format.U64(id), AgentVoiceState {
+            Mode = AgentVoiceMode.Message
+            Active = false
+            Listening = false
+            Speaking = false
+            Preview = ""
+            Language = "auto"
+            Collected = ""
+            ElapsedMs = 0
+            FinishTimerId = 0
+            HasEngine = false
+            HasCapture = false
+            HeardHandlers = sinty.NewHandlersOf<String>()
+            FailedHandlers = sinty.NewHandlersOf<String>()
+            EndedHandlers = sinty.NewHandlers()
+        })
+    })
+    AgentVoice {
+        Settings = gio.NewSettings("dev.sinty.desktop")
+        Id = id
+    }
+}
+
+fn agentVoicePlain(answer String) String {
+    const markup = AnswerMarkupToPango(answer)
+    shellStrTrim(shellPangoParseMarkupText(markup))
+}
+
+/// AgentVoice handles voice input and spoken replies for the RunDialog AI agent.
+struct AgentVoice {
+    Settings gio.Settings
+    Id u64
+
+    fn share(self) AgentVoice { AgentVoice { Settings = self.Settings Id = self.Id } }
+
+    /// OnHeard registers a handler for recognized speech turns.
+    fn OnHeard(self, $cb fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($cb)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard st.HeardHandlers.Add($taken)
+        })
+    }
+
+    /// OnFailed registers a handler for voice engine errors.
+    fn OnFailed(self, $cb fn(String) void) void {
+        var pending Option<fn(String) void> = .Some($cb)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard st.FailedHandlers.Add($taken)
+        })
+    }
+
+    /// OnEnded registers a handler when the voice session stops.
+    fn OnEnded(self, $cb fn() void) void {
+        var pending Option<fn() void> = .Some($cb)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard st.EndedHandlers.Add($taken)
+        })
+    }
+
+    fn emitHeard(self, spoken String) void {
+        var batchOpt Option<sinty.HandlerBatchOf<String>> = .None
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&batchOpt) {
+            batchOpt = .Some(st.HeardHandlers.Take())
+        })
+        const batch = batchOpt else { return }
+        batch.Call(text.Copy(spoken))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(batch)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            st.HeardHandlers.Restore($restored)
+        })
+    }
+
+    fn emitFailed(self, msg String) void {
+        var batchOpt Option<sinty.HandlerBatchOf<String>> = .None
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&batchOpt) {
+            batchOpt = .Some(st.FailedHandlers.Take())
+        })
+        const batch = batchOpt else { return }
+        batch.Call(text.Copy(msg))
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(batch)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            st.FailedHandlers.Restore($restored)
+        })
+    }
+
+    fn emitEnded(self) void {
+        var batchOpt Option<sinty.HandlerBatch> = .None
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&batchOpt) {
+            batchOpt = .Some(st.EndedHandlers.Take())
+        })
+        const batch = batchOpt else { return }
+        batch.Call()
+        var back Option<sinty.HandlerBatch> = .Some(batch)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            st.EndedHandlers.Restore($restored)
+        })
+    }
+
+    /// Start begins listening in the requested AgentVoiceMode.
+    fn Start(self, mode AgentVoiceMode) void {
+        var alreadyActive = false
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(mode, &alreadyActive) {
+            if st.Active {
+                alreadyActive = true
+                return
+            }
+            st.Mode = mode
+            st.Active = true
+        })
+        if alreadyActive {
+            return
+        }
+        self.listen()
+    }
+
+    /// FinishTurn ends audio capture and waits for final transcription.
+    fn FinishTurn(self) void {
+        var ok = false
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&ok) {
+            if !st.Listening || !st.HasEngine {
+                return
+            }
+            ok = true
+            st.Listening = false
+        })
+        if !ok {
+            return
+        }
+        self.stopCapture()
+        DictationEngineFinish(self.Id)
+
+        const v = self.share()
+        const vShare8 = v.share()
+        const tid = sit.AddTimeoutSeconds(sit.PriorityDefault(), 30, fn() bool capture($vShare8) {
+            agentVoiceChange(vShare8.Id, fn(&cur AgentVoiceState) void {
+                    cur.FinishTimerId = 0
+                })
+            vShare8.fail(gio.Gettext("The speech engine did not answer"))
+            false
+        })
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(tid) {
+            st.FinishTimerId = tid
+        })
+    }
+
+    /// End stops listening and speaking and emits ended.
+    fn End(self) void {
+        const st0 = agentVoiceStateOf(self.Id) else { return }
+        if !st0.Active {
+            return
+        }
+        self.dropEngine()
+        var wasSpeaking = false
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&wasSpeaking) {
+            wasSpeaking = st.Speaking
+            st.Speaking = false
+            st.Active = false
+        })
+        if wasSpeaking {
+            sinty.SpeechDefault().Stop()
+        }
+        self.emitEnded()
+    }
+
+    /// Reply speaks the agent answer in Call mode and resumes listening.
+    fn Reply(self, answer String) void {
+        const st = agentVoiceStateOf(self.Id) else { return }
+        if !st.Active {
+            return
+        }
+        match st.Mode {
+            Message: { return }
+            Call: {
+                const spoken = agentVoicePlain(answer)
+                if shellStrLen(spoken) > 0 {
+                    agentVoiceChange(self.Id, fn(&s AgentVoiceState) void {
+                        s.Speaking = true
+                    })
+                    const v = self.share()
+                    const vShare7 = v.share()
+                    sinty.SpeechDefault().Say(spoken, "", 0.0, 0.0, fn(ok bool) void capture($vShare7) {
+                        discard ok
+                        var active = false
+                        agentVoiceChange(vShare7.Id, fn(&cur AgentVoiceState) void capture(&active) {
+                                cur.Speaking = false
+                                active = cur.Active
+                            })
+                        if active {
+                            vShare7.listen()
+                        }
+                    })
+                    return
+                }
+                self.listen()
+            }
+        }
+    }
+
+    fn listen(self) void {
+        self.dropEngine()
+        var reason = ""
+        if !DictationEngineStart(self.Id, self.Settings, &reason) {
+            self.fail(reason)
+            return
+        }
+        var lang = self.Settings.GetString("dictation-language")
+        if shellStrLen(lang) == 0 {
+            lang = "auto"
+        }
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture($lang) {
+            st.Language = text.Copy(lang)
+            st.HasEngine = true
+            st.HasCapture = true
+            st.Collected = ""
+            st.Preview = ""
+            st.ElapsedMs = 0
+            st.Listening = true
+        })
+
+        services.MicrophoneClientsDefault().Acquire(agentVoiceClientId(), gio.Gettext("Sinty AI"))
+        const v = self.share()
+        const audioDev = match env.Get("SINGULARITY_DICTATION_AUDIO") {
+            Ok(value): value
+            Err(problem): {
+                discard problem
+                Option<String>.None
+            }
+        }
+        const vShare6 = v.share()
+        const vShare5 = v.share()
+        DictationCaptureStart(self.Id, audioDev, fn(pcmLen u32, silenceMs u32, heardSpeech bool) void capture($vShare6) {
+            vShare6.onChunk(pcmLen, silenceMs, heardSpeech)
+        }, fn(errMsg String) void capture($vShare5) {
+                vShare5.fail(errMsg)
+            })
+        const vShare4 = v.share()
+        const vShare3 = v.share()
+        const vShare2 = v.share()
+        const vShare1 = v.share()
+        DictationEngineConnect(self.Id, fn(txt String) void capture($vShare4) {
+            vShare4.onPartial(txt)
+        }, fn(txt String) void capture($vShare3) {
+                vShare3.onSegment(txt)
+            }, fn() void capture($vShare2) {
+                vShare2.onFinished()
+            }, fn(errMsg String) void capture($vShare1) {
+                vShare1.fail(errMsg)
+            })
+    }
+
+    fn onChunk(self, pcmLen u32, silenceMs u32, heardSpeech bool) void {
+        var ok = false
+        var elapsedMs u32 = 0
+        var mode = AgentVoiceMode.Message
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(pcmLen, &ok, &elapsedMs, &mode) {
+            if !st.Listening || !st.HasEngine {
+                return
+            }
+            ok = true
+            const sampleRate = u32.From(DictationSampleRate()) else { 16000 }
+            st.ElapsedMs = st.ElapsedMs + (pcmLen * 1000) / (sampleRate * 2)
+            elapsedMs = st.ElapsedMs
+            mode = st.Mode
+        })
+        if !ok {
+            return
+        }
+        if heardSpeech && silenceMs >= agentVoiceTurnPauseMs() {
+            self.FinishTurn()
+        } else {
+            if !heardSpeech && elapsedMs >= agentVoiceNoSpeechMs() {
+                match mode {
+                    Call: { self.listen() }
+                    Message: { self.fail(gio.Gettext("No speech was heard")) }
+                }
+            }
+        }
+    }
+
+    fn formatText(self, spoken String) String {
+        const st = agentVoiceStateOf(self.Id) else { return text.Copy(spoken) }
+        DictationTextFormat(spoken, DictationCommandLanguage(st.Language), self.Settings.GetBoolean("dictation-auto-punctuation"), st.Collected)
+    }
+
+    fn onPartial(self, spoken String) void {
+        const fmt = self.formatText(spoken)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(fmt) {
+            st.Preview = shellStrTrim(gio.StrdupPrintf("%s%s", [gio.PrintfS(st.Collected), gio.PrintfS(fmt)]))
+        })
+    }
+
+    fn onSegment(self, spoken String) void {
+        const fmt = self.formatText(spoken)
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(fmt) {
+            st.Collected = gio.StrdupPrintf("%s%s", [gio.PrintfS(st.Collected), gio.PrintfS(fmt)])
+            st.Preview = shellStrTrim(st.Collected)
+        })
+    }
+
+    fn onFinished(self) void {
+        var finishTimer u32 = 0
+        var collected = ""
+        var preview = ""
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&finishTimer, &collected, &preview) {
+            finishTimer = st.FinishTimerId
+            st.FinishTimerId = 0
+            collected = text.Copy(st.Collected)
+            preview = text.Copy(st.Preview)
+        })
+        if finishTimer != 0 {
+            discard sit.RemoveSource(finishTimer)
+        }
+        var spoken = shellStrTrim(collected)
+        if shellStrLen(spoken) == 0 {
+            spoken = shellStrTrim(preview)
+        }
+        self.dropEngine()
+        const st = agentVoiceStateOf(self.Id) else { return }
+        if shellStrLen(spoken) > 0 {
+            match st.Mode {
+                Message: {
+                    agentVoiceChange(self.Id, fn(&s AgentVoiceState) void {
+                        s.Active = false
+                    })
+                    self.emitEnded()
+                    self.emitHeard(spoken)
+                }
+                Call: {
+                    self.emitHeard(spoken)
+                }
+            }
+            return
+        }
+        match st.Mode {
+            Call: { self.listen() }
+            Message: { self.fail(gio.Gettext("No speech was heard")) }
+        }
+    }
+
+    fn stopCapture(self) void {
+        var hadCapture = false
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&hadCapture) {
+            if st.HasCapture {
+                hadCapture = true
+                st.HasCapture = false
+            }
+        })
+        if hadCapture {
+            DictationCaptureStop(self.Id)
+        }
+        services.MicrophoneClientsDefault().Release(agentVoiceClientId())
+    }
+
+    fn dropEngine(self) void {
+        var finishTimer u32 = 0
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&finishTimer) {
+            st.Listening = false
+            finishTimer = st.FinishTimerId
+            st.FinishTimerId = 0
+        })
+        if finishTimer != 0 {
+            discard sit.RemoveSource(finishTimer)
+        }
+        self.stopCapture()
+        var hadEngine = false
+        agentVoiceChange(self.Id, fn(&st AgentVoiceState) void capture(&hadEngine) {
+            if st.HasEngine {
+                hadEngine = true
+                st.HasEngine = false
+            }
+        })
+        if hadEngine {
+            DictationEngineCancel(self.Id)
+        }
+    }
+
+    fn fail(self, msg String) void {
+        const st = agentVoiceStateOf(self.Id) else { return }
+        if !st.Active {
+            return
+        }
+        self.dropEngine()
+        agentVoiceChange(self.Id, fn(&s AgentVoiceState) void {
+            s.Speaking = false
+            s.Active = false
+        })
+        self.emitFailed(msg)
+        self.emitEnded()
+    }
+}

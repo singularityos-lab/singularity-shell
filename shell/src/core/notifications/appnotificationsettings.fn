@@ -1,0 +1,304 @@
+package shell
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// AppNotificationSettings.SCHEMA.
+fn AppNotificationSettingsSchema() String { "dev.sinty.desktop.notifications" }
+
+/// AppNotificationSettings.APP_SCHEMA.
+fn AppNotificationSettingsAppSchema() String { "dev.sinty.desktop.notifications.application" }
+
+fn appNotificationAppPath(key String) String { "/dev/sinty/desktop/notifications/application/" + key + "/" }
+
+struct appNotificationSettingsState {
+    constructed bool
+    settings Option<gio.Settings>
+    available bool
+    apps col.Map<gio.Settings>
+    appsChanged sinty.Handlers
+    appChanged sinty.HandlersOf<String>
+}
+
+@threadlocal
+var appNotificationSettings appNotificationSettingsState = appNotificationSettingsState {
+    constructed = false settings = .None available = false apps = col.NewMap<gio.Settings>()
+    appsChanged = sinty.NewHandlers() appChanged = sinty.NewHandlersOf<String>()
+}
+
+/// AppNotificationSettings: the per-app notification settings.
+struct AppNotificationSettings {}
+
+/// AppNotificationSettings.get_default.
+fn AppNotificationSettingsDefault() AppNotificationSettings {
+    const constructed = appNotificationSettings.Edit(fn(&s appNotificationSettingsState) bool {
+        const was = s.constructed
+        s.constructed = true
+        was
+    })
+    if !constructed { appNotificationSettingsConstruct() }
+    AppNotificationSettings {}
+}
+
+fn appNotificationSettingsConstruct() void {
+    const available = gio.SettingsSchemaLookup(AppNotificationSettingsSchema()).IsSome() &&
+        gio.SettingsSchemaLookup(AppNotificationSettingsAppSchema()).IsSome()
+    appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(available) { s.available = available })
+    if !available {
+        sit.Warning("", "notifications: schema " + AppNotificationSettingsSchema() + " is not installed, per-app settings are off")
+        return
+    }
+    const settings = gio.NewSettings(AppNotificationSettingsSchema())
+    appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(settings) { s.settings = .Some(settings) })
+    discard settings.OnChanged("known-applications", fn(key String) void {
+        discard key
+        AppNotificationSettingsDefault().emitAppsChanged()
+    })
+}
+
+fn appNotificationReadString(s gio.Settings, key String, fallback String) String {
+    if s.GetSettingsSchema().HasKey(key) return s.GetString(key)
+    text.Copy(fallback)
+}
+
+fn appNotificationReadStrv(s gio.Settings, key String) texts.List {
+    if s.GetSettingsSchema().HasKey(key) return s.GetStrv(key)
+    texts.NewList()
+}
+
+fn appNotificationReadBool(s gio.Settings, key String, fallback bool) bool {
+    if s.GetSettingsSchema().HasKey(key) return s.GetBoolean(key)
+    fallback
+}
+
+fn appNotificationVec(list texts.List) col.Vec<String> {
+    var out = col.NewVec<String>()
+    var index = 0
+    while index < list.Len() {
+        out.Push(list.At(index))
+        index += 1
+    }
+    out
+}
+
+methods AppNotificationSettings {
+    fn Available(self) bool {
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) bool { s.available })
+    }
+
+    /// The settings property; only valid when Available.
+    fn Settings(self) gio.Settings {
+        const found = appNotificationSettings.Edit(fn(&s appNotificationSettingsState) Option<gio.Settings> { s.settings }) else {
+            panic("notification settings read while the schema is not installed")
+        }
+        found
+    }
+
+    fn OnAppsChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appsChanged.Add($callback)
+        })
+    }
+
+    fn OnAppChanged(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.appChanged.Add($callback)
+        })
+    }
+
+    fn emitAppsChanged(self) void {
+        const handlers = appNotificationSettings.Edit(fn(&s appNotificationSettingsState) sinty.HandlerBatch { s.appsChanged.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.appsChanged.Restore($found)
+        })
+    }
+
+    fn emitAppChanged(self, key String) void {
+        const handlers = appNotificationSettings.Edit(fn(&s appNotificationSettingsState) sinty.HandlerBatchOf<String> { s.appChanged.Take() })
+        handlers.Call(key)
+        var back Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(&back) {
+            const found = replace back with .None else { return }
+            s.appChanged.Restore($found)
+        })
+    }
+
+    fn ForApp(self, key String) Option<gio.Settings> {
+        if !self.Available() return .None
+        var known Option<gio.Settings> = .None
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(key, &known) {
+            discard s.apps.Visit(key, fn(found gio.Settings) void capture(&known) { known = .Some(found) })
+        })
+        match known {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        const created = gio.NewSettingsWithPath(AppNotificationSettingsAppSchema(), appNotificationAppPath(key))
+        const owner = text.Copy(key)
+        discard created.OnChanged("", fn(changed String) void capture($owner) {
+            discard changed
+            AppNotificationSettingsDefault().emitAppChanged(owner)
+        })
+        appNotificationSettings.Edit(fn(&s appNotificationSettingsState) void capture(key, created) { s.apps.Set(key, created) })
+        .Some(created)
+    }
+
+    fn PolicyFor(self, key String) AppNotificationPolicy {
+        var policy = NewAppNotificationPolicy()
+        const s = self.ForApp(key) else { return policy }
+        policy.Allowed = s.GetBoolean("enabled")
+        policy.Banners = s.GetBoolean("show-banners")
+        policy.Sounds = s.GetBoolean("sounds")
+        policy.LockScreen = s.GetString("lock-screen")
+        policy.Priority = s.GetString("priority")
+        policy.Grouping = s.GetString("grouping")
+        policy.Delivery = appNotificationReadString(s, "delivery", AppNotificationPolicyDeliveryImmediate())
+        policy.AlertWhen = appNotificationReadString(s, "alert-when", AppNotificationPolicyAlertAlways())
+        var words = appNotificationVec(appNotificationReadStrv(s, "alert-words"))
+        if appNotificationReadBool(s, "alert-my-name", true) {
+            const parts = gio.StrSplit(gio.GetRealName(), " ")
+            parts.Each(fn(index i32, part String) void capture(&words) {
+                discard index
+                if gio.StrStrip(part) != "" && part != "Unknown" { words.Push(gio.StrStrip(part)) }
+            })
+            words.Push(gio.GetUserName())
+        }
+        policy.AlertWords = words
+        policy.MutedThreads = appNotificationVec(appNotificationReadStrv(s, "muted-threads"))
+        policy
+    }
+
+    fn MuteThread(self, key String, thread String, muted bool) void {
+        const s = self.ForApp(key) else { return }
+        if thread == "" || !s.GetSettingsSchema().HasKey("muted-threads") return
+        var kept = texts.NewList()
+        const current = s.GetStrv("muted-threads")
+        var index = 0
+        while index < current.Len() {
+            const t = current.At(index)
+            index += 1
+            if t != thread { kept.Append($t) }
+        }
+        if muted { kept.Append(text.Copy(thread)) }
+        discard s.SetStrv("muted-threads", kept)
+    }
+
+    fn ThreadMuted(self, key String, thread String) bool {
+        const s = self.ForApp(key) else { return false }
+        thread != "" && appNotificationReadStrv(s, "muted-threads").Contains(thread)
+    }
+
+    fn DigestTimes(self) texts.List {
+        if !self.Available() || !self.Settings().GetSettingsSchema().HasKey("digest-times") {
+            var fallback = texts.NewList()
+            fallback.Append("13:00")
+            fallback.Append("19:00")
+            return fallback
+        }
+        self.Settings().GetStrv("digest-times")
+    }
+
+    fn SoundOnActiveDevice(self) bool {
+        if !self.Available() || !self.Settings().GetSettingsSchema().HasKey("sound-on-active-device") return true
+        self.Settings().GetBoolean("sound-on-active-device")
+    }
+
+    fn Remember(self, key String, displayName String, icon String) void {
+        if !self.Available() return
+        const s = self.ForApp(key) else { return }
+        if displayName != "" && s.GetString("display-name") != displayName { discard s.SetString("display-name", displayName) }
+        if icon != "" && !text.StartsWith(icon, "/") && s.GetString("icon") != icon { discard s.SetString("icon", icon) }
+        var known = self.Settings().GetStrv("known-applications")
+        if known.Contains(key) return
+        known.Append(text.Copy(key))
+        discard self.Settings().SetStrv("known-applications", known)
+    }
+
+    fn KnownApps(self) texts.List {
+        if !self.Available() return texts.NewList()
+        self.Settings().GetStrv("known-applications")
+    }
+
+    fn Forget(self, key String) void {
+        if !self.Available() return
+        var kept = texts.NewList()
+        const current = self.Settings().GetStrv("known-applications")
+        var index = 0
+        while index < current.Len() {
+            const k = current.At(index)
+            index += 1
+            if k != key { kept.Append($k) }
+        }
+        discard self.Settings().SetStrv("known-applications", kept)
+        const s = self.ForApp(key) else { return }
+        const keys = s.GetSettingsSchema().ListKeys()
+        index = 0
+        while index < keys.Len() {
+            s.Reset(keys.At(index))
+            index += 1
+        }
+    }
+
+    fn DisplayName(self, key String) String {
+        var name = ""
+        match self.ForApp(key) {
+            Some(s): { name = s.GetString("display-name") }
+            None: {}
+        }
+        match AppNotificationSettingsAppInfo(key) {
+            Some(info): { return info.GetDisplayName() }
+            None: {}
+        }
+        if name != "" return name
+        text.Copy(key)
+    }
+
+    fn IconFor(self, key String) Option<gio.Icon> {
+        match AppNotificationSettingsAppInfo(key) {
+            Some(info): {
+                match info.GetIcon() {
+                    Some(icon): { return .Some(icon) }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        var icon = ""
+        match self.ForApp(key) {
+            Some(s): { icon = s.GetString("icon") }
+            None: {}
+        }
+        if icon != "" return .Some(.Themed(gio.NewThemedIcon(icon)))
+        .None
+    }
+}
+
+/// AppNotificationSettings.app_info.
+fn AppNotificationSettingsAppInfo(key String) Option<gio.AppInfo> {
+    const all = gio.AppInfoGetAll()
+    var found Option<gio.AppInfo> = .None
+    all.Each(fn(index i32, info gio.AppInfo) void capture(key, &found) {
+        discard index
+        if found.IsSome() return
+        const id = info.GetId() else { return }
+        if text.Equal(NotificationRulesAppKeyFor("", .Some(id)), key) { found = .Some(gio.CloneAppInfo(info)) }
+    })
+    if found.IsSome() return found
+    all.Each(fn(index i32, info gio.AppInfo) void capture(key, &found) {
+        discard index
+        if found.IsSome() return
+        if text.Equal(NotificationRulesAppKeyFor(info.GetName(), .None), key) { found = .Some(gio.CloneAppInfo(info)) }
+    })
+    found
+}

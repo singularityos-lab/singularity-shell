@@ -1,0 +1,1579 @@
+package shell
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs as fs
+import std.json as tree
+import sinty.numeric as math
+import std.parse as parse
+import std.format as format
+import std.text as text
+
+/// Singularity.Pulse.Point.
+struct PulsePoint {
+    X f64
+    Y f64
+}
+
+/// Singularity.Pulse.Sample.
+struct PulseSample {
+    Points col.Vec<PulsePoint>
+}
+
+/// Singularity.Pulse.Gesture.
+struct PulseGesture {
+    Id String
+    Name String
+    ActionKind String
+    ActionTarget String
+    ActionLabel String
+    Samples col.Vec<PulseSample>
+}
+
+fn pulsePointsCopy(points col.Vec<PulsePoint>) col.Vec<PulsePoint> {
+    var out = col.NewVec<PulsePoint>()
+    points.Each(fn(index i32, p PulsePoint) void capture(&out) {
+        discard index
+        out.Push(p)
+    })
+    out
+}
+
+fn pulseSamplesCopy(samples col.Vec<PulseSample>) col.Vec<PulseSample> {
+    var out = col.NewVec<PulseSample>()
+    samples.Each(fn(index i32, s PulseSample) void capture(&out) {
+        discard index
+        out.Push(PulseSample { Points = pulsePointsCopy(s.Points) })
+    })
+    out
+}
+
+fn pulseGestureCopy(g PulseGesture) PulseGesture {
+    PulseGesture {
+        Id = text.Copy(g.Id)
+        Name = text.Copy(g.Name)
+        ActionKind = text.Copy(g.ActionKind)
+        ActionTarget = text.Copy(g.ActionTarget)
+        ActionLabel = text.Copy(g.ActionLabel)
+        Samples = pulseSamplesCopy(g.Samples)
+    }
+}
+
+fn pulseGesturesCopy(gestures col.Vec<PulseGesture>) col.Vec<PulseGesture> {
+    var out = col.NewVec<PulseGesture>()
+    gestures.Each(fn(index i32, g PulseGesture) void capture(&out) {
+        discard index
+        out.Push(pulseGestureCopy(g))
+    })
+    out
+}
+
+fn pulseMatchCopy(m Option<PulseMatch>) Option<PulseMatch> {
+    match m {
+        Some(found): .Some(PulseMatch { Gesture = pulseGestureCopy(found.Gesture) Score = found.Score })
+        None: .None
+    }
+}
+
+fn pulseStrokeCopy(s PulseStroke) PulseStroke {
+    PulseStroke { key = text.Copy(s.key) }
+}
+
+fn pulseStrokeOptionCopy(s Option<PulseStroke>) Option<PulseStroke> {
+    match s {
+        Some(found): .Some(PulseStroke { key = text.Copy(found.key) })
+        None: .None
+    }
+}
+
+/// Singularity.Pulse.Match.
+struct PulseMatch {
+    Gesture PulseGesture
+    Score f64
+}
+
+fn pulseRecognizerSamples() i32 { 64 }
+fn pulseRecognizerMinLength() f64 { 48.0 }
+fn pulseRecognizerAngleRange() f64 { 0.44 }
+fn pulseRecognizerAnglePrecision() f64 { 0.035 }
+fn pulseRecognizerPhi() f64 { 0.6180339887498949 }
+fn pulseRecognizerStrict() f64 { 0.93 }
+fn pulseRecognizerLoose() f64 { 0.70 }
+
+fn pulseDistance(a PulsePoint, b PulsePoint) f64 {
+    math.Hypot(b.X - a.X, b.Y - a.Y)
+}
+
+fn pulseCentroid(points col.Vec<PulsePoint>) PulsePoint {
+    if points.Len() == 0 return PulsePoint { X = 0.0 Y = 0.0 }
+    var sx = 0.0
+    var sy = 0.0
+    points.Each(fn(index i32, p PulsePoint) void capture(&sx, &sy) {
+        discard index
+        sx += p.X
+        sy += p.Y
+    })
+    const n = f64.From(points.Len())
+    PulsePoint { X = sx / n Y = sy / n }
+}
+
+fn pulsePointAt(points col.Vec<PulsePoint>, index i32) PulsePoint {
+    var out = PulsePoint { X = 0.0 Y = 0.0 }
+    points.Visit(index, fn(p PulsePoint) void capture(&out) { out = p })
+    out
+}
+
+fn pulseResample(raw col.Vec<PulsePoint>, count i32) col.Vec<PulsePoint> {
+    var output = col.NewVec<PulsePoint>()
+    if raw.Len() == 0 || count < 2 return output
+    const interval = PulseRecognizerPathLength(raw) / f64.From(count - 1)
+    output.Push(pulsePointAt(raw, 0))
+    var carried = 0.0
+    var previous = pulsePointAt(raw, 0)
+    var i = 1
+    while i < raw.Len() && output.Len() < count {
+        const current = pulsePointAt(raw, i)
+        const d = pulseDistance(previous, current)
+        if d > 0.0 && carried + d >= interval {
+            const t = (interval - carried) / d
+            const q = PulsePoint {
+                X = previous.X + t * (current.X - previous.X)
+                Y = previous.Y + t * (current.Y - previous.Y)
+            }
+            output.Push(q)
+            previous = q
+            carried = 0.0
+            continue
+        }
+        carried += d
+        previous = current
+        i += 1
+    }
+    const last = pulsePointAt(raw, raw.Len() - 1)
+    while output.Len() < count { output.Push(last) }
+    output
+}
+
+fn pulseDistanceAtAngle(candidate col.Vec<PulsePoint>, template col.Vec<PulsePoint>, angle f64) f64 {
+    const ca = math.Cos(angle)
+    const sa = math.Sin(angle)
+    var total = 0.0
+    var i = 0
+    while i < candidate.Len() {
+        const cp = pulsePointAt(candidate, i)
+        const tp = pulsePointAt(template, i)
+        const x = cp.X * ca - cp.Y * sa
+        const y = cp.X * sa + cp.Y * ca
+        total += math.Hypot(tp.X - x, tp.Y - y)
+        i += 1
+    }
+    total / f64.From(candidate.Len())
+}
+
+/// Recognizer.path_length.
+fn PulseRecognizerPathLength(points col.Vec<PulsePoint>) f64 {
+    var length = 0.0
+    var i = 1
+    while i < points.Len() {
+        length += pulseDistance(pulsePointAt(points, i - 1), pulsePointAt(points, i))
+        i += 1
+    }
+    length
+}
+
+/// Recognizer.normalize.
+fn PulseRecognizerNormalize(raw col.Vec<PulsePoint>) Option<col.Vec<PulsePoint>> {
+    if raw.Len() < 2 || PulseRecognizerPathLength(raw) < pulseRecognizerMinLength() return .None
+    const points = pulseResample(raw, pulseRecognizerSamples())
+    var minX = 1.0e30
+    var minY = 1.0e30
+    var maxX = -1.0e30
+    var maxY = -1.0e30
+    points.Each(fn(index i32, p PulsePoint) void capture(&minX, &minY, &maxX, &maxY) {
+        discard index
+        minX = reals.Smaller(minX, p.X)
+        minY = reals.Smaller(minY, p.Y)
+        maxX = reals.Larger(maxX, p.X)
+        maxY = reals.Larger(maxY, p.Y)
+    })
+    const size = reals.Larger(maxX - minX, maxY - minY)
+    if size <= 0.0 return .None
+    const c = pulseCentroid(points)
+    var normalized = col.NewVec<PulsePoint>()
+    points.Each(fn(index i32, p PulsePoint) void capture(c, size, &normalized) {
+        discard index
+        normalized.Push(PulsePoint { X = (p.X - c.X) / size Y = (p.Y - c.Y) / size })
+    })
+    .Some(normalized)
+}
+
+/// Recognizer.score.
+fn PulseRecognizerScore(candidate col.Vec<PulsePoint>, template col.Vec<PulsePoint>) f64 {
+    if candidate.Len() != template.Len() || candidate.Len() == 0 return 0.0
+    var a = -pulseRecognizerAngleRange()
+    var b = pulseRecognizerAngleRange()
+    const phi = pulseRecognizerPhi()
+    var x1 = phi * a + (1.0 - phi) * b
+    var x2 = (1.0 - phi) * a + phi * b
+    var f1 = pulseDistanceAtAngle(candidate, template, x1)
+    var f2 = pulseDistanceAtAngle(candidate, template, x2)
+    while reals.Abs(b - a) > pulseRecognizerAnglePrecision() {
+        if f1 < f2 {
+            b = x2
+            x2 = x1
+            f2 = f1
+            x1 = phi * a + (1.0 - phi) * b
+            f1 = pulseDistanceAtAngle(candidate, template, x1)
+        } else {
+            a = x1
+            x1 = x2
+            f1 = f2
+            x2 = (1.0 - phi) * a + phi * b
+            f2 = pulseDistanceAtAngle(candidate, template, x2)
+        }
+    }
+    const best = reals.Smaller(f1, f2)
+    reals.Clamped(1.0 - best / (0.5 * reals.Sqrt(2.0)), 0.0, 1.0)
+}
+
+struct pulseRecognizerState {
+    tolerance f64
+}
+
+@threadlocal
+var pulseRecognizerSeq u64 = 0
+
+@threadlocal
+var pulseRecognizers col.Map<pulseRecognizerState> = col.NewMap<pulseRecognizerState>()
+
+/// Singularity.Pulse.Recognizer.
+struct PulseRecognizer {
+    key String
+
+    fn Tolerance(self) f64 {
+        var tol = 0.5
+        const selfRef29 = self.share()
+        pulseRecognizers.Edit(fn(&table col.Map<pulseRecognizerState>) void capture($selfRef29, &tol) {
+            discard table.Visit(selfRef29.key, fn(st pulseRecognizerState) void capture(&tol) { tol = st.tolerance })
+        })
+        tol
+    }
+
+    fn SetTolerance(self, value f64) void {
+        const selfRef28 = self.share()
+        pulseRecognizers.Edit(fn(&table col.Map<pulseRecognizerState>) void capture($selfRef28, value) {
+            discard table.Edit(selfRef28.key, fn(&st pulseRecognizerState) void capture(value) { st.tolerance = value })
+        })
+    }
+
+    fn Threshold(self) f64 {
+        const t = reals.Clamped(self.Tolerance(), 0.0, 1.0)
+        pulseRecognizerStrict() - (pulseRecognizerStrict() - pulseRecognizerLoose()) * t
+    }
+
+    fn Recognize(self, raw col.Vec<PulsePoint>, gestures col.Vec<PulseGesture>) Option<PulseMatch> {
+        const candidate = PulseRecognizerNormalize(raw) else { return .None }
+        var best Option<PulseGesture> = .None
+        var bestScore = 0.0
+        gestures.Each(fn(index i32, gesture PulseGesture) void capture(candidate, &best, &bestScore) {
+            discard index
+            gesture.Samples.Each(fn(sindex i32, sample PulseSample) void capture(gesture, candidate, &best, &bestScore) {
+                    discard sindex
+                    const s = PulseRecognizerScore(candidate, sample.Points)
+                    if s > bestScore {
+                        bestScore = s
+                        best = .Some(pulseGestureCopy(gesture))
+                    }
+                })
+        })
+        const matched = best else { return .None }
+        if bestScore < self.Threshold() return .None
+        .Some(PulseMatch { Gesture = matched Score = bestScore })
+    }
+
+    fn share(self) PulseRecognizer { PulseRecognizer { key = text.Copy(self.key) } }
+}
+
+/// new Singularity.Pulse.Recognizer().
+fn NewPulseRecognizer() PulseRecognizer {
+    const seq = pulseRecognizerSeq.Edit(fn(&value u64) u64 {
+        value += 1
+        value + 0
+    })
+    const key = format.U64(seq)
+    pulseRecognizers.Edit(fn(&table col.Map<pulseRecognizerState>) void capture(key) {
+        table.Set(key, pulseRecognizerState { tolerance = 0.5 })
+    })
+    PulseRecognizer { key = key }
+}
+
+fn pulseScribbleReversals() i32 { 4 }
+fn pulseScribbleSegment() f64 { 22.0 }
+fn pulseScribbleWindowMs() i64 { 900 }
+
+struct pulseAxisTracker {
+    started bool
+    anchor f64
+    extreme f64
+    direction i32
+    reversals col.Vec<i64>
+}
+
+fn newPulseAxisTracker() pulseAxisTracker {
+    pulseAxisTracker {
+        started = false
+        anchor = 0.0
+        extreme = 0.0
+        direction = 0
+        reversals = col.NewVec<i64>()
+    }
+}
+
+fn pulseAxisReset(&axis pulseAxisTracker) void {
+    axis.started = false
+    axis.direction = 0
+    axis.reversals = col.NewVec<i64>()
+}
+
+fn pulseAxisFeed(&axis pulseAxisTracker, value f64, timeMs i64) bool {
+    if !axis.started {
+        axis.started = true
+        axis.anchor = value
+        axis.extreme = value
+        return false
+    }
+    if axis.direction == 0 {
+        if reals.Abs(value - axis.anchor) >= pulseScribbleSegment() {
+            if value > axis.anchor {
+                axis.direction = 1
+            } else {
+                axis.direction = -1
+            }
+            axis.extreme = value
+        }
+        return false
+    }
+    if (axis.direction > 0 && value > axis.extreme) || (axis.direction < 0 && value < axis.extreme) {
+        axis.extreme = value
+        return false
+    }
+    if reals.Abs(axis.extreme - value) < pulseScribbleSegment() || reals.Abs(axis.extreme - axis.anchor) < pulseScribbleSegment() {
+        return false
+    }
+    axis.anchor = axis.extreme
+    axis.extreme = value
+    axis.direction = -axis.direction
+    var kept = col.NewVec<i64>()
+    var i = 0
+    while i < axis.reversals.Len() {
+        axis.reversals.Visit(i, fn(t i64) void capture(timeMs, &kept) {
+            if timeMs - t <= pulseScribbleWindowMs() { kept.Push(t) }
+        })
+        i += 1
+    }
+    kept.Push(timeMs)
+    axis.reversals = kept
+    axis.reversals.Len() >= pulseScribbleReversals()
+}
+
+struct pulseScribbleState {
+    xAxis pulseAxisTracker
+    yAxis pulseAxisTracker
+}
+
+@threadlocal
+var pulseScribbleSeq u64 = 0
+
+@threadlocal
+var pulseScribbles col.Map<pulseScribbleState> = col.NewMap<pulseScribbleState>()
+
+/// Singularity.Pulse.ScribbleDetector.
+struct PulseScribbleDetector {
+    key String
+
+    fn Reset(self) void {
+        const selfRef27 = self.share()
+        pulseScribbles.Edit(fn(&table col.Map<pulseScribbleState>) void capture($selfRef27) {
+            discard table.Edit(selfRef27.key, fn(&st pulseScribbleState) void {
+                    pulseAxisReset(&st.xAxis)
+                    pulseAxisReset(&st.yAxis)
+                })
+        })
+    }
+
+    fn Feed(self, x f64, y f64, timeMs i64) bool {
+        var hit = false
+        const selfRef26 = self.share()
+        pulseScribbles.Edit(fn(&table col.Map<pulseScribbleState>) void capture($selfRef26, x, y, timeMs, &hit) {
+            discard table.Edit(selfRef26.key, fn(&st pulseScribbleState) void capture(x, y, timeMs, &hit) {
+                    const h = pulseAxisFeed(&st.xAxis, x, timeMs)
+                    const v = pulseAxisFeed(&st.yAxis, y, timeMs)
+                    hit = h || v
+                })
+        })
+        hit
+    }
+
+    fn share(self) PulseScribbleDetector { PulseScribbleDetector { key = text.Copy(self.key) } }
+}
+
+/// new Singularity.Pulse.ScribbleDetector().
+fn NewPulseScribbleDetector() PulseScribbleDetector {
+    const seq = pulseScribbleSeq.Edit(fn(&value u64) u64 {
+        value += 1
+        value + 0
+    })
+    const key = format.U64(seq)
+    pulseScribbles.Edit(fn(&table col.Map<pulseScribbleState>) void capture(key) {
+        table.Set(key, pulseScribbleState {
+            xAxis = newPulseAxisTracker()
+            yAxis = newPulseAxisTracker()
+        })
+    })
+    PulseScribbleDetector { key = key }
+}
+
+struct pulseStrokeState {
+    recognizer PulseRecognizer
+    gestures Option<col.Vec<PulseGesture>>
+    matched Option<PulseMatch>
+    cancelled bool
+    active bool
+    detectScribble bool
+    points col.Vec<PulsePoint>
+    x f64
+    y f64
+    scribble PulseScribbleDetector
+    nextHandler u64
+    updatedHandlers sinty.Handlers
+}
+
+@threadlocal
+var pulseStrokeSeq u64 = 0
+
+@threadlocal
+var pulseStrokes col.Map<pulseStrokeState> = col.NewMap<pulseStrokeState>()
+
+fn pulseStrokeEmitUpdated(key String) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture(key, &batch) {
+        discard table.Edit(key, fn(&st pulseStrokeState) void capture(&batch) {
+                batch = .Some(st.updatedHandlers.Take())
+            })
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture(key, &back) {
+        discard table.Edit(key, fn(&st pulseStrokeState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                st.updatedHandlers.Restore($restored)
+            })
+    })
+}
+
+fn pulseStrokeRecognize(recognizer PulseRecognizer, points col.Vec<PulsePoint>, gestures Option<col.Vec<PulseGesture>>) Option<PulseMatch> {
+    match gestures {
+        Some(list): recognizer.Recognize(points, list)
+        None: .None
+    }
+}
+
+fn pulseStrokeNowMs() i64 {
+    gio.GetMonotonicTime() / 1000
+}
+
+/// Singularity.Pulse.Stroke.
+struct PulseStroke {
+    key String
+
+    fn Key(self) String { text.Copy(self.key) }
+
+    fn GetPoints(self) col.Vec<PulsePoint> {
+        var pts = col.NewVec<PulsePoint>()
+        const selfRef25 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef25, &pts) {
+            discard table.Visit(selfRef25.key, fn(st pulseStrokeState) void capture(&pts) {
+                    st.points.Each(fn(index i32, p PulsePoint) void capture(&pts) {
+                            discard index
+                            pts.Push(p)
+                        })
+                })
+        })
+        pts
+    }
+
+    fn Match(self) Option<PulseMatch> {
+        var out Option<PulseMatch> = .None
+        const selfRef24 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef24, &out) {
+            discard table.Visit(selfRef24.key, fn(st pulseStrokeState) void capture(&out) { out = pulseMatchCopy(st.matched) })
+        })
+        out
+    }
+
+    fn Cancelled(self) bool {
+        var out = false
+        const selfRef23 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef23, &out) {
+            discard table.Visit(selfRef23.key, fn(st pulseStrokeState) void capture(&out) { out = st.cancelled })
+        })
+        out
+    }
+
+    fn Active(self) bool {
+        var out = false
+        const selfRef22 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef22, &out) {
+            discard table.Visit(selfRef22.key, fn(st pulseStrokeState) void capture(&out) { out = st.active })
+        })
+        out
+    }
+
+    fn SetDetectScribble(self, value bool) void {
+        const selfRef21 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef21, value) {
+            discard table.Edit(selfRef21.key, fn(&st pulseStrokeState) void capture(value) { st.detectScribble = value })
+        })
+    }
+
+    fn SetGestures(self, gestures col.Vec<PulseGesture>) void {
+        const selfRef20 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef20, gestures) {
+            discard table.Edit(selfRef20.key, fn(&st pulseStrokeState) void capture(gestures) { st.gestures = .Some(pulseGesturesCopy(gestures)) })
+        })
+    }
+
+    fn Begin(self) void {
+        const selfRef19 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef19) {
+            discard table.Edit(selfRef19.key, fn(&st pulseStrokeState) void {
+                    var pts = col.NewVec<PulsePoint>()
+                    pts.Push(PulsePoint { X = 0.0 Y = 0.0 })
+                    st.points = pts
+                    st.x = 0.0
+                    st.y = 0.0
+                    st.matched = .None
+                    st.cancelled = false
+                    st.active = true
+                    st.scribble.Reset()
+                    discard st.scribble.Feed(0.0, 0.0, pulseStrokeNowMs())
+                })
+        })
+        pulseStrokeEmitUpdated(self.key)
+    }
+
+    fn MoveBy(self, dx f64, dy f64) void {
+        var nx = 0.0
+        var ny = 0.0
+        const selfRef18 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef18, dx, dy, &nx, &ny) {
+            discard table.Visit(selfRef18.key, fn(st pulseStrokeState) void capture(dx, dy, &nx, &ny) {
+                    nx = st.x + dx
+                    ny = st.y + dy
+                })
+        })
+        self.MoveTo(nx, ny)
+    }
+
+    fn MoveTo(self, nx f64, ny f64) void {
+        var shouldEmit = false
+        const selfRef17 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef17, nx, ny, &shouldEmit) {
+            discard table.Edit(selfRef17.key, fn(&st pulseStrokeState) void capture(nx, ny, &shouldEmit) {
+                    if !st.active return
+                    if st.points.Len() == 0 {
+                        st.points.Push(PulsePoint { X = nx Y = ny })
+                    }
+                    st.x = nx
+                    st.y = ny
+                    st.points.Push(PulsePoint { X = nx Y = ny })
+                    shouldEmit = true
+                    if st.cancelled return
+                    if st.detectScribble && st.scribble.Feed(nx, ny, pulseStrokeNowMs()) {
+                        st.cancelled = true
+                        st.matched = .None
+                        return
+                    }
+                    st.matched = pulseStrokeRecognize(st.recognizer, st.points, st.gestures)
+                })
+        })
+        if shouldEmit { pulseStrokeEmitUpdated(self.key) }
+    }
+
+    fn Refresh(self) void {
+        const selfRef16 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef16) {
+            discard table.Edit(selfRef16.key, fn(&st pulseStrokeState) void {
+                    if st.cancelled {
+                        st.matched = .None
+                        return
+                    }
+                    st.matched = pulseStrokeRecognize(st.recognizer, st.points, st.gestures)
+                })
+        })
+    }
+
+    fn Finish(self) Option<PulseMatch> {
+        var out Option<PulseMatch> = .None
+        const selfRef15 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef15, &out) {
+            discard table.Edit(selfRef15.key, fn(&st pulseStrokeState) void capture(&out) {
+                    st.active = false
+                    if !st.cancelled { out = pulseMatchCopy(st.matched) }
+                })
+        })
+        pulseStrokeEmitUpdated(self.key)
+        out
+    }
+
+    fn Reset(self) void {
+        const selfRef14 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef14) {
+            discard table.Edit(selfRef14.key, fn(&st pulseStrokeState) void {
+                    st.active = false
+                    st.points = col.NewVec<PulsePoint>()
+                    st.matched = .None
+                    st.cancelled = false
+                })
+        })
+        pulseStrokeEmitUpdated(self.key)
+    }
+
+    fn OnUpdated(self, $cb fn() void) u64 {
+        var id u64 = 0
+        const selfRef13 = self.share()
+        var pending Option<fn() void> = .Some($cb)
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef13, &id, &pending) {
+            discard table.Edit(selfRef13.key, fn(&st pulseStrokeState) void capture(&id, &pending) {
+                    const callback = replace pending with .None else { return }
+                    const added = st.updatedHandlers.Add($callback)
+                    const nextId = u64.From(added) else { 0 }
+                    id = nextId + 1
+                })
+        })
+        id
+    }
+
+    fn Disconnect(self, id u64) void {
+        if id == 0 return
+        const slot = i32.From(id - 1) else { return }
+        const selfRef12 = self.share()
+        pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture($selfRef12, slot) {
+            discard table.Edit(selfRef12.key, fn(&st pulseStrokeState) void capture(slot) {
+                    st.updatedHandlers.Remove(slot)
+                })
+        })
+    }
+
+    fn share(self) PulseStroke { PulseStroke { key = text.Copy(self.key) } }
+}
+
+/// new Singularity.Pulse.Stroke(recognizer).
+fn NewPulseStroke(recognizer PulseRecognizer) PulseStroke {
+    const seq = pulseStrokeSeq.Edit(fn(&value u64) u64 {
+        value += 1
+        value + 0
+    })
+    const key = format.U64(seq)
+    pulseStrokes.Edit(fn(&table col.Map<pulseStrokeState>) void capture(key, recognizer) {
+        table.Set(key, pulseStrokeState {
+            recognizer = PulseRecognizer { key = text.Copy(recognizer.key) }
+            gestures = .None
+            matched = .None
+            cancelled = false
+            active = false
+            detectScribble = true
+            points = col.NewVec<PulsePoint>()
+            x = 0.0
+            y = 0.0
+            scribble = NewPulseScribbleDetector()
+            nextHandler = 0
+            updatedHandlers = sinty.NewHandlers()
+        })
+    })
+    PulseStroke { key = key }
+}
+
+fn pulseTrailPadding() f64 { 24.0 }
+fn pulseTrailWidth() f64 { 7.0 }
+
+struct pulseTrailState {
+    widget sit.WidgetRef
+    stroke Option<PulseStroke>
+    handler u64
+    fade f64
+    fadeTick u32
+    fadeStart i64
+    fadeDuration i64
+    fitScale f64
+    nextHandler u64
+    fadedHandlers sinty.Handlers
+}
+
+@threadlocal
+var pulseTrailStates col.Map<pulseTrailState> = col.NewMap<pulseTrailState>()
+
+fn pulseTrailBuildPath(points col.Vec<PulsePoint>, start i32, end i32, scale f64, ox f64, oy f64) sit.Path {
+    var builder = sit.NewPathBuilder()
+    const first = pulsePointAt(points, start)
+    var px = ox + first.X * scale
+    var py = oy + first.Y * scale
+    builder.MoveTo(px, py)
+    var i = start + 1
+    while i <= end {
+        const pt = pulsePointAt(points, i)
+        const cx = ox + pt.X * scale
+        const cy = oy + pt.Y * scale
+        var qx = (px + cx) / 2.0
+        var qy = (py + cy) / 2.0
+        if i == end {
+            qx = cx
+            qy = cy
+        }
+        const c1x = px + (2.0 / 3.0) * (px - px)
+        const c1y = py + (2.0 / 3.0) * (py - py)
+        const c2x = qx + (2.0 / 3.0) * (px - qx)
+        const c2y = qy + (2.0 / 3.0) * (py - qy)
+        builder.CubicTo(c1x, c1y, c2x, c2y, qx, qy)
+        px = cx
+        py = cy
+        i += 1
+    }
+    builder.ToPath()
+}
+
+fn pulseTrailRefresh(widget sit.WidgetRef, stroke Option<PulseStroke>) void {
+    widget.RemoveCssClass("matched")
+    widget.RemoveCssClass("cancelled")
+    match stroke {
+        Some(found): {
+            if found.Cancelled() {
+                widget.AddCssClass("cancelled")
+            } else {
+                match found.Match() {
+                    Some(_): { widget.AddCssClass("matched") }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    widget.QueueDraw()
+}
+
+fn pulseTrailDetach(stroke Option<PulseStroke>, handler u64) void {
+    match stroke {
+        Some(prev): { prev.Disconnect(handler) }
+        None: {}
+    }
+}
+
+fn pulseTrailOnUpdated(key String) void {
+    pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key) {
+        discard table.Visit(key, fn(st pulseTrailState) void {
+                pulseTrailRefresh(st.widget, st.stroke)
+            })
+    })
+}
+
+fn pulseTrailEmitFaded(key String) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, &batch) {
+        discard table.Edit(key, fn(&st pulseTrailState) void capture(&batch) {
+                batch = .Some(st.fadedHandlers.Take())
+            })
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, &back) {
+        discard table.Edit(key, fn(&st pulseTrailState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                st.fadedHandlers.Restore($restored)
+            })
+    })
+}
+
+fn pulseTrailSnapshot(key String, snapshot sit.Snapshot, w f64, h f64) void {
+    var strokeOpt Option<PulseStroke> = .None
+    var fade = 1.0
+    var fitScale = 1.0
+    var widgetOpt Option<sit.WidgetRef> = .None
+    pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, &strokeOpt, &fade, &fitScale, &widgetOpt) {
+        discard table.Visit(key, fn(st pulseTrailState) void capture(&strokeOpt, &fade, &fitScale, &widgetOpt) {
+                strokeOpt = pulseStrokeOptionCopy(st.stroke)
+                fade = st.fade
+                fitScale = st.fitScale
+                widgetOpt = .Some(st.widget)
+            })
+    })
+    const stroke = strokeOpt else { return }
+    const widget = widgetOpt else { return }
+    if fade <= 0.0 return
+    const points = stroke.GetPoints()
+    if points.Len() < 2 return
+    var minX = 1.0e30
+    var minY = 1.0e30
+    var maxX = -1.0e30
+    var maxY = -1.0e30
+    points.Each(fn(index i32, p PulsePoint) void capture(&minX, &minY, &maxX, &maxY) {
+        discard index
+        minX = reals.Smaller(minX, p.X)
+        minY = reals.Smaller(minY, p.Y)
+        maxX = reals.Larger(maxX, p.X)
+        maxY = reals.Larger(maxY, p.Y)
+    })
+    var scale = fitScale
+    const roomX = w - 2.0 * pulseTrailPadding()
+    const roomY = h - 2.0 * pulseTrailPadding()
+    if maxX - minX > 0.0 { scale = reals.Smaller(scale, roomX * fitScale / (maxX - minX)) }
+    if maxY - minY > 0.0 { scale = reals.Smaller(scale, roomY * fitScale / (maxY - minY)) }
+    if scale <= 0.0 return
+    const ox = f64.From(w) / 2.0 - (minX + maxX) / 2.0 * scale
+    const oy = f64.From(h) / 2.0 - (minY + maxY) / 2.0 * scale
+
+    const color = widget.GetColor()
+    const glowColor = sit.Rgba { Red = color.Red Green = color.Green Blue = color.Blue Alpha = color.Alpha * 0.22 * fade }
+    var glow = sit.NewStroke(pulseTrailWidth() * 3.2)
+    glow.SetLineCap(.Round)
+    glow.SetLineJoin(.Round)
+    snapshot.AppendStroke(pulseTrailBuildPath(points, 0, points.Len() - 1, scale, ox, oy), glow, glowColor)
+
+    var line = sit.NewStroke(pulseTrailWidth())
+    line.SetLineCap(.Butt)
+    line.SetLineJoin(.Round)
+    const total = points.Len() - 1
+    var pieces = total
+    if 12 < pieces { pieces = 12 }
+    const step = (total + pieces - 1) / pieces
+    var start = 0
+    while start < total {
+        var end = start + step
+        if total < end { end = total }
+        const head = f64.From(end) / f64.From(total)
+        const pieceColor = sit.Rgba {
+            Red = color.Red
+            Green = color.Green
+            Blue = color.Blue
+            Alpha = color.Alpha * (0.30 + 0.70 * head) * fade
+        }
+        snapshot.AppendStroke(pulseTrailBuildPath(points, start, end, scale, ox, oy), line, pieceColor)
+        start += step
+    }
+
+    const last = pulsePointAt(points, points.Len() - 1)
+    const tipX = ox + last.X * scale
+    const tipY = oy + last.Y * scale
+    const radius = pulseTrailWidth() * 0.9
+    const tipAlpha = color.Alpha * fade
+    snapshot.AppendCairo(tipX - radius, tipY - radius, radius * 2.0, radius * 2.0, fn(canvas sit.Canvas) void capture(radius, color, tipAlpha) {
+        canvas.SetSourceRgba(color.Red, color.Green, color.Blue, tipAlpha)
+        canvas.Arc(radius, radius, radius, 0.0, 2.0 * math.Pi())
+        canvas.Fill()
+    })
+}
+
+/// Singularity.Pulse.TrailView.
+struct PulseTrailView {
+    Widget sit.WidgetRef
+
+    fn key(self) String { sinty.WidgetKey(self.Widget) }
+
+    fn AsWidget(self) sit.WidgetRef { self.Widget }
+
+    fn SetVexpand(self, expand bool) void { self.Widget.SetVexpand(expand) }
+
+    fn SetHexpand(self, expand bool) void { self.Widget.SetHexpand(expand) }
+
+    fn SetFitScale(self, scale f64) void {
+        const key = self.key()
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, scale) {
+            discard table.Edit(key, fn(&st pulseTrailState) void capture(scale) { st.fitScale = scale })
+        })
+    }
+
+    fn SetStroke(self, stroke PulseStroke) void {
+        const key = self.key()
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, stroke) {
+            discard table.Edit(key, fn(&st pulseTrailState) void capture(key, stroke) {
+                    pulseTrailDetach(st.stroke, st.handler)
+                    st.stroke = .Some(pulseStrokeCopy(stroke))
+                    const cbKey = text.Copy(key)
+                    st.handler = stroke.OnUpdated(fn() void capture($cbKey) { pulseTrailOnUpdated(cbKey) })
+                })
+        })
+        pulseTrailOnUpdated(key)
+    }
+
+    fn ClearStroke(self) void {
+        const key = self.key()
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key) {
+            discard table.Edit(key, fn(&st pulseTrailState) void {
+                    pulseTrailDetach(st.stroke, st.handler)
+                    st.stroke = .None
+                    st.handler = 0
+                })
+        })
+        pulseTrailOnUpdated(key)
+    }
+
+    fn StopFade(self) void {
+        const key = self.key()
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key) {
+            discard table.Edit(key, fn(&st pulseTrailState) void {
+                    if st.fadeTick != 0 {
+                        st.widget.RemoveTickCallback(st.fadeTick)
+                        st.fadeTick = 0
+                    }
+                    st.fade = 1.0
+                })
+        })
+    }
+
+    fn FadeOut(self, durationMs i32) void {
+        self.StopFade()
+        const key = self.key()
+        var dur = durationMs
+        if dur < 1 { dur = 1 }
+        const fadeDuration = i64.From(dur) * 1000
+        const fadeStart = gio.GetMonotonicTime()
+        const tickKey = text.Copy(key)
+        const tickId = self.Widget.AddTickCallback(fn(clock sit.FrameClock) bool capture($tickKey) {
+            var done = false
+            pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(tickKey, clock, &done) {
+                    discard table.Edit(tickKey, fn(&st pulseTrailState) void capture(clock, &done) {
+                            const elapsedT = f64.From(clock.GetFrameTime() - st.fadeStart) else { 0.0 }
+                            const durationT = f64.From(st.fadeDuration) else { 1.0 }
+                            const t = if durationT > 0.0 { elapsedT / durationT } else { 1.0 }
+                            const clamped = reals.Clamped(t, 0.0, 1.0)
+                            st.fade = 1.0 - math.Pow(clamped, 2.0)
+                            st.widget.QueueDraw()
+                            if t >= 1.0 {
+                                st.fadeTick = 0
+                                done = true
+                            }
+                        })
+                })
+            if done {
+                pulseTrailEmitFaded(tickKey)
+                return false
+            }
+            true
+        })
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, fadeDuration, fadeStart, tickId) {
+            discard table.Edit(key, fn(&st pulseTrailState) void capture(fadeDuration, fadeStart, tickId) {
+                    st.fade = 1.0
+                    st.fadeDuration = fadeDuration
+                    st.fadeStart = fadeStart
+                    st.fadeTick = tickId
+                })
+        })
+    }
+
+    fn OnFaded(self, $cb fn() void) u64 {
+        const key = self.key()
+        var id u64 = 0
+        var pending Option<fn() void> = .Some($cb)
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, &id, &pending) {
+            discard table.Edit(key, fn(&st pulseTrailState) void capture(&id, &pending) {
+                    const callback = replace pending with .None else { return }
+                    const added = st.fadedHandlers.Add($callback)
+                    const nextId = u64.From(added) else { 0 }
+                    id = nextId + 1
+                })
+        })
+        id
+    }
+}
+
+/// new Singularity.Pulse.TrailView().
+fn NewPulseTrailView() PulseTrailView {
+    const custom = sit.NewCustomWidget("singularity-pulse-trail")
+    const widget = custom.AsWidget()
+    widget.AddCssClass("singularity-pulse-trail")
+    widget.SetCanTarget(false)
+    const key = sinty.WidgetKey(widget)
+    pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(key, widget) {
+        table.Set(key, pulseTrailState {
+            widget = widget
+            stroke = .None
+            handler = 0
+            fade = 1.0
+            fadeTick = 0
+            fadeStart = 0
+            fadeDuration = 0
+            fitScale = 1.0
+            nextHandler = 0
+            fadedHandlers = sinty.NewHandlers()
+        })
+    })
+    const drawKey = text.Copy(key)
+    custom.OnDraw(fn(snapshot sit.Snapshot, w i32, h i32) void capture($drawKey) {
+        pulseTrailSnapshot(drawKey, snapshot, f64.From(w), f64.From(h))
+    })
+    const destroyKey = text.Copy(key)
+    discard widget.OnDestroy(fn() void capture($destroyKey) {
+        pulseTrailStates.Edit(fn(&table col.Map<pulseTrailState>) void capture(destroyKey) {
+                discard table.Edit(destroyKey, fn(&st pulseTrailState) void {
+                        pulseTrailDetach(st.stroke, st.handler)
+                        if st.fadeTick != 0 {
+                            st.widget.RemoveTickCallback(st.fadeTick)
+                            st.fadeTick = 0
+                        }
+                    })
+                discard table.Remove(destroyKey)
+            })
+    })
+    PulseTrailView { Widget = widget }
+}
+
+struct pulseStoreState {
+    path String
+    gestures col.Vec<PulseGesture>
+    file system.DurableFile
+    monitor Option<gio.FileMonitor>
+    lastWritten String
+    nextHandler u64
+    changedHandlers sinty.Handlers
+}
+
+@threadlocal
+var pulseStoreSeq u64 = 0
+
+@threadlocal
+var pulseStores col.Map<pulseStoreState> = col.NewMap<pulseStoreState>()
+
+struct pulseStoreDefaults {
+    key String
+}
+
+@threadlocal
+var pulseStoreDefaultsState pulseStoreDefaults = pulseStoreDefaults { key = "" }
+
+fn pulseStoreEmitChanged(key String) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key, &batch) {
+        discard table.Edit(key, fn(&st pulseStoreState) void capture(&batch) {
+                batch = .Some(st.changedHandlers.Take())
+            })
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key, &back) {
+        discard table.Edit(key, fn(&st pulseStoreState) void capture(&back) {
+                const restored = replace back with .None else { return }
+                st.changedHandlers.Restore($restored)
+            })
+    })
+}
+
+fn pulseJsonFloat(val tree.Value) f64 {
+    match val {
+        Number(spelling): {
+            match parse.F64(spelling) {
+                Ok(v): { return v }
+                Err(e): {
+                    discard e
+                    return 0.0
+                }
+            }
+        }
+        _: { return 0.0 }
+    }
+}
+
+fn pulseStoreParseGestures(data String) col.Vec<PulseGesture> {
+    var out = col.NewVec<PulseGesture>()
+    if data == "" return out
+    const root = match tree.Parse(data) {
+        Ok(v): v
+        Err(e): {
+            discard e
+            return out
+        }
+    }
+    const obj = match root {
+        Object(m): m
+        _: { return out }
+    }
+    var mobj = obj
+    const listVal = mobj.Take("gestures") else { return out }
+    var arr = match listVal {
+        Array(a): a
+        _: { return out }
+    }
+    while arr.Len() > 0 {
+        const itemVal = arr.PopFront() else { break }
+        const itemObj = match itemVal {
+            Object(m): m
+            _: { continue }
+        }
+        var mitem = itemObj
+        const idVal = mitem.Take("id") else { continue }
+        const id = json.TextOf(idVal) else { continue }
+        if id == "" continue
+        var name = ""
+        match mitem.Take("name") {
+            Some(v): {
+                const found = json.TextOf(v) else { "" }
+                name = found
+            }
+            None: {}
+        }
+        var kind = ""
+        match mitem.Take("kind") {
+            Some(v): {
+                const found = json.TextOf(v) else { "" }
+                kind = found
+            }
+            None: {}
+        }
+        var target = ""
+        match mitem.Take("target") {
+            Some(v): {
+                const found = json.TextOf(v) else { "" }
+                target = found
+            }
+            None: {}
+        }
+        var label = ""
+        match mitem.Take("label") {
+            Some(v): {
+                const found = json.TextOf(v) else { "" }
+                label = found
+            }
+            None: {}
+        }
+        var samples = col.NewVec<PulseSample>()
+        match mitem.Take("samples") {
+            Some(samplesVal): {
+                match samplesVal {
+                    Array(samplesOwned): {
+                        var samplesArr = samplesOwned
+                        while samplesArr.Len() > 0 {
+                            const sampleVal = samplesArr.PopFront() else { break }
+                            match sampleVal {
+                                Array(valuesOwned): {
+                                    var values = valuesOwned
+                                    const expected = u64.From(pulseRecognizerSamples() * 2) else { 0 }
+                                    if values.Len() != expected continue
+                                    var points = col.NewVec<PulsePoint>()
+                                    while values.Len() >= 2 {
+                                        const vx = values.PopFront() else { break }
+                                        const vy = values.PopFront() else { break }
+                                        points.Push(PulsePoint { X = pulseJsonFloat(vx) Y = pulseJsonFloat(vy) })
+                                    }
+                                    if points.Len() == pulseRecognizerSamples() {
+                                        samples.Push(PulseSample { Points = points })
+                                    }
+                                }
+                                _: {}
+                            }
+                        }
+                    }
+                    _: {}
+                }
+            }
+            None: {}
+        }
+        if samples.Len() > 0 {
+            out.Push(PulseGesture {
+                Id = id
+                Name = name
+                ActionKind = kind
+                ActionTarget = target
+                ActionLabel = label
+                Samples = samples
+            })
+        }
+    }
+    out
+}
+
+fn pulseStoreSerializeGestures(gestures col.Vec<PulseGesture>) String {
+    var out = "{\"version\":1,\"gestures\":["
+    var gi = 0
+    while gi < gestures.Len() {
+        if gi > 0 { out += "," }
+        gestures.Visit(gi, fn(g PulseGesture) void capture(&out) {
+            out += "{\"id\":" + ShellJsonEscapeString(g.Id)
+            out += ",\"name\":" + ShellJsonEscapeString(g.Name)
+            out += ",\"kind\":" + ShellJsonEscapeString(g.ActionKind)
+            out += ",\"target\":" + ShellJsonEscapeString(g.ActionTarget)
+            out += ",\"label\":" + ShellJsonEscapeString(g.ActionLabel)
+            out += ",\"samples\":["
+            var si = 0
+            while si < g.Samples.Len() {
+                if si > 0 { out += "," }
+                out += "["
+                g.Samples.Visit(si, fn(s PulseSample) void capture(&out) {
+                        var pi = 0
+                        while pi < s.Points.Len() {
+                            if pi > 0 { out += "," }
+                            const p = pulsePointAt(s.Points, pi)
+                            const rx = reals.Rounded(p.X * 10000.0) / 10000.0
+                            const ry = reals.Rounded(p.Y * 10000.0) / 10000.0
+                            out += format.F64(rx) + "," + format.F64(ry)
+                            pi += 1
+                        }
+                    })
+                out += "]"
+                si += 1
+            }
+            out += "]}"
+        })
+        gi += 1
+    }
+    out += "]}"
+    out
+}
+
+fn pulseStoreSave(key String) void {
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key) {
+        discard table.Edit(key, fn(&st pulseStoreState) void {
+                discard gio.MkdirWithParents(shellPathDirname(st.path), 448)
+                const data = pulseStoreSerializeGestures(st.gestures)
+                st.file.Write(data)
+                st.lastWritten = data
+            })
+    })
+    pulseStoreEmitChanged(key)
+}
+
+fn pulseStoreLoad(key String) void {
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key) {
+        discard table.Edit(key, fn(&st pulseStoreState) void {
+                match shellReadTextSync(text.Copy(st.path)) {
+                    Ok(data): {
+                        st.gestures = pulseStoreParseGestures(data)
+                        st.lastWritten = data
+                    }
+                    Err(err): {
+                        discard err
+                        st.gestures = col.NewVec<PulseGesture>()
+                    }
+                }
+            })
+    })
+}
+
+fn pulseStoreReloadIfForeign(key String) void {
+    var changed = false
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key, &changed) {
+        discard table.Edit(key, fn(&st pulseStoreState) void capture(&changed) {
+                var data = ""
+                match shellReadTextSync(text.Copy(st.path)) {
+                    Ok(content): { data = content }
+                    Err(err): { discard err }
+                }
+                if text.Equal(data, st.lastWritten) return
+                st.gestures = pulseStoreParseGestures(data)
+                st.lastWritten = data
+                changed = true
+            })
+    })
+    if changed { pulseStoreEmitChanged(key) }
+}
+
+/// Singularity.Pulse.Store.
+struct PulseStore {
+    key String
+
+    fn Gestures(self) col.Vec<PulseGesture> {
+        var out = col.NewVec<PulseGesture>()
+        const selfRef11 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef11, &out) {
+            discard table.Visit(selfRef11.key, fn(st pulseStoreState) void capture(&out) {
+                    st.gestures.Each(fn(index i32, g PulseGesture) void capture(&out) {
+                            discard index
+                            out.Push(pulseGestureCopy(g))
+                        })
+                })
+        })
+        out
+    }
+
+    fn Find(self, id String) Option<PulseGesture> {
+        var out Option<PulseGesture> = .None
+        const selfRef10 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef10, id, &out) {
+            discard table.Visit(selfRef10.key, fn(st pulseStoreState) void capture(id, &out) {
+                    st.gestures.Each(fn(index i32, g PulseGesture) void capture(id, &out) {
+                            discard index
+                            if text.Equal(g.Id, id) { out = .Some(pulseGestureCopy(g)) }
+                        })
+                })
+        })
+        out
+    }
+
+    fn Add(self, name String, kind String, target String, label String, raw col.Vec<PulsePoint>) Option<PulseGesture> {
+        const points = PulseRecognizerNormalize(raw) else { return .None }
+        var samples = col.NewVec<PulseSample>()
+        samples.Push(PulseSample { Points = points })
+        const gesture = PulseGesture {
+            Id = gio.UuidStringRandom()
+            Name = text.Copy(name)
+            ActionKind = text.Copy(kind)
+            ActionTarget = text.Copy(target)
+            ActionLabel = text.Copy(label)
+            Samples = samples
+        }
+        const selfRef9 = self.share()
+        var pending Option<PulseGesture> = .Some(pulseGestureCopy(gesture))
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef9, &pending) {
+            discard table.Edit(selfRef9.key, fn(&st pulseStoreState) void capture(&pending) {
+                    const taken = replace pending with .None else { return }
+                    st.gestures.Push($taken)
+                })
+        })
+        pulseStoreSave(self.key)
+        .Some(gesture)
+    }
+
+    fn AddSample(self, id String, raw col.Vec<PulsePoint>) bool {
+        const points = PulseRecognizerNormalize(raw) else { return false }
+        var updated = false
+        const selfRef8 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef8, id, points, &updated) {
+            discard table.Edit(selfRef8.key, fn(&st pulseStoreState) void capture(id, points, &updated) {
+                    var i = 0
+                    while i < st.gestures.Len() {
+                        var g = PulseGesture { Id = "" Name = "" ActionKind = "" ActionTarget = "" ActionLabel = "" Samples = col.NewVec<PulseSample>() }
+                        st.gestures.Visit(i, fn(item PulseGesture) void capture(&g) { g = pulseGestureCopy(item) })
+                        if text.Equal(g.Id, id) {
+                            g.Samples.Push(PulseSample { Points = pulsePointsCopy(points) })
+                            st.gestures.Put(i, $g)
+                            updated = true
+                            return
+                        }
+                        i += 1
+                    }
+                })
+        })
+        if updated { pulseStoreSave(self.key) }
+        updated
+    }
+
+    fn ReplaceSamples(self, id String, raw col.Vec<PulsePoint>) bool {
+        const points = PulseRecognizerNormalize(raw) else { return false }
+        var updated = false
+        const selfRef7 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef7, id, points, &updated) {
+            discard table.Edit(selfRef7.key, fn(&st pulseStoreState) void capture(id, points, &updated) {
+                    var i = 0
+                    while i < st.gestures.Len() {
+                        var g = PulseGesture { Id = "" Name = "" ActionKind = "" ActionTarget = "" ActionLabel = "" Samples = col.NewVec<PulseSample>() }
+                        st.gestures.Visit(i, fn(item PulseGesture) void capture(&g) { g = pulseGestureCopy(item) })
+                        if text.Equal(g.Id, id) {
+                            var nextSamples = col.NewVec<PulseSample>()
+                            nextSamples.Push(PulseSample { Points = pulsePointsCopy(points) })
+                            g.Samples = nextSamples
+                            st.gestures.Put(i, $g)
+                            updated = true
+                            return
+                        }
+                        i += 1
+                    }
+                })
+        })
+        if updated { pulseStoreSave(self.key) }
+        updated
+    }
+
+    fn Rename(self, id String, name String) void {
+        const clean = gio.StrStrip(name)
+        if clean == "" return
+        var updated = false
+        const selfRef6 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef6, id, clean, &updated) {
+            discard table.Edit(selfRef6.key, fn(&st pulseStoreState) void capture(id, clean, &updated) {
+                    var i = 0
+                    while i < st.gestures.Len() {
+                        var g = PulseGesture { Id = "" Name = "" ActionKind = "" ActionTarget = "" ActionLabel = "" Samples = col.NewVec<PulseSample>() }
+                        st.gestures.Visit(i, fn(item PulseGesture) void capture(&g) { g = pulseGestureCopy(item) })
+                        if text.Equal(g.Id, id) {
+                            if text.Equal(g.Name, clean) return
+                            g.Name = text.Copy(clean)
+                            st.gestures.Put(i, $g)
+                            updated = true
+                            return
+                        }
+                        i += 1
+                    }
+                })
+        })
+        if updated { pulseStoreSave(self.key) }
+    }
+
+    fn SetAction(self, id String, kind String, target String, label String) void {
+        var updated = false
+        const selfRef5 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef5, id, kind, target, label, &updated) {
+            discard table.Edit(selfRef5.key, fn(&st pulseStoreState) void capture(id, kind, target, label, &updated) {
+                    var i = 0
+                    while i < st.gestures.Len() {
+                        var g = PulseGesture { Id = "" Name = "" ActionKind = "" ActionTarget = "" ActionLabel = "" Samples = col.NewVec<PulseSample>() }
+                        st.gestures.Visit(i, fn(item PulseGesture) void capture(&g) { g = pulseGestureCopy(item) })
+                        if text.Equal(g.Id, id) {
+                            g.ActionKind = text.Copy(kind)
+                            g.ActionTarget = text.Copy(target)
+                            g.ActionLabel = text.Copy(label)
+                            st.gestures.Put(i, $g)
+                            updated = true
+                            return
+                        }
+                        i += 1
+                    }
+                })
+        })
+        if updated { pulseStoreSave(self.key) }
+    }
+
+    fn Remove(self, id String) void {
+        var updated = false
+        const selfRef4 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef4, id, &updated) {
+            discard table.Edit(selfRef4.key, fn(&st pulseStoreState) void capture(id, &updated) {
+                    var next = col.NewVec<PulseGesture>()
+                    st.gestures.Each(fn(index i32, g PulseGesture) void capture(id, &next, &updated) {
+                            discard index
+                            if text.Equal(g.Id, id) {
+                                updated = true
+                            } else {
+                                next.Push(pulseGestureCopy(g))
+                            }
+                        })
+                    st.gestures = next
+                })
+        })
+        if updated { pulseStoreSave(self.key) }
+    }
+
+    fn Serialize(self) String {
+        var out = ""
+        const selfRef3 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef3, &out) {
+            discard table.Visit(selfRef3.key, fn(st pulseStoreState) void capture(&out) {
+                    out = pulseStoreSerializeGestures(st.gestures)
+                })
+        })
+        out
+    }
+
+    fn Parse(self, data String) void {
+        const selfRef2 = self.share()
+        var pending Option<col.Vec<PulseGesture>> = .Some(pulseStoreParseGestures(data))
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef2, &pending) {
+            discard table.Edit(selfRef2.key, fn(&st pulseStoreState) void capture(&pending) {
+                    const taken = replace pending with .None else { return }
+                    st.gestures = taken
+                })
+        })
+    }
+
+    fn OnChanged(self, $cb fn() void) u64 {
+        var id u64 = 0
+        const selfRef1 = self.share()
+        var pending Option<fn() void> = .Some($cb)
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef1, &id, &pending) {
+            discard table.Edit(selfRef1.key, fn(&st pulseStoreState) void capture(&id, &pending) {
+                    const callback = replace pending with .None else { return }
+                    const added = st.changedHandlers.Add($callback)
+                    const nextId = u64.From(added) else { 0 }
+                    id = nextId + 1
+                })
+        })
+        id
+    }
+
+    fn DisconnectChanged(self, handlerId u64) void {
+        if handlerId == 0 return
+        const slot = i32.From(handlerId - 1) else { return }
+        const selfRef0 = self.share()
+        pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture($selfRef0, slot) {
+            discard table.Edit(selfRef0.key, fn(&st pulseStoreState) void capture(slot) {
+                    st.changedHandlers.Remove(slot)
+                })
+        })
+    }
+
+    fn share(self) PulseStore { PulseStore { key = text.Copy(self.key) } }
+}
+
+/// new Singularity.Pulse.Store(path).
+fn NewPulseStore(path String) PulseStore {
+    const seq = pulseStoreSeq.Edit(fn(&value u64) u64 {
+        value += 1
+        value + 0
+    })
+    const key = format.U64(seq)
+    const safePath = text.Copy(path)
+    const file = system.NewDurableFile(safePath, 420)
+    const monitorKey = text.Copy(key)
+    const monitor = gio.MonitorPath(safePath, false, fn(filePath String, otherPath String, evt gio.FileEvent) void capture($monitorKey) {
+        discard filePath
+        discard otherPath
+        match evt {
+            ChangesDone: { pulseStoreReloadIfForeign(monitorKey) }
+            Created: { pulseStoreReloadIfForeign(monitorKey) }
+            Deleted: { pulseStoreReloadIfForeign(monitorKey) }
+            _: {}
+        }
+    })
+    var pending Option<pulseStoreState> = .Some(pulseStoreState {
+        path = safePath
+        gestures = col.NewVec<PulseGesture>()
+        file = file
+        monitor = monitor
+        lastWritten = ""
+        nextHandler = 0
+        changedHandlers = sinty.NewHandlers()
+    })
+    pulseStores.Edit(fn(&table col.Map<pulseStoreState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        table.Set(text.Copy(key), $state)
+    })
+    pulseStoreLoad(key)
+    PulseStore { key = key }
+}
+
+/// Store.get_default.
+fn PulseStoreDefault() PulseStore {
+    const cached = pulseStoreDefaultsState.Edit(fn(&st pulseStoreDefaults) String { return text.Copy(st.key) })
+    if text.Equal(cached, "") {
+        const dir = gio.BuildFilename3(gio.XdgUserConfigDir(), "singularity", "pulse")
+        const path = gio.BuildFilename(dir, "gestures.json")
+        const store = NewPulseStore(path)
+        var pending Option<String> = .Some(text.Copy(store.key))
+        pulseStoreDefaultsState.Edit(fn(&st pulseStoreDefaults) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            st.key = found
+        })
+        return store
+    }
+    PulseStore { key = cached }
+}
+
+/// Recognizes a directional signature against stored gestures and runs the matching action.
+fn PulseStoreRecognizeAndRun(sig String) bool {
+    if sig == "" return false
+    const store = PulseStoreDefault()
+    const gestures = store.Gestures()
+    var matched Option<PulseGesture> = .None
+    gestures.Each(fn(index i32, g PulseGesture) void capture(sig, &matched) {
+        discard index
+        if matched.IsSome() return
+        if text.Equal(gio.Utf8Strup(g.Name), sig) { matched = .Some(pulseGestureCopy(g)) }
+    })
+    const g = matched else { return false }
+    PulseServiceDefault().Run(g)
+    true
+}
