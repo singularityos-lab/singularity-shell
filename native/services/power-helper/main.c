@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,14 +109,13 @@ charge_limit(const char *battery, const char *percent_text)
 		return 3;
 	}
 	if (read_attr(dir, "charge_control_start_threshold", buf, sizeof(buf)) == 0) {
-		char *end = NULL;
+		char *start_end = NULL;
 		errno = 0;
-		long start = strtol(buf, &end, 10);
-		if (errno != 0 || end == buf || *end != '\0') {
-			fprintf(stderr, "Invalid charge start threshold\n");
-			return 2;
-		}
-		if (start >= percent && write_attr(dir, "charge_control_start_threshold", (int)percent - 5) != 0) {
+		long start = strtol(buf, &start_end, 10);
+		/* The start value only matters if it has to be lowered first, so an
+		 * unreadable one skips that step and the limit is still applied. */
+		bool start_valid = errno == 0 && start_end != buf && *start_end == '\0';
+		if (start_valid && start >= percent && write_attr(dir, "charge_control_start_threshold", (int)percent - 5) != 0) {
 			fprintf(stderr, "Cannot lower the charge start threshold: %s\n", strerror(errno));
 			return 4;
 		}
