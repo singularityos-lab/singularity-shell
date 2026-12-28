@@ -60,6 +60,8 @@ struct appPauseState {
     suggestion u32
     suggestedAt i64
     suggested col.Vec<String>
+    /// The scopes known to be paused, by their path.
+    paused col.Map<bool>
     procs ProcessTerminator
     changed sinty.HandlersOf<AppPauseChange>
 }
@@ -102,7 +104,7 @@ fn NewAppPause(cgroupRoot String, procRoot String) AppPause {
         hub.instances.Set(format.U64(hub.next), appPauseState {
             cgroupRoot = text.Copy(cgroupRoot) session = "" slice = "" available = false lastCpu = col.NewMap<u64>()
             lastSample = 0 strained = 0 cpuStrained = 0 quietUntil = 0 suggestion = 0 suggestedAt = 0 suggested = col.NewVec<String>()
-            procs = procs changed = sinty.NewHandlersOf<AppPauseChange>()
+            paused = col.NewMap<bool>() procs = procs changed = sinty.NewHandlersOf<AppPauseChange>()
         })
         hub.next
     })
@@ -445,6 +447,7 @@ struct AppPause {
         const path = self.scopePath(appId)
         if !self.write(path + "/cgroup.freeze", "1") return false
         sit.Message("", "app-pause: paused " + appId)
+        discard self.notePaused(path, true)
         self.emitChanged(appId, true)
         const memory = self.readNumber(path + "/memory.current")
         const target = self.cgroupRoot() + path + "/memory.reclaim"
@@ -462,8 +465,43 @@ struct AppPause {
         if !self.IsPaused(appId) return false
         if !self.write(self.scopePath(appId) + "/cgroup.freeze", "0") return false
         sit.Message("", "app-pause: resumed " + appId)
+        discard self.notePaused(self.scopePath(appId), false)
         self.emitChanged(appId, false)
         true
+    }
+
+    /// Remembers whether a scope is paused, and tells whether it was known to be so.
+    fn notePaused(self, path String, paused bool) bool {
+        appPauseWith<bool>(self.id, paused, fn(&s appPauseState) bool capture(path, paused) {
+            const known = s.paused.Has(path)
+            if paused { s.paused.Set(text.Copy(path), true) } else { discard s.paused.Remove(path) }
+            known
+        })
+    }
+
+    /// Tells about the apps the system froze on its own, which it does when memory is about to run out.
+    fn announceFrozen(self, groups col.Vec<AppPauseGroup>, first bool) void {
+        const pause = AppPause { id = self.id }
+        var names = col.NewVec<String>()
+        groups.Each(fn(index i32, group AppPauseGroup) void capture(pause, first, &names) {
+            discard index
+            const known = pause.notePaused(group.Path, group.Paused)
+            if known == group.Paused { return }
+            pause.emitChanged(group.AppId, group.Paused)
+            if first || !group.Paused { return }
+            var shown = text.Copy(group.AppId)
+            match AppSystemDefault().ResolveAppForId(group.AppId) {
+                Some(info): { shown = info.GetDisplayName() }
+                None: {}
+            }
+            names.Push($shown)
+        })
+        if names.Len() == 0 return
+        const count = u64.From(names.Len()) else { 0 }
+        const body = gio.StrdupPrintf(gio.Ngettext("%s is paused until memory is free again. Click it to resume it now.",
+                "%s are paused until memory is free again. Click one to resume it now.", count), [gio.PrintfS(gio.StrJoinv(", ", names))])
+        discard SystemMonitorDefault().Notifications().Notify(gio.Gettext("System"), 0, "media-playback-pause-symbolic",
+            gio.Gettext("Memory Ran Out"), body, col.NewVec<String>(), NotificationHints(col.NewMap<sinty.Variant>()), -1)
     }
 
     fn prune(self) void {
@@ -551,6 +589,7 @@ struct AppPause {
         var elapsed = 0.0
         if last != 0 { elapsed = reals.Of(now - last) / 1000000.0 }
         var list = self.Groups()
+        self.announceFrozen(list, last == 0)
         var index = 0
         while index < list.Len() {
             var path = ""
