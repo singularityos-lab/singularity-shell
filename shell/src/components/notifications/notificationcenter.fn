@@ -147,7 +147,12 @@ struct NotificationCenter {
             match center.row(name) {
                 Some(existing): {
                     if center.signatureOf(name) != sig {
+                        const last = existing.Child()
                         existing.SetChild(center.buildGroup(name, items))
+                        match last {
+                            Some(gone): sit.ReleaseWidget(gone)
+                            None: {}
+                        }
                         const group = text.Copy(name)
                         const stored = text.Copy(sig)
                         center.change(fn(&state notificationCenterState) void capture(group, stored) { state.signatures.Set(group, text.Copy(stored)) })
@@ -359,6 +364,8 @@ struct notificationStackState {
     expanded bool
     toggled sinty.HandlersOf<bool>
     fanItems col.Vec<sit.WidgetRef>
+    /// The notifications below the newest one, until the stack opens for the first time.
+    folded col.Vec<Notification>
 }
 
 @threadlocal
@@ -368,6 +375,7 @@ var notificationStacks col.Map<notificationStackState> = col.NewMap<notification
 struct NotificationStack {
     Root sit.Box
     revealer sit.Revealer
+    items sit.Box
     expandIcon sit.Image
     expandButton sit.Button
 
@@ -417,7 +425,28 @@ struct NotificationStack {
         })
     }
 
+    /// Makes the items below the newest one, the first time the stack opens.
+    fn unfold(self) void {
+        const key = self.key()
+        const folded = notificationStacks.Edit(fn(&table col.Map<notificationStackState>) col.Vec<Notification> capture(key) {
+            var taken = col.NewVec<Notification>()
+            discard table.Edit(key, fn(&state notificationStackState) void capture(&taken) {
+                    taken = replace state.folded with col.NewVec<Notification>()
+                })
+            taken
+        })
+        const itemsBox = self.items
+        const next = sinty.NewSharedCounter(appendStackItems(itemsBox, key, folded, 0, true))
+        if next.Get() >= folded.Len() return
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($folded, itemsBox, $key, $next) {
+            if !itemsBox.IsAlive() return false
+            next.Set(appendStackItems(itemsBox, key, folded, next.Get(), false))
+            next.Get() < folded.Len()
+        })
+    }
+
     fn toggleExpand(self) void {
+        self.unfold()
         const key = self.key()
         var expanded = false
         var fan = col.NewVec<sit.WidgetRef>()
@@ -438,6 +467,25 @@ struct NotificationStack {
         self.expandIcon.SetFromIconName(if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" })
         self.emitToggled(expanded)
     }
+}
+
+/// Adds the next items of a stack to its box, and answers the position of the first one left out.
+fn appendStackItems(itemsBox sit.Box, key String, notifications col.Vec<Notification>, first i32, fan bool) i32 {
+    var index = first
+    while index < notifications.Len() && index < first + 8 {
+        notifications.Visit(index, fn(n Notification) void capture(itemsBox, key, fan) {
+            const item = NewNotificationItem(n, false)
+            item.Root.AddCssClass("notification-group-item")
+            itemsBox.Append(sinty.NewMotionBin(item.Root).Widget)
+            if !fan return
+            const made = item.Root.AsWidget()
+            notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, made) {
+                    discard table.Edit(key, fn(&state notificationStackState) void capture(made) { state.fanItems.Push(made) })
+                })
+        })
+        index += 1
+    }
+    index
 }
 
 /// NotificationStack.stack_summary.
@@ -556,17 +604,11 @@ fn NewNotificationStack(notifications col.Vec<Notification>, expanded bool) Noti
     revealer.SetTransitionDuration(sinty.DurationMs(.Medium))
     revealer.SetRevealChild(expanded)
     const itemsBox = sit.NewBox(.Vertical, 0)
-    var fan = col.NewVec<sit.WidgetRef>()
+    var folded = col.NewVec<Notification>()
     var i = 1
     while i < notifications.Len() {
-        const at = i
+        notifications.Visit(i, fn(n Notification) void capture(&folded) { folded.Push(n.Clone()) })
         i += 1
-        notifications.Visit(at, fn(n Notification) void capture(itemsBox, &fan) {
-            const item = NewNotificationItem(n, false)
-            item.Root.AddCssClass("notification-group-item")
-            itemsBox.Append(sinty.NewMotionBin(item.Root).Widget)
-            fan.Push(item.Root.AsWidget())
-        })
     }
     revealer.SetChild(itemsBox)
     root.Append(revealer)
@@ -575,14 +617,15 @@ fn NewNotificationStack(notifications col.Vec<Notification>, expanded bool) Noti
         edge.AddCssClass("notification-stack-edge")
         root.Append(edge)
     }
-    const stack = NotificationStack { Root = root revealer = revealer expandIcon = expandIcon expandButton = expandBtn }
+    const stack = NotificationStack { Root = root revealer = revealer items = itemsBox expandIcon = expandIcon expandButton = expandBtn }
     const key = stack.key()
-    var pending Option<col.Vec<sit.WidgetRef>> = .Some($fan)
+    var pending Option<col.Vec<Notification>> = .Some($folded)
     notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(key, expanded, &pending) {
         const taken = replace pending with .None
         const items = taken else { return }
-        table.Set(key, notificationStackState { expanded = expanded toggled = sinty.NewHandlersOf<bool>() fanItems = items })
+        table.Set(key, notificationStackState { expanded = expanded toggled = sinty.NewHandlersOf<bool>() fanItems = col.NewVec<sit.WidgetRef>() folded = items })
     })
+    if expanded { stack.unfold() }
     const forget = text.Copy(key)
     discard root.OnDestroy(fn() void capture($forget) {
         notificationStacks.Edit(fn(&table col.Map<notificationStackState>) void capture(forget) { discard table.Remove(forget) })
@@ -945,29 +988,66 @@ fn LoadNotificationIcon(img sit.Image, iconStr String, appName String) void {
         }
     }
     if appName != "" {
-        const needle = gio.Utf8Strdown(appName)
-        const needleCompact = notificationCompact(needle)
-        var found = false
-        gio.AppInfoGetAll().Each(fn(index i32, info gio.AppInfo) void capture(img, needle, needleCompact, &found) {
-            discard index
-            if found return
-            const nm = gio.Utf8Strdown(info.GetName())
-            const nmCompact = notificationCompact(nm)
-            var aid = gio.Utf8Strdown(shellUnwrapText(info.GetId(), ""))
-            if text.EndsWith(aid, ".desktop") { aid = texts.Slice(aid, 0, text.ByteLen(aid) - 8) }
-            const aidCompact = texts.Replace(texts.Replace(texts.Replace(aid, ".", ""), "-", ""), "_", "")
-            const matches = text.Contains(nm, needle) || text.Contains(needle, nm) || text.Contains(nmCompact, needleCompact) ||
-                text.Contains(needleCompact, nmCompact) || text.Contains(aidCompact, needleCompact) || text.Contains(needleCompact, aidCompact)
-            if !matches return
-            match info.GetIcon() {
+        const icon = applicationIconNamed(appName)
+        if icon != "" {
+            match gio.IconNewForString(icon) {
                 Some(gicon): {
                     img.SetFromGicon($gicon)
-                    found = true
+                    return
                 }
                 None: {}
             }
-        })
-        if found return
+        }
     }
     img.SetFromIconName("dialog-information-symbolic")
+}
+
+/// The icons of the applications notifications named, until the installed applications change.
+@threadlocal
+var notificationAppIcons col.Map<String> = col.NewMap<String>()
+
+@threadlocal
+var notificationAppIconsWatched bool = false
+
+/// The icon of the installed application whose name or identifier resembles appName, or an empty text.
+fn applicationIconNamed(appName String) String {
+    if !notificationAppIconsWatched.With(fn(watched bool) bool { watched }) {
+        notificationAppIconsWatched.Edit(fn(&watched bool) void { watched = true })
+        discard gio.AppInfoMonitorGet().OnChanged(fn() void {
+            notificationAppIcons.Edit(fn(&table col.Map<String>) void { table = col.NewMap<String>() })
+        })
+    }
+    var known Option<String> = .None
+    notificationAppIcons.Edit(fn(&table col.Map<String>) void capture(appName, &known) {
+        discard table.Visit(appName, fn(icon String) void capture(&known) { known = .Some(text.Copy(icon)) })
+    })
+    match known {
+        Some(icon): { return icon }
+        None: {}
+    }
+    const needle = gio.Utf8Strdown(appName)
+    const needleCompact = notificationCompact(needle)
+    var found = ""
+    gio.AppInfoGetAll().Each(fn(index i32, info gio.AppInfo) void capture(needle, needleCompact, &found) {
+        discard index
+        if found != "" return
+        const nm = gio.Utf8Strdown(info.GetName())
+        const nmCompact = notificationCompact(nm)
+        var aid = gio.Utf8Strdown(shellUnwrapText(info.GetId(), ""))
+        if text.EndsWith(aid, ".desktop") { aid = texts.Slice(aid, 0, text.ByteLen(aid) - 8) }
+        const aidCompact = texts.Replace(texts.Replace(texts.Replace(aid, ".", ""), "-", ""), "_", "")
+        const matches = text.Contains(nm, needle) || text.Contains(needle, nm) || text.Contains(nmCompact, needleCompact) ||
+            text.Contains(needleCompact, nmCompact) || text.Contains(aidCompact, needleCompact) || text.Contains(needleCompact, aidCompact)
+        if !matches return
+        match info.GetIcon() {
+            Some(gicon): {
+                var icon = gicon
+                found = shellUnwrapText(gio.IconToString(&icon), "")
+            }
+            None: {}
+        }
+    })
+    const kept = text.Copy(found)
+    notificationAppIcons.Edit(fn(&table col.Map<String>) void capture(appName, kept) { table.Set(text.Copy(appName), text.Copy(kept)) })
+    found
 }
