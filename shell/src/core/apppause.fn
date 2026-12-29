@@ -22,6 +22,8 @@ fn appPauseBusyShare() f64 { 0.2 }
 fn appPauseBusyMemory() u64 { 300 * 1024 * 1024 }
 fn appPauseCooldownUs() i64 { 10 * 60 * 1000000 }
 fn appPauseMaxSuggested() i32 { 3 }
+fn appPauseCloseLookMs() u32 { 250 }
+fn appPauseCloseWaitUs() i64 { 5 * 1000000 }
 
 /// AppPause.Group: one app scope under the session slice.
 struct AppPauseGroup {
@@ -62,6 +64,8 @@ struct appPauseState {
     suggested col.Vec<String>
     /// The scopes known to be paused, by their path.
     paused col.Map<bool>
+    /// The scopes the user is being asked to force quit.
+    closing col.Map<bool>
     procs ProcessTerminator
     changed sinty.HandlersOf<AppPauseChange>
 }
@@ -104,7 +108,7 @@ fn NewAppPause(cgroupRoot String, procRoot String) AppPause {
         hub.instances.Set(format.U64(hub.next), appPauseState {
             cgroupRoot = text.Copy(cgroupRoot) session = "" slice = "" available = false lastCpu = col.NewMap<u64>()
             lastSample = 0 strained = 0 cpuStrained = 0 quietUntil = 0 suggestion = 0 suggestedAt = 0 suggested = col.NewVec<String>()
-            paused = col.NewMap<bool>() procs = procs changed = sinty.NewHandlersOf<AppPauseChange>()
+            paused = col.NewMap<bool>() closing = col.NewMap<bool>() procs = procs changed = sinty.NewHandlersOf<AppPauseChange>()
         })
         hub.next
     })
@@ -224,6 +228,7 @@ struct AppPause {
             pause.PlaceWindow(win.Handle(), win.AppId())
         })
         discard ProcessInfoWatchResume(fn(toplevel String) void capture(pause) { pause.onResumeRequested(toplevel) })
+        discard ProcessInfoWatchClose(fn(toplevel String) void capture(pause) { pause.onCloseRequested(toplevel) })
         const notifications = SystemMonitorDefault().Notifications()
         discard notifications.OnActionInvoked(fn(answer NotificationAnswer) void capture(pause, notifications) {
             const notificationId = answer.Id
@@ -290,11 +295,80 @@ struct AppPause {
         discard self.write(path + "/cgroup.freeze", "0")
     }
 
+    /// Lets a paused app run so it can close its window, and offers to force it when it is paused again before that.
+    fn onCloseRequested(self, toplevel String) void {
+        const process = ProcessInfoGetPid(toplevel) else {
+            self.onResumeRequested(toplevel)
+            return
+        }
+        const found = self.procs().AppScopeOf(process.Pid)
+        self.onResumeRequested(toplevel)
+        const path = found else { return }
+        const pause = AppPause { id = self.id }
+        const window = text.Copy(toplevel)
+        const started = gio.GetMonotonicTime()
+        discard sit.AddTimeout(sit.PriorityDefault(), appPauseCloseLookMs(), fn() bool capture(pause, $window, $path, started) {
+            var appId = ""
+            AppSystemDefault().GetWindows().Each(fn(index i32, win AppSystemWindow) void capture(window, &appId) {
+                    discard index
+                    if text.Equal(win.Handle(), window) { appId = win.AppId() }
+                })
+            if appId == "" return false
+            if pause.readKey(path + "/cgroup.events", "frozen") == 1 {
+                discard pause.notePaused(path, true)
+                pause.emitChanged(appId, true)
+                pause.askForceQuit(appId, path)
+                return false
+            }
+            gio.GetMonotonicTime() - started < appPauseCloseWaitUs()
+        })
+    }
+
+    fn askForceQuit(self, appId String, path String) void {
+        const pause = AppPause { id = self.id }
+        const asked = appPauseWith<bool>(self.id, true, fn(&s appPauseState) bool capture(path) {
+            const known = s.closing.Has(path)
+            s.closing.Set(text.Copy(path), true)
+            known
+        })
+        if asked return
+        var shown = text.Copy(appId)
+        var icon = "process-stop-symbolic"
+        match AppSystemDefault().ResolveAppForId(appId) {
+            Some(info): {
+                shown = info.GetDisplayName()
+                match info.GetIcon() {
+                    Some(found): {
+                        var held = found
+                        icon = shellUnwrapText(gio.IconToString(&held), icon)
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const dialog = sinty.NewShellConfirmDialog(
+            sit.ApplicationGetDefault(), gio.StrdupPrintf(gio.Gettext("%s cannot close"), [gio.PrintfS(shown)]), icon,
+            gio.StrdupPrintf(gio.Gettext("Memory is full and %s is paused again. Force Quit frees its memory and loses unsaved work."), [gio.PrintfS(shown)]),
+            gio.Gettext("Force Quit"), .Destructive
+        )
+        const scope = text.Copy(path)
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(pause, $scope) {
+            discard appPauseWith<bool>(pause.id, false, fn(&s appPauseState) bool capture(scope) {
+                    discard s.closing.Remove(scope)
+                    true
+                })
+            if response == .Primary { discard pause.write(scope + "/cgroup.kill", "1") }
+        })
+        dialog.OpenDialog()
+    }
+
     fn PrepareLaunch(self, appId String) Option<String> {
         if !self.Available() || text.ByteLen(appId) == 0 return .None
         const path = self.scopePath(appId)
         const root = self.cgroupRoot()
         if gio.Mkdir(root + path, 493) != 0 && gio.CurrentErrno() != 17 return .None
+        if self.readKey(path + "/cgroup.events", "populated") == 0 { discard self.write(path + "/cgroup.freeze", "0") }
         .Some(root + path + "/cgroup.procs")
     }
 
@@ -516,6 +590,7 @@ struct AppPause {
                         discard s.lastCpu.Remove(path)
                         true
                     })
+                if pause.notePaused(path, false) { pause.emitChanged(group.AppId, false) }
             }
         })
     }

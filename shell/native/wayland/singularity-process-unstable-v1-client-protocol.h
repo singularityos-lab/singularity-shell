@@ -94,6 +94,20 @@ struct zsingularity_process_manager_v1_listener {
 	void (*resume_requested)(void *data,
 				 struct zsingularity_process_manager_v1 *zsingularity_process_manager_v1,
 				 struct zwlr_foreign_toplevel_handle_v1 *toplevel);
+	/**
+	 * the user asked to close a paused toplevel
+	 *
+	 * Sent when a close request reaches a toplevel whose process the
+	 * compositor sees as frozen. The toplevel has been asked to close
+	 * and answers once it runs again. The client that paused the
+	 * application is expected to thaw it, and to ask the user what to
+	 * do when it cannot run long enough to close. Clients bound to
+	 * version 2 receive resume_requested instead.
+	 * @since 3
+	 */
+	void (*close_requested)(void *data,
+				struct zsingularity_process_manager_v1 *zsingularity_process_manager_v1,
+				struct zwlr_foreign_toplevel_handle_v1 *toplevel);
 };
 
 /**
@@ -118,6 +132,10 @@ zsingularity_process_manager_v1_add_listener(struct zsingularity_process_manager
  * @ingroup iface_zsingularity_process_manager_v1
  */
 #define ZSINGULARITY_PROCESS_MANAGER_V1_RESUME_REQUESTED_SINCE_VERSION 2
+/**
+ * @ingroup iface_zsingularity_process_manager_v1
+ */
+#define ZSINGULARITY_PROCESS_MANAGER_V1_CLOSE_REQUESTED_SINCE_VERSION 3
 
 /**
  * @ingroup iface_zsingularity_process_manager_v1
