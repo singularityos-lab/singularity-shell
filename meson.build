@@ -457,6 +457,8 @@ elif get_option('binary')
   endforeach
 endif
 
+i18n = import('i18n')
+subdir('po')
 subdir('native/lockscreen')
 
 install_data('data/aegis/aegis-alert.wav',
