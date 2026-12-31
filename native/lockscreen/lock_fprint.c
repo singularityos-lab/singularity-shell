@@ -3,6 +3,10 @@
 
 #include "lock_fprint.h"
 
+#include <libintl.h>
+
+#define _(text) gettext(text)
+
 #define FPRINT_BUS "net.reactivated.Fprint"
 #define FPRINT_MANAGER_PATH "/net/reactivated/Fprint/Manager"
 #define FPRINT_MANAGER "net.reactivated.Fprint.Manager"
@@ -39,7 +43,7 @@ static void on_verify_started(GObject *source, GAsyncResult *res, gpointer data)
     }
     g_variant_unref(reply);
     verifying = true;
-    report("Touch the fingerprint sensor or enter your password", false);
+    report(_("Touch the fingerprint sensor or enter your password"), false);
 }
 
 static void restart_verify(void) {
@@ -63,18 +67,18 @@ static void on_signal(GDBusProxy *proxy, const char *sender, const char *signal,
         return;
     }
     if (strcmp(result, "verify-no-match") == 0) {
-        report("Fingerprint not recognized, try again", true);
+        report(_("Fingerprint not recognized, try again"), true);
     } else if (strcmp(result, "verify-swipe-too-short") == 0) {
-        report("Swipe was too short, try again", true);
+        report(_("Swipe was too short, try again"), true);
     } else if (strcmp(result, "verify-finger-not-centered") == 0) {
-        report("Center your finger on the sensor", true);
+        report(_("Center your finger on the sensor"), true);
     } else if (strcmp(result, "verify-remove-and-retry") == 0) {
-        report("Lift your finger and try again", true);
+        report(_("Lift your finger and try again"), true);
     } else if (strcmp(result, "verify-retry-scan") == 0) {
-        report("Touch the sensor again", true);
+        report(_("Touch the sensor again"), true);
     } else if (strcmp(result, "verify-disconnected") == 0) {
         verifying = false;
-        report("The fingerprint sensor was disconnected", true);
+        report(_("The fingerprint sensor was disconnected"), true);
         return;
     }
     if (done) restart_verify();

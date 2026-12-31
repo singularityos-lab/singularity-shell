@@ -25,6 +25,7 @@ executable('singularity-lockscreen',
     pam_dep,
     loginui_dep,
   ],
+  c_args: ['-DLOCALEDIR="@0@"'.format(get_option('prefix') / get_option('localedir'))],
   include_directories: [
     include_directories('.'),
     include_directories('..'),
