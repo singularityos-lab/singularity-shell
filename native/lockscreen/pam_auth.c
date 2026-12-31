@@ -77,6 +77,24 @@ pam_conv_func(int num_msg, const struct pam_message **msg,
     return PAM_SUCCESS;
 }
 
+/* Without its own service file PAM uses "other", which refuses every password:
+ * an installation that lacks the file checks with the rules of the system. */
+static const char *
+pam_service(void)
+{
+    static const char *const names[] = { "singularity-lockscreen", "system-auth", "common-auth", "login" };
+    static const char *const roots[] = { "/etc/pam.d", "/usr/lib/pam.d" };
+    char path[128];
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        for (size_t j = 0; j < sizeof roots / sizeof *roots; j++) {
+            snprintf(path, sizeof path, "%s/%s", roots[j], names[i]);
+            if (access(path, R_OK) == 0)
+                return names[i];
+        }
+    }
+    return names[0];
+}
+
 int
 singularity_pam_authenticate(const char *username, const char *password)
 {
@@ -97,15 +115,25 @@ singularity_pam_authenticate(const char *username, const char *password)
     };
 
     pam_handle_t *pamh = NULL;
-    int ret = pam_start("singularity-lockscreen", username, &conv, &pamh);
+    int ret = pam_start(pam_service(), username, &conv, &pamh);
     if (ret != PAM_SUCCESS) {
+        fprintf(stderr, "lock: PAM did not start (%d)\n", ret);
         pam_password = NULL;
         return ret;
     }
 
     ret = pam_authenticate(pamh, 0);
+    if (ret != PAM_SUCCESS)
+        fprintf(stderr, "lock: PAM refused the unlock: %s (%d)\n", pam_strerror(pamh, ret), ret);
     pam_end(pamh, ret);
 
     pam_password = NULL;
     return ret;
+}
+
+int
+singularity_pam_cannot_check(int code)
+{
+    return code != PAM_SUCCESS && code != PAM_AUTH_ERR && code != PAM_USER_UNKNOWN &&
+           code != PAM_MAXTRIES && code != PAM_PERM_DENIED;
 }

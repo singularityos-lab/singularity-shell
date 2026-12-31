@@ -746,6 +746,23 @@ static void submit_pattern(const char *sequence) {
     render_all();
 }
 
+static bool caps_lock_on(void) {
+    return xkb_state && xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
+}
+
+/* The wrong secret is not the only way to fail: a missing PAM service or helper
+ * must not read as a wrong password. */
+static const char *refusal_text(int rc) {
+    if (access("/run/sinty-recoverd.sock", F_OK) == 0) {
+        if (singularity_pam_needs_touch())
+            return secret_is_pin() ? _("Incorrect PIN, or the security key was not touched")
+                                   : _("Incorrect passphrase, or the security key was not touched");
+        return secret_is_pin() ? _("Incorrect PIN") : _("Incorrect passphrase");
+    }
+    if (singularity_pam_cannot_check(rc)) return _("The system could not check the password");
+    return caps_lock_on() ? _("Incorrect password. Caps Lock is on.") : _("Incorrect password");
+}
+
 static void submit_password(void) {
     if (password_len == 0) return;
     if (quick_pin_matches()) {
@@ -798,11 +815,7 @@ static void submit_password(void) {
     } else {
         if (!motion_reduced) shake_start = now_us();
         if (!retry_wait_text(status_text, sizeof status_text))
-            snprintf(status_text, sizeof status_text, "%s",
-                     (access("/run/sinty-recoverd.sock", F_OK) != 0) ? _("Incorrect password")
-                     : singularity_pam_needs_touch() ? (secret_is_pin() ? _("Incorrect PIN, or the security key was not touched")
-                                                                        : _("Incorrect passphrase, or the security key was not touched"))
-                     : secret_is_pin() ? _("Incorrect PIN") : _("Incorrect passphrase"));
+            snprintf(status_text, sizeof status_text, "%s", refusal_text(rc));
         status_error = true;
         render_all();
     }
