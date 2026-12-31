@@ -645,15 +645,15 @@ static int capture_region(State *state,
         frame_cleanup(&ef);
         return -1;
     }
-    int scale = tgt->scale > 0 ? tgt->scale : 1;
-    if (ef.width > 0 && tgt->logical_w > 0) scale = (int)(ef.width / tgt->logical_w);
-    if (scale < 1) scale = 1;
-    int32_t px = (gx - tgt->x) * scale;
-    int32_t py = (gy - tgt->y) * scale;
+    double sx = tgt->scale > 0 ? tgt->scale : 1, sy = sx;
+    if (tgt->logical_w > 0) sx = (double)ef.width / tgt->logical_w;
+    if (tgt->logical_h > 0) sy = (double)ef.height / tgt->logical_h;
+    int32_t px = (int32_t)((gx - tgt->x) * sx);
+    int32_t py = (int32_t)((gy - tgt->y) * sy);
     if (px < 0) px = 0;
     if (py < 0) py = 0;
-    uint32_t pw = (uint32_t)gw * scale;
-    uint32_t ph = (uint32_t)gh * scale;
+    uint32_t pw = (uint32_t)(gw * sx + 0.5);
+    uint32_t ph = (uint32_t)(gh * sy + 0.5);
     if ((uint32_t)px + pw > ef.width)  pw = ef.width  > (uint32_t)px ? ef.width  - (uint32_t)px : 0;
     if ((uint32_t)py + ph > ef.height) ph = ef.height > (uint32_t)py ? ef.height - (uint32_t)py : 0;
     if (pw == 0 || ph == 0) {
