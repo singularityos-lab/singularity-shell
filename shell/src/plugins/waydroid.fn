@@ -1,0 +1,252 @@
+package shell
+
+import sinty
+import sinty.shellplugins as shellplugins
+import sit
+import sit.gio as gio
+import std.parse
+import std.text
+import texts
+
+struct waydroidState {
+    tile Option<shellplugins.QuickTile>
+    watch u32
+    multiWindows bool
+    reading bool
+}
+
+@threadlocal
+var waydroid waydroidState = waydroidState { tile = .None watch = 0 multiWindows = false reading = false }
+
+fn waydroidSessionName() String { "id.waydro.Session" }
+
+fn waydroidMultiWindows() String { "persist.waydroid.multi_windows" }
+
+fn waydroidText(message String) String { gio.Gettext(message) }
+
+fn waydroidFolder() String { gio.BuildFilename(gio.XdgUserConfigDir(), "singularity") }
+
+fn waydroidFile() String { gio.BuildFilename(waydroidFolder(), "waydroid.conf") }
+
+// The plugin owns this file, and this is the only setting in it.
+fn waydroidPreload() bool { texts.Trim(sinty.ReadTextFile(waydroidFile())) == "preload=true" }
+
+fn waydroidSetPreload(wanted bool) void {
+    discard sinty.MakePrivateFolder(waydroidFolder())
+    const line = if wanted { "preload=true\n" } else { "preload=false\n" }
+    if !sinty.WriteTextFile(waydroidFile(), line) { sit.Warning("", "waydroid plugin: cannot write " + waydroidFile()) }
+}
+
+fn waydroidInstalled() bool { gio.FindProgramInPath("waydroid") != "" }
+
+// Waydroid writes this file when `waydroid init` has finished.
+fn waydroidInitialized() bool { sinty.ReadTextFile("/var/lib/waydroid/waydroid.cfg") != "" }
+
+fn waydroidRunning() bool {
+    match sinty.SessionBus() {
+        Some(bus): bus.HasOwner(waydroidSessionName())
+        None: false
+    }
+}
+
+// Memory charged to the Android container, or nothing when it cannot be read.
+fn waydroidMemory() String {
+    const raw = texts.Trim(sinty.ReadTextFile("/sys/fs/cgroup/lxc.payload.waydroid/memory.current"))
+    const bytes = parse.U64(raw) else { return "" }
+    gio.FormatSize(bytes)
+}
+
+fn waydroidStatus() String {
+    if !waydroidInitialized() return waydroidText("Not set up. Run waydroid init first.")
+    if !waydroidRunning() return waydroidText("Stopped")
+    const memory = waydroidMemory()
+    if memory == "" return waydroidText("Running")
+    waydroidText("Running, memory in use:") + " " + memory
+}
+
+fn waydroidCommand(words [String]) texts.List {
+    var command = texts.NewList()
+    command.Append("waydroid")
+    var index usize = 0
+    while index < len(words) {
+        command.Append(text.Copy(words[index]))
+        index += 1
+    }
+    command
+}
+
+fn waydroidStart() void {
+    const started = sinty.SpawnSilenced(waydroidCommand(["session", "start"])) else problem {
+        sit.Warning("", "waydroid plugin: " + problem)
+        return
+    }
+    discard started
+}
+
+fn waydroidStop() void {
+    const command = waydroidCommand(["session", "stop"])
+    discard sinty.RunWithResult<bool>(
+        fn() bool capture($command) {
+            const result = sinty.RunCommand(command, sinty.CommandFlagsCapture()) else { return false }
+            discard result
+            true
+        },
+        fn(done bool) void { discard done })
+}
+
+fn waydroidToggle() void {
+    if waydroidRunning() {
+        waydroidStop()
+        return
+    }
+    if waydroidInitialized() { waydroidStart() }
+}
+
+fn waydroidUpdateTile(running bool) void {
+    const tile = waydroid.With(fn(state waydroidState) Option<shellplugins.QuickTile> {
+        match state.tile {
+            Some(found): .Some(found.Clone())
+            None: .None
+        }
+    }) else { return }
+    tile.SetActive(running)
+    tile.SetSubtitle(if running { waydroidText("Running") } else { waydroidText("Stopped") })
+}
+
+fn waydroidActivate(context shellplugins.PluginContext) void {
+    // Nothing to offer on a system without Waydroid.
+    if !waydroidInstalled() return
+    const tile = shellplugins.NewQuickTile("dev.sinty.waydroid.session", waydroidText("Android"), "phone-symbolic")
+    tile.SetToggleable(false)
+    discard tile.OnEvent(fn(event shellplugins.QuickTileEvent) void {
+        match event {
+            Clicked: waydroidToggle()
+            _: {}
+        }
+    })
+    var watch u32 = 0
+    match sinty.SessionBus() {
+        Some(bus): {
+            watch = bus.WatchName(waydroidSessionName(), fn(present bool) void { waydroidUpdateTile(present) })
+        }
+        None: {}
+    }
+    const kept = tile.Clone()
+    waydroid.Edit(fn(&state waydroidState) void capture(kept, watch) {
+        state.tile = .Some(kept.Clone())
+        state.watch = watch
+    })
+    context.AddQuickTile(tile)
+    const running = waydroidRunning()
+    waydroidUpdateTile(running)
+    if !running && waydroidPreload() && waydroidInitialized() { waydroidStart() }
+}
+
+fn waydroidDeactivate() void {
+    var tile Option<shellplugins.QuickTile> = .None
+    var watch u32 = 0
+    waydroid.Edit(fn(&state waydroidState) void capture(&tile, &watch) {
+        tile = replace state.tile with .None
+        watch = replace state.watch with 0
+    })
+    if watch != 0 {
+        match sinty.SessionBus() {
+            Some(bus): bus.Unsubscribe(watch)
+            None: {}
+        }
+    }
+    match tile {
+        Some(found): shellplugins.PluginContextDefault().RemoveQuickTile(found)
+        None: {}
+    }
+}
+
+fn waydroidReadMultiWindows(windows sinty.SwitchRow) void {
+    // One read at a time: a slow one must not overlap the next tick.
+    const busy = waydroid.Edit(fn(&state waydroidState) bool {
+        const was = state.reading
+        state.reading = true
+        was
+    })
+    if busy return
+    const command = waydroidCommand(["prop", "get", waydroidMultiWindows()])
+    discard sinty.RunWithResult<i32>(
+        fn() i32 capture($command) {
+            const result = sinty.RunCommand(command, sinty.CommandFlagsCapture()) else { return -1 }
+            if !result.Succeeded { return -1 }
+            if texts.Trim(result.Output) == "true" { 1 } else { 0 }
+        },
+        fn(answer i32) void capture(windows) {
+            waydroid.Edit(fn(&state waydroidState) void { state.reading = false })
+            // A failed read leaves the switch insensitive, so the next tick reads again.
+            if answer < 0 return
+            const value = answer == 1
+            // Remember the value first, so the change handler does not write it back.
+            waydroid.Edit(fn(&state waydroidState) void capture(value) { state.multiWindows = value })
+            windows.SetActive(value)
+            windows.Action.Row.SetSensitive(true)
+        })
+}
+
+fn waydroidSaveMultiWindows(wanted bool) void {
+    // The switch also reports the value just read from Waydroid.
+    const changed = waydroid.Edit(fn(&state waydroidState) bool capture(wanted) {
+        const different = state.multiWindows != wanted
+        state.multiWindows = wanted
+        different
+    })
+    if !changed return
+    const command = waydroidCommand(["prop", "set", waydroidMultiWindows(), if wanted { "true" } else { "false" }])
+    discard sinty.RunWithResult<bool>(
+        fn() bool capture($command) {
+            const result = sinty.RunCommand(command, sinty.CommandFlagsCapture()) else { return false }
+            discard result
+            true
+        },
+        fn(done bool) void { discard done })
+}
+
+fn waydroidSettings() Option<sit.WidgetRef> {
+    if !waydroidInstalled() return .None
+    const list = sit.NewListBox()
+    list.SetSelectionMode(.None)
+    list.AddCssClass("preferences-list")
+
+    const running = waydroidRunning()
+    const status = sinty.NewActionRow(waydroidText("Android"), "")
+    const state = sit.NewLabel(waydroidStatus())
+    state.AddCssClass("dim-label")
+    state.SetWrap(true)
+    const button = sit.NewButtonWithLabel(if running { waydroidText("Stop") } else { waydroidText("Start") })
+    button.SetValign(.Center)
+    button.SetSensitive(waydroidInitialized())
+    // The labels follow the session, not the click: starting and stopping are
+    // asynchronous, so the tick below shows the new state once it is real.
+    discard button.OnClicked(fn() void { waydroidToggle() })
+    status.AddSuffix(state)
+    status.AddSuffix(button)
+    list.Append(status.Row)
+
+    const preload = sinty.NewSwitchRow(waydroidText("Preload Android at Login"),
+        waydroidText("Apps open sooner. Android can hold about 3 GB of memory from login on, and shows its notifications."),
+        waydroidPreload())
+    preload.OnActiveChanged(fn() void capture(preload) { waydroidSetPreload(preload.Active()) })
+    list.Append(preload.Action.Row)
+
+    const windows = sinty.NewSwitchRow(waydroidText("Each App in Its Own Window"),
+        waydroidText("Can be changed while Android runs. Applies after a restart."), false)
+    windows.Action.Row.SetSensitive(false)
+    windows.OnActiveChanged(fn() void capture(windows) { waydroidSaveMultiWindows(windows.Active()) })
+    list.Append(windows.Action.Row)
+
+    // Poll only while the page is on screen.
+    discard widgetTickWhileMapped(list, 3, fn() void capture(state, button, windows) {
+        const now = waydroidRunning()
+        state.SetLabel(waydroidStatus())
+        button.SetLabel(if now { waydroidText("Stop") } else { waydroidText("Start") })
+        button.SetSensitive(waydroidInitialized())
+        if !now { windows.Action.Row.SetSensitive(false) }
+        if now && !windows.Action.Row.GetSensitive() { waydroidReadMultiWindows(windows) }
+    })
+    .Some(list.AsWidget())
+}
